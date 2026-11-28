@@ -130,6 +130,34 @@ final class WorktreeMergeFeedbackTests: XCTestCase {
         return (repo, URL(fileURLWithPath: path))
     }
 
+    // MARK: - Primary checkout
+
+    func testPrimaryIsFirstNonBareEntryNotTheActiveLinkedWorktree() throws {
+        let (repo, worktree) = try makeRepoWithWorktree()
+        // The active root is the linked worktree, as `--show-toplevel` reports it.
+        let listed = try WorktreeService().listWorktrees(repoRoot: worktree.path)
+        let primary = try XCTUnwrap(WorktreesPanelViewController.primaryPath(in: listed))
+        XCTAssertEqual(
+            URL(fileURLWithPath: primary).resolvingSymlinksInPath().path,
+            repo.resolvingSymlinksInPath().path
+        )
+    }
+
+    func testPrimarySkipsBareEntries() {
+        let bare = GitWorktree(path: "/r.git", branch: nil, head: nil, isDetached: false, isLocked: false, isBare: true)
+        let main = GitWorktree(path: "/r", branch: "main", head: "a", isDetached: false, isLocked: false, isBare: false)
+        let linked = GitWorktree(path: "/r-x", branch: "x", head: "b", isDetached: false, isLocked: false, isBare: false)
+        XCTAssertEqual(WorktreesPanelViewController.primaryPath(in: [bare, main, linked]), "/r")
+        XCTAssertNil(WorktreesPanelViewController.primaryPath(in: [bare]))
+    }
+
+    func testMessageSurvivesSwitchingWorktreesOfOneRepository() {
+        XCTAssertTrue(WorktreesPanelViewController.sameRepository(messageRoot: "/r", primaryRoot: "/r/"))
+        XCTAssertFalse(WorktreesPanelViewController.sameRepository(messageRoot: "/r", primaryRoot: "/other"))
+        XCTAssertFalse(WorktreesPanelViewController.sameRepository(messageRoot: nil, primaryRoot: "/r"))
+        XCTAssertFalse(WorktreesPanelViewController.sameRepository(messageRoot: "/r", primaryRoot: nil))
+    }
+
     func testMergeCheckCountsCommitsAheadAndListsWhatStageAllCommits() throws {
         let (_, worktree) = try makeRepoWithWorktree()
         let service = WorktreeService()

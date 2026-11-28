@@ -81,9 +81,11 @@ final class WorktreesPanelViewController: NSViewController {
     private var message = ""
     private var messageDetail = ""
     private var messageKind: MessageKind?
-    /// The repository the message is about; it's dropped once the panel
-    /// shows a different one.
+    /// The primary checkout of the repository the message is about; it's
+    /// dropped once the panel shows a different repository.
     private var messageRoot: String?
+    /// Primary checkout of the repository the rows were last loaded for.
+    private var primaryRoot: String?
     private var activity: String?
     private var runningMerges = 0
     /// Branch offered for removal after its merge landed.
@@ -366,12 +368,10 @@ final class WorktreesPanelViewController: NSViewController {
         pendingReload?.cancel()
 
         let activeRoot = delegate?.worktreesPanelActiveRepoRoot(self)
-        if !message.isEmpty {
-            let sameRepository = messageRoot.flatMap { root in activeRoot.map { Self.samePath(root, $0) } } ?? false
-            if !sameRepository { clearMessage() }
-        }
 
         guard let repoRoot = activeRoot else {
+            if !message.isEmpty { clearMessage() }
+            primaryRoot = nil
             rows = []
             emptyLabel.isHidden = false
             tableView.reloadData()
@@ -387,6 +387,9 @@ final class WorktreesPanelViewController: NSViewController {
             let service = WorktreeService()
             let git = GitService()
             let worktrees = (try? service.listWorktrees(repoRoot: repoRoot)) ?? []
+            // `repoRoot` is the active checkout, which may be a linked worktree;
+            // the primary is the first non-bare entry git lists.
+            let primaryPath = Self.primaryPath(in: worktrees)
             let newRows: [Row] = worktrees.map { wt in
                 let summary = (try? git.statusSummary(repositoryRoot: wt.path)) ?? .empty
                 let paneState = Self.paneState(for: wt.path, in: paneInfo)
@@ -396,12 +399,17 @@ final class WorktreesPanelViewController: NSViewController {
                     agentState: paneState,
                     summary: summary,
                     hasPane: paneState != nil,
-                    isPrimary: Self.samePath(wt.path, repoRoot)
+                    isPrimary: primaryPath.map { Self.samePath(wt.path, $0) } ?? false
                 )
             }.sorted(by: Self.order)
 
             DispatchQueue.main.async {
                 guard let self, self.loadGeneration == generation else { return }
+                self.primaryRoot = primaryPath
+                if !self.message.isEmpty,
+                   !Self.sameRepository(messageRoot: self.messageRoot, primaryRoot: primaryPath) {
+                    self.clearMessage()
+                }
                 self.emptyLabel.isHidden = true
                 guard newRows != self.rows else { return }   // no-op refresh: don't churn
                 self.rows = newRows
@@ -464,6 +472,21 @@ final class WorktreesPanelViewController: NSViewController {
     }
 
     // MARK: - Path helpers
+
+    /// The primary checkout: the first non-bare worktree git lists, matching
+    /// `WorktreeService.merge`. Not `git rev-parse --show-toplevel`, which
+    /// names the linked worktree when the active pane sits in one.
+    nonisolated static func primaryPath(in worktrees: [GitWorktree]) -> String? {
+        worktrees.first(where: { !$0.isBare })?.path
+    }
+
+    /// Whether a message recorded for `messageRoot` still belongs to the
+    /// repository whose primary checkout is `primaryRoot`. Switching between
+    /// worktrees of one repository keeps it.
+    nonisolated static func sameRepository(messageRoot: String?, primaryRoot: String?) -> Bool {
+        guard let messageRoot, let primaryRoot else { return false }
+        return samePath(messageRoot, primaryRoot)
+    }
 
     nonisolated private static func samePath(_ a: String, _ b: String) -> Bool {
         standardized(a) == standardized(b)
@@ -619,7 +642,7 @@ final class WorktreesPanelViewController: NSViewController {
     }
 
     private func startMerge(branch: String, path: String, target: String, commitMessage: String?) {
-        let root = delegate?.worktreesPanelActiveRepoRoot(self)
+        let root = primaryRoot
         setMessage("", root: root)
         runningMerges += 1
         activity = WorktreeMergeFeedback.activity(branch: branch, target: target, committing: commitMessage != nil)

@@ -43,6 +43,26 @@ final class WorkerDesk {
         "claude", "codex", "pi", "agy", "antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot",
     ]
 
+    struct PanePID {
+        let pane: UUID
+        let pid: pid_t
+        let running: Bool
+    }
+
+    /// Each pane's own process, for finding a caller's pane. Only running
+    /// ones: an exited pane's pid may since belong to an unrelated process.
+    static func livePanePIDs(_ panes: [PanePID]) -> [pid_t: UUID] {
+        var map: [pid_t: UUID] = [:]
+        for entry in panes where entry.running && entry.pid > 0 { map[entry.pid] = entry.pane }
+        return map
+    }
+
+    /// Who may add a note to `task`: its lead, the person (outside every
+    /// task), or one of its own workers. Not a worker on another task.
+    static func mayNote(_ task: TaskBoard.Task, caller: UUID?, callerTask: String?) -> Bool {
+        caller == task.leadPane || callerTask == nil || callerTask == task.id
+    }
+
     static func timestamp(_ date: Date = Date()) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -57,13 +77,11 @@ extension AutomationCoordinator {
     /// process tree to a pane's own process. Nil outside every pane.
     func callerPane(_ pid: pid_t) -> UUID? {
         guard pid > 0, let host else { return nil }
-        var panePIDs: [pid_t: UUID] = [:]
-        for tab in host.automationTabs {
-            for pane in tab.panes {
-                if let shell = pane.terminalViewController?.shellProcessID, shell > 0 { panePIDs[shell] = pane.id }
-            }
+        let panes = host.automationTabs.flatMap(\.panes).compactMap { pane -> WorkerDesk.PanePID? in
+            guard let terminal = pane.terminalViewController else { return nil }
+            return WorkerDesk.PanePID(pane: pane.id, pid: terminal.shellProcessID, running: terminal.isProcessRunning)
         }
-        return AgentMail.pane(forPID: pid, panePIDs: panePIDs, parentOf: AgentMail.parentPID(of:))
+        return AgentMail.pane(forPID: pid, panePIDs: WorkerDesk.livePanePIDs(panes), parentOf: AgentMail.parentPID(of:))
     }
 
     func pane(_ id: UUID) -> PaneModel? {
@@ -127,8 +145,9 @@ extension AutomationCoordinator {
             Self.typeIntoAgent(terminal, queue.removeFirst())
         }
         desk.outbox[paneID] = queue.isEmpty ? nil : queue
-        if queue.isEmpty && !typing { return }
-        // The next one (or this one, retried) after the Enter has landed.
+        // The next one (or this one, retried) after the Enter has landed. The
+        // cooldown holds even with nothing queued, so a message delivered right
+        // after this one can't be typed before this one's Enter.
         desk.flushing.insert(paneID)
         DispatchQueue.main.asyncAfter(deadline: .now() + (typing ? 0.5 : 0.8)) { [weak self] in
             self?.desk.flushing.remove(paneID)
@@ -215,8 +234,10 @@ extension AutomationCoordinator {
     }
 
     /// A closed pane stops reporting and being reported to; its task records
-    /// it, and a wait on it fails.
+    /// it, and a wait on it fails. A closed worker's lead hears of it, so its
+    /// `wait_children` doesn't sit until the timeout.
     func workerPaneClosed(_ id: UUID) {
+        if desk.parentOf[id] != nil { workerEvent(id, type: "closed") }
         desk.parentOf[id] = nil
         desk.parentOf = desk.parentOf.filter { $0.value != id }
         desk.outbox[id] = nil
@@ -288,7 +309,9 @@ extension AutomationCoordinator {
     }
 
     func handleWaitChildren(
-        lead ref: UUID?, timeoutMS: Int, callerPID: pid_t, completion: @escaping @Sendable (IPCResponse) -> Void
+        lead ref: UUID?, timeoutMS: Int, callerPID: pid_t,
+        registerDisconnect: (@escaping @Sendable () -> Void) -> Void = { _ in },
+        completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
         guard let lead = ref ?? callerPane(callerPID), pane(lead) != nil else {
             completion(IPCResponse(ok: false, error: "wait_children needs a pane: run it inside one, or name one"))
@@ -317,6 +340,16 @@ extension AutomationCoordinator {
         }
         RunLoop.main.add(timer, forMode: .common)
         desk.childWaiters.append(WorkerDesk.ChildWaiter(id: id, lead: lead, timer: timer, completion: completion))
+        // A client that hung up stops waiting, so later events are kept for the
+        // next wait instead of going to a dead socket.
+        registerDisconnect { [weak self] in
+            DispatchQueue.main.async { self?.dropChildWaiter(id) }
+        }
+    }
+
+    func dropChildWaiter(_ id: UUID) {
+        guard let index = desk.childWaiters.firstIndex(where: { $0.id == id }) else { return }
+        desk.childWaiters.remove(at: index).timer.invalidate()
     }
 
     // MARK: - Tasks
@@ -561,6 +594,9 @@ extension AutomationCoordinator {
             let id = desk.tasks[taskID] != nil ? taskID : callerTask?.id
             guard let id, let task = desk.tasks[id] else {
                 return fail(taskID.isEmpty ? "Name the task" : "No task \(taskID)")
+            }
+            guard WorkerDesk.mayNote(task, caller: caller, callerTask: callerTask?.id) else {
+                return fail("Only the task's lead, its workers, or you can add notes to it")
             }
             guard !isBlank else { return invalid() }
             let from = callerTask.flatMap { desk.tasks[$0.id]?.workers[$0.index].label } ?? who(task)

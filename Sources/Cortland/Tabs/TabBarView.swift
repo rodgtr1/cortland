@@ -74,6 +74,20 @@ class TabBarView: NSView {
             name: .themeDidChange,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(paneNameChanged(_:)),
+            name: .paneNameChanged,
+            object: nil
+        )
+    }
+
+    /// A renamed pane in one of these tabs: redraw its label.
+    @objc private func paneNameChanged(_ notification: Notification) {
+        guard let pane = notification.object as? PaneModel,
+              tabs.contains(where: { $0.panes.contains(pane) }),
+              tabButtons.count == tabs.count else { return }
+        refreshTabButtons()
     }
 
     @objc private func themeDidChange() {
@@ -378,10 +392,10 @@ class TabBarView: NSView {
         ])
         attributedTitle.append(titleText)
 
-        // The pane's short id, what you and agents can call it ("#482"). A
-        // split tab shows each pane's in its header instead.
-        if tab.panes.count == 1, let pane = tab.panes.first, pane.paneType == .terminal {
-            attributedTitle.append(NSAttributedString(string: "  #\(pane.shortID)", attributes: [
+        // The pane's short id and name, what you and agents can call it
+        // ("#482  build"). A split tab shows each pane's in its header instead.
+        if let paneLabel = Self.paneLabel(for: tab) {
+            attributedTitle.append(NSAttributedString(string: "  \(paneLabel)", attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
                 .foregroundColor: AppTheme.mutedText,
                 .paragraphStyle: titleParagraphStyle
@@ -389,6 +403,14 @@ class TabBarView: NSView {
         }
 
         return attributedTitle
+    }
+
+    /// "#482", or "#482  build" once named, for a tab holding one terminal
+    /// pane; nil for a split tab, whose headers show it.
+    static func paneLabel(for tab: TabModel) -> String? {
+        guard tab.panes.count == 1, let pane = tab.panes.first, pane.paneType == .terminal else { return nil }
+        if let name = pane.name, !name.isEmpty { return "#\(pane.shortID)  \(name)" }
+        return "#\(pane.shortID)"
     }
 
     private func appendAgentIndicator(

@@ -276,6 +276,32 @@ final class PaneNamesTests: XCTestCase {
         XCTAssertNil(old.tabs[0].panes[0].name)
     }
 
+    // MARK: - Tab bar
+
+    func testASinglePaneTabShowsItsNameBesideItsShortID() {
+        let tab = TabModel()
+        let pane = tab.panes[0]
+        XCTAssertEqual(TabBarView.paneLabel(for: tab), "#\(pane.shortID)")
+        pane.name = "build"
+        XCTAssertEqual(TabBarView.paneLabel(for: tab), "#\(pane.shortID)  build")
+        tab.addPane(PaneModel())
+        XCTAssertNil(TabBarView.paneLabel(for: tab), "a split tab names its panes in their headers")
+    }
+
+    func testRenamingAPaneRedrawsTheTabBar() {
+        let tab = TabModel()
+        tab.title = "proj"
+        let pane = tab.panes[0]
+        let bar = TabBarView(frame: NSRect(x: 0, y: 0, width: 600, height: 30))
+        bar.updateTabs([tab], activeIndex: 0)
+        func titles() -> [String] {
+            bar.subviews.compactMap { ($0 as? NSButton)?.attributedTitle.string }
+        }
+        XCTAssertFalse(titles().contains { $0.contains("deploy") })
+        pane.name = "deploy"
+        XCTAssertTrue(titles().contains { $0.contains("#\(pane.shortID)  deploy") }, "\(titles())")
+    }
+
     // MARK: - Helpers
 
     private func decode(_ json: String) throws -> IPCCommand {

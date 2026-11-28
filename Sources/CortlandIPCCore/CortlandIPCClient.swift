@@ -113,6 +113,14 @@ public final class CortlandIPCClient {
         return true
     }
 
+    /// The error in a stream line that is the server's rejection
+    /// (`{"ok":false,"error":"…"}`) rather than an event, or nil.
+    public static func rejection(in line: Data) -> String? {
+        guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+              object["ok"] as? Bool == false else { return nil }
+        return object["error"] as? String ?? "Cortland rejected the request"
+    }
+
     /// Outcome of `waitForLine`: the first line the predicate accepted, the
     /// server hanging up first, or the deadline passing first.
     public enum LineWaitResult {

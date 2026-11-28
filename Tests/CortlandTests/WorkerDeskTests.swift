@@ -316,6 +316,102 @@ final class WorkerDeskTests: XCTestCase {
         XCTAssertNil(coordinator.desk.parentOf[workerPane.id])
     }
 
+    // MARK: - Regressions
+
+    func testBackToBackMessagesStillWaitOutTheCooldown() throws {
+        let pane = PaneModel()
+        tab.addPane(pane)
+        pane.createTerminalViewController(config: Config(), command: ["/bin/cat"])
+        let terminal = try XCTUnwrap(pane.terminalViewController)
+        let started = expectation(description: "cat runs")
+        func poll() {
+            if terminal.isProcessRunning { return started.fulfill() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { poll() }
+        }
+        poll()
+        wait(for: [started], timeout: 5)
+        defer { terminal.terminateProcess() }
+
+        coordinator.deliver("first", to: pane.id)
+        XCTAssertNil(coordinator.desk.outbox[pane.id], "the first message is typed at once")
+        XCTAssertTrue(coordinator.desk.flushing.contains(pane.id), "its Enter gets 800 ms before the next")
+        coordinator.deliver("second", to: pane.id)
+        XCTAssertEqual(coordinator.desk.outbox[pane.id], ["second"], "the second waits for the cooldown")
+    }
+
+    func testAWaitWhoseClientHangsUpStopsAndLaterEventsAreKept() throws {
+        seedTask()
+        let box = ResponseBox()
+        var hangUp: (@Sendable () -> Void)?
+        coordinator.ipcServer(IPCServer.shared, didReceiveCommand: .waitChildren(paneID: .id(lead.id), timeoutMS: 60_000),
+                              onClientDisconnect: { hangUp = $0 }) { box.response = $0 }
+        XCTAssertEqual(coordinator.desk.childWaiters.count, 1)
+        let handler = try XCTUnwrap(hangUp, "wait_children arms a disconnect handler")
+        handler()
+        let dropped = expectation(description: "waiter dropped")
+        DispatchQueue.main.async { dropped.fulfill() }
+        wait(for: [dropped], timeout: 1)
+        XCTAssertTrue(coordinator.desk.childWaiters.isEmpty)
+
+        coordinator.workerEvent(workerPane.id, type: "message")
+        XCTAssertNil(box.response, "nothing goes to the dead socket")
+        XCTAssertEqual(coordinator.desk.childEvents[lead.id]?.map(\.type), ["message"])
+    }
+
+    func testClosingAWorkerWakesItsLeadsWait() throws {
+        seedTask()
+        let box = ResponseBox()
+        coordinator.ipcServer(IPCServer.shared, didReceiveCommand: .waitChildren(paneID: .id(lead.id), timeoutMS: 60_000),
+                              onClientDisconnect: { _ in }) { box.response = $0 }
+        coordinator.workerPaneClosed(workerPane.id)
+        let event = try XCTUnwrap(box.response?.result?.events?.first)
+        XCTAssertEqual(event.type, "closed")
+        XCTAssertEqual(event.worker, "tk3f9.1")
+        XCTAssertTrue(coordinator.desk.childWaiters.isEmpty)
+    }
+
+    func testOnlyRunningPanesCountWhenFindingTheCaller() {
+        let live = UUID(), exited = UUID()
+        let map = WorkerDesk.livePanePIDs([
+            WorkerDesk.PanePID(pane: live, pid: 100, running: true),
+            WorkerDesk.PanePID(pane: exited, pid: 200, running: false),
+            WorkerDesk.PanePID(pane: UUID(), pid: 0, running: true),
+        ])
+        XCTAssertEqual(map, [100: live])
+    }
+
+    func testAWorkerCanNoteOnlyItsOwnTask() {
+        seedTask()
+        let task = coordinator.desk.tasks["tk3f9"]!
+        XCTAssertTrue(WorkerDesk.mayNote(task, caller: lead.id, callerTask: nil), "its lead")
+        XCTAssertTrue(WorkerDesk.mayNote(task, caller: nil, callerTask: nil), "the person")
+        XCTAssertTrue(WorkerDesk.mayNote(task, caller: workerPane.id, callerTask: "tk3f9"), "its own worker")
+        XCTAssertFalse(WorkerDesk.mayNote(task, caller: UUID(), callerTask: "tabcd"), "another task's worker")
+    }
+
+    func testTaskFilesRefuseASymlinkedFolder() throws {
+        let fm = FileManager.default
+        let repo = taskDir.appendingPathComponent("repo")
+        let outside = taskDir.appendingPathComponent("outside")
+        try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+
+        // .cortland itself is a link out of the repository.
+        try fm.createSymbolicLink(at: repo.appendingPathComponent(".cortland"), withDestinationURL: outside)
+        let file = TaskBoard.tasksDirectory(repositoryRoot: repo.path, directory: repo.path).appendingPathComponent("tk3f9.md")
+        guard case .failure = TaskBoard.createNew(at: file, contents: "x") else { return XCTFail("followed .cortland") }
+        guard case .failure = TaskBoard.save("x", to: file) else { return XCTFail("saved through .cortland") }
+        XCTAssertFalse(fm.fileExists(atPath: outside.appendingPathComponent("tasks").path))
+
+        // .cortland/tasks is the link.
+        try fm.removeItem(at: repo.appendingPathComponent(".cortland"))
+        try fm.createDirectory(at: repo.appendingPathComponent(".cortland"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: repo.appendingPathComponent(".cortland/tasks"), withDestinationURL: outside)
+        guard case .failure = TaskBoard.createNew(at: file, contents: "x") else { return XCTFail("followed tasks") }
+        guard case .failure = TaskBoard.save("x", to: file) else { return XCTFail("saved through tasks") }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: outside.path), [])
+    }
+
     // MARK: - Helpers
 
     private func decode(_ json: String) throws -> IPCCommand {

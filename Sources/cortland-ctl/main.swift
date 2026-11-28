@@ -32,7 +32,10 @@ struct CortlandCtl {
                 index += 1
             }
             let stdout = FileHandle.standardOutput
-            guard client.stream(request, onLine: { stdout.write($0) }) else {
+            guard client.stream(request, onLine: { line in
+                if let error = CortlandIPCClient.rejection(in: line) { fail(error) }
+                stdout.write(line)
+            }) else {
                 fail("Cortland is not responding")
             }
             return
@@ -558,6 +561,8 @@ struct CortlandCtl {
 
         var matched: Data?
         let outcome = client.waitForLine(request, timeoutMS: timeoutMS) { line in
+            // A rejection (bad pane, too many subscribers) comes instead of hello.
+            if let error = CortlandIPCClient.rejection(in: line) { fail(error) }
             // The hello connection marker always arrives first; everything
             // after it is a live event the server already filtered.
             guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],

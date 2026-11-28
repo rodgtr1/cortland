@@ -104,11 +104,13 @@ nonisolated enum TaskBoard {
     /// .gitignore in it so task files stay out of commits.
     static func createNew(at url: URL, contents: String) -> Result<Void, FileError> {
         let folder = url.deletingLastPathComponent()
+        if let link = symlinkedFolder(of: url) { return .failure(.unwritable(link)) }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {
             return .failure(.unwritable(folder.path))
         }
+        if let link = symlinkedFolder(of: url) { return .failure(.unwritable(link)) }
         let ignore = folder.appendingPathComponent(".gitignore")
         if !FileManager.default.fileExists(atPath: ignore.path) {
             _ = writeExclusively(
@@ -123,18 +125,50 @@ nonisolated enum TaskBoard {
     }
 
     private static func writeExclusively(_ path: String, _ contents: String) -> Result<Void, FileError> {
-        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
         guard fd >= 0 else {
             return .failure(errno == EEXIST ? .exists(path) : .unwritable(path))
         }
-        defer { close(fd) }
         let data = Array(contents.utf8)
-        let written = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
-        return written == data.count ? .success(()) : .failure(.unwritable(path))
+        var offset = 0
+        var failed = false
+        data.withUnsafeBytes { bytes in
+            while offset < bytes.count {
+                let n = write(fd, bytes.baseAddress! + offset, bytes.count - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    failed = true
+                    return
+                }
+            }
+        }
+        if close(fd) != 0 { failed = true }
+        if failed {
+            // No half-written file left behind to block the next try.
+            unlink(path)
+            return .failure(.unwritable(path))
+        }
+        return .success(())
+    }
+
+    /// The file's folder or that folder's parent (`.cortland/tasks` and
+    /// `.cortland`), if either is a symlink. A repository could plant one to
+    /// send task files and the .gitignore somewhere outside it.
+    static func symlinkedFolder(of url: URL) -> String? {
+        let folder = url.deletingLastPathComponent()
+        for candidate in [folder, folder.deletingLastPathComponent()] {
+            var info = stat()
+            if lstat(candidate.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFLNK { return candidate.path }
+        }
+        return nil
     }
 
     /// Replaces the file's contents atomically.
     static func save(_ contents: String, to url: URL) -> Result<Void, FileError> {
+        if let link = symlinkedFolder(of: url) { return .failure(.unwritable(link)) }
         do {
             try Data(contents.utf8).write(to: url, options: .atomic)
             return .success(())

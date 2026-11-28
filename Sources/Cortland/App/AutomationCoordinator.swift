@@ -474,8 +474,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         // Each verb has a focused handler below. They all run on the main thread
         // (the server hops here before invoking the delegate) and may either
         // reply synchronously or hold `completion` for a deferred answer (diff
-        // approval, waits, worktree git shell-outs). `registerDisconnect` is only
-        // wired for the one verb that can park indefinitely on a human: show_diff.
+        // approval, waits, worktree git shell-outs). `registerDisconnect` is wired
+        // for show_diff, which can park indefinitely on a human, and
+        // wait_children, whose waiter must not outlive its client.
         switch command {
         case .ping:
             handlePing(completion: completion)
@@ -517,7 +518,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 guard let resolved = resolvedPaneID(ref, orFail: completion) else { return }
                 lead = resolved
             }
-            handleWaitChildren(lead: lead, timeoutMS: timeoutMS, callerPID: callerPID, completion: completion)
+            handleWaitChildren(lead: lead, timeoutMS: timeoutMS, callerPID: callerPID,
+                               registerDisconnect: registerDisconnect, completion: completion)
         case .task(let taskCommand):
             handleTask(taskCommand, callerPID: callerPID, completion: completion)
         case .paneRename(let ref, let name):

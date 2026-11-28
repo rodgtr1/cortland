@@ -162,11 +162,14 @@ final class AgyIntegrationTests: XCTestCase {
     func testToolAndInvocationEventsStayBusy() {
         XCTAssertEqual(agyStatus(.busy, ["hookEventName": "PreInvocation"]), .busy)
         XCTAssertEqual(agyStatus(.busy, ["hookEventName": "PreToolUse", "toolCall": ["name": "run_command"]]), .busy)
-        XCTAssertEqual(agyStatus(.busy, ["hookEventName": "PostToolUse", "toolCall": ["name": "ask_question"]]), .ready)
     }
 
     func testAskQuestionReportsReady() {
         XCTAssertEqual(agyStatus(.busy, ["hookEventName": "PreToolUse", "toolCall": ["name": "ask_question"]]), .ready)
+    }
+
+    func testAnsweredQuestionGoesBackToBusy() {
+        XCTAssertEqual(agyStatus(.busy, ["hookEventName": "PostToolUse", "toolCall": ["name": "ask_question"]]), .busy)
     }
 
     func testStopIsDoneWhenFullyIdle() {

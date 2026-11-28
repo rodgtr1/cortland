@@ -137,7 +137,9 @@ public enum AgentStatusReport {
     public static func agyStatus(requested: Status, payload: [String: Any]) -> Status {
         if requested == .busy,
            let call = payload["toolCall"] as? [String: Any],
-           call["name"] as? String == "ask_question" {
+           call["name"] as? String == "ask_question",
+           // PostToolUse means the question was answered: back to work.
+           payload["hookEventName"] as? String != "PostToolUse" {
             return .ready
         }
         if requested == .done, let reason = payload["terminationReason"] {

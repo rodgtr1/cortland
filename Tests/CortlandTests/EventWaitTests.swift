@@ -77,6 +77,17 @@ final class EventWaitTests: XCTestCase {
         XCTAssertNil(bare.backlog)
     }
 
+    func testARejectionLineIsToldApartFromEvents() {
+        XCTAssertEqual(
+            CortlandIPCClient.rejection(in: Data(#"{"ok":false,"error":"Pane not found"}"#.utf8)),
+            "Pane not found"
+        )
+        XCTAssertEqual(CortlandIPCClient.rejection(in: Data(#"{"ok":false}"#.utf8)), "Cortland rejected the request")
+        XCTAssertNil(CortlandIPCClient.rejection(in: Data(#"{"type":"hello"}"#.utf8)))
+        XCTAssertNil(CortlandIPCClient.rejection(in: Data(#"{"type":"agent_state","state":"done"}"#.utf8)))
+        XCTAssertNil(CortlandIPCClient.rejection(in: Data("not json".utf8)))
+    }
+
     // MARK: - waitForLine against a real unix socket
 
     /// A one-connection unix-socket server: accepts, then runs `serve` with
