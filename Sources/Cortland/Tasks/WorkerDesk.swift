@@ -1,0 +1,624 @@
+import AppKit
+import Foundation
+
+/// Workers that report back, messages between panes, and tasks: the state
+/// behind `pane_split` with `report`, `pane_message`, `wait_children`, and the
+/// `task_*` verbs. The same contract as Cortland for Linux (docs/protocol.md
+/// §13.2 and §13.3 there). Owned by `AutomationCoordinator`, which handles the
+/// verbs in the extension below.
+final class WorkerDesk {
+    /// Each worker pane, and the pane it reports to.
+    var parentOf: [UUID: UUID] = [:]
+    /// Messages waiting to be typed into a pane, oldest first.
+    var outbox: [UUID: [String]] = [:]
+    /// Panes whose outbox has a delivery pass scheduled.
+    var flushing: Set<UUID> = []
+
+    struct ChildWaiter {
+        let id: UUID
+        let lead: UUID
+        let timer: Timer
+        let completion: (IPCResponse) -> Void
+    }
+    /// `wait_children` requests still open.
+    var childWaiters: [ChildWaiter] = []
+    /// Worker events that came while nothing waited, per lead (latest 100).
+    var childEvents: [UUID: [IPCWorkerEvent]] = [:]
+    /// Tasks by id. They live in the running app, not across a restart.
+    var tasks: [String: TaskBoard.Task] = [:]
+
+    /// The task `pane` works on, and its index among that task's workers.
+    func task(ofWorker pane: UUID) -> (id: String, index: Int)? {
+        for (id, task) in tasks {
+            if let index = task.workerIndex(pane: pane) { return (id, index) }
+        }
+        return nil
+    }
+
+    /// The pane shows this while messages wait on what the person typed.
+    static let heldNotice = "Messages from other agents are waiting: send or clear what you've typed (Enter, Ctrl+C, Ctrl+U, or Esc) to receive them."
+
+    /// Agent CLIs that get Cortland's brief as their prompt by default.
+    static let briefedAgents: Set<String> = [
+        "claude", "codex", "pi", "agy", "antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot",
+    ]
+
+    static func timestamp(_ date: Date = Date()) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+}
+
+extension AutomationCoordinator {
+    // MARK: - Who's asking
+
+    /// The pane the requesting process runs in: its pid, followed up the
+    /// process tree to a pane's own process. Nil outside every pane.
+    func callerPane(_ pid: pid_t) -> UUID? {
+        guard pid > 0, let host else { return nil }
+        var panePIDs: [pid_t: UUID] = [:]
+        for tab in host.automationTabs {
+            for pane in tab.panes {
+                if let shell = pane.terminalViewController?.shellProcessID, shell > 0 { panePIDs[shell] = pane.id }
+            }
+        }
+        return AgentMail.pane(forPID: pid, panePIDs: panePIDs, parentOf: AgentMail.parentPID(of:))
+    }
+
+    func pane(_ id: UUID) -> PaneModel? {
+        automationPane(id: id)?.pane
+    }
+
+    private func shortID(of id: UUID) -> String {
+        let allIDs = host?.automationTabs.flatMap { $0.panes.map { $0.id.uuidString } } ?? []
+        return PaneNames.shortID(id.uuidString, allIDs: allIDs)
+    }
+
+    /// How a pane signs its messages: a worker as "tk3f9.2 reviewer", any
+    /// other pane by its name, else "#" and its short id.
+    func senderLabel(_ id: UUID) -> String {
+        if let (taskID, index) = desk.task(ofWorker: id), let worker = desk.tasks[taskID]?.workers[index] {
+            return worker.label
+        }
+        return AgentMail.label(name: pane(id)?.name, shortID: shortID(of: id))
+    }
+
+    // MARK: - Delivery
+
+    /// Messages go only to a running program, such as an agent, never to a
+    /// bare shell prompt.
+    private func acceptsMessages(_ terminal: TerminalViewController?) -> Bool {
+        guard let terminal, terminal.isProcessRunning else { return false }
+        return terminal.startedWithCommand || terminal.hasForegroundProgram
+    }
+
+    func acceptsMessages(pane id: UUID) -> Bool {
+        acceptsMessages(pane(id)?.terminalViewController)
+    }
+
+    func deliver(_ envelope: String, to paneID: UUID) {
+        desk.outbox[paneID, default: []].append(envelope)
+        flushOutbox(paneID)
+    }
+
+    /// Types the pane's next message, unless the person is typing there: a
+    /// message never lands in the middle of their sentence, or gets glued onto
+    /// text they haven't sent. One at a time, at least 800 ms apart.
+    private func flushOutbox(_ paneID: UUID) {
+        guard !desk.flushing.contains(paneID) else { return }
+        let terminal = pane(paneID)?.terminalViewController
+        guard let terminal, acceptsMessages(terminal) else {
+            desk.outbox[paneID] = nil  // nobody left to read it
+            return
+        }
+        guard var queue = desk.outbox[paneID], !queue.isEmpty else {
+            desk.outbox[paneID] = nil
+            return
+        }
+        let recentKey = terminal.lastKeyAt.map { Date().timeIntervalSince($0) < 1.5 } ?? false
+        let typing = recentKey || terminal.hasUnsentInput
+        if terminal.hasUnsentInput {
+            terminal.setNotice(WorkerDesk.heldNotice)
+        } else if terminal.noticeText == WorkerDesk.heldNotice {
+            terminal.setNotice(nil)
+        }
+        if !typing {
+            Self.typeIntoAgent(terminal, queue.removeFirst())
+        }
+        desk.outbox[paneID] = queue.isEmpty ? nil : queue
+        if queue.isEmpty && !typing { return }
+        // The next one (or this one, retried) after the Enter has landed.
+        desk.flushing.insert(paneID)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (typing ? 0.5 : 0.8)) { [weak self] in
+            self?.desk.flushing.remove(paneID)
+            self?.flushOutbox(paneID)
+        }
+    }
+
+    /// Agent TUIs treat a burst of input as a paste and swallow an Enter in
+    /// the same chunk, so Enter goes on its own once the paste settles.
+    static func typeIntoAgent(_ terminal: TerminalViewController, _ text: String) {
+        terminal.send(text: text)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
+            _ = terminal.send(key: "enter")
+        }
+    }
+
+    // MARK: - Worker events
+
+    /// Something a worker did, for its lead's `wait_children`: handed to the
+    /// waits open now, else kept for the next one.
+    func workerEvent(_ child: UUID, type: String, exitCode: Int? = nil, state: String? = nil) {
+        guard let lead = desk.parentOf[child] else { return }
+        var event = IPCWorkerEvent(
+            type: type, paneID: child.uuidString.lowercased(), name: senderLabel(child),
+            at: WorkerDesk.timestamp(), exitCode: exitCode, state: state
+        )
+        if let (taskID, index) = desk.task(ofWorker: child) {
+            event.task = taskID
+            event.worker = desk.tasks[taskID]?.workers[index].id
+        }
+        let waiting = desk.childWaiters.filter { $0.lead == lead }
+        guard !waiting.isEmpty else {
+            var pending = desk.childEvents[lead, default: []]
+            pending.append(event)
+            desk.childEvents[lead] = Array(pending.suffix(100))
+            return
+        }
+        desk.childWaiters.removeAll { $0.lead == lead }
+        for waiter in waiting {
+            waiter.timer.invalidate()
+            var result = IPCResult(matched: true)
+            result.events = [event]
+            waiter.completion(IPCResponse(result: result))
+        }
+    }
+
+    /// A worker's program ended: its lead hears how, with the last lines of
+    /// its screen, and its task records it.
+    @objc func terminalProcessDidExit(_ notification: Notification) {
+        guard let terminal = notification.object as? TerminalViewController,
+              let host,
+              let pane = host.automationTabs.lazy.flatMap(\.panes).first(where: { $0.terminalViewController === terminal }),
+              let lead = desk.parentOf[pane.id] else { return }
+        let exitCode = notification.userInfo?["exitCode"] as? Int
+        let workerRef = desk.task(ofWorker: pane.id)
+        let worker = workerRef.flatMap { desk.tasks[$0.id]?.workers[$0.index] }
+        let readTarget = worker?.id ?? pane.name ?? pane.id.uuidString.lowercased()
+        // The recent output, not the visible read: that one scans only the
+        // bottom rows, and a short command's output sits at the top.
+        let recent = TerminalText.recentRead(terminal.recentReadSnapshot(since: nil), since: nil, lineLimit: 40).text
+        let report = AgentMail.exitReport(exitCode: exitCode, screen: recent, readTarget: readTarget)
+        if acceptsMessages(pane: lead) {
+            deliver(AgentMail.wrap(from: senderLabel(pane.id), report,
+                                   attributes: [("task", workerRef?.id ?? ""), ("kind", "exit")]), to: lead)
+        }
+        if let (taskID, index) = workerRef, var task = desk.tasks[taskID] {
+            if !task.workers[index].status.hasPrefix("accepted") {
+                task.workers[index].status = exitCode.map { "exited \($0)" } ?? "ended"
+            }
+            desk.tasks[taskID] = task
+            logToTask(taskID, from: task.workers[index].label, to: "lead", kind: "exit", text: report)
+        }
+        workerEvent(pane.id, type: "exit", exitCode: exitCode)
+    }
+
+    /// A running worker finished a turn or stopped for input: its lead's wait
+    /// wakes. (A worker whose program ended reports that as its exit instead.)
+    func workerAgentStateChanged(_ pane: PaneModel) {
+        if desk.parentOf[pane.id] != nil, pane.terminalViewController?.isProcessRunning == true,
+           pane.agentState == .done || pane.agentState == .ready {
+            workerEvent(pane.id, type: "agent_state", state: pane.agentState.rawValue)
+        }
+        if desk.task(ofWorker: pane.id) != nil { refreshTaskViews() }
+    }
+
+    /// A closed pane stops reporting and being reported to; its task records
+    /// it, and a wait on it fails.
+    func workerPaneClosed(_ id: UUID) {
+        desk.parentOf[id] = nil
+        desk.parentOf = desk.parentOf.filter { $0.value != id }
+        desk.outbox[id] = nil
+        desk.childEvents[id] = nil
+        if let (taskID, index) = desk.task(ofWorker: id), var task = desk.tasks[taskID],
+           !task.workers[index].status.hasSuffix("closed") {
+            task.workers[index].status = task.workers[index].status == "accepted" ? "accepted, closed" : "closed"
+            desk.tasks[taskID] = task
+            saveTask(taskID)
+        }
+        let waiting = desk.childWaiters.filter { $0.lead == id }
+        desk.childWaiters.removeAll { $0.lead == id }
+        for waiter in waiting {
+            waiter.timer.invalidate()
+            waiter.completion(IPCResponse(ok: false, error: "Pane closed while waiting"))
+        }
+    }
+
+    // MARK: - pane_message and wait_children
+
+    func handlePaneMessage(
+        to paneID: UUID, text: String, callerPID: pid_t, completion: @escaping @Sendable (IPCResponse) -> Void
+    ) {
+        guard pane(paneID) != nil else {
+            completion(IPCResponse(ok: false, error: "Pane not found"))
+            return
+        }
+        let sender = callerPane(callerPID)
+        if sender == paneID {
+            completion(IPCResponse(ok: false, error: "A pane can't send a message to itself"))
+            return
+        }
+        guard acceptsMessages(pane: paneID) else {
+            completion(IPCResponse(ok: false, error: "That pane is at a shell prompt; messages go only to a running program, such as an agent"))
+            return
+        }
+        let fromWorker = sender.flatMap { desk.task(ofWorker: $0) }
+        let toWorker = desk.task(ofWorker: paneID)
+        // A worker talks to its own lead and the other workers on its task,
+        // and nobody else.
+        if let fromWorker, let task = desk.tasks[fromWorker.id], paneID != task.leadPane, toWorker?.id != fromWorker.id {
+            completion(IPCResponse(ok: false, error: "A worker can message only its lead and the other workers on task \(task.id)"))
+            return
+        }
+        let taskID = fromWorker?.id ?? toWorker?.id
+        var label = sender.map(senderLabel) ?? "outside Cortland"
+        if let taskID, let sender, sender == desk.tasks[taskID]?.leadPane { label = "\(taskID) lead" }
+        deliver(AgentMail.wrap(from: label, text, attributes: [("task", taskID ?? "")]), to: paneID)
+        if let taskID, var task = desk.tasks[taskID] {
+            let to: String
+            if let toWorker, toWorker.id == taskID {
+                to = task.workers[toWorker.index].label
+                // The lead answering a worker's question lets it go on.
+                if sender == task.leadPane, task.workers[toWorker.index].status == "waiting on lead" {
+                    task.workers[toWorker.index].status = "working"
+                    desk.tasks[taskID] = task
+                }
+            } else {
+                to = paneID == task.leadPane ? "lead" : senderLabel(paneID)
+            }
+            let who = fromWorker.map { task.workers[$0.index].label } ?? (sender == task.leadPane ? "lead" : label)
+            logToTask(taskID, from: who, to: to, kind: "message", text: text)
+        }
+        // A worker writing to its lead wakes the lead's wait.
+        if let sender, desk.parentOf[sender] == paneID { workerEvent(sender, type: "message") }
+        var result = IPCResult()
+        result.from = label
+        completion(IPCResponse(result: result))
+    }
+
+    func handleWaitChildren(
+        lead ref: UUID?, timeoutMS: Int, callerPID: pid_t, completion: @escaping @Sendable (IPCResponse) -> Void
+    ) {
+        guard let lead = ref ?? callerPane(callerPID), pane(lead) != nil else {
+            completion(IPCResponse(ok: false, error: "wait_children needs a pane: run it inside one, or name one"))
+            return
+        }
+        if let pending = desk.childEvents.removeValue(forKey: lead), !pending.isEmpty {
+            var result = IPCResult(matched: true)
+            result.events = pending
+            completion(IPCResponse(result: result))
+            return
+        }
+        guard desk.parentOf.values.contains(lead) else {
+            completion(IPCResponse(ok: false, error: "No workers report to that pane; start them with report (cortland-ctl run)"))
+            return
+        }
+        let id = UUID()
+        // .common modes so the deadline fires during modal/tracking loops too.
+        let timer = Timer(timeInterval: Double(timeoutMS) / 1000, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let index = self.desk.childWaiters.firstIndex(where: { $0.id == id }) else { return }
+                let waiter = self.desk.childWaiters.remove(at: index)
+                var result = IPCResult(matched: false)
+                result.events = []
+                waiter.completion(IPCResponse(result: result))
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        desk.childWaiters.append(WorkerDesk.ChildWaiter(id: id, lead: lead, timer: timer, completion: completion))
+    }
+
+    // MARK: - Tasks
+
+    private func saveTask(_ taskID: String) {
+        guard let task = desk.tasks[taskID] else { return }
+        if case .failure(let error) = TaskBoard.save(TaskBoard.render(task), to: URL(fileURLWithPath: task.file)) {
+            Log.error(error.message, category: "tasks")
+        }
+        refreshTaskViews()
+    }
+
+    private func logToTask(_ taskID: String, from: String, to: String, kind: String, text: String) {
+        desk.tasks[taskID]?.log.append(TaskBoard.Entry(at: Date(), from: from, to: to, kind: kind, text: AgentMail.clean(text)))
+        saveTask(taskID)
+    }
+
+    private func workerTag(_ worker: TaskBoard.Worker) -> (status: String, tone: TaskTone) {
+        if let paneID = worker.paneID, let pane = pane(paneID),
+           pane.terminalViewController?.isProcessRunning == true, pane.agentState == .ready {
+            return ("needs you", .attention)
+        }
+        let status = worker.status
+        let tone: TaskTone
+        if status == "working" || status == "starting" {
+            tone = .active
+        } else if status == "waiting on lead" || status == "reported" {
+            tone = .waiting
+        } else if status.hasPrefix("accepted") || status == "exited 0" {
+            tone = .good
+        } else if status.hasPrefix("exited") || status == "ended" {
+            tone = .bad
+        } else {
+            tone = .quiet
+        }
+        return (status, tone)
+    }
+
+    /// Puts each task's state on its panes' headers and its lead's tab, and
+    /// tells the Agents panel.
+    func refreshTaskViews() {
+        guard let host else { return }
+        for tab in host.automationTabs {
+            var summary: TabTaskSummary?
+            for pane in tab.panes {
+                var tag: PaneTaskTag?
+                for task in desk.tasks.values {
+                    if let index = task.workerIndex(pane: pane.id) {
+                        let worker = task.workers[index]
+                        let badge = workerTag(worker)
+                        tag = PaneTaskTag(title: worker.id, role: worker.role, status: badge.status, tone: badge.tone)
+                    } else if task.leadPane == pane.id, !task.done {
+                        let waiting = task.workers.filter { $0.status == "waiting on lead" || $0.status == "reported" }.count
+                        let open = task.workers.filter { $0.paneID.map { self.pane($0) != nil } ?? false }.count
+                        tag = PaneTaskTag(
+                            title: task.id,
+                            role: task.title.isEmpty ? "lead" : "lead · \(task.title)",
+                            status: waiting > 0 ? "\(waiting) waiting on lead" : open == 1 ? "1 worker" : "\(open) workers",
+                            tone: waiting > 0 ? .waiting : .quiet
+                        )
+                        summary = TabTaskSummary(id: task.id, title: task.title, workers: task.workers.map { worker in
+                            let badge = workerTag(worker)
+                            return TabTaskSummary.Worker(
+                                id: worker.id, role: worker.role, status: badge.status, tone: badge.tone, paneID: worker.paneID
+                            )
+                        })
+                    }
+                }
+                pane.taskTag = tag
+            }
+            tab.task = summary
+        }
+        NotificationCenter.default.post(name: .workerDeskChanged, object: nil)
+    }
+
+    private func taskResult(_ task: TaskBoard.Task) -> IPCResult {
+        var result = IPCResult()
+        result.task = task.id
+        result.title = task.title
+        result.file = task.file
+        result.done = task.done
+        result.lead = task.leadPane.uuidString.lowercased()
+        result.workers = task.workers.map { worker in
+            var row = IPCTaskWorker(
+                id: worker.id, role: worker.role, part: worker.part, status: worker.status,
+                paneID: worker.paneID?.uuidString.lowercased() ?? ""
+            )
+            if !worker.doneWhen.isEmpty { row.doneWhen = worker.doneWhen }
+            if let paneID = worker.paneID, let pane = pane(paneID) {
+                row.agentStatus = pane.agentState.rawValue
+                row.running = pane.terminalViewController?.isProcessRunning ?? false
+            }
+            return row
+        }
+        return result
+    }
+
+    /// Why a worker's pane shouldn't close yet, or nil.
+    private func closeBlocker(_ worker: TaskBoard.Worker) -> String? {
+        guard let paneID = worker.paneID, let pane = pane(paneID),
+              pane.terminalViewController?.isProcessRunning == true else { return nil }
+        if pane.agentState == .working { return "still working" }
+        if worker.status == "waiting on lead" { return "waiting for an answer to its question" }
+        return nil
+    }
+
+    /// Closes a worker's pane, unless it's alone in its tab.
+    private func closeWorkerPane(_ id: UUID) {
+        guard let context = automationPane(id: id), context.tab.panes.count > 1 else { return }
+        context.controller.closePane(id: id)
+    }
+
+    func handleTask(
+        _ command: TaskCommand, callerPID: pid_t, completion: @escaping @Sendable (IPCResponse) -> Void
+    ) {
+        func fail(_ message: String) { completion(IPCResponse(ok: false, error: message)) }
+        let invalid = { fail("Invalid arguments for command: \(command.action.rawValue)") }
+        let caller = callerPane(callerPID)
+        let text = command.text
+        let isBlank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let taskID = command.task ?? ""
+        let callerTask = caller.flatMap { desk.task(ofWorker: $0) }
+        // Other workers can't steer a task's workers; its lead and the person can.
+        func mayManage(_ task: TaskBoard.Task) -> Bool {
+            caller == task.leadPane || callerTask == nil
+        }
+        func who(_ task: TaskBoard.Task) -> String {
+            caller == task.leadPane ? "lead" : "you"
+        }
+
+        switch command.action {
+        case .new:
+            guard !isBlank else { return invalid() }
+            guard let caller, let lead = pane(caller) else {
+                return fail("task new must run inside a Cortland pane; that pane becomes the task's lead")
+            }
+            if callerTask != nil { return fail("A worker can't start a task of its own") }
+            let cwd = lead.resolvedWorkingDirectory() ?? FileManager.default.homeDirectoryForCurrentUser.path
+            let directory = TaskBoard.tasksDirectory(repositoryRoot: GitService().repositoryRoot(from: cwd), directory: cwd)
+            let title = String((command.name ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80))
+            var lastError: String?
+            for _ in 0..<5 {
+                guard let id = TaskBoard.newID(taken: { id in
+                    self.desk.tasks[id] != nil
+                        || FileManager.default.fileExists(atPath: directory.appendingPathComponent(id + ".md").path)
+                }) else { break }
+                let file = directory.appendingPathComponent(id + ".md")
+                let task = TaskBoard.Task(id: id, title: title, request: text, leadPane: caller, file: file.path, created: Date())
+                switch TaskBoard.createNew(at: file, contents: TaskBoard.render(task)) {
+                case .success:
+                    desk.tasks[id] = task
+                    refreshTaskViews()
+                    var result = IPCResult()
+                    result.task = id
+                    result.file = file.path
+                    return completion(IPCResponse(result: result))
+                case .failure(let error):
+                    lastError = error.message
+                }
+            }
+            return fail(lastError ?? "Couldn't choose a task id")
+
+        case .spawn:
+            guard var task = desk.tasks[taskID] else { return fail("No task \(taskID)") }
+            if task.done { return fail("Task \(task.id) is done") }
+            guard caller == task.leadPane else { return fail("Only the task's lead can start its workers") }
+            guard var argv = command.command else { return invalid() }
+            let part = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let doneWhen = (command.doneWhen ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if part.count > 8000 || doneWhen.count > 4000 {
+                return fail("Keep the part under 8000 characters and done-when under 4000; put longer detail in the task file with task note")
+            }
+            let role = String((command.role ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(40))
+            var worker = TaskBoard.Worker(
+                id: "\(task.id).\(task.nextWorker)", paneID: nil, role: role, part: part, doneWhen: doneWhen,
+                command: argv.joined(separator: " "), status: "starting"
+            )
+            // An agent starts with Cortland's brief as its prompt: who it is,
+            // the request verbatim, its part, and how to ask and report.
+            let program = URL(fileURLWithPath: argv[0]).lastPathComponent
+            if command.brief ?? WorkerDesk.briefedAgents.contains(program) {
+                if part.isEmpty {
+                    return fail("An agent worker needs its part (--part); Cortland writes its prompt from it")
+                }
+                argv.append(TaskBoard.brief(task: task, worker: worker))
+            }
+            if worker.part.isEmpty { worker.part = worker.command }
+            var name = command.name
+            if name == nil, !role.isEmpty, case .success(let normalized) = PaneNames.normalized(role), !normalized.isEmpty,
+               PaneNames.holder(of: normalized, in: paneDirectory()) == nil {
+                name = normalized
+            }
+            task.nextWorker += 1
+            task.workers.append(worker)
+            desk.tasks[taskID] = task
+            saveTask(taskID)
+            let workerID = worker.id
+            let lead = task.leadPane
+            handlePaneSplit(
+                paneID: lead, direction: command.direction, cwd: command.cwd, command: argv, focus: false,
+                worktree: command.worktree, name: name, report: true, callerPID: callerPID,
+                onCreated: { [weak self] pane in
+                    guard let self, let index = self.desk.tasks[taskID]?.workerIndex(id: workerID) else { return }
+                    self.desk.tasks[taskID]?.workers[index].paneID = pane.id
+                    self.desk.tasks[taskID]?.workers[index].status = "working"
+                    self.saveTask(taskID)
+                },
+                completion: { [weak self] response in
+                    if !response.ok {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.desk.tasks[taskID]?.workers.removeAll { $0.id == workerID }
+                            self.saveTask(taskID)
+                        }
+                    }
+                    completion(response)
+                }
+            )
+
+        case .ask, .report:
+            guard let caller, let (id, index) = desk.task(ofWorker: caller), var task = desk.tasks[id] else {
+                return fail("ask and report work only from a task's worker pane")
+            }
+            guard !isBlank else { return invalid() }
+            let asking = command.action == .ask
+            let kind = asking ? "question" : "report"
+            task.workers[index].status = asking ? "waiting on lead" : "reported"
+            desk.tasks[id] = task
+            let label = task.workers[index].label
+            let delivered = acceptsMessages(pane: task.leadPane)
+            if delivered {
+                deliver(AgentMail.wrap(from: label, text, attributes: [("task", id), ("kind", kind)]), to: task.leadPane)
+            }
+            logToTask(id, from: label, to: "lead", kind: kind, text: text)
+            workerEvent(caller, type: kind)
+            var result = IPCResult()
+            result.task = id
+            result.delivered = delivered
+            completion(IPCResponse(result: result))
+
+        case .note:
+            let id = desk.tasks[taskID] != nil ? taskID : callerTask?.id
+            guard let id, let task = desk.tasks[id] else {
+                return fail(taskID.isEmpty ? "Name the task" : "No task \(taskID)")
+            }
+            guard !isBlank else { return invalid() }
+            let from = callerTask.flatMap { desk.tasks[$0.id]?.workers[$0.index].label } ?? who(task)
+            logToTask(id, from: from, to: "", kind: "note", text: text)
+            var result = IPCResult()
+            result.task = id
+            completion(IPCResponse(result: result))
+
+        case .status:
+            var id = desk.tasks[taskID] != nil ? taskID : callerTask?.id
+            if id == nil, taskID.isEmpty, let caller {
+                // The lead's only open task.
+                let leading = desk.tasks.values.filter { $0.leadPane == caller && !$0.done }
+                if leading.count > 1 { return fail("This pane leads several tasks; name one") }
+                id = leading.first?.id
+            }
+            guard let id, let task = desk.tasks[id] else {
+                return fail(taskID.isEmpty ? "Name the task" : "No task \(taskID)")
+            }
+            completion(IPCResponse(result: taskResult(task)))
+
+        case .accept, .close:
+            guard let ref = command.paneID, case .success(let workerPane) = resolvePane(ref),
+                  let (id, index) = desk.task(ofWorker: workerPane), var task = desk.tasks[id] else {
+                return fail("That pane isn't a task's worker")
+            }
+            guard mayManage(task) else { return fail("Only the task's lead, or you, can do that") }
+            if command.action == .accept {
+                task.workers[index].status = "accepted"
+                desk.tasks[id] = task
+                logToTask(id, from: who(task), to: task.workers[index].label, kind: "accepted",
+                          text: text.isEmpty ? "Accepted." : text)
+                return completion(IPCResponse(result: taskResult(desk.tasks[id] ?? task)))
+            }
+            if !command.force, let why = closeBlocker(task.workers[index]) {
+                return fail("\(task.workers[index].id) is \(why); pass --force to close it anyway")
+            }
+            closeWorkerPane(workerPane)
+            completion(IPCResponse())
+
+        case .done:
+            guard var task = desk.tasks[taskID] else { return fail("No task \(taskID)") }
+            guard mayManage(task) else { return fail("Only the task's lead, or you, can finish it") }
+            if !command.force {
+                let blockers = task.workers.compactMap { worker in closeBlocker(worker).map { "\(worker.id) is \($0)" } }
+                if !blockers.isEmpty {
+                    return fail("Not done: \(blockers.joined(separator: "; ")). Pass --force to finish anyway.")
+                }
+            }
+            task.summary = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            task.done = true
+            desk.tasks[taskID] = task
+            logToTask(taskID, from: who(task), to: "", kind: "done", text: "Task finished; its workers' panes are closed.")
+            for paneID in task.workers.compactMap(\.paneID) { closeWorkerPane(paneID) }
+            var result = IPCResult()
+            result.task = taskID
+            result.file = task.file
+            completion(IPCResponse(result: result))
+        }
+    }
+}

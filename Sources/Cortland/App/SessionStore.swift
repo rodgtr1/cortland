@@ -5,6 +5,11 @@ nonisolated struct SessionPaneState: Codable, Equatable, Sendable {
     let type: String // "terminal"
     let cwd: String?
     let url: String?
+    /// The pane's id, so its short id ("#482") and anything addressing it by
+    /// id survive a restart. Absent in sessions saved before short ids.
+    var id: String? = nil
+    /// The pane's name, when it has one.
+    var name: String? = nil
 }
 
 nonisolated struct SessionTabState: Codable, Equatable, Sendable {

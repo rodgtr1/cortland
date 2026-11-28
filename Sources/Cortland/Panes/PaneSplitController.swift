@@ -26,6 +26,8 @@ class PaneSplitController: NSViewController {
     // Track which container view wraps each pane
     private var paneContainers: [PaneModel: NSView] = [:]
     private var paneCloseButtons: [PaneModel: PaneCloseButton] = [:]
+    // The "#482 name" header each terminal pane gets in a split tab
+    private var paneHeaders: [PaneModel: PaneHeader] = [:]
     // Track all split views we've created (for delegate management)
     private var allSplitViews: Set<NSSplitView> = []
 
@@ -41,6 +43,18 @@ class PaneSplitController: NSViewController {
     override func loadView() {
         view = NSView()
         setupSplitView()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(paneNameChanged(_:)), name: .paneNameChanged, object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func paneNameChanged(_ notification: Notification) {
+        guard let pane = notification.object as? PaneModel, panes.contains(pane) else { return }
+        updatePaneHeaders()
     }
 
     private func setupSplitView() {
@@ -75,9 +89,23 @@ class PaneSplitController: NSViewController {
         container.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(paneView)
 
+        let headerView = PaneHeaderView()
+        headerView.translatesAutoresizingMaskIntoConstraints = false
+        headerView.isHidden = true
+        container.addSubview(headerView)
+
         paneView.translatesAutoresizingMaskIntoConstraints = false
+        let header = PaneHeader(
+            view: headerView,
+            paneBelowHeader: paneView.topAnchor.constraint(equalTo: headerView.bottomAnchor),
+            paneAtTop: paneView.topAnchor.constraint(equalTo: container.topAnchor)
+        )
         NSLayoutConstraint.activate([
-            paneView.topAnchor.constraint(equalTo: container.topAnchor),
+            headerView.topAnchor.constraint(equalTo: container.topAnchor),
+            headerView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            headerView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            headerView.heightAnchor.constraint(equalToConstant: PaneHeaderView.height),
+            header.paneAtTop,
             paneView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             paneView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             paneView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
@@ -90,8 +118,11 @@ class PaneSplitController: NSViewController {
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(closeButton)
 
+        // Over the terminal's corner normally; in the header when it shows.
+        header.closeAtTop = closeButton.topAnchor.constraint(equalTo: container.topAnchor, constant: 8)
+        header.closeInHeader = closeButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor)
         NSLayoutConstraint.activate([
-            closeButton.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
+            header.closeAtTop!,
             closeButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
             closeButton.widthAnchor.constraint(equalToConstant: 22),
             closeButton.heightAnchor.constraint(equalToConstant: 22)
@@ -108,6 +139,7 @@ class PaneSplitController: NSViewController {
 
         paneContainers[pane] = container
         paneCloseButtons[pane] = closeButton
+        paneHeaders[pane] = header
         updatePaneCloseButtons()
         return container
     }
@@ -122,6 +154,9 @@ class PaneSplitController: NSViewController {
     }
 
     private func updatePaneCloseButtons() {
+        // Every path that adds or removes a pane lands here, and a pane's
+        // header depends on the same thing its close button does.
+        updatePaneHeaders()
         guard panes.count > 1 else {
             paneCloseButtons.values.forEach { $0.isHidden = true }
             return
@@ -138,6 +173,28 @@ class PaneSplitController: NSViewController {
             // `paneContainers[pane] == nil` guard was always false.
             let shouldShow = pane.paneType == .terminal ? terminalCount > 1 : true
             button.isHidden = !shouldShow
+        }
+    }
+
+    /// A split tab gives each terminal pane a header with its short id and
+    /// name, so you can tell agents which pane you mean ("look at #482"). A
+    /// tab with one pane shows its short id on the tab instead.
+    private func updatePaneHeaders() {
+        let allIDs = PaneModel.liveIDs
+        for (pane, header) in paneHeaders {
+            let show = pane.paneType == .terminal && (panes.count > 1 || pane.taskTag != nil)
+            header.view.isHidden = !show
+            header.paneAtTop.isActive = !show
+            header.paneBelowHeader.isActive = show
+            header.closeAtTop?.isActive = !show
+            header.closeInHeader?.isActive = show
+            guard show else { continue }
+            header.view.update(
+                shortID: PaneNames.shortID(pane.id.uuidString, allIDs: allIDs),
+                name: pane.name,
+                fullID: pane.id.uuidString.lowercased(),
+                task: pane.taskTag
+            )
         }
     }
 
@@ -356,6 +413,7 @@ class PaneSplitController: NSViewController {
         // Clean up tracking
         paneContainers.removeValue(forKey: pane)
         paneCloseButtons.removeValue(forKey: pane)
+        paneHeaders.removeValue(forKey: pane)
         panes.remove(at: index)
         delegate?.paneSplitController(self, didClosePane: pane, at: index)
 
@@ -553,6 +611,7 @@ class PaneSplitController: NSViewController {
         allSplitViews.insert(rootSplitView)
         paneContainers.removeAll()
         paneCloseButtons.removeAll()
+        paneHeaders.removeAll()
 
         // Update panes reference
         self.panes = tab.panes
@@ -663,6 +722,96 @@ class ClickableContainerView: NSView, NSGestureRecognizerDelegate {
             view = current.superview
         }
         return true
+    }
+}
+
+/// A pane's header and the constraints that switch between showing it (the
+/// pane below it, the close button inside it) and not.
+private final class PaneHeader {
+    let view: PaneHeaderView
+    let paneBelowHeader: NSLayoutConstraint
+    let paneAtTop: NSLayoutConstraint
+    var closeAtTop: NSLayoutConstraint?
+    var closeInHeader: NSLayoutConstraint?
+
+    init(view: PaneHeaderView, paneBelowHeader: NSLayoutConstraint, paneAtTop: NSLayoutConstraint) {
+        self.view = view
+        self.paneBelowHeader = paneBelowHeader
+        self.paneAtTop = paneAtTop
+    }
+}
+
+/// "#482  reviewer" above a pane in a split tab, and a task pane's id, role,
+/// and status ("#482  tk3f9.2  reviewer   working"). Hover shows the full id;
+/// a click focuses the pane, as anywhere in it.
+final class PaneHeaderView: NSView {
+    static let height: CGFloat = 24
+
+    private let label = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(labelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = Theme.shared.palette.mantle.cgColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.lineBreakMode = .byTruncatingTail
+        label.cell?.truncatesLastVisibleLine = true
+        addSubview(label)
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.font = NSFont.systemFont(ofSize: 11)
+        statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addSubview(statusLabel)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: statusLabel.leadingAnchor, constant: -8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -38),
+            statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(shortID: String, name: String?, fullID: String, task: PaneTaskTag? = nil) {
+        let text = NSMutableAttributedString(string: "#\(shortID)", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: AppTheme.mutedText
+        ])
+        if let title = task?.title ?? name, !title.isEmpty {
+            text.append(NSAttributedString(string: "  \(title)", attributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: AppTheme.primaryText
+            ]))
+        }
+        if let role = task?.role, !role.isEmpty {
+            text.append(NSAttributedString(string: "  \(role)", attributes: [
+                .font: NSFont.systemFont(ofSize: 11),
+                .foregroundColor: AppTheme.mutedText
+            ]))
+        }
+        label.attributedStringValue = text
+        statusLabel.stringValue = task?.status ?? ""
+        statusLabel.textColor = task.map { Self.color(for: $0.tone) } ?? AppTheme.mutedText
+        toolTip = "Pane id \(fullID)"
+        layer?.backgroundColor = Theme.shared.palette.mantle.cgColor
+    }
+}
+
+extension PaneHeaderView {
+    /// Working is yellow, waiting on the lead or reported is blue, accepted or
+    /// exited 0 is green, and a failure or a worker that needs you is red.
+    static func color(for tone: TaskTone) -> NSColor {
+        let theme = Theme.shared.current
+        switch tone {
+        case .quiet: return AppTheme.mutedText
+        case .active: return theme.yellow
+        case .waiting: return theme.blue
+        case .good: return theme.green
+        case .bad, .attention: return theme.red
+        }
     }
 }
 

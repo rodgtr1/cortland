@@ -4,6 +4,7 @@ import Foundation
 nonisolated enum SessionAgent: String, Codable, Sendable {
     case claude
     case codex
+    case agy
 }
 
 /// One past agent session, unified across Claude Code and Codex CLI logs.
@@ -72,6 +73,7 @@ nonisolated struct SessionRecord: Codable, Sendable, Equatable {
         switch agent {
         case .claude: return ["claude", "--resume", resumeID]
         case .codex: return ["codex", "resume", resumeID]
+        case .agy: return ["agy", "--conversation", resumeID]
         }
     }
 }

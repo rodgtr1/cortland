@@ -107,11 +107,12 @@ nonisolated enum SessionLaunchLedger {
         return entry
     }
 
-    /// "claude"/"codex" from argv[0]'s basename, else nil.
+    /// "claude"/"codex"/"agy" from argv[0]'s basename, else nil.
     static func agentName(for command: [String]) -> String? {
         guard let first = command.first, !first.isEmpty else { return nil }
         let base = (first as NSString).lastPathComponent
-        return (base == "claude" || base == "codex") ? base : nil
+        if base == "antigravity" { return "agy" }
+        return (base == "claude" || base == "codex" || base == "agy") ? base : nil
     }
 
     // MARK: - Reading
@@ -251,7 +252,12 @@ nonisolated enum SessionLaunchLedger {
     /// Rebuild the ready-to-run resume command with the `cd` prefix, matching
     /// `SessionLogScanner.makeRecord`'s format exactly.
     private static func resumeCommand(agent: SessionAgent, resumeID: String, cwd: String) -> String {
-        let verb = agent == .claude ? "claude --resume" : "codex resume"
+        let verb: String
+        switch agent {
+        case .claude: verb = "claude --resume"
+        case .codex: verb = "codex resume"
+        case .agy: verb = "agy --conversation"
+        }
         return cwd.isEmpty ? "\(verb) \(resumeID)" : "cd \(cwd) && \(verb) \(resumeID)"
     }
 }

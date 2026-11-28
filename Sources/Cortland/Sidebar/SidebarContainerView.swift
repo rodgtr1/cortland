@@ -7,6 +7,8 @@ protocol SidebarContainerDelegate: AnyObject {
     func sidebarContainer(_ container: SidebarContainerView, didRequestOpenFile filePath: String, atLine line: Int, highlighting searchTerm: String?)
     func sidebarContainerTabs(_ container: SidebarContainerView) -> [TabModel]
     func sidebarContainer(_ container: SidebarContainerView, didRequestSwitchToTab index: Int)
+    /// Switch to the tab holding `paneID` and focus that pane.
+    func sidebarContainer(_ container: SidebarContainerView, didRequestFocusPane paneID: UUID)
     /// Show `paneID`'s current turn in `repositoryPath`'s changes pane,
     /// scrolled to `focusedFilePath` when there is one.
     func sidebarContainer(
@@ -24,8 +26,15 @@ protocol SidebarContainerDelegate: AnyObject {
     func sidebarContainer(_ container: SidebarContainerView, didRequestCreateWorktree branch: String, agent: WorktreeAgent)
     /// Remove the worktree registered for `branch`; `force` overrides the guard.
     func sidebarContainer(_ container: SidebarContainerView, didRequestRemoveWorktree branch: String, force: Bool)
-    /// Merge `branch`'s worktree into the repository's primary checkout.
-    func sidebarContainer(_ container: SidebarContainerView, didRequestMergeWorktree branch: String)
+    /// Merge `branch`'s worktree into the repository's primary checkout, first
+    /// staging all and committing in `worktreePath` when `commitMessage` is set.
+    func sidebarContainer(
+        _ container: SidebarContainerView,
+        didRequestMergeWorktree branch: String,
+        worktreePath: String,
+        commitMessage: String?,
+        completion: @escaping @MainActor (WorktreeMergeOutcome) -> Void
+    )
     /// A worktree row was selected: point the git panel (only) at that checkout.
     func sidebarContainer(_ container: SidebarContainerView, didSelectWorktreeForGitPanel path: String)
 }
@@ -68,6 +77,7 @@ class SidebarContainerView: NSView {
     /// reverts to tracking the active tab, as before.
     private var gitPanelOverridePath: String?
     private var showHiddenFiles: Bool = false
+    private var commitMessageConfig: CommitMessageConfig = CommitMessageConfig()
 
     private let headerHeight: CGFloat = 32
     private var headerView: NSView!
@@ -93,7 +103,9 @@ class SidebarContainerView: NSView {
         // file tree agrees with the user's preference even before
         // applyRuntimeConfig (the only caller of setShowHiddenFiles) runs — it
         // isn't invoked at startup.
-        showHiddenFiles = Config.load().editor?.showHiddenFiles ?? false
+        let initialConfig = Config.load()
+        showHiddenFiles = initialConfig.editor?.showHiddenFiles ?? false
+        commitMessageConfig = initialConfig.commitMessage ?? CommitMessageConfig()
 
         setupHeader()
         setupContent()
@@ -177,6 +189,7 @@ class SidebarContainerView: NSView {
         case .git:
             let gitPanelVC = GitPanelViewController()
             gitPanelVC.delegate = self
+            gitPanelVC.applyCommitMessageConfig(commitMessageConfig)
             // A pending worktree-selection override wins over the active tab's
             // path so a panel created after the selection opens on that checkout.
             if let path = gitPanelOverridePath ?? currentPath { gitPanelVC.setRepositoryPath(path) }
@@ -189,6 +202,7 @@ class SidebarContainerView: NSView {
         case .worktrees:
             let worktreesVC = WorktreesPanelViewController()
             worktreesVC.delegate = self
+            worktreesVC.applyCommitMessageConfig(commitMessageConfig)
             return worktreesVC
         case .agents:
             let agentDashboardVC = AgentDashboardViewController()
@@ -407,6 +421,16 @@ class SidebarContainerView: NSView {
         }
     }
 
+    func setCommitMessageConfig(_ config: CommitMessageConfig) {
+        // Track it so a lazily-created Git panel reflects live config changes
+        // even when updated before the panel is first opened.
+        commitMessageConfig = config
+        if let gitPanelVC = panelControllers[.git] as? GitPanelViewController {
+            gitPanelVC.applyCommitMessageConfig(config)
+        }
+        (panelControllers[.worktrees] as? WorktreesPanelViewController)?.applyCommitMessageConfig(config)
+    }
+
     func refreshFileTree() {
         if let fileTreeVC = panelControllers[.files] as? FileTreeViewController {
             fileTreeVC.refresh()
@@ -450,6 +474,10 @@ extension SidebarContainerView: AgentDashboardDelegate {
         delegate?.sidebarContainer(self, didRequestSwitchToTab: index)
     }
 
+    func agentDashboard(_ dashboard: AgentDashboardViewController, didSelectPane paneID: UUID) {
+        delegate?.sidebarContainer(self, didRequestFocusPane: paneID)
+    }
+
     func agentDashboard(
         _ dashboard: AgentDashboardViewController,
         didRequestTurnChangesIn repositoryPath: String,
@@ -487,8 +515,17 @@ extension SidebarContainerView: WorktreesPanelDelegate {
         delegate?.sidebarContainer(self, didRequestRemoveWorktree: branch, force: force)
     }
 
-    func worktreesPanel(_ panel: WorktreesPanelViewController, didRequestMergeBranch branch: String) {
-        delegate?.sidebarContainer(self, didRequestMergeWorktree: branch)
+    func worktreesPanel(
+        _ panel: WorktreesPanelViewController,
+        didRequestMergeBranch branch: String,
+        worktreePath: String,
+        commitMessage: String?,
+        completion: @escaping @MainActor (WorktreeMergeOutcome) -> Void
+    ) {
+        delegate?.sidebarContainer(
+            self, didRequestMergeWorktree: branch, worktreePath: worktreePath,
+            commitMessage: commitMessage, completion: completion
+        )
     }
 
     func worktreesPanel(_ panel: WorktreesPanelViewController, didSelectWorktree path: String) {

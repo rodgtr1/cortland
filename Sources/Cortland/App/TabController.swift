@@ -329,7 +329,9 @@ final class TabController: NSObject {
                     return SessionPaneState(
                         type: "terminal",
                         cwd: pane.resolvedWorkingDirectory(),
-                        url: nil
+                        url: nil,
+                        id: pane.id.uuidString.lowercased(),
+                        name: pane.name
                     )
                 case .editor, .uncommittedChanges:
                     // Transient views; don't recreate them on relaunch.
@@ -438,7 +440,8 @@ final class TabController: NSObject {
         tab.customTitle = state.customTitle
 
         for paneState in state.panes.prefix(Limits.maxPanesPerTab) {
-            let pane = PaneModel()
+            let pane = PaneModel(id: paneState.id.flatMap(UUID.init(uuidString:)))
+            pane.name = restoredPaneName(paneState.name, among: tab.panes)
             // Only trust a restored cwd that still exists and is a directory;
             // otherwise fall back to the default start directory.
             pane.createTerminalViewController(config: config, initialDirectory: Self.validatedRestoredDirectory(paneState.cwd))
@@ -448,6 +451,15 @@ final class TabController: NSObject {
         tab.updateTitleFromActivePane()
 
         installTab(tab)
+    }
+
+    /// A saved name is restored only if it still passes the naming rules and
+    /// no pane restored before it in this window took it; otherwise the pane
+    /// comes back unnamed.
+    private func restoredPaneName(_ saved: String?, among tabPanes: [PaneModel]) -> String? {
+        guard let saved, case .success(let name) = PaneNames.normalized(saved), !name.isEmpty else { return nil }
+        let others = (tabs.flatMap(\.panes) + tabPanes).compactMap(\.name)
+        return others.contains { $0.caseInsensitiveCompare(name) == .orderedSame } ? nil : name
     }
 
     /// A restored cwd is only trusted when it still exists and is a directory;

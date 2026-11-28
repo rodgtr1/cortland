@@ -76,7 +76,8 @@ public enum ContextWindow {
     /// Claude ids (`claude-...`) default to the 1M window, since every model
     /// from the 4.6 generation on runs it, including ids this code has never
     /// seen. The exceptions in `standardWindowPrefixes` (Haiku 4.5 and older
-    /// Claude models) default to 200k, as do non-Claude models. A 200k default
+    /// Claude models) default to 200k, as do most non-Claude models; Gemini
+    /// ids default to 1M. A 200k default
     /// still promotes to 1M when the id mentions `1m` or occupancy has already
     /// passed 200k, since the session must then be running the extended window.
     public static func tokens(forModel model: String?, occupancy: Int) -> Int {
@@ -85,6 +86,8 @@ public enum ContextWindow {
            !standardWindowPrefixes.contains(where: { id.hasPrefix($0) }) {
             return extended
         }
+        // Gemini models run a 1M window (Gemini 4 Neon's model card says so).
+        if id.hasPrefix("gemini-") { return extended }
         if id.contains("1m") { return extended }
         return occupancy > standard ? extended : standard
     }

@@ -52,6 +52,8 @@ protocol PaletteCommandHost: AnyObject {
     func openConfigFile()
     /// Hands the active tab's agent off to a fresh session of the same CLI.
     func continueActiveTabInFreshSession()
+    /// Asks for a name for the active tab's focused terminal pane.
+    func renameActivePane()
 
     // Extras
     /// Whether the optional arcade module is enabled in config ([arcade]
@@ -161,6 +163,12 @@ final class PaletteCommandRegistry {
         actions.append(
             PaletteAction(title: "Continue in Fresh Session", subtitle: "Hand off to a new agent session", symbolName: "arrow.uturn.forward.circle") { [weak self] in
                 self?.host?.continueActiveTabInFreshSession()
+            }
+        )
+
+        actions.append(
+            PaletteAction(title: "Rename Pane", subtitle: "Name the focused pane for cortland-ctl and agents", symbolName: "character.cursor.ibeam") { [weak self] in
+                self?.host?.renameActivePane()
             }
         )
 

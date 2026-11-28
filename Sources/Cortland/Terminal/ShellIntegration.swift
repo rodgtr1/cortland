@@ -62,7 +62,7 @@ enum ShellIntegration {
     /// Writes (or refreshes) the worker shims, marked executable.
     static func installShims(at directory: URL = shimDirectoryURL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for (name, contents) in [("claude", claudeShim), ("codex", codexShim)] {
+        for (name, contents) in [("claude", claudeShim), ("codex", codexShim), ("agy", agyShim)] {
             let url = directory.appendingPathComponent(name)
             try contents.write(to: url, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
@@ -230,6 +230,24 @@ codex() {
         *) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
     esac
 }
+
+# agy's out-of-the-box mode is its own Auto (an AI reviewer), so ask has to
+# choose Default explicitly; it has no --mode value, only the setting.
+agy() {
+    local arg mode
+    for arg in "$@"; do
+        case "$arg" in
+            --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) command agy "$@"; return ;;
+        esac
+    done
+    mode="$(__cortland_approval_mode)"
+    case "$mode" in
+        auto) command agy --mode accept-edits "$@" ;;
+        review) command agy --mode auto "$@" ;;
+        bypass) command agy --dangerously-skip-permissions "$@" ;;
+        *) command agy --settings '{"agentMode":""}' "$@" ;;
+    esac
+}
 """#
 
     static let bashScript = #"""
@@ -328,6 +346,24 @@ codex() {
         *) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
     esac
 }
+
+# agy's out-of-the-box mode is its own Auto (an AI reviewer), so ask has to
+# choose Default explicitly; it has no --mode value, only the setting.
+agy() {
+    local arg mode
+    for arg in "$@"; do
+        case "$arg" in
+            --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) command agy "$@"; return ;;
+        esac
+    done
+    mode="$(__cortland_approval_mode)"
+    case "$mode" in
+        auto) command agy --mode accept-edits "$@" ;;
+        review) command agy --mode auto "$@" ;;
+        bypass) command agy --dangerously-skip-permissions "$@" ;;
+        *) command agy --settings '{"agentMode":""}' "$@" ;;
+    esac
+}
 """#
 
     // MARK: - Worker shim contents
@@ -422,6 +458,32 @@ case "$mode" in
         exec codex --sandbox danger-full-access --ask-for-approval never "$@" ;;
     *) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
         exec codex --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+esac
+"""#
+
+    /// PATH shim for `agy` in Cortland worker panes. Same contract as the
+    /// claude shim; the mode cases mirror the interactive wrapper.
+    static let agyShim = #"""
+#!/bin/sh
+# Cortland worker shim (agy), written and refreshed by Cortland at launch.
+# Worker panes prepend this directory to PATH so `agy` picks up the pane's
+# approval mode even when a wrapper (e.g. `sh -c 'exec agy ...'`) hides it
+# from Cortland's argv injection.
+
+"""# + shimPreamble + #"""
+
+
+for arg in "$@"; do
+    case "$arg" in
+        --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) exec agy "$@" ;;
+    esac
+done
+
+case "$mode" in
+    auto) exec agy --mode accept-edits "$@" ;;
+    review) exec agy --mode auto "$@" ;;
+    bypass) exec agy --dangerously-skip-permissions "$@" ;;
+    *) exec agy --settings '{"agentMode":""}' "$@" ;;
 esac
 """#
 }

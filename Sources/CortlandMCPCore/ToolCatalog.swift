@@ -47,7 +47,7 @@ func object(_ properties: [String: Any], required: [String] = []) -> [String: An
     return schema
 }
 
-nonisolated(unsafe) let paneIDProperty: [String: Any] = ["type": "string", "description": "Opaque pane ID from pane_list / pane_current / pane_split."]
+nonisolated(unsafe) let paneIDProperty: [String: Any] = ["type": "string", "description": "The pane: its ID from pane_list / pane_current / pane_split, its short id (\"482\" or \"#482\", shown on the tab or the pane's header), its name, or the title of a tab with one pane."]
 
 /// Builds the tool catalog. `ipc` is only used by streaming tools' `execute`
 /// (wait_event); every other tool's `buildRequest`/`render`/`inputSchema` is
@@ -106,7 +106,8 @@ public func makeTools(ipc: CortlandIPCClient) -> [Tool] {
             "cwd": ["type": "string", "description": "Absolute directory for the new pane."],
             "command": ["type": "array", "items": ["type": "string"], "description": "argv to launch in the new pane (e.g. [\"claude\", \"-p\", \"review tests\"])."],
             "focus": ["type": "boolean", "description": "Whether to focus the new pane. Defaults to true."],
-            "worktree": ["type": "string", "description": "Branch name. Creates (or reuses) a git worktree for it from the source pane's repo and opens the new pane there — safe fan-out for parallel agents. Overrides cwd."]
+            "worktree": ["type": "string", "description": "Branch name. Creates (or reuses) a git worktree for it from the source pane's repo and opens the new pane there — safe fan-out for parallel agents. Overrides cwd."],
+            "name": ["type": "string", "description": "A name for the new pane (unique, at most 64 characters), usable in place of its ID afterwards."]
         ], required: ["pane_id"]),
         buildRequest: { args in
             var request: [String: Any] = [
@@ -118,6 +119,7 @@ public func makeTools(ipc: CortlandIPCClient) -> [Tool] {
             if let cwd = args["cwd"] as? String { request["cwd"] = cwd }
             if let command = args["command"] as? [String], !command.isEmpty { request["command"] = command }
             if let worktree = args["worktree"] as? String { request["worktree"] = worktree }
+            if let name = args["name"] as? String { request["name"] = name }
             return request
         },
         render: { result in prettyJSON(result?["pane"] ?? [:]) }

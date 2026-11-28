@@ -53,12 +53,21 @@ nonisolated enum SessionTranscript {
         // Decode lossily (invalid UTF-8 -> U+FFFD), matching the scanner's read.
         let contents = String(decoding: data, as: UTF8.self)
         var turns: [Turn] = []
+        var agySteps = Set<Int>()
         for raw in contents.split(separator: "\n", omittingEmptySubsequences: false) {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { continue }
             guard let lineData = trimmed.data(using: .utf8),
                   let object = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
             else { continue }
+            if AgySessionLog.isStep(object) {
+                guard AgySessionLog.firstSighting(object, seen: &agySteps) else { continue }
+                let text = AgySessionLog.stepText(object)
+                addProse(text.user, role: .user, into: &turns)
+                addProse(text.assistant, role: .assistant, into: &turns)
+                for tool in text.tools { addTool(tool, into: &turns) }
+                continue
+            }
             appendTurns(from: object, into: &turns)
         }
         return turns

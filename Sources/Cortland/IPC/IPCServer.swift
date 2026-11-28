@@ -34,6 +34,10 @@ nonisolated struct IPCCommand: Codable, Sendable {
     let backlog: Bool?
     /// JSON-encoded `TranscriptUsage` blob for a `report_telemetry` call.
     let telemetry: String?
+    /// `report_telemetry` / `reset_telemetry`: the transcript the helper read
+    /// and whose it is (`claude`, `codex`), naming the pane's agent session.
+    let logPath: String?
+    let agent: String?
     /// Wire-protocol version declared by an `agent_status` report. Absent from
     /// pre-handshake helpers, which is exactly what makes them detectable —
     /// see `AgentStatusReport.legacyProtocolVersion`.
@@ -42,12 +46,25 @@ nonisolated struct IPCCommand: Codable, Sendable {
     let url: String?
     /// Extension id for `extension_update`.
     let id: String?
+    /// A pane's new name for `pane_rename`, or the new pane's for `pane_split`.
+    let name: String?
+    /// `pane_split`: the new pane reports to the pane the request came from.
+    let report: Bool?
+    /// A task id for the `task_*` verbs.
+    let task: String?
+    /// `task_spawn`: the worker's role, "done when", and whether to brief it.
+    let role: String?
+    let doneWhen: String?
+    let brief: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id
+        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief
+        case doneWhen = "done_when"
         case paneID = "pane_id"
         case timeoutMS = "timeout_ms"
         case protocolVersion = "protocol_version"
+        case logPath = "log_path"
+        case agent
     }
 }
 
@@ -59,10 +76,28 @@ nonisolated struct IPCPaneInfo: Codable, Sendable {
     let focused: Bool
     let agentStatus: String
     let processID: Int32?
+    /// What people call the pane, without the "#" ("482"). Always set by the
+    /// server; optional only so older callers of this initializer compile.
+    var shortID: String? = nil
+    /// The pane's name; omitted when unnamed.
+    var name: String? = nil
+    /// The owning tab's title; omitted when empty.
+    var tab: String? = nil
+    /// The pane this one reports to (started with `report`); omitted otherwise.
+    var parent: String? = nil
+    /// For a task's worker: its task, worker id, role, and status.
+    var task: String? = nil
+    var worker: String? = nil
+    var role: String? = nil
+    var taskStatus: String? = nil
+    /// For the lead of an open task: that task's id.
+    var leads: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case type, cwd, focused
+        case type, cwd, focused, name, tab, parent, task, worker, role, leads
         case paneID = "pane_id"
+        case shortID = "short_id"
+        case taskStatus = "task_status"
         case tabID = "tab_id"
         case agentStatus = "agent_status"
         case processID = "process_id"
@@ -115,9 +150,11 @@ nonisolated struct IPCAgentInfo: Codable, Sendable {
     let costUSD: Double?
     /// Branch name when the pane sits in a linked git worktree; nil otherwise.
     let worktree: String?
+    /// The pane's name; omitted when unnamed.
+    var name: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case tab, agent, state, worktree
+        case tab, agent, state, worktree, name
         case paneID = "pane_id"
         case tabID = "tab_id"
         case sinceS = "since_s"
@@ -144,6 +181,18 @@ nonisolated struct IPCResult: Codable, Sendable {
     let installation: ExtensionInstallResult?
     /// The outcome of `extension_update`.
     let update: ExtensionUpdateResult?
+    /// `wait_children`: what the lead's workers did.
+    var events: [IPCWorkerEvent]? = nil
+    /// `pane_message`: how the sender was named in the envelope.
+    var from: String? = nil
+    /// The `task_*` replies (Linux protocol §13.3).
+    var task: String? = nil
+    var file: String? = nil
+    var delivered: Bool? = nil
+    var title: String? = nil
+    var done: Bool? = nil
+    var lead: String? = nil
+    var workers: [IPCTaskWorker]? = nil
 
     init(
         panes: [IPCPaneInfo]? = nil,
@@ -174,6 +223,47 @@ nonisolated struct IPCResult: Codable, Sendable {
     }
 }
 
+/// One thing a lead's worker did, for `wait_children`: it exited, sent its
+/// lead a message, asked or reported, or its agent finished a turn or
+/// stopped for input.
+nonisolated struct IPCWorkerEvent: Codable, Sendable, Equatable {
+    /// exit, message, question, report, agent_state
+    let type: String
+    let paneID: String
+    /// How the worker is named in envelopes.
+    let name: String
+    let at: String
+    var exitCode: Int? = nil
+    var state: String? = nil
+    var task: String? = nil
+    var worker: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case type, name, at, state, task, worker
+        case paneID = "pane_id"
+        case exitCode = "exit_code"
+    }
+}
+
+/// A task's worker, for `task_status` and `task_accept`.
+nonisolated struct IPCTaskWorker: Codable, Sendable, Equatable {
+    let id: String
+    let role: String
+    let part: String
+    var doneWhen: String? = nil
+    let status: String
+    let paneID: String
+    var agentStatus: String? = nil
+    var running: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, part, status, running
+        case doneWhen = "done_when"
+        case paneID = "pane_id"
+        case agentStatus = "agent_status"
+    }
+}
+
 nonisolated struct IPCResponse: Codable, Sendable {
     let ok: Bool
     let error: String?
@@ -188,6 +278,53 @@ nonisolated struct IPCResponse: Codable, Sendable {
     }
 }
 
+/// The pane a user-facing request names: its id, or something to resolve
+/// against the open panes on the main thread (a short id such as "482" or
+/// "#482", a pane's name, or a single-pane tab's title). Hook reports
+/// (`agent_status`, `report_telemetry`, `reset_telemetry`, `show_diff`) take
+/// ids only.
+nonisolated enum PaneRef: Equatable, Sendable {
+    case id(UUID)
+    case reference(String)
+
+    /// Nil for a missing, empty, or oversized value.
+    init?(_ raw: String?) {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 256 else { return nil }
+        if let uuid = UUID(uuidString: trimmed) {
+            self = .id(uuid)
+        } else {
+            self = .reference(trimmed)
+        }
+    }
+}
+
+/// One of the `task_*` verbs and its fields (Linux protocol §13.3). Which
+/// fields matter depends on the action; the worker desk checks them.
+nonisolated struct TaskCommand: Sendable {
+    enum Action: String, Sendable {
+        case new = "task_new", spawn = "task_spawn", ask = "task_ask", report = "task_report"
+        case note = "task_note", status = "task_status", accept = "task_accept", close = "task_close"
+        case done = "task_done"
+    }
+
+    let action: Action
+    var task: String? = nil
+    var text: String = ""
+    var name: String? = nil
+    var role: String? = nil
+    var doneWhen: String? = nil
+    var brief: Bool? = nil
+    var command: [String]? = nil
+    var direction: SplitDirection = .horizontal
+    var cwd: String? = nil
+    var worktree: String? = nil
+    var force = false
+    /// The worker, for accept and close.
+    var paneID: PaneRef? = nil
+}
+
 nonisolated enum IPCCommandType {
     case ping
     case newTab(cwd: String?)
@@ -199,21 +336,27 @@ nonisolated enum IPCCommandType {
     case agentStatus(paneID: UUID, status: String)
     case paneList
     case agentList
-    case paneCurrent(paneID: UUID?)
-    case paneSplit(paneID: UUID, direction: SplitDirection, cwd: String?, command: [String]?, focus: Bool, worktree: String?)
-    case paneFocus(paneID: UUID)
-    case paneClose(paneID: UUID)
-    case paneSendText(paneID: UUID, text: String)
-    case paneRun(paneID: UUID, text: String)
-    case paneSendKey(paneID: UUID, key: String)
-    case paneRead(paneID: UUID, source: String, lines: Int?, json: Bool, since: String?)
-    case waitAgentStatus(paneID: UUID, status: AgentState, timeoutMS: Int)
-    case waitOutput(paneID: UUID, match: String, timeoutMS: Int)
+    case paneCurrent(paneID: PaneRef?)
+    case paneSplit(paneID: PaneRef, direction: SplitDirection, cwd: String?, command: [String]?, focus: Bool, worktree: String?, name: String?, report: Bool = false)
+    case paneMessage(paneID: PaneRef, text: String)
+    case waitChildren(paneID: PaneRef?, timeoutMS: Int)
+    case task(TaskCommand)
+    case paneRename(paneID: PaneRef, name: String)
+    case paneFocus(paneID: PaneRef)
+    case paneClose(paneID: PaneRef)
+    case paneSendText(paneID: PaneRef, text: String)
+    case paneRun(paneID: PaneRef, text: String)
+    case paneSendKey(paneID: PaneRef, key: String)
+    case paneRead(paneID: PaneRef, source: String, lines: Int?, json: Bool, since: String?)
+    case waitAgentStatus(paneID: PaneRef, status: AgentState, timeoutMS: Int)
+    case waitOutput(paneID: PaneRef, match: String, timeoutMS: Int)
     case worktreeList(cwd: String?)
     case worktreeRemove(branch: String, cwd: String?, force: Bool)
     case worktreePrune(cwd: String?)
-    case reportTelemetry(paneID: UUID, usage: TranscriptUsage)
-    case resetTelemetry(paneID: UUID)
+    /// `logPath` and `agent` are passed through unchecked; the coordinator
+    /// ignores values it can't use, never failing the request over them.
+    case reportTelemetry(paneID: UUID, usage: TranscriptUsage, logPath: String?, agent: String?)
+    case resetTelemetry(paneID: UUID, logPath: String?, agent: String?)
     case extensionValidate(folder: String)
     case extensionInstall(url: String)
     case extensionUpdate(id: String)
@@ -292,12 +435,12 @@ nonisolated enum IPCCommandType {
             return .command(.agentList)
         case "pane_current":
             if let rawPaneID = command.paneID {
-                guard let paneID = UUID(uuidString: rawPaneID) else { return .invalidArguments }
+                guard let paneID = PaneRef(rawPaneID) else { return .invalidArguments }
                 return .command(.paneCurrent(paneID: paneID))
             }
             return .command(.paneCurrent(paneID: nil))
         case "pane_split":
-            guard let paneID = uuid(command.paneID),
+            guard let paneID = PaneRef(command.paneID),
                   let direction = splitDirection(command.direction) else { return .invalidArguments }
             let cwd: String?
             if let requestedCWD = command.cwd {
@@ -322,25 +465,45 @@ nonisolated enum IPCCommandType {
                 cwd: cwd,
                 command: command.command,
                 focus: command.focus ?? true,
-                worktree: worktree
+                worktree: worktree,
+                name: command.name,
+                report: command.report ?? false
             ))
         case "pane_focus":
-            guard let paneID = uuid(command.paneID) else { return .invalidArguments }
+            guard let paneID = PaneRef(command.paneID) else { return .invalidArguments }
             return .command(.paneFocus(paneID: paneID))
         case "pane_close":
-            guard let paneID = uuid(command.paneID) else { return .invalidArguments }
+            guard let paneID = PaneRef(command.paneID) else { return .invalidArguments }
             return .command(.paneClose(paneID: paneID))
+        case "pane_message":
+            guard let paneID = PaneRef(command.paneID), let text = command.text,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  text.count <= 100_000 else { return .invalidArguments }
+            return .command(.paneMessage(paneID: paneID, text: text))
+        case "wait_children":
+            guard let timeout = validTimeout(command.timeoutMS) else { return .invalidArguments }
+            if let raw = command.paneID {
+                guard let paneID = PaneRef(raw) else { return .invalidArguments }
+                return .command(.waitChildren(paneID: paneID, timeoutMS: timeout))
+            }
+            return .command(.waitChildren(paneID: nil, timeoutMS: timeout))
+        case let action where action.hasPrefix("task_"):
+            guard let verb = TaskCommand.Action(rawValue: action) else { return .unknownAction }
+            return parseTask(verb, command).map { .command(.task($0)) } ?? .invalidArguments
+        case "pane_rename":
+            guard let paneID = PaneRef(command.paneID), let name = command.name else { return .invalidArguments }
+            return .command(.paneRename(paneID: paneID, name: name))
         case "pane_send_text":
-            guard let paneID = uuid(command.paneID), let text = command.text, text.count <= 1_000_000 else { return .invalidArguments }
+            guard let paneID = PaneRef(command.paneID), let text = command.text, text.count <= 1_000_000 else { return .invalidArguments }
             return .command(.paneSendText(paneID: paneID, text: text))
         case "pane_run":
-            guard let paneID = uuid(command.paneID), let text = command.text, text.count <= 1_000_000 else { return .invalidArguments }
+            guard let paneID = PaneRef(command.paneID), let text = command.text, text.count <= 1_000_000 else { return .invalidArguments }
             return .command(.paneRun(paneID: paneID, text: text))
         case "pane_send_key":
-            guard let paneID = uuid(command.paneID), let key = command.key, !key.isEmpty else { return .invalidArguments }
+            guard let paneID = PaneRef(command.paneID), let key = command.key, !key.isEmpty else { return .invalidArguments }
             return .command(.paneSendKey(paneID: paneID, key: key))
         case "pane_read":
-            guard let paneID = uuid(command.paneID) else { return .invalidArguments }
+            guard let paneID = PaneRef(command.paneID) else { return .invalidArguments }
             let source = command.source ?? "visible"
             let format = command.format ?? "text"
             guard source == "visible" || source == "recent",
@@ -349,13 +512,13 @@ nonisolated enum IPCCommandType {
                   command.since.map({ $0.count <= 128 }) ?? true else { return .invalidArguments }
             return .command(.paneRead(paneID: paneID, source: source, lines: command.lines, json: format == "json", since: command.since))
         case "wait_agent_status":
-            guard let paneID = uuid(command.paneID),
+            guard let paneID = PaneRef(command.paneID),
                   let rawStatus = command.status,
                   let status = AgentState(rawValue: rawStatus),
                   let timeout = validTimeout(command.timeoutMS) else { return .invalidArguments }
             return .command(.waitAgentStatus(paneID: paneID, status: status, timeoutMS: timeout))
         case "wait_output":
-            guard let paneID = uuid(command.paneID),
+            guard let paneID = PaneRef(command.paneID),
                   let match = command.match, !match.isEmpty, match.count <= 16_384,
                   let timeout = validTimeout(command.timeoutMS) else { return .invalidArguments }
             return .command(.waitOutput(paneID: paneID, match: match, timeoutMS: timeout))
@@ -375,10 +538,10 @@ nonisolated enum IPCCommandType {
                   let json = command.telemetry,
                   let data = json.data(using: .utf8),
                   let usage = try? JSONDecoder().decode(TranscriptUsage.self, from: data) else { return .invalidArguments }
-            return .command(.reportTelemetry(paneID: paneID, usage: usage))
+            return .command(.reportTelemetry(paneID: paneID, usage: usage, logPath: command.logPath, agent: command.agent))
         case "reset_telemetry":
             guard let paneID = uuid(command.paneID) else { return .invalidArguments }
-            return .command(.resetTelemetry(paneID: paneID))
+            return .command(.resetTelemetry(paneID: paneID, logPath: command.logPath, agent: command.agent))
         case "extension_validate":
             guard let path = command.path, let folder = validatedExtensionFolder(path) else { return .invalidArguments }
             return .command(.extensionValidate(folder: folder))
@@ -395,6 +558,44 @@ nonisolated enum IPCCommandType {
         default:
             return .unknownAction
         }
+    }
+
+    /// A `task_*` request's fields, checked the way `pane_split` checks its
+    /// own; nil when any is invalid.
+    private static func parseTask(_ action: TaskCommand.Action, _ command: IPCCommand) -> TaskCommand? {
+        var task = TaskCommand(action: action)
+        task.text = command.text ?? ""
+        guard task.text.count <= 100_000 else { return nil }
+        task.task = command.task.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        task.name = command.name
+        task.role = command.role
+        task.doneWhen = command.doneWhen
+        task.brief = command.brief
+        task.force = command.force ?? false
+        switch action {
+        case .spawn:
+            guard let argv = command.command, !argv.isEmpty, !(argv.first ?? "").isEmpty, argv.count <= 256,
+                  !argv.contains(where: { $0.count > 32_768 }) else { return nil }
+            task.command = argv
+            if let raw = command.direction {
+                guard let direction = splitDirection(raw) else { return nil }
+                task.direction = direction
+            }
+            if let raw = command.cwd {
+                guard let cwd = validatedDirectory(raw) else { return nil }
+                task.cwd = cwd
+            }
+            if let raw = command.worktree {
+                guard let branch = validatedBranchName(raw) else { return nil }
+                task.worktree = branch
+            }
+        case .accept, .close:
+            guard let paneID = PaneRef(command.paneID) else { return nil }
+            task.paneID = paneID
+        case .new, .ask, .report, .note, .status, .done:
+            break
+        }
+        return task
     }
 
     private static func uuid(_ value: String?) -> UUID? {
@@ -485,9 +686,14 @@ protocol IPCServerDelegate: AnyObject {
     /// the parked socket for the drop. Used by the edit-approval desk to withdraw
     /// an entry whose hook process died while it waited. A delegate that answers
     /// promptly (or whose wait can't outlive the client) simply doesn't call it.
+    ///
+    /// `callerPID` is the requesting process (from the socket, so it can't be
+    /// claimed), or 0 when unknown. Task and worker verbs find the calling
+    /// pane from it.
     func ipcServer(
         _ server: IPCServer,
         didReceiveCommand command: IPCCommandType,
+        fromProcess callerPID: pid_t,
         onClientDisconnect registerDisconnect: @escaping (@escaping @Sendable () -> Void) -> Void,
         completion: @escaping @Sendable (IPCResponse) -> Void
     )
@@ -501,6 +707,11 @@ protocol IPCServerDelegate: AnyObject {
         didReceiveStaleAgentStatusReport paneID: UUID,
         protocolVersion: Int
     )
+
+    /// The id of the pane a short id, name, or tab title refers to, or the
+    /// error saying why none does. Used for the `pane_id` filter of `events`,
+    /// which is set up off the main thread; called on the main thread.
+    func ipcServer(_ server: IPCServer, resolvePaneReference reference: String) -> Result<UUID, PaneNames.ResolveError>
 }
 
 /// Coordinates a deferred IPC request between the two paths that can end it: the
@@ -850,7 +1061,26 @@ nonisolated final class IPCServer: @unchecked Sendable {
             // subscriber that is quietly waiting for events.
             var noTimeout = timeval(tv_sec: 0, tv_usec: 0)
             setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size))
-            let filter = Self.eventFilter(from: command)
+            var filter = Self.eventFilter(from: command)
+            if case .reference(let reference)? = PaneRef(command.paneID) {
+                // A short id, name, or tab title: the open panes live on the
+                // main thread, and the filter matches the id events carry.
+                let resolved: Result<UUID, PaneNames.ResolveError> = DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        guard let delegate = self.delegate else { return .failure(PaneNames.ResolveError("No delegate")) }
+                        return delegate.ipcServer(self, resolvePaneReference: reference)
+                    }
+                }
+                switch resolved {
+                case .success(let id):
+                    filter.paneID = id.uuidString.lowercased()
+                case .failure(let error):
+                    releaseEventSubscriberSlot()
+                    sendResponse(IPCResponse(ok: false, error: error.message), to: clientFD)
+                    close(clientFD)
+                    return
+                }
+            }
             let includeBacklog = command.backlog ?? true
             let reader = Thread { [weak self] in
                 EventBroadcaster.shared.addSubscriber(clientFD, filter: filter, includeBacklog: includeBacklog)
@@ -873,6 +1103,14 @@ nonisolated final class IPCServer: @unchecked Sendable {
             reader.stackSize = 128 * 1024
             reader.start()
             return
+        }
+
+        // Who's asking, from the kernel: the worker and task verbs act for
+        // the pane this process runs in.
+        var callerPID: pid_t = 0
+        var pidLength = socklen_t(MemoryLayout<pid_t>.size)
+        if getsockopt(clientFD, SOL_LOCAL, LOCAL_PEERPID, &callerPID, &pidLength) != 0 {
+            callerPID = 0
         }
 
         let commandType: IPCCommandType
@@ -928,6 +1166,7 @@ nonisolated final class IPCServer: @unchecked Sendable {
                 delegate.ipcServer(
                     self,
                     didReceiveCommand: commandType,
+                    fromProcess: callerPID,
                     onClientDisconnect: { handler in pending.arm(handler) }
                 ) { [weak self] response in
                     guard pending.claim() else { return }

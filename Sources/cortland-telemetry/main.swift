@@ -27,30 +27,45 @@ struct CortlandTelemetry {
         let agent = CommandLine.arguments.dropFirst().first ?? "claude"
 
         guard let payload = hookPayload() else { return }
-        let isSessionStart = payload["hook_event_name"] as? String == "SessionStart"
+        // agy names the event in camelCase, as it does every payload key.
+        let event = payload["hook_event_name"] ?? payload["hookEventName"]
+        let isSessionStart = event as? String == "SessionStart"
 
+        let transcriptPath = transcriptPath(from: payload)
         let parsed: TranscriptUsage?
-        if let transcriptPath = transcriptPath(from: payload) {
+        if let transcriptPath {
             switch agent {
             case "codex": parsed = CodexTranscriptParser.aggregate(contentsOfFile: transcriptPath)
             case "pi":    parsed = PiTranscriptParser.aggregate(contentsOfFile: transcriptPath)
+            case "agy":   parsed = AgyTranscriptParser.aggregate(contentsOfFile: transcriptPath)
             default:      parsed = TranscriptParser.aggregate(contentsOfFile: transcriptPath)
             }
         } else {
             parsed = nil
         }
 
+        // The transcript and the agent that writes it ride along, so Cortland
+        // can tell when a pane moves to a new session and title the one it's
+        // in. Older servers ignore both.
+        func withSession(_ message: [String: Any]) -> [String: Any] {
+            guard let transcriptPath else { return message }
+            var message = message
+            message["log_path"] = URL(fileURLWithPath: transcriptPath).standardized.path
+            message["agent"] = agent
+            return message
+        }
+
         if let usage = parsed, usage.assistantResponses > 0 {
             guard let usageData = try? JSONEncoder().encode(usage),
                   let usageString = String(data: usageData, encoding: .utf8) else { return }
             CortlandIPCClient().sendFireAndForget(
-                ["action": "report_telemetry", "pane_id": paneID, "telemetry": usageString]
+                withSession(["action": "report_telemetry", "pane_id": paneID, "telemetry": usageString])
             )
         } else if isSessionStart {
             // A fresh or cleared session: its transcript has no billed turns yet
             // (or doesn't exist), so clear the pane's stale telemetry.
             CortlandIPCClient().sendFireAndForget(
-                ["action": "reset_telemetry", "pane_id": paneID]
+                withSession(["action": "reset_telemetry", "pane_id": paneID])
             )
         }
     }
@@ -66,9 +81,11 @@ struct CortlandTelemetry {
     }
 
     /// The transcript path from a hook payload: Claude uses `transcript_path`,
-    /// Codex `transcript_path` or `agent_transcript_path`.
+    /// Codex `transcript_path` or `agent_transcript_path`, agy camelCase
+    /// `transcriptPath`.
     private static func transcriptPath(from payload: [String: Any]) -> String? {
         let path = (payload["transcript_path"] as? String) ?? (payload["agent_transcript_path"] as? String)
+            ?? (payload["transcriptPath"] as? String)
         guard let path, !path.isEmpty else { return nil }
         return (path as NSString).expandingTildeInPath
     }

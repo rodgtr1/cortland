@@ -71,7 +71,7 @@ final class AutomationPaneCloseTests: XCTestCase {
         let box = ResponseBox()
         coordinator.ipcServer(
             IPCServer.shared,
-            didReceiveCommand: .paneClose(paneID: paneID),
+            didReceiveCommand: .paneClose(paneID: .id(paneID)),
             onClientDisconnect: { _ in },
             completion: { box.response = $0 }
         )

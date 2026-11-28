@@ -33,9 +33,17 @@ protocol WorktreesPanelDelegate: AnyObject {
     /// Remove the worktree registered for `branch`; `force` overrides the
     /// dirty/locked guard. The panel has already confirmed with the user.
     func worktreesPanel(_ panel: WorktreesPanelViewController, didRequestRemoveBranch branch: String, force: Bool)
-    /// Merge `branch`'s worktree into the primary checkout. The panel has already
-    /// confirmed with the user; the dirty/conflict guards live in the service.
-    func worktreesPanel(_ panel: WorktreesPanelViewController, didRequestMergeBranch branch: String)
+    /// Merge `branch`'s worktree into the primary checkout, first staging all and
+    /// committing in `worktreePath` when `commitMessage` is set. The panel has
+    /// already confirmed with the user; the dirty/conflict guards live in the
+    /// service. `completion` runs on the main thread with the outcome.
+    func worktreesPanel(
+        _ panel: WorktreesPanelViewController,
+        didRequestMergeBranch branch: String,
+        worktreePath: String,
+        commitMessage: String?,
+        completion: @escaping @MainActor (WorktreeMergeOutcome) -> Void
+    )
     /// A worktree row was selected (single click): point the git panel at that
     /// checkout so flipping to the Git panel shows its status + vs-main changes.
     func worktreesPanel(_ panel: WorktreesPanelViewController, didSelectWorktree path: String)
@@ -59,6 +67,34 @@ final class WorktreesPanelViewController: NSViewController {
     private var pendingReload: DispatchWorkItem?
     /// Monotonic token so a slow background load can't overwrite a newer one.
     private var loadGeneration = 0
+
+    // Merge progress and result, shown between the toolbar and the list.
+    private var messageStack: NSStackView!
+    private var activityRow: NSStackView!
+    private var spinner: NSProgressIndicator!
+    private var activityLabel: NSTextField!
+    private var messageLabel: NSTextField!
+    private var detailLabel: NSTextField!
+    private var removeOfferRow: NSStackView!
+    private var removeOfferButton: NSButton!
+    private enum MessageKind { case ok, error }
+    private var message = ""
+    private var messageDetail = ""
+    private var messageKind: MessageKind?
+    /// The repository the message is about; it's dropped once the panel
+    /// shows a different one.
+    private var messageRoot: String?
+    private var activity: String?
+    private var runningMerges = 0
+    /// Branch offered for removal after its merge landed.
+    private var removeOfferBranch: String?
+    private var okDismissWork: DispatchWorkItem?
+
+    private var commitMessageConfig = CommitMessageConfig()
+    private let commitMessageGenerator = CommitMessageGenerator()
+    private var isGeneratingCommitMessage = false
+    /// The merge sheet while it's open, so a late draft can find it.
+    private var mergeSheet: MergeSheet?
 
     nonisolated private struct Row: Equatable, Sendable {
         let branch: String?
@@ -137,7 +173,10 @@ final class WorktreesPanelViewController: NSViewController {
         emptyLabel.maximumNumberOfLines = 0
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        setupMessageArea()
+
         view.addSubview(toolbar)
+        view.addSubview(messageStack)
         view.addSubview(scrollView)
         view.addSubview(emptyLabel)
 
@@ -151,16 +190,60 @@ final class WorktreesPanelViewController: NSViewController {
             createButton.trailingAnchor.constraint(equalTo: refreshButton.leadingAnchor, constant: -6),
             createButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
 
-            scrollView.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            messageStack.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            messageStack.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            messageStack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            scrollView.topAnchor.constraint(equalTo: messageStack.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            emptyLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: 50),
+            emptyLabel.topAnchor.constraint(equalTo: messageStack.bottomAnchor, constant: 20),
             emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 12),
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -12)
         ])
+    }
+
+    private func setupMessageArea() {
+        spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        activityLabel = NSTextField(labelWithString: "")
+        activityLabel.font = NSFont.systemFont(ofSize: 11)
+        activityLabel.textColor = AppTheme.mutedText
+        activityLabel.lineBreakMode = .byTruncatingTail
+        activityRow = NSStackView(views: [spinner, activityLabel])
+        activityRow.orientation = .horizontal
+        activityRow.spacing = 6
+
+        messageLabel = NSTextField(wrappingLabelWithString: "")
+        messageLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        detailLabel = NSTextField(wrappingLabelWithString: "")
+        detailLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
+        detailLabel.textColor = AppTheme.mutedText
+        detailLabel.maximumNumberOfLines = 12
+        detailLabel.isSelectable = false
+        // Click the message to dismiss it, as on Linux.
+        for label in [messageLabel!, detailLabel!] {
+            label.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(messageClicked)))
+        }
+
+        removeOfferButton = NSButton(title: "", target: self, action: #selector(removeOfferClicked))
+        removeOfferButton.bezelStyle = .rounded
+        removeOfferButton.controlSize = .small
+        removeOfferButton.font = NSFont.systemFont(ofSize: 11)
+        removeOfferRow = NSStackView(views: [removeOfferButton])
+        removeOfferRow.orientation = .horizontal
+
+        messageStack = NSStackView(views: [activityRow, messageLabel, detailLabel, removeOfferRow])
+        messageStack.translatesAutoresizingMaskIntoConstraints = false
+        messageStack.orientation = .vertical
+        messageStack.alignment = .width
+        messageStack.spacing = 3
+        renderMessage()
     }
 
     private func makeToolbarButton(symbol: String, tooltip: String, action: Selector) -> NSButton {
@@ -188,6 +271,73 @@ final class WorktreesPanelViewController: NSViewController {
         tableView?.backgroundColor = AppTheme.sidebarBackground
         emptyLabel?.textColor = AppTheme.mutedText
         tableView?.reloadData()
+        if messageStack != nil { renderMessage() }
+    }
+
+    func applyCommitMessageConfig(_ config: CommitMessageConfig) {
+        commitMessageConfig = config
+        mergeSheet?.syncGenerateButton(isGenerating: isGeneratingCommitMessage)
+    }
+
+    // MARK: - Merge progress and result
+
+    private func setMessage(_ text: String, root: String?, kind: MessageKind? = nil, detail: String = "") {
+        messageRoot = root
+        message = text
+        messageKind = kind
+        messageDetail = detail
+        // Only a success line keeps the remove offer.
+        if kind != .ok { removeOfferBranch = nil }
+        okDismissWork?.cancel()
+        okDismissWork = nil
+        // A success line goes after a few seconds, unless it carries the remove
+        // offer, which stays until it's used or dismissed.
+        if kind == .ok, !text.isEmpty, removeOfferBranch == nil {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.messageKind == .ok else { return }
+                self.clearMessage()
+            }
+            okDismissWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+        }
+        renderMessage()
+    }
+
+    private func clearMessage() { setMessage("", root: nil) }
+
+    private func renderMessage() {
+        activityRow.isHidden = activity == nil
+        activityLabel.stringValue = activity ?? ""
+        if activity == nil { spinner.stopAnimation(nil) } else { spinner.startAnimation(nil) }
+
+        messageLabel.isHidden = message.isEmpty
+        messageLabel.stringValue = message
+        messageLabel.textColor = messageKind == .ok ? AppTheme.success
+            : messageKind == .error ? AppTheme.error : AppTheme.warning
+        detailLabel.isHidden = message.isEmpty || messageDetail.isEmpty
+        detailLabel.stringValue = messageDetail
+        detailLabel.textColor = AppTheme.mutedText
+
+        let offer = messageKind == .ok ? removeOfferBranch : nil
+        removeOfferRow.isHidden = offer == nil
+        removeOfferButton.title = offer.map { "Remove worktree '\($0)'" } ?? ""
+
+        let visible = !(activityRow.isHidden && messageLabel.isHidden)
+        messageStack.edgeInsets = visible
+            ? NSEdgeInsets(top: 2, left: 10, bottom: 6, right: 10)
+            : NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+    }
+
+    @objc private func messageClicked() { clearMessage() }
+
+    @objc private func removeOfferClicked() {
+        guard let branch = removeOfferBranch else { return }
+        removeOfferBranch = nil
+        renderMessage()
+        // The usual removal flow, with its fresh status read and warnings.
+        if let row = rows.first(where: { $0.branch == branch }) {
+            presentRemoveDialog(for: row)
+        }
     }
 
     // MARK: - Refresh
@@ -215,7 +365,13 @@ final class WorktreesPanelViewController: NSViewController {
         guard isViewLoaded else { return }
         pendingReload?.cancel()
 
-        guard let repoRoot = delegate?.worktreesPanelActiveRepoRoot(self) else {
+        let activeRoot = delegate?.worktreesPanelActiveRepoRoot(self)
+        if !message.isEmpty {
+            let sameRepository = messageRoot.flatMap { root in activeRoot.map { Self.samePath(root, $0) } } ?? false
+            if !sameRepository { clearMessage() }
+        }
+
+        guard let repoRoot = activeRoot else {
             rows = []
             emptyLabel.isHidden = false
             tableView.reloadData()
@@ -351,7 +507,7 @@ final class WorktreesPanelViewController: NSViewController {
     private func mergeSelected() {
         guard let row = rows[safe: tableView.clickedRow], let branch = row.branch,
               let primaryBranch = primaryBranchName else { return }
-        presentMergeDialog(branch: branch, into: primaryBranch)
+        presentMergeDialog(for: row, branch: branch, into: primaryBranch)
     }
 
     /// The primary checkout's branch — the merge target — from the current rows.
@@ -425,17 +581,92 @@ final class WorktreesPanelViewController: NSViewController {
         }
     }
 
-    private func presentMergeDialog(branch: String, into primaryBranch: String) {
-        guard let window = view.window else { return }
-        let alert = NSAlert()
-        alert.messageText = "Merge '\(branch)' into '\(primaryBranch)'?"
-        alert.informativeText = "This runs `git merge \(branch)` in the primary checkout. It's refused if '\(primaryBranch)' has uncommitted changes, and aborted (leaving '\(primaryBranch)' clean) if the merge conflicts."
-        alert.addButton(withTitle: "Merge")
-        alert.addButton(withTitle: "Cancel")
+    /// Re-reads commits ahead and uncommitted files off the main thread first,
+    /// so the dialog never offers a merge that would only say "Already up to
+    /// date" while uncommitted work sits behind in the worktree.
+    private func presentMergeDialog(for row: Row, branch: String, into target: String) {
+        guard view.window != nil else { return }
+        let path = row.path
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let check = WorktreeService().mergeCheck(worktreePath: path, branch: branch, target: target, repoRoot: path)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.presentMergeDialog(path: path, branch: branch, target: target, check: check)
+                }
+            }
+        }
+    }
 
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard let self, response == .alertFirstButtonReturn else { return }
-            self.delegate?.worktreesPanel(self, didRequestMergeBranch: branch)
+    private func presentMergeDialog(path: String, branch: String, target: String, check: WorktreeMergeCheck) {
+        guard let window = view.window, mergeSheet == nil else { return }
+        let sheet = MergeSheet(path: path, branch: branch, target: target, check: check,
+                               showGenerate: commitMessageConfig.providerSetting != .off)
+        sheet.onGenerate = { [weak self, weak sheet] in
+            guard let self, let sheet else { return }
+            self.generateDraft(for: sheet)
+        }
+        mergeSheet = sheet
+        sheet.alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            self.mergeSheet = nil
+            guard response == .alertFirstButtonReturn else { return }
+            let commitMessage = sheet.willCommitAndMerge ? sheet.commitMessage : nil
+            guard commitMessage != nil || check.canMerge else { return }
+            self.startMerge(branch: branch, path: path, target: target, commitMessage: commitMessage)
+        }
+        sheet.syncPrimaryButton()
+        sheet.syncGenerateButton(isGenerating: isGeneratingCommitMessage)
+    }
+
+    private func startMerge(branch: String, path: String, target: String, commitMessage: String?) {
+        let root = delegate?.worktreesPanelActiveRepoRoot(self)
+        setMessage("", root: root)
+        runningMerges += 1
+        activity = WorktreeMergeFeedback.activity(branch: branch, target: target, committing: commitMessage != nil)
+        renderMessage()
+        delegate?.worktreesPanel(
+            self, didRequestMergeBranch: branch, worktreePath: path, commitMessage: commitMessage
+        ) { [weak self] outcome in
+            guard let self else { return }
+            self.runningMerges -= 1
+            if self.runningMerges == 0 { self.activity = nil }
+            // Offer removal after a merge: the usual next step.
+            if outcome.succeeded { self.removeOfferBranch = branch }
+            self.setMessage(
+                WorktreeMergeFeedback.resultLine(outcome, branch: branch, target: target),
+                root: root,
+                kind: outcome.succeeded ? .ok : .error,
+                detail: WorktreeMergeFeedback.detail(outcome)
+            )
+        }
+    }
+
+    /// Drafts a commit message for the merge sheet's worktree. A late answer
+    /// fills only a sheet still open for that same worktree.
+    private func generateDraft(for sheet: MergeSheet) {
+        guard !isGeneratingCommitMessage, commitMessageConfig.providerSetting != .off else { return }
+        let path = sheet.path
+        let config = commitMessageConfig
+        let generator = commitMessageGenerator
+        isGeneratingCommitMessage = true
+        sheet.showError(nil)
+        sheet.syncGenerateButton(isGenerating: true)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = generator.generate(in: path, stagedOnly: false, config: config)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isGeneratingCommitMessage = false
+                    self.mergeSheet?.syncGenerateButton(isGenerating: false)
+                    guard let open = self.mergeSheet,
+                          WorktreeMergeFeedback.draftApplies(draftedFor: path, openDialogPath: open.path) else { return }
+                    switch result {
+                    case .success(let message): open.fillCommitMessage(message)
+                    case .failure(let error): open.showError(error.message)
+                    }
+                }
+            }
         }
     }
 
@@ -611,4 +842,129 @@ extension WorktreesPanelViewController: NSMenuDelegate {
     @objc private func menuDiff() { diffSelected() }
     @objc private func menuMerge() { mergeSelected() }
     @objc private func menuRemove() { removeSelected() }
+}
+
+// MARK: - Merge sheet
+
+/// The merge confirmation: git's check, and when the worktree has uncommitted
+/// changes, what Stage all would commit plus a commit message field (with a
+/// Generate control) to stage all, commit, and merge in one step.
+@MainActor
+private final class MergeSheet: NSObject, NSTextFieldDelegate {
+    let path: String
+    let check: WorktreeMergeCheck
+    let alert = NSAlert()
+    var onGenerate: (() -> Void)?
+
+    private let primaryButton: NSButton
+    private var commitField: NSTextField?
+    private var generateButton: NSButton?
+    private var errorLabel: NSTextField?
+    private let showGenerate: Bool
+
+    var commitMessage: String {
+        commitField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    var willCommitAndMerge: Bool { check.uncommitted > 0 && !commitMessage.isEmpty }
+
+    init(path: String, branch: String, target: String, check: WorktreeMergeCheck, showGenerate: Bool) {
+        self.path = path
+        self.check = check
+        self.showGenerate = showGenerate
+        alert.messageText = "Merge '\(branch)' into '\(target)'?"
+        alert.informativeText = WorktreeMergeFeedback.checkMessage(check, branch: branch, target: target)
+        // Laid out with the longer title so switching between the two never
+        // truncates it.
+        primaryButton = alert.addButton(withTitle: check.uncommitted > 0 ? "Stage all, commit, merge" : "Merge")
+        alert.addButton(withTitle: "Cancel")
+        super.init()
+        if check.uncommitted > 0 { alert.accessoryView = makeAccessory() }
+    }
+
+    private func makeAccessory() -> NSView {
+        let width: CGFloat = 360
+        // What Stage all would take, so nothing unexpected (an untracked .env,
+        // build output) goes in unseen.
+        var listing = check.files.joined(separator: "\n")
+        if check.moreFiles { listing += "\n…" }
+        let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        let lineCount = CGFloat(check.files.count + (check.moreFiles ? 1 : 0))
+        let listHeight = min(lineCount * 14 + 8, 140)
+
+        let errorHeight: CGFloat = 28
+        let fieldY = errorHeight + 4
+        let listY = fieldY + 24 + 6
+        let headerY = listY + listHeight + 4
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: headerY + 16))
+
+        let header = NSTextField(labelWithString: "Stage all would commit:")
+        header.font = NSFont.systemFont(ofSize: 11)
+        header.textColor = .secondaryLabelColor
+        header.frame = NSRect(x: 0, y: headerY, width: width, height: 16)
+        container.addSubview(header)
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: listY, width: width, height: listHeight))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let text = NSTextView(frame: NSRect(x: 0, y: 0, width: width, height: listHeight))
+        text.isEditable = false
+        text.font = font
+        text.string = listing
+        text.textContainerInset = NSSize(width: 2, height: 3)
+        text.autoresizingMask = [.width]
+        scroll.documentView = text
+        container.addSubview(scroll)
+
+        let generateWidth: CGFloat = showGenerate ? 84 : 0
+        let field = NSTextField(frame: NSRect(
+            x: 0, y: fieldY, width: width - (showGenerate ? generateWidth + 6 : 0), height: 24
+        ))
+        field.placeholderString = "Commit message to stage all, commit & merge…"
+        field.delegate = self
+        container.addSubview(field)
+        commitField = field
+
+        if showGenerate {
+            let button = NSButton(title: "Generate", target: self, action: #selector(generateClicked))
+            button.bezelStyle = .rounded
+            button.frame = NSRect(x: width - generateWidth, y: fieldY - 2, width: generateWidth, height: 28)
+            container.addSubview(button)
+            generateButton = button
+        }
+
+        let error = NSTextField(wrappingLabelWithString: "")
+        error.font = NSFont.systemFont(ofSize: 11)
+        error.textColor = .systemRed
+        error.frame = NSRect(x: 0, y: 0, width: width, height: errorHeight)
+        error.isHidden = true
+        container.addSubview(error)
+        errorLabel = error
+        return container
+    }
+
+    func syncPrimaryButton() {
+        primaryButton.title = willCommitAndMerge ? "Stage all, commit, merge" : "Merge"
+        primaryButton.isEnabled = check.canMerge || willCommitAndMerge
+    }
+
+    func syncGenerateButton(isGenerating: Bool) {
+        generateButton?.title = isGenerating ? "Drafting…" : "Generate"
+        generateButton?.isEnabled = !isGenerating
+    }
+
+    func fillCommitMessage(_ message: String) {
+        commitField?.stringValue = message
+        syncPrimaryButton()
+        alert.window.makeFirstResponder(commitField)
+    }
+
+    func showError(_ message: String?) {
+        errorLabel?.stringValue = message ?? ""
+        errorLabel?.isHidden = message == nil
+    }
+
+    @objc private func generateClicked() { onGenerate?() }
+
+    func controlTextDidChange(_ obj: Notification) { syncPrimaryButton() }
 }

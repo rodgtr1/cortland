@@ -342,9 +342,10 @@ nonisolated final class GitService: Sendable {
     func run(
         repositoryRoot: String,
         arguments: [String],
+        allowOptionalLocks: Bool = true,
         timeout: TimeInterval = ProcessRunner.defaultTimeout
     ) throws -> ProcessResult {
-        try runGit(arguments, repositoryRoot: repositoryRoot, timeout: timeout)
+        try runGit(arguments, repositoryRoot: repositoryRoot, allowOptionalLocks: allowOptionalLocks, timeout: timeout)
     }
 
     static func parseStatusOutput(_ output: String) -> [GitStatusEntry] {

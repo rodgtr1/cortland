@@ -86,6 +86,7 @@ class GitPanelViewController: NSViewController {
     private var statusLabel: NSTextField!
     private var commitMessageTextView: NSTextView!
     private var commitScrollView: NSScrollView?
+    private var generateButton: NSButton!
     private var commitButton: NSButton!
     private var stageAllButton: NSButton!
     private var unstageAllButton: NSButton!
@@ -94,6 +95,10 @@ class GitPanelViewController: NSViewController {
     private var pushButton: NSButton!
     private var commitContainer: NSView?
     private var commitLabel: NSTextField?
+    private var commitMessageConfig: CommitMessageConfig = CommitMessageConfig()
+    private var isGeneratingCommitMessage = false
+    private var generateRequestID = 0
+    private let commitMessageGenerator = CommitMessageGenerator()
     // "Changes vs <default>" review section, shown only off the default branch.
     private var branchDiffContainer: NSView!
     private var branchDiffHeaderLabel: NSTextField!
@@ -466,6 +471,13 @@ class GitPanelViewController: NSViewController {
         commitContainer.messageTextView = commitMessageTextView
         self.commitScrollView = commitScrollView
 
+        generateButton = NSButton(title: "Generate", target: self, action: #selector(generateCommitMessageClicked))
+        generateButton.bezelStyle = .rounded
+        generateButton.toolTip = "Draft a commit message from the current diff"
+        generateButton.isEnabled = false
+        generateButton.translatesAutoresizingMaskIntoConstraints = false
+        commitContainer.addSubview(generateButton)
+
         commitButton = NSButton(title: "Commit", target: self, action: #selector(commitClicked))
         commitButton.bezelStyle = .rounded
         // No window key equivalent here: a Return-keyed button becomes the
@@ -484,6 +496,10 @@ class GitPanelViewController: NSViewController {
             commitScrollView.leadingAnchor.constraint(equalTo: commitContainer.leadingAnchor, constant: 12),
             commitScrollView.trailingAnchor.constraint(equalTo: commitContainer.trailingAnchor, constant: -12),
             commitScrollView.heightAnchor.constraint(equalToConstant: 60),
+
+            generateButton.centerYAnchor.constraint(equalTo: commitButton.centerYAnchor),
+            generateButton.trailingAnchor.constraint(equalTo: commitButton.leadingAnchor, constant: -6),
+            generateButton.leadingAnchor.constraint(greaterThanOrEqualTo: commitContainer.leadingAnchor, constant: 12),
 
             commitButton.topAnchor.constraint(equalTo: commitScrollView.bottomAnchor, constant: 8),
             commitButton.trailingAnchor.constraint(equalTo: commitContainer.trailingAnchor, constant: -12),
@@ -589,6 +605,25 @@ class GitPanelViewController: NSViewController {
         if commitMessageTextView.string != gitStatusModel.commitMessage {
             commitMessageTextView.string = gitStatusModel.commitMessage
         }
+
+        updateCommitControls()
+    }
+
+    private func updateCommitControls() {
+        guard isViewLoaded else { return }
+        let providerOff = commitMessageConfig.providerSetting == .off
+        let hasRepository = !gitStatusModel.repositoryPath.isEmpty
+        generateButton.isHidden = providerOff
+        generateButton.title = isGeneratingCommitMessage ? "Drafting…" : "Generate"
+        generateButton.isEnabled = !providerOff && hasRepository && !gitStatusModel.isClean && !isGeneratingCommitMessage
+
+        let message = commitMessageTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        commitButton.isEnabled = !message.isEmpty && !isGeneratingCommitMessage
+    }
+
+    func applyCommitMessageConfig(_ config: CommitMessageConfig) {
+        commitMessageConfig = config
+        updateCommitControls()
     }
 
     /// Shows/hides and sizes the vs-main section from the model. The base branch
@@ -614,7 +649,16 @@ class GitPanelViewController: NSViewController {
     }
 
     func setRepositoryPath(_ path: String) {
+        let previousRepo = gitStatusModel.repositoryPath
         gitStatusModel.setRepositoryPath(path)
+        if gitStatusModel.repositoryPath != previousRepo {
+            // Drop any in-flight draft for the previous repository so a late
+            // answer cannot fill this repository's commit box or keep the
+            // button stuck on Drafting.
+            generateRequestID += 1
+            isGeneratingCommitMessage = false
+            updateCommitControls()
+        }
     }
 
     private func createContextMenu() -> NSMenu {
@@ -658,13 +702,61 @@ class GitPanelViewController: NSViewController {
         gitStatusModel.unstageAllFiles()
     }
 
+    @objc private func generateCommitMessageClicked() {
+        let repoPath = gitStatusModel.repositoryPath
+        guard !repoPath.isEmpty,
+              !gitStatusModel.isClean,
+              !isGeneratingCommitMessage,
+              commitMessageConfig.providerSetting != .off else {
+            return
+        }
+
+        let stagedOnly = gitStatusModel.hasStagedChanges
+        let config = commitMessageConfig
+        let generator = commitMessageGenerator
+
+        isGeneratingCommitMessage = true
+        generateRequestID += 1
+        let requestID = generateRequestID
+        updateCommitControls()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = generator.generate(in: repoPath, stagedOnly: stagedOnly, config: config)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.generateRequestID == requestID else { return }
+                    self.isGeneratingCommitMessage = false
+                    self.updateCommitControls()
+
+                    // Fill or report only if the panel still shows the same repository.
+                    guard self.gitStatusModel.repositoryPath == repoPath else { return }
+
+                    switch result {
+                    case .success(let message):
+                        self.commitMessageTextView.string = message
+                        self.gitStatusModel.commitMessage = message
+                        self.updateCommitControls()
+                        self.view.window?.makeFirstResponder(self.commitMessageTextView)
+                    case .failure(let error):
+                        let alert = NSAlert()
+                        alert.messageText = "Generate Commit Message Failed"
+                        alert.informativeText = error.message
+                        alert.alertStyle = .warning
+                        alert.addButton(withTitle: "OK")
+                        alert.runModal()
+                    }
+                }
+            }
+        }
+    }
+
     @objc private func commitClicked() {
         let message = commitMessageTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         gitStatusModel.commit(message: message) { [weak self] success, error in
             DispatchQueue.main.async {
                 if success {
                     self?.commitMessageTextView.string = ""
-                    self?.commitButton.isEnabled = false
+                    self?.updateCommitControls()
                 } else {
                     let alert = NSAlert()
                     alert.messageText = "Commit Failed"
@@ -682,8 +774,7 @@ class GitPanelViewController: NSViewController {
         // clobber the in-progress message on the next refresh batch — onChange
         // now fires on every FSEvents/poll refresh, not just message writes.
         gitStatusModel.commitMessage = commitMessageTextView.string
-        let message = commitMessageTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        commitButton.isEnabled = !message.isEmpty
+        updateCommitControls()
     }
 
     @objc private func pullClicked() {

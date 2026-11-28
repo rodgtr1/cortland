@@ -38,12 +38,21 @@ enum SessionHandoff {
         return agentState == .working ? .agentBusy : .ok
     }
 
-    /// Which CLI the pane is running, from its telemetry model id. Nothing in
-    /// the pane records the agent directly, but Claude Code always reports a
-    /// `claude-*` model. An unknown model defaults to Claude Code.
-    static func agent(forModel model: String?) -> SessionAgent {
-        guard let model else { return .claude }
-        return model.lowercased().hasPrefix("claude") ? .claude : .codex
+    /// Which CLI the pane is running. The pane's foreground program decides
+    /// when it is one of them, since agy can run Claude and GPT models too;
+    /// otherwise the telemetry model id does: Claude Code always reports a
+    /// `claude-*` model, agy a `gemini-*` one. An unknown model defaults to
+    /// Claude Code.
+    static func agent(forModel model: String?, program: String? = nil) -> SessionAgent {
+        switch program {
+        case "agy", "antigravity": return .agy
+        case "codex": return .codex
+        case "claude": return .claude
+        default: break
+        }
+        guard let model = model?.lowercased() else { return .claude }
+        if model.hasPrefix("gemini") { return .agy }
+        return model.hasPrefix("claude") ? .claude : .codex
     }
 
     static func defaultHandoffPrompt(path: String) -> String {
@@ -74,6 +83,7 @@ enum SessionHandoff {
         switch agent {
         case .claude: program = "claude"
         case .codex: program = "codex"
+        case .agy: program = "agy"
         }
         return [program, continuationPrompt(path: path)]
     }
@@ -246,7 +256,7 @@ final class SessionHandoffCoordinator {
         case .noAgent:
             showAlert(
                 message: "No agent is running in this pane",
-                info: "Continue in Fresh Session hands an agent's work to a new session. Start Claude Code or Codex in the pane first."
+                info: "Continue in Fresh Session hands an agent's work to a new session. Start Claude Code, Codex, or agy in the pane first."
             )
             return
         case .agentBusy:
@@ -269,7 +279,10 @@ final class SessionHandoffCoordinator {
 
         let now = Date()
         let path = SessionHandoff.handoffPath(cwd: cwd, date: now)
-        let agent = SessionHandoff.agent(forModel: host?.handoffTelemetryModel(forPane: pane.id))
+        let agent = SessionHandoff.agent(
+            forModel: host?.handoffTelemetryModel(forPane: pane.id),
+            program: terminal.foregroundProgramName
+        )
         let prompt = SessionHandoff.handoffPrompt(path: path, configured: host?.handoffConfig?.prompt)
 
         let handoff = Handoff(

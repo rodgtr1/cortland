@@ -297,6 +297,8 @@ class MainWindowController: NSWindowController {
         // migrate away any managed keys an older build left machine-wide.
         AgentApprovalState.codexApprovalArgs =
             AgentIntegrationInstaller.codexApprovalFlags(forApprovalMode: mode)
+        AgentApprovalState.agyApprovalArgs =
+            AgentIntegrationInstaller.agyApprovalFlags(forApprovalMode: mode)
         do {
             try AgentIntegrationInstaller.clearManagedCodexAutoApprove()
         } catch {
@@ -638,6 +640,8 @@ class MainWindowController: NSWindowController {
         configureWindowBackgroundEffect()
         activityBarView?.topInset = CGFloat(newConfig.window.padding)
         sidebarContainerView?.setShowHiddenFiles(newConfig.editor?.showHiddenFiles ?? false)
+        sidebarContainerView?.setCommitMessageConfig(newConfig.commitMessage ?? CommitMessageConfig())
+        automationCoordinator?.setSessionTitles(newConfig.sessionTitles ?? SessionTitlesConfig())
 
         for tab in tabs {
             for pane in tab.panes {
@@ -1035,6 +1039,40 @@ extension MainWindowController: TabBarDelegate {
         updateTabBar()
     }
 
+    func tabBar(_ tabBar: TabBarView, didRequestRenamePaneForTab index: Int) {
+        guard let tab = tabs[safe: index] else { return }
+        renamePane(in: tab)
+    }
+
+    /// Asks for a name for the tab's focused pane (the first terminal when the
+    /// focused pane is an editor or changes pane), so cortland-ctl and agents
+    /// can call it by name. Empty clears it. A name that breaks a rule says
+    /// why and asks again.
+    func renamePane(in tab: TabModel) {
+        guard let pane = tab.activePane?.paneType == .terminal
+                ? tab.activePane : tab.panes.first(where: { $0.paneType == .terminal }) else { return }
+        var draft = pane.name ?? ""
+        var problem: String?
+        while true {
+            let alert = NSAlert()
+            alert.messageText = "Rename Pane #\(pane.shortID)"
+            alert.informativeText = problem
+                ?? "cortland-ctl and agents can call this pane by its name. Leave empty to clear it."
+            alert.addButton(withTitle: "Rename")
+            alert.addButton(withTitle: "Cancel")
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+            field.stringValue = draft
+            field.placeholderString = "reviewer"
+            alert.accessoryView = field
+            alert.window.initialFirstResponder = field
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            draft = field.stringValue
+            guard let error = automationCoordinator?.renamePane(pane, to: draft) else { break }
+            problem = error
+        }
+        updateTabBar()
+    }
+
     func tabBar(_ tabBar: TabBarView, didRequestFreshSessionForTab index: Int) {
         guard let tab = tabs[safe: index] else { return }
         sessionHandoffCoordinator.continueInFreshSession(tab: tab)
@@ -1062,6 +1100,13 @@ extension MainWindowController: SidebarContainerDelegate {
 
     func sidebarContainer(_ container: SidebarContainerView, didRequestSwitchToTab index: Int) {
         switchToTab(index: index)
+    }
+
+    func sidebarContainer(_ container: SidebarContainerView, didRequestFocusPane paneID: UUID) {
+        guard let index = tabs.firstIndex(where: { $0.panes.contains(where: { $0.id == paneID }) }) else { return }
+        let tabID = tabs[index].id
+        switchToTab(index: index)
+        automationSplitController(forTab: tabID)?.focusPane(id: paneID)
     }
 
     func sidebarContainer(_ container: SidebarContainerView, didRequestConnectCommand command: String) {
@@ -1093,8 +1138,16 @@ extension MainWindowController: SidebarContainerDelegate {
         worktreeFlowController.removeWorktree(branch: branch, force: force)
     }
 
-    func sidebarContainer(_ container: SidebarContainerView, didRequestMergeWorktree branch: String) {
-        worktreeFlowController.mergeWorktree(branch: branch)
+    func sidebarContainer(
+        _ container: SidebarContainerView,
+        didRequestMergeWorktree branch: String,
+        worktreePath: String,
+        commitMessage: String?,
+        completion: @escaping @MainActor (WorktreeMergeOutcome) -> Void
+    ) {
+        worktreeFlowController.mergeWorktree(
+            branch: branch, worktreePath: worktreePath, commitMessage: commitMessage, completion: completion
+        )
     }
 
     func sidebarContainer(_ container: SidebarContainerView, didSelectWorktreeForGitPanel path: String) {
@@ -1535,6 +1588,7 @@ extension MainWindowController: SidebarContainerDelegate {
     private func setupIPC() {
         automationCoordinator = AutomationCoordinator(host: self)
         IPCServer.shared.delegate = automationCoordinator
+        automationCoordinator.setSessionTitles(config.sessionTitles ?? SessionTitlesConfig())
         IPCServer.shared.start()
     }
 }
@@ -2024,6 +2078,11 @@ extension MainWindowController: PaletteCommandHost {
     func continueActiveTabInFreshSession() {
         guard let tab = tabs[safe: activeTabIndex] else { return }
         sessionHandoffCoordinator.continueInFreshSession(tab: tab)
+    }
+
+    func renameActivePane() {
+        guard let tab = tabs[safe: activeTabIndex] else { return }
+        renamePane(in: tab)
     }
 }
 

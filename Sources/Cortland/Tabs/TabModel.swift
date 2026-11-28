@@ -70,6 +70,10 @@ class TabModel: Identifiable {
     /// `telemetry` above remains the primary pane's, driving the context bar.
     var paneTelemetries: [PaneTelemetry] = []
 
+    /// The open task this tab's lead runs, with its workers, for the Agents
+    /// panel. Set by the worker desk; nil when the tab leads no open task.
+    var task: TabTaskSummary?
+
     // Backward compatibility
     var isAgentReady: Bool {
         return agentState == .ready
@@ -173,6 +177,35 @@ class TabModel: Identifiable {
         }
         return nil
     }
+}
+
+/// How a task pane's status reads: the color of its header and Agents panel
+/// line.
+enum TaskTone: Equatable {
+    case quiet, active, waiting, good, bad, attention
+}
+
+/// A task's line in a pane header: "tk3f9.2" "reviewer" "working".
+struct PaneTaskTag: Equatable {
+    let title: String
+    let role: String
+    let status: String
+    let tone: TaskTone
+}
+
+/// A tab's open task and its workers, for the Agents panel.
+struct TabTaskSummary: Equatable {
+    struct Worker: Equatable {
+        let id: String
+        let role: String
+        let status: String
+        let tone: TaskTone
+        let paneID: UUID?
+    }
+
+    let id: String
+    let title: String
+    let workers: [Worker]
 }
 
 enum SplitDirection {

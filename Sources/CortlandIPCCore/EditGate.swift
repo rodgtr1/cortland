@@ -40,10 +40,10 @@ public enum EditGate {
         readFile: (String) -> Data? = { FileManager.default.contents(atPath: $0) }
     ) -> Proposal? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let toolName = json["tool_name"] as? String,
-              let toolInput = json["tool_input"] as? [String: Any],
-              var path = toolInput["file_path"] as? String, !path.isEmpty
+              let call = claudeShapedCall(json),
+              var path = call.input["file_path"] as? String, !path.isEmpty
         else { return nil }
+        let (toolName, toolInput) = (call.name, call.input)
 
         path = (path as NSString).expandingTildeInPath
         // Tool paths are documented absolute, but resolve a relative one against
@@ -54,7 +54,11 @@ public enum EditGate {
         guard path.hasPrefix("/") else { return nil }
 
         let old: String
-        if let oldData = readFile(path) {
+        let existing = readFile(path)
+        // agy refuses a write over an existing file without Overwrite; nothing
+        // to review there.
+        if call.mustNotExist, existing != nil { return nil }
+        if let oldData = existing {
             guard oldData.count <= maxBodyBytes,
                   let text = String(data: oldData, encoding: .utf8)   // non-UTF-8 = binary
             else { return nil }
@@ -91,6 +95,43 @@ public enum EditGate {
         return Proposal(path: path, old: old, new: new)
     }
 
+    /// Whether a hook payload is agy's, which is camelCase and carries the call
+    /// as `toolCall` (protocol §6.4).
+    public static func isAgyPayload(_ data: Data) -> Bool {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return json["toolCall"] is [String: Any]
+    }
+
+    /// The call in Claude Code's terms: its tool name and `tool_input`, plus
+    /// whether the file must not exist yet. agy's `write_file` (`Path`,
+    /// `Content`, `Overwrite`) and `edit_file` (`Path`, `Target`,
+    /// `Replacement`, `AllowMultiple`) map onto Write and Edit; any other agy
+    /// tool is nil.
+    private static func claudeShapedCall(
+        _ json: [String: Any]
+    ) -> (name: String, input: [String: Any], mustNotExist: Bool)? {
+        guard let call = json["toolCall"] as? [String: Any] else {
+            guard let name = json["tool_name"] as? String,
+                  let input = json["tool_input"] as? [String: Any] else { return nil }
+            return (name, input, false)
+        }
+        let args = call["args"] as? [String: Any] ?? [:]
+        var input: [String: Any] = [:]
+        input["file_path"] = args["Path"]
+        switch call["name"] as? String {
+        case "write_file":
+            input["content"] = args["Content"]
+            return ("Write", input, (args["Overwrite"] as? Bool) != true)
+        case "edit_file":
+            input["old_string"] = args["Target"]
+            input["new_string"] = args["Replacement"]
+            input["replace_all"] = args["AllowMultiple"]
+            return ("Edit", input, false)
+        default:
+            return nil
+        }
+    }
+
     /// The `show_diff` socket command for a proposal. `paneID` (from
     /// `$CORTLAND_PANE_ID`) scopes the desk's "remember" grants and
     /// worktree-scoped auto-approve to the pane the agent runs in.
@@ -112,19 +153,22 @@ public enum EditGate {
     /// the double prompt that got the original diff hook removed. The deny
     /// reason is written for the agent: it says what was rejected and steers it
     /// toward the user instead of a blind retry.
-    public static func decisionJSON(accepted: Bool, path: String) -> String {
+    /// agy (`agy: true`) wants a bare `{"decision","reason"}` instead.
+    public static func decisionJSON(accepted: Bool, path: String, agy: Bool = false) -> String {
         let reason = accepted
             ? "Approved in Cortland"
             : "The user rejected this edit to \((path as NSString).lastPathComponent) "
                 + "in Cortland's review panel. Ask the user how to proceed instead of "
                 + "retrying the same edit."
-        let output: [String: Any] = [
-            "hookSpecificOutput": [
-                "hookEventName": "PreToolUse",
-                "permissionDecision": accepted ? "allow" : "deny",
-                "permissionDecisionReason": reason
+        let output: [String: Any] = agy
+            ? ["decision": accepted ? "allow" : "deny", "reason": reason]
+            : [
+                "hookSpecificOutput": [
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": accepted ? "allow" : "deny",
+                    "permissionDecisionReason": reason
+                ]
             ]
-        ]
         guard let data = try? JSONSerialization.data(withJSONObject: output),
               let json = String(data: data, encoding: .utf8) else {
             // Unreachable with the literal dictionary above; kept total so the

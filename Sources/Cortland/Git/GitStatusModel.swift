@@ -185,6 +185,10 @@ class GitStatusModel {
         return _repositoryPath
     }
 
+    var hasStagedChanges: Bool {
+        files.contains { $0.isStaged }
+    }
+
     /// Notify the observing panel that the published state above changed. Called
     /// on the main actor at the end of each batch update.
     private func notifyChanged() {

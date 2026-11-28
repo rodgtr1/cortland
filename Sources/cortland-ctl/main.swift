@@ -74,6 +74,18 @@ struct CortlandCtl {
                 }
             } else if shouldPrintJSON(args) {
                 printJSON(response)
+            } else if args.first == "run" || args.prefix(2).elementsEqual(["task", "spawn"]) {
+                let pane = (response["result"] as? [String: Any])?["pane"] as? [String: Any] ?? [:]
+                var out: [String: Any] = ["pane_id": pane["pane_id"] ?? "", "short_id": pane["short_id"] ?? ""]
+                if args.first == "run" { out["state"] = "running" } else { out["worker"] = pane["worker"] ?? "" }
+                if let name = pane["name"] { out["name"] = name }
+                printCompactJSON(out)
+            } else if args.first == "task", ["new", "status", "accept", "done"].contains(args.dropFirst().first ?? "") {
+                printJSON(response["result"] ?? [:])
+            } else if args.prefix(2).elementsEqual(["wait", "children"]) {
+                let result = response["result"] as? [String: Any]
+                printJSON(result?["events"] ?? [])
+                if result?["matched"] as? Bool != true { exit(1) }
             } else if args.prefix(2).elementsEqual(["wait", "agent-status"])
                         || args.prefix(2).elementsEqual(["wait", "output"]) {
                 let matched = (response["result"] as? [String: Any])?["matched"] as? Bool ?? false
@@ -133,6 +145,16 @@ struct CortlandCtl {
         case "agent-idle": return ["action": "agent_idle"]
         case "pane":
             return try paneRequest(Array(args.dropFirst()))
+        case "run":
+            return try runRequest(Array(args.dropFirst()))
+        case "task":
+            return try taskRequest(Array(args.dropFirst()))
+        case "ask", "report":
+            guard args.count >= 2 else { throw CLIError("\(args[0]) requires the text (or - to read it from stdin)") }
+            return ["action": "task_\(args[0])", "text": try textArgument(Array(args.dropFirst()))]
+        case "send":
+            guard args.count >= 3 else { throw CLIError("send requires a pane and a message") }
+            return ["action": "pane_message", "pane_id": args[1], "text": args.dropFirst(2).joined(separator: " ")]
         case "wait":
             return try waitRequest(Array(args.dropFirst()))
         case "worktree":
@@ -259,6 +281,10 @@ struct CortlandCtl {
                     request["worktree"] = args[index]
                 case "--no-focus":
                     request["focus"] = false
+                case "--name":
+                    index += 1
+                    guard index < args.count else { throw CLIError("--name requires a name") }
+                    request["name"] = args[index]
                 case "--exec":
                     let command = Array(args.dropFirst(index + 1))
                     guard !command.isEmpty else { throw CLIError("--exec requires a command") }
@@ -271,6 +297,10 @@ struct CortlandCtl {
                 index += 1
             }
             return request
+        case "rename":
+            // No name clears it.
+            guard args.count == 2 || args.count == 3 else { throw CLIError("pane rename requires a pane and, optionally, a name") }
+            return ["action": "pane_rename", "pane_id": args[1], "name": args.count == 3 ? args[2] : ""]
         case "focus", "close":
             guard args.count == 2 else { throw CLIError("pane \(subcommand) requires a pane ID") }
             return ["action": "pane_\(subcommand)", "pane_id": args[1]]
@@ -314,7 +344,164 @@ struct CortlandCtl {
         }
     }
 
+    /// `run [--name n] [--direction right|down] [--cwd dir] [--worktree b] [--focus] [--] command args...`:
+    /// a worker beside the calling pane that reports back to it.
+    private static func runRequest(_ args: [String]) throws -> [String: Any] {
+        guard let paneID = ProcessInfo.processInfo.environment["CORTLAND_PANE_ID"] else {
+            throw CLIError("run starts a worker beside the pane it's called from; run it inside a Cortland pane")
+        }
+        var request: [String: Any] = [
+            "action": "pane_split", "pane_id": paneID, "direction": "right", "focus": false, "report": true,
+        ]
+        var index = 0
+        while index < args.count {
+            let option = args[index]
+            if option == "--" {
+                index += 1
+                break
+            }
+            guard option.hasPrefix("--") else { break }
+            if option == "--bg" { index += 1; continue }  // always in the background
+            if option == "--focus" {
+                request["focus"] = true
+                index += 1
+                continue
+            }
+            index += 1
+            guard index < args.count else { throw CLIError("\(option) requires a value") }
+            switch option {
+            case "--name": request["name"] = args[index]
+            case "--direction": request["direction"] = args[index]
+            case "--cwd": request["cwd"] = expandTilde(args[index])
+            case "--worktree": request["worktree"] = args[index]
+            default: throw CLIError("Unknown run option: \(option)")
+            }
+            index += 1
+        }
+        let command = Array(args.dropFirst(index))
+        guard !command.isEmpty else { throw CLIError("run requires a command, e.g. run --name tests -- swift test") }
+        request["command"] = command
+        return request
+    }
+
+    /// Message text from the arguments, or from stdin when it's a single "-"
+    /// (for long or multi-line text that's awkward to quote).
+    private static func textArgument(_ words: [String]) throws -> String {
+        if words == ["-"] {
+            let data = FileHandle.standardInput.readDataToEndOfFile()
+            guard let text = String(data: data, encoding: .utf8) else { throw CLIError("Couldn't read stdin") }
+            return text
+        }
+        return words.joined(separator: " ")
+    }
+
+    private static func taskRequest(_ args: [String]) throws -> [String: Any] {
+        switch args.first {
+        case "new":
+            var request: [String: Any] = ["action": "task_new"]
+            var words: [String] = []
+            var index = 1
+            while index < args.count {
+                if args[index] == "--title", index + 1 < args.count {
+                    request["name"] = args[index + 1]
+                    index += 2
+                } else {
+                    words.append(args[index])
+                    index += 1
+                }
+            }
+            guard !words.isEmpty else {
+                throw CLIError("task new requires the person's request, word for word (or - to read it from stdin)")
+            }
+            request["text"] = try textArgument(words)
+            return request
+        case "spawn":
+            guard args.count >= 2 else { throw CLIError("task spawn requires a task id") }
+            var request: [String: Any] = ["action": "task_spawn", "task": args[1]]
+            var index = 2
+            while index < args.count {
+                let option = args[index]
+                if option == "--" {
+                    index += 1
+                    break
+                }
+                guard option.hasPrefix("--") else { break }
+                if option == "--brief" || option == "--no-brief" {
+                    request["brief"] = option == "--brief"
+                    index += 1
+                    continue
+                }
+                index += 1
+                guard index < args.count else { throw CLIError("\(option) requires a value") }
+                switch option {
+                case "--role": request["role"] = args[index]
+                case "--part": request["text"] = args[index]
+                case "--done-when": request["done_when"] = args[index]
+                case "--name": request["name"] = args[index]
+                case "--direction": request["direction"] = args[index]
+                case "--cwd": request["cwd"] = expandTilde(args[index])
+                case "--worktree": request["worktree"] = args[index]
+                default: throw CLIError("Unknown task spawn option: \(option)")
+                }
+                index += 1
+            }
+            let command = Array(args.dropFirst(index))
+            guard !command.isEmpty else { throw CLIError("task spawn requires a command, e.g. -- codex") }
+            request["command"] = command
+            return request
+        case "status":
+            var request: [String: Any] = ["action": "task_status"]
+            if args.count > 1 { request["task"] = args[1] }
+            return request
+        case "note":
+            guard args.count >= 3 else { throw CLIError("task note requires a task id and the note") }
+            return ["action": "task_note", "task": args[1], "text": try textArgument(Array(args.dropFirst(2)))]
+        case "accept":
+            guard args.count >= 2 else { throw CLIError("task accept requires a worker id") }
+            return ["action": "task_accept", "pane_id": args[1], "text": args.dropFirst(2).joined(separator: " ")]
+        case "close":
+            guard args.count >= 2 else { throw CLIError("task close requires a worker id") }
+            return ["action": "task_close", "pane_id": args[1], "force": args.dropFirst(2).contains("--force")]
+        case "done":
+            guard args.count >= 2 else { throw CLIError("task done requires a task id") }
+            var request: [String: Any] = ["action": "task_done", "task": args[1], "force": false]
+            var index = 2
+            while index < args.count {
+                if args[index] == "--force" {
+                    request["force"] = true
+                    index += 1
+                } else if args[index] == "--summary", index + 1 < args.count {
+                    request["text"] = args[index + 1]
+                    index += 2
+                } else {
+                    throw CLIError("task done supports only --summary <text> and --force")
+                }
+            }
+            return request
+        default:
+            throw CLIError("task requires a subcommand: new | spawn | status | note | accept | close | done")
+        }
+    }
+
     private static func waitRequest(_ args: [String]) throws -> [String: Any] {
+        if args.first == "children" {
+            var request: [String: Any] = ["action": "wait_children", "timeout_ms": 30_000]
+            var index = 1
+            while index < args.count {
+                if args[index] == "--timeout", index + 1 < args.count, let timeout = Int(args[index + 1]) {
+                    request["timeout_ms"] = timeout
+                    index += 2
+                } else if args[index] == "--pane", index + 1 < args.count {
+                    request["pane_id"] = args[index + 1]
+                    index += 2
+                } else if args[index] == "any" {  // reads naturally: wait children any
+                    index += 1
+                } else {
+                    throw CLIError("wait children supports only --timeout <milliseconds> and --pane <pane>")
+                }
+            }
+            return request
+        }
         guard args.count >= 3 else { throw CLIError("wait requires agent-status/output, a pane ID, and a value") }
         var request: [String: Any] = ["pane_id": args[1], "timeout_ms": 30_000]
         switch args[0] {
@@ -389,7 +576,13 @@ struct CortlandCtl {
     }
 
     private static func shouldPrintJSON(_ args: [String]) -> Bool {
-        args.first == "pane" && args.count > 1 && ["list", "current", "split", "focus"].contains(args[1])
+        args.first == "pane" && args.count > 1 && ["list", "current", "split", "focus", "rename"].contains(args[1])
+    }
+
+    private static func printCompactJSON(_ value: Any) {
+        guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+              let string = String(data: data, encoding: .utf8) else { return }
+        print(string)
     }
 
     private static func printJSON(_ value: Any) {
@@ -404,11 +597,14 @@ struct CortlandCtl {
           ping | new-tab [cwd] | open-diff <file>
           agent-ready | agent-busy | agent-done | agent-idle
           agent-list                                       fleet status for every agent pane as JSON
+          Every <pane> takes a pane id, a short id (482 or #482, shown on the tab
+          or the pane's header), a pane's name, or the title of a tab with one pane.
           pane list | current
-          pane split <pane-id> [--direction right|down] [--cwd dir] [--worktree branch] [--no-focus] [--exec command args...]
-          pane focus|close <pane-id>
-          pane send-text <pane-id> <text> | send-key <pane-id> <key> | run <pane-id> <command>
-          pane read <pane-id> [--source visible|recent] [--lines count] [--since cursor] [--json]
+          pane split <pane> [--direction right|down] [--cwd dir] [--worktree branch] [--name name] [--no-focus] [--exec command args...]
+          pane rename <pane> [name]                        name a pane; no name clears it
+          pane focus|close <pane>
+          pane send-text <pane> <text> | send-key <pane> <key> | run <pane> <command>
+          pane read <pane> [--source visible|recent] [--lines count] [--since cursor] [--json]
                               wait first, then read once; never poll in a loop.
                               --source visible (default) is the screen: use it to check
                               progress. --source recent is the scrollback transcript
@@ -419,15 +615,30 @@ struct CortlandCtl {
                               plus the current screen, and --since returns that screen
                               when anything has been written since the cursor — a
                               repaint overwrites cells, so there is no line-by-line delta
-          wait agent-status <pane-id> <idle|working|ready|done> [--timeout ms]
-          wait output <pane-id> <text> [--timeout ms]
-          wait event [--pane id] [--type agent_state|command|diff|telemetry] [--timeout ms]
+          run [--name n] [--direction right|down] [--cwd dir] [--worktree branch] [--focus] -- command args...
+                              start a worker beside this pane that reports back to it: when its
+                              program ends, this pane gets "<cortland from=…>exited 0. Last lines: …"
+          send <pane> <message>                            type a message into another agent's pane,
+                              in an envelope Cortland writes (from = this pane's name or #short id)
+          wait children [--timeout ms] [--pane pane]       block until this pane's workers exit, message,
+                              finish a turn, or stop for input; prints the events. Exits 1 on timeout.
+          task new <request | -> [--title t]               start a task with the person's request, verbatim;
+                              this pane becomes its lead. Prints the task id and its file.
+          task spawn <task> [--role r] [--part text] [--done-when text] [--name n] [--direction d]
+                    [--cwd dir] [--worktree branch] [--brief | --no-brief] -- command...
+                              start the task's next worker; an agent CLI gets Cortland's brief
+          task status [task] | note <task> <text | -> | accept <worker> [message]
+          task close <worker> [--force] | done <task> [--summary text] [--force]
+          ask <text | -> | report <text | ->               from a task's worker, to its lead
+          wait agent-status <pane> <idle|working|ready|done> [--timeout ms]
+          wait output <pane> <text> [--timeout ms]
+          wait event [--pane pane] [--type agent_state|command|diff|telemetry] [--timeout ms]
                               block until the next matching event and print it as JSON;
                               exits 1 on timeout. Current state is not replayed.
           worktree list [--cwd dir]                        list worktrees as JSON (branch, path, head)
           worktree remove <branch> [--cwd dir] [--force]   tear down a --worktree split
           worktree prune [--cwd dir]                       drop stale worktree entries
-          events [--follow] [--pane id] [--type agent_state|command|diff]
+          events [--follow] [--pane pane] [--type agent_state|command|diff]
                               stream events as JSONL; replays current pane state on connect
           extension validate <folder>                      check an extension folder (need not be installed);
                               runs its panel command once and prints errors and warnings

@@ -6,6 +6,7 @@ protocol TabBarDelegate: AnyObject {
     func tabBar(_ tabBar: TabBarView, didMoveTab fromIndex: Int, to toIndex: Int)
     func tabBar(_ tabBar: TabBarView, didRenameTab index: Int, to title: String?)
     func tabBar(_ tabBar: TabBarView, didRequestFreshSessionForTab index: Int)
+    func tabBar(_ tabBar: TabBarView, didRequestRenamePaneForTab index: Int)
 }
 
 /// Tab buttons forward mouse-downs to the tab bar so it can distinguish a
@@ -377,6 +378,16 @@ class TabBarView: NSView {
         ])
         attributedTitle.append(titleText)
 
+        // The pane's short id, what you and agents can call it ("#482"). A
+        // split tab shows each pane's in its header instead.
+        if tab.panes.count == 1, let pane = tab.panes.first, pane.paneType == .terminal {
+            attributedTitle.append(NSAttributedString(string: "  #\(pane.shortID)", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                .foregroundColor: AppTheme.mutedText,
+                .paragraphStyle: titleParagraphStyle
+            ]))
+        }
+
         return attributedTitle
     }
 
@@ -564,6 +575,11 @@ class TabBarView: NSView {
         renameItem.tag = button.tag
         menu.addItem(renameItem)
 
+        let renamePaneItem = NSMenuItem(title: "Rename Pane…", action: #selector(renamePaneMenuClicked(_:)), keyEquivalent: "")
+        renamePaneItem.target = self
+        renamePaneItem.tag = button.tag
+        menu.addItem(renamePaneItem)
+
         let freshSessionItem = NSMenuItem(title: "Continue in Fresh Session…", action: #selector(freshSessionMenuClicked(_:)), keyEquivalent: "")
         freshSessionItem.target = self
         freshSessionItem.tag = button.tag
@@ -596,6 +612,10 @@ class TabBarView: NSView {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         delegate?.tabBar(self, didRenameTab: index, to: name.isEmpty ? nil : name)
+    }
+
+    @objc private func renamePaneMenuClicked(_ sender: NSMenuItem) {
+        delegate?.tabBar(self, didRequestRenamePaneForTab: sender.tag)
     }
 
     @objc private func freshSessionMenuClicked(_ sender: NSMenuItem) {

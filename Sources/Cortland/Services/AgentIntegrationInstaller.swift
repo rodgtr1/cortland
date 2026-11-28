@@ -1,6 +1,6 @@
 import Foundation
 
-/// Detects installed agent CLIs (Claude Code, Codex, Pi) and wires their
+/// Detects installed agent CLIs (Claude Code, Codex, Pi, agy) and wires their
 /// hook/extension systems to report status to Cortland's agents panel.
 ///
 /// Unlike scripts/install-agent-status-hooks (the from-source dev installer),
@@ -15,12 +15,14 @@ nonisolated enum AgentIntegrationInstaller {
         case claude
         case codex
         case pi
+        case agy
 
         var displayName: String {
             switch self {
             case .claude: return "Claude Code"
             case .codex: return "Codex"
             case .pi: return "Pi"
+            case .agy: return "Antigravity (Gemini)"
             }
         }
     }
@@ -121,6 +123,15 @@ nonisolated enum AgentIntegrationInstaller {
             // The telemetry-enabled extension defines reportTelemetry.
             if isTelemetryHelperBundled(helperDirectory), !ext.contains("reportTelemetry") { return .available }
             return .installed
+        case .agy:
+            // ~/.gemini alone could be the retired Gemini CLI, which agy doesn't read.
+            guard directoryExists(home.appendingPathComponent(".gemini/antigravity-cli")) else { return .notDetected }
+            guard helperURL(named: "cortland-agent-status", in: helperDirectory) != nil else { return .helperMissing }
+            let set = agyHookSetText(home: home)
+            guard set.contains("cortland-agent-status") else { return .available }
+            // A set without the edit gate never sends agy's edits to the desk.
+            guard set.contains("edit-gate") else { return .available }
+            return telemetryFullyInstalled(in: set, helperDirectory: helperDirectory) ? .installed : .available
         }
     }
 
@@ -134,6 +145,26 @@ nonisolated enum AgentIntegrationInstaller {
 
     private static func piExtensionURL(home: URL) -> URL {
         home.appendingPathComponent(".pi/agent/extensions/cortland-status.ts")
+    }
+
+    private static func agyHooksURL(home: URL) -> URL {
+        home.appendingPathComponent(".gemini/config/hooks.json")
+    }
+
+    /// The hook set in agy's hooks.json that Cortland owns. agy's file holds
+    /// named hook sets side by side, so Cortland rewrites only its own.
+    static let agyHookSetName = "cortland"
+
+    /// Cortland's own hook set from agy's hooks.json, as JSON text, or "" when
+    /// there is none. Other sets never count as evidence of an install.
+    private static func agyHookSetText(home: URL) -> String {
+        guard let data = try? Data(contentsOf: agyHooksURL(home: home)),
+              let file = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let set = file[agyHookSetName],
+              let text = try? JSONSerialization.data(withJSONObject: set, options: [.sortedKeys]) else {
+            return ""
+        }
+        return String(decoding: text, as: UTF8.self)
     }
 
     /// Where the Pi extension lived before the Cortland rename. Left behind, it
@@ -204,6 +235,7 @@ nonisolated enum AgentIntegrationInstaller {
         case .pi:
             return FileManager.default.fileExists(atPath: piExtensionURL(home: home).path)
                 || FileManager.default.fileExists(atPath: legacyPiExtensionURL(home: home).path)
+        case .agy: return agyHookSetText(home: home).contains("cortland-agent-status")
         }
     }
 
@@ -323,6 +355,7 @@ nonisolated enum AgentIntegrationInstaller {
         case .claude: try installClaude(home: home, helperDirectory: helperDirectory)
         case .codex: try installCodex(home: home, helperDirectory: helperDirectory)
         case .pi: try installPi(home: home, helperDirectory: helperDirectory)
+        case .agy: try installAgy(home: home, helperDirectory: helperDirectory)
         }
 
         // The pane-orchestration skill (what teaches the agent to drive
@@ -351,6 +384,7 @@ nonisolated enum AgentIntegrationInstaller {
         case .claude: return home.appendingPathComponent(".claude/skills", isDirectory: true)
         case .codex: return home.appendingPathComponent(".codex/skills", isDirectory: true)
         case .pi: return home.appendingPathComponent(".pi/agent/skills", isDirectory: true)
+        case .agy: return home.appendingPathComponent(".gemini/config/skills", isDirectory: true)
         }
     }
 
@@ -612,6 +646,40 @@ nonisolated enum AgentIntegrationInstaller {
             previous = argument
         }
         return false
+    }
+
+    // MARK: - agy approval modes
+
+    /// The `agy` flags for a Cortland approval level (protocol §7.5), applied
+    /// per session like `codexApprovalFlags`. agy's out-of-the-box mode is its
+    /// own Auto, an AI reviewer, so `ask` has to choose Default explicitly, and
+    /// Default has no `--mode` value, only the session-only setting.
+    static func agyApprovalFlags(forApprovalMode mode: String) -> [String] {
+        switch ApprovalMode(configValue: mode) {
+        case .ask: return ["--settings", #"{"agentMode":""}"#]
+        case .auto: return ["--mode", "accept-edits"]
+        case .review: return ["--mode", "auto"]
+        case .bypass: return ["--dangerously-skip-permissions"]
+        }
+    }
+
+    /// Whether an argument is a caller's own agy mode choice, which leaves the
+    /// command as given.
+    static func isAgyApprovalOverride(_ argument: String) -> Bool {
+        argument == "--mode" || argument.hasPrefix("--mode=")
+            || argument == "--settings" || argument.hasPrefix("--settings=")
+            || argument == "--dangerously-skip-permissions"
+    }
+
+    /// `command` with `flags` injected after the program when the program is
+    /// `agy` and the caller chose no mode of their own; otherwise unchanged.
+    static func applyingAgyApprovalFlags(_ command: [String], flags: [String]) -> [String] {
+        guard !flags.isEmpty,
+              let program = command.first,
+              URL(fileURLWithPath: program).lastPathComponent == "agy",
+              !command.contains(where: isAgyApprovalOverride)
+        else { return command }
+        return [program] + flags + command.dropFirst()
     }
 
     /// Removes any Cortland-managed `approval_policy` + `sandbox_mode` combo an
@@ -1048,6 +1116,60 @@ nonisolated enum AgentIntegrationInstaller {
         )
         guard path.unicodeScalars.contains(where: { !plain.contains($0) }) else { return path }
         return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func installAgy(home: URL, helperDirectory: URL?) throws {
+        guard let statusBinary = helperURL(named: "cortland-agent-status", in: helperDirectory) else {
+            throw InstallError.helperMissing
+        }
+        let hooksURL = agyHooksURL(home: home)
+        var file: [String: Any] = [:]
+        if let data = try? Data(contentsOf: hooksURL),
+           !String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw InstallError.message("~/.gemini/config/hooks.json is not a JSON object, so it was left alone.")
+            }
+            file = parsed
+        }
+        file[agyHookSetName] = agyHookSet(
+            statusCommand: shellQuotedIfNeeded(statusBinary.path),
+            telemetryCommand: helperURL(named: "cortland-telemetry", in: helperDirectory)
+                .map { shellQuotedIfNeeded($0.path) + " agy" }
+        )
+        let data = try JSONSerialization.data(withJSONObject: file, options: [.prettyPrinted, .sortedKeys])
+        try FileManager.default.createDirectory(
+            at: hooksURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        // Through a symlink (dotfiles repo) to its target, so the link survives.
+        try data.write(to: Config.resolvingSymlinkForWrite(hooksURL), options: .atomic)
+    }
+
+    /// Cortland's hook set for agy (protocol §7.5). Every event is a list of
+    /// handlers, and the tool events wrap theirs in a matcher group. There is
+    /// no prompt-submit hook, so PreInvocation, before each model call, marks
+    /// the pane busy; nor a permission or notification hook, so the any-tool
+    /// `busy` hook reports `ready` for ask_question, and `done` reads Stop's
+    /// fullyIdle and terminationReason (cortland-agent-status). PreToolUse can
+    /// allow or deny, so file edits take the edit gate, given the same 600 s
+    /// human-review budget as Claude's. Internal for tests.
+    static func agyHookSet(statusCommand status: String, telemetryCommand telemetry: String?) -> [String: Any] {
+        func handler(_ command: String) -> [String: Any] { ["type": "command", "command": command] }
+        func anyTool(_ command: String) -> [String: Any] { ["matcher": "*", "hooks": [handler(command)]] }
+        var set: [String: Any] = [
+            "PreInvocation": [handler("\(status) busy")],
+            "PreToolUse": [
+                anyTool("\(status) busy"),
+                [
+                    "matcher": "write_file|edit_file",
+                    "hooks": [["type": "command", "command": "\(status) edit-gate", "timeout": 600]]
+                ]
+            ],
+            "PostToolUse": [anyTool("\(status) busy")],
+            "Stop": [handler("\(status) done")] + (telemetry.map { [handler($0)] } ?? [])
+        ]
+        if let telemetry { set["SessionStart"] = [handler(telemetry)] }
+        return set
     }
 
     private static func installPi(home: URL, helperDirectory: URL?) throws {

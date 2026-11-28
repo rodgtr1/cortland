@@ -28,7 +28,10 @@ protocol AutomationHost: DiffApprovalHost {
 /// `DiffApprovalCoordinator`. Extracted from MainWindowController — see
 /// AutomationHost for the seam back to it.
 final class AutomationCoordinator: NSObject, IPCServerDelegate {
-    private weak var host: AutomationHost?
+    private(set) weak var host: AutomationHost?
+
+    /// Workers that report back, messages between panes, and tasks.
+    let desk = WorkerDesk()
 
     /// Owns the hook diff-approval queue, review presentation, and per-pane
     /// "approve & remember" grants. Reports the diff lifecycle back through
@@ -54,6 +57,15 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// `cortland-telemetry` hook helper. Written on the main thread (the IPC
     /// delegate hops there); read by the agents-panel dashboard (P3).
     private(set) var paneTelemetry: [UUID: TranscriptUsage] = [:]
+
+    /// The agent session each pane is in, by the log its telemetry hook
+    /// reports. A title is kept for its log, so a pane that moves to a new
+    /// session (/clear, a second agent) drops it.
+    private var paneSessionLog: [UUID: String] = [:]
+    /// Titles sessions for the Agents panel; nil when `[session_titles]` is
+    /// off (or not yet applied), which leaves rows on their tab titles.
+    private var sessionTitleQueue: LiveSessionTitleQueue?
+    private var sessionTitlesConfig: SessionTitlesConfig?
 
     /// In-flight `wait agent-status` requests, resolved by the
     /// PaneAgentStateChanged push rather than a poll. Keyed by request id so a
@@ -107,6 +119,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             name: .paneDidClose,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(terminalProcessDidExit(_:)),
+            name: .terminalProcessDidExit,
+            object: nil
+        )
     }
 
     deinit {
@@ -121,7 +139,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     // MARK: - Pane resolution
 
-    private func automationPane(id: UUID) -> (tab: TabModel, pane: PaneModel, controller: PaneSplitController)? {
+    func automationPane(id: UUID) -> (tab: TabModel, pane: PaneModel, controller: PaneSplitController)? {
         guard let host else { return nil }
         for tab in host.automationTabs {
             guard let pane = tab.panes.first(where: { $0.id == id }),
@@ -140,6 +158,86 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         return (tab, pane, controller)
     }
 
+    // MARK: - Pane names and short ids
+
+    /// Every open pane as the resolver sees it, in tab and pane order.
+    func paneDirectory() -> [PaneNames.Pane] {
+        guard let host else { return [] }
+        return host.automationTabs.flatMap { tab in
+            tab.panes.map {
+                PaneNames.Pane(
+                    id: $0.id.uuidString.lowercased(),
+                    name: $0.name ?? "",
+                    tabID: tab.id.uuidString.lowercased(),
+                    tabTitle: tab.title,
+                    alias: desk.task(ofWorker: $0.id).flatMap { desk.tasks[$0.id]?.workers[$0.index].id } ?? ""
+                )
+            }
+        }
+    }
+
+    /// The pane id `ref` names. An id passes through untouched, so each
+    /// handler keeps its own not-found message for it.
+    func resolvePane(_ ref: PaneRef) -> Result<UUID, PaneNames.ResolveError> {
+        switch ref {
+        case .id(let id):
+            return .success(id)
+        case .reference(let reference):
+            return PaneNames.resolve(reference, in: paneDirectory()).flatMap { id in
+                UUID(uuidString: id).map { .success($0) } ?? .failure(PaneNames.ResolveError("Pane not found"))
+            }
+        }
+    }
+
+    /// The resolved pane id, or nil after answering the request with why not.
+    private func resolvedPaneID(_ ref: PaneRef, orFail completion: @escaping @Sendable (IPCResponse) -> Void) -> UUID? {
+        switch resolvePane(ref) {
+        case .success(let id):
+            return id
+        case .failure(let error):
+            completion(IPCResponse(ok: false, error: error.message))
+            return nil
+        }
+    }
+
+    /// Why `pane` can't be called `raw`, or nil when it can.
+    func renameError(for pane: PaneModel, to raw: String) -> String? {
+        nameError(raw, except: pane.id.uuidString.lowercased())
+    }
+
+    /// Why a pane can't be called `raw`, or nil when it can: the naming rules,
+    /// and no open pane other than `ownID` holding the name or having it as
+    /// its short id. `ownID` is nil for a pane that doesn't exist yet.
+    private func nameError(_ raw: String, except ownID: String?) -> String? {
+        let name: String
+        switch PaneNames.normalized(raw) {
+        case .success(let normalized): name = normalized
+        case .failure(let error): return error.message
+        }
+        guard !name.isEmpty else { return nil }
+        let directory = paneDirectory()
+        if PaneNames.holder(of: name, in: directory, except: ownID) != nil {
+            return "Another pane is already named \"\(name)\""
+        }
+        let allIDs = directory.map(\.id)
+        if directory.contains(where: {
+            $0.id != ownID && PaneNames.shortID($0.id, allIDs: allIDs).caseInsensitiveCompare(name) == .orderedSame
+        }) {
+            return "\"\(name)\" is pane #\(name)'s short id; pick another name"
+        }
+        return nil
+    }
+
+    /// Names `pane` (an empty name clears it). Returns the error instead when
+    /// the name breaks a rule, leaving the pane as it was.
+    @discardableResult
+    func renamePane(_ pane: PaneModel, to raw: String) -> String? {
+        if let error = renameError(for: pane, to: raw) { return error }
+        guard case .success(let name) = PaneNames.normalized(raw) else { return nil }
+        pane.name = name.isEmpty ? nil : name
+        return nil
+    }
+
     private func automationPaneInfo(tab: TabModel, pane: PaneModel, controller: PaneSplitController) -> IPCPaneInfo {
         let type: String
         switch pane.paneType {
@@ -148,6 +246,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .uncommittedChanges: type = "uncommitted_changes"
         }
         let pid = pane.terminalViewController?.shellProcessID ?? 0
+        let allIDs = host?.automationTabs.flatMap { $0.panes.map { $0.id.uuidString } } ?? []
+        let workerRef = desk.task(ofWorker: pane.id)
+        let worker = workerRef.flatMap { desk.tasks[$0.id]?.workers[$0.index] }
         return IPCPaneInfo(
             paneID: pane.id.uuidString.lowercased(),
             tabID: tab.id.uuidString.lowercased(),
@@ -155,7 +256,16 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             cwd: pane.resolvedWorkingDirectory(),
             focused: controller.activePaneID == pane.id && tab.id == host?.activeAutomationTabID,
             agentStatus: pane.agentState.rawValue,
-            processID: pid > 0 ? Int32(pid) : nil
+            processID: pid > 0 ? Int32(pid) : nil,
+            shortID: PaneNames.shortID(pane.id.uuidString, allIDs: allIDs),
+            name: pane.name,
+            tab: tab.title.isEmpty ? nil : tab.title,
+            parent: desk.parentOf[pane.id]?.uuidString.lowercased(),
+            task: workerRef?.id,
+            worker: worker?.id,
+            role: worker.flatMap { $0.role.isEmpty ? nil : $0.role },
+            taskStatus: worker?.status,
+            leads: desk.tasks.values.first { $0.leadPane == pane.id && !$0.done }?.id
         )
     }
 
@@ -255,6 +365,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             resolveStatusWait(id, outcome: .matched)
         }
         emitAgentStateEvent(for: pane)
+        workerAgentStateChanged(pane)
     }
 
     /// Fails every in-flight wait that targets a pane the moment it closes.
@@ -270,6 +381,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         for (id, wait) in outputWaits where wait.terminal == nil || wait.terminal === closedTerminal {
             resolveOutputWait(id, outcome: .paneClosed)
         }
+        workerPaneClosed(pane.id)
+        endSession(paneID: pane.id)
     }
 
     @objc private func paneCommandStatusChanged(_ notification: Notification) {
@@ -278,6 +391,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         guard let pane = notification.object as? PaneModel,
               let status = notification.userInfo?["status"] as? TerminalCommandStatus else { return }
         emitCommandEvent(for: pane, status: status)
+        // The shell got its prompt back, so whatever agent session the pane
+        // was in has ended; its title goes with it.
+        endSession(paneID: pane.id)
     }
 
     // MARK: - Event stream emission
@@ -337,9 +453,21 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     // MARK: - IPCServerDelegate
 
+    /// For callers with no process to name (tests).
     func ipcServer(
         _ server: IPCServer,
         didReceiveCommand command: IPCCommandType,
+        onClientDisconnect registerDisconnect: @escaping (@escaping @Sendable () -> Void) -> Void,
+        completion: @escaping @Sendable (IPCResponse) -> Void
+    ) {
+        ipcServer(server, didReceiveCommand: command, fromProcess: 0,
+                  onClientDisconnect: registerDisconnect, completion: completion)
+    }
+
+    func ipcServer(
+        _ server: IPCServer,
+        didReceiveCommand command: IPCCommandType,
+        fromProcess callerPID: pid_t,
         onClientDisconnect registerDisconnect: @escaping (@escaping @Sendable () -> Void) -> Void,
         completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
@@ -371,24 +499,53 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .agentList:
             handleAgentList(completion: completion)
         case .paneCurrent(let requestedPaneID):
-            handlePaneCurrent(paneID: requestedPaneID, completion: completion)
-        case .paneSplit(let paneID, let direction, let cwd, let command, let focus, let worktree):
-            handlePaneSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, worktree: worktree, completion: completion)
-        case .paneFocus(let paneID):
+            var paneID: UUID?
+            if let requestedPaneID {
+                guard let resolved = resolvedPaneID(requestedPaneID, orFail: completion) else { return }
+                paneID = resolved
+            }
+            handlePaneCurrent(paneID: paneID, completion: completion)
+        case .paneSplit(let ref, let direction, let cwd, let command, let focus, let worktree, let name, let report):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
+            handlePaneSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, worktree: worktree, name: name, report: report, callerPID: callerPID, completion: completion)
+        case .paneMessage(let ref, let text):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
+            handlePaneMessage(to: paneID, text: text, callerPID: callerPID, completion: completion)
+        case .waitChildren(let ref, let timeoutMS):
+            var lead: UUID?
+            if let ref {
+                guard let resolved = resolvedPaneID(ref, orFail: completion) else { return }
+                lead = resolved
+            }
+            handleWaitChildren(lead: lead, timeoutMS: timeoutMS, callerPID: callerPID, completion: completion)
+        case .task(let taskCommand):
+            handleTask(taskCommand, callerPID: callerPID, completion: completion)
+        case .paneRename(let ref, let name):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
+            handlePaneRename(paneID: paneID, name: name, completion: completion)
+        case .paneFocus(let ref):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneFocus(paneID: paneID, completion: completion)
-        case .paneClose(let paneID):
+        case .paneClose(let ref):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneClose(paneID: paneID, completion: completion)
-        case .paneSendText(let paneID, let text):
+        case .paneSendText(let ref, let text):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneSendText(paneID: paneID, text: text, completion: completion)
-        case .paneRun(let paneID, let text):
+        case .paneRun(let ref, let text):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneRun(paneID: paneID, text: text, completion: completion)
-        case .paneSendKey(let paneID, let key):
+        case .paneSendKey(let ref, let key):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneSendKey(paneID: paneID, key: key, completion: completion)
-        case .paneRead(let paneID, let source, let lines, let json, let since):
+        case .paneRead(let ref, let source, let lines, let json, let since):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneRead(paneID: paneID, source: source, lines: lines, json: json, since: since, completion: completion)
-        case .waitAgentStatus(let paneID, let status, let timeoutMS):
+        case .waitAgentStatus(let ref, let status, let timeoutMS):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handleWaitAgentStatus(paneID: paneID, status: status, timeoutMS: timeoutMS, completion: completion)
-        case .waitOutput(let paneID, let match, let timeoutMS):
+        case .waitOutput(let ref, let match, let timeoutMS):
+            guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handleWaitOutput(paneID: paneID, match: match, timeoutMS: timeoutMS, completion: completion)
         case .worktreeList(let cwd):
             handleWorktreeList(cwd: cwd, completion: completion)
@@ -396,9 +553,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             handleWorktreeRemove(branch: branch, cwd: cwd, force: force, completion: completion)
         case .worktreePrune(let cwd):
             handleWorktreePrune(cwd: cwd, completion: completion)
-        case .reportTelemetry(let paneID, let usage):
+        case .reportTelemetry(let paneID, let usage, let logPath, let agent):
+            noteSession(paneID: paneID, logPath: logPath, agent: agent, isReset: false)
             handleReportTelemetry(paneID: paneID, usage: usage, completion: completion)
-        case .resetTelemetry(let paneID):
+        case .resetTelemetry(let paneID, let logPath, let agent):
+            noteSession(paneID: paneID, logPath: logPath, agent: agent, isReset: true)
             handleResetTelemetry(paneID: paneID, completion: completion)
         case .extensionValidate(let folder):
             handleExtensionValidate(folder: folder, completion: completion)
@@ -502,6 +661,24 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         terminal.noteStaleAgentStatusHelper(reportedVersion: protocolVersion)
     }
 
+    func ipcServer(_ server: IPCServer, resolvePaneReference reference: String) -> Result<UUID, PaneNames.ResolveError> {
+        resolvePane(.reference(reference))
+    }
+
+    private func handlePaneRename(paneID: UUID, name: String, completion: @escaping @Sendable (IPCResponse) -> Void) {
+        guard let context = automationPane(id: paneID) else {
+            completion(IPCResponse(ok: false, error: "Pane not found"))
+            return
+        }
+        if let error = renamePane(context.pane, to: name) {
+            completion(IPCResponse(ok: false, error: error))
+            return
+        }
+        completion(IPCResponse(result: IPCResult(
+            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller)
+        )))
+    }
+
     private func handlePaneList(completion: @escaping @Sendable (IPCResponse) -> Void) {
         completion(IPCResponse(result: IPCResult(panes: allAutomationPaneInfo())))
     }
@@ -530,7 +707,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                     state: pane.agentState.rawValue,
                     sinceS: max(0, Int(now.timeIntervalSince(pane.agentStateChangedAt))),
                     costUSD: usage?.estimatedCostUSD(rates: telemetryRates),
-                    worktree: pane.isInWorktree ? pane.gitBranch : nil
+                    worktree: pane.isInWorktree ? pane.gitBranch : nil,
+                    name: pane.name
                 )
             }
         }
@@ -547,21 +725,46 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         )))
     }
 
-    private func handlePaneSplit(
+    /// `report`: the new pane reports to the pane the request came from (its
+    /// exit and its messages wake that pane's wait_children). `onCreated`
+    /// runs on the new pane before the reply describes it.
+    func handlePaneSplit(
         paneID: UUID,
         direction: SplitDirection,
         cwd: String?,
         command: [String]?,
         focus: Bool,
         worktree: String?,
+        name: String?,
+        report: Bool = false,
+        callerPID: pid_t = 0,
+        onCreated: (@MainActor (PaneModel) -> Void)? = nil,
         completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
         guard let context = automationPane(id: paneID) else {
             completion(IPCResponse(ok: false, error: "Pane not found"))
             return
         }
+        var parent: UUID?
+        if report {
+            guard let caller = callerPane(callerPID) else {
+                completion(IPCResponse(ok: false, error: "report needs the request to come from inside a Cortland pane"))
+                return
+            }
+            parent = caller
+        }
+        let onCreated: @MainActor (PaneModel) -> Void = { [weak self] pane in
+            if let parent { self?.desk.parentOf[pane.id] = parent }
+            onCreated?(pane)
+        }
+        // The new pane's name is checked before anything is split. It can't
+        // collide with the new pane's own short id: names never look like one.
+        if let name, let error = nameError(name, except: nil) {
+            completion(IPCResponse(ok: false, error: error))
+            return
+        }
         guard let branch = worktree else {
-            completeSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, completion: completion)
+            completeSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, name: name, onCreated: onCreated, completion: completion)
             return
         }
         // Creating the worktree shells out to git (checks out files), so do
@@ -581,7 +784,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                         completion(IPCResponse(ok: false, error: "Window closed before split completed"))
                         return
                     }
-                    self.completeSplit(paneID: paneID, direction: direction, cwd: worktreePath, command: command, focus: focus, completion: completion)
+                    self.completeSplit(paneID: paneID, direction: direction, cwd: worktreePath, command: command, focus: focus, name: name, onCreated: onCreated, completion: completion)
                 case .failure(let error):
                     completion(IPCResponse(ok: false, error: Self.worktreeErrorMessage(error)))
                 }
@@ -865,6 +1068,67 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         completion(IPCResponse(ok: true))
     }
 
+    // MARK: - Session titles
+
+    /// Applies `[session_titles]`. A changed setting starts a fresh queue, so
+    /// titles come back as panes next report; an unchanged one keeps them.
+    func setSessionTitles(_ config: SessionTitlesConfig) {
+        guard config != sessionTitlesConfig else { return }
+        sessionTitlesConfig = config
+        if config.enabled {
+            let queue = LiveSessionTitleQueue(ollamaModel: config.ollamaModel)
+            queue.onTitled = { [weak self] logPath, _ in self?.applySessionTitles(forLog: logPath) }
+            sessionTitleQueue = queue
+        } else {
+            sessionTitleQueue = nil
+        }
+        applySessionTitles(forLog: nil)
+    }
+
+    /// Records the session a telemetry report names. A log under the agent's
+    /// own session directory becomes the pane's session and is titled once;
+    /// anything else is ignored, except that a reset (SessionStart) without one
+    /// still ends the old session.
+    private func noteSession(paneID: UUID, logPath: String?, agent: String?, isReset: Bool) {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let live = Set(host?.automationTabs.flatMap { $0.panes.map(\.id) } ?? [])
+        paneSessionLog = paneSessionLog.filter { $0.key == paneID || live.contains($0.key) }
+        if let logPath, let known = LiveSessionTitles.agent(named: agent),
+           LiveSessionTitles.isAgentLog(logPath, agent: known, home: home) {
+            paneSessionLog[paneID] = logPath
+            // A brand-new log has nothing to title yet; the queue lets it be
+            // asked again after the first turn.
+            sessionTitleQueue?.request(logPath, agent: known)
+            applySessionTitle(paneID: paneID)
+        } else if isReset {
+            endSession(paneID: paneID)
+        }
+    }
+
+    private func endSession(paneID: UUID) {
+        guard paneSessionLog.removeValue(forKey: paneID) != nil else { return }
+        applySessionTitle(paneID: paneID)
+    }
+
+    /// Sets the pane's `sessionTitle` from its session's title and nudges the
+    /// Agents panel when it changed.
+    private func applySessionTitle(paneID: UUID) {
+        guard let context = automationPane(id: paneID) else { return }
+        let title = paneSessionLog[paneID].flatMap { sessionTitleQueue?.title(for: $0) }
+        guard context.pane.sessionTitle != title else { return }
+        context.pane.sessionTitle = title
+        NotificationCenter.default.post(name: .paneTelemetryChanged, object: context.tab)
+    }
+
+    /// Refreshes every pane in the session logged at `logPath` (every pane
+    /// when nil).
+    private func applySessionTitles(forLog logPath: String?) {
+        guard let host else { return }
+        for pane in host.automationTabs.flatMap(\.panes) where logPath == nil || paneSessionLog[pane.id] == logPath {
+            applySessionTitle(paneID: pane.id)
+        }
+    }
+
     /// Effective rate card (config overrides over defaults), via the host.
     private var telemetryRates: [String: TelemetryRate] {
         host?.telemetryRates ?? TelemetryRates.defaults
@@ -913,6 +1177,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         cwd: String?,
         command: [String]?,
         focus: Bool,
+        name: String?,
+        onCreated: (@MainActor (PaneModel) -> Void)? = nil,
         completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
         guard let context = automationPane(id: paneID) else {
@@ -929,6 +1195,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             completion(IPCResponse(ok: false, error: "Unable to split pane (the tab may be at its pane limit)"))
             return
         }
+        // Checked when the split was asked for; a worktree split's checkout
+        // gave another request time to take the name, so the pane then stays
+        // unnamed rather than failing a split that already happened.
+        if let name { renamePane(pane, to: name) }
+        onCreated?(pane)
         completion(IPCResponse(result: IPCResult(
             pane: automationPaneInfo(tab: context.tab, pane: pane, controller: context.controller)
         )))

@@ -152,7 +152,12 @@ final class SessionPreviewPanel: NSPanel {
     private func header(for role: SessionTranscript.Role, agent: SessionAgent) -> String {
         switch role {
         case .user: return "You"
-        case .assistant: return agent == .claude ? "Claude" : "Codex"
+        case .assistant:
+            switch agent {
+            case .claude: return "Claude"
+            case .codex: return "Codex"
+            case .agy: return "Antigravity"
+            }
         case .tool: return "› tool"
         }
     }

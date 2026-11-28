@@ -2,7 +2,7 @@ import Foundation
 import CortlandIPCCore
 
 /// `cortland-agent-status edit-gate` — the PreToolUse hook that carries a
-/// Claude Code file edit to Cortland's diff-review queue and carries the
+/// Claude Code or agy file edit to Cortland's diff-review queue and carries the
 /// human's answer back as a permission decision, so exactly one prompt ever
 /// appears: the desk's when Cortland is reachable, Claude's own when not.
 ///
@@ -32,7 +32,9 @@ enum EditGateCommand {
               let accepted = response["accepted"] as? Bool
         else { return 0 }
 
-        print(EditGate.decisionJSON(accepted: accepted, path: proposal.path))
+        print(EditGate.decisionJSON(
+            accepted: accepted, path: proposal.path, agy: EditGate.isAgyPayload(payload)
+        ))
         return 0
     }
 }

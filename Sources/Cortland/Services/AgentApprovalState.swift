@@ -23,6 +23,10 @@ enum AgentApprovalState {
     /// Cortland-launched `codex` sessions, or `[]` for normal prompting.
     static var codexApprovalArgs: [String] = []
 
+    /// The mode flags for Cortland-launched `agy` sessions. Never empty once
+    /// set, since `ask` has to choose agy's Default over its own Auto.
+    static var agyApprovalArgs: [String] = AgentIntegrationInstaller.agyApprovalFlags(forApprovalMode: "ask")
+
     /// A data-only, atomically replaced snapshot consumed by shell wrappers.
     /// Keeping only the enum spelling here avoids sourcing executable content or
     /// trying to round-trip shell-escaped argv through an environment string.

@@ -1,7 +1,7 @@
 import Foundation
 import CortlandIPCCore
 
-// Invoked by an agent's status hooks (Claude Code, Codex, Pi) to tell Cortland
+// Invoked by an agent's status hooks (Claude Code, Codex, Pi, agy) to tell Cortland
 // what the agent is doing: busy on a prompt, waiting on the user, done, gone.
 //
 // Two transports, tried in order (see AgentStatusReport for the why):
@@ -29,19 +29,23 @@ if let parsed = AgentStatusReport.status(fromArgument: CommandLine.arguments.dro
     exit(2)
 }
 
-/// Reads the `message` from a hook payload on stdin, if present. Hooks always
-/// receive JSON on stdin, so we only read when stdin is a pipe (never a TTY,
-/// which would block an interactive invocation).
-func hookMessage() -> String? {
-    guard isatty(FileHandle.standardInput.fileDescriptor) == 0 else { return nil }
+/// The hook payload on stdin, if any. Hooks always receive JSON on stdin, so
+/// we only read when stdin is a pipe (never a TTY, which would block an
+/// interactive invocation).
+func hookPayload() -> [String: Any] {
+    guard isatty(FileHandle.standardInput.fileDescriptor) == 0 else { return [:] }
     let data = FileHandle.standardInput.readDataToEndOfFile()
     guard !data.isEmpty,
-          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let message = json["message"] as? String else { return nil }
-    return message
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+    return json
 }
 
-if AgentStatusReport.isIdleReminder(status: requestedStatus, hookMessage: hookMessage()) {
+let payload = hookPayload()
+// agy has no notification hook, so its payload says when busy or done means
+// something else (protocol §7.5).
+let refinedStatus = AgentStatusReport.agyStatus(requested: requestedStatus, payload: payload)
+
+if AgentStatusReport.isIdleReminder(status: refinedStatus, hookMessage: payload["message"] as? String) {
     exit(0)
 }
 
@@ -49,7 +53,7 @@ if AgentStatusReport.isIdleReminder(status: requestedStatus, hookMessage: hookMe
 // is named by the environment the agent was launched with, which this hook
 // inherits — the hook payload itself does not carry it.
 let status = AgentStatusReport.effectiveStatus(
-    requested: requestedStatus,
+    requested: refinedStatus,
     environment: ProcessInfo.processInfo.environment
 )
 

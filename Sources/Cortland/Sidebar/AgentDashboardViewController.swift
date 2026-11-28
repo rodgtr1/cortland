@@ -4,6 +4,8 @@ import CortlandTelemetryCore
 protocol AgentDashboardDelegate: AnyObject {
     func agentDashboardTabs(_ dashboard: AgentDashboardViewController) -> [TabModel]
     func agentDashboard(_ dashboard: AgentDashboardViewController, didSelectTabAt index: Int)
+    /// A task worker's line was clicked: focus its pane.
+    func agentDashboard(_ dashboard: AgentDashboardViewController, didSelectPane paneID: UUID)
     /// A row's "N files changed" line was clicked: show `paneID`'s current
     /// turn in `repositoryPath`'s changes pane, scrolled to `focusedFilePath`
     /// when there is one.
@@ -58,6 +60,13 @@ final class AgentDashboardViewController: NSViewController {
         let paneTelemetries: [PaneTelemetry]
         /// How many files the tab's agents changed this turn, from `turnFiles`.
         let files: AgentRowFiles
+        /// The open task this tab leads, listed under the row with a line per
+        /// worker.
+        var task: TabTaskSummary? = nil
+        /// What the tab's agent session is about, once it has a title. It
+        /// takes the title line and the tab's own title moves to the status
+        /// line.
+        var sessionTitle: String? = nil
     }
 
     private var rows: [Row] = []
@@ -118,6 +127,12 @@ final class AgentDashboardViewController: NSViewController {
             self,
             selector: #selector(agentStateChanged),
             name: .paneCommandAttentionChanged,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(agentStateChanged),
+            name: .workerDeskChanged,
             object: nil
         )
     }
@@ -327,7 +342,8 @@ final class AgentDashboardViewController: NSViewController {
             let commandAttention = tab.hasCommandAttention
             // A tab earns a row for a live agent state OR an unacknowledged
             // failed command; the latter shows even when the agent is idle.
-            guard tab.agentState != .idle || commandAttention else { return nil }
+            // An open task keeps its row while the lead is idle.
+            guard tab.agentState != .idle || commandAttention || tab.task != nil else { return nil }
             // When the tab is otherwise idle, the failure drives the row's
             // headline and its elapsed clock; a live agent state keeps its own.
             let since = (tab.agentState == .idle ? tab.commandAttentionSince : nil) ?? tab.agentStateChangedAt
@@ -341,7 +357,13 @@ final class AgentDashboardViewController: NSViewController {
                 usage: tab.telemetry,
                 cost: tab.telemetryCostUSD,
                 paneTelemetries: tab.paneTelemetries,
-                files: AgentRowFiles.make(paneIDs: tab.panes.map(\.id), store: turnFiles)
+                files: AgentRowFiles.make(paneIDs: tab.panes.map(\.id), store: turnFiles),
+                task: tab.task,
+                sessionTitle: Self.sessionTitle(
+                    customTitle: tab.customTitle,
+                    activePaneIndex: tab.activePaneIndex,
+                    paneSessionTitles: tab.panes.map(\.sessionTitle)
+                )
             )
         }
         // Actionable tabs first: needs-input, then a failed background command,
@@ -488,9 +510,61 @@ final class AgentDashboardViewController: NSViewController {
                   let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false),
                   let detail = cell.viewWithTag(Self.detailLabelTag) as? NSTextField else { continue }
             let rowData = rows[row]
-            let (stateLabel, _) = Self.rowPresentation(rowData)
-            detail.stringValue = "\(stateLabel) · \(Self.elapsedString(since: rowData.since))"
+            let (stateLabel, stateColor) = Self.rowPresentation(rowData)
+            detail.attributedStringValue = Self.statusLine(for: rowData, stateLabel: stateLabel, stateColor: stateColor)
         }
+    }
+
+    /// The session title a tab's row shows: the active pane's, else the first
+    /// titled pane's (the rule the context bar follows, so the row doesn't
+    /// flicker between panes as their states change). Nil when the person
+    /// named the tab: that name beats a session title.
+    static func sessionTitle(customTitle: String?, activePaneIndex: Int, paneSessionTitles: [String?]) -> String? {
+        if let customTitle, !customTitle.isEmpty { return nil }
+        if paneSessionTitles.indices.contains(activePaneIndex),
+           let title = paneSessionTitles[activePaneIndex], !title.isEmpty {
+            return title
+        }
+        return paneSessionTitles.lazy.compactMap { $0 }.first { !$0.isEmpty }
+    }
+
+    /// A row's title line: the session title once there is one, else the tab's.
+    static func rowTitle(tabTitle: String, sessionTitle: String?) -> String {
+        if let sessionTitle, !sessionTitle.isEmpty { return sessionTitle }
+        return tabTitle
+    }
+
+    /// The tab's title when it moved to the status line (the row shows a
+    /// session title), else nil.
+    static func statusTabTitle(tabTitle: String, sessionTitle: String?) -> String? {
+        guard let sessionTitle, !sessionTitle.isEmpty, !tabTitle.isEmpty else { return nil }
+        return tabTitle
+    }
+
+    /// "Working · 12s", then "  ·  cortland (main)" when the tab's title moved
+    /// here. The state comes first so a long folder or branch name can't
+    /// truncate it.
+    static func statusText(state: String, elapsed: String, tabTitle: String?) -> String {
+        let status = "\(state) · \(elapsed)"
+        guard let tabTitle else { return status }
+        return status + tabTitleSeparator + tabTitle
+    }
+
+    private static let tabTitleSeparator = "  ·  "
+
+
+    /// The status line, with the state in its color and a moved tab title muted.
+    private static func statusLine(for row: Row, stateLabel: String, stateColor: NSColor) -> NSAttributedString {
+        let status = statusText(state: stateLabel, elapsed: elapsedString(since: row.since), tabTitle: nil)
+        let font = NSFont.systemFont(ofSize: 11)
+        let line = NSMutableAttributedString(string: status, attributes: [.font: font, .foregroundColor: stateColor])
+        if let tabTitle = statusTabTitle(tabTitle: row.title, sessionTitle: row.sessionTitle) {
+            line.append(NSAttributedString(
+                string: tabTitleSeparator + tabTitle,
+                attributes: [.font: font, .foregroundColor: AppTheme.mutedText]
+            ))
+        }
+        return line
     }
 
     @objc private func rowClicked() {
@@ -501,8 +575,26 @@ final class AgentDashboardViewController: NSViewController {
             delegate?.agentDashboard(self, didRequestTurnChangesIn: root, followingPane: paneID, focusedFilePath: nil)
             return
         }
+        if let paneID = clickedWorkerPane(row: row) {
+            delegate?.agentDashboard(self, didSelectPane: paneID)
+            return
+        }
         delegate?.agentDashboard(self, didSelectTabAt: rows[row].tabIndex)
     }
+
+    /// The pane of the task worker line the click in `row` landed on, if any.
+    private func clickedWorkerPane(row: Int) -> UUID? {
+        guard let event = NSApp.currentEvent,
+              let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) else { return nil }
+        let point = cell.convert(event.locationInWindow, from: nil)
+        let line = cell.subviews.first { view in
+            (view.identifier?.rawValue.hasPrefix(Self.workerLinePrefix) ?? false) && view.frame.contains(point)
+        }
+        return line.flatMap { UUID(uuidString: String($0.identifier!.rawValue.dropFirst(Self.workerLinePrefix.count))) }
+    }
+
+    /// Identifier prefix of a task worker's line; the rest is its pane id.
+    private static let workerLinePrefix = "worker:"
 
     /// Whether the click in `row` landed on its "N files changed" line.
     private func clickedFilesLine(row: Int) -> Bool {
@@ -629,17 +721,18 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         // stretches to take up their slack and pushes the text column right.
         dot.setContentHuggingPriority(.required, for: .horizontal)
 
-        let titleLabel = NSTextField(labelWithString: rowData.title)
+        let titleLabel = NSTextField(labelWithString: Self.rowTitle(tabTitle: rowData.title, sessionTitle: rowData.sessionTitle))
         titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         titleLabel.textColor = AppTheme.primaryText
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let detailLabel = NSTextField(
-            labelWithString: "\(stateLabel) · \(Self.elapsedString(since: rowData.since))"
+            labelWithAttributedString: Self.statusLine(for: rowData, stateLabel: stateLabel, stateColor: stateColor)
         )
-        detailLabel.font = NSFont.systemFont(ofSize: 11)
-        detailLabel.textColor = stateColor
+        // Font and colors ride in the attributed string; setting textColor
+        // here would paint the muted tab title in the state's color.
+        detailLabel.lineBreakMode = .byTruncatingTail
         detailLabel.tag = Self.detailLabelTag
         detailLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -696,6 +789,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
 
         // "N files changed" for the tab's agents this turn. The line spans
         // the row so a click anywhere on it opens the turn.
+        var filesBottom = lastBottom
         if rowData.files.count > 0 {
             let count = rowData.files.count
             let label = NSTextField(labelWithString: count == 1 ? "1 file changed" : "\(count) files changed")
@@ -709,6 +803,36 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 label.topAnchor.constraint(equalTo: lastBottom, constant: 2),
                 label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8)
             ])
+            filesBottom = label.bottomAnchor
+        }
+
+        // The tab's open task: its id and title, then a line per worker that
+        // opens its pane when clicked.
+        if let task = rowData.task {
+            var lines: [(text: String, color: NSColor, paneID: UUID?)] = [
+                ("Task \(task.id)\(task.title.isEmpty ? "" : " · \(task.title)")", AppTheme.mutedText, nil)
+            ]
+            for worker in task.workers {
+                let name = worker.role.isEmpty ? worker.id : "\(worker.id) \(worker.role)"
+                lines.append(("  \(name) · \(worker.status)", PaneHeaderView.color(for: worker.tone), worker.paneID))
+            }
+            for line in lines {
+                let label = NSTextField(labelWithString: line.text)
+                label.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                label.textColor = line.color
+                label.lineBreakMode = .byTruncatingTail
+                if let paneID = line.paneID {
+                    label.identifier = NSUserInterfaceItemIdentifier(Self.workerLinePrefix + paneID.uuidString)
+                }
+                label.translatesAutoresizingMaskIntoConstraints = false
+                cell.addSubview(label)
+                NSLayoutConstraint.activate([
+                    label.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+                    label.topAnchor.constraint(equalTo: filesBottom, constant: 2),
+                    label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8)
+                ])
+                filesBottom = label.bottomAnchor
+            }
         }
 
         return cell
@@ -720,14 +844,15 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         return Self.rowHeight(
             telemetryLines: Self.telemetryLines(for: rowData).count,
             hasContextBar: rowData.usage?.contextFraction() != nil,
-            files: rowData.files
+            files: rowData.files,
+            taskLines: rowData.task.map { 1 + $0.workers.count } ?? 0
         )
     }
 
     /// A row's height: the title and state lines, 16 per telemetry line and
     /// for the files-changed line, and the context bar. Internal for unit tests.
-    static func rowHeight(telemetryLines: Int, hasContextBar: Bool, files: AgentRowFiles) -> CGFloat {
-        var height: CGFloat = 42 + CGFloat(telemetryLines + files.lineCount) * 16
+    static func rowHeight(telemetryLines: Int, hasContextBar: Bool, files: AgentRowFiles, taskLines: Int = 0) -> CGFloat {
+        var height: CGFloat = 42 + CGFloat(telemetryLines + files.lineCount + taskLines) * 16
         if hasContextBar { height += 9 }
         return height
     }

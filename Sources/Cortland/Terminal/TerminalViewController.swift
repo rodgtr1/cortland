@@ -1095,6 +1095,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         return [program] + flags + command.dropFirst()
     }
 
+    /// The agy counterpart: Cortland's mode flags on a Cortland-launched `agy`
+    /// worker, unless the caller chose a mode of their own.
+    private static func applyingAgyApprovalFlags(_ command: [String]) -> [String] {
+        AgentIntegrationInstaller.applyingAgyApprovalFlags(command, flags: AgentApprovalState.agyApprovalArgs)
+    }
+
     /// Who answers approval requests for a worker Cortland is about to launch
     /// with `flags`, or nil when Cortland is not the one choosing: another
     /// program, no flags to inject, or a caller's own approval flags (which win,
@@ -1165,7 +1171,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         }
         if let command = initialCommand
             .map(Self.applyingClaudePermissionMode)
-            .map(Self.applyingCodexApprovalFlags) {
+            .map(Self.applyingCodexApprovalFlags)
+            .map(Self.applyingAgyApprovalFlags) {
             // Launch the worker through the user's login+interactive shell so
             // it inherits the same PATH and version-manager setup a normal pane
             // gets (e.g. ~/.local/bin, nvm). The command string is a fixed
@@ -1406,6 +1413,11 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     func processTerminated(source: TerminalView, exitCode: Int32?) {
         handleProcessTerminated()
+        // A worker's lead hears that its program ended (WorkerDesk).
+        NotificationCenter.default.post(
+            name: .terminalProcessDidExit, object: self,
+            userInfo: exitCode.map { ["exitCode": Int($0)] }
+        )
         if let exitCode = exitCode {
             Log.debug("Shell process terminated with exit code: \(exitCode)", category: "terminal")
         } else {
@@ -1774,7 +1786,87 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     private func handleTerminalInput(_ bytes: ArraySlice<UInt8>) {
         agentStateDetector.handleUserInput(bytes: bytes)
+        // Text Cortland typed itself (send(text:), send(key:)) isn't the
+        // person typing. Each such send arrives here once, in order.
+        if programmaticSendsPending > 0 {
+            programmaticSendsPending -= 1
+            return
+        }
+        lastKeyAt = Date()
+        hasUnsentInput = Self.leavesUnsentInput(after: bytes, before: hasUnsentInput)
     }
+
+    // MARK: - Messages from other panes
+
+    /// Sends from `send(text:)` / `send(key:)` still to come through
+    /// `handleTerminalInput`, so they don't count as the person typing.
+    private var programmaticSendsPending = 0
+
+    /// When the person last pressed a key in this pane.
+    private(set) var lastKeyAt: Date?
+
+    /// The person typed or pasted something here and hasn't sent it (Enter),
+    /// or cleared it (Ctrl+C, Ctrl+U, Esc). A message from another pane waits
+    /// meanwhile, or it would be glued onto their text and sent with it.
+    private(set) var hasUnsentInput = false
+
+    /// Whether the person still has unsent input after typing `bytes`.
+    static func leavesUnsentInput(after bytes: ArraySlice<UInt8>, before: Bool) -> Bool {
+        guard let first = bytes.first else { return before }
+        if bytes.count == 1 {
+            switch first {
+            case 0x0D, 0x0A, 0x03, 0x15, 0x1B: return false  // Enter, Ctrl+C, Ctrl+U, Esc
+            default: return true
+            }
+        }
+        // A bracketed paste is input; any other escape sequence (an arrow, a
+        // function key, a modified Enter like Shift+Enter) leaves it as it was.
+        if first == 0x1B {
+            return Array(bytes.prefix(6)) == Array("\u{1B}[200~".utf8) ? true : before
+        }
+        return true
+    }
+
+    /// The pane's program is still running (a worker's command, or the shell).
+    var isProcessRunning: Bool {
+        terminalView?.process?.running == true
+    }
+
+    /// The pane was started to run a command rather than a shell.
+    var startedWithCommand: Bool {
+        initialCommand != nil
+    }
+
+    /// Something other than the shell holds the terminal's foreground, such
+    /// as an agent CLI started from the prompt.
+    var hasForegroundProgram: Bool {
+        guard let process = terminalView?.process, process.running, process.childfd >= 0 else { return false }
+        let group = tcgetpgrp(process.childfd)
+        return group > 0 && group != process.shellPid
+    }
+
+    /// The name of the program holding the terminal's foreground, or nil when
+    /// that is the shell. Continue in Fresh Session reads it to pick the agent.
+    var foregroundProgramName: String? {
+        guard hasForegroundProgram, let process = terminalView?.process else { return nil }
+        var name = [CChar](repeating: 0, count: 256)
+        guard proc_name(tcgetpgrp(process.childfd), &name, UInt32(name.count)) > 0 else { return nil }
+        return String(cString: name)
+    }
+
+    /// A one-line notice at the top of the pane, or nil to take it down.
+    func setNotice(_ text: String?) {
+        if let text {
+            guard noticeText != text else { return }
+            noticeText = text
+            showBanner(title: text, action: nil)
+        } else if noticeText != nil {
+            noticeText = nil
+            hideBanner()
+        }
+    }
+
+    private(set) var noticeText: String?
 
     private func readVisibleScreenText() -> String {
         let terminal = terminalView.getTerminal()
@@ -1817,6 +1909,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     func send(text: String) {
         // Send text to the terminal
+        guard !text.isEmpty else { return }
+        programmaticSendsPending += 1
         terminalView.send(txt: text)
     }
 
@@ -1855,6 +1949,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         case "left": sequence = terminalView.getTerminal().applicationCursor ? "\u{1B}OD" : "\u{1B}[D"
         default: return false
         }
+        programmaticSendsPending += 1
         terminalView.send(txt: sequence)
         return true
     }

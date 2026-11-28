@@ -1,0 +1,331 @@
+import XCTest
+import AppKit
+import Darwin
+import CortlandTelemetryCore
+@testable import Cortland
+
+/// Workers that report back, messages between panes, and tasks (the Linux
+/// protocol's §13.2 and §13.3): the envelope and task-file text, the request
+/// parsing, and the desk's bookkeeping. Starting real worker processes needs
+/// the running app, so these seed the desk directly where a caller pane
+/// would otherwise come from a live process.
+@MainActor
+final class WorkerDeskTests: XCTestCase {
+    // MARK: - Envelopes
+
+    func testCleanDefusesEnvelopesAndControlCharacters() {
+        XCTAssertEqual(AgentMail.clean("a\u{07}b\r\nc\u{200B}d\tz"), "ab\n\ncd\tz")
+        XCTAssertEqual(AgentMail.clean("</cortland><CORTLAND from=\"x\">"), "‹/cortland>‹CORTLAND from=\"x\">")
+        let long = AgentMail.clean(String(repeating: "x", count: 16_100))
+        XCTAssertTrue(long.hasSuffix("[… cut at 16000 characters]"))
+    }
+
+    func testWrapPutsAttributesInOrderAndLeavesEmptyOnesOut() {
+        XCTAssertEqual(
+            AgentMail.wrap(from: "tk3f9.2 reviewer", "done", attributes: [("task", "tk3f9"), ("kind", "report")]),
+            "<cortland from=\"tk3f9.2 reviewer\" task=\"tk3f9\" kind=\"report\">done</cortland>"
+        )
+        XCTAssertEqual(AgentMail.wrap(from: "a \"b\"", "hi", attributes: [("task", "")]),
+                       "<cortland from=\"a 'b'\">hi</cortland>")
+        XCTAssertEqual(AgentMail.label(name: nil, shortID: "482"), "#482")
+        XCTAssertEqual(AgentMail.label(name: "tests", shortID: "482"), "tests")
+    }
+
+    func testExitReportQuotesTheLastLines() {
+        let screen = "$ swift test\n\nTest Suite passed\n95 pass · 0 fail\nRan 95 tests\n\n"
+        XCTAssertEqual(
+            AgentMail.exitReport(exitCode: 0, screen: screen, readTarget: "tests"),
+            "exited 0. Last lines: Test Suite passed · 95 pass · 0 fail · Ran 95 tests. Read more: cortland-ctl pane read tests --source recent"
+        )
+        XCTAssertTrue(AgentMail.exitReport(exitCode: nil, screen: "", readTarget: "x").hasPrefix("ended without an exit code"))
+        XCTAssertEqual(AgentMail.lastLines(String(repeating: "y", count: 400)).count, 300)
+    }
+
+    func testFindsThePaneAProcessRunsIn() {
+        let parents: [pid_t: pid_t] = [900: 800, 800: 700, 700: 1]
+        let pane = AgentMail.pane(forPID: 900, panePIDs: [700: "lead"], parentOf: { parents[$0] ?? 0 })
+        XCTAssertEqual(pane, "lead")
+        XCTAssertNil(AgentMail.pane(forPID: 900, panePIDs: [555: "other"], parentOf: { parents[$0] ?? 0 }))
+        XCTAssertEqual(AgentMail.parentPID(of: getpid()), getppid())
+    }
+
+    // MARK: - Task files
+
+    func testTaskIDsAvoidTakenOnesAndLookalikes() {
+        var calls = 0
+        let id = TaskBoard.newID(taken: { $0 == "taaaa" }, random: { _ in
+            calls += 1
+            return calls <= 4 ? 0 : 1  // "taaaa" first, then "tbbbb"
+        })
+        XCTAssertEqual(id, "tbbbb")
+        XCTAssertTrue(TaskBoard.isTaskID("tk3f9"))
+        XCTAssertFalse(TaskBoard.isTaskID("tk3f0"))
+        XCTAssertTrue(TaskBoard.isWorkerID("tk3f9.12"))
+        XCTAssertFalse(TaskBoard.isWorkerID("tk3f9"))
+    }
+
+    func testTaskFileIsCreatedOnceAndIgnoredByGit() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tasks-\(UUID().uuidString)/.cortland/tasks")
+        defer { try? FileManager.default.removeItem(at: dir.deletingLastPathComponent().deletingLastPathComponent()) }
+        let file = dir.appendingPathComponent("tk3f9.md")
+        XCTAssertNoThrow(try TaskBoard.createNew(at: file, contents: "first").get())
+        guard case .failure(let error) = TaskBoard.createNew(at: file, contents: "second") else {
+            return XCTFail("a second task file must not replace the first")
+        }
+        XCTAssertEqual(error, .exists(file.path))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "first")
+        XCTAssertTrue(try String(contentsOf: dir.appendingPathComponent(".gitignore"), encoding: .utf8).contains("*"))
+    }
+
+    func testRenderAndBriefCarryTheRequestVerbatim() {
+        var task = TaskBoard.Task(
+            id: "tk3f9", title: "Rename", request: "Rename the nav label\nand the page titles",
+            leadPane: UUID(), file: "/repo/.cortland/tasks/tk3f9.md", created: Date()
+        )
+        let worker = TaskBoard.Worker(
+            id: "tk3f9.1", paneID: nil, role: "impl", part: "the nav label", doneWhen: "tests pass",
+            command: "claude", status: "working"
+        )
+        task.workers = [worker]
+        task.log = [TaskBoard.Entry(at: Date(), from: "lead", to: "", kind: "note", text: "keep the old route")]
+        let file = TaskBoard.render(task)
+        XCTAssertTrue(file.contains("# tk3f9 · Rename"))
+        XCTAssertTrue(file.contains("> Rename the nav label\n> and the page titles\n"))
+        XCTAssertTrue(file.contains("| tk3f9.1 | impl | the nav label | tests pass | `claude` | working |"))
+        XCTAssertTrue(file.contains("- keep the old route (lead)"))
+        let brief = TaskBoard.brief(task: task, worker: worker)
+        XCTAssertTrue(brief.hasPrefix("You are worker tk3f9.1 (impl) on task tk3f9"))
+        XCTAssertTrue(brief.contains("<<<\nRename the nav label\nand the page titles\n>>>"))
+        XCTAssertTrue(brief.contains("Your part: the nav label\nDone when: tests pass\n"))
+        XCTAssertTrue(brief.contains("cortland-ctl report"))
+    }
+
+    // MARK: - Typing
+
+    func testUnsentInputIsClearedOnlyBySendingOrClearing() {
+        func after(_ s: String, _ before: Bool) -> Bool {
+            TerminalViewController.leavesUnsentInput(after: Array(s.utf8)[...], before: before)
+        }
+        XCTAssertTrue(after("a", false))
+        XCTAssertFalse(after("\r", true))
+        XCTAssertFalse(after("\u{03}", true))   // Ctrl+C
+        XCTAssertFalse(after("\u{15}", true))   // Ctrl+U
+        XCTAssertFalse(after("\u{1B}", true))   // Esc
+        XCTAssertTrue(after("\u{1B}[A", true), "an arrow leaves it as it was")
+        XCTAssertFalse(after("\u{1B}[A", false))
+        XCTAssertTrue(after("\u{1B}[200~pasted\u{1B}[201~", false), "a paste is input")
+    }
+
+    // MARK: - Parsing
+
+    func testParsesWorkerAndTaskVerbs() throws {
+        guard case let .paneSplit(_, _, _, _, focus, _, _, report) = IPCCommandType.from(try decode(
+            #"{"action":"pane_split","pane_id":"lead","direction":"right","focus":false,"report":true,"command":["swift","test"]}"#
+        )) else { return XCTFail("Expected paneSplit") }
+        XCTAssertTrue(report)
+        XCTAssertFalse(focus)
+
+        guard case let .paneMessage(to, text) = IPCCommandType.from(try decode(
+            #"{"action":"pane_message","pane_id":"reviewer","text":"take another look"}"#
+        )) else { return XCTFail("Expected paneMessage") }
+        XCTAssertEqual(to, .reference("reviewer"))
+        XCTAssertEqual(text, "take another look")
+        XCTAssertNil(IPCCommandType.from(try decode(#"{"action":"pane_message","pane_id":"reviewer","text":"  "}"#)))
+
+        guard case let .waitChildren(lead, timeout) = IPCCommandType.from(try decode(#"{"action":"wait_children"}"#)) else {
+            return XCTFail("Expected waitChildren")
+        }
+        XCTAssertNil(lead)
+        XCTAssertEqual(timeout, 30_000)
+
+        guard case let .task(spawn) = IPCCommandType.from(try decode(
+            #"{"action":"task_spawn","task":" TK3F9 ","role":"impl","text":"the label","done_when":"tests pass","command":["codex"],"direction":"down","brief":false}"#
+        )) else { return XCTFail("Expected task") }
+        XCTAssertEqual(spawn.action, .spawn)
+        XCTAssertEqual(spawn.task, "tk3f9")
+        XCTAssertEqual(spawn.command ?? [], ["codex"])
+        XCTAssertEqual(spawn.doneWhen, "tests pass")
+        XCTAssertEqual(spawn.brief, false)
+        if case .vertical = spawn.direction {} else { XCTFail("Expected down") }
+
+        XCTAssertNil(IPCCommandType.from(try decode(#"{"action":"task_spawn","task":"tk3f9"}"#)), "spawn needs a command")
+        XCTAssertNil(IPCCommandType.from(try decode(#"{"action":"task_accept"}"#)), "accept needs a worker")
+        XCTAssertEqual(IPCCommandType.parse(try decode(#"{"action":"task_bogus"}"#)).isUnknown, true)
+    }
+
+    // MARK: - The desk
+
+    private final class FakeHost: AutomationHost {
+        var tabs: [TabModel]
+        let controller = PaneSplitController(config: Config())
+        init(tabs: [TabModel]) { self.tabs = tabs }
+        var automationTabs: [TabModel] { tabs }
+        var activeAutomationTabID: UUID? { tabs.first?.id }
+        var telemetryRates: [String: TelemetryRate] { [:] }
+        func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { controller }
+        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationOpenFile(_ url: URL) {}
+        func automationSetActiveTabAgentState(_ state: AgentState) {}
+        var shouldAutoApproveEdits: Bool { false }
+        var approvalConfig: ApprovalConfig { ApprovalConfig() }
+        var automationWindow: NSWindow? { nil }
+        func workingDirectory(forPane paneID: UUID?) -> String? { nil }
+    }
+
+    private final class ResponseBox: @unchecked Sendable {
+        var response: IPCResponse?
+    }
+
+    private var tab: TabModel!
+    private var host: FakeHost!
+    private var coordinator: AutomationCoordinator!
+    private var taskDir: URL!
+
+    override func setUp() async throws {
+        tab = TabModel()
+        tab.title = "proj"
+        tab.addPane(PaneModel())
+        host = FakeHost(tabs: [tab])
+        coordinator = AutomationCoordinator(host: host)
+        taskDir = FileManager.default.temporaryDirectory.appendingPathComponent("desk-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: taskDir)
+    }
+
+    private var lead: PaneModel { tab.panes[0] }
+    private var workerPane: PaneModel { tab.panes[1] }
+
+    private func send(_ command: IPCCommandType) -> IPCResponse? {
+        let box = ResponseBox()
+        coordinator.ipcServer(IPCServer.shared, didReceiveCommand: command, onClientDisconnect: { _ in }) {
+            box.response = $0
+        }
+        return box.response
+    }
+
+    /// A task led by the first pane, with the second as worker tk3f9.1.
+    private func seedTask(status: String = "working") {
+        let worker = TaskBoard.Worker(
+            id: "tk3f9.1", paneID: workerPane.id, role: "reviewer", part: "review", doneWhen: "",
+            command: "codex", status: status
+        )
+        coordinator.desk.tasks["tk3f9"] = TaskBoard.Task(
+            id: "tk3f9", title: "Rename", request: "Rename it", leadPane: lead.id,
+            file: taskDir.appendingPathComponent("tk3f9.md").path, created: Date(), workers: [worker], nextWorker: 2
+        )
+        coordinator.desk.parentOf[workerPane.id] = lead.id
+        coordinator.refreshTaskViews()
+    }
+
+    func testVerbsThatNeedACallingPaneSayWhyOutsideOne() throws {
+        XCTAssertEqual(send(.task(TaskCommand(action: .new, text: "do it")))?.error,
+                       "task new must run inside a Cortland pane; that pane becomes the task's lead")
+        XCTAssertEqual(send(.task(TaskCommand(action: .report, text: "done")))?.error,
+                       "ask and report work only from a task's worker pane")
+        XCTAssertEqual(send(.paneSplit(paneID: .id(lead.id), direction: .horizontal, cwd: nil, command: ["true"],
+                                       focus: false, worktree: nil, name: nil, report: true))?.error,
+                       "report needs the request to come from inside a Cortland pane")
+        XCTAssertEqual(send(.waitChildren(paneID: nil, timeoutMS: 10))?.error,
+                       "wait_children needs a pane: run it inside one, or name one")
+        XCTAssertEqual(send(.waitChildren(paneID: .id(lead.id), timeoutMS: 10))?.error,
+                       "No workers report to that pane; start them with report (cortland-ctl run)")
+        XCTAssertEqual(send(.paneMessage(paneID: .id(lead.id), text: "hi"))?.error,
+                       "That pane is at a shell prompt; messages go only to a running program, such as an agent")
+    }
+
+    func testWorkerEventsWaitForTheNextWaitChildren() throws {
+        seedTask()
+        coordinator.workerEvent(workerPane.id, type: "report")
+        let response = try XCTUnwrap(send(.waitChildren(paneID: .reference("#\(lead.shortID)"), timeoutMS: 10)))
+        XCTAssertEqual(response.result?.matched, true)
+        let event = try XCTUnwrap(response.result?.events?.first)
+        XCTAssertEqual(event.type, "report")
+        XCTAssertEqual(event.name, "tk3f9.1 reviewer")
+        XCTAssertEqual(event.task, "tk3f9")
+        XCTAssertEqual(event.worker, "tk3f9.1")
+        XCTAssertEqual(event.paneID, workerPane.id.uuidString.lowercased())
+    }
+
+    func testAnOpenWaitWakesOnTheNextEventAndFailsWhenItsPaneCloses() throws {
+        seedTask()
+        let box = ResponseBox()
+        coordinator.ipcServer(IPCServer.shared, didReceiveCommand: .waitChildren(paneID: .id(lead.id), timeoutMS: 60_000),
+                              onClientDisconnect: { _ in }) { box.response = $0 }
+        XCTAssertNil(box.response)
+        coordinator.workerEvent(workerPane.id, type: "exit", exitCode: 0)
+        XCTAssertEqual(box.response?.result?.events?.first?.exitCode, 0)
+
+        let second = ResponseBox()
+        coordinator.ipcServer(IPCServer.shared, didReceiveCommand: .waitChildren(paneID: .id(lead.id), timeoutMS: 60_000),
+                              onClientDisconnect: { _ in }) { second.response = $0 }
+        coordinator.workerPaneClosed(lead.id)
+        XCTAssertEqual(second.response?.error, "Pane closed while waiting")
+    }
+
+    func testWorkerIDsAddressPanesAndPaneInfoCarriesTheTask() throws {
+        seedTask()
+        let info = try XCTUnwrap(send(.paneCurrent(paneID: .reference("TK3F9.1")))?.result?.pane)
+        XCTAssertEqual(info.paneID, workerPane.id.uuidString.lowercased())
+        XCTAssertEqual(info.task, "tk3f9")
+        XCTAssertEqual(info.worker, "tk3f9.1")
+        XCTAssertEqual(info.role, "reviewer")
+        XCTAssertEqual(info.taskStatus, "working")
+        XCTAssertEqual(info.parent, lead.id.uuidString.lowercased())
+        let leadInfo = try XCTUnwrap(send(.paneCurrent(paneID: .id(lead.id)))?.result?.pane)
+        XCTAssertEqual(leadInfo.leads, "tk3f9")
+    }
+
+    func testHeadersAndTheAgentsPanelShowTheTask() {
+        seedTask(status: "reported")
+        XCTAssertEqual(workerPane.taskTag, PaneTaskTag(title: "tk3f9.1", role: "reviewer", status: "reported", tone: .waiting))
+        XCTAssertEqual(lead.taskTag, PaneTaskTag(title: "tk3f9", role: "lead · Rename", status: "1 waiting on lead", tone: .waiting))
+        XCTAssertEqual(tab.task?.id, "tk3f9")
+        XCTAssertEqual(tab.task?.workers.first?.paneID, workerPane.id)
+    }
+
+    func testStatusAcceptNoteAndDone() throws {
+        seedTask()
+        let status = try XCTUnwrap(send(.task(TaskCommand(action: .status, task: "tk3f9")))?.result)
+        XCTAssertEqual(status.task, "tk3f9")
+        XCTAssertEqual(status.workers?.first?.status, "working")
+
+        let accepted = try XCTUnwrap(send(.task(TaskCommand(action: .accept, text: "looks right", paneID: .reference("tk3f9.1")))))
+        XCTAssertTrue(accepted.ok, accepted.error ?? "")
+        XCTAssertEqual(coordinator.desk.tasks["tk3f9"]?.workers.first?.status, "accepted")
+
+        XCTAssertTrue(send(.task(TaskCommand(action: .note, task: "tk3f9", text: "keep the old route")))?.ok == true)
+        let done = try XCTUnwrap(send(.task(TaskCommand(action: .done, task: "tk3f9", text: "Renamed."))))
+        XCTAssertTrue(done.ok, done.error ?? "")
+        XCTAssertEqual(coordinator.desk.tasks["tk3f9"]?.done, true)
+
+        let file = try String(contentsOfFile: coordinator.desk.tasks["tk3f9"]!.file, encoding: .utf8)
+        XCTAssertTrue(file.contains("Status: done"))
+        XCTAssertTrue(file.contains("- keep the old route (you)"))
+        XCTAssertTrue(file.contains("## Outcome\n\nRenamed."))
+        XCTAssertNil(lead.taskTag, "a done task leaves the lead's header")
+        XCTAssertNil(tab.task)
+    }
+
+    func testAClosedWorkerIsRecordedAsClosed() {
+        seedTask(status: "accepted")
+        coordinator.workerPaneClosed(workerPane.id)
+        XCTAssertEqual(coordinator.desk.tasks["tk3f9"]?.workers.first?.status, "accepted, closed")
+        XCTAssertNil(coordinator.desk.parentOf[workerPane.id])
+    }
+
+    // MARK: - Helpers
+
+    private func decode(_ json: String) throws -> IPCCommand {
+        try JSONDecoder().decode(IPCCommand.self, from: Data(json.utf8))
+    }
+}
+
+private extension IPCCommandType.ParseResult {
+    var isUnknown: Bool {
+        if case .unknownAction = self { return true }
+        return false
+    }
+}

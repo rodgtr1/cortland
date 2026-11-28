@@ -87,19 +87,19 @@ final class SessionsPanel: FilterableListPanel {
     /// When set, only this agent's sessions are shown; nil shows every agent.
     /// Applied before the text query in both shallow and deep mode.
     private var agentFilter: SessionAgent?
-    /// The segment order mirrored by ⌘1/⌘2/⌘3. Index 0 is "All" (nil filter).
-    private static let agentSegments: [SessionAgent?] = [nil, .claude, .codex]
-    /// The "All | Claude | Codex" control beside the Deep toggle.
+    /// The segment order mirrored by ⌘1-⌘4. Index 0 is "All" (nil filter).
+    private static let agentSegments: [SessionAgent?] = [nil, .claude, .codex, .agy]
+    /// The "All | Claude | Codex | Antigravity" control beside the Deep toggle.
     private lazy var agentControl: NSSegmentedControl = {
         let control = NSSegmentedControl(
-            labels: ["All", "Claude", "Codex"],
+            labels: ["All", "Claude", "Codex", "Antigravity"],
             trackingMode: .selectOne,
             target: self,
             action: #selector(agentFilterChanged(_:))
         )
         control.controlSize = .small
         control.selectedSegment = 0
-        control.toolTip = "Filter by agent (⌘1 all, ⌘2 claude, ⌘3 codex)"
+        control.toolTip = "Filter by agent (⌘1 all, ⌘2 claude, ⌘3 codex, ⌘4 antigravity)"
         return control
     }()
     /// Footer status line ("50 of 334 · keep typing to narrow"). The window
@@ -459,12 +459,14 @@ final class SessionsPanel: FilterableListPanel {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let claudeRoot = home.appendingPathComponent(".claude/projects")
         let codexRoot = home.appendingPathComponent(".codex/sessions")
+        let agyRoot = home.appendingPathComponent(".gemini/antigravity-cli")
         let cacheURL = SessionRecallCache.defaultCacheURL()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let records = SessionRecallCache.refresh(
                 claudeProjectsRoot: claudeRoot,
                 codexSessionsRoot: codexRoot,
+                agyRoot: agyRoot,
                 cacheURL: cacheURL
             )
             // Backfill the cwd of records whose log never recorded one, using the
@@ -502,7 +504,7 @@ final class SessionsPanel: FilterableListPanel {
         let titler = self.titler
         let cacheURL = SessionRecallCache.defaultCacheURL()
         let candidates = filtered.filter { record in
-            record.agent == .codex
+            record.agent != .claude
                 && record.aiTitle == nil
                 && record.generatedTitle == nil
                 && !attemptedTitlePaths.contains(record.logPath)

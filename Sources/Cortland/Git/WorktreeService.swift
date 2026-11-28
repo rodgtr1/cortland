@@ -211,6 +211,42 @@ nonisolated struct WorktreeService: Sendable {
         return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// A fresh read for the merge dialog: commits `branch` has ahead of
+    /// `target`, and what Stage all would commit in `worktreePath`.
+    func mergeCheck(worktreePath: String, branch: String, target: String, repoRoot: String) -> WorktreeMergeCheck {
+        var ahead = 0
+        if !target.isEmpty, target != branch,
+           let count = try? git.run(repositoryRoot: repoRoot, arguments: ["rev-list", "--count", "\(target)..\(branch)"]),
+           count.succeeded {
+            ahead = Int(count.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        }
+        var listing = (files: [String](), total: 0)
+        if let status = try? git.run(repositoryRoot: worktreePath, arguments: ["status", "--porcelain", "--untracked-files=all"]),
+           status.succeeded {
+            listing = WorktreeMergeFeedback.stageAllFiles(fromPorcelain: status.stdout)
+        }
+        return WorktreeMergeCheck(ahead: ahead, uncommitted: listing.total, files: listing.files)
+    }
+
+    /// Stage all (`git add -A`) and commit in `worktreePath`, returning git's
+    /// commit summary. Throws `.gitFailed` with git's output.
+    @discardableResult
+    func commitAll(worktreePath: String, message: String) throws -> String {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw WorktreeError.gitFailed("Commit message cannot be empty.") }
+        let add = try git.run(repositoryRoot: worktreePath, arguments: ["add", "-A"])
+        guard add.succeeded else {
+            let output = add.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw WorktreeError.gitFailed(output.isEmpty ? "git add failed" : output)
+        }
+        let commit = try git.run(repositoryRoot: worktreePath, arguments: ["commit", "-m", trimmed])
+        guard commit.succeeded else {
+            let output = (commit.stdout + "\n" + commit.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw WorktreeError.gitFailed(output.isEmpty ? "git commit failed" : output)
+        }
+        return commit.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Prunes stale worktree admin entries — bookkeeping for worktrees whose
     /// directories were deleted by hand — and returns git's summary (empty when
     /// there was nothing to prune).

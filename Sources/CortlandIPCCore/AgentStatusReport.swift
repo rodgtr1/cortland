@@ -126,6 +126,28 @@ public enum AgentStatusReport {
         return hookMessage.lowercased().contains("waiting for your input")
     }
 
+    /// What a status hook's argument means for agy's payload (protocol §7.5),
+    /// which has no notification or permission hook to say so itself. A
+    /// question agy puts to the person is a tool call, so the any-tool `busy`
+    /// hook sees it first and reports `ready`. agy's Stop with background work
+    /// still going (a background command, a subagent) isn't the end of the
+    /// turn: agy resumes and stops again once that work ends. A stop on an
+    /// error or a limit needs the person, not a "finished" notification. Any
+    /// other payload, Claude's and Codex's included, leaves `requested` as is.
+    public static func agyStatus(requested: Status, payload: [String: Any]) -> Status {
+        if requested == .busy,
+           let call = payload["toolCall"] as? [String: Any],
+           call["name"] as? String == "ask_question" {
+            return .ready
+        }
+        if requested == .done, let reason = payload["terminationReason"] {
+            if let idle = payload["fullyIdle"] as? Bool, !idle { return .busy }
+            let text = reason as? String ?? ""
+            if text == "ERROR" || text.hasPrefix("MAX_") { return .ready }
+        }
+        return requested
+    }
+
     /// The OSC 666 sequence for `status` — the in-band transport.
     public static func escapeSequence(for status: Status) -> String {
         "\u{001B}]666;\(termprop)=\(status.rawValue)\u{001B}\\"

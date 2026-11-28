@@ -48,6 +48,7 @@ nonisolated enum SessionRecallCache {
     static func refresh(
         claudeProjectsRoot: URL,
         codexSessionsRoot: URL,
+        agyRoot: URL? = nil,
         cacheURL: URL,
         fileManager: FileManager = .default
     ) -> [SessionRecord] {
@@ -58,6 +59,7 @@ nonisolated enum SessionRecallCache {
         let logs = SessionLogScanner.discoverLogs(
             claudeProjectsRoot: claudeProjectsRoot,
             codexSessionsRoot: codexSessionsRoot,
+            agyRoot: agyRoot,
             fileManager: fileManager
         )
 
@@ -76,7 +78,11 @@ nonisolated enum SessionRecallCache {
 
             // New, modified, or un-stattable: re-parse.
             guard let record = SessionLogScanner.parse(log, fileManager: fileManager) else { continue }
-            entries.append(Entry(path: path, mtime: mtime ?? Date(timeIntervalSince1970: 0), record: record))
+            // A title is made from the first prompt, which a growing log keeps,
+            // so it outlives the re-parse.
+            var entry = Entry(path: path, mtime: mtime ?? Date(timeIntervalSince1970: 0), record: record)
+            entry.generatedTitle = byPath[path]?.generatedTitle
+            entries.append(entry)
         }
 
         save(Snapshot(entries: entries), to: cacheURL, fileManager: fileManager)
@@ -84,20 +90,46 @@ nonisolated enum SessionRecallCache {
     }
 
     /// Set (or overwrite) the locally-generated title for the entry at
-    /// `logPath`, then persist. A no-op when no entry matches the path (e.g. the
-    /// log was deleted between scan and title generation). Cheap read-modify-
-    /// write of the whole snapshot: the file is small and titling is a rare,
-    /// background trickle, so there's no need for anything finer-grained.
+    /// `logPath`, then persist. When no entry matches the path, a live session
+    /// Session Recall hasn't scanned yet is parsed as `agent` and added, so its
+    /// title isn't lost; with no `agent` (or a log that won't parse, e.g. one
+    /// deleted between scan and title generation) it is a no-op. Cheap read-
+    /// modify-write of the whole snapshot: the file is small and titling is a
+    /// rare, background trickle, so there's no need for anything finer-grained.
     static func storeGeneratedTitle(
         _ title: String,
         forLogPath logPath: String,
         cacheURL: URL,
+        agent: SessionAgent? = nil,
         fileManager: FileManager = .default
     ) {
         var snapshot = load(from: cacheURL, fileManager: fileManager)
-        guard let idx = snapshot.entries.firstIndex(where: { $0.path == logPath }) else { return }
-        snapshot.entries[idx].generatedTitle = title
+        if let idx = snapshot.entries.firstIndex(where: { $0.path == logPath }) {
+            snapshot.entries[idx].generatedTitle = title
+        } else {
+            guard let agent,
+                  let record = SessionLogScanner.parse(
+                    SessionLogScanner.DiscoveredLog(url: URL(fileURLWithPath: logPath), agent: agent),
+                    fileManager: fileManager
+                  ) else { return }
+            // No mtime, so the next refresh re-parses it (keeping the title)
+            // instead of trusting a record parsed mid-session.
+            var entry = Entry(path: logPath, mtime: Date(timeIntervalSince1970: 0), record: record)
+            entry.generatedTitle = title
+            snapshot.entries.append(entry)
+        }
         save(snapshot, to: cacheURL, fileManager: fileManager)
+    }
+
+    /// The locally-generated title stored for `logPath`, or nil.
+    static func generatedTitle(
+        forLogPath logPath: String,
+        cacheURL: URL,
+        fileManager: FileManager = .default
+    ) -> String? {
+        load(from: cacheURL, fileManager: fileManager).entries
+            .first { $0.path == logPath && !($0.generatedTitle ?? "").isEmpty }?
+            .generatedTitle
     }
 
     /// Overlay an entry's persisted `generatedTitle` onto its record, so callers

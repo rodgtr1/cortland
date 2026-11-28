@@ -1,0 +1,119 @@
+import Foundation
+import SQLite3
+
+/// What Session Recall reads from agy's (Antigravity CLI's) own files, under
+/// `~/.gemini/antigravity-cli` (protocol §7.5). A conversation's transcript is
+/// `brain/<id>/.system_generated/logs/transcript_full.jsonl`, a line per step;
+/// its cwd, agy's own title, and a subagent's parent live in
+/// `conversation_summaries.db`, which agy writes and Cortland only reads.
+///
+/// `nonisolated` so scans run off the main thread despite the module's
+/// `@MainActor` default isolation.
+nonisolated enum AgySessionLog {
+    /// The transcript of conversation `id` under `root`.
+    static func transcriptURL(root: URL, conversationID id: String) -> URL {
+        root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
+    }
+
+    /// True for a line of an agy transcript (a step), whose shape is unlike
+    /// Claude's and Codex's: a top-level `type` beside a `step_index`.
+    static func isStep(_ object: [String: Any]) -> Bool {
+        object["step_index"] != nil
+    }
+
+    /// agy may write a step again as its status moves on; each `step_index`
+    /// counts once. False for a repeat.
+    static func firstSighting(_ step: [String: Any], seen: inout Set<Int>) -> Bool {
+        guard let index = (step["step_index"] as? NSNumber)?.intValue else { return true }
+        return seen.insert(index).inserted
+    }
+
+    /// What the person typed in a USER_INPUT step: agy wraps it as
+    /// `<USER_REQUEST>…</USER_REQUEST>` followed by metadata blocks, so this is
+    /// the text between those tags, or the whole content when they're missing.
+    static func userText(_ content: String) -> String {
+        guard let open = content.range(of: "<USER_REQUEST>") else { return content }
+        let rest = content[open.upperBound...]
+        guard let close = rest.range(of: "</USER_REQUEST>") else { return String(rest) }
+        return String(rest[..<close.lowerBound])
+    }
+
+    /// What a step adds to search and the preview, by role: the typed prompt
+    /// (USER_EXPLICIT input only), the model's reply, and each tool call as its
+    /// name and command (or agy's one-line summary of it), never tool output.
+    struct StepText: Equatable {
+        var user = ""
+        var assistant = ""
+        var tools: [String] = []
+    }
+
+    static func stepText(_ step: [String: Any]) -> StepText {
+        var out = StepText()
+        switch step["type"] as? String {
+        case "USER_INPUT":
+            if step["source"] as? String == "USER_EXPLICIT" {
+                out.user = userText(step["content"] as? String ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        case "PLANNER_RESPONSE":
+            out.assistant = step["content"] as? String ?? ""
+            for case let call as [String: Any] in step["tool_calls"] as? [Any] ?? [] {
+                let args = call["args"] as? [String: Any] ?? [:]
+                var pieces = [call["name"] as? String ?? ""]
+                if let command = args["CommandLine"] as? String {
+                    pieces.append(command)
+                } else if let summary = args["toolSummary"] as? String {
+                    pieces.append(summary)
+                }
+                out.tools.append(pieces.joined(separator: " ").trimmingCharacters(in: .whitespaces))
+            }
+        default:
+            break
+        }
+        return out
+    }
+
+    /// What agy's conversation index says about one conversation.
+    struct Summary: Equatable {
+        /// The first workspace, as a local path; nil when none is a file URL.
+        var cwd: String?
+        /// agy's generated title; often empty.
+        var title: String
+        /// The parent conversation of a subagent; empty for a root.
+        var parent: String
+    }
+
+    /// One row of `<root>/conversation_summaries.db`, opened read-only (agy may
+    /// be writing it; WAL lets a reader in). Nil when the file or the row is
+    /// missing or unreadable, and the session still lists without it.
+    static func summary(root: URL, conversationID: String) -> Summary? {
+        let path = root.appendingPathComponent("conversation_summaries.db").path
+        guard FileManager.default.isReadableFile(atPath: path) else { return nil }
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
+        sqlite3_busy_timeout(db, 1000)
+
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = "SELECT workspace_uris, title, parent_conversation_id FROM conversation_summaries "
+            + "WHERE conversation_id = ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
+        // SQLITE_TRANSIENT: SQLite copies the string before this call returns.
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(statement, 1, conversationID, -1, transient)
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+
+        func column(_ index: Int32) -> String {
+            sqlite3_column_text(statement, index).map { String(cString: $0) } ?? ""
+        }
+        // workspace_uris is a JSON array of file:// URIs.
+        let uris = (try? JSONSerialization.jsonObject(with: Data(column(0).utf8))) as? [Any] ?? []
+        let cwd = uris.lazy
+            .compactMap { ($0 as? String).flatMap(URL.init(string:)) }
+            .first { $0.isFileURL }?
+            .path
+        let title = column(1).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return Summary(cwd: cwd, title: title, parent: column(2))
+    }
+}

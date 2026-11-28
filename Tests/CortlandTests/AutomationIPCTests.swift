@@ -18,10 +18,10 @@ final class AutomationIPCTests: XCTestCase {
         """
         let command = try JSONDecoder().decode(IPCCommand.self, from: Data(json.utf8))
 
-        guard case let .paneSplit(decodedID, direction, cwd, argv, focus, worktree) = IPCCommandType.from(command) else {
+        guard case let .paneSplit(decodedID, direction, cwd, argv, focus, worktree, _, _) = IPCCommandType.from(command) else {
             return XCTFail("Expected paneSplit")
         }
-        XCTAssertEqual(decodedID, paneID)
+        XCTAssertEqual(decodedID, .id(paneID))
         if case .vertical = direction {} else { XCTFail("Expected vertical split") }
         XCTAssertEqual(cwd, "/tmp")
         XCTAssertEqual(argv ?? [], ["claude", "-p", "review tests"])
@@ -34,7 +34,7 @@ final class AutomationIPCTests: XCTestCase {
         {"action":"pane_split","pane_id":"\(UUID().uuidString)","direction":"right","worktree":"feature/login"}
         """
         let command = try JSONDecoder().decode(IPCCommand.self, from: Data(json.utf8))
-        guard case let .paneSplit(_, _, _, _, _, worktree) = IPCCommandType.from(command) else {
+        guard case let .paneSplit(_, _, _, _, _, worktree, _, _) = IPCCommandType.from(command) else {
             return XCTFail("Expected paneSplit")
         }
         XCTAssertEqual(worktree, "feature/login")
@@ -61,7 +61,7 @@ final class AutomationIPCTests: XCTestCase {
         guard case let .paneRun(decodedID, text) = IPCCommandType.from(command) else {
             return XCTFail("Expected paneRun")
         }
-        XCTAssertEqual(decodedID, paneID)
+        XCTAssertEqual(decodedID, .id(paneID))
         XCTAssertEqual(text, "swift test",
                        "text must arrive without a trailing return; the server sends Enter separately")
     }
@@ -153,7 +153,7 @@ final class AutomationIPCTests: XCTestCase {
         let cmd = try JSONDecoder().decode(IPCCommand.self, from: JSONSerialization.data(
             withJSONObject: ["action": "report_telemetry", "pane_id": paneID.uuidString, "telemetry": blob]))
 
-        guard case let .reportTelemetry(decodedPane, decodedUsage) = IPCCommandType.from(cmd) else {
+        guard case let .reportTelemetry(decodedPane, decodedUsage, _, _) = IPCCommandType.from(cmd) else {
             return XCTFail("Expected reportTelemetry")
         }
         XCTAssertEqual(decodedPane, paneID)
@@ -175,7 +175,7 @@ final class AutomationIPCTests: XCTestCase {
         let paneID = UUID()
         let cmd = try JSONDecoder().decode(IPCCommand.self, from: JSONSerialization.data(
             withJSONObject: ["action": "reset_telemetry", "pane_id": paneID.uuidString]))
-        guard case let .resetTelemetry(decodedPane) = IPCCommandType.from(cmd) else {
+        guard case let .resetTelemetry(decodedPane, _, _) = IPCCommandType.from(cmd) else {
             return XCTFail("Expected resetTelemetry")
         }
         XCTAssertEqual(decodedPane, paneID)
@@ -202,7 +202,7 @@ final class AutomationIPCTests: XCTestCase {
         guard case let .paneRead(decodedID, _, lines, isJSON, since) = IPCCommandType.from(command) else {
             return XCTFail("Expected paneRead")
         }
-        XCTAssertEqual(decodedID, paneID)
+        XCTAssertEqual(decodedID, .id(paneID))
         XCTAssertEqual(lines, 20)
         XCTAssertTrue(isJSON)
         XCTAssertNil(since)
@@ -235,7 +235,7 @@ final class AutomationIPCTests: XCTestCase {
         guard case let .paneRead(decodedID, source, _, _, since) = IPCCommandType.from(command) else {
             return XCTFail("Expected paneRead")
         }
-        XCTAssertEqual(decodedID, paneID)
+        XCTAssertEqual(decodedID, .id(paneID))
         XCTAssertEqual(source, "recent")
         XCTAssertEqual(since, "4321:8192")
     }

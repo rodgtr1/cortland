@@ -90,25 +90,46 @@ final class WorktreeFlowController {
         }
     }
 
-    func mergeWorktree(branch: String) {
+    /// Merges `branch` into the primary checkout, first staging all and
+    /// committing in `worktreePath` when `commitMessage` is given. Reports the
+    /// outcome to `completion` on the main thread; the Worktrees panel shows it.
+    func mergeWorktree(
+        branch: String,
+        worktreePath: String,
+        commitMessage: String?,
+        completion: @escaping @MainActor (WorktreeMergeOutcome) -> Void
+    ) {
         guard let repoRoot = activeRepoRoot() else {
-            presentWorktreeError("Worktrees need a pane inside a git repository.")
+            completion(.mergeFailed(error: "Worktrees need a pane inside a git repository."))
             return
         }
-        // Merging shells out to git in the primary checkout (dirty check, merge,
-        // conflict abort); do it off the main thread, then refresh and surface
-        // any failure — the guard/abort logic lives in WorktreeService.
+        // Commit and merge shell out to git (dirty check, merge, conflict
+        // abort); do it off the main thread. The guard/abort logic lives in
+        // WorktreeService.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try WorktreeService().mergeBranch(branch, intoPrimaryFrom: repoRoot) }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch result {
-                case .success(let summary):
-                    self.presentMergeSuccess(branch: branch, summary: summary)
-                case .failure(let error):
-                    self.presentWorktreeError(Self.worktreeErrorMessage(error))
+            let service = WorktreeService()
+            var committed = false
+            var outcome: WorktreeMergeOutcome
+            do {
+                if let commitMessage {
+                    try service.commitAll(worktreePath: worktreePath, message: commitMessage)
+                    committed = true
                 }
-                self.host?.worktreeRefreshPanel()
+                let summary = try service.mergeBranch(branch, intoPrimaryFrom: repoRoot)
+                outcome = .merged(output: summary, committed: committed)
+            } catch {
+                let message = Self.mergeErrorMessage(error)
+                if commitMessage == nil {
+                    outcome = .mergeFailed(error: message)
+                } else {
+                    outcome = committed ? .committedButMergeFailed(error: message) : .commitFailed(error: message)
+                }
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(outcome)
+                    self?.host?.worktreeRefreshPanel()
+                }
             }
         }
     }
@@ -131,18 +152,17 @@ final class WorktreeFlowController {
         alert.beginSheetModal(for: window)
     }
 
-    /// A merge that succeeds changes nothing visible in the panel, so say so:
-    /// the sheet carries git's own summary of what the merge did.
-    private func presentMergeSuccess(branch: String, summary: String) {
-        guard let window = host?.worktreeWindow else { return }
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = summary.hasPrefix("Already up to date")
-            ? "Nothing to merge from \(branch)"
-            : "Merged \(branch)"
-        alert.informativeText = summary
-        alert.addButton(withTitle: "OK")
-        alert.beginSheetModal(for: window)
+    /// Git's own output for a failed commit or merge; the panel already
+    /// says which step failed.
+    nonisolated private static func mergeErrorMessage(_ error: Error) -> String {
+        if case WorktreeService.WorktreeError.gitFailed(let message) = error { return message }
+        if case WorktreeService.WorktreeError.primaryHasUncommittedChanges = error {
+            return "The primary checkout has uncommitted changes. Commit or stash them before merging, so the merge can't discard local work."
+        }
+        if case WorktreeService.WorktreeError.notAGitRepository = error {
+            return "Not a git repository."
+        }
+        return error.localizedDescription
     }
 
     private static func worktreeErrorMessage(_ error: Error) -> String {

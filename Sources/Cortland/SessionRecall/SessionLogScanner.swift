@@ -1,7 +1,7 @@
 import Foundation
 import CortlandTelemetryCore
 
-/// Reads local Claude Code and Codex CLI session logs into unified
+/// Reads local Claude Code, Codex CLI, and agy session logs into unified
 /// `SessionRecord` values. Pure `Foundation`, no persistence — this is the
 /// parsing foundation of the Session Recall feature (find & resume a past
 /// agent session).
@@ -182,6 +182,54 @@ nonisolated enum SessionLogScanner {
         )
     }
 
+    /// Parse one agy conversation's transcript,
+    /// `<root>/brain/<id>/.system_generated/logs/transcript_full.jsonl`, or nil
+    /// if unreadable. The first USER_EXPLICIT input (unwrapped from
+    /// `<USER_REQUEST>`) is the title and the first `created_at` the time. The
+    /// transcript has no cwd, so it, agy's own title, and a subagent's parent
+    /// come from the conversation index (`AgySessionLog.summary`).
+    static func parseAgyTranscript(at url: URL, fileManager: FileManager = .default) -> SessionRecord? {
+        let conversationDir = url.deletingLastPathComponent()   // logs
+            .deletingLastPathComponent()                        // .system_generated
+            .deletingLastPathComponent()                        // <id>
+        let conversationID = conversationDir.lastPathComponent
+        let root = conversationDir.deletingLastPathComponent().deletingLastPathComponent()
+        var timestamp: Date?
+        var title: String?
+
+        let opened = forEachRecord(at: url) { step in
+            if timestamp == nil { timestamp = parseTimestamp(step["created_at"]) }
+            // USER_EXPLICIT is typed; other sources are injected.
+            if title == nil, step["type"] as? String == "USER_INPUT",
+               step["source"] as? String == "USER_EXPLICIT" {
+                let candidate = collapse(AgySessionLog.userText(step["content"] as? String ?? ""))
+                if !isWrapper(candidate) { title = candidate }
+            }
+            return !(timestamp != nil && title != nil)
+        }
+        guard opened else { return nil }
+        if timestamp == nil {
+            timestamp = fileModificationDate(of: url, fileManager: fileManager)
+        }
+
+        let summary = AgySessionLog.summary(root: root, conversationID: conversationID)
+        // A subagent's conversation joins its parent's session, so
+        // dedupeSessions keeps the parent's row.
+        let parent = summary?.parent ?? ""
+        let agentTitle = summary?.title ?? ""
+        return makeRecord(
+            agent: .agy,
+            cwd: summary?.cwd,
+            sessionID: parent.isEmpty ? conversationID : parent,
+            resumeID: conversationID,
+            timestamp: timestamp,
+            title: title,
+            aiTitle: agentTitle.isEmpty ? nil : agentTitle,
+            logPath: url.path,
+            isRootThread: parent.isEmpty
+        )
+    }
+
     /// One discovered log file paired with the agent that wrote it, so callers
     /// can decide *whether* to parse it (e.g. the incremental cache compares
     /// mtimes) before dispatching to the right parser.
@@ -196,11 +244,13 @@ nonisolated enum SessionLogScanner {
     static func scan(
         claudeProjectsRoot: URL,
         codexSessionsRoot: URL,
+        agyRoot: URL? = nil,
         fileManager: FileManager = .default
     ) -> [SessionRecord] {
         discoverLogs(
             claudeProjectsRoot: claudeProjectsRoot,
             codexSessionsRoot: codexSessionsRoot,
+            agyRoot: agyRoot,
             fileManager: fileManager
         ).compactMap { parse($0, fileManager: fileManager) }
     }
@@ -208,10 +258,12 @@ nonisolated enum SessionLogScanner {
     /// Enumerate every Claude + Codex log file under the two roots without
     /// parsing them. Split out from `scan` so the cache can stat each file and
     /// re-parse only the ones whose mtime changed. Order is Claude-then-Codex,
-    /// matching the pre-split `scan`.
+    /// matching the pre-split `scan`, then every agy conversation under
+    /// `agyRoot` (`~/.gemini/antigravity-cli`) when one is given.
     static func discoverLogs(
         claudeProjectsRoot: URL,
         codexSessionsRoot: URL,
+        agyRoot: URL? = nil,
         fileManager: FileManager = .default
     ) -> [DiscoveredLog] {
         var logs: [DiscoveredLog] = []
@@ -219,6 +271,10 @@ nonisolated enum SessionLogScanner {
             .map { DiscoveredLog(url: $0, agent: .claude) }
         logs += discoverCodexLogs(codexSessionsRoot, fileManager: fileManager)
             .map { DiscoveredLog(url: $0, agent: .codex) }
+        if let agyRoot {
+            logs += discoverAgyLogs(agyRoot, fileManager: fileManager)
+                .map { DiscoveredLog(url: $0, agent: .agy) }
+        }
         return logs
     }
 
@@ -227,6 +283,7 @@ nonisolated enum SessionLogScanner {
         switch log.agent {
         case .claude: return parseClaudeSession(at: log.url, fileManager: fileManager)
         case .codex: return parseCodexRollout(at: log.url, fileManager: fileManager)
+        case .agy: return parseAgyTranscript(at: log.url, fileManager: fileManager)
         }
     }
 
@@ -261,6 +318,21 @@ nonisolated enum SessionLogScanner {
         return urls
     }
 
+    /// The transcript sits under a hidden directory, so it is named outright
+    /// rather than listed.
+    private static func discoverAgyLogs(_ root: URL, fileManager: FileManager) -> [URL] {
+        guard let ids = try? fileManager.contentsOfDirectory(
+            atPath: root.appendingPathComponent("brain").path
+        ) else { return [] }
+        return ids.sorted().filter { !$0.hasPrefix(".") }.compactMap { id in
+            let url = AgySessionLog.transcriptURL(root: root, conversationID: id)
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                  !isDirectory.boolValue else { return nil }
+            return url
+        }
+    }
+
     private static func discoverCodexLogs(_ root: URL, fileManager: FileManager) -> [URL] {
         guard let enumerator = fileManager.enumerator(
             at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
@@ -288,7 +360,12 @@ nonisolated enum SessionLogScanner {
         logPath: String,
         isRootThread: Bool = true
     ) -> SessionRecord {
-        let verb = agent == .claude ? "claude --resume" : "codex resume"
+        let verb: String
+        switch agent {
+        case .claude: verb = "claude --resume"
+        case .codex: verb = "codex resume"
+        case .agy: verb = "agy --conversation"
+        }
         let resumeCommand: String
         if let cwd, !cwd.isEmpty {
             resumeCommand = "cd \(cwd) && \(verb) \(resumeID)"

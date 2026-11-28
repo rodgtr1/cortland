@@ -31,10 +31,11 @@ nonisolated enum InstalledSkillRefresher {
     static let managedFiles = ["SKILL.md", "agents/openai.yaml"]
 
     /// Where each agent loads user skills from. Claude Code and Codex read
-    /// `~/.claude/skills` and `~/.codex/skills`; Pi reads `~/.pi/agent/skills`.
-    /// All three take the same standard `SKILL.md` layout, so one copy per root.
+    /// `~/.claude/skills` and `~/.codex/skills`; Pi reads `~/.pi/agent/skills`
+    /// and agy `~/.gemini/config/skills`. All take the same standard `SKILL.md`
+    /// layout, so one copy per root.
     static func defaultInstallRoots(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
-        [".claude/skills", ".codex/skills", ".pi/agent/skills"].map {
+        [".claude/skills", ".codex/skills", ".pi/agent/skills", ".gemini/config/skills"].map {
             home.appendingPathComponent($0, isDirectory: true)
         }
     }

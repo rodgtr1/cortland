@@ -2,7 +2,42 @@ import Foundation
 import Cocoa
 
 class PaneModel: Identifiable, Hashable {
-    let id = UUID()
+    let id: UUID
+
+    /// The user's (or an agent's) name for this pane, accepted wherever a pane
+    /// id is. Nil when unnamed. Unique across the window; set through
+    /// `AutomationCoordinator.renamePane`, which checks the rules.
+    var name: String? {
+        didSet {
+            guard name != oldValue else { return }
+            NotificationCenter.default.post(name: .paneNameChanged, object: self)
+        }
+    }
+
+    /// The task line in this pane's header ("tk3f9.2 reviewer · working") when
+    /// it's a task's worker or lead. Set by the worker desk.
+    var taskTag: PaneTaskTag? {
+        didSet {
+            guard taskTag != oldValue else { return }
+            NotificationCenter.default.post(name: .paneNameChanged, object: self)
+        }
+    }
+
+    /// Every pane alive in the app, so a new pane's id can avoid the short ids
+    /// already in use. Weak, so a closed pane drops out once released.
+    private static let livePanes = NSHashTable<PaneModel>.weakObjects()
+
+    /// Ids of every live pane, lowercase.
+    static var liveIDs: [String] {
+        livePanes.allObjects.map { $0.id.uuidString.lowercased() }
+    }
+
+    /// What people call this pane, without the "#" ("482"): the last 3
+    /// characters of its id, longer only if another live pane's id ends the
+    /// same way.
+    var shortID: String {
+        PaneNames.shortID(id.uuidString, allIDs: Self.liveIDs)
+    }
     var isFocused: Bool = false
     var title: String = ""
     var currentDirectory: String = ""
@@ -12,6 +47,9 @@ class PaneModel: Identifiable, Hashable {
     var isInWorktree: Bool = false
     var agentState: AgentState = .idle
     var agentStateChangedAt = Date()
+    /// What the agent session running here is about, for the Agents panel.
+    /// Set by AutomationCoordinator; nil when the pane has no titled session.
+    var sessionTitle: String?
 
     /// True when a command in this pane exited non-zero while the pane was NOT
     /// being viewed (a background tab, or an unfocused split). It rides the same
@@ -63,8 +101,18 @@ class PaneModel: Identifiable, Hashable {
         case uncommittedChanges
     }
 
-    init() {
+    /// `id` restores a pane saved in the session; it is ignored when another
+    /// live pane already has it. A new pane gets an id ending in 3 digits no
+    /// live pane's id ends with, so its short id is 3 digits and unique.
+    init(id restoredID: UUID? = nil) {
+        let taken = Self.liveIDs
+        if let restoredID, !taken.contains(restoredID.uuidString.lowercased()) {
+            self.id = restoredID
+        } else {
+            self.id = PaneNames.newPaneID(taken: taken)
+        }
         self.isFocused = false
+        Self.livePanes.add(self)
     }
 
     func createTerminalViewController(

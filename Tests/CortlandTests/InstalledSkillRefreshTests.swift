@@ -172,7 +172,10 @@ final class InstalledSkillRefreshTests: XCTestCase {
         let home = URL(fileURLWithPath: "/home/x")
         XCTAssertEqual(
             InstalledSkillRefresher.defaultInstallRoots(home: home).map(\.path),
-            ["/home/x/.claude/skills", "/home/x/.codex/skills", "/home/x/.pi/agent/skills"]
+            [
+                "/home/x/.claude/skills", "/home/x/.codex/skills", "/home/x/.pi/agent/skills",
+                "/home/x/.gemini/config/skills"
+            ]
         )
     }
 

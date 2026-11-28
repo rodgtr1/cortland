@@ -65,4 +65,16 @@ nonisolated extension Notification.Name {
     /// `PaneModel`. The automation coordinator uses this to fail in-flight
     /// waits on that pane immediately instead of letting them run to timeout.
     static let paneDidClose = Notification.Name("PaneDidClose")
+
+    /// A pane was named, renamed, or had its name cleared. `object` is the
+    /// `PaneModel`. The tab bar and the pane's header redraw from it.
+    static let paneNameChanged = Notification.Name("PaneNameChanged")
+
+    /// A pane's own process ended. `object` is the `TerminalViewController`;
+    /// `userInfo["exitCode"]` is its exit code, absent when it has none.
+    static let terminalProcessDidExit = Notification.Name("TerminalProcessDidExit")
+
+    /// A task's state changed: a worker's status, a new worker, a task done.
+    /// Pane headers and the Agents panel redraw from it.
+    static let workerDeskChanged = Notification.Name("WorkerDeskChanged")
 }
