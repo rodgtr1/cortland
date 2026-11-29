@@ -50,19 +50,29 @@ nonisolated enum LiveSessionTitles {
     }
 
     /// Whether `path` is a `.jsonl` log under `agent`'s session directory in
-    /// `home`, symlinks resolved. Guards a path a pane reports before Cortland
-    /// reads it. The log may not be written yet at SessionStart; its directory
-    /// must exist.
+    /// `home`. See `canonicalAgentLog`.
     static func isAgentLog(_ path: String, agent: SessionAgent, home: URL) -> Bool {
-        guard path.hasPrefix("/"), path.hasSuffix(".jsonl"), path.utf8.count <= 4096 else { return false }
+        canonicalAgentLog(path, agent: agent, home: home) != nil
+    }
+
+    /// `path` with every symlink resolved, when it is a `.jsonl` log under
+    /// `agent`'s session directory in `home`; nil otherwise. Guards a path a
+    /// pane reports before Cortland reads it, and gives the spelling the
+    /// Session Recall scan and cache use. The log may not be written yet at
+    /// SessionStart; its directory must exist. A dangling symlink is refused,
+    /// since its target could be created anywhere later.
+    static func canonicalAgentLog(_ path: String, agent: SessionAgent, home: URL) -> String? {
+        guard path.hasPrefix("/"), path.hasSuffix(".jsonl"), path.utf8.count <= 4096,
+              !path.utf8.contains(0) else { return nil }
         let file = URL(fileURLWithPath: path)
         guard let dir = realPath(file.deletingLastPathComponent().path),
-              let root = realPath(sessionRoot(for: agent, home: home).path) else { return false }
-        let resolved = FileManager.default.fileExists(atPath: path)
+              let root = realPath(sessionRoot(for: agent, home: home).path) else { return nil }
+        var info = stat()
+        let resolved = lstat(path, &info) == 0
             ? realPath(path)
             : dir + "/" + file.lastPathComponent
-        guard let resolved else { return false }
-        return resolved.hasPrefix(root + "/")
+        guard let resolved, resolved.hasPrefix(root + "/") else { return nil }
+        return resolved
     }
 
     /// `realpath(3)`: every symlink resolved, or nil when the path is missing.
@@ -93,6 +103,12 @@ nonisolated enum LiveSessionTitles {
                 String(reply.prefix(SessionTitler.maxReplyChars)))
     }
 
+    /// The turns hold a prompt and a reply after it: enough for `opening`.
+    static func hasOpening(_ turns: [SessionTranscript.Turn]) -> Bool {
+        guard let first = turns.firstIndex(where: { $0.role == .user }) else { return false }
+        return turns[(first + 1)...].contains { $0.role == .assistant }
+    }
+
     /// Titles the session logged at `logPath`. Blocks (file reads, maybe an
     /// Ollama call); run it off the main thread. A title the model makes is
     /// stored in the cache, so neither this nor Session Recall makes it again.
@@ -109,7 +125,7 @@ nonisolated enum LiveSessionTitles {
             ? SessionLogScanner.parse(SessionLogScanner.DiscoveredLog(url: url, agent: agent))
             : nil
         let exchange = cached == nil && record?.aiTitle == nil
-            ? opening(of: SessionTranscript.turns(at: url))
+            ? opening(of: SessionTranscript.turns(at: url, until: hasOpening))
             : (prompt: "", reply: "")
         switch source(cachedTitle: cached, agentTitle: record?.aiTitle, prompt: exchange.prompt, reply: exchange.reply) {
         case .cached(let title), .agent(let title):
@@ -135,7 +151,8 @@ final class LiveSessionTitleQueue {
     var onTitled: ((_ logPath: String, _ title: String) -> Void)?
 
     private let resolver: Resolver
-    private let queue = DispatchQueue(label: "app.cortland.live-session-titles", qos: .utility)
+    /// Shared with Session Recall's titling: one Ollama call at a time.
+    private let queue = SessionTitler.ollamaQueue
     private var inFlight: Set<String> = []
     private var finished: Set<String> = []
     private var titles: [String: String] = [:]

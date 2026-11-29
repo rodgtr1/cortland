@@ -128,6 +128,7 @@ extension AutomationCoordinator {
         let terminal = pane(paneID)?.terminalViewController
         guard let terminal, acceptsMessages(terminal) else {
             desk.outbox[paneID] = nil  // nobody left to read it
+            if terminal?.noticeText == WorkerDesk.heldNotice { terminal?.setNotice(nil) }
             return
         }
         guard var queue = desk.outbox[paneID], !queue.isEmpty else {
@@ -199,8 +200,12 @@ extension AutomationCoordinator {
     @objc func terminalProcessDidExit(_ notification: Notification) {
         guard let terminal = notification.object as? TerminalViewController,
               let host,
-              let pane = host.automationTabs.lazy.flatMap(\.panes).first(where: { $0.terminalViewController === terminal }),
-              let lead = desk.parentOf[pane.id] else { return }
+              let pane = host.automationTabs.lazy.flatMap(\.panes).first(where: { $0.terminalViewController === terminal }) else { return }
+        // A pane that ran the agent directly (Session Recall resume, a
+        // Worktrees launch, task spawn) has no shell prompt to end its
+        // session, so the program's exit does.
+        endSession(paneID: pane.id)
+        guard let lead = desk.parentOf[pane.id] else { return }
         let exitCode = notification.userInfo?["exitCode"] as? Int
         let workerRef = desk.task(ofWorker: pane.id)
         let worker = workerRef.flatMap { desk.tasks[$0.id]?.workers[$0.index] }

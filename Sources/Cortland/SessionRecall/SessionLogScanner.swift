@@ -294,6 +294,7 @@ nonisolated enum SessionLogScanner {
         return scan(
             claudeProjectsRoot: home.appendingPathComponent(".claude/projects"),
             codexSessionsRoot: home.appendingPathComponent(".codex/sessions"),
+            agyRoot: home.appendingPathComponent(".gemini/antigravity-cli"),
             fileManager: fileManager
         )
     }

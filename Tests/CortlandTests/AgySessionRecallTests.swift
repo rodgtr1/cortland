@@ -88,6 +88,33 @@ final class AgySessionRecallTests: XCTestCase {
         XCTAssertEqual(record.resumeCommand, "cd /work/app && agy --conversation c1")
     }
 
+    func testANewerSummariesDatabaseRefreshesACachedAgyRecord() throws {
+        try writeTranscript("c1", rootLines)
+        try writeSummaries([("c1", #"["file:///work/app"]"#, "Dark mode", "")])
+        let cacheURL = home.appendingPathComponent("cache.json")
+        func refresh() -> SessionRecord? {
+            SessionRecallCache.refresh(
+                claudeProjectsRoot: home.appendingPathComponent(".claude/projects"),
+                codexSessionsRoot: home.appendingPathComponent(".codex/sessions"),
+                agyRoot: agyRoot, cacheURL: cacheURL
+            ).first
+        }
+        XCTAssertEqual(refresh()?.aiTitle, "Dark mode")
+
+        // agy retitles the conversation; the transcript doesn't change.
+        let dbPath = agyRoot.appendingPathComponent("conversation_summaries.db").path
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE conversation_summaries SET title = 'Theme toggle', "
+            + "workspace_uris = '[\"file:///work/other\"]'", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(10)], ofItemAtPath: dbPath)
+
+        let record = try XCTUnwrap(refresh())
+        XCTAssertEqual(record.aiTitle, "Theme toggle")
+        XCTAssertEqual(record.cwd, "/work/other")
+    }
+
     func testRowStillListsWithoutTheDatabase() throws {
         try writeTranscript("c1", rootLines)
         let record = try XCTUnwrap(SessionLogScanner.parse(SessionLogScanner.DiscoveredLog(
@@ -117,16 +144,23 @@ final class AgySessionRecallTests: XCTestCase {
         XCTAssertEqual(rows.map(\.resumeID), ["parent"])
     }
 
-    func testPreviewAndSearchReadEachStepOnce() throws {
-        let url = try writeTranscript("c1", rootLines)
+    func testPreviewAndSearchReadEachStepOnceAsItsLatestSighting() throws {
+        // Step 2 is rewritten after step 3 appeared: it keeps its place and
+        // shows what agy wrote last.
+        let url = try writeTranscript("c1", [
+            rootLines[1],
+            #"{"step_index":2,"type":"PLANNER_RESPONSE","status":"RUNNING","content":"Thinking"}"#,
+            #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Built it."}"#,
+            #"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"I'll add the toggle.","tool_calls":[{"name":"run_command","args":{"CommandLine":"swift build"}},{"name":"view_file","args":{"toolSummary":"Read Theme.swift"}}]}"#,
+        ])
         let turns = SessionTranscript.turns(at: url)
-        XCTAssertEqual(turns.map(\.role), [.user, .assistant, .tool, .tool])
+        XCTAssertEqual(turns.map(\.role), [.user, .assistant, .tool, .tool, .assistant])
         XCTAssertEqual(turns.map(\.text), ["Add a   dark mode", "I'll add the toggle.", "run_command swift build",
-                                           "view_file Read Theme.swift"])
+                                           "view_file Read Theme.swift", "Built it."])
 
         let lines = SessionBodyText.extractLines(at: url)
         XCTAssertEqual(lines, ["add a dark mode", "i'll add the toggle.", "run_command swift build",
-                               "view_file read theme.swift"])
+                               "view_file read theme.swift", "built it."])
     }
 
     func testLiveTitlesKnowTheAgyRoot() throws {
@@ -136,8 +170,25 @@ final class AgySessionRecallTests: XCTestCase {
         XCTAssertFalse(LiveSessionTitles.isAgentLog(url.path, agent: .claude, home: home))
     }
 
+    func testDefaultRootsScanIncludesAgy() throws {
+        try writeTranscript("c1", rootLines)
+        let records = SessionLogScanner.scanDefaultRoots(fileManager: HomeFileManager(home: home))
+        XCTAssertEqual(records.map(\.agent), [.agy])
+        XCTAssertEqual(records.first?.resumeID, "c1")
+    }
+
     func testLaunchLedgerRecordsAgy() {
         XCTAssertEqual(SessionLaunchLedger.agentName(for: ["/opt/bin/agy", "x"]), "agy")
         XCTAssertEqual(SessionLaunchLedger.agentName(for: ["antigravity"]), "agy")
     }
+}
+
+/// A file manager whose home is a temp folder, for scans of the default roots.
+private final class HomeFileManager: FileManager, @unchecked Sendable {
+    private let home: URL
+    init(home: URL) {
+        self.home = home
+        super.init()
+    }
+    override var homeDirectoryForCurrentUser: URL { home }
 }

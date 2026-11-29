@@ -61,7 +61,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// The agent session each pane is in, by the log its telemetry hook
     /// reports. A title is kept for its log, so a pane that moves to a new
     /// session (/clear, a second agent) drops it.
-    private var paneSessionLog: [UUID: String] = [:]
+    var paneSessionLog: [UUID: String] = [:]
     /// Titles sessions for the Agents panel; nil when `[session_titles]` is
     /// off (or not yet applied), which leaves rows on their tab titles.
     private var sessionTitleQueue: LiveSessionTitleQueue?
@@ -1095,8 +1095,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let live = Set(host?.automationTabs.flatMap { $0.panes.map(\.id) } ?? [])
         paneSessionLog = paneSessionLog.filter { $0.key == paneID || live.contains($0.key) }
-        if let logPath, let known = LiveSessionTitles.agent(named: agent),
-           LiveSessionTitles.isAgentLog(logPath, agent: known, home: home) {
+        if let reported = logPath, let known = LiveSessionTitles.agent(named: agent),
+           let logPath = LiveSessionTitles.canonicalAgentLog(reported, agent: known, home: home) {
             paneSessionLog[paneID] = logPath
             // A brand-new log has nothing to title yet; the queue lets it be
             // asked again after the first turn.
@@ -1107,7 +1107,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         }
     }
 
-    private func endSession(paneID: UUID) {
+    func endSession(paneID: UUID) {
         guard paneSessionLog.removeValue(forKey: paneID) != nil else { return }
         applySessionTitle(paneID: paneID)
     }

@@ -64,7 +64,9 @@ nonisolated enum SessionBodyText {
     /// all: half a JSON record is not a record.
     static func extract(at url: URL, byteBudget: Int = maxBytesPerFile) -> Extraction {
         var extraction = Extraction()
-        var agySteps = Set<Int>()
+        // An agy transcript is all steps; they're added at the end, once each
+        // step's latest sighting is known.
+        var agySteps = AgySessionLog.LatestSteps()
         let opened = TranscriptLineReader.forEachLine(
             inFileAt: url.path,
             maxLineBytes: max(byteBudget, 1)
@@ -74,12 +76,7 @@ nonisolated enum SessionBodyText {
                 extraction.isTruncated = true
             } else if let object = SessionLogScanner.jsonObject(from: line) {
                 if AgySessionLog.isStep(object) {
-                    if AgySessionLog.firstSighting(object, seen: &agySteps) {
-                        let text = AgySessionLog.stepText(object)
-                        add(text.user, into: &extraction.lines)
-                        add(text.assistant, into: &extraction.lines)
-                        for tool in text.tools { add(tool, into: &extraction.lines) }
-                    }
+                    agySteps.add(object)
                 } else {
                     appendText(from: object, into: &extraction.lines)
                 }
@@ -91,6 +88,11 @@ nonisolated enum SessionBodyText {
             return true
         }
         guard opened else { return Extraction() }
+        for text in agySteps.texts {
+            add(text.user, into: &extraction.lines)
+            add(text.assistant, into: &extraction.lines)
+            for tool in text.tools { add(tool, into: &extraction.lines) }
+        }
         extraction.characters = extraction.lines.reduce(0) { $0 + $1.count }
         return extraction
     }

@@ -23,6 +23,11 @@ nonisolated enum SessionRecallCache {
         /// when the cache hands records back. Optional, so caches written before
         /// this field still decode (missing key → nil).
         var generatedTitle: String? = nil
+        /// For an agy session, the modification time of agy's conversation
+        /// index when the record was parsed: its cwd and title live there, so
+        /// a newer index re-parses the record even when the transcript is
+        /// unchanged. Nil for other agents (and caches written before this).
+        var summariesMTime: Date? = nil
     }
 
     /// The whole persisted cache. A wrapper struct (rather than a bare array)
@@ -34,6 +39,10 @@ nonisolated enum SessionRecallCache {
             self.entries = entries
         }
     }
+
+    /// Serializes the cache file's read-modify-write between the Session
+    /// Recall refresh and the titlers that store into it from other queues.
+    private static let lock = NSLock()
 
     // MARK: - Public API
 
@@ -62,15 +71,18 @@ nonisolated enum SessionRecallCache {
             agyRoot: agyRoot,
             fileManager: fileManager
         )
+        let summariesMTime = agyRoot.flatMap { summariesModificationDate(agyRoot: $0, fileManager: fileManager) }
 
         var entries: [Entry] = []
         for log in logs {
             let path = log.url.path
             let mtime = fileModificationDate(of: log.url, fileManager: fileManager)
+            let indexMTime = log.agent == .agy ? summariesMTime : nil
 
             if let mtime,
                let cached = byPath[path],
-               sameMTime(cached.mtime, mtime) {
+               sameMTime(cached.mtime, mtime),
+               sameMTime(cached.summariesMTime, indexMTime) {
                 // Unchanged since last scan: reuse the cached record, no parse.
                 entries.append(cached)
                 continue
@@ -82,9 +94,29 @@ nonisolated enum SessionRecallCache {
             // so it outlives the re-parse.
             var entry = Entry(path: path, mtime: mtime ?? Date(timeIntervalSince1970: 0), record: record)
             entry.generatedTitle = byPath[path]?.generatedTitle
+            entry.summariesMTime = indexMTime
             entries.append(entry)
         }
 
+        // A title stored while the scan ran is in the file now, not in
+        // `previous`; read it again under the lock so the save keeps it.
+        lock.lock()
+        defer { lock.unlock() }
+        let current = load(from: cacheURL, fileManager: fileManager)
+        var storedTitles: [String: String] = [:]
+        for entry in current.entries {
+            if let title = entry.generatedTitle, !title.isEmpty { storedTitles[entry.path] = title }
+        }
+        let scanned = Set(entries.map(\.path))
+        for index in entries.indices {
+            if let title = storedTitles[entries[index].path] { entries[index].generatedTitle = title }
+        }
+        // A live session titled before any scan found it stays until a scan
+        // sees it or its log is gone.
+        for entry in current.entries where !scanned.contains(entry.path) && storedTitles[entry.path] != nil
+            && fileManager.fileExists(atPath: entry.path) {
+            entries.append(entry)
+        }
         save(Snapshot(entries: entries), to: cacheURL, fileManager: fileManager)
         return entries.map(recordWithGeneratedTitle)
     }
@@ -103,6 +135,8 @@ nonisolated enum SessionRecallCache {
         agent: SessionAgent? = nil,
         fileManager: FileManager = .default
     ) {
+        lock.lock()
+        defer { lock.unlock() }
         var snapshot = load(from: cacheURL, fileManager: fileManager)
         if let idx = snapshot.entries.firstIndex(where: { $0.path == logPath }) {
             snapshot.entries[idx].generatedTitle = title
@@ -177,6 +211,22 @@ nonisolated enum SessionRecallCache {
 
     private static func fileModificationDate(of url: URL, fileManager: FileManager) -> Date? {
         (try? fileManager.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+    }
+
+    /// The latest change to agy's `conversation_summaries.db`, counting its
+    /// write-ahead log (where agy's writes sit until a checkpoint).
+    private static func summariesModificationDate(agyRoot: URL, fileManager: FileManager) -> Date? {
+        let db = agyRoot.appendingPathComponent("conversation_summaries.db")
+        let wal = agyRoot.appendingPathComponent("conversation_summaries.db-wal")
+        return [db, wal].compactMap { fileModificationDate(of: $0, fileManager: fileManager) }.max()
+    }
+
+    private static func sameMTime(_ a: Date?, _ b: Date?) -> Bool {
+        switch (a, b) {
+        case (nil, nil): return true
+        case let (a?, b?): return sameMTime(a, b)
+        default: return false
+        }
     }
 
     /// Compare mtimes with a sub-microsecond tolerance so a JSON float

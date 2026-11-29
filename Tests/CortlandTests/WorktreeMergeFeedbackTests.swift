@@ -94,6 +94,20 @@ final class WorktreeMergeFeedbackTests: XCTestCase {
         XCTAssertFalse(WorktreeMergeFeedback.draftApplies(draftedFor: "/r.worktrees/a", openDialogPath: nil))
     }
 
+    func testTheMergeSpinnerShowsOnlyInTheRepositoryItRunsIn() {
+        let running = "Merging feature into main…"
+        XCTAssertEqual(WorktreesPanelViewController.shownActivity(running, startedIn: "/r", primaryRoot: "/r/"), running)
+        XCTAssertNil(WorktreesPanelViewController.shownActivity(running, startedIn: "/r", primaryRoot: "/other"))
+        XCTAssertNil(WorktreesPanelViewController.shownActivity(running, startedIn: "/r", primaryRoot: nil))
+        XCTAssertNil(WorktreesPanelViewController.shownActivity(nil, startedIn: "/r", primaryRoot: "/r"))
+    }
+
+    func testADraftNeverOverwritesWhatThePersonTypedMeanwhile() {
+        XCTAssertTrue(GitPanelViewController.draftMayFill(typedBefore: "", typedNow: ""))
+        XCTAssertTrue(GitPanelViewController.draftMayFill(typedBefore: "wip", typedNow: "wip"))
+        XCTAssertFalse(GitPanelViewController.draftMayFill(typedBefore: "", typedNow: "Fix the watcher"))
+    }
+
     // MARK: - Real git (temporary repositories)
 
 

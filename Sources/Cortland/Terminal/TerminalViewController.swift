@@ -1000,8 +1000,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         }
         agentAwareTerminalView.onInput = { [weak self] data in
             let bytes = [UInt8](data)
+            // Read now, not on the hop: the flag is up only during the send.
+            let programmatic = self?.isProgrammaticSend ?? false
             DispatchQueue.main.async {
-                self?.handleTerminalInput(bytes[...])
+                self?.handleTerminalInput(bytes[...], programmatic: programmatic)
             }
         }
         terminalView = agentAwareTerminalView
@@ -1659,7 +1661,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: dismissWork)
     }
 
+    /// Also forgets the notice it may have shown (it auto-dismisses, or
+    /// another banner replaces it), so `setNotice` can show it again.
     private func hideBanner() {
+        noticeText = nil
         bannerDismissWork?.cancel()
         bannerDismissWork = nil
         bannerView?.removeFromSuperview()
@@ -1784,23 +1789,28 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         terminalView.scrollDown(lines: target - currentTop)
     }
 
-    private func handleTerminalInput(_ bytes: ArraySlice<UInt8>) {
+    private func handleTerminalInput(_ bytes: ArraySlice<UInt8>, programmatic: Bool) {
         agentStateDetector.handleUserInput(bytes: bytes)
         // Text Cortland typed itself (send(text:), send(key:)) isn't the
-        // person typing. Each such send arrives here once, in order.
-        if programmaticSendsPending > 0 {
-            programmaticSendsPending -= 1
-            return
-        }
+        // person typing.
+        if programmatic { return }
         lastKeyAt = Date()
         hasUnsentInput = Self.leavesUnsentInput(after: bytes, before: hasUnsentInput)
     }
 
     // MARK: - Messages from other panes
 
-    /// Sends from `send(text:)` / `send(key:)` still to come through
-    /// `handleTerminalInput`, so they don't count as the person typing.
-    private var programmaticSendsPending = 0
+    /// Up while `send(text:)` / `send(key:)` hands bytes to the terminal
+    /// view, which reports them through `onInput` synchronously; those bytes
+    /// don't count as the person typing. A flag, not a count, so a send the
+    /// view filters out (a focus or mouse report) can't leave one behind.
+    private var isProgrammaticSend = false
+
+    private func sendProgrammatically(_ text: String) {
+        isProgrammaticSend = true
+        defer { isProgrammaticSend = false }
+        terminalView.send(txt: text)
+    }
 
     /// When the person last pressed a key in this pane.
     private(set) var lastKeyAt: Date?
@@ -1858,8 +1868,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     func setNotice(_ text: String?) {
         if let text {
             guard noticeText != text else { return }
-            noticeText = text
             showBanner(title: text, action: nil)
+            noticeText = text
         } else if noticeText != nil {
             noticeText = nil
             hideBanner()
@@ -1910,8 +1920,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     func send(text: String) {
         // Send text to the terminal
         guard !text.isEmpty else { return }
-        programmaticSendsPending += 1
-        terminalView.send(txt: text)
+        sendProgrammatically(text)
     }
 
     /// An agent hook reported this pane's state over the control socket instead
@@ -1949,8 +1958,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         case "left": sequence = terminalView.getTerminal().applicationCursor ? "\u{1B}OD" : "\u{1B}[D"
         default: return false
         }
-        programmaticSendsPending += 1
-        terminalView.send(txt: sequence)
+        sendProgrammatically(sequence)
         return true
     }
 

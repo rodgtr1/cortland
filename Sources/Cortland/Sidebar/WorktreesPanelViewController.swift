@@ -87,6 +87,9 @@ final class WorktreesPanelViewController: NSViewController {
     /// Primary checkout of the repository the rows were last loaded for.
     private var primaryRoot: String?
     private var activity: String?
+    /// Primary checkout of the repository the running merge is in; the
+    /// spinner shows only while the panel shows that repository.
+    private var activityRoot: String?
     private var runningMerges = 0
     /// Branch offered for removal after its merge landed.
     private var removeOfferBranch: String?
@@ -95,6 +98,9 @@ final class WorktreesPanelViewController: NSViewController {
     private var commitMessageConfig = CommitMessageConfig()
     private let commitMessageGenerator = CommitMessageGenerator()
     private var isGeneratingCommitMessage = false
+    /// Bumped when the merge sheet closes, so a draft still running for it
+    /// can't hold the next sheet on "Drafting…".
+    private var draftRequestID = 0
     /// The merge sheet while it's open, so a late draft can find it.
     private var mergeSheet: MergeSheet?
 
@@ -307,7 +313,15 @@ final class WorktreesPanelViewController: NSViewController {
 
     private func clearMessage() { setMessage("", root: nil) }
 
+    /// The merge activity to show while the panel shows `primaryRoot`: only
+    /// the one started in that repository.
+    nonisolated static func shownActivity(_ activity: String?, startedIn activityRoot: String?, primaryRoot: String?) -> String? {
+        guard let activity, sameRepository(messageRoot: activityRoot, primaryRoot: primaryRoot) else { return nil }
+        return activity
+    }
+
     private func renderMessage() {
+        let activity = Self.shownActivity(self.activity, startedIn: activityRoot, primaryRoot: primaryRoot)
         activityRow.isHidden = activity == nil
         activityLabel.stringValue = activity ?? ""
         if activity == nil { spinner.stopAnimation(nil) } else { spinner.startAnimation(nil) }
@@ -370,8 +384,8 @@ final class WorktreesPanelViewController: NSViewController {
         let activeRoot = delegate?.worktreesPanelActiveRepoRoot(self)
 
         guard let repoRoot = activeRoot else {
-            if !message.isEmpty { clearMessage() }
             primaryRoot = nil
+            if !message.isEmpty { clearMessage() } else if activity != nil { renderMessage() }
             rows = []
             emptyLabel.isHidden = false
             tableView.reloadData()
@@ -409,6 +423,8 @@ final class WorktreesPanelViewController: NSViewController {
                 if !self.message.isEmpty,
                    !Self.sameRepository(messageRoot: self.messageRoot, primaryRoot: primaryPath) {
                     self.clearMessage()
+                } else if self.activity != nil {
+                    self.renderMessage()   // the spinner follows the repository
                 }
                 self.emptyLabel.isHidden = true
                 guard newRows != self.rows else { return }   // no-op refresh: don't churn
@@ -632,6 +648,9 @@ final class WorktreesPanelViewController: NSViewController {
         sheet.alert.beginSheetModal(for: window) { [weak self] response in
             guard let self else { return }
             self.mergeSheet = nil
+            // A draft still running is for this sheet only.
+            self.draftRequestID += 1
+            self.isGeneratingCommitMessage = false
             guard response == .alertFirstButtonReturn else { return }
             let commitMessage = sheet.willCommitAndMerge ? sheet.commitMessage : nil
             guard commitMessage != nil || check.canMerge else { return }
@@ -645,6 +664,7 @@ final class WorktreesPanelViewController: NSViewController {
         let root = primaryRoot
         setMessage("", root: root)
         runningMerges += 1
+        activityRoot = root
         activity = WorktreeMergeFeedback.activity(branch: branch, target: target, committing: commitMessage != nil)
         renderMessage()
         delegate?.worktreesPanel(
@@ -672,6 +692,8 @@ final class WorktreesPanelViewController: NSViewController {
         let config = commitMessageConfig
         let generator = commitMessageGenerator
         isGeneratingCommitMessage = true
+        draftRequestID += 1
+        let requestID = draftRequestID
         sheet.showError(nil)
         sheet.syncGenerateButton(isGenerating: true)
 
@@ -679,7 +701,7 @@ final class WorktreesPanelViewController: NSViewController {
             let result = generator.generate(in: path, stagedOnly: false, config: config)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    guard let self, self.draftRequestID == requestID else { return }
                     self.isGeneratingCommitMessage = false
                     self.mergeSheet?.syncGenerateButton(isGenerating: false)
                     guard let open = self.mergeSheet,

@@ -99,6 +99,35 @@ final class LiveSessionTitlesTests: XCTestCase {
         XCTAssertTrue(LiveSessionTitles.isAgentLog(viaLink, agent: .codex, home: home))
     }
 
+    func testDanglingSymlinkIsRefused() throws {
+        let link = claudeDir.appendingPathComponent("dangling.jsonl")
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: home.appendingPathComponent("later.jsonl").path)
+        XCTAssertNil(LiveSessionTitles.canonicalAgentLog(link.path, agent: .claude, home: home))
+        XCTAssertFalse(LiveSessionTitles.isAgentLog(link.path, agent: .claude, home: home))
+    }
+
+    func testSiblingWithTheRootAsPrefixAndNULAreRefused() throws {
+        let evil = home.appendingPathComponent(".claude/projects-evil")
+        try fm.createDirectory(at: evil, withIntermediateDirectories: true)
+        let log = try write(claudeLog, to: evil.appendingPathComponent("s.jsonl"))
+        XCTAssertNil(LiveSessionTitles.canonicalAgentLog(log, agent: .claude, home: home))
+        let nul = claudeDir.path + "/a\u{0}b.jsonl"
+        XCTAssertNil(LiveSessionTitles.canonicalAgentLog(nul, agent: .claude, home: home))
+    }
+
+    func testCanonicalPathResolvesASymlinkedRoot() throws {
+        let realRoot = home.appendingPathComponent("real-codex")
+        try fm.createDirectory(at: realRoot.appendingPathComponent("day"), withIntermediateDirectories: true)
+        try fm.removeItem(at: home.appendingPathComponent(".codex/sessions"))
+        try fm.createSymbolicLink(at: home.appendingPathComponent(".codex/sessions"), withDestinationURL: realRoot)
+        let viaLink = try write(codexLog, to: home.appendingPathComponent(".codex/sessions/day/r.jsonl"))
+        XCTAssertEqual(LiveSessionTitles.canonicalAgentLog(viaLink, agent: .codex, home: home),
+                       realRoot.appendingPathComponent("day/r.jsonl").path)
+        // Not yet written: the resolved directory plus the file name.
+        XCTAssertEqual(LiveSessionTitles.canonicalAgentLog(home.path + "/.codex/sessions/day/new.jsonl", agent: .codex, home: home),
+                       realRoot.appendingPathComponent("day/new.jsonl").path)
+    }
+
     // MARK: - Title source
 
     func testSourcePrefersCacheThenAgentThenModel() {
@@ -142,6 +171,25 @@ final class LiveSessionTitlesTests: XCTestCase {
     }
 
     // MARK: - Resolving
+
+    func testTheOpeningReadStopsAtTheFirstReply() throws {
+        let later = (0..<50).map { #"{"type":"user","message":{"role":"user","content":"later prompt \#($0)"}}"# }
+        let url = claudeDir.appendingPathComponent("long.jsonl")
+        _ = try write(claudeLog + "\n" + later.joined(separator: "\n"), to: url)
+        let opening = SessionTranscript.turns(at: url, until: LiveSessionTitles.hasOpening)
+        XCTAssertEqual(opening.map(\.text), ["fix the flaky watcher test", "Looking at the watcher."])
+        XCTAssertEqual(SessionTranscript.turns(at: url).count, 52, "without a stop it reads the whole log")
+
+        // agy: the reply step closes the opening too.
+        let agyURL = home.appendingPathComponent("agy.jsonl")
+        _ = try write("""
+        {"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>add tests</USER_REQUEST>"}
+        {"step_index":1,"type":"PLANNER_RESPONSE","content":"Adding them."}
+        {"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>more</USER_REQUEST>"}
+        """, to: agyURL)
+        XCTAssertEqual(SessionTranscript.turns(at: agyURL, until: LiveSessionTitles.hasOpening).map(\.text),
+                       ["add tests", "Adding them."])
+    }
 
     func testClaudesOwnTitleNeedsNoModel() throws {
         let path = try write(claudeLog + "\n{\"type\":\"ai-title\",\"aiTitle\":\"Fix flaky watcher\"}\n",
@@ -187,6 +235,41 @@ final class LiveSessionTitlesTests: XCTestCase {
             cacheURL: cacheURL
         )
         XCTAssertEqual(records.first { $0.logPath == path }?.generatedTitle, "Dark mode toggle")
+    }
+
+    func testATitleStoredWhileRefreshScansIsKept() throws {
+        let path = try write(codexLog, to: codexDir.appendingPathComponent("rollout-abc.jsonl"))
+        let claudeRoot = home.appendingPathComponent(".claude/projects")
+        let codexRoot = home.appendingPathComponent(".codex/sessions")
+        _ = SessionRecallCache.refresh(claudeProjectsRoot: claudeRoot, codexSessionsRoot: codexRoot, cacheURL: cacheURL)
+
+        // The titler stores its title in the middle of the next scan.
+        let cacheURL = self.cacheURL!
+        let midScan = HookedFileManager {
+            SessionRecallCache.storeGeneratedTitle("Dark mode toggle", forLogPath: path, cacheURL: cacheURL)
+        }
+        let records = SessionRecallCache.refresh(
+            claudeProjectsRoot: claudeRoot, codexSessionsRoot: codexRoot, cacheURL: cacheURL, fileManager: midScan
+        )
+        XCTAssertTrue(midScan.fired)
+        XCTAssertEqual(records.first { $0.logPath == path }?.generatedTitle, "Dark mode toggle")
+        XCTAssertEqual(SessionRecallCache.generatedTitle(forLogPath: path, cacheURL: cacheURL), "Dark mode toggle")
+    }
+
+    func testLiveTitlesAndSessionRecallShareOneOllamaQueue() {
+        let key = DispatchSpecificKey<String>()
+        SessionTitler.ollamaQueue.setSpecific(key: key, value: "ollama")
+        defer { SessionTitler.ollamaQueue.setSpecific(key: key, value: nil) }
+        let ranOn = Calls()
+        let queue = LiveSessionTitleQueue(resolver: { _, _ in
+            if DispatchQueue.getSpecific(key: key) == "ollama" { _ = ranOn.next() }
+            return .titled("T")
+        })
+        var done = false
+        queue.onTitled = { _, _ in done = true }
+        queue.request("/a.jsonl", agent: .claude)
+        drain(queue) { done }
+        XCTAssertEqual(ranOn.total, 1)
     }
 
     // MARK: - Queue
@@ -293,5 +376,22 @@ final class LiveSessionTitlesTests: XCTestCase {
         }
         XCTAssertNil(noPath)
         XCTAssertNil(noAgent)
+    }
+}
+
+/// Runs `hook` once, the first time the scan stats a file.
+private final class HookedFileManager: FileManager, @unchecked Sendable {
+    private let hook: () -> Void
+    private(set) var fired = false
+    init(hook: @escaping () -> Void) {
+        self.hook = hook
+        super.init()
+    }
+    override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+        if !fired {
+            fired = true
+            hook()
+        }
+        return try super.attributesOfItem(atPath: path)
     }
 }

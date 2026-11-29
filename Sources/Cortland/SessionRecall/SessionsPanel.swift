@@ -34,10 +34,6 @@ final class SessionsPanel: FilterableListPanel {
 
     /// Generates one-line titles for Codex sessions (which have no `aiTitle`).
     private let titler = SessionTitler()
-    /// Serializes title generation to one Ollama call at a time — the model is
-    /// several GB, so overlapping calls would thrash. Low priority: titling is a
-    /// background nicety, never on the critical path.
-    private let titlingQueue = DispatchQueue(label: "app.cortland.session-recall.titling", qos: .utility)
     /// Log paths already handed to the titler this app run, whether they
     /// succeeded or failed. Prevents re-attempting a session that produced no
     /// usable title (ollama down, garbage output) on every subsequent refresh.
@@ -515,7 +511,8 @@ final class SessionsPanel: FilterableListPanel {
             attemptedTitlePaths.insert(record.logPath)
             let logPath = record.logPath
             let rawTitle = record.title
-            titlingQueue.async { [weak self] in
+            // Shared with the live session titles: one Ollama call at a time.
+            SessionTitler.ollamaQueue.async { [weak self] in
                 guard let generated = titler.title(for: rawTitle) else { return }
                 SessionRecallCache.storeGeneratedTitle(generated, forLogPath: logPath, cacheURL: cacheURL)
                 DispatchQueue.main.async {

@@ -115,7 +115,7 @@ final class CommitMessageGeneratorTests: XCTestCase {
     func testCommandAttemptsForOllama() {
         XCTAssertEqual(
             CommitMessageGenerator.commandAttempts(for: .ollama, ollamaModel: "gemma4:12b"),
-            [["run", "gemma4:12b", "--think=false"]]
+            [["run", "gemma4:12b", "--think=false"], ["run", "gemma4:12b"]]
         )
         XCTAssertEqual(CommitMessageGenerator.commandAttempts(for: .ollama, ollamaModel: nil), [])
         XCTAssertEqual(CommitMessageGenerator.commandAttempts(for: .ollama, ollamaModel: "   "), [])
@@ -296,15 +296,16 @@ final class CommitMessageGeneratorTests: XCTestCase {
         let result = generator.generate(in: "/repo", stagedOnly: true, config: CommitMessageConfig())
         XCTAssertEqual(result, .success("Add fallback test coverage"))
         let recorded = calls.value
-        XCTAssertEqual(recorded.count, 4)
+        XCTAssertEqual(recorded.count, 5)
         XCTAssertEqual(recorded[0].0, "/fake/ollama")
         XCTAssertEqual(recorded[0].1, ["run", "qwen3:8b", "--think=false"])
-        XCTAssertEqual(recorded[1].0, "/fake/claude")
-        XCTAssertEqual(recorded[1].1.prefix(3), ["-p", "--model", "haiku"])
+        XCTAssertEqual(recorded[1].1, ["run", "qwen3:8b"])
         XCTAssertEqual(recorded[2].0, "/fake/claude")
-        XCTAssertEqual(recorded[2].1.first, "-p")
-        XCTAssertFalse(recorded[2].1.contains("--model"))
-        XCTAssertEqual(recorded[3].0, "/fake/codex")
+        XCTAssertEqual(recorded[2].1.prefix(3), ["-p", "--model", "haiku"])
+        XCTAssertEqual(recorded[3].0, "/fake/claude")
+        XCTAssertEqual(recorded[3].1.first, "-p")
+        XCTAssertFalse(recorded[3].1.contains("--model"))
+        XCTAssertEqual(recorded[4].0, "/fake/codex")
     }
 
     func testGenerateUsesConfiguredOllamaModelWithoutListing() {
@@ -368,12 +369,83 @@ final class CommitMessageGeneratorTests: XCTestCase {
         ))
 
         let result = generator.generate(in: "/repo", stagedOnly: true, config: CommitMessageConfig())
+        // Only Ollama actually launched; Claude and Codex were skipped because
+        // <2s remained, so the error doesn't claim they were tried.
         XCTAssertEqual(
             result,
-            .failure(CommitMessageError(message: "Could not generate a commit message (tried Ollama, Claude, Codex)."))
+            .failure(CommitMessageError(message: "Could not generate a commit message (tried Ollama)."))
         )
-        // Only Ollama actually launched; Claude and Codex were skipped because <2s remained.
         XCTAssertEqual(attempts.value, ["/fake/ollama"])
+    }
+
+    func testOllamaRetriesWithoutThinkWhenAnOlderVersionRejectsIt() {
+        let calls = LockBox<[[String]]>([])
+        let generator = CommitMessageGenerator(environment: .init(
+            findTool: { name in name == "ollama" ? "/fake/ollama" : nil },
+            firstOllamaModel: { _ in "llama3" },
+            runWithStdin: { _, args, _, _ in
+                calls.withLock { $0.append(args) }
+                return args.contains("--think=false") ? nil : "Drop the think flag"
+            },
+            readGitChanges: { _, _ in .init(status: "M a.swift", diff: "+x") },
+            now: { 0 }
+        ))
+        XCTAssertEqual(generator.generate(in: "/repo", stagedOnly: true, config: CommitMessageConfig(provider: "ollama")),
+                       .success("Drop the think flag"))
+        XCTAssertEqual(calls.value, [["run", "llama3", "--think=false"], ["run", "llama3"]])
+    }
+
+    func testABackendThatNeverRanIsNotListedAsTried() {
+        // Ollama is installed but has no model; Claude runs and fails.
+        let generator = CommitMessageGenerator(environment: .init(
+            findTool: { name in name == "codex" ? nil : "/fake/\(name)" },
+            firstOllamaModel: { _ in nil },
+            runWithStdin: { _, _, _, _ in nil },
+            readGitChanges: { _, _ in .init(status: "M a.swift", diff: "+x") },
+            now: { 0 }
+        ))
+        XCTAssertEqual(generator.generate(in: "/repo", stagedOnly: true, config: CommitMessageConfig()),
+                       .failure(CommitMessageError(message: "Could not generate a commit message (tried Claude).")))
+        XCTAssertEqual(generator.generate(in: "/repo", stagedOnly: true, config: CommitMessageConfig(provider: "ollama")),
+                       .failure(CommitMessageError(message: "Could not generate a commit message (found Ollama, but none could run: no Ollama model installed, or out of time).")))
+    }
+
+    func testStagedOnlyLeavesUnstagedAndUntrackedPathsOutOfThePrompt() throws {
+        let fm = FileManager.default
+        let repo = fm.temporaryDirectory.appendingPathComponent("commit-staged-\(UUID().uuidString)")
+        try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: repo) }
+        func git(_ args: String...) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = args
+            p.currentDirectoryURL = repo
+            p.standardOutput = Pipe()
+            p.standardError = Pipe()
+            try p.run()
+            p.waitUntilExit()
+        }
+        try git("init", "-q", "-b", "main")
+        try git("config", "user.email", "t@example.com")
+        try git("config", "user.name", "Test")
+        try "a\n".write(to: repo.appendingPathComponent("tracked.txt"), atomically: true, encoding: .utf8)
+        try "b\n".write(to: repo.appendingPathComponent("edited.txt"), atomically: true, encoding: .utf8)
+        try git("add", ".")
+        try git("commit", "-qm", "init")
+        try "a2\n".write(to: repo.appendingPathComponent("tracked.txt"), atomically: true, encoding: .utf8)
+        try git("add", "tracked.txt")
+        try "b2\n".write(to: repo.appendingPathComponent("edited.txt"), atomically: true, encoding: .utf8)
+        try "secret\n".write(to: repo.appendingPathComponent("private-notes.txt"), atomically: true, encoding: .utf8)
+
+        let staged = CommitMessageGenerator.readGitChanges(in: repo.path, stagedOnly: true)
+        XCTAssertTrue(staged.status.contains("tracked.txt"))
+        XCTAssertFalse(staged.status.contains("edited.txt"))
+        XCTAssertFalse(staged.status.contains("private-notes.txt"))
+        XCTAssertFalse(staged.diff.contains("edited.txt"))
+
+        let all = CommitMessageGenerator.readGitChanges(in: repo.path, stagedOnly: false)
+        XCTAssertTrue(all.status.contains("edited.txt"))
+        XCTAssertTrue(all.status.contains("private-notes.txt"))
     }
 }
 

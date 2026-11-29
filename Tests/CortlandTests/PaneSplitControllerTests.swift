@@ -76,6 +76,18 @@ final class PaneSplitControllerTests: XCTestCase {
         XCTAssertEqual(controller.activePaneID, new?.id, "a focused split activates the new pane")
     }
 
+    func testPaneHeadersTakeTheNewThemesColors() throws {
+        installTab(paneCount: 1)
+        XCTAssertNotNil(split(.horizontal))
+        func headers(in view: NSView) -> [PaneHeaderView] {
+            view.subviews.flatMap { ($0 as? PaneHeaderView).map { [$0] } ?? headers(in: $0) }
+        }
+        let header = try XCTUnwrap(headers(in: controller.view).first { !$0.isHidden })
+        header.layer?.backgroundColor = NSColor.red.cgColor   // a stale theme's color
+        NotificationCenter.default.post(name: .themeDidChange, object: nil)
+        XCTAssertEqual(header.layer?.backgroundColor, Theme.shared.palette.mantle.cgColor)
+    }
+
     func testSplitWithFocusFalseKeepsActivePane() {
         let tab = installTab(paneCount: 1)
         let before = tab.panes[0].id

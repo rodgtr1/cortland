@@ -46,10 +46,27 @@ class PaneSplitController: NSViewController {
         NotificationCenter.default.addObserver(
             self, selector: #selector(paneNameChanged(_:)), name: .paneNameChanged, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(themeDidChange), name: .themeDidChange, object: nil
+        )
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+    }
+
+    /// The header colors follow the theme.
+    @objc private func themeDidChange() {
+        updatePaneHeaders()
+    }
+
+    /// A pane wrapped for a split that never made it into the view tree: its
+    /// container, close button, and header go, and its shell is shut down.
+    private func discardUninsertedPane(_ pane: PaneModel) {
+        paneContainers.removeValue(forKey: pane)
+        paneCloseButtons.removeValue(forKey: pane)
+        paneHeaders.removeValue(forKey: pane)
+        pane.shutdown()
     }
 
     @objc private func paneNameChanged(_ notification: Notification) {
@@ -321,8 +338,7 @@ class PaneSplitController: NSViewController {
             // Find the index of the active pane's container in parent
             guard let containerIndex = parentSplit.arrangedSubviews.firstIndex(of: activePaneContainer) else {
                 Log.error("⚠️ Cannot find container index", category: "panes")
-                paneContainers.removeValue(forKey: newPane)
-                newPane.shutdown()
+                discardUninsertedPane(newPane)
                 return nil
             }
 
@@ -364,8 +380,7 @@ class PaneSplitController: NSViewController {
 
             guard let containerIndex = parentSplit.arrangedSubviews.firstIndex(of: activePaneContainer) else {
                 Log.error("⚠️ Cannot find container index", category: "panes")
-                paneContainers.removeValue(forKey: newPane)
-                newPane.shutdown()
+                discardUninsertedPane(newPane)
                 return nil
             }
 

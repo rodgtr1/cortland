@@ -173,6 +173,10 @@ nonisolated struct SessionTitler: Sendable {
     /// background titling queue. Sized for a COLD model load (~37s observed);
     /// warm calls with `--think=false` return in a few seconds.
     static let ollamaTimeout: TimeInterval = 60
+    /// Every Ollama title call runs here, one at a time: Session Recall's
+    /// titling and the live session titles share it, since the model is
+    /// several GB and overlapping calls would thrash.
+    static let ollamaQueue = DispatchQueue(label: "app.cortland.ollama-titling", qos: .utility)
 
     /// The default runner: shell out to `ollama run <model> <prompt>` and return
     /// stdout, or nil if the binary is absent, exits non-zero, or overruns the

@@ -25,9 +25,10 @@ nonisolated struct CommitMessageError: Error, Equatable, Sendable {
 }
 
 /// Drafts a concise single-line git commit message from the repository's diff
-/// using local Ollama or an agent CLI (Claude, Codex) running with its tools
-/// disabled in an empty private temporary directory, within a single 60 second
-/// budget.
+/// using local Ollama or an agent CLI in an empty private temporary directory,
+/// within a single 60 second budget. Claude runs with its tools turned off;
+/// Codex runs under `--sandbox read-only`, which blocks writes and network but
+/// still lets it run read-only commands.
 nonisolated struct CommitMessageGenerator: Sendable {
     struct GitChanges: Equatable, Sendable {
         let status: String
@@ -110,13 +111,14 @@ nonisolated struct CommitMessageGenerator: Sendable {
         }
 
         let backends = Self.providerOrder(for: provider)
+        var found: [String] = []
         var tried: [String] = []
 
         for backend in backends {
             guard let binary = environment.findTool(backend.binaryName), !binary.isEmpty else {
                 continue
             }
-            tried.append(backend.displayName)
+            found.append(backend.displayName)
 
             let resolvedOllamaModel: String?
             if backend == .ollama {
@@ -127,6 +129,11 @@ nonisolated struct CommitMessageGenerator: Sendable {
             }
 
             let attempts = Self.commandAttempts(for: backend, ollamaModel: resolvedOllamaModel)
+            // Named in the error only if it actually ran: not when Ollama has
+            // no model, or the budget is already spent.
+            guard !attempts.isEmpty,
+                  Self.remainingAttemptTimeout(elapsed: max(0, environment.now() - startedAt)) != nil else { continue }
+            tried.append(backend.displayName)
             for arguments in attempts {
                 if let message = attempt(binary: binary, arguments: arguments) {
                     return .success(message)
@@ -134,11 +141,16 @@ nonisolated struct CommitMessageGenerator: Sendable {
             }
         }
 
-        if tried.isEmpty {
+        if found.isEmpty {
             let message = provider == .auto
                 ? "No commit message tool found: install Ollama, or the Claude or Codex CLI."
                 : "\(provider.rawValue) isn't installed ([commit_message] provider in config.toml)."
             return .failure(CommitMessageError(message: message))
+        }
+        if tried.isEmpty {
+            return .failure(CommitMessageError(
+                message: "Could not generate a commit message (found \(found.joined(separator: ", ")), but none could run: no Ollama model installed, or out of time)."
+            ))
         }
         return .failure(CommitMessageError(
             message: "Could not generate a commit message (tried \(tried.joined(separator: ", ")))."
@@ -167,7 +179,8 @@ nonisolated struct CommitMessageGenerator: Sendable {
                   !model.isEmpty else {
                 return []
             }
-            return [["run", model, "--think=false"]]
+            // Older Ollama rejects --think; run without it then.
+            return [["run", model, "--think=false"], ["run", model]]
         case .claude:
             let locked = ["--tools", "", "--strict-mcp-config", "--no-session-persistence"]
             // Try the fast haiku alias first, then Claude's default model if
@@ -383,11 +396,13 @@ nonisolated struct CommitMessageGenerator: Sendable {
         }
     }
 
-    private static func readGitChanges(in directory: String, stagedOnly: Bool) -> GitChanges {
+    /// The status and diff the prompt summarizes. Staged-only lists just the
+    /// staged paths, so unstaged and untracked names stay out of the prompt.
+    static func readGitChanges(in directory: String, stagedOnly: Bool) -> GitChanges {
         let gitService = GitService()
         let status = (try? gitService.run(
             repositoryRoot: directory,
-            arguments: ["status", "--short"],
+            arguments: stagedOnly ? ["diff", "--cached", "--name-status", "--no-color"] : ["status", "--short"],
             allowOptionalLocks: false,
             timeout: gitCommandTimeoutSeconds
         ))?.stdout ?? ""
@@ -492,12 +507,12 @@ nonisolated struct CommitMessageGenerator: Sendable {
 
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            outputBox.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+            outputBox.set((try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data())
             readGroup.leave()
         }
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            _ = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            _ = try? stderrPipe.fileHandleForReading.readToEnd()
             readGroup.leave()
         }
 

@@ -131,6 +131,17 @@ final class AgyIntegrationTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: hooksURL, encoding: .utf8), "[1, 2]")
     }
 
+    func testInstallLeavesAnUnreadableFileAlone() throws {
+        try fm.createDirectory(at: hooksURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let mine = #"{"mine": {"Stop": [{"type": "command", "command": "/usr/local/bin/notify"}]}}"#
+        try Data(mine.utf8).write(to: hooksURL)
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: hooksURL.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: hooksURL.path) }
+        XCTAssertThrowsError(try install())
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: hooksURL.path)
+        XCTAssertEqual(try String(contentsOf: hooksURL, encoding: .utf8), mine)
+    }
+
     func testAnotherSetNamingTheHelperIsNotAnInstall() throws {
         try fm.createDirectory(at: hooksURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(#"{"mine": {"Stop": [{"type": "command", "command": "cortland-agent-status done"}]}}"#.utf8)

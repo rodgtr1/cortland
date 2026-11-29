@@ -54,7 +54,9 @@ public enum AgyTranscriptParser {
             return
         }
 
-        guard type == "PLANNER_RESPONSE", object["input_tokens"] != nil else { return }
+        // `is NSNumber`, not `!= nil`: a JSON null decodes to NSNull, which is
+        // a step with no usage, not a billed call.
+        guard type == "PLANNER_RESPONSE", object["input_tokens"] is NSNumber else { return }
         let now = StepUsage(
             input: int(object["input_tokens"]),
             output: int(object["output_tokens"]),

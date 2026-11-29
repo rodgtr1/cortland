@@ -1124,12 +1124,18 @@ nonisolated enum AgentIntegrationInstaller {
         }
         let hooksURL = agyHooksURL(home: home)
         var file: [String: Any] = [:]
-        if let data = try? Data(contentsOf: hooksURL),
-           !String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw InstallError.message("~/.gemini/config/hooks.json is not a JSON object, so it was left alone.")
+        // A file that exists but can't be read stops the install: writing `{}`
+        // plus Cortland's set over it would wipe every other hook set.
+        if FileManager.default.fileExists(atPath: hooksURL.path) {
+            guard let data = try? Data(contentsOf: hooksURL) else {
+                throw InstallError.message("~/.gemini/config/hooks.json could not be read, so it was left alone.")
             }
-            file = parsed
+            if !String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw InstallError.message("~/.gemini/config/hooks.json is not a JSON object, so it was left alone.")
+                }
+                file = parsed
+            }
         }
         file[agyHookSetName] = agyHookSet(
             statusCommand: shellQuotedIfNeeded(statusBinary.path),

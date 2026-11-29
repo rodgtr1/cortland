@@ -718,6 +718,7 @@ class GitPanelViewController: NSViewController {
         isGeneratingCommitMessage = true
         generateRequestID += 1
         let requestID = generateRequestID
+        let typedBefore = commitMessageTextView.string
         updateCommitControls()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -731,23 +732,43 @@ class GitPanelViewController: NSViewController {
                     // Fill or report only if the panel still shows the same repository.
                     guard self.gitStatusModel.repositoryPath == repoPath else { return }
 
+                    let showing = self.isShowing
                     switch result {
                     case .success(let message):
+                        // What the person typed while it drafted wins.
+                        guard Self.draftMayFill(typedBefore: typedBefore, typedNow: self.commitMessageTextView.string)
+                        else { return }
                         self.commitMessageTextView.string = message
                         self.gitStatusModel.commitMessage = message
                         self.updateCommitControls()
-                        self.view.window?.makeFirstResponder(self.commitMessageTextView)
+                        if showing, self.view.window?.isKeyWindow == true {
+                            self.view.window?.makeFirstResponder(self.commitMessageTextView)
+                        }
                     case .failure(let error):
+                        // Not a blocking alert, and none once they've moved on.
+                        guard showing, let window = self.view.window else { return }
                         let alert = NSAlert()
                         alert.messageText = "Generate Commit Message Failed"
                         alert.informativeText = error.message
                         alert.alertStyle = .warning
                         alert.addButton(withTitle: "OK")
-                        alert.runModal()
+                        alert.beginSheetModal(for: window)
                     }
                 }
             }
         }
+    }
+
+    /// A drafted message fills the box only if the person didn't type there
+    /// while it was drafting.
+    nonisolated static func draftMayFill(typedBefore: String, typedNow: String) -> Bool {
+        typedBefore == typedNow
+    }
+
+    /// The panel is on screen: in a window and not hidden (the sidebar shows
+    /// another panel, or is collapsed).
+    private var isShowing: Bool {
+        view.window != nil && !view.isHiddenOrHasHiddenAncestor
     }
 
     @objc private func commitClicked() {

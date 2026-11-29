@@ -323,7 +323,8 @@ show_on_agent_done = "split"
 # provider: "auto" (Ollama first if it has a model, then Claude and Codex CLIs)
 #   | "ollama" | "claude" | "codex" | "off". Unrecognized values fall back to
 #   "auto". Every choice except Ollama sends the diff (up to 10,000 characters)
-#   to that provider; Claude and Codex run with their tools disabled.
+#   to that provider. Claude runs with its tools disabled; Codex runs in its
+#   read-only sandbox (no writes, but it can still read files).
 provider = "auto"
 # ollama_model: the Ollama model to use; "" picks the first installed model
 #   that isn't an embedding model.

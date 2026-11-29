@@ -1,4 +1,5 @@
 import Foundation
+import CortlandTelemetryCore
 
 /// Extracts a session log into an ordered, *display-oriented* transcript for the
 /// read-only Session Recall preview ("see what was said without resuming it").
@@ -47,30 +48,42 @@ nonisolated enum SessionTranscript {
     ]
 
     /// Read a log file into ordered turns. Returns an empty array when the file
-    /// can't be read; malformed jsonl lines are skipped without throwing. No cap.
-    static func turns(at url: URL) -> [Turn] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        // Decode lossily (invalid UTF-8 -> U+FFFD), matching the scanner's read.
-        let contents = String(decoding: data, as: UTF8.self)
+    /// can't be read; malformed jsonl lines are skipped without throwing. No cap,
+    /// unless `isEnough` says the turns so far are all the caller needs: reading
+    /// stops there, so a caller after the opening exchange doesn't read (or
+    /// hold) the rest of a long log. The file is streamed a line at a time.
+    static func turns(at url: URL, until isEnough: (([Turn]) -> Bool)? = nil) -> [Turn] {
         var turns: [Turn] = []
-        var agySteps = Set<Int>()
-        for raw in contents.split(separator: "\n", omittingEmptySubsequences: false) {
-            let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty { continue }
-            guard let lineData = trimmed.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
-            else { continue }
-            if AgySessionLog.isStep(object) {
-                guard AgySessionLog.firstSighting(object, seen: &agySteps) else { continue }
-                let text = AgySessionLog.stepText(object)
-                addProse(text.user, role: .user, into: &turns)
-                addProse(text.assistant, role: .assistant, into: &turns)
-                for tool in text.tools { addTool(tool, into: &turns) }
-                continue
+        // An agy transcript is all steps; they're emitted at the end, once
+        // each step's latest sighting is known.
+        var agySteps = AgySessionLog.LatestSteps()
+        var sawStep = false
+        func withSteps(_ turns: [Turn]) -> [Turn] {
+            var all = turns
+            for text in agySteps.texts {
+                addProse(text.user, role: .user, into: &all)
+                addProse(text.assistant, role: .assistant, into: &all)
+                for tool in text.tools { addTool(tool, into: &all) }
             }
-            appendTurns(from: object, into: &turns)
+            return all
         }
-        return turns
+        let opened = TranscriptLineReader.forEachLine(inFileAt: url.path) { line in
+            // Decode lossily (invalid UTF-8 -> U+FFFD), matching the scanner's read.
+            let trimmed = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty,
+                  let object = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any]
+            else { return true }
+            if AgySessionLog.isStep(object) {
+                agySteps.add(object)
+                sawStep = true
+            } else {
+                appendTurns(from: object, into: &turns)
+            }
+            guard let isEnough else { return true }
+            return !isEnough(sawStep ? withSteps(turns) : turns)
+        }
+        guard opened else { return [] }
+        return withSteps(turns)
     }
 
     // MARK: - Per-line extraction

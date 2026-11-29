@@ -3,6 +3,7 @@ import AppKit
 import Darwin
 import CortlandTelemetryCore
 @testable import Cortland
+import SwiftTerm
 
 /// Workers that report back, messages between panes, and tasks (the Linux
 /// protocol's §13.2 and §13.3): the envelope and task-file text, the request
@@ -410,6 +411,68 @@ final class WorkerDeskTests: XCTestCase {
         guard case .failure = TaskBoard.createNew(at: file, contents: "x") else { return XCTFail("followed tasks") }
         guard case .failure = TaskBoard.save("x", to: file) else { return XCTFail("saved through tasks") }
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: outside.path), [])
+    }
+
+    func testADirectCommandPaneDropsItsSessionTitleWhenTheAgentExits() throws {
+        // No lead, no shell: the agent ran as the pane's own program.
+        let pane = PaneModel()
+        tab.addPane(pane)
+        coordinator.paneSessionLog[pane.id] = "/logs/s1.jsonl"
+        pane.sessionTitle = "Fix the watcher"
+        pane.createTerminalViewController(config: Config(), command: ["/usr/bin/true"])
+        let exited = expectation(forNotification: .terminalProcessDidExit, object: pane.terminalViewController)
+        wait(for: [exited], timeout: 5)
+        XCTAssertNil(coordinator.paneSessionLog[pane.id])
+        XCTAssertNil(pane.sessionTitle)
+    }
+
+    private func runningCat() throws -> TerminalViewController {
+        let pane = PaneModel()
+        tab.addPane(pane)
+        pane.createTerminalViewController(config: Config(), command: ["/bin/cat"])
+        let terminal = try XCTUnwrap(pane.terminalViewController)
+        let started = expectation(description: "cat runs")
+        func poll() {
+            if terminal.isProcessRunning { return started.fulfill() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { poll() }
+        }
+        poll()
+        wait(for: [started], timeout: 5)
+        return terminal
+    }
+
+    private func drainMain() {
+        let drained = expectation(description: "main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 1)
+    }
+
+    func testAFilteredProgrammaticSendDoesNotSwallowTheNextKeystroke() throws {
+        let terminal = try runningCat()
+        defer { terminal.terminateProcess() }
+        // A focus report the view drops before it reaches onInput.
+        terminal.send(text: "\u{1B}[I")
+        terminal.send(text: "typed by Cortland")
+        drainMain()
+        XCTAssertFalse(terminal.hasUnsentInput, "Cortland's own sends are not the person typing")
+
+        let view = try XCTUnwrap(terminal.view.subviews.compactMap { $0 as? LocalProcessTerminalView }.first)
+        view.send(source: view, data: Array("x".utf8)[...])
+        drainMain()
+        XCTAssertTrue(terminal.hasUnsentInput, "the person's keystroke still counts")
+        XCTAssertNotNil(terminal.lastKeyAt)
+    }
+
+    func testTheHeldNoticeCanShowAgainAfterItsBannerGoesAway() throws {
+        let terminal = try runningCat()
+        defer { terminal.terminateProcess() }
+        terminal.setNotice(WorkerDesk.heldNotice)
+        XCTAssertEqual(terminal.noticeText, WorkerDesk.heldNotice)
+        // The same path the 20 s auto-dismiss and the close button take.
+        terminal.perform(NSSelectorFromString("bannerDismissClicked"))
+        XCTAssertNil(terminal.noticeText)
+        terminal.setNotice(WorkerDesk.heldNotice)
+        XCTAssertEqual(terminal.noticeText, WorkerDesk.heldNotice)
     }
 
     // MARK: - Helpers

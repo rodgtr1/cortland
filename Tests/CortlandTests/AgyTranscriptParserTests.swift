@@ -52,6 +52,12 @@ final class AgyTranscriptParserTests: XCTestCase {
         XCTAssertEqual(usage.assistantResponses, 0)
     }
 
+    func testANullInputTokenCountIsNotABilledCall() {
+        let usage = AgyTranscriptParser.aggregate(jsonl: #"{"step_index":2,"type":"PLANNER_RESPONSE","input_tokens":null,"output_tokens":null}"#)
+        XCTAssertEqual(usage.assistantResponses, 0)
+        XCTAssertEqual(usage.contextTokens, 0)
+    }
+
     func testFileEntryPointMatchesTheStringOne() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("agy-\(UUID().uuidString).jsonl")
         defer { try? FileManager.default.removeItem(at: url) }

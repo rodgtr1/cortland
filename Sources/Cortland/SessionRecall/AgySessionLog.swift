@@ -21,11 +21,25 @@ nonisolated enum AgySessionLog {
         object["step_index"] != nil
     }
 
-    /// agy may write a step again as its status moves on; each `step_index`
-    /// counts once. False for a repeat.
-    static func firstSighting(_ step: [String: Any], seen: inout Set<Int>) -> Bool {
-        guard let index = (step["step_index"] as? NSNumber)?.intValue else { return true }
-        return seen.insert(index).inserted
+    /// agy may write a step again as its status moves on (RUNNING, then
+    /// DONE); each `step_index` counts once, as its latest sighting, in the
+    /// order steps first appeared (as `AgyTranscriptParser` counts them). A
+    /// step without an index counts every time.
+    struct LatestSteps {
+        private(set) var texts: [StepText] = []
+        private var slots: [Int: Int] = [:]
+
+        mutating func add(_ step: [String: Any]) {
+            let text = AgySessionLog.stepText(step)
+            if let index = (step["step_index"] as? NSNumber)?.intValue {
+                if let slot = slots[index] {
+                    texts[slot] = text
+                    return
+                }
+                slots[index] = texts.count
+            }
+            texts.append(text)
+        }
     }
 
     /// What the person typed in a USER_INPUT step: agy wraps it as
