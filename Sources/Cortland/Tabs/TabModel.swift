@@ -79,10 +79,12 @@ class TabModel: Identifiable {
         return agentState == .ready
     }
 
-    init() {
-        // Create initial pane
-        let initialPane = PaneModel()
-        panes.append(initialPane)
+    /// A new tab starts with one pane. A restored tab passes false and adds
+    /// its saved panes itself, so no pane is made only to be thrown away.
+    init(createInitialPane: Bool = true) {
+        if createInitialPane {
+            panes.append(PaneModel())
+        }
         activePaneIndex = 0
     }
 

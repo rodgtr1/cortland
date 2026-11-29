@@ -112,6 +112,10 @@ struct CortlandCtl {
                     fail("Cortland returned no update result")
                 }
                 printJSON(update)
+            } else if args.first == "ask" || args.first == "report" {
+                if (response["result"] as? [String: Any])?["delivered"] as? Bool == false {
+                    warn("warning: the lead's pane isn't taking messages; the \(args[0] == "ask" ? "question" : "report") is only in the task file")
+                }
             } else if args.prefix(2).elementsEqual(["worktree", "prune"]) {
                 if let text = (response["result"] as? [String: Any])?["text"] as? String, !text.isEmpty {
                     print(text)
@@ -405,7 +409,8 @@ struct CortlandCtl {
             var words: [String] = []
             var index = 1
             while index < args.count {
-                if args[index] == "--title", index + 1 < args.count {
+                if args[index] == "--title" {
+                    guard index + 1 < args.count else { throw CLIError("--title requires a value") }
                     request["name"] = args[index + 1]
                     index += 2
                 } else {
@@ -464,6 +469,9 @@ struct CortlandCtl {
             return ["action": "task_accept", "pane_id": args[1], "text": args.dropFirst(2).joined(separator: " ")]
         case "close":
             guard args.count >= 2 else { throw CLIError("task close requires a worker id") }
+            if let unknown = args.dropFirst(2).first(where: { $0 != "--force" }) {
+                throw CLIError("task close supports only --force, not \(unknown)")
+            }
             return ["action": "task_close", "pane_id": args[1], "force": args.dropFirst(2).contains("--force")]
         case "done":
             guard args.count >= 2 else { throw CLIError("task done requires a task id") }

@@ -92,7 +92,9 @@ nonisolated enum PaneNames {
     ///   4. a pane's name, ignoring case;
     ///   5. a tab's title, ignoring case, when that tab has exactly one pane.
     /// A short id and a name that pick different panes is an error, not a guess.
-    static func resolve(_ target: String, in panes: [Pane]) -> Result<String, ResolveError> {
+    /// Short ids are computed against `allIDs` when given (the app passes
+    /// every live pane, the set its UI uses), else against `panes`.
+    static func resolve(_ target: String, in panes: [Pane], allIDs: [String]? = nil) -> Result<String, ResolveError> {
         let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return .failure(ResolveError("No pane given")) }
 
@@ -105,7 +107,7 @@ nonisolated enum PaneNames {
             return .success(worker.id)
         }
 
-        let allIDs = panes.map(\.id)
+        let allIDs = allIDs ?? panes.map(\.id)
         let hashed = t.hasPrefix("#")
         let bare = hashed ? String(t.dropFirst()) : t
         let byShortID = bare.isEmpty ? nil : panes.last { same(shortID($0.id, allIDs: allIDs), bare) }?.id

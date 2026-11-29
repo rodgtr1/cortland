@@ -197,7 +197,6 @@ class PaneSplitController: NSViewController {
     /// name, so you can tell agents which pane you mean ("look at #482"). A
     /// tab with one pane shows its short id on the tab instead.
     private func updatePaneHeaders() {
-        let allIDs = PaneModel.liveIDs
         for (pane, header) in paneHeaders {
             let show = pane.paneType == .terminal && (panes.count > 1 || pane.taskTag != nil)
             header.view.isHidden = !show
@@ -207,7 +206,7 @@ class PaneSplitController: NSViewController {
             header.closeInHeader?.isActive = show
             guard show else { continue }
             header.view.update(
-                shortID: PaneNames.shortID(pane.id.uuidString, allIDs: allIDs),
+                shortID: pane.shortID,
                 name: pane.name,
                 fullID: pane.id.uuidString.lowercased(),
                 task: pane.taskTag

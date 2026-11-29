@@ -5,8 +5,8 @@ protocol SessionsPanelDelegate: AnyObject {
     func sessionsPanel(_ panel: SessionsPanel, didSelect record: SessionRecord)
 }
 
-/// ⌃⇧S Session Recall: lists past Claude/Codex sessions newest-first,
-/// filters as you type (with an All/Claude/Codex agent filter, ⌘1-⌘3), and on
+/// ⌃⇧S Session Recall: lists past Claude/Codex/Antigravity sessions newest-first,
+/// filters as you type (with an All/Claude/Codex/Antigravity agent filter, ⌘1-⌘4), and on
 /// Enter resumes the selected one in a new tab.
 /// The panel chrome (search field, table, key handling) lives in
 /// `FilterableListPanel`; this subclass supplies the records and the async
@@ -78,11 +78,20 @@ final class SessionsPanel: FilterableListPanel {
         return button
     }()
 
-    // MARK: - Agent filter (All / Claude / Codex)
+    // MARK: - Agent filter (All / Claude / Codex / Antigravity)
 
     /// When set, only this agent's sessions are shown; nil shows every agent.
     /// Applied before the text query in both shallow and deep mode.
     private var agentFilter: SessionAgent?
+    /// The SF Symbol a session row shows for its agent.
+    static func iconSymbol(for agent: SessionAgent) -> String {
+        switch agent {
+        case .claude: return "sparkle"
+        case .codex: return "chevron.left.forwardslash.chevron.right"
+        case .agy: return "atom"
+        }
+    }
+
     /// The segment order mirrored by ⌘1-⌘4. Index 0 is "All" (nil filter).
     private static let agentSegments: [SessionAgent?] = [nil, .claude, .codex, .agy]
     /// The "All | Claude | Codex | Antigravity" control beside the Deep toggle.
@@ -162,7 +171,7 @@ final class SessionsPanel: FilterableListPanel {
             previewSelectedRow()
             return true
         }
-        // ⌘1/⌘2/⌘3 pick the agent filter segment (All / Claude / Codex).
+        // ⌘1-⌘4 pick the agent filter segment (All / Claude / Codex / Antigravity).
         if event.modifierFlags.contains(.command),
            let digit = event.charactersIgnoringModifiers.flatMap(Int.init),
            (1...Self.agentSegments.count).contains(digit) {
@@ -403,7 +412,7 @@ final class SessionsPanel: FilterableListPanel {
         searchField.becomeFirstResponder()
     }
 
-    /// Select the agent segment for a ⌘1/⌘2/⌘3 press, mirroring a click.
+    /// Select the agent segment for a ⌘1-⌘4 press, mirroring a click.
     private func selectAgentSegment(_ segment: Int) {
         guard segment < Self.agentSegments.count else { return }
         agentControl.selectedSegment = segment
@@ -604,8 +613,10 @@ private final class SessionRowCellView: NSTableCellView {
     /// the usual "agent · repo · age" subtitle with the matching context so you
     /// can see *where* the phrase hit.
     func configure(with record: SessionRecord, snippet: String? = nil) {
-        let symbol = record.agent == .claude ? "sparkle" : "chevron.left.forwardslash.chevron.right"
-        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: record.agent.rawValue)
+        iconView.image = NSImage(
+            systemSymbolName: SessionsPanel.iconSymbol(for: record.agent),
+            accessibilityDescription: record.agent.rawValue
+        )
         titleLabel.stringValue = record.aiTitle ?? record.generatedTitle ?? record.title
         if let snippet, !snippet.isEmpty {
             subtitleLabel.stringValue = snippet

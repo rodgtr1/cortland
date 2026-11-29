@@ -2096,6 +2096,10 @@ extension MainWindowController: SessionHandoffHost {
         automationCoordinator?.paneTelemetry[paneID]?.model
     }
 
+    func handoffReportedAgent(forPane paneID: UUID) -> SessionAgent? {
+        automationCoordinator?.paneReportedAgent[paneID]
+    }
+
     func handoffOpenTab(workingDirectory: String, command: [String], customTitle: String?) {
         guard createNewTab(workingDirectory: workingDirectory, command: command) else { return }
         if let customTitle, let tab = tabs[safe: activeTabIndex] {

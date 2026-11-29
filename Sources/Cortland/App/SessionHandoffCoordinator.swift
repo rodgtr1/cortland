@@ -38,12 +38,14 @@ enum SessionHandoff {
         return agentState == .working ? .agentBusy : .ok
     }
 
-    /// Which CLI the pane is running. The pane's foreground program decides
-    /// when it is one of them, since agy can run Claude and GPT models too;
-    /// otherwise the telemetry model id does: Claude Code always reports a
-    /// `claude-*` model, agy a `gemini-*` one. An unknown model defaults to
-    /// Claude Code.
-    static func agent(forModel model: String?, program: String? = nil) -> SessionAgent {
+    /// Which CLI the pane is running. The agent the pane's telemetry hook
+    /// reported decides first, since agy can run under node or bun and use
+    /// Claude and GPT models. Next the pane's foreground program when it is
+    /// one of the CLIs; otherwise the telemetry model id: Claude Code always
+    /// reports a `claude-*` model, agy a `gemini-*` one. An unknown model
+    /// defaults to Claude Code.
+    static func agent(reported: SessionAgent? = nil, forModel model: String?, program: String? = nil) -> SessionAgent {
+        if let reported { return reported }
         switch program {
         case "agy", "antigravity": return .agy
         case "codex": return .codex
@@ -185,6 +187,8 @@ protocol SessionHandoffHost: AnyObject {
     var handoffConfig: HandoffConfig? { get }
     /// The pane's reported telemetry model id, if its agent has reported one.
     func handoffTelemetryModel(forPane paneID: UUID) -> String?
+    /// The agent the pane's telemetry hook reported, if it has reported one.
+    func handoffReportedAgent(forPane paneID: UUID) -> SessionAgent?
     /// Opens a tab running `command` in `workingDirectory`, named `customTitle`
     /// when one is given (nil keeps the automatic title).
     func handoffOpenTab(workingDirectory: String, command: [String], customTitle: String?)
@@ -280,6 +284,7 @@ final class SessionHandoffCoordinator {
         let now = Date()
         let path = SessionHandoff.handoffPath(cwd: cwd, date: now)
         let agent = SessionHandoff.agent(
+            reported: host?.handoffReportedAgent(forPane: pane.id),
             forModel: host?.handoffTelemetryModel(forPane: pane.id),
             program: terminal.foregroundProgramName
         )

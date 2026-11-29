@@ -90,6 +90,24 @@ final class PaneNamesTests: XCTestCase {
         XCTAssertTrue(split.contains("bed (#917)"), split)
     }
 
+    func testResolveUsesTheGivenIDSet() {
+        // A closing pane still alive shares a's tail. The UI counts it, so
+        // resolve must too: a's short id is "3482", not "482".
+        let a = "0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3482"
+        let closing = "1b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f4482"
+        let panes = [PaneNames.Pane(id: a, name: "", tabID: "t1", tabTitle: "api")]
+        let all = [a, closing]
+        XCTAssertEqual(PaneNames.shortID(a, allIDs: all), "3482")
+        XCTAssertEqual(try PaneNames.resolve("#3482", in: panes, allIDs: all).get(), a)
+        XCTAssertTrue(failure(PaneNames.resolve("#482", in: panes, allIDs: all)).contains("short id #482"))
+    }
+
+    func testPaneShortIDMatchesTheStaticOne() {
+        let pane = PaneModel()
+        XCTAssertEqual(pane.shortID, PaneModel.shortID(for: pane.id))
+        XCTAssertEqual(pane.shortID, PaneNames.shortID(pane.id.uuidString, allIDs: PaneModel.liveIDs))
+    }
+
     func testResolvesNamesAndSinglePaneTabTitles() {
         let a = "0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b"
         let b = "1b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b"
@@ -240,6 +258,20 @@ final class PaneNamesTests: XCTestCase {
             JSONSerialization.jsonObject(with: JSONEncoder().encode(unnamed)) as? [String: Any]
         )
         XCTAssertNil(unnamedObject["name"], "an unnamed pane leaves name out")
+    }
+
+    func testARoleThatIsALivePaneShortIDIsNotAFreeName() throws {
+        // task_spawn names a worker pane after its role only when nameError
+        // passes; "bed" is free and well-formed, but it's this pane's short id.
+        let tab = TabModel()
+        let restored = PaneModel(id: UUID(uuidString: "0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3bed")!)
+        tab.addPane(restored)
+        let host = FakeHost(tabs: [tab])
+        let coordinator = AutomationCoordinator(host: host)
+        XCTAssertEqual(restored.shortID, "bed")
+        XCTAssertNil(PaneNames.holder(of: "bed", in: coordinator.paneDirectory()))
+        XCTAssertNotNil(coordinator.nameError("bed", except: nil))
+        XCTAssertNil(coordinator.nameError("reviewer", except: nil))
     }
 
     func testSplitRefusesABadNameBeforeSplitting() throws {

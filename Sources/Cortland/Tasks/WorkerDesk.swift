@@ -89,8 +89,7 @@ extension AutomationCoordinator {
     }
 
     private func shortID(of id: UUID) -> String {
-        let allIDs = host?.automationTabs.flatMap { $0.panes.map { $0.id.uuidString } } ?? []
-        return PaneNames.shortID(id.uuidString, allIDs: allIDs)
+        PaneModel.shortID(for: id)
     }
 
     /// How a pane signs its messages: a worker as "tk3f9.2 reviewer", any
@@ -543,8 +542,11 @@ extension AutomationCoordinator {
             }
             if worker.part.isEmpty { worker.part = worker.command }
             var name = command.name
-            if name == nil, !role.isEmpty, case .success(let normalized) = PaneNames.normalized(role), !normalized.isEmpty,
-               PaneNames.holder(of: normalized, in: paneDirectory()) == nil {
+            // The role names the pane only when it passes every naming rule
+            // (not just free and well-formed: it mustn't be a live pane's
+            // short id either), since a bad name would fail the whole spawn.
+            if name == nil, !role.isEmpty, nameError(role, except: nil) == nil,
+               case .success(let normalized) = PaneNames.normalized(role), !normalized.isEmpty {
                 name = normalized
             }
             task.nextWorker += 1

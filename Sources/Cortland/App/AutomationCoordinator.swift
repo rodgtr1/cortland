@@ -58,6 +58,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// delegate hops there); read by the agents-panel dashboard (P3).
     private(set) var paneTelemetry: [UUID: TranscriptUsage] = [:]
 
+    /// The CLI each pane's telemetry hook says it is (claude/codex/agy).
+    /// More reliable than the foreground program name (agy may run under
+    /// node or bun) or the model id (agy can run Claude and GPT models).
+    private(set) var paneReportedAgent: [UUID: SessionAgent] = [:]
+
     /// The agent session each pane is in, by the log its telemetry hook
     /// reports. A title is kept for its log, so a pane that moves to a new
     /// session (/clear, a second agent) drops it.
@@ -183,7 +188,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .id(let id):
             return .success(id)
         case .reference(let reference):
-            return PaneNames.resolve(reference, in: paneDirectory()).flatMap { id in
+            return PaneNames.resolve(reference, in: paneDirectory(), allIDs: PaneModel.liveIDs).flatMap { id in
                 UUID(uuidString: id).map { .success($0) } ?? .failure(PaneNames.ResolveError("Pane not found"))
             }
         }
@@ -208,7 +213,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// Why a pane can't be called `raw`, or nil when it can: the naming rules,
     /// and no open pane other than `ownID` holding the name or having it as
     /// its short id. `ownID` is nil for a pane that doesn't exist yet.
-    private func nameError(_ raw: String, except ownID: String?) -> String? {
+    func nameError(_ raw: String, except ownID: String?) -> String? {
         let name: String
         switch PaneNames.normalized(raw) {
         case .success(let normalized): name = normalized
@@ -219,7 +224,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         if PaneNames.holder(of: name, in: directory, except: ownID) != nil {
             return "Another pane is already named \"\(name)\""
         }
-        let allIDs = directory.map(\.id)
+        let allIDs = PaneModel.liveIDs
         if directory.contains(where: {
             $0.id != ownID && PaneNames.shortID($0.id, allIDs: allIDs).caseInsensitiveCompare(name) == .orderedSame
         }) {
@@ -246,7 +251,6 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .uncommittedChanges: type = "uncommitted_changes"
         }
         let pid = pane.terminalViewController?.shellProcessID ?? 0
-        let allIDs = host?.automationTabs.flatMap { $0.panes.map { $0.id.uuidString } } ?? []
         let workerRef = desk.task(ofWorker: pane.id)
         let worker = workerRef.flatMap { desk.tasks[$0.id]?.workers[$0.index] }
         return IPCPaneInfo(
@@ -257,7 +261,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             focused: controller.activePaneID == pane.id && tab.id == host?.activeAutomationTabID,
             agentStatus: pane.agentState.rawValue,
             processID: pid > 0 ? Int32(pid) : nil,
-            shortID: PaneNames.shortID(pane.id.uuidString, allIDs: allIDs),
+            shortID: PaneModel.shortID(for: pane.id),
             name: pane.name,
             tab: tab.title.isEmpty ? nil : tab.title,
             parent: desk.parentOf[pane.id]?.uuidString.lowercased(),
@@ -278,6 +282,13 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         var live = Set(host.automationTabs.flatMap { $0.panes.map(\.id) })
         live.insert(keepID)
         paneTelemetry = paneTelemetry.filter { live.contains($0.key) }
+        paneReportedAgent = paneReportedAgent.filter { live.contains($0.key) }
+    }
+
+    /// Records the agent a telemetry report names, when it names a known one.
+    private func noteReportedAgent(paneID: UUID, agent: String?) {
+        guard let known = LiveSessionTitles.agent(named: agent) else { return }
+        paneReportedAgent[paneID] = known
     }
 
     private func allAutomationPaneInfo() -> [IPCPaneInfo] {
@@ -556,9 +567,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .worktreePrune(let cwd):
             handleWorktreePrune(cwd: cwd, completion: completion)
         case .reportTelemetry(let paneID, let usage, let logPath, let agent):
+            noteReportedAgent(paneID: paneID, agent: agent)
             noteSession(paneID: paneID, logPath: logPath, agent: agent, isReset: false)
             handleReportTelemetry(paneID: paneID, usage: usage, completion: completion)
         case .resetTelemetry(let paneID, let logPath, let agent):
+            noteReportedAgent(paneID: paneID, agent: agent)
             noteSession(paneID: paneID, logPath: logPath, agent: agent, isReset: true)
             handleResetTelemetry(paneID: paneID, completion: completion)
         case .extensionValidate(let folder):

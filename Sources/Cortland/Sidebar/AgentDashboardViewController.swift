@@ -557,11 +557,18 @@ final class AgentDashboardViewController: NSViewController {
     private static func statusLine(for row: Row, stateLabel: String, stateColor: NSColor) -> NSAttributedString {
         let status = statusText(state: stateLabel, elapsed: elapsedString(since: row.since), tabTitle: nil)
         let font = NSFont.systemFont(ofSize: 11)
-        let line = NSMutableAttributedString(string: status, attributes: [.font: font, .foregroundColor: stateColor])
+        // An attributed string's own paragraph style wins over the label's
+        // lineBreakMode, so the truncation has to ride in it.
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let line = NSMutableAttributedString(
+            string: status,
+            attributes: [.font: font, .foregroundColor: stateColor, .paragraphStyle: paragraph]
+        )
         if let tabTitle = statusTabTitle(tabTitle: row.title, sessionTitle: row.sessionTitle) {
             line.append(NSAttributedString(
                 string: tabTitleSeparator + tabTitle,
-                attributes: [.font: font, .foregroundColor: AppTheme.mutedText]
+                attributes: [.font: font, .foregroundColor: AppTheme.mutedText, .paragraphStyle: paragraph]
             ))
         }
         return line
@@ -721,10 +728,13 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         // stretches to take up their slack and pushes the text column right.
         dot.setContentHuggingPriority(.required, for: .horizontal)
 
-        let titleLabel = NSTextField(labelWithString: Self.rowTitle(tabTitle: rowData.title, sessionTitle: rowData.sessionTitle))
+        let title = Self.rowTitle(tabTitle: rowData.title, sessionTitle: rowData.sessionTitle)
+        let titleLabel = NSTextField(labelWithString: title)
         titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         titleLabel.textColor = AppTheme.primaryText
         titleLabel.lineBreakMode = .byTruncatingTail
+        // Session titles run long; the tooltip shows the whole one.
+        titleLabel.toolTip = title
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let detailLabel = NSTextField(

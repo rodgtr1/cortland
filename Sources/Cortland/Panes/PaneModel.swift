@@ -27,16 +27,23 @@ class PaneModel: Identifiable, Hashable {
     /// already in use. Weak, so a closed pane drops out once released.
     private static let livePanes = NSHashTable<PaneModel>.weakObjects()
 
-    /// Ids of every live pane, lowercase.
+    /// Ids of every live pane, lowercase. The one set every short id is
+    /// computed against, by the UI and by IPC alike, so a closing pane that
+    /// is still retained can't make the two disagree.
     static var liveIDs: [String] {
         livePanes.allObjects.map { $0.id.uuidString.lowercased() }
     }
 
-    /// What people call this pane, without the "#" ("482"): the last 3
-    /// characters of its id, longer only if another live pane's id ends the
+    /// The short id of the pane with `id`, without the "#" ("482"): the last
+    /// 3 characters of its id, longer only if another live pane's id ends the
     /// same way.
+    static func shortID(for id: UUID) -> String {
+        PaneNames.shortID(id.uuidString, allIDs: liveIDs)
+    }
+
+    /// What people call this pane; see `shortID(for:)`.
     var shortID: String {
-        PaneNames.shortID(id.uuidString, allIDs: Self.liveIDs)
+        Self.shortID(for: id)
     }
     var isFocused: Bool = false
     var title: String = ""

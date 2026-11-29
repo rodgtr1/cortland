@@ -31,6 +31,14 @@ final class TabControllerTests: XCTestCase {
 
     // MARK: - create
 
+    func testATabCanStartWithoutAPane() {
+        let before = PaneModel.liveIDs.count
+        let restored = TabModel(createInitialPane: false)
+        XCTAssertTrue(restored.panes.isEmpty)
+        XCTAssertEqual(PaneModel.liveIDs.count, before, "no pane was made and dropped")
+        XCTAssertEqual(TabModel().panes.count, 1)
+    }
+
     func testCreateNewTabInstallsAndActivates() {
         tc.createNewTab()
         XCTAssertEqual(tc.tabs.count, 1)

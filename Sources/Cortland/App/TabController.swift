@@ -435,8 +435,7 @@ final class TabController: NSObject {
     }
 
     private func restoreTab(from state: SessionTabState) {
-        let tab = TabModel()
-        tab.panes.removeAll()
+        let tab = TabModel(createInitialPane: false)
         tab.customTitle = state.customTitle
 
         for paneState in state.panes.prefix(Limits.maxPanesPerTab) {

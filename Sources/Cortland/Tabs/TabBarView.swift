@@ -597,10 +597,13 @@ class TabBarView: NSView {
         renameItem.tag = button.tag
         menu.addItem(renameItem)
 
-        let renamePaneItem = NSMenuItem(title: "Rename Pane…", action: #selector(renamePaneMenuClicked(_:)), keyEquivalent: "")
-        renamePaneItem.target = self
-        renamePaneItem.tag = button.tag
-        menu.addItem(renamePaneItem)
+        // Only terminal panes take names, so a tab without one gets no item.
+        if tabs[safe: button.tag]?.panes.contains(where: { $0.paneType == .terminal }) == true {
+            let renamePaneItem = NSMenuItem(title: "Rename Pane…", action: #selector(renamePaneMenuClicked(_:)), keyEquivalent: "")
+            renamePaneItem.target = self
+            renamePaneItem.tag = button.tag
+            menu.addItem(renamePaneItem)
+        }
 
         let freshSessionItem = NSMenuItem(title: "Continue in Fresh Session…", action: #selector(freshSessionMenuClicked(_:)), keyEquivalent: "")
         freshSessionItem.target = self

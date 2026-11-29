@@ -330,4 +330,12 @@ final class AgyIntegrationTests: XCTestCase {
         XCTAssertEqual(SessionHandoff.agent(forModel: "gpt-5.3", program: "zsh"), .codex)
         XCTAssertEqual(SessionHandoff.continuationArgv(agent: .agy, path: "/p.md").first, "agy")
     }
+
+    func testHandoffPrefersTheReportedAgent() {
+        // agy under node with a Claude model: only the hook report gets it right.
+        XCTAssertEqual(SessionHandoff.agent(reported: .agy, forModel: "claude-opus-5", program: "node"), .agy)
+        XCTAssertEqual(SessionHandoff.agent(reported: .agy, forModel: "gpt-5.3", program: "bun"), .agy)
+        XCTAssertEqual(SessionHandoff.agent(reported: .codex, forModel: "claude-opus-5", program: "claude"), .codex)
+        XCTAssertEqual(SessionHandoff.agent(reported: nil, forModel: "claude-opus-5", program: "agy"), .agy)
+    }
 }
