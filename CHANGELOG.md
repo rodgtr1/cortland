@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.10.0 (2026-11-30)
+
+### New features
+
+Six features from Cortland for Linux, with the same control-socket contract, so `cortland-ctl`, skills, and scripts behave the same on both.
+
+- **Pane names and short ids.** Every pane shows a short id (`#482`) on its tab or pane header and can be named. Any command that takes a pane accepts a short id, a name, or a single-pane tab's title. Ids and names are kept in the session.
+- **Workers that report back, and tasks.** `cortland-ctl run`, `send`, and `wait children`; `task new/spawn/status/note/accept/close/done`, `ask`, and `report`. The calling pane comes from the socket's peer process. Messages wait while you are typing and never go to a bare shell. Panes show task headers, and the Agents panel lists each task's workers.
+- **AI commit messages.** A Generate button in the Git panel drafts a message with local Ollama, or the Claude or Codex CLI with tools off, within 60 s (`[commit_message] provider`).
+- **Session titles in the Agents panel.** Telemetry reports carry the session's log, and each session is titled once from the Session Recall cache, the agent's own title, or local Ollama.
+- **Worktree merge feedback.** The Worktrees panel shows progress and a clear result, offers Stage all, commit, and merge with a drafted message, and offers to remove the worktree after a merge.
+- **Antigravity (agy) as a fourth agent.** Hooks and skill install, status (questions report ready; Stop stays busy while background work runs), token telemetry, the edit gate, approval modes, Session Recall, and handoff.
+
+The cortland-panes skill now matches the Linux one.
+
+### Fixes
+
+- **The editor no longer crashes when scrolling an open file**: AppKit reads the clip view's document view from a background queue when a scroll begins, and the override Cortland had on that property asserted the main actor under Swift 6.
+- **The approval desk keeps parked edits**: the edit-gate hook half-closed its socket after sending, the app read that as the hook exiting, and every parked edit was withdrawn within milliseconds. The hook now keeps its write side open while it waits.
+- **Telemetry prices the current Claude models**: Opus 5.5, Sonnet 5.5, and Haiku 5.5 showed no cost, and Fable 5.2 was billed at the Fable 5 rate. Models with cheaper cache reads carry their own cache-read rate.
+- **Worktrees panel**: the primary checkout is the first non-bare worktree, not the active linked one, and merge messages are scoped to it. Commit messages you typed are no longer overwritten, and merge spinners stay with their own repo.
+- **Worker messages arrive in order**: sequential deliveries no longer interleave before Enter, `wait children` drops waiters when the client disconnects and emits a closed event when a worker pane closes, and `cortland-ctl events` and `wait event` exit 1 on a server rejection.
+- **Tasks are harder to misuse**: task notes are authorized, symlinked `.cortland/tasks` folders are rejected, `task new` rejects a trailing `--title` with no value, `task close` rejects unknown flags, and `ask`/`report` warn when a message is not delivered.
+- **agy status and telemetry**: a question stays busy instead of flipping back to ready, null input tokens are ignored, and an unreadable `hooks.json` is never overwritten.
+- **Session titles and Session Recall**: dangling symlinks and NUL bytes in session paths are rejected, cache updates are locked, and agy entries refresh when their database changes.
+- **Commit message generation** falls back to Ollama `--think=false` when needed and only lists the backends it tried in an error.
+- **Tabs and panes**: a single-pane tab shows the pane name beside its short id, split headers are cleaned up when a split bails out and redraw on theme change, and Rename Pane is hidden on non-terminal tabs.
+
 ## 0.9.0 (2026-11-23)
 
 ### New features
