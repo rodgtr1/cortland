@@ -572,8 +572,17 @@ final class UncommittedChangesViewController: NSViewController {
         documentView.wantsLayer = true
         documentView.layer?.backgroundColor = DiffColors.background.cgColor
         documentView.addSubview(stackView)
-        documentView.onLayout = { [weak self] in self?.fitDiffHeights() }
+        documentView.onLayout = { [weak self] in self?.scheduleDiffHeightFit() }
         scrollView.documentView = documentView
+
+        // The document is as wide as the visible area unless its content needs
+        // more. A lower bound alone leaves the width ambiguous: the engine is
+        // free to settle on any width above it, and a different one after any
+        // constraint change. Diff heights depend on that width, so fitting them
+        // changed the width again and layout never converged, growing memory
+        // until the system killed the app.
+        let documentTracksClip = documentView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor)
+        documentTracksClip.priority = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.defaultHigh.rawValue - 1)
 
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: topAnchor),
@@ -581,6 +590,9 @@ final class UncommittedChangesViewController: NSViewController {
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
             documentView.widthAnchor.constraint(greaterThanOrEqualTo: scrollView.contentView.widthAnchor),
+            documentTracksClip,
+            documentView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            documentView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
             documentView.topAnchor.constraint(equalTo: stackView.topAnchor),
             documentView.leadingAnchor.constraint(equalTo: stackView.leadingAnchor),
             documentView.trailingAnchor.constraint(equalTo: stackView.trailingAnchor),
@@ -1087,6 +1099,31 @@ final class UncommittedChangesViewController: NSViewController {
         fitDiffHeights()
     }
 
+    /// Narrowest text width, in points, at which a diff is sized to its wrapped
+    /// layout. Below it wrapping breaks down: a few points wide puts one glyph
+    /// on each line (heights of 100,000+ points), and zero or less makes TextKit
+    /// treat the width as unlimited. Height then stops shrinking as width grows,
+    /// and a scroller appearing or hiding could flip it between the two forever.
+    /// A pane squeezed this thin keeps its last heights until it widens.
+    static let minimumFitTextWidth: CGFloat = 80
+
+    private var diffHeightFitScheduled = false
+
+    /// The document view's layout hook. Fitting changes height constraints,
+    /// which dirties the same layout again, so the fit runs on the next runloop
+    /// turn instead of inside layout(). If it ever fails to converge, the result
+    /// is a busy runloop rather than one layout pass that never returns and
+    /// piles up memory until the system kills the app.
+    private func scheduleDiffHeightFit() {
+        guard !diffHeightFitScheduled else { return }
+        diffHeightFitScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.diffHeightFitScheduled = false
+            self.fitDiffHeights()
+        }
+    }
+
     /// Called after the root view's layout and after the document view's own,
     /// since a change inside the scroll view lays out only the document.
     private func fitDiffHeights() {
@@ -1097,6 +1134,8 @@ final class UncommittedChangesViewController: NSViewController {
         for column in diffColumns {
             guard let layoutManager = column.textView.layoutManager,
                   let container = column.textView.textContainer else { continue }
+            let textWidth = container.size.width - 2 * container.lineFragmentPadding
+            guard textWidth >= Self.minimumFitTextWidth else { continue }
             layoutManager.ensureLayout(for: container)
             let used = layoutManager.usedRect(for: container).height
             let target = ceil(used + column.textView.textContainerInset.height * 2)

@@ -197,4 +197,78 @@ final class ChangesPaneLayoutTests: XCTestCase {
         }
         window.close()
     }
+
+    /// A pane squeezed to a sliver (a split divider dragged shut, a pane being
+    /// opened or closed) must not size its diffs to the wrapped layout: a few
+    /// points of width puts one glyph on each line, and growing the diffs to
+    /// that height once fed a layout loop that ran the app out of memory.
+    func testSliverWidthPaneKeepsDiffHeightsBounded() {
+        let pane = UncommittedChangesViewController(repositoryPath: directory.path)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        // A plain host, so the pane can be narrower than the window allows.
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 500))
+        window.contentView = host
+        pane.view.translatesAutoresizingMaskIntoConstraints = true
+        pane.view.frame = host.bounds
+        host.addSubview(pane.view)
+        pane.display([section("only.swift")])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        let longLine = String(repeating: "wrap ", count: 80)
+        let wrapped = (0..<4).map { index in
+            ChangeSection(
+                relativePath: "file\(index).swift",
+                diff: "@@ -0,0 +1,20 @@\n" + (0..<20).map { "+\($0) \(longLine)" }.joined(separator: "\n"),
+                isConflicted: false,
+                status: .modified
+            )
+        }
+        pane.display(wrapped)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        func textViews(_ view: NSView) -> [NSTextView] {
+            (view as? NSTextView).map { [$0] } ?? view.subviews.flatMap(textViews)
+        }
+        let wideHeights = textViews(stack(pane)).map { $0.frame.height }
+        XCTAssertEqual(wideHeights.count, 4)
+
+        // Squeeze the pane through the degenerate widths, then refresh there.
+        for width in [120, 60, 40, 30, 24, 12, 0] as [CGFloat] {
+            pane.view.setFrameSize(NSSize(width: width, height: 500))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        pane.display(wrapped)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        // At the wide width each diff wraps a 400-character line a few times;
+        // one glyph per line would be over a hundred times taller.
+        let ceiling = (wideHeights.max() ?? 0) * 10
+        for textView in textViews(stack(pane)) {
+            XCTAssertLessThan(textView.frame.height, ceiling)
+        }
+
+        // The document's width has exactly one solution at every pane width.
+        // A lower bound alone let layout pick a new width after each height
+        // fit, which re-wrapped the diffs and changed their heights again.
+        XCTAssertFalse(scrollView(pane).documentView!.hasAmbiguousLayout)
+        XCTAssertFalse(stack(pane).hasAmbiguousLayout)
+
+        // Widening again sizes the diffs to their content as before.
+        pane.view.setFrameSize(NSSize(width: 600, height: 500))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        for textView in textViews(stack(pane)) {
+            let layoutManager = textView.layoutManager!
+            layoutManager.ensureLayout(for: textView.textContainer!)
+            let used = layoutManager.usedRect(for: textView.textContainer!).height
+            XCTAssertGreaterThanOrEqual(textView.frame.height, used)
+            // And the diffs fill the pane rather than an arbitrary width.
+            XCTAssertGreaterThan(textView.frame.width, 500)
+        }
+        XCTAssertFalse(scrollView(pane).documentView!.hasAmbiguousLayout)
+        window.close()
+    }
 }
