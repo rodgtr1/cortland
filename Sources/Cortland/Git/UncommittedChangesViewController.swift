@@ -531,7 +531,17 @@ final class UncommittedChangesViewController: NSViewController {
     }
 
     private final class FlippedDocumentView: NSView {
+        /// Runs after each layout of the document. Sections added or rebuilt
+        /// in place (a scope switch, a live refresh) only dirty this subtree,
+        /// so the controller's viewDidLayout never sees them.
+        var onLayout: (() -> Void)?
+
         override var isFlipped: Bool { true }
+
+        override func layout() {
+            super.layout()
+            onLayout?()
+        }
     }
 
     private func setupScrollView(below topAnchor: NSLayoutYAxisAnchor) {
@@ -562,6 +572,7 @@ final class UncommittedChangesViewController: NSViewController {
         documentView.wantsLayer = true
         documentView.layer?.backgroundColor = DiffColors.background.cgColor
         documentView.addSubview(stackView)
+        documentView.onLayout = { [weak self] in self?.fitDiffHeights() }
         scrollView.documentView = documentView
 
         NSLayoutConstraint.activate([
@@ -1073,6 +1084,12 @@ final class UncommittedChangesViewController: NSViewController {
 
     override func viewDidLayout() {
         super.viewDidLayout()
+        fitDiffHeights()
+    }
+
+    /// Called after the root view's layout and after the document view's own,
+    /// since a change inside the scroll view lays out only the document.
+    private func fitDiffHeights() {
         // Now that each diff text view has its real width, size its height to the
         // wrapped layout so long/minified lines aren't clipped. The threshold
         // makes this converge: once heights match the content, no constraint

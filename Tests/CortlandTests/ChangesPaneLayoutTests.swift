@@ -155,4 +155,46 @@ final class ChangesPaneLayoutTests: XCTestCase {
         XCTAssertEqual(offsetFromVisibleTop(sectionView("file4.swift", in: pane), in: pane), before, accuracy: 1)
         XCTAssertGreaterThan(visibleTop(pane), targetTop + 40)
     }
+
+    /// A refresh that changes the sections (a scope switch, a live update)
+    /// lays out only the scroll view's document, never the controller's
+    /// root view. The wrapped diffs must still grow to their full height
+    /// there, or their tails are clipped and the pane cannot scroll to them.
+    func testRefreshInAWindowSizesWrappedDiffsToTheirContent() {
+        let pane = UncommittedChangesViewController(repositoryPath: directory.path)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = pane.view
+        pane.display([section("only.swift")])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        let longLine = String(repeating: "wrap ", count: 80)
+        let wrapped = (0..<4).map { index in
+            ChangeSection(
+                relativePath: "file\(index).swift",
+                diff: "@@ -0,0 +1,20 @@\n" + (0..<20).map { "+\($0) \(longLine)" }.joined(separator: "\n"),
+                isConflicted: false,
+                status: .modified
+            )
+        }
+        pane.display(wrapped)
+        // The window's own layout pass only; no forced layout of the pane.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        func textViews(_ view: NSView) -> [NSTextView] {
+            (view as? NSTextView).map { [$0] } ?? view.subviews.flatMap(textViews)
+        }
+        let diffs = textViews(stack(pane))
+        XCTAssertEqual(diffs.count, 4)
+        for textView in diffs {
+            let layoutManager = textView.layoutManager!
+            layoutManager.ensureLayout(for: textView.textContainer!)
+            let used = layoutManager.usedRect(for: textView.textContainer!).height
+            XCTAssertGreaterThanOrEqual(textView.frame.height, used)
+        }
+        window.close()
+    }
 }
