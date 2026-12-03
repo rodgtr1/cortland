@@ -58,6 +58,7 @@ nonisolated enum SessionRecallCache {
         claudeProjectsRoot: URL,
         codexSessionsRoot: URL,
         agyRoot: URL? = nil,
+        piSessionsRoot: URL? = nil,
         cacheURL: URL,
         fileManager: FileManager = .default
     ) -> [SessionRecord] {
@@ -69,6 +70,7 @@ nonisolated enum SessionRecallCache {
             claudeProjectsRoot: claudeProjectsRoot,
             codexSessionsRoot: codexSessionsRoot,
             agyRoot: agyRoot,
+            piSessionsRoot: piSessionsRoot,
             fileManager: fileManager
         )
         let summariesMTime = agyRoot.flatMap { summariesModificationDate(agyRoot: $0, fileManager: fileManager) }

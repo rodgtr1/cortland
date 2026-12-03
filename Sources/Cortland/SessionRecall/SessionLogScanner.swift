@@ -1,7 +1,7 @@
 import Foundation
 import CortlandTelemetryCore
 
-/// Reads local Claude Code, Codex CLI, and agy session logs into unified
+/// Reads local Claude Code, Codex CLI, agy, and Pi session logs into unified
 /// `SessionRecord` values. Pure `Foundation`, no persistence — this is the
 /// parsing foundation of the Session Recall feature (find & resume a past
 /// agent session).
@@ -230,6 +230,62 @@ nonisolated enum SessionLogScanner {
         )
     }
 
+    /// Parse one Pi session, `<root>/--<encoded-cwd>--/<timestamp>_<id>.jsonl`,
+    /// or nil if unreadable. The opening `session` record carries the id, cwd and
+    /// start time; the first `message` with role `user` is the title. A name set
+    /// with `/name` or `--name` arrives as a `session_info` record, possibly late
+    /// and more than once, so the last one wins and plays the role of Claude's
+    /// `aiTitle`.
+    static func parsePiSession(at url: URL, fileManager: FileManager = .default) -> SessionRecord? {
+        var sessionID: String?
+        var cwd: String?
+        var timestamp: Date?
+        var title: String?
+        var name: String?
+
+        let opened = forEachRecord(at: url) { record in
+            let type = record["type"] as? String
+            if type == "session" {
+                if sessionID == nil, let value = record["id"] as? String, !value.isEmpty { sessionID = value }
+                if cwd == nil, let value = record["cwd"] as? String { cwd = value }
+            }
+            if timestamp == nil {
+                timestamp = parseTimestamp(record["timestamp"])
+            }
+            if type == "session_info", let raw = record["name"] as? String {
+                let collapsed = collapse(raw)
+                name = collapsed.isEmpty ? nil : collapsed
+            }
+            if title == nil, type == "message", let message = record["message"] as? [String: Any],
+               message["role"] as? String == "user" {
+                let candidate = collapse(textFromContent(message["content"]))
+                if !candidate.isEmpty, !isWrapper(candidate) {
+                    title = candidate
+                }
+            }
+            return true   // read the whole window: a session_info name can come last.
+        }
+        guard opened else { return nil }
+
+        // Fall back to the id in the filename (<timestamp>_<id>.jsonl).
+        let stem = url.deletingPathExtension().lastPathComponent
+        let resumeID = sessionID ?? stem.split(separator: "_").last.map(String.init) ?? stem
+        if timestamp == nil {
+            timestamp = fileModificationDate(of: url, fileManager: fileManager)
+        }
+
+        return makeRecord(
+            agent: .pi,
+            cwd: cwd,
+            sessionID: resumeID,
+            resumeID: resumeID,
+            timestamp: timestamp,
+            title: title,
+            aiTitle: name,
+            logPath: url.path
+        )
+    }
+
     /// One discovered log file paired with the agent that wrote it, so callers
     /// can decide *whether* to parse it (e.g. the incremental cache compares
     /// mtimes) before dispatching to the right parser.
@@ -245,12 +301,14 @@ nonisolated enum SessionLogScanner {
         claudeProjectsRoot: URL,
         codexSessionsRoot: URL,
         agyRoot: URL? = nil,
+        piSessionsRoot: URL? = nil,
         fileManager: FileManager = .default
     ) -> [SessionRecord] {
         discoverLogs(
             claudeProjectsRoot: claudeProjectsRoot,
             codexSessionsRoot: codexSessionsRoot,
             agyRoot: agyRoot,
+            piSessionsRoot: piSessionsRoot,
             fileManager: fileManager
         ).compactMap { parse($0, fileManager: fileManager) }
     }
@@ -259,11 +317,13 @@ nonisolated enum SessionLogScanner {
     /// parsing them. Split out from `scan` so the cache can stat each file and
     /// re-parse only the ones whose mtime changed. Order is Claude-then-Codex,
     /// matching the pre-split `scan`, then every agy conversation under
-    /// `agyRoot` (`~/.gemini/antigravity-cli`) when one is given.
+    /// `agyRoot` (`~/.gemini/antigravity-cli`) when one is given, then every Pi
+    /// session under `piSessionsRoot` (`~/.pi/agent/sessions`) when one is given.
     static func discoverLogs(
         claudeProjectsRoot: URL,
         codexSessionsRoot: URL,
         agyRoot: URL? = nil,
+        piSessionsRoot: URL? = nil,
         fileManager: FileManager = .default
     ) -> [DiscoveredLog] {
         var logs: [DiscoveredLog] = []
@@ -275,6 +335,12 @@ nonisolated enum SessionLogScanner {
             logs += discoverAgyLogs(agyRoot, fileManager: fileManager)
                 .map { DiscoveredLog(url: $0, agent: .agy) }
         }
+        if let piSessionsRoot {
+            // Same layout as Claude's: one folder per working directory, one
+            // jsonl per session.
+            logs += discoverClaudeLogs(piSessionsRoot, fileManager: fileManager)
+                .map { DiscoveredLog(url: $0, agent: .pi) }
+        }
         return logs
     }
 
@@ -284,6 +350,7 @@ nonisolated enum SessionLogScanner {
         case .claude: return parseClaudeSession(at: log.url, fileManager: fileManager)
         case .codex: return parseCodexRollout(at: log.url, fileManager: fileManager)
         case .agy: return parseAgyTranscript(at: log.url, fileManager: fileManager)
+        case .pi: return parsePiSession(at: log.url, fileManager: fileManager)
         }
     }
 
@@ -295,6 +362,7 @@ nonisolated enum SessionLogScanner {
             claudeProjectsRoot: home.appendingPathComponent(".claude/projects"),
             codexSessionsRoot: home.appendingPathComponent(".codex/sessions"),
             agyRoot: home.appendingPathComponent(".gemini/antigravity-cli"),
+            piSessionsRoot: home.appendingPathComponent(".pi/agent/sessions"),
             fileManager: fileManager
         )
     }
@@ -366,6 +434,7 @@ nonisolated enum SessionLogScanner {
         case .claude: verb = "claude --resume"
         case .codex: verb = "codex resume"
         case .agy: verb = "agy --conversation"
+        case .pi: verb = "pi --session"
         }
         let resumeCommand: String
         if let cwd, !cwd.isEmpty {

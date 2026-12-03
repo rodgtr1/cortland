@@ -257,6 +257,7 @@ nonisolated enum SessionLaunchLedger {
         case .claude: verb = "claude --resume"
         case .codex: verb = "codex resume"
         case .agy: verb = "agy --conversation"
+        case .pi: verb = "pi --session"
         }
         return cwd.isEmpty ? "\(verb) \(resumeID)" : "cd \(cwd) && \(verb) \(resumeID)"
     }

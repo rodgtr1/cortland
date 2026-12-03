@@ -86,6 +86,7 @@ enum SessionHandoff {
         case .claude: program = "claude"
         case .codex: program = "codex"
         case .agy: program = "agy"
+        case .pi: program = "pi"
         }
         return [program, continuationPrompt(path: path)]
     }

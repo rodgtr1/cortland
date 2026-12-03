@@ -6,7 +6,7 @@ protocol SessionsPanelDelegate: AnyObject {
 }
 
 /// ⌃⇧S Session Recall: lists past Claude/Codex/Antigravity sessions newest-first,
-/// filters as you type (with an All/Claude/Codex/Antigravity agent filter, ⌘1-⌘4), and on
+/// filters as you type (with an All/Claude/Codex/Antigravity/Pi agent filter, ⌘1-⌘5), and on
 /// Enter resumes the selected one in a new tab.
 /// The panel chrome (search field, table, key handling) lives in
 /// `FilterableListPanel`; this subclass supplies the records and the async
@@ -78,7 +78,7 @@ final class SessionsPanel: FilterableListPanel {
         return button
     }()
 
-    // MARK: - Agent filter (All / Claude / Codex / Antigravity)
+    // MARK: - Agent filter (All / Claude / Codex / Antigravity / Pi)
 
     /// When set, only this agent's sessions are shown; nil shows every agent.
     /// Applied before the text query in both shallow and deep mode.
@@ -89,22 +89,23 @@ final class SessionsPanel: FilterableListPanel {
         case .claude: return "sparkle"
         case .codex: return "chevron.left.forwardslash.chevron.right"
         case .agy: return "atom"
+        case .pi: return "p.circle"
         }
     }
 
-    /// The segment order mirrored by ⌘1-⌘4. Index 0 is "All" (nil filter).
-    private static let agentSegments: [SessionAgent?] = [nil, .claude, .codex, .agy]
-    /// The "All | Claude | Codex | Antigravity" control beside the Deep toggle.
+    /// The segment order mirrored by ⌘1-⌘5. Index 0 is "All" (nil filter).
+    private static let agentSegments: [SessionAgent?] = [nil, .claude, .codex, .agy, .pi]
+    /// The "All | Claude | Codex | Antigravity | Pi" control beside the Deep toggle.
     private lazy var agentControl: NSSegmentedControl = {
         let control = NSSegmentedControl(
-            labels: ["All", "Claude", "Codex", "Antigravity"],
+            labels: ["All", "Claude", "Codex", "Antigravity", "Pi"],
             trackingMode: .selectOne,
             target: self,
             action: #selector(agentFilterChanged(_:))
         )
         control.controlSize = .small
         control.selectedSegment = 0
-        control.toolTip = "Filter by agent (⌘1 all, ⌘2 claude, ⌘3 codex, ⌘4 antigravity)"
+        control.toolTip = "Filter by agent (⌘1 all, ⌘2 claude, ⌘3 codex, ⌘4 antigravity, ⌘5 pi)"
         return control
     }()
     /// Footer status line ("50 of 334 · keep typing to narrow"). The window
@@ -171,7 +172,7 @@ final class SessionsPanel: FilterableListPanel {
             previewSelectedRow()
             return true
         }
-        // ⌘1-⌘4 pick the agent filter segment (All / Claude / Codex / Antigravity).
+        // ⌘1-⌘5 pick the agent filter segment (All / Claude / Codex / Antigravity / Pi).
         if event.modifierFlags.contains(.command),
            let digit = event.charactersIgnoringModifiers.flatMap(Int.init),
            (1...Self.agentSegments.count).contains(digit) {
@@ -412,7 +413,7 @@ final class SessionsPanel: FilterableListPanel {
         searchField.becomeFirstResponder()
     }
 
-    /// Select the agent segment for a ⌘1-⌘4 press, mirroring a click.
+    /// Select the agent segment for a ⌘1-⌘5 press, mirroring a click.
     private func selectAgentSegment(_ segment: Int) {
         guard segment < Self.agentSegments.count else { return }
         agentControl.selectedSegment = segment
@@ -465,6 +466,7 @@ final class SessionsPanel: FilterableListPanel {
         let claudeRoot = home.appendingPathComponent(".claude/projects")
         let codexRoot = home.appendingPathComponent(".codex/sessions")
         let agyRoot = home.appendingPathComponent(".gemini/antigravity-cli")
+        let piRoot = home.appendingPathComponent(".pi/agent/sessions")
         let cacheURL = SessionRecallCache.defaultCacheURL()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -472,6 +474,7 @@ final class SessionsPanel: FilterableListPanel {
                 claudeProjectsRoot: claudeRoot,
                 codexSessionsRoot: codexRoot,
                 agyRoot: agyRoot,
+                piSessionsRoot: piRoot,
                 cacheURL: cacheURL
             )
             // Backfill the cwd of records whose log never recorded one, using the

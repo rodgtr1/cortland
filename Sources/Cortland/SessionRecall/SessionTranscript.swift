@@ -99,6 +99,17 @@ nonisolated enum SessionTranscript {
             return
         }
 
+        // Pi: `message` records; only user and assistant roles are prose
+        // (toolResult, bashExecution and system are output/noise).
+        if type == "message", let message = object["message"] as? [String: Any] {
+            switch message["role"] as? String {
+            case "user": collectContent(message["content"], role: .user, into: &turns)
+            case "assistant": collectContent(message["content"], role: .assistant, into: &turns)
+            default: break
+            }
+            return
+        }
+
         // Codex: everything hangs off a `payload`, keyed by its own type.
         if let payload = object["payload"] as? [String: Any] {
             switch payload["type"] as? String {
@@ -134,6 +145,9 @@ nonisolated enum SessionTranscript {
                 if let text = part["text"] as? String { addProse(text, role: role, into: &turns) }
             case "tool_use":
                 if let input = part["input"] as? [String: Any] { addToolUse(input, into: &turns) }
+            case "toolCall":
+                // Pi's tool call carries its input as `arguments`.
+                if let input = part["arguments"] as? [String: Any] { addToolUse(input, into: &turns) }
             default:
                 break   // tool_result, image, thinking, etc. — skipped.
             }

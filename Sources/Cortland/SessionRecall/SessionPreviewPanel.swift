@@ -157,6 +157,7 @@ final class SessionPreviewPanel: NSPanel {
             case .claude: return "Claude"
             case .codex: return "Codex"
             case .agy: return "Antigravity"
+            case .pi: return "Pi"
             }
         case .tool: return "› tool"
         }

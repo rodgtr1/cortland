@@ -46,6 +46,7 @@ nonisolated enum LiveSessionTitles {
         case .claude: return home.appendingPathComponent(".claude/projects")
         case .codex: return home.appendingPathComponent(".codex/sessions")
         case .agy: return home.appendingPathComponent(".gemini/antigravity-cli")
+        case .pi: return home.appendingPathComponent(".pi/agent/sessions")
         }
     }
 
