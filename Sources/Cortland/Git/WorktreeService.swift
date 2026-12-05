@@ -214,18 +214,22 @@ nonisolated struct WorktreeService: Sendable {
     /// A fresh read for the merge dialog: commits `branch` has ahead of
     /// `target`, and what Stage all would commit in `worktreePath`.
     func mergeCheck(worktreePath: String, branch: String, target: String, repoRoot: String) -> WorktreeMergeCheck {
-        var ahead = 0
-        if !target.isEmpty, target != branch,
-           let count = try? git.run(repositoryRoot: repoRoot, arguments: ["rev-list", "--count", "\(target)..\(branch)"]),
-           count.succeeded {
-            ahead = Int(count.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        }
+        let ahead = commitsAhead(branch: branch, target: target, repoRoot: repoRoot)
         var listing = (files: [String](), total: 0)
         if let status = try? git.run(repositoryRoot: worktreePath, arguments: ["status", "--porcelain", "--untracked-files=all"]),
            status.succeeded {
             listing = WorktreeMergeFeedback.stageAllFiles(fromPorcelain: status.stdout)
         }
         return WorktreeMergeCheck(ahead: ahead, uncommitted: listing.total, files: listing.files)
+    }
+
+    /// Commits on `branch` that `target` doesn't have; 0 when either is
+    /// empty, they're the same, or git fails.
+    func commitsAhead(branch: String, target: String, repoRoot: String) -> Int {
+        guard !target.isEmpty, !branch.isEmpty, target != branch,
+              let count = try? git.run(repositoryRoot: repoRoot, arguments: ["rev-list", "--count", "\(target)..\(branch)"]),
+              count.succeeded else { return 0 }
+        return Int(count.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
     }
 
     /// Stage all (`git add -A`) and commit in `worktreePath`, returning git's

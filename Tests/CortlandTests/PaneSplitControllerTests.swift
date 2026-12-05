@@ -104,6 +104,35 @@ final class PaneSplitControllerTests: XCTestCase {
         XCTAssertEqual(controller.paneCount, Limits.maxPanesPerTab, "no pane added past the cap")
     }
 
+    func testMaxPanesPerTabIsSixteen() {
+        XCTAssertEqual(Limits.maxPanesPerTab, 16)
+    }
+
+    func testSplitRefusedBelowMinimumPaneSize() {
+        func keeps(_ direction: SplitDirection, target: CGSize, parent: CGSize,
+                   parentIsVertical: Bool, siblings: Int) -> Bool {
+            PaneSplitController.splitKeepsMinimumSize(
+                direction: direction, targetSize: target, parentSize: parent,
+                parentIsVertical: parentIsVertical, siblingCount: siblings, dividerThickness: 1
+            )
+        }
+        // Left/right joins a side-by-side parent: 3 panes share 361 pt.
+        XCTAssertTrue(keeps(.horizontal, target: CGSize(width: 180, height: 400),
+                            parent: CGSize(width: 362, height: 400), parentIsVertical: true, siblings: 2))
+        XCTAssertFalse(keeps(.horizontal, target: CGSize(width: 180, height: 400),
+                             parent: CGSize(width: 350, height: 400), parentIsVertical: true, siblings: 2))
+        // Top/bottom nests: the target's height is halved.
+        XCTAssertTrue(keeps(.vertical, target: CGSize(width: 400, height: 121),
+                            parent: CGSize(width: 400, height: 121), parentIsVertical: true, siblings: 1))
+        XCTAssertFalse(keeps(.vertical, target: CGSize(width: 400, height: 110),
+                             parent: CGSize(width: 400, height: 110), parentIsVertical: true, siblings: 1))
+        // Left/right in a stacked parent nests: the target's width is halved.
+        XCTAssertFalse(keeps(.horizontal, target: CGSize(width: 230, height: 400),
+                             parent: CGSize(width: 230, height: 800), parentIsVertical: false, siblings: 2))
+        // Not laid out yet: allowed, as Linux's canSplitIn.
+        XCTAssertTrue(keeps(.horizontal, target: .zero, parent: .zero, parentIsVertical: true, siblings: 1))
+    }
+
     func testSplitWithUnknownTargetReturnsNil() {
         installTab(paneCount: 1)
         let result = split(.horizontal, targetPaneID: UUID())

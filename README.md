@@ -30,7 +30,7 @@ visibility, theme) is a config toggle, not a requirement.
 
 **Terminal**: SwiftTerm-powered emulation, auto-detected shell, cwd + git
 branch in the tab title, Catppuccin Mocha/Latte themes (or drop in your own
-JSON palette), tabs, up to 4 splits per tab, and full session restore
+JSON palette), tabs, up to 16 panes per tab, and full session restore
 (tabs/panes/cwd) across restarts.
 
 **Sidebar**: Files (with git status and a hidden-file toggle), Search,
@@ -441,6 +441,18 @@ sessions after installing.
 
 That is a one-time opt-in, and the only time you run it by hand. Keeping it
 current afterwards is the upgrade path's job.
+
+### Shipped skills
+
+- **`cortland-panes`** (always installed with an agent integration): teaches
+  the agent to open and read panes, run workers, and coordinate tasks through
+  `cortland-ctl`.
+- **`delegate`** (installed with each agent integration; turn off in
+  Preferences → Agents or with `[skills] delegate = false`): hands a task to one worker agent in a split pane
+  as a Cortland task, then independently reviews the diff and checks before
+  accepting. Only runs when you ask; each delegation starts a second agent
+  session. Cortland marks the copies it installs and never overwrites or
+  removes a `delegate` skill directory you already have.
 
 ## Upgrading
 

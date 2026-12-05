@@ -52,6 +52,8 @@ class PreferencesWindowController: NSWindowController {
     private var agentStatusLabels: [AgentIntegrationInstaller.AgentID: NSTextField] = [:]
     private var agentInstallButtons: [AgentIntegrationInstaller.AgentID: NSButton] = [:]
     private var showChangesOnAgentDonePopup: NSPopUpButton!
+    private var delegateSkillCheckbox: NSButton!
+    private var delegateSkillUserCopyLabel: NSTextField!
 
     // Approvals Tab
     private var approvalModePopup: NSPopUpButton!
@@ -399,6 +401,26 @@ class PreferencesWindowController: NSWindowController {
         }
 
         updateAgentIntegrationStatuses()
+
+        delegateSkillCheckbox = NSButton(
+            checkboxWithTitle: "Delegate skill: hand a task to a worker agent and review it",
+            target: self,
+            action: #selector(delegateSkillChanged(_:))
+        )
+        delegateSkillCheckbox.font = NSFont.systemFont(ofSize: 13)
+        let delegateSkillHelp = Self.wrappingLabel(
+            "Installed with each agent integration. Only runs when you ask; each delegation starts a second agent session and uses tokens. Turn off to remove it.",
+            fontSize: 11,
+            maxLines: 4,
+            preferredWidth: 420
+        )
+        delegateSkillUserCopyLabel = Self.wrappingLabel("", fontSize: 11, maxLines: 3, preferredWidth: 420)
+
+        form.fieldLabel("Skills", gapAbove: 30)
+        form.checkbox(delegateSkillCheckbox, gapAbove: 10)
+        form.fullWidth(delegateSkillHelp, gapAbove: 6)
+        form.fullWidth(delegateSkillUserCopyLabel, gapAbove: 4)
+        updateDelegateSkillUserCopyLabel()
 
         showChangesOnAgentDonePopup = NSPopUpButton()
         showChangesOnAgentDonePopup.addItems(withTitles: Self.showChangesOnAgentDoneOptions.map(\.title))
@@ -809,6 +831,8 @@ class PreferencesWindowController: NSWindowController {
         autoAllowField.stringValue = approval.autoAllow.joined(separator: ", ")
         alwaysAskField.stringValue = approval.alwaysAsk.joined(separator: ", ")
         worktreeAutoApproveCheckbox.state = approval.worktreeAutoApprove ? .on : .off
+
+        delegateSkillCheckbox.state = (config.skills?.delegate ?? true) ? .on : .off
 
         // Load changes-pane settings (defaults when the section is absent).
         showChangesOnAgentDonePopup.selectItem(at: Self.showChangesOnAgentDoneIndex(config.changes?.showOnAgentDone))
@@ -1237,6 +1261,49 @@ class PreferencesWindowController: NSWindowController {
         }
     }
 
+    /// `[skills] delegate`. On installs the bundled skill, marked, into every
+    /// skills root; off removes only marked copies. A user's own copy (unmarked
+    /// or a symlink) is never touched.
+    @objc private func delegateSkillChanged(_ sender: NSButton) {
+        let enabled = sender.state == .on
+        mutateConfig {
+            if $0.skills == nil { $0.skills = SkillsConfig() }
+            $0.skills?.delegate = enabled
+        }
+        let errors = InstalledSkillRefresher.setDelegateSkill(
+            enabled: enabled,
+            installRoots: enabled
+                ? InstalledSkillRefresher.integratedRoots(installRoots: InstalledSkillRefresher.defaultInstallRoots())
+                : InstalledSkillRefresher.defaultInstallRoots(),
+            bundledSkillDirectory: InstalledSkillRefresher.bundledSkillDirectory(
+                named: InstalledSkillRefresher.delegateSkillName
+            )
+        )
+        updateDelegateSkillUserCopyLabel()
+        guard !errors.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = enabled ? "Couldn't install the delegate skill" : "Couldn't remove the delegate skill"
+        alert.informativeText = errors.sorted { $0.key < $1.key }
+            .map { "\($0.key): \($0.value.localizedDescription)" }
+            .joined(separator: "\n")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func updateDelegateSkillUserCopyLabel() {
+        let userRoots = Set(InstalledSkillRefresher.userDelegateRoots(
+            installRoots: InstalledSkillRefresher.defaultInstallRoots()
+        ).map(\.path))
+        let names = AgentIntegrationInstaller.AgentID.allCases
+            .filter { userRoots.contains(AgentIntegrationInstaller.skillRoot(for: $0).path) }
+            .map(\.displayName)
+        delegateSkillUserCopyLabel.stringValue = names.isEmpty
+            ? ""
+            : "Your own copy is installed (\(names.joined(separator: ", "))); Cortland leaves it alone."
+        delegateSkillUserCopyLabel.isHidden = names.isEmpty
+    }
+
     @objc private func installAgentIntegrationClicked(_ sender: NSButton) {
         let agents = AgentIntegrationInstaller.AgentID.allCases
         guard sender.tag >= 0 && sender.tag < agents.count else { return }
@@ -1244,7 +1311,7 @@ class PreferencesWindowController: NSWindowController {
 
         let alert = NSAlert()
         do {
-            try AgentIntegrationInstaller.install(agent)
+            try AgentIntegrationInstaller.install(agent, bundledDelegateSkill: AgentIntegrationInstaller.delegateSkillToInstall())
             alert.messageText = "\(agent.displayName) Integration Installed"
             alert.informativeText = "Restart any running \(agent.displayName) sessions to pick up the change."
             alert.alertStyle = .informational

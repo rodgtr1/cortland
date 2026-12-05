@@ -587,24 +587,30 @@ final class WorktreesPanelViewController: NSViewController {
     /// `row.summary` is from the last reload and misses changes made by a
     /// shell or another editor since.
     private func presentRemoveDialog(for row: Row) {
-        guard view.window != nil, row.branch != nil else { return }
+        guard view.window != nil, let branch = row.branch else { return }
+        // The branch outlives the worktree, so the dialog names its commits
+        // the primary branch doesn't have yet.
+        let target = primaryBranchName ?? ""
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let summary = try? GitService().statusSummary(repositoryRoot: row.path)
+            let ahead = WorktreeService().commitsAhead(branch: branch, target: target, repoRoot: row.path)
             DispatchQueue.main.async {
-                self?.presentRemoveDialog(for: row, freshSummary: summary)
+                self?.presentRemoveDialog(for: row, freshSummary: summary, ahead: ahead, target: target)
             }
         }
     }
 
-    private func presentRemoveDialog(for row: Row, freshSummary: WorktreeStatusSummary?) {
+    private func presentRemoveDialog(for row: Row, freshSummary: WorktreeStatusSummary?, ahead: Int, target: String) {
         guard let window = view.window, let branch = row.branch else { return }
-        let decision = Self.removeDecision(name: row.displayName, summary: freshSummary, hasPane: row.hasPane)
+        let decision = Self.removeDecision(
+            name: row.displayName, summary: freshSummary, hasPane: row.hasPane, ahead: ahead, target: target
+        )
         let alert = NSAlert()
         alert.messageText = "Remove Worktree?"
         alert.informativeText = decision.message
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Open Diff")
-        let removeButton = alert.addButton(withTitle: "Remove Anyway")
+        let removeButton = alert.addButton(withTitle: decision.warn ? "Remove Anyway" : "Remove")
         removeButton.hasDestructiveAction = true
 
         alert.beginSheetModal(for: window) { [weak self] response in
@@ -612,7 +618,7 @@ final class WorktreesPanelViewController: NSViewController {
             switch response {
             case .alertSecondButtonReturn:   // Open Diff
                 self.delegate?.worktreesPanel(self, didRequestDiffForWorktree: row.path)
-            case .alertThirdButtonReturn:    // Remove Anyway
+            case .alertThirdButtonReturn:    // Remove (Anyway)
                 self.delegate?.worktreesPanel(self, didRequestRemoveBranch: branch, force: decision.force)
             default:
                 break
@@ -715,16 +721,34 @@ final class WorktreesPanelViewController: NSViewController {
         }
     }
 
-    /// The remove dialog's text and whether "Remove Anyway" forces. `summary`
-    /// is nil when git status could not be read, which counts as dirty. Only a
-    /// worktree the dialog warned about is forced; a clean one is removed
-    /// without `--force`, so git refuses if files changed since the check.
-    static func removeDecision(name: String, summary: WorktreeStatusSummary?, hasPane: Bool) -> (message: String, force: Bool) {
+    /// The remove dialog's text, whether Remove forces, and whether the text
+    /// warns (only then is the button "Remove Anyway"). `summary` is nil when
+    /// git status could not be read, which counts as dirty. Only a dirty
+    /// worktree is forced; a clean one is removed without `--force`, so git
+    /// refuses if files changed since the check. `ahead` commits on the branch
+    /// that `target` lacks are named, since the branch (and they) stay.
+    static func removeDecision(
+        name: String, summary: WorktreeStatusSummary?, hasPane: Bool, ahead: Int = 0, target: String = ""
+    ) -> (message: String, force: Bool, warn: Bool) {
         let force = summary.map { !$0.clean } ?? true
-        return (removeMessage(name: name, summary: summary, hasPane: hasPane), force)
+        let message = removeMessage(name: name, summary: summary, hasPane: hasPane, ahead: ahead, target: target)
+        return (message, force, force || hasPane)
     }
 
-    private static func removeMessage(name: String, summary: WorktreeStatusSummary?, hasPane: Bool) -> String {
+    private static func removeMessage(
+        name: String, summary: WorktreeStatusSummary?, hasPane: Bool, ahead: Int, target: String
+    ) -> String {
+        // The worktree goes; the branch and its commits don't.
+        var kept = ""
+        if ahead > 0, !target.isEmpty {
+            kept = ahead == 1
+                ? " The branch keeps its 1 commit not in \(target)."
+                : " The branch keeps its \(ahead) commits not in \(target)."
+        }
+        return removeQuestion(name: name, summary: summary, hasPane: hasPane) + kept
+    }
+
+    private static func removeQuestion(name: String, summary: WorktreeStatusSummary?, hasPane: Bool) -> String {
         guard let summary else {
             return "\(name)'s status could not be read. Removing it may delete local work."
         }

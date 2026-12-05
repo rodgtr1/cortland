@@ -289,6 +289,20 @@ class PaneSplitController: NSViewController {
 
         Log.debug("🔧 Parent split isVertical: \(parentSplit.isVertical), arrangedSubviews: \(parentSplit.arrangedSubviews.count)", category: "panes")
 
+        // Refuse before a shell starts when either resulting pane would be
+        // under the minimum size.
+        guard Self.splitKeepsMinimumSize(
+            direction: direction,
+            targetSize: activePaneContainer.bounds.size,
+            parentSize: parentSplit.bounds.size,
+            parentIsVertical: parentSplit.isVertical,
+            siblingCount: parentSplit.arrangedSubviews.count,
+            dividerThickness: parentSplit.dividerThickness
+        ) else {
+            Log.debug("🔧 Split refused: a pane would be under the minimum size", category: "panes")
+            return nil
+        }
+
         // Get the current directory from the active pane to use for the new terminal.
         let currentDirectory = initialDirectory ?? activePane.resolvedWorkingDirectory()
         Log.debug("🔧 Starting new pane in directory: \(currentDirectory ?? "home")", category: "panes")
@@ -408,6 +422,37 @@ class PaneSplitController: NSViewController {
         }
         updatePaneCloseButtons()
         return newPane
+    }
+
+    /// Whether splitting a pane of `targetSize` in `direction` leaves both
+    /// resulting panes at least `Limits.minPaneWidth` x `Limits.minPaneHeight`
+    /// along the split's axis. A split across the parent's orientation halves
+    /// the target in a nested split; one along it shares the parent evenly
+    /// among `siblingCount + 1` panes. An unlaid-out (zero) size passes.
+    static func splitKeepsMinimumSize(
+        direction: SplitDirection,
+        targetSize: CGSize,
+        parentSize: CGSize,
+        parentIsVertical: Bool,
+        siblingCount: Int,
+        dividerThickness: CGFloat
+    ) -> Bool {
+        guard targetSize.width > 0, targetSize.height > 0 else { return true }
+        let alongHeight = direction == .vertical
+        let minimum = alongHeight ? Limits.minPaneHeight : Limits.minPaneWidth
+        // A vertical NSSplitView lays panes side by side, so a left/right
+        // split joins it and a top/bottom split nests.
+        let nests = alongHeight == parentIsVertical
+        let resulting: CGFloat
+        if nests {
+            let length = alongHeight ? targetSize.height : targetSize.width
+            resulting = (length - dividerThickness) / 2
+        } else {
+            let length = alongHeight ? parentSize.height : parentSize.width
+            let count = CGFloat(siblingCount + 1)
+            resulting = (length - dividerThickness * CGFloat(siblingCount)) / count
+        }
+        return resulting >= minimum
     }
 
     func closePane(index: Int) {

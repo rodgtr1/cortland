@@ -3,7 +3,11 @@ import Foundation
 public enum Limits {
     public static let maxFileSize: Int = 2 * 1024 * 1024 // 2MB
     public static let maxTabs: Int = 20
-    public static let maxPanesPerTab: Int = 4
+    public static let maxPanesPerTab: Int = 16
+    /// A split is refused when either resulting pane would be narrower or
+    /// shorter than this, in points.
+    public static let minPaneWidth: CGFloat = 120
+    public static let minPaneHeight: CGFloat = 60
     public static let maxSearchResults: Int = 1000
     public static let maxRecentFiles: Int = 50
     public static let maxTaskHistory: Int = 100

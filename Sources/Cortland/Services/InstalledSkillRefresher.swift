@@ -25,6 +25,17 @@ nonisolated enum InstalledSkillRefresher {
     /// naming binaries that no longer exist, is worse than either alone.
     static let legacySkillName = "sidekick-panes"
 
+    /// The delegate skill (`[skills] delegate`, on by default). Unlike
+    /// cortland-panes, a user may keep their own `delegate`, so Cortland only
+    /// touches a copy that carries `managedMarker`.
+    static let delegateSkillName = "delegate"
+
+    /// Written inside a `delegate/` Cortland created. Only marked copies are
+    /// refreshed or removed; a symlink or an unmarked directory is the user's.
+    static let managedMarker = ".cortland-installed"
+    static let managedMarkerContent =
+        "Installed by Cortland. Remove this file to keep Cortland from updating or removing this skill.\n"
+
     /// Every file the skill is made of, as relative paths inside
     /// `<root>/cortland-panes/`. Adding a file here is enough to have it shipped,
     /// installed, and refreshed — the same list drives all three.
@@ -44,11 +55,14 @@ nonisolated enum InstalledSkillRefresher {
     /// (see build-app.sh). Nil in a `swift build` binary, whose resource
     /// directory is just the build folder — which is fine, because refreshing is
     /// an installed-`.app` behavior (see `InstalledHelperRefresher.isRunningFromAppBundle`).
-    static var bundledSkillDirectory: URL? {
+    static var bundledSkillDirectory: URL? { bundledSkillDirectory(named: skillName) }
+
+    /// The bundled copy of `name` under `Contents/Resources/skills/`.
+    static func bundledSkillDirectory(named name: String) -> URL? {
         guard let resources = Bundle.main.resourceURL else { return nil }
         let url = resources
             .appendingPathComponent("skills", isDirectory: true)
-            .appendingPathComponent(skillName, isDirectory: true)
+            .appendingPathComponent(name, isDirectory: true)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
               isDirectory.boolValue else { return nil }
@@ -72,6 +86,8 @@ nonisolated enum InstalledSkillRefresher {
         /// own checkout. Replacing it would silently undo that; following it would
         /// write outside the skills root.
         case skippedSymlink
+        /// A `delegate/` without `managedMarker`: the user's own copy.
+        case skippedUnmarked
         case failed(String)
     }
 
@@ -87,28 +103,51 @@ nonisolated enum InstalledSkillRefresher {
     /// whatever is half-finished on that branch. From source,
     /// `scripts/install-agent-status-hooks` (and `install.sh`, which calls it)
     /// stays the way to update.
-    static func refreshOnLaunch() {
+    /// `delegateEnabled` is `[skills] delegate`; nil (a config that failed to
+    /// load) leaves delegate copies as they are.
+    static func refreshOnLaunch(delegateEnabled: Bool?) {
         guard InstalledHelperRefresher.isRunningFromAppBundle else {
             Log.debug("Skill refresh: skipped, not running from an app bundle", category: "app")
             return
         }
-        guard let bundled = bundledSkillDirectory else {
-            Log.debug("Skill refresh: \(skillName) is not bundled in this build", category: "app")
-            return
-        }
         let roots = defaultInstallRoots()
+        let bundledPanes = bundledSkillDirectory
+        let bundledDelegate = bundledSkillDirectory(named: delegateSkillName)
+        if bundledPanes == nil {
+            Log.debug("Skill refresh: \(skillName) is not bundled in this build", category: "app")
+        }
 
         DispatchQueue.global(qos: .utility).async {
-            let outcomes = refresh(bundledSkillDirectory: bundled, installRoots: roots)
-            for (root, outcome) in outcomes.sorted(by: { $0.key < $1.key }) {
-                switch outcome {
-                case .refreshed:
-                    Log.info("Skill refresh: updated \(root)/\(skillName) to this build's copy", category: "app")
-                case .failed(let reason):
-                    Log.error("Skill refresh: could not update \(root)/\(skillName): \(reason)", category: "app")
-                case .upToDate, .notInstalled, .notBundled, .skippedSymlink:
-                    Log.debug("Skill refresh: \(root) — \(outcome)", category: "app")
+            if let bundledPanes {
+                log(refresh(bundledSkillDirectory: bundledPanes, installRoots: roots), skill: skillName)
+            }
+            // Keep delegate in step with [skills] delegate: when on, installed
+            // (or refreshed) beside every cortland-panes; when off, marked
+            // copies removed.
+            if delegateEnabled == false {
+                setDelegateSkill(enabled: false, installRoots: roots, bundledSkillDirectory: nil)
+            } else if delegateEnabled == true, let bundledDelegate {
+                let errors = setDelegateSkill(
+                    enabled: true,
+                    installRoots: integratedRoots(installRoots: roots),
+                    bundledSkillDirectory: bundledDelegate
+                )
+                for (root, error) in errors.sorted(by: { $0.key < $1.key }) {
+                    Log.error("Skill refresh: could not install \(root)/\(delegateSkillName): \(error.localizedDescription)", category: "app")
                 }
+            }
+        }
+    }
+
+    private static func log(_ outcomes: [String: Outcome], skill: String) {
+        for (root, outcome) in outcomes.sorted(by: { $0.key < $1.key }) {
+            switch outcome {
+            case .refreshed:
+                Log.info("Skill refresh: updated \(root)/\(skill) to this build's copy", category: "app")
+            case .failed(let reason):
+                Log.error("Skill refresh: could not update \(root)/\(skill): \(reason)", category: "app")
+            case .upToDate, .notInstalled, .notBundled, .skippedSymlink, .skippedUnmarked:
+                Log.debug("Skill refresh: \(root)/\(skill) \(outcome)", category: "app")
             }
         }
     }
@@ -117,11 +156,14 @@ nonisolated enum InstalledSkillRefresher {
 
     /// Brings the skill in each root into line with the bundled copy. Directories
     /// are parameters so tests never go near the real `~/.claude`, `~/.codex`, or
-    /// `~/.pi`. Keyed by root path.
+    /// `~/.pi`. Keyed by root path. `requiresMarker` limits it to copies that
+    /// carry `managedMarker` (the delegate skill).
     @discardableResult
     static func refresh(
         bundledSkillDirectory bundled: URL,
         installRoots: [URL],
+        skillName: String = skillName,
+        requiresMarker: Bool = false,
         files: [String] = managedFiles,
         fileManager: FileManager = .default
     ) -> [String: Outcome] {
@@ -130,6 +172,8 @@ nonisolated enum InstalledSkillRefresher {
             outcomes[root.path] = refresh(
                 root: root,
                 bundled: bundled,
+                skillName: skillName,
+                requiresMarker: requiresMarker,
                 files: files,
                 fileManager: fileManager
             )
@@ -140,6 +184,8 @@ nonisolated enum InstalledSkillRefresher {
     private static func refresh(
         root: URL,
         bundled: URL,
+        skillName: String,
+        requiresMarker: Bool,
         files: [String],
         fileManager: FileManager
     ) -> Outcome {
@@ -150,6 +196,7 @@ nonisolated enum InstalledSkillRefresher {
         // opted into — the rule the helper refresh follows too.
         guard fileManager.fileExists(atPath: installed.path) else { return .notInstalled }
         guard !isSymbolicLink(installed, fileManager: fileManager) else { return .skippedSymlink }
+        if requiresMarker, !isMarked(installed, fileManager: fileManager) { return .skippedUnmarked }
 
         var refreshedAny = false
         for file in files {
@@ -231,6 +278,88 @@ nonisolated enum InstalledSkillRefresher {
         guard fileManager.fileExists(atPath: legacy.path) else { return }
         guard !isSymbolicLink(legacy, fileManager: fileManager) else { return }
         try? fileManager.removeItem(at: legacy)
+    }
+
+    // MARK: - The delegate skill
+
+    /// Installs (`enabled`) or removes the delegate skill in every root. On:
+    /// each copy Cortland writes carries `managedMarker`. Off: only marked
+    /// copies go. A symlink or an unmarked `delegate/` (the user's own skill)
+    /// is never touched either way. Keyed by root path; a nil entry means the
+    /// root was left alone.
+    @discardableResult
+    static func setDelegateSkill(
+        enabled: Bool,
+        installRoots: [URL],
+        bundledSkillDirectory bundled: URL?,
+        files: [String] = managedFiles,
+        fileManager: FileManager = .default
+    ) -> [String: Error] {
+        var errors: [String: Error] = [:]
+        for root in installRoots {
+            let dir = root.appendingPathComponent(delegateSkillName, isDirectory: true)
+            if isSymbolicLink(dir, fileManager: fileManager) { continue }
+            let exists = fileManager.fileExists(atPath: dir.path)
+            let marked = exists && isMarked(dir, fileManager: fileManager)
+            if exists && !marked { continue }
+            do {
+                if !enabled {
+                    if marked { try fileManager.removeItem(at: dir) }
+                    continue
+                }
+                guard let bundled else { continue }
+                try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+                // The marker goes first so a directory Cortland created is never
+                // left unmarked (and mistaken for a user copy) if a copy fails.
+                try AtomicFile.replace(
+                    dir.appendingPathComponent(managedMarker),
+                    with: Data(managedMarkerContent.utf8),
+                    permissions: 0o644,
+                    fileManager: fileManager
+                )
+                for file in files {
+                    let source = bundled.appendingPathComponent(file)
+                    guard fileManager.fileExists(atPath: source.path) else { continue }
+                    let destination = dir.appendingPathComponent(file)
+                    try fileManager.createDirectory(
+                        at: destination.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    try AtomicFile.replace(
+                        destination,
+                        with: try Data(contentsOf: source),
+                        permissions: 0o644,
+                        fileManager: fileManager
+                    )
+                }
+            } catch {
+                errors[root.path] = error
+            }
+        }
+        return errors
+    }
+
+    /// Roots with an agent integration, told by the `cortland-panes` skill it
+    /// installs. Delegate goes only where that one is, so an agent that isn't
+    /// set up gets no skills folder from us.
+    static func integratedRoots(installRoots: [URL], fileManager: FileManager = .default) -> [URL] {
+        installRoots.filter {
+            fileManager.fileExists(atPath: $0.appendingPathComponent(skillName, isDirectory: true).path)
+        }
+    }
+
+    /// Roots holding a `delegate/` Cortland leaves alone: a symlink or an
+    /// unmarked directory.
+    static func userDelegateRoots(installRoots: [URL], fileManager: FileManager = .default) -> [URL] {
+        installRoots.filter { root in
+            let dir = root.appendingPathComponent(delegateSkillName, isDirectory: true)
+            if isSymbolicLink(dir, fileManager: fileManager) { return true }
+            return fileManager.fileExists(atPath: dir.path) && !isMarked(dir, fileManager: fileManager)
+        }
+    }
+
+    private static func isMarked(_ dir: URL, fileManager: FileManager) -> Bool {
+        fileManager.fileExists(atPath: dir.appendingPathComponent(managedMarker).path)
     }
 
     private static func isSymbolicLink(_ url: URL, fileManager: FileManager) -> Bool {

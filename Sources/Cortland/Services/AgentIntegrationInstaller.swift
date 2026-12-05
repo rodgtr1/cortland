@@ -349,7 +349,8 @@ nonisolated enum AgentIntegrationInstaller {
         _ agent: AgentID,
         home: URL = home,
         helperDirectory: URL? = bundledHelperDirectory,
-        bundledSkill: URL? = InstalledSkillRefresher.bundledSkillDirectory
+        bundledSkill: URL? = InstalledSkillRefresher.bundledSkillDirectory,
+        bundledDelegateSkill: URL? = nil
     ) throws {
         switch agent {
         case .claude: try installClaude(home: home, helperDirectory: helperDirectory)
@@ -376,6 +377,37 @@ nonisolated enum AgentIntegrationInstaller {
                 category: "app"
             )
         }
+
+        // The delegate skill comes with it unless [skills] delegate is off.
+        // Best-effort for the same reason.
+        if let bundledDelegateSkill {
+            let errors = InstalledSkillRefresher.setDelegateSkill(
+                enabled: true,
+                installRoots: [skillRoot(for: agent, home: home)],
+                bundledSkillDirectory: bundledDelegateSkill
+            )
+            for error in errors.values {
+                Log.error(
+                    "Agent integration: installed \(agent.displayName) hooks but could not install the "
+                        + "\(InstalledSkillRefresher.delegateSkillName) skill: \(error.localizedDescription)",
+                    category: "app"
+                )
+            }
+        }
+    }
+
+    /// The bundled delegate skill when `[skills] delegate` is on (the default),
+    /// else nil. Nil too when the config can't be read, so a broken file never
+    /// installs something the user may have turned off. Main actor because the
+    /// config is read there.
+    @MainActor
+    static func delegateSkillToInstall() -> URL? {
+        guard let bundled = InstalledSkillRefresher.bundledSkillDirectory(
+            named: InstalledSkillRefresher.delegateSkillName
+        ) else { return nil }
+        let config = Config.load()
+        guard !config.loadDidFail, config.skills?.delegate ?? true else { return nil }
+        return bundled
     }
 
     /// Where this agent loads user skills from.

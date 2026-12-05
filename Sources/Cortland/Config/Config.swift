@@ -19,6 +19,7 @@ public struct Config: Codable {
     public var changes: ChangesConfig?  // Make optional for backwards compatibility
     public var commitMessage: CommitMessageConfig?  // Make optional for backwards compatibility
     public var sessionTitles: SessionTitlesConfig?  // Make optional for backwards compatibility
+    public var skills: SkillsConfig?  // Make optional for backwards compatibility
 
     /// True when this value is the defaults returned because the on-disk file
     /// existed but could not be read or parsed — as opposed to a legitimate
@@ -33,6 +34,7 @@ public struct Config: Codable {
         case theme, font, cursor, window, behavior, shell, diff, editor, approval, telemetry, notifications, arcade, handoff, changes
         case commitMessage = "commit_message"
         case sessionTitles = "session_titles"
+        case skills
     }
 
     public init() {
@@ -52,6 +54,7 @@ public struct Config: Codable {
         self.changes = ChangesConfig()
         self.commitMessage = CommitMessageConfig()
         self.sessionTitles = SessionTitlesConfig()
+        self.skills = SkillsConfig()
     }
 
     public static func load(from path: String = "~/.config/cortland/config.toml") -> Config {
@@ -337,6 +340,12 @@ ollama_model = ""
 enabled = true
 # ollama_model: the Ollama model to use; "" uses gemma4:12b-mlx.
 ollama_model = ""
+
+[skills]
+# Skills Cortland installs alongside cortland-panes for each integrated agent.
+# delegate: hand a task to a worker agent in a split pane and review it.
+# On by default; false removes the copies Cortland installed.
+delegate = true
 """
 
         // Create directory if needed
@@ -930,5 +939,25 @@ nonisolated public struct SessionTitlesConfig: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
         ollamaModel = try container.decodeIfPresent(String.self, forKey: .ollamaModel) ?? ollamaModel
+    }
+}
+
+/// `[skills]`: optional skills Cortland can install alongside cortland-panes.
+nonisolated public struct SkillsConfig: Codable, Equatable, Sendable {
+    /// The delegate skill: hand a task to a worker agent and review it.
+    public var delegate: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case delegate
+    }
+
+    public init(delegate: Bool = true) {
+        self.delegate = delegate
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        delegate = try container.decodeIfPresent(Bool.self, forKey: .delegate) ?? delegate
     }
 }

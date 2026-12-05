@@ -154,6 +154,15 @@ mkdir -p "${SKILL_DEST}/agents"
 cp "${SKILL_SOURCE}/SKILL.md" "${SKILL_DEST}/SKILL.md"
 cp "${SKILL_SOURCE}/agents/openai.yaml" "${SKILL_DEST}/agents/openai.yaml"
 
+# The delegate skill ([skills] delegate, on by default, Preferences -> Agents).
+# Installed beside cortland-panes; InstalledSkillRefresher keeps marked copies current.
+echo "📋 Adding delegate skill..."
+DELEGATE_SOURCE=".claude/skills/delegate"
+DELEGATE_DEST="${BUILD_DIR}/${BUNDLE_NAME}/Contents/Resources/skills/delegate"
+mkdir -p "${DELEGATE_DEST}/agents"
+cp "${DELEGATE_SOURCE}/SKILL.md" "${DELEGATE_DEST}/SKILL.md"
+cp "${DELEGATE_SOURCE}/agents/openai.yaml" "${DELEGATE_DEST}/agents/openai.yaml"
+
 # Code-sign the bundle (helpers first, main app last) with a stable identity.
 if security find-identity -p codesigning -v 2>/dev/null | grep -q "${SIGN_IDENTITY}"; then
     echo "🔏 Signing with '${SIGN_IDENTITY}'..."

@@ -42,8 +42,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
         // ...and for the pane-orchestration skill the installers copied into the
         // agents' skills directories, so an upgraded app doesn't leave agents
-        // reading last month's instructions for driving it.
-        InstalledSkillRefresher.refreshOnLaunch()
+        // reading last month's instructions for driving it. The delegate
+        // skill follows [skills] delegate.
+        let launchConfig = Config.load()
+        InstalledSkillRefresher.refreshOnLaunch(
+            delegateEnabled: launchConfig.loadDidFail ? nil : (launchConfig.skills?.delegate ?? true)
+        )
 
         // Binaries and skills are files we own outright; hook *entries* live in
         // the user's own settings.json / config.toml, so this one only adds what
