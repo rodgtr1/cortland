@@ -108,6 +108,9 @@ class GitPanelViewController: NSViewController {
     /// The project's checks, above the uncommitted files; hidden when the
     /// repository has none.
     private var checksView: ChecksView!
+    /// The branch's pull request through gh, above the checks; hidden when
+    /// there's nothing to show.
+    private var pullRequestView: PullRequestSectionView!
     private let branchDiffRowHeight: CGFloat = 24
     private let branchDiffHeaderHeight: CGFloat = 22
     /// Ceiling on the section's height so a long committed-diff list can't crowd
@@ -134,6 +137,7 @@ class GitPanelViewController: NSViewController {
     /// it refreshes once if it fell behind.
     private func visibilityMayHaveChanged() {
         gitStatusModel.setPanelVisible(isPanelVisible)
+        PullRequestModel.shared?.setPanelVisible(isPanelVisible)
     }
 
     @objc private func windowOcclusionChanged(_ notification: Notification) {
@@ -178,6 +182,8 @@ class GitPanelViewController: NSViewController {
         setupCommitArea()
         checksView = ChecksView(style: .gitPanel)
         view.addSubview(checksView)
+        pullRequestView = PullRequestSectionView()
+        view.addSubview(pullRequestView)
         layoutViews()
     }
 
@@ -537,7 +543,10 @@ class GitPanelViewController: NSViewController {
             headerView.heightAnchor.constraint(equalToConstant: 50),
 
             // 68 = 8 (top margin) + 24 (first row) + 4 (spacing) + 24 (second row) + 8 (bottom margin)
-            checksView.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 68),
+            pullRequestView.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 68),
+            pullRequestView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            pullRequestView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            checksView.topAnchor.constraint(equalTo: pullRequestView.bottomAnchor),
             checksView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             checksView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.topAnchor.constraint(equalTo: checksView.bottomAnchor),
@@ -594,6 +603,7 @@ class GitPanelViewController: NSViewController {
     private func applyModelState() {
         // A verify.toml added, edited or committed changes what runs.
         checksView.setRoot(gitStatusModel.repositoryPath)
+        PullRequestModel.shared?.setRepository(root: gitStatusModel.repositoryPath, branch: gitStatusModel.currentBranch)
         tableView.reloadData()
         updateBranchDiffSection()
 
@@ -788,6 +798,7 @@ class GitPanelViewController: NSViewController {
                 if success {
                     self?.commitMessageTextView.string = ""
                     self?.updateCommitControls()
+                    PullRequestModel.shared?.refresh()
                 } else {
                     let alert = NSAlert()
                     alert.messageText = "Commit Failed"
@@ -823,6 +834,7 @@ class GitPanelViewController: NSViewController {
         gitStatusModel.push { [weak self] success, message in
             DispatchQueue.main.async {
                 self?.pushButton.isEnabled = true
+                if success { PullRequestModel.shared?.refresh() }
                 self?.showGitOperationResult(title: "Push", success: success, message: message)
             }
         }

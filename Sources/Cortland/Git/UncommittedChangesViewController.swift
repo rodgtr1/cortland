@@ -35,6 +35,10 @@ final class UncommittedChangesViewController: NSViewController {
     private var undoRewindButton: NSButton?
     /// The scope bar's Collapse All / Expand All button, in every pane.
     private var collapseAllButton: NSButton!
+    /// Open PR… / PR #N, from the Git panel's pull request model when it
+    /// follows this repository.
+    private var pullRequestButton: NSButton?
+    private var pullRequestWasOurs = false
     /// What the last load found to rewind to: the scope's snapshot and the
     /// files a rewind would restore and delete.
     private var rewindOffer: (snapshot: TurnSnapshot, counts: ChangesRewind.Counts)?
@@ -154,6 +158,7 @@ final class UncommittedChangesViewController: NSViewController {
         let rootView = WindowObservingView()
         rootView.onWindowChange = { [weak self] in
             self?.visibilityMayHaveChanged()
+            self?.refreshPullRequestIfShown()
             if self?.comments.isEmpty == false {
                 self?.updateReviewBar()
             }
@@ -175,6 +180,9 @@ final class UncommittedChangesViewController: NSViewController {
         // Rewind and Undo Rewind wait for the target pane's agent to stop.
         NotificationCenter.default.addObserver(
             self, selector: #selector(paneAgentStateChanged), name: .paneAgentStateChanged, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(pullRequestChanged), name: .pullRequestChanged, object: nil
         )
         loadChanges()
     }
@@ -271,7 +279,10 @@ final class UncommittedChangesViewController: NSViewController {
 
         // Hidden buttons drop out of the stack, so whichever shows sits at the
         // trailing end.
-        let buttons = NSStackView(views: [collapseAll])
+        let pr = makeScopeBarButton(title: "Open PR\u{2026}", action: #selector(pullRequestClicked))
+        pullRequestButton = pr
+        updatePullRequestButton()
+        let buttons = NSStackView(views: [pr, collapseAll])
         buttons.orientation = .horizontal
         buttons.spacing = 8
         buttons.translatesAutoresizingMaskIntoConstraints = false
@@ -343,6 +354,47 @@ final class UncommittedChangesViewController: NSViewController {
             bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
         return bar.bottomAnchor
+    }
+
+    /// Shown while the pull request model follows this repository and has
+    /// a PR or could open one.
+    private func updatePullRequestButton() {
+        guard let button = pullRequestButton else { return }
+        guard let model = PullRequestModel.shared, model.follows(repositoryPath),
+              model.state == .none || model.state == .pullRequest else {
+            button.isHidden = true
+            return
+        }
+        button.isHidden = false
+        button.isEnabled = model.operation == nil
+        if model.state == .pullRequest, let pr = model.pr {
+            button.title = "PR #\(pr.number)"
+            button.toolTip = "Open \(pr.url) in the browser"
+        } else {
+            button.title = model.operation == .create ? "Opening PR\u{2026}" : "Open PR\u{2026}"
+            button.toolTip = "Push this branch and open a pull request with gh"
+        }
+    }
+
+    @objc private func pullRequestChanged() {
+        let ours = PullRequestModel.shared?.follows(repositoryPath) ?? false
+        if ours && !pullRequestWasOurs { refreshPullRequestIfShown() }
+        pullRequestWasOurs = ours
+        updatePullRequestButton()
+    }
+
+    private func refreshPullRequestIfShown() {
+        guard isVisible, let model = PullRequestModel.shared, model.follows(repositoryPath) else { return }
+        model.ensureFresh()
+    }
+
+    @objc private func pullRequestClicked() {
+        guard let model = PullRequestModel.shared else { return }
+        if model.state == .pullRequest {
+            model.openInBrowser()
+        } else if let window = view.window {
+            PullRequestDialog.present(on: window)
+        }
     }
 
     private func makeScopeBarButton(title: String, action: Selector) -> NSButton {

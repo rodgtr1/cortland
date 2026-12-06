@@ -196,6 +196,8 @@ class MainWindowController: NSWindowController {
     private let verifyModel = VerifyModel()
     /// The question about a fetched verify.toml, while it's up.
     private var verifyDialog: VerifyTrustDialog?
+    /// The Git panel's pull request through gh (`PullRequestModel`).
+    private let pullRequestModel = PullRequestModel()
     private lazy var sessionHandoffCoordinator = SessionHandoffCoordinator(host: self)
     /// Mirrors pane attention events to native macOS notifications (opt-in).
     private var notificationCoordinator: NotificationCoordinator!
@@ -252,6 +254,8 @@ class MainWindowController: NSWindowController {
         // while every subsequent pane gets them.
         syncAgentAutoApprove()
 
+        // Before the UI: the Git panel follows it as soon as it exists.
+        setupPullRequests()
         setupUI()
         Log.debug("✅ UI setup completed", category: "app")
 
@@ -1401,6 +1405,36 @@ extension MainWindowController: SidebarContainerDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(verifyChecksChanged), name: .verifyChecksChanged, object: verifyModel
         )
+    }
+
+    // MARK: - Pull requests
+
+    private func setupPullRequests() {
+        PullRequestModel.shared = pullRequestModel
+        pullRequestModel.environment = PullRequestModel.Environment(
+            agentPanes: { [weak self] in self?.pullRequestAgentPanes() ?? [] },
+            // Where Send failures / review comments to agent goes first.
+            focusedPane: { [weak self] in
+                guard let self else { return nil }
+                return self.tabs[safe: self.activeTabIndex]?.activePane?.id
+            },
+            sendToAgent: { [weak self] paneID, text in self?.sendReviewComments(text, toPane: paneID) ?? false },
+            copyToClipboard: { text in
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            },
+            openURL: { url in
+                if let u = URL(string: url) { NSWorkspace.shared.open(u) }
+            }
+        )
+    }
+
+    /// Every pane as a place a prompt can go, labelled as the review
+    /// comments name it.
+    private func pullRequestAgentPanes() -> [ChangesComments.AgentPane] {
+        verifyPanes().map {
+            ChangesComments.AgentPane(id: $0.id, label: $0.label, directory: $0.directory, runsAgent: $0.runsAgent)
+        }
     }
 
     /// Every terminal pane, for the checks: where it is, whether an agent
