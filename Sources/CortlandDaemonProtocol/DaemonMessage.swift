@@ -283,8 +283,10 @@ public struct AttachRequest: Codable, Equatable, Sendable {
     }
 }
 
-/// Attached (0x06): `{ok, sessionId?, pid?, exited?, exitCode?, replayBytes?, error?}`.
-/// `replayBytes` counts exactly the replay bytes (Output frames) before ReplayDone.
+/// Attached (0x06): `{ok, sessionId?, pid?, exited?, exitCode?, replayBytes?, cols?,
+/// rows?, error?}`. `replayBytes` counts exactly the replay bytes (Output frames)
+/// before ReplayDone. `cols` and `rows` are additive Mac fields: the size the
+/// session had before this Attach, which its replay was written for.
 public struct AttachedReply: Codable, Equatable, Sendable {
     public var ok: Bool
     public var sessionId: String?
@@ -292,16 +294,20 @@ public struct AttachedReply: Codable, Equatable, Sendable {
     public var exited: Bool?
     public var exitCode: Int?
     public var replayBytes: Int?
+    public var cols: Int?
+    public var rows: Int?
     public var error: String?
 
     public init(ok: Bool, sessionId: String? = nil, pid: Int? = nil, exited: Bool? = nil, exitCode: Int? = nil,
-                replayBytes: Int? = nil, error: String? = nil) {
+                replayBytes: Int? = nil, cols: Int? = nil, rows: Int? = nil, error: String? = nil) {
         self.ok = ok
         self.sessionId = sessionId
         self.pid = pid
         self.exited = exited
         self.exitCode = exitCode
         self.replayBytes = replayBytes
+        self.cols = cols
+        self.rows = rows
         self.error = error
     }
 }

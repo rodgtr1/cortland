@@ -223,6 +223,24 @@ final class AgentStateDetector {
         notifyStateChange(.done)
     }
 
+    /// The state the visible screen shows, or nil when it doesn't say.
+    nonisolated static func state(onScreen screen: String) -> AgentState? {
+        let normalized = TerminalText.normalize(screen)
+        if !agentPromptMarkers(in: normalized).isEmpty { return .ready }
+        return containsAgentWorkingCue(normalized) ? .working : nil
+    }
+
+    /// Takes on the state of an agent that was running before the app was, as
+    /// if it had been there all along: `onStateChange` is not called.
+    func recover(_ state: AgentState, hookAuthoritative: Bool) {
+        self.state = state
+        hasExplicitStatus = hookAuthoritative
+        if state == .working, !hookAuthoritative {
+            startBlockedPolling(suppressingVisiblePrompt: false)
+            scheduleDoneAfterQuietPeriod()
+        }
+    }
+
     private func scheduleDoneAfterQuietPeriod() {
         agentDoneTimer?.invalidate()
         agentDoneTimer = Timer.scheduledTimer(withTimeInterval: doneQuietPeriod, repeats: false) { [weak self] _ in

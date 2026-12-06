@@ -142,6 +142,8 @@ final class DaemonProtocolGoldenTests: XCTestCase {
         let reply = AttachedReply(ok: true, sessionId: "abc123", pid: 4242, exited: false, exitCode: 0, replayBytes: 1024)
         try assertGolden(.attached(reply),
                          frame("0000005B 06", #"{"exitCode":0,"exited":false,"ok":true,"pid":4242,"replayBytes":1024,"sessionId":"abc123"}"#))
+        try assertGolden(.attached(AttachedReply(ok: true, sessionId: "s", cols: 100, rows: 30)),
+                         frame("00000031 06", #"{"cols":100,"ok":true,"rows":30,"sessionId":"s"}"#))
         try assertGolden(.attached(AttachedReply(ok: false, error: "session not found")),
                          frame("00000029 06", #"{"error":"session not found","ok":false}"#))
     }

@@ -925,14 +925,14 @@ class MainWindowController: NSWindowController {
             // PaneModel has already stored the new state. Aggregate all panes
             // so an idle sibling cannot mask one that is working or blocked.
             tab.updateAgentStateFromPanes()
-            applyAgentState(tab.agentState, to: tab)
+            applyAgentState(tab.agentState, to: tab, alerting: notification.userInfo?["recovered"] == nil)
         }
     }
 
     /// Single path for agent state changes regardless of how they arrived
     /// (OSC termprop from the shell vs the IPC socket): updates the tab dot,
     /// the activity-bar badge, and alerts the user when input is needed.
-    private func applyAgentState(_ state: AgentState, to tab: TabModel) {
+    private func applyAgentState(_ state: AgentState, to tab: TabModel, alerting: Bool = true) {
         tab.agentState = state
         updateTabBar()
         refreshAgentsBadge()
@@ -940,7 +940,7 @@ class MainWindowController: NSWindowController {
         // Dock-bounce attention stays unconditional; the actual system
         // notification for ready/done is handled opt-in by NotificationCoordinator
         // (observing .paneAgentStateChanged), gated by the [notifications] config.
-        if state == .ready || state == .done {
+        if alerting, state == .ready || state == .done {
             NSApp.requestUserAttention(.informationalRequest)
         }
     }

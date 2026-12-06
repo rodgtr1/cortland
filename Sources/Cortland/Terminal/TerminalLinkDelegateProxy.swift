@@ -31,6 +31,7 @@ final class TerminalLinkDelegateProxy: TerminalViewDelegate {
     /// Called when the size changes, after the view's own handling, which reaches
     /// only a program SwiftTerm runs.
     var onSizeChanged: (() -> Void)?
+    var onBell: () -> Void = { NSSound.beep() }
 
     init(view: LocalProcessTerminalView, onOpenLink: @escaping (String) -> Void) {
         self.view = view
@@ -80,7 +81,7 @@ final class TerminalLinkDelegateProxy: TerminalViewDelegate {
     // MARK: - Callbacks SwiftTerm defaults for everyone
 
     func bell(source: TerminalView) {
-        NSSound.beep()
+        onBell()
     }
 
     func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {

@@ -10,6 +10,20 @@ nonisolated struct SessionPaneState: Codable, Equatable, Sendable {
     var id: String? = nil
     /// The pane's name, when it has one.
     var name: String? = nil
+    /// The program running in cortlandd, when there is one.
+    var session: SavedSession? = nil
+}
+
+/// What reopening a pane on its cortlandd session needs.
+nonisolated struct SavedSession: Codable, Equatable, Sendable {
+    /// cortlandd's id for it.
+    let id: String
+    /// The pane ran a command, rather than a shell.
+    var command: Bool? = nil
+    /// The pane's agent state (an `AgentState`), unless idle.
+    var agentState: String? = nil
+    /// The agent's hooks report its state.
+    var hooks: Bool? = nil
 }
 
 nonisolated struct SessionTabState: Codable, Equatable, Sendable {

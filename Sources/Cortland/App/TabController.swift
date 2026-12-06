@@ -48,8 +48,11 @@ final class TabController: NSObject {
     /// Last session state written, to skip identical autosave writes.
     private var lastSavedSession: SessionState?
 
-    init(host: TabHost) {
+    private let sessionFile: URL
+
+    init(host: TabHost, sessionFile: URL = SessionStore.defaultFileURL) {
         self.host = host
+        self.sessionFile = sessionFile
         super.init()
     }
 
@@ -67,7 +70,13 @@ final class TabController: NSObject {
 
     /// At launch: restore the saved session when enabled, else open one tab.
     func restoreOrCreateInitialTab() {
-        if config.behavior.restoreSession, let session = SessionStore.load() {
+        // At once, as a crash would leave a session that isn't saved out of reach.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(terminalSessionStarted), name: .terminalSessionStarted, object: nil
+        )
+        DaemonPty.sessionsToKeepOnQuit = { [weak self] in self?.saveSessionToQuit() ?? [] }
+
+        if config.behavior.restoreSession, let session = SessionStore.load(from: sessionFile) {
             restoreSession(session)
         } else {
             createNewTab()
@@ -318,6 +327,20 @@ final class TabController: NSObject {
 
     // MARK: - Session save / restore
 
+    @objc private func terminalSessionStarted() {
+        saveSession()
+    }
+
+    /// Saves the session and returns the ids of the cortlandd sessions the next
+    /// launch reopens. Writes even an unchanged session: another copy of the app
+    /// may have written its own since.
+    private func saveSessionToQuit() -> Set<String> {
+        lastSavedSession = nil
+        saveSession()
+        guard config.behavior.restoreSession else { return [] }
+        return Set(tabs.flatMap(\.panes).compactMap { $0.terminalViewController?.savedSession?.id })
+    }
+
     func saveSession() {
         guard !tabs.isEmpty else { return }
 
@@ -331,7 +354,8 @@ final class TabController: NSObject {
                         cwd: pane.resolvedWorkingDirectory(),
                         url: nil,
                         id: pane.id.uuidString.lowercased(),
-                        name: pane.name
+                        name: pane.name,
+                        session: pane.terminalViewController?.savedSession
                     )
                 case .editor, .uncommittedChanges:
                     // Transient views; don't recreate them on relaunch.
@@ -348,7 +372,7 @@ final class TabController: NSObject {
         let state = SessionState(tabs: tabStates, activeTabIndex: activeTabIndex)
         guard state != lastSavedSession else { return }
         lastSavedSession = state
-        SessionStore.save(state)
+        SessionStore.save(state, to: sessionFile)
     }
 
     // MARK: - Session cost history
@@ -443,7 +467,9 @@ final class TabController: NSObject {
             pane.name = restoredPaneName(paneState.name, among: tab.panes)
             // Only trust a restored cwd that still exists and is a directory;
             // otherwise fall back to the default start directory.
-            pane.createTerminalViewController(config: config, initialDirectory: Self.validatedRestoredDirectory(paneState.cwd))
+            pane.createTerminalViewController(config: config,
+                                              initialDirectory: Self.validatedRestoredDirectory(paneState.cwd),
+                                              session: paneState.session)
             tab.panes.append(pane)
         }
         tab.activePaneIndex = min(max(0, state.activePaneIndex), tab.panes.count - 1)

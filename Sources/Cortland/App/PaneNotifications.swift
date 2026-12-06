@@ -16,7 +16,9 @@ import Foundation
 nonisolated extension Notification.Name {
     /// A pane's agent state changed (idle/working/ready/done). `object` is the
     /// `PaneModel`; `userInfo["agentState"]` carries the new `AgentState`
-    /// and `userInfo["previousAgentState"]` the one before it.
+    /// and `userInfo["previousAgentState"]` the one before it. With
+    /// `userInfo["recovered"]` true, the state was worked out on reopening a
+    /// running session: nothing happened just now, so nothing alerts.
     static let paneAgentStateChanged = Notification.Name("PaneAgentStateChanged")
 
     /// A pane reported new agent telemetry (token usage) via the
@@ -73,6 +75,9 @@ nonisolated extension Notification.Name {
     /// A pane's own process ended. `object` is the `TerminalViewController`;
     /// `userInfo["exitCode"]` is its exit code, absent when it has none.
     static let terminalProcessDidExit = Notification.Name("TerminalProcessDidExit")
+
+    /// cortlandd started a pane's session. `object` is the `TerminalViewController`.
+    static let terminalSessionStarted = Notification.Name("TerminalSessionStarted")
 
     /// A task's state changed: a worker's status, a new worker, a task done.
     /// Pane headers and the Agents panel redraw from it.

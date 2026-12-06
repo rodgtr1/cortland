@@ -10,6 +10,10 @@ struct PtyProgram {
     /// argv[0]: "-zsh" makes a login shell.
     let execName: String
     let currentDirectory: String
+    /// The command the pane was asked to run, which `args` wraps; nil for a shell.
+    var command: [String]? = nil
+    /// The id to ask cortlandd for.
+    var sessionID: String? = nil
 }
 
 /// What runs a pane's program: SwiftTerm, in this process (`LocalPty`), or

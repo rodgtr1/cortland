@@ -61,7 +61,8 @@ nonisolated struct CommandRecorder {
 
     private struct InFlightCommand {
         let command: String
-        let startDate: Date
+        /// Nil when it isn't known.
+        let startDate: Date?
         let promptRow: Int?
     }
     private var inFlightCommand: InFlightCommand?
@@ -82,7 +83,7 @@ nonisolated struct CommandRecorder {
     /// OSC 133 `C`: a command started — begin capturing a new record. `promptRow`
     /// is the row of the prompt that launched it, carried into the record for
     /// jump-to navigation.
-    mutating func commandStarted(command: String, promptRow: Int? = nil, at date: Date = Date()) {
+    mutating func commandStarted(command: String, promptRow: Int? = nil, at date: Date? = Date()) {
         inFlightCommand = InFlightCommand(command: command, startDate: date, promptRow: promptRow)
         inFlightOutput = ""
     }
@@ -106,7 +107,7 @@ nonisolated struct CommandRecorder {
     /// a `C` opened one) and returns the status for the delegate — a `D` with
     /// no preceding `C` still yields a status, just with no duration or record.
     mutating func commandFinished(exitCode: Int, at date: Date = Date()) -> TerminalCommandStatus {
-        let duration = inFlightCommand.map { date.timeIntervalSince($0.startDate) }
+        let duration = inFlightCommand?.startDate.map { date.timeIntervalSince($0) }
         let commandLine = inFlightCommand?.command
         if let inFlight = inFlightCommand {
             let cleanOutput = TerminalText.stripANSIEscapes(TerminalText.stripOSCSequences(inFlightOutput))
@@ -155,6 +156,12 @@ nonisolated struct CommandRecorder {
                 promptRow: record.promptRow)
             retainedOutputChars -= count - Self.shrunkCommandOutputChars
         }
+    }
+
+    /// The in-flight command finished at an unknown time: no record is made.
+    mutating func commandForgotten() {
+        inFlightCommand = nil
+        inFlightOutput = ""
     }
 
     /// The most recently finished commands (oldest first), capped to `limit`

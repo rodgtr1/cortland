@@ -509,7 +509,8 @@ final class DaemonServer {
 
         let replay = request.replay == false ? Data() : session.replay.replay()
         send(.attached(AttachedReply(ok: true, sessionId: id, pid: Int(session.pid), exited: session.exit != nil,
-                                     exitCode: Int(session.exit?.code ?? 0), replayBytes: replay.count)), to: client)
+                                     exitCode: Int(session.exit?.code ?? 0), replayBytes: replay.count,
+                                     cols: session.size.cols, rows: session.size.rows)), to: client)
         for start in stride(from: 0, to: replay.count, by: DaemonProtocol.replayChunkSize) {
             let end = min(start + DaemonProtocol.replayChunkSize, replay.count)
             send(.output(Data(replay[(replay.startIndex + start)..<(replay.startIndex + end)])), to: client)

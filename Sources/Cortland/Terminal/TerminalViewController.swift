@@ -5,6 +5,8 @@ import SwiftTerm
 protocol TerminalViewControllerDelegate: AnyObject {
     func terminalDidUpdateTitle(_ terminal: TerminalViewController, directory: String, branch: String?)
     func terminalDidDetectAgentState(_ terminal: TerminalViewController, state: AgentState)
+    /// The state of an agent that was running before the app was.
+    func terminalDidRecoverAgentState(_ terminal: TerminalViewController, state: AgentState)
     func terminalDidUpdateCommandStatus(_ terminal: TerminalViewController, status: TerminalCommandStatus?)
     func terminalRequestsOpenURL(_ terminal: TerminalViewController, url: URL)
     func terminalRequestsOpenFile(_ terminal: TerminalViewController, path: String, line: Int?)
@@ -509,6 +511,8 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
     private var isEmulatorSending = false
 
     override func send(source: Terminal, data: ArraySlice<UInt8>) {
+        // The program asked long ago, and has had its answer.
+        if isReplaying { return }
         isEmulatorSending = true
         defer { isEmulatorSending = false }
         super.send(source: source, data: data)
@@ -572,6 +576,55 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
             onInput?(data)
         }
         pty.send(data)
+    }
+
+    // MARK: - Replay
+
+    /// Up from the start of reattaching to a running program until all its past
+    /// output has been through the terminal. That output draws the screen and
+    /// does nothing else.
+    private(set) var isReplaying = false
+
+    /// The size layout gave the view during the replay, which keeps its own.
+    private var sizeAfterReplay: NSSize?
+    /// The view shows a program with a size and history of its own, which a view
+    /// that has not been laid out, at 1 row by 2 columns, would wreck.
+    private var ignoresEmptySize = false
+
+    func beginReplay() {
+        isReplaying = true
+        ignoresEmptySize = true
+    }
+
+    /// Takes on the size the past output was written for.
+    func prepareForReplay(cols: Int, rows: Int) {
+        getTerminal().resize(cols: cols, rows: rows)
+        // The frame must agree, as SwiftTerm goes back to it. A point more, so
+        // that rounding doesn't lose a cell.
+        let frame = getOptimalFrameSize()
+        super.setFrameSize(NSSize(width: frame.width + 1, height: frame.height + 1))
+    }
+
+    /// - Parameter attached: false when there was nothing to replay after all.
+    func endReplay(attached: Bool) {
+        guard isReplaying else { return }
+        isReplaying = false
+        ignoresEmptySize = attached
+        if let size = sizeAfterReplay { setFrameSize(size) }
+        sizeAfterReplay = nil
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        if ignoresEmptySize, newSize.width < 40 || newSize.height < 20 { return }
+        if isReplaying {
+            sizeAfterReplay = newSize
+        } else {
+            super.setFrameSize(newSize)
+        }
+    }
+
+    override func bell(source: Terminal) {
+        if !isReplaying { super.bell(source: source) }
     }
 
     // MARK: - Dropped files and images
@@ -697,6 +750,24 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     private var initialDirectory: String?
     private let paneID: UUID
     private let initialCommand: [String]?
+
+    // Reopening a running program.
+
+    /// The cortlandd session to reopen, until that has worked or failed.
+    private var sessionToReopen: SavedSession?
+    /// The reopened session, while its agent's state is not known yet.
+    private var recovering: SavedSession?
+    /// A session that could not be reached. The next launch tries again.
+    private var unreachableSession: SavedSession?
+    /// The reopened session's program had ended before.
+    private var sessionHadExited = false
+    private var reopenedCommand = false
+    /// cortlandd's id for what runs here.
+    private var daemonSessionID: String?
+    private var lastOutputAt = Date()
+    /// Where OSC 52 copies go.
+    static var clipboard = NSPasteboard.general
+
     /// The agent-state machine (explicit OSC 666 reports, text heuristics,
     /// quiet-period done detection, blocked-state polling), extracted so its
     /// interacting state is testable. Wired to this pane in `viewDidLoad`.
@@ -754,8 +825,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         config: Config,
         initialDirectory: String? = nil,
         paneID: UUID = UUID(),
-        command: [String]? = nil
+        command: [String]? = nil,
+        session: SavedSession? = nil
     ) {
+        sessionToReopen = DaemonPty.launcher == nil ? nil : session
         self.config = config
         self.initialDirectory = initialDirectory
         self.paneID = paneID
@@ -1098,7 +1171,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
         let agentAwareTerminalView = AgentAwareTerminalView(frame: view.bounds)
         agentAwareTerminalView.onOutput = { [weak self] output in
+            if self?.isReplaying == true {
+                self?.appendReplay(output)
+                return
+            }
             DispatchQueue.main.async {
+                self?.lastOutputAt = Date()
                 self?.appendAutomationOutput(output)
                 self?.queueAgentDetection(output)
             }
@@ -1124,8 +1202,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         terminalView.terminal.changeScrollback(TerminalScrollback.lines(forConfigured: config.behavior.scrollbackLines))
         // OSC 52 copies from the program inside the pane; SwiftTerm parses the
         // sequence but never reaches the pasteboard on macOS (see ClipboardEscape).
-        ClipboardEscape.install(on: terminalView.terminal) { [weak self] in
-            self?.config.behavior.clipboardWrite ?? false
+        ClipboardEscape.install(on: terminalView.terminal, pasteboard: Self.clipboard) { [weak self] in
+            guard let self else { return false }
+            return config.behavior.clipboardWrite && !isReplaying
         }
         applyThemeColors()
 
@@ -1296,7 +1375,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                 args: ["-i", "-c", Self.workerLaunchScript, shellIdiom] + command,
                 environment: environment,
                 execName: shellIdiom,
-                currentDirectory: startDirectory
+                currentDirectory: startDirectory,
+                command: initialCommand,
+                sessionID: paneID.uuidString.lowercased()
             ))
         } else {
             startProgram(PtyProgram(
@@ -1304,7 +1385,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                 args: [],
                 environment: environment,
                 execName: shellIdiom,
-                currentDirectory: startDirectory
+                currentDirectory: startDirectory,
+                sessionID: paneID.uuidString.lowercased()
             ))
         }
 
@@ -1328,20 +1410,147 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     private func startProgram(_ program: PtyProgram) {
         guard let view = terminalView as? AgentAwareTerminalView else { return }
         if let launcher = DaemonPty.launcher {
-            view.pty = DaemonPty(
+            let pty = DaemonPty(
                 launcher: launcher,
                 onOutput: { [weak view] in view?.dataReceived(slice: $0) },
-                onExit: { [weak self] in self?.programDidExit(code: $0) },
-                onFailure: { [weak view] reason, input in
+                onExit: { [weak self] code in
+                    if code != nil { self?.daemonSessionID = nil }  // else it may still be there
+                    self?.programDidExit(code: code)
+                },
+                onFailure: { [weak self, weak view] reason, input in
                     guard let view else { return }
                     Log.error("cortlandd: \(reason); running the pane in the app", category: "terminal")
+                    let wasReopening = self?.sessionToReopen != nil
+                    self?.unreachableSession = self?.sessionToReopen
+                    self?.abandonReopening()
                     view.pty = LocalPty(view: view)
                     view.pty.start(program, size: view.getWindowSize())
-                    if !input.isEmpty { view.pty.send(input[...]) }
+                    // What was typed for a program that isn't here must not run in a shell.
+                    if !input.isEmpty, !wasReopening { view.pty.send(input[...]) }
                 }
             )
+            pty.onStart = { [weak self] id in
+                guard let self else { return }
+                daemonSessionID = id
+                NotificationCenter.default.post(name: .terminalSessionStarted, object: self)
+            }
+            view.pty = pty
+            if let session = sessionToReopen {
+                reopen(session, in: pty, view: view, otherwise: program)
+                return
+            }
         }
         view.pty.start(program, size: view.getWindowSize())
+    }
+
+    // MARK: - Reopening a running program
+
+    /// The program's past output is still to come, or coming.
+    var isReplaying: Bool {
+        (terminalView as? AgentAwareTerminalView)?.isReplaying == true
+    }
+
+    private func reopen(_ session: SavedSession, in pty: DaemonPty, view: AgentAwareTerminalView, otherwise program: PtyProgram) {
+        view.beginReplay()
+        // Read where the cursor is at that moment; the parser only gets to read
+        // them once a whole piece of output is on the screen.
+        view.getTerminal().registerOscHandler(code: 133) { [weak self] in self?.handleReplayedCommandMark($0) }
+        reopenedCommand = session.command == true
+        recovering = session
+
+        pty.onAttach = { [weak self, weak view] size, exited in
+            self?.sessionToReopen = nil
+            self?.daemonSessionID = session.id
+            self?.sessionHadExited = exited
+            view?.prepareForReplay(cols: size.cols, rows: size.rows)
+        }
+        pty.onReplayDone = { [weak self] in self?.replayDidFinish() }
+        pty.onUnavailable = { [weak self] reason in
+            Log.info("cortlandd: \(reason); starting a shell", category: "terminal")
+            self?.abandonReopening()
+            self?.startProgram(program)
+        }
+        pty.attach(to: session.id)
+    }
+
+    private func abandonReopening() {
+        sessionToReopen = nil
+        recovering = nil
+        reopenedCommand = false
+        (terminalView as? AgentAwareTerminalView)?.endReplay(attached: false)
+    }
+
+    /// Past output, already on the screen: kept for reading, and otherwise only
+    /// passed through what would misread the live output to come without it.
+    private func appendReplay(_ output: String) {
+        bufferOutput(output)
+        _ = shellIntegrationParser.consumeCommandMarks(from: output)
+        _ = shellIntegrationParser.consumeAgentStatuses(from: output)
+        _ = serverBannerDetector.detectServerURL(in: output)
+    }
+
+    private func handleReplayedCommandMark(_ data: ArraySlice<UInt8>) {
+        guard isReplaying else { return }
+        markShellIntegrationDetected()
+        let fields = String(decoding: data, as: UTF8.self).split(separator: ";", maxSplits: 1)
+        switch fields.first {
+        case "A":
+            notePromptMark()
+        case "C":
+            commandRecorder.commandStarted(
+                command: ShellIntegrationParser.decodeCommandParameter(fields.dropFirst().first.map(String.init)),
+                promptRow: promptMarkRows.last, at: nil
+            )
+        case "D":
+            commandRecorder.commandForgotten()
+        default:
+            break
+        }
+    }
+
+    private func replayDidFinish() {
+        (terminalView as? AgentAwareTerminalView)?.endReplay(attached: true)
+        updateTitle()
+        if !automationOutput.isEmpty { flushStartupCommand() }
+        lastOutputAt = Date()
+        recoverAgentState(by: Date() + 3)
+    }
+
+    /// Works out the agent's state from the screen once the program has redrawn
+    /// it: hooks reported to nobody while the app was gone.
+    private func recoverAgentState(by deadline: Date) {
+        guard let recovering else { return }
+        guard Date() >= deadline || Date().timeIntervalSince(lastOutputAt) >= 0.5 else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.recoverAgentState(by: deadline)
+            }
+            return
+        }
+        // At a shell's prompt, the screen only shows what an agent left there.
+        let shown = startedWithCommand || hasForegroundProgram
+            ? AgentStateDetector.state(onScreen: readVisibleScreenText()) : nil
+        finishRecovery(as: shown ?? (recovering.agentState == AgentState.working.rawValue ? .done : .idle))
+    }
+
+    /// Takes on the agent's state without alerts. Nil: as it was saved.
+    private func finishRecovery(as state: AgentState? = nil) {
+        guard let saved = recovering else { return }
+        recovering = nil
+        let state = state ?? saved.agentState.flatMap(AgentState.init) ?? .idle
+        agentStateDetector.recover(state, hookAuthoritative: saved.hooks == true
+            && (state != .idle || startedWithCommand || hasForegroundProgram))
+        lastAgentState = state
+        if state != .idle { delegate?.terminalDidRecoverAgentState(self, state: state) }
+    }
+
+    /// What the next launch needs to reopen what runs here in cortlandd.
+    var savedSession: SavedSession? {
+        if let saved = recovering ?? unreachableSession { return saved }
+        guard let daemonSessionID else { return nil }
+        let state = agentStateDetector.state
+        return SavedSession(id: daemonSessionID, command: startedWithCommand ? true : nil,
+                            agentState: state == .idle ? nil : state.rawValue,
+                            hooks: agentStateDetector.hasExplicitStatus ? true : nil)
     }
 
     private static var socketPath: String {
@@ -1485,7 +1694,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     private func handleProcessTerminated() {
         cwdTimer?.invalidate()
         cwdTimer = nil
-        if initialCommand != nil {
+        if startedWithCommand {
             // A directly launched worker has no parent shell to return to.
             // Keep the finished pane actionable for waiters and the dashboard.
             agentStateDetector.markWorkerFinished()
@@ -1531,7 +1740,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
         if newCWD != currentCWD {
             currentCWD = newCWD
-            updateTitle()
+            if !isReplaying { updateTitle() }
         }
     }
 
@@ -1551,7 +1760,16 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     }
 
     private func programDidExit(code exitCode: Int32?) {
-        handleProcessTerminated()
+        (terminalView as? AgentAwareTerminalView)?.endReplay(attached: true)
+        if sessionHadExited, exitCode != nil {
+            // Nothing happened just now.
+            cwdTimer?.invalidate()
+            cwdTimer = nil
+            finishRecovery(as: startedWithCommand || recovering?.agentState == AgentState.working.rawValue ? .done : .idle)
+        } else {
+            finishRecovery()
+            handleProcessTerminated()
+        }
         // A worker's lead hears that its program ended (WorkerDesk).
         NotificationCenter.default.post(
             name: .terminalProcessDidExit, object: self,
@@ -1606,6 +1824,26 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     }
 
     private func appendAutomationOutput(_ output: String) {
+        bufferOutput(output)
+
+        // First output means the shell is up and has drawn its prompt — flush any
+        // command queued via sendOnShellReady().
+        flushStartupCommand()
+
+        if !outputMatchers.isEmpty {
+            feedOutputMatchers(strippedChunk: TerminalText.stripANSIEscapes(output))
+        }
+    }
+
+    private func flushStartupCommand() {
+        hasProducedOutput = true
+        if let pending = pendingStartupCommand {
+            pendingStartupCommand = nil
+            send(text: pending + "\n")
+        }
+    }
+
+    private func bufferOutput(_ output: String) {
         let bytesBefore = automationOutput.utf8.count
         TerminalText.appendBounded(output, to: &automationOutput, cap: 64_000)
         // Advance the monotonic cursor by what we appended, and fold whatever
@@ -1614,18 +1852,6 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         let appended = output.utf8.count
         automationOutputTotalBytes += appended
         automationOutputDroppedBytes += bytesBefore + appended - automationOutput.utf8.count
-
-        // First output means the shell is up and has drawn its prompt — flush any
-        // command queued via sendOnShellReady().
-        hasProducedOutput = true
-        if let pending = pendingStartupCommand {
-            pendingStartupCommand = nil
-            send(text: pending + "\n")
-        }
-
-        if !outputMatchers.isEmpty {
-            feedOutputMatchers(strippedChunk: TerminalText.stripANSIEscapes(output))
-        }
 
         // While a command is running (between OSC 133 C and D), accumulate its
         // output for the command-record history. ANSI is stripped at finalize.
@@ -1654,10 +1880,11 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         let statuses = shellIntegrationParser.consumeAgentStatuses(from: output)
         if !statuses.isEmpty {
             for status in statuses {
-                agentStateDetector.handleStatusToken(status)
+                applyAgentStatusReport(token: status)
             }
             return
         }
+        if recovering != nil { return }
 
         agentStateDetector.processHeuristics(chunk: output)
     }
@@ -1854,13 +2081,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
         switch kind {
         case "A":
-            // Prompt drawn — remember where, for jump-to-prompt navigation.
-            if let row = absoluteCursorRow() {
-                promptMarkRows.append(row)
-                if promptMarkRows.count > Self.maxPromptMarks {
-                    promptMarkRows.removeFirst(promptMarkRows.count - Self.maxPromptMarks)
-                }
-            }
+            notePromptMark()
         case "C":
             // Command started — clear the previous command's status and begin
             // capturing a new record. The shell integration carries the command
@@ -1880,6 +2101,15 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             agentStateDetector.reset()
         default:
             break
+        }
+    }
+
+    /// Remembers where a prompt was drawn, for jump-to-prompt navigation.
+    private func notePromptMark() {
+        guard let row = absoluteCursorRow() else { return }
+        promptMarkRows.append(row)
+        if promptMarkRows.count > Self.maxPromptMarks {
+            promptMarkRows.removeFirst(promptMarkRows.count - Self.maxPromptMarks)
         }
     }
 
@@ -1975,7 +2205,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     /// The pane was started to run a command rather than a shell.
     var startedWithCommand: Bool {
-        initialCommand != nil
+        initialCommand != nil || reopenedCommand
     }
 
     /// Something other than the shell holds the terminal's foreground, such
@@ -2063,6 +2293,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// ("gated") carry more than the state they map to, and the detector is the
     /// one parser for both transports.
     func applyAgentStatusReport(token: String) {
+        if AgentStateDetector.state(fromStatus: token) != nil { finishRecovery() }
         agentStateDetector.handleStatusToken(token)
     }
 
@@ -2070,6 +2301,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// desk parking a pane on its hook. Carries the same authority as a hook's
     /// own report, because the agent really is blocked in that hook.
     func applyAgentStatusReport(_ state: AgentState) {
+        finishRecovery()
         agentStateDetector.handleStatusReport(state)
     }
 
@@ -2139,11 +2371,14 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// stream. Returns nil (and does not register) when the needle is already
     /// present in the current buffer, so the caller can resolve immediately.
     func registerOutputMatcher(_ needle: String, onMatch: @escaping () -> Void) -> UUID? {
-        if matcherSeedText().contains(needle) || visibleScreenText().contains(needle) {
+        // What a program printed before it was reopened doesn't count until it is
+        // all there.
+        let replaying = isReplaying
+        if !replaying, matcherSeedText().contains(needle) || visibleScreenText().contains(needle) {
             return nil
         }
         let id = UUID()
-        let matcher = StreamingMatcher(needle: needle, seed: matcherSeedText())
+        let matcher = StreamingMatcher(needle: needle, seed: replaying ? "" : matcherSeedText())
         outputMatchers[id] = OutputMatcher(matcher: matcher, onMatch: onMatch)
         return id
     }

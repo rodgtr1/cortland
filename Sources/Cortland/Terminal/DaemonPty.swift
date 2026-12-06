@@ -4,8 +4,8 @@ import Darwin
 
 /// A pane's program run by cortlandd, over one connection per pane.
 final class DaemonPty: PtyBackend {
-    /// How to reach cortlandd, or nil to run panes in this process. Nothing can
-    /// reattach to a session yet, so it's off unless `CORTLAND_DAEMON_PANES=1`.
+    /// How to reach cortlandd, or nil to run panes in this process. Off unless
+    /// `CORTLAND_DAEMON_PANES=1`.
     static var launcher = launcher(environment: ProcessInfo.processInfo.environment)
 
     /// cortlandd sits next to the app's executable, in the bundle and in .build.
@@ -17,7 +17,21 @@ final class DaemonPty: PtyBackend {
                               environment: environment)
     }
 
-    private enum State { case idle, connecting, running, ended }
+    /// Asked on quitting: the ids of the sessions to leave running. The rest end.
+    static var sessionsToKeepOnQuit: () -> Set<String> = { [] }
+
+    /// `replaying` is running too, with the session's past output still coming.
+    private enum State { case idle, connecting, replaying, running, ended }
+
+    /// The session started, under this id.
+    var onStart: (String) -> Void = { _ in }
+    /// Attached to the session: the size its past output, which follows, was
+    /// written for, and whether its program has ended.
+    var onAttach: (TerminalSize, Bool) -> Void = { _, _ in }
+    /// All the past output has gone to `onOutput`.
+    var onReplayDone: () -> Void = {}
+    /// The session to attach to is gone, or another client has it.
+    var onUnavailable: (String) -> Void = { _ in }
 
     private let launcher: DaemonLauncher
     private let onOutput: (ArraySlice<UInt8>) -> Void
@@ -47,13 +61,13 @@ final class DaemonPty: PtyBackend {
     /// A session nobody shows could never be reached again.
     deinit { connection.kill() }
 
-    var isRunning: Bool { state == .connecting || state == .running }
+    var isRunning: Bool { state == .connecting || state == .replaying || state == .running }
 
     var pid: pid_t { connection.pid }
 
     /// From the kernel: the daemon holds the PTY, and asking it would mean waiting.
     var foregroundGroup: pid_t {
-        guard state == .running, pid > 0 else { return 0 }
+        guard state == .replaying || state == .running, pid > 0 else { return 0 }
         var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         var info = kinfo_proc()
         var length = MemoryLayout<kinfo_proc>.stride
@@ -68,22 +82,32 @@ final class DaemonPty: PtyBackend {
         spawnSize = TerminalSize(size)
         self.size = spawnSize
         let request = SpawnRequest(
-            program: program.executable, args: program.args, cwd: program.currentDirectory,
+            sessionId: program.sessionID, program: program.executable, args: program.args, cwd: program.currentDirectory,
             env: program.environment, replaceEnv: true, cols: spawnSize.cols, rows: spawnSize.rows,
-            pixelWidth: spawnSize.pixelWidth, pixelHeight: spawnSize.pixelHeight, argv0: program.execName
+            pixelWidth: spawnSize.pixelWidth, pixelHeight: spawnSize.pixelHeight,
+            meta: program.command.map { ["argv": .array($0.map(JSONValue.string))] }, argv0: program.execName
         )
-        connection.open(launcher, request) { [weak self] in self?.handle($0) }
+        connection.open(launcher, .spawn(request)) { [weak self] in self?.handle($0) }
+    }
+
+    /// Takes up a session that is already there. A failure never ends it.
+    func attach(to session: String) {
+        guard state == .idle else { return }
+        _ = Self.killSessionsOnQuit
+        state = .connecting
+        connection.open(launcher, .attach(session)) { [weak self] in self?.handle($0) }
     }
 
     func send(_ data: ArraySlice<UInt8>) {
         switch state {
         case .connecting: earlyInput += data
-        case .running: connection.sendInput(Data(data))
+        case .replaying, .running: connection.sendInput(Data(data))
         case .idle, .ended: break
         }
     }
 
     func resize(_ size: @autoclosure () -> winsize) {
+        if state == .replaying { return }  // the terminal has the session's size, not the pane's
         self.size = TerminalSize(size())
         if state == .running { connection.send(.resize(self.size)) }
     }
@@ -96,11 +120,24 @@ final class DaemonPty: PtyBackend {
     private func handle(_ event: DaemonConnection.Event) {
         guard isRunning else { return }
         switch event {
-        case .spawned:
+        case .spawned(let id):
             state = .running
+            onStart(id)
             if size != spawnSize { connection.send(.resize(size)) }
             connection.sendInput(Data(earlyInput))
             earlyInput = []
+        case .attached(let size, let exited):
+            state = .replaying
+            onAttach(size, exited)
+            connection.sendInput(Data(earlyInput))
+            earlyInput = []
+        case .replayDone:
+            guard state == .replaying else { return }
+            state = .running
+            onReplayDone()
+        case .unavailable(let reason):
+            state = .ended
+            onUnavailable(reason)
         case .failed(let reason):
             state = .ended
             onFailure(reason, earlyInput)
@@ -121,10 +158,12 @@ final class DaemonPty: PtyBackend {
         DispatchQueue.main.async { [onExit] in onExit(code) }
     }
 
-    /// Quitting ends what runs in the panes, as it does for panes in this process.
+    /// Quitting ends what the next launch won't reopen.
     private static let killSessionsOnQuit: any NSObjectProtocol = NotificationCenter.default.addObserver(
         forName: NSApplication.willTerminateNotification, object: nil, queue: nil
-    ) { _ in DaemonConnection.killAll(timeout: 2) }
+    ) { _ in
+        MainActor.assumeIsolated { DaemonConnection.closeAll(keeping: sessionsToKeepOnQuit(), timeout: 2) }
+    }
 }
 
 private extension TerminalSize {
@@ -137,10 +176,19 @@ private extension TerminalSize {
 /// A pane's connection to cortlandd. Everything that can block runs on its two
 /// queues; events come back on the main queue, in order.
 nonisolated final class DaemonConnection: @unchecked Sendable {
+    enum Request: Sendable {
+        case spawn(SpawnRequest)
+        case attach(String)
+    }
+
     enum Event: Sendable {
-        case spawned
-        /// The session could not be started. Nothing follows.
+        case spawned(String)
+        case attached(TerminalSize, exited: Bool)
+        case replayDone
+        /// The session could not be started, or attached to. Nothing follows.
         case failed(String)
+        /// The session to attach to is gone, or another client has it. Nothing follows.
+        case unavailable(String)
         case output(ArraySlice<UInt8>)
         case exited(Int32)
         /// The connection dropped with the program still running.
@@ -151,6 +199,13 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
         let description: String
         init(_ description: String) { self.description = description }
     }
+
+    private struct Unavailable: Error {
+        let reason: String
+    }
+
+    /// How this side closed the connection.
+    private enum Ending { case killed, detached }
 
     /// Output waiting for the main thread past which the socket is not read, and
     /// the level at which reading resumes.
@@ -173,15 +228,18 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     private var source: (any DispatchSourceRead)?
     private var suspended = false
     private var finished = false
+    private var isAttach = false
 
-    // On writeQueue, from when Spawn has been sent.
+    // On writeQueue, from when Spawn or Attach has been sent.
     private var fd: Int32 = -1
 
     // Under lock.
     private let lock = NSLock()
     private var sessionPid: pid_t = 0
-    private var spawnSent = false
-    private var killed = false
+    private var sessionID: String?
+    /// Spawn or Attach has been sent.
+    private var requestSent = false
+    private var ending: Ending?
     private var onEvent: (@MainActor @Sendable (Event) -> Void)?
     private var inbox: [Event] = []
     private var inboxNext = 0
@@ -193,17 +251,25 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
 
     // MARK: - Starting
 
-    func open(_ launcher: DaemonLauncher, _ request: SpawnRequest, onEvent: @escaping @MainActor @Sendable (Event) -> Void) {
-        lock.withLock { self.onEvent = onEvent }
+    func open(_ launcher: DaemonLauncher, _ request: Request, onEvent: @escaping @MainActor @Sendable (Event) -> Void) {
+        lock.withLock {
+            self.onEvent = onEvent
+            if case .attach(let id) = request { sessionID = id }
+        }
         Self.register(self)
         readQueue.async { self.connect(launcher, request) }
     }
 
-    private func connect(_ launcher: DaemonLauncher, _ request: SpawnRequest) {
+    private func connect(_ launcher: DaemonLauncher, _ request: Request) {
         var fd: Int32 = -1
         var answered = false
+        let started: Event
+        if case .attach = request { isAttach = true }
         do {
-            guard !lock.withLock({ killed }) else { throw Failure("the pane was closed") }
+            // Closing the pane ends a session there already, once it's known to be free.
+            if isAttach ? lock.withLock({ ending }) == .detached : lock.withLock({ ending }) != nil {
+                throw Failure("the pane was closed")
+            }
             do {
                 fd = try launcher.connect().fd
             } catch {
@@ -213,30 +279,53 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             try write(.hello(version: DaemonProtocol.protocolVersion), to: fd)
             guard case .helloAck(let ack) = try receive(fd) else { throw Failure("unexpected answer to Hello") }
             guard ack.ok else { throw Failure(ack.text) }
-            guard !lock.withLock({ killed }) else { throw Failure("the pane was closed") }
-            try write(.spawn(request), to: fd)
-            // From here a session may exist, and only Kill ends it. cortlandd takes
-            // frames in order, so Kill need not wait for Spawned.
-            let connected = fd
-            writeQueue.sync { self.fd = connected }
-            let closed = lock.withLock {
-                spawnSent = true
-                return killed
+            switch request {
+            case .spawn(let spawn):
+                guard lock.withLock({ ending }) == nil else { throw Failure("the pane was closed") }
+                try write(.spawn(spawn), to: fd)
+                didSendRequest(on: fd)
+                guard case .spawned(let reply) = try receive(fd) else { throw Failure("unexpected answer to Spawn") }
+                answered = true
+                guard reply.ok, let pid = reply.pid, let id = reply.sessionId else {
+                    throw Failure(reply.error ?? "Spawn refused")
+                }
+                lock.withLock {
+                    sessionPid = pid_t(pid)
+                    sessionID = id
+                }
+                started = .spawned(id)
+            case .attach(let id):
+                try write(.list, to: fd)
+                guard case .sessionList(let list) = try receive(fd) else { throw Failure("unexpected answer to List") }
+                guard let session = list.sessions.first(where: { $0.sessionId == id }) else {
+                    throw Unavailable(reason: "session \(id) is gone")
+                }
+                guard !session.attached else { throw Unavailable(reason: "session \(id) is open elsewhere") }
+                if let ending = lock.withLock({ ending }) {
+                    if ending == .killed {
+                        try write(.kill(sessionId: id), to: fd)
+                        _ = try receive(fd)
+                    }
+                    throw Failure("the pane was closed")
+                }
+                // No size: the pane may not have one yet, and the session keeps its own.
+                try write(.attach(AttachRequest(sessionId: id, cols: nil, rows: nil, pixelWidth: nil, pixelHeight: nil)), to: fd)
+                didSendRequest(on: fd)
+                guard case .attached(let reply) = try receive(fd) else { throw Failure("unexpected answer to Attach") }
+                guard reply.ok else { throw Unavailable(reason: reply.error ?? "Attach refused") }
+                lock.withLock { sessionPid = pid_t(reply.pid ?? 0) }
+                started = .attached(TerminalSize(cols: reply.cols ?? 80, rows: reply.rows ?? 24),
+                                    exited: reply.exited == true)
             }
-            if closed { sendKill() }
-            guard case .spawned(let reply) = try receive(fd) else { throw Failure("unexpected answer to Spawn") }
-            answered = true
-            guard reply.ok, let pid = reply.pid else { throw Failure(reply.error ?? "Spawn refused") }
-            lock.withLock { sessionPid = pid_t(pid) }
         } catch {
             // It may yet start the session.
-            if !answered { send(.kill(sessionId: nil)) }
+            if !isAttach, !answered { send(.kill(sessionId: nil)) }
             let failed = fd
             writeQueue.sync {
                 self.fd = -1
                 if failed >= 0 { Darwin.close(failed) }
             }
-            post([.failed("\(error)")])
+            post([(error as? Unavailable).map { .unavailable($0.reason) } ?? .failed("\(error)")])
             finished = true
             Self.unregister(self)
             return
@@ -255,8 +344,19 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
         }
         self.source = source
         source.resume()
-        post([.spawned])
-        handleFrames()  // any that came with Spawned
+        post([started])
+        handleFrames()  // any that came with the answer
+    }
+
+    /// From here a session may be this connection's, and only Kill ends it. cortlandd
+    /// takes frames in order, so Kill need not wait for the answer.
+    private func didSendRequest(on fd: Int32) {
+        writeQueue.sync { self.fd = fd }
+        let closed = lock.withLock {
+            requestSent = true
+            return ending == .killed
+        }
+        if closed { sendKill() }
     }
 
     private func setTimeout(_ fd: Int32, seconds: Int) {
@@ -311,16 +411,26 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
 
     /// Ends the session, however far it has got. No events follow.
     func kill() {
-        let mayRun = lock.withLock {
-            defer {
-                killed = true
-                inbox = []
-                inboxNext = 0
-                inboxBytes = 0
-            }
-            return spawnSent && !killed
+        if close(.killed), lock.withLock({ requestSent }) { sendKill() }
+    }
+
+    /// Closes the connection, once what was sent has gone, and leaves the session
+    /// running. No events follow.
+    func detach() {
+        guard close(.detached) else { return }
+        writeQueue.async { self.readQueue.async { self.finish() } }
+    }
+
+    /// False if it was closed already.
+    private func close(_ how: Ending) -> Bool {
+        lock.withLock {
+            guard ending == nil else { return false }
+            ending = how
+            inbox = []
+            inboxNext = 0
+            inboxBytes = 0
+            return true
         }
-        if mayRun { sendKill() }
     }
 
     /// Asks for the kill, then reads on until it is acknowledged: cortlandd is
@@ -346,8 +456,18 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     }
 
     /// Ends every session, waiting at most `timeout` seconds for it.
-    static func killAll(timeout: TimeInterval) {
-        registryLock.withLock { Array(open.values) }.forEach { $0.kill() }
+    static func killAll(timeout: TimeInterval) { closeAll(keeping: [], timeout: timeout) }
+
+    /// Ends every session but those with the ids in `kept`, which run on, waiting
+    /// at most `timeout` seconds for it.
+    static func closeAll(keeping kept: Set<String>, timeout: TimeInterval) {
+        for connection in registryLock.withLock({ Array(open.values) }) {
+            if let id = connection.lock.withLock({ connection.sessionID }), kept.contains(id) {
+                connection.detach()
+            } else {
+                connection.kill()
+            }
+        }
         _ = openGroup.wait(timeout: .now() + timeout)
     }
 
@@ -366,9 +486,12 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
         do {
             while !finished, let frame = try decoder.next() { handle(try DaemonMessage(frame: frame)) }
         } catch {
-            // Out of step with the daemon, so it must be told to end the session.
-            send(.kill(sessionId: nil))
-            writeQueue.sync {}
+            // Out of step with the daemon, so it must be told to end a session
+            // started here.
+            if !isAttach {
+                send(.kill(sessionId: nil))
+                writeQueue.sync {}
+            }
             lose()
         }
     }
@@ -380,6 +503,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             post(stride(from: 0, to: bytes.count, by: Self.pieceSize).map {
                 .output(bytes[$0..<min($0 + Self.pieceSize, bytes.count)])
             })
+        case .replayDone:
+            post([.replayDone])
         case .exited(let code):
             post([.exited(code)])
             finish()
@@ -413,7 +538,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
 
     private func post(_ events: [Event]) {
         let (schedule, full) = lock.withLock {
-            guard !killed else { return (false, false) }
+            guard ending == nil else { return (false, false) }
             inbox += events
             for case .output(let bytes) in events { inboxBytes += bytes.count }
             defer { drainScheduled = true }

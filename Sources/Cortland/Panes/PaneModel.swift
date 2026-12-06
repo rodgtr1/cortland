@@ -132,13 +132,15 @@ class PaneModel: Identifiable, Hashable {
     func createTerminalViewController(
         config: Config,
         initialDirectory: String? = nil,
-        command: [String]? = nil
+        command: [String]? = nil,
+        session: SavedSession? = nil
     ) {
         let terminalVC = TerminalViewController(
             config: config,
             initialDirectory: initialDirectory,
             paneID: id,
-            command: command
+            command: command,
+            session: session
         )
         terminalVC.delegate = self
         self.terminalViewController = terminalVC
@@ -341,6 +343,16 @@ extension PaneModel: TerminalViewControllerDelegate {
             name: .paneAgentStateChanged,
             object: self,
             userInfo: ["agentState": state, "previousAgentState": previous]
+        )
+    }
+
+    func terminalDidRecoverAgentState(_ terminal: TerminalViewController, state: AgentState) {
+        agentState = state
+        agentStateChangedAt = Date()
+        NotificationCenter.default.post(
+            name: .paneAgentStateChanged,
+            object: self,
+            userInfo: ["agentState": state, "recovered": true]
         )
     }
 

@@ -657,7 +657,7 @@ final class DaemonPaneTests: XCTestCase {
 }
 
 /// Accepts connections on a socket, handing each to `serve` on its own thread.
-private final class TestListener: @unchecked Sendable {
+final class TestListener: @unchecked Sendable {
     let path: String
     private let fd: Int32
 
@@ -684,15 +684,18 @@ private final class TestListener: @unchecked Sendable {
 
 /// Passes a connection on to cortlandd, holding back everything after HelloAck
 /// on its way to the client until `release`.
-private final class DaemonRelay: @unchecked Sendable {
+final class DaemonRelay: @unchecked Sendable {
     let path: String
     private let gate = DispatchSemaphore(value: 0)
     private var listener: TestListener!
+    private let lock = NSLock()
+    private var clients: [Int32] = []
 
     init(at path: String, to daemonPath: String) throws {
         self.path = path
-        listener = try TestListener(path) { [gate] client in
+        listener = try TestListener(path) { [gate, unowned self] client in
             guard let daemon = try? DaemonSocket.connect(daemonPath) else { return }
+            self.lock.withLock { self.clients.append(client) }
             Thread.detachNewThread {
                 Self.copy(from: client, to: daemon)
                 shutdown(daemon, SHUT_WR)
@@ -718,6 +721,9 @@ private final class DaemonRelay: @unchecked Sendable {
     }
 
     func release() { gate.signal() }
+
+    /// Drops every connection, as when the app crashes.
+    func cut() { lock.withLock { clients.forEach { shutdown($0, SHUT_RDWR) } } }
 
     func stop() {
         release()

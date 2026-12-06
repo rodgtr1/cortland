@@ -122,6 +122,7 @@ final class NotificationCoordinator: NSObject {
               let newState = note.userInfo?["agentState"] as? AgentState else { return }
         let old = lastAgentState[pane.id] ?? .idle
         lastAgentState[pane.id] = newState
+        guard note.userInfo?["recovered"] == nil else { return }
 
         if let trigger = NotificationTrigger.forAgentTransition(from: old, to: newState) {
             attemptDeliver(trigger, paneID: pane.id)
