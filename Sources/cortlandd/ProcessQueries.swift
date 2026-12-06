@@ -1,0 +1,81 @@
+import Darwin
+
+/// Kernel queries about a session's processes (Linux's ptyutil reads /proc).
+enum ProcessQueries {
+    static func name(_ pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 256)
+        guard pid > 0, proc_name(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
+        return buf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+    }
+
+    static func workingDirectory(_ pid: pid_t) -> String? {
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        guard pid > 0, proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        let path = withUnsafeBytes(of: &info.pvi_cdir.vip_path) {
+            String(cString: $0.bindMemory(to: CChar.self).baseAddress!)
+        }
+        return path.isEmpty ? nil : path
+    }
+
+    /// Linux's ptyutil::isProcessBusy: anything but a bare shell sitting at its
+    /// prompt with no stopped job.
+    static func isBusy(root: pid_t, foreground: pid_t, isCommandPane: Bool) -> Bool {
+        if isCommandPane { return true }
+        guard root > 0 else { return false }
+        if foreground > 0, foreground != root { return true }
+        return !isBareShell(root) || hasStoppedJob(root)
+    }
+
+    private static let shells: Set<String> = [
+        "bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh",
+    ]
+    private static let commandFlags: Set<String> = ["-c", "-lc", "-ic", "-cl", "-ci", "-ilc", "-lic", "--command"]
+
+    private static func isBareShell(_ pid: pid_t) -> Bool {
+        guard let name = name(pid), shells.contains(name) else { return false }
+        for arg in arguments(pid).dropFirst() {
+            if arg == "--" { break }
+            if commandFlags.contains(arg) { return false }
+        }
+        return true
+    }
+
+    /// The process's argv, from KERN_PROCARGS2: int32 argc, the executable path,
+    /// NUL padding, then the NUL-terminated arguments.
+    private static func arguments(_ pid: pid_t) -> [String] {
+        var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return [] }
+        var buf = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > 4 else { return [] }
+        let argc = Int(buf.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) })
+        let body = buf[4..<size]
+        let afterPath = body.drop(while: { $0 != 0 }).drop(while: { $0 == 0 })
+        return afterPath.split(separator: 0, maxSplits: max(argc, 0), omittingEmptySubsequences: false)
+            .prefix(argc).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    private static func hasStoppedJob(_ shell: pid_t) -> Bool {
+        var queue = [shell]
+        var visited = 0
+        while let pid = queue.popLast(), visited < 256 {
+            visited += 1
+            for child in children(pid) {
+                var info = proc_bsdinfo()
+                let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+                guard proc_pidinfo(child, PROC_PIDTBSDINFO, 0, &info, size) == size else { continue }
+                if info.pbi_status == UInt32(SSTOP) { return true }
+                queue.append(child)
+            }
+        }
+        return false
+    }
+
+    private static func children(_ pid: pid_t) -> [pid_t] {
+        var pids = [pid_t](repeating: 0, count: 256)
+        let bytes = proc_listpids(UInt32(PROC_PPID_ONLY), UInt32(pid), &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        guard bytes > 0 else { return [] }
+        return pids.prefix(Int(bytes) / MemoryLayout<pid_t>.size).filter { $0 > 0 }
+    }
+}

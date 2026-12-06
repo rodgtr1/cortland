@@ -12,6 +12,7 @@ let package = Package(
         .executable(name: "cortland-agent-status", targets: ["CortlandAgentStatus"]),
         .executable(name: "cortland-mcp", targets: ["CortlandMCP"]),
         .executable(name: "cortland-telemetry", targets: ["CortlandTelemetry"]),
+        .executable(name: "cortlandd", targets: ["cortlandd"]),
     ],
     dependencies: [
         .package(url: "https://github.com/migueldeicaza/SwiftTerm", from: "1.13.0"),
@@ -163,9 +164,18 @@ let package = Package(
                 .unsafeFlags(["-swift-version", "6"])
             ]
         ),
+        // The persistent PTY daemon (Milestone 1).
+        .executableTarget(
+            name: "cortlandd",
+            dependencies: ["CortlandDaemonProtocol"],
+            path: "Sources/cortlandd",
+            swiftSettings: [
+                .unsafeFlags(["-swift-version", "6"])
+            ]
+        ),
         .testTarget(
             name: "CortlandTests",
-            dependencies: ["Cortland", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandMCPCore", "CortlandDaemonProtocol"],
+            dependencies: ["Cortland", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandMCPCore", "CortlandDaemonProtocol", "cortlandd"],
             path: "Tests/CortlandTests"
         ),
     ]

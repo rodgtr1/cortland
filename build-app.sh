@@ -142,6 +142,11 @@ echo "📋 Adding cortland-telemetry helper..."
 cp ".build/release/cortland-telemetry" "${BUILD_DIR}/${BUNDLE_NAME}/Contents/MacOS/cortland-telemetry"
 chmod +x "${BUILD_DIR}/${BUNDLE_NAME}/Contents/MacOS/cortland-telemetry"
 
+# Create cortlandd daemon in bundle (keeps PTY sessions alive across app quits)
+echo "📋 Adding cortlandd daemon..."
+cp ".build/release/cortlandd" "${BUILD_DIR}/${BUNDLE_NAME}/Contents/MacOS/cortlandd"
+chmod +x "${BUILD_DIR}/${BUNDLE_NAME}/Contents/MacOS/cortlandd"
+
 # Bundle the cortland-panes agent skill (must land before the signing step
 # below, which seals Contents/Resources). Preferences -> Agents installs it into
 # ~/.claude/skills etc. from here, and InstalledSkillRefresher re-syncs it on
@@ -187,7 +192,7 @@ if security find-identity -p codesigning -v 2>/dev/null | grep -q "${SIGN_IDENTI
         --sign "${SIGN_IDENTITY}" \
         "${BUILD_DIR}/${BUNDLE_NAME}/Contents/Frameworks/Sparkle.framework"
 
-    for HELPER in cortland-ctl cortland-agent-status cortland-mcp cortland-telemetry; do
+    for HELPER in cortland-ctl cortland-agent-status cortland-mcp cortland-telemetry cortlandd; do
         codesign --force ${RUNTIME_FLAG} ${TIMESTAMP_FLAG} \
             --entitlements Cortland.entitlements \
             --sign "${SIGN_IDENTITY}" \

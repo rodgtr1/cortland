@@ -323,7 +323,10 @@ public struct SessionList: Codable, Equatable, Sendable {
     }
 }
 
-/// `{sessionId, pid, attached, exited, exitCode, replayBytes, busy?, cwd?, meta?}`.
+/// `{sessionId, pid, attached, exited, exitCode, replayBytes, busy?, cwd?, meta?,
+/// foregroundPid?, foregroundName?}`. The two foreground fields are additive Mac
+/// fields that Linux ignores: the PTY's foreground process group and its leader's
+/// program name, absent once the session has exited.
 public struct SessionInfo: Codable, Equatable, Sendable {
     public var sessionId: String
     public var pid: Int
@@ -334,9 +337,12 @@ public struct SessionInfo: Codable, Equatable, Sendable {
     public var busy: Bool?
     public var cwd: String?
     public var meta: [String: JSONValue]?
+    public var foregroundPid: Int?
+    public var foregroundName: String?
 
     public init(sessionId: String, pid: Int, attached: Bool, exited: Bool, exitCode: Int, replayBytes: Int,
-                busy: Bool? = nil, cwd: String? = nil, meta: [String: JSONValue]? = nil) {
+                busy: Bool? = nil, cwd: String? = nil, meta: [String: JSONValue]? = nil,
+                foregroundPid: Int? = nil, foregroundName: String? = nil) {
         self.sessionId = sessionId
         self.pid = pid
         self.attached = attached
@@ -346,6 +352,8 @@ public struct SessionInfo: Codable, Equatable, Sendable {
         self.busy = busy
         self.cwd = cwd
         self.meta = meta
+        self.foregroundPid = foregroundPid
+        self.foregroundName = foregroundName
     }
 }
 

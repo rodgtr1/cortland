@@ -1,0 +1,159 @@
+import Darwin
+import Dispatch
+import Foundation
+
+/// The cortlandd socket's location and address, shared by the daemon and its clients.
+public enum DaemonSocket {
+    /// Longest path that fits `sockaddr_un.sun_path` (104 bytes on macOS) with its NUL.
+    public static let maxPathBytes = MemoryLayout.size(ofValue: sockaddr_un().sun_path) - 1
+
+    /// `$CORTLAND_DAEMON_SOCKET`, else `~/Library/Application Support/Cortland/run/cortlandd.sock`.
+    /// Not in `$TMPDIR`: macOS deletes old files there, which would cut off a
+    /// daemon that is still running sessions.
+    public static func defaultPath(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        if let path = environment["CORTLAND_DAEMON_SOCKET"], !path.isEmpty { return path }
+        let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
+        return (home as NSString).appendingPathComponent("Library/Application Support/Cortland/run/cortlandd.sock")
+    }
+
+    /// Calls `body` with the socket address for `path`, or returns nil when the path is too long.
+    public static func withAddress<T>(_ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T? {
+        let bytes = Array(path.utf8)
+        guard bytes.count <= maxPathBytes else { return nil }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                body($0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+    }
+
+    /// True when the process on the other end of `fd` runs as this user.
+    public static func peerIsSameUser(_ fd: Int32) -> Bool {
+        var uid = uid_t.max, gid = gid_t.max
+        return getpeereid(fd, &uid, &gid) == 0 && uid == getuid()
+    }
+
+    /// Connects to `path`. The returned descriptor is blocking, close-on-exec,
+    /// and reports a broken pipe as EPIPE. Throws the `errno` of the failure.
+    public static func connect(_ path: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw DaemonConnectError.system(errno) }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        guard let rc = withAddress(path, { Darwin.connect(fd, $0, $1) }) else {
+            close(fd)
+            throw DaemonConnectError.pathTooLong(path)
+        }
+        if rc != 0 {
+            let err = errno
+            close(fd)
+            throw DaemonConnectError.system(err)
+        }
+        guard peerIsSameUser(fd) else {
+            close(fd)
+            throw DaemonConnectError.wrongUser
+        }
+        return fd
+    }
+}
+
+public enum DaemonConnectError: Error, Equatable, Sendable {
+    case pathTooLong(String)
+    /// Another user's process is listening on the socket.
+    case wrongUser
+    case system(Int32)
+    /// cortlandd could not be started (the `posix_spawn` error).
+    case spawnFailed(Int32)
+    /// cortlandd was started but did not answer in time.
+    case timedOut
+}
+
+/// Connects to cortlandd, starting it first when nothing answers on the socket.
+/// `connect` blocks, so call it off the main thread.
+public struct DaemonLauncher: Sendable {
+    public struct Connection: Sendable {
+        /// The connected socket, before Hello. The caller closes it.
+        public let fd: Int32
+        /// The daemon's pid when this call started it. If another daemon won a
+        /// simultaneous start, this process has exited and `fd` is the winner's.
+        public let startedPid: pid_t?
+    }
+
+    public var socketPath: String
+    public var binaryPath: String
+    public var environment: [String: String]
+
+    public init(socketPath: String, binaryPath: String,
+                environment: [String: String] = ProcessInfo.processInfo.environment) {
+        self.socketPath = socketPath
+        self.binaryPath = binaryPath
+        self.environment = environment
+    }
+
+    public func connect(timeout: TimeInterval = 3) throws -> Connection {
+        if let fd = try connectIfListening() { return Connection(fd: fd, startedPid: nil) }
+        let pid = try start()
+        let deadline = DispatchTime.now() + timeout
+        repeat {
+            usleep(20_000)
+            if let fd = try connectIfListening() { return Connection(fd: fd, startedPid: pid) }
+        } while DispatchTime.now() < deadline
+        throw DaemonConnectError.timedOut
+    }
+
+    private func connectIfListening() throws -> Int32? {
+        do {
+            return try DaemonSocket.connect(socketPath)
+        } catch DaemonConnectError.system(let err) where err == ENOENT || err == ECONNREFUSED {
+            return nil
+        }
+    }
+
+    /// posix_spawn rather than fork: the app is multithreaded. The daemon leads
+    /// its own session, so it outlives the app, and inherits no descriptors.
+    private func start() throws -> pid_t {
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDWR, 0)
+        posix_spawn_file_actions_adddup2(&actions, 0, 1)
+        posix_spawn_file_actions_adddup2(&actions, 0, 2)
+
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        var signals = sigset_t()
+        sigfillset(&signals)
+        posix_spawnattr_setsigdefault(&attr, &signals)
+        sigemptyset(&signals)
+        posix_spawnattr_setsigmask(&attr, &signals)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT
+                                              | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+
+        let arguments: [String] = [binaryPath, "--socket", socketPath]
+        let variables: [String] = environment.map { "\($0.key)=\($0.value)" }
+        var argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) } + [nil]
+        var envp: [UnsafeMutablePointer<CChar>?] = variables.map { strdup($0) } + [nil]
+        defer { (argv + envp).forEach { free($0) } }
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, binaryPath, &actions, &attr, &argv, &envp)
+        guard rc == 0 else { throw DaemonConnectError.spawnFailed(rc) }
+
+        // Reap the daemon if it exits while this process is still running. The
+        // handler's reference keeps the source alive until then.
+        let child = pid
+        let source = DispatchSource.makeProcessSource(identifier: child, eventMask: .exit, queue: .global(qos: .utility))
+        source.setEventHandler {
+            var status: Int32 = 0
+            while waitpid(child, &status, 0) < 0, errno == EINTR {}
+            source.cancel()
+        }
+        source.resume()
+        return pid
+    }
+}
