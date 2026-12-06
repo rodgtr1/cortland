@@ -156,6 +156,26 @@ final class ChangesPaneLayoutTests: XCTestCase {
         XCTAssertGreaterThan(visibleTop(pane), targetTop + 40)
     }
 
+    /// A new pane lays out at a sliver of width before its real one. The
+    /// scope control must not be squeezed then: a compressed segmented
+    /// control kept its segments crushed into a sliver after it had room
+    /// again, until a click relaid them out.
+    @MainActor func testScopeControlKeepsItsWidthInANarrowPane() {
+        let pane = UncommittedChangesViewController(repositoryPath: directory.path)
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 300))
+        pane.view.translatesAutoresizingMaskIntoConstraints = true
+        host.addSubview(pane.view)
+        func segments(_ view: NSView) -> [NSSegmentedControl] {
+            (view as? NSSegmentedControl).map { [$0] } ?? view.subviews.flatMap(segments)
+        }
+        for width in [0.0, 200, 700] {
+            pane.view.frame = NSRect(x: 0, y: 0, width: width, height: 300)
+            pane.view.layoutSubtreeIfNeeded()
+            guard let control = segments(pane.view).first else { return XCTFail("no scope control") }
+            XCTAssertEqual(control.frame.width, control.intrinsicContentSize.width, accuracy: 0.5, "pane width \(width)")
+        }
+    }
+
     /// A refresh that changes the sections (a scope switch, a live update)
     /// lays out only the scroll view's document, never the controller's
     /// root view. The wrapped diffs must still grow to their full height

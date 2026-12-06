@@ -316,10 +316,17 @@ final class UncommittedChangesViewController: NSViewController {
             updateRewindButtons()
 
             bar.addSubview(control)
+            // Never squeeze the segments. A new pane lays out at zero width
+            // first; a control compressed then keeps its segments crushed into
+            // a sliver once it has room again, until a click relays them out.
+            // Too narrow a pane lets it run under the buttons instead.
+            control.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let clearOfButtons = control.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -8)
+            clearOfButtons.priority = .defaultHigh
             NSLayoutConstraint.activate([
                 control.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: Metrics.horizontalPadding),
                 control.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-                control.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -8)
+                clearOfButtons
             ])
         }
 
