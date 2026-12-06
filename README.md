@@ -26,6 +26,26 @@ visibility, theme) is a config toggle, not a requirement.
 > support. A universal build is separate work
 > (`swift build --arch arm64 --arch x86_64`).
 
+## Install
+
+```sh
+curl -fsSL https://cortland.app/install.sh | sh
+```
+
+It downloads the latest release's DMG, checks its SHA-256 and Developer ID
+signature, and installs Cortland.app in /Applications. Run it again to
+upgrade, though the app also updates itself.
+
+With Homebrew:
+
+```sh
+brew install --cask rodgtr1/cortland/cortland
+```
+
+Or download `Cortland.dmg` from the [latest
+release](https://github.com/rodgtr1/cortland/releases/latest) and drag
+Cortland to Applications. To build it yourself, see [Quick Start](#quick-start).
+
 ## Features
 
 **Terminal**: SwiftTerm-powered emulation, auto-detected shell, cwd + git
