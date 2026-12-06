@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.11.0 (2026-12-05)
+
+### New features
+
+The Mac catches up on the Linux app's latest work, with the same control-socket contract.
+
+- **The Agents panel is an inbox.** One row per agent, sorted by what needs you (asking, approval waiting, failed, done, working). A task's workers sit under their lead, and each row shows a context meter, its turn count, and a link to the files it changed. Ctrl+Shift+A opens the panel with the keys in the list, and the rail badge counts agents that need you plus pending approvals.
+- **Pull requests through the GitHub CLI.** No tokens are stored. The Git panel has a Pull Request section and the changes pane a PR button. Open PR drafts the title and body from the branch's commits, offers Draft, and pushes first when it needs to. The section shows the PR's state, its CI checks, and the review decision, and sends failed checks (with the end of their logs) or review comments to the agent.
+- **Checks after every turn.** The commands in `[verify]` in config.toml and the repo's `.cortland/verify.toml` run after a turn that changes files. A `verify.toml` that came from a remote asks before it runs. Results show beside the diff, in the Git panel, and on the agent's row, with Send Failures to Agent. `cortland-ctl verify` runs them on demand. The Checks label names the file the commands come from, and a click opens it.
+- **Up to 16 panes a tab**, up from 4. A split too small to use is refused.
+- **The delegate skill ships with Cortland** and installs beside cortland-panes. Preferences → Agents turns it off.
+- **Session search includes Pi sessions.**
+- **Releases carry a SHA-256 for each DMG**, which the one-line install and the Homebrew cask check.
+
+### Fixes
+
+- **`cortland-ctl wait children` no longer fails at once** with "Cortland is not responding": the server read the client's half-closed write side as a hang-up and dropped the wait.
+- **A worker's exit code reaches its lead as the real code**: SwiftTerm passes waitpid's raw status, so exit 3 arrived as 768.
+- **This turn shows a working agent's edits while it works**: with a lead following a worker, the scope picked the lead's finished turn instead of the worker's live one.
+- **Wrapped diffs size correctly after switching scope or refreshing**, which also fixes a layout loop that likely ran Cortland out of memory with the changes pane open.
+- **The changes pane's scope control** (Uncommitted / This turn / This session) no longer gets squeezed to nothing in a narrow pane.
+- **Removing a clean worktree says Remove**, and the dialog names any unmerged commits the branch keeps.
+
 ## 0.10.0 (2026-11-30)
 
 ### New features
