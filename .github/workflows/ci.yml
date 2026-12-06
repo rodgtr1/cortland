@@ -2,8 +2,11 @@ name: CI
 
 on:
   push:
+    # A docs-only change can't break the build or the tests.
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
 
 concurrency:
   group: ci-${{ github.ref }}
