@@ -109,6 +109,13 @@ final class DaemonProtocolGoldenTests: XCTestCase {
         try assertGolden(.spawn(spawn), frame("000000F1 03", json))
     }
 
+    func testSpawnWithArgv0() throws {
+        let spawn = SpawnRequest(program: "/bin/zsh", cwd: "/", cols: 80, rows: 24, argv0: "-zsh")
+        let json = #"{"args":[],"argv0":"-zsh","cols":80,"cwd":"/","env":[],"pixelHeight":0,"pixelWidth":0,"program":"/bin/zsh","rows":24,"scopedToSelf":false}"#
+        XCTAssertEqual(try DaemonMessage.spawn(spawn).frame.payload, Data(json.utf8))
+        XCTAssertEqual(try DaemonMessage(frame: DaemonFrame(.spawn, payload: Data(json.utf8))), .spawn(spawn))
+    }
+
     func testSpawnWithSessionIdAndReplayCapacity() throws {
         let spawn = SpawnRequest(
             sessionId: "s-1", program: "/bin/sh", args: [], cwd: "/tmp", env: [],

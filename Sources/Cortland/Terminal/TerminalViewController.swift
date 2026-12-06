@@ -415,6 +415,8 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
     /// Carries the keystroke's bytes so the agent-state detector can tell a
     /// prompt-answering key (Enter, option digit) from arrows or typing.
     var onInput: ((ArraySlice<UInt8>) -> Void)?
+    /// What runs the pane's program and takes its input.
+    lazy var pty: any PtyBackend = LocalPty(view: self)
 
     /// Whether a mouse button is currently held, tracked from the press/release
     /// reports we forward. Lets `send` tell a hover (motion, no button) from a
@@ -569,7 +571,7 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
         if !isEmulatorSending, !MouseReportClassifier.isTerminalGeneratedReport(data) {
             onInput?(data)
         }
-        super.send(source: source, data: data)
+        pty.send(data)
     }
 
     // MARK: - Dropped files and images
@@ -677,7 +679,11 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     // this app" breaks as soon as a second tab (or any transient child
     // process) exists.
     private var shellPID: pid_t {
-        terminalView?.process?.shellPid ?? 0
+        pty?.pid ?? 0
+    }
+
+    private var pty: (any PtyBackend)? {
+        (terminalView as? AgentAwareTerminalView)?.pty
     }
 
     /// Ends the pane's shell and what runs in it. SwiftTerm never
@@ -685,34 +691,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// itself, the master fd, and the child alive — so every pane/tab close
     /// path must call this or the shell (and anything it runs, like a dev
     /// server holding a port) survives invisibly until app quit.
-    ///
-    /// SwiftTerm's own `terminate` isn't enough: it sends only SIGTERM, which an
-    /// interactive shell ignores, its pending read keeps the PTY open, so nothing
-    /// is hung up, and it stops watching for the exit, so nothing reaps the shell.
     func terminateProcess() {
-        guard let process = terminalView?.process else { return }
-        guard process.running, process.shellPid > 0 else {
-            process.terminate()
-            return
-        }
-        let shell = process.shellPid
-        let foreground = tcgetpgrp(process.childfd)
-        process.terminate()
-
-        let reaper = DispatchSource.makeProcessSource(identifier: shell, eventMask: .exit, queue: .global(qos: .utility))
-        reaper.setEventHandler { @Sendable in  // not on the main actor
-            var status: Int32 = 0
-            waitpid(shell, &status, 0)
-            reaper.cancel()
-        }
-        reaper.resume()
-
-        // What a closed terminal does. A shell passes it on to its background
-        // jobs, and a stopped program needs SIGCONT to act on it.
-        for group in Set([shell, foreground]) where group > 0 {
-            kill(-group, SIGHUP)
-            kill(-group, SIGCONT)
-        }
+        pty?.terminate()
     }
     private var initialDirectory: String?
     private let paneID: UUID
@@ -1094,7 +1074,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         // stays off for good). Gate on the process still running rather than a
         // bare shellPID: SwiftTerm never clears shellPid after exit, so without
         // this a hide/show would restart a 1Hz poll against a dead PID.
-        if !hasShellIntegration, cwdTimer == nil, terminalView?.process?.running == true {
+        if !hasShellIntegration, cwdTimer == nil, isProcessRunning {
             startCWDTracking()
         }
         // Focus terminal after view appears
@@ -1160,6 +1140,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         // fall through to SwiftTerm's NSWorkspace default (see the proxy).
         let linkProxy = TerminalLinkDelegateProxy(view: terminalView) { [weak self] link in
             self?.activateLink(link)
+        }
+        linkProxy.onSizeChanged = { [weak agentAwareTerminalView] in
+            guard let view = agentAwareTerminalView else { return }
+            view.pty.resize(view.getWindowSize())
         }
         terminalView.terminalDelegate = linkProxy
         linkDelegateProxy = linkProxy
@@ -1307,20 +1291,21 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             // parameters, so the shell never re-parses it — no interpolation or
             // command-injection. `exec` replaces the shell so the worker is the
             // pane's root process and its exit transitions the pane to .done.
-            terminalView.startProcess(
+            startProgram(PtyProgram(
                 executable: shell,
                 args: ["-i", "-c", Self.workerLaunchScript, shellIdiom] + command,
                 environment: environment,
                 execName: shellIdiom,
                 currentDirectory: startDirectory
-            )
+            ))
         } else {
-            terminalView.startProcess(
+            startProgram(PtyProgram(
                 executable: shell,
+                args: [],
                 environment: environment,
                 execName: shellIdiom,
                 currentDirectory: startDirectory
-            )
+            ))
         }
 
         // Publish the initial title/CWD once the process is up. If OSC 7 already
@@ -1336,6 +1321,27 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             }
             self.updateTitle()
         }
+    }
+
+    /// Runs the pane's program in cortlandd when that's switched on and works,
+    /// else in this process.
+    private func startProgram(_ program: PtyProgram) {
+        guard let view = terminalView as? AgentAwareTerminalView else { return }
+        if let launcher = DaemonPty.launcher {
+            view.pty = DaemonPty(
+                launcher: launcher,
+                onOutput: { [weak view] in view?.dataReceived(slice: $0) },
+                onExit: { [weak self] in self?.programDidExit(code: $0) },
+                onFailure: { [weak view] reason, input in
+                    guard let view else { return }
+                    Log.error("cortlandd: \(reason); running the pane in the app", category: "terminal")
+                    view.pty = LocalPty(view: view)
+                    view.pty.start(program, size: view.getWindowSize())
+                    if !input.isEmpty { view.pty.send(input[...]) }
+                }
+            )
+        }
+        view.pty.start(program, size: view.getWindowSize())
     }
 
     private static var socketPath: String {
@@ -1541,7 +1547,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     func processTerminated(source: TerminalView, exitCode waitStatus: Int32?) {
         // SwiftTerm passes waitpid's raw status (exit 3 arrives as 768). Decode
         // it as Linux does: the exit code, or -1 when a signal ended it.
-        let exitCode = waitStatus.map { $0 & 0x7f == 0 ? ($0 >> 8) & 0xff : -1 }
+        programDidExit(code: waitStatus.map { $0 & 0x7f == 0 ? ($0 >> 8) & 0xff : -1 })
+    }
+
+    private func programDidExit(code exitCode: Int32?) {
         handleProcessTerminated()
         // A worker's lead hears that its program ended (WorkerDesk).
         NotificationCenter.default.post(
@@ -1961,7 +1970,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     /// The pane's program is still running (a worker's command, or the shell).
     var isProcessRunning: Bool {
-        terminalView?.process?.running == true
+        pty?.isRunning == true
     }
 
     /// The pane was started to run a command rather than a shell.
@@ -1972,17 +1981,17 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// Something other than the shell holds the terminal's foreground, such
     /// as an agent CLI started from the prompt.
     var hasForegroundProgram: Bool {
-        guard let process = terminalView?.process, process.running, process.childfd >= 0 else { return false }
-        let group = tcgetpgrp(process.childfd)
-        return group > 0 && group != process.shellPid
+        guard let pty else { return false }
+        let group = pty.foregroundGroup
+        return group > 0 && group != pty.pid
     }
 
     /// The name of the program holding the terminal's foreground, or nil when
     /// that is the shell. Continue in Fresh Session reads it to pick the agent.
     var foregroundProgramName: String? {
-        guard hasForegroundProgram, let process = terminalView?.process else { return nil }
+        guard hasForegroundProgram, let pty else { return nil }
         var name = [CChar](repeating: 0, count: 256)
-        guard proc_name(tcgetpgrp(process.childfd), &name, UInt32(name.count)) > 0 else { return nil }
+        guard proc_name(pty.foregroundGroup, &name, UInt32(name.count)) > 0 else { return nil }
         return String(cString: name)
     }
 

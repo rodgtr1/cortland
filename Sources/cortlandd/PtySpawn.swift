@@ -22,7 +22,7 @@ enum PtySpawn {
 
         // Everything the child needs is built before forking: between fork and
         // exec it may only make async-signal-safe calls.
-        let cArgv = cStrings([program] + request.args)
+        let cArgv = cStrings([request.argv0 ?? program] + request.args)
         let cEnv = cStrings(env)
         let cExecutable = strdup(executable)!
         let cCwd = strdup(request.cwd)!

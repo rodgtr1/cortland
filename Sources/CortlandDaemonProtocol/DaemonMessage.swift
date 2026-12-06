@@ -170,8 +170,9 @@ public struct TerminalSize: Equatable, Sendable {
 }
 
 /// Spawn (0x03): `{sessionId?, program, args, cwd, env, replaceEnv?, cols, rows,
-/// pixelWidth, pixelHeight, scopedToSelf, replayCapacity?, meta?}`. `env` is a
-/// list of `KEY=VALUE` strings.
+/// pixelWidth, pixelHeight, scopedToSelf, replayCapacity?, meta?, argv0?}`. `env`
+/// is a list of `KEY=VALUE` strings. `argv0` is an additive Mac field: the name
+/// the program is run under when that isn't `program` ("-zsh", a login shell).
 public struct SpawnRequest: Codable, Equatable, Sendable {
     public var sessionId: String?
     public var program: String
@@ -186,10 +187,12 @@ public struct SpawnRequest: Codable, Equatable, Sendable {
     public var scopedToSelf: Bool
     public var replayCapacity: Int?
     public var meta: [String: JSONValue]?
+    public var argv0: String?
 
     public init(sessionId: String? = nil, program: String, args: [String] = [], cwd: String, env: [String] = [],
                 replaceEnv: Bool? = nil, cols: Int, rows: Int, pixelWidth: Int = 0, pixelHeight: Int = 0,
-                scopedToSelf: Bool = false, replayCapacity: Int? = nil, meta: [String: JSONValue]? = nil) {
+                scopedToSelf: Bool = false, replayCapacity: Int? = nil, meta: [String: JSONValue]? = nil,
+                argv0: String? = nil) {
         self.sessionId = sessionId
         self.program = program
         self.args = args
@@ -203,6 +206,7 @@ public struct SpawnRequest: Codable, Equatable, Sendable {
         self.scopedToSelf = scopedToSelf
         self.replayCapacity = replayCapacity
         self.meta = meta
+        self.argv0 = argv0
     }
 
     /// Missing fields take daemonserver.cpp handleSpawn's defaults: empty
@@ -224,6 +228,7 @@ public struct SpawnRequest: Codable, Equatable, Sendable {
         scopedToSelf = try c.decodeIfPresent(Bool.self, forKey: .scopedToSelf) ?? false
         replayCapacity = try c.decodeIfPresent(Int.self, forKey: .replayCapacity)
         meta = try c.decodeIfPresent([String: JSONValue].self, forKey: .meta)
+        argv0 = try c.decodeIfPresent(String.self, forKey: .argv0)
     }
 }
 

@@ -42,6 +42,9 @@ final class Client {
     /// Close once the outbox drains; no more frames are handled.
     var closing = false
     var closed = false
+    /// Its end of the socket is closed. It gets nothing more, but what it sent
+    /// before (a Kill, say) is still to be read.
+    var gone = false
     var sessionId: String?
 
     init(fd: Int32) {
@@ -58,6 +61,9 @@ final class Session {
     var pid: pid_t
     /// -1 once the child has exited.
     var master: Int32
+    /// Not reading the PTY, because the client has too much output waiting. The
+    /// program then blocks on its full PTY, as it would in any slow terminal.
+    var paused = false
     var size: TerminalSize
     var meta: [String: JSONValue]
     var replay: ReplayRing
@@ -93,10 +99,16 @@ final class DaemonServer {
 
     private static let maxRetainedExited = 64
     private static let maxClientOutbox = 32 * 1024 * 1024
+    /// Output waiting for a client past which its session's PTY is not read, and
+    /// the level at which reading resumes.
+    private static let outboxHighWater = 1024 * 1024
+    private static let outboxLowWater = 256 * 1024
     private static let maxInputQueue = 64 * 1024 * 1024
     /// Most bytes read from one descriptor per wakeup, so a flood can't starve the rest.
     private static let readBudget = 1024 * 1024
-    private static let killGraceMs = 150
+    /// Long enough for a shell on a busy machine to hang up its background jobs,
+    /// which are in process groups of their own, so only it can.
+    private static let killGraceMs = 2000
 
     private let config: Configuration
     private let kq = kqueue()
@@ -191,7 +203,7 @@ final class DaemonServer {
     private func takeLock(_ path: String) throws {
         lockFd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard lockFd >= 0 else { throw DaemonError(description: "cannot open \(path): \(describe(errno))") }
-        for _ in 0..<20 {
+        for _ in 0..<60 {  // longer than `shutDown` takes
             if flock(lockFd, LOCK_EX | LOCK_NB) == 0 { return }
             usleep(50_000)
         }
@@ -278,7 +290,7 @@ final class DaemonServer {
         close(listenFd)
         for client in Array(clients.values) { closeNow(client) }
         for session in Array(sessions.values) { destroy(session) }
-        let deadline = now() + Self.killGraceMs * 3
+        let deadline = now() + Self.killGraceMs + 500
         while !dying.isEmpty, now() < deadline {
             usleep(10_000)
             reapDying()
@@ -332,7 +344,7 @@ final class DaemonServer {
     }
 
     private func send(_ message: DaemonMessage, to client: Client) {
-        guard !client.closed else { return }
+        guard !client.closed, !client.gone else { return }
         guard let bytes = try? message.encoded() else {
             DaemonLog.write("dropped a message too large to send")
             return
@@ -348,11 +360,20 @@ final class DaemonServer {
     }
 
     private func flush(_ client: Client) {
-        guard let error = writeQueue(&client.outbox, to: client.fd) else {
-            if client.closing { closeNow(client) }
-            return
+        let error = writeQueue(&client.outbox, to: client.fd)
+        if let error, error != EAGAIN {
+            // Nothing more can be sent. Reading what it sent finds the end of
+            // file and closes it.
+            client.gone = true
+            client.outbox = ByteQueue()
+            unwatch(client.fd, EVFILT_WRITE)
+            if let session = attachedSession(client), session.client === client { release(session) }
         }
-        if error != EAGAIN { closeNow(client) }
+        if client.closing, client.outbox.isEmpty {
+            closeNow(client)
+        } else if let session = attachedSession(client) {
+            updateFlow(session)
+        }
     }
 
     private func closeWhenFlushed(_ client: Client) {
@@ -370,8 +391,14 @@ final class DaemonServer {
     }
 
     private func detach(_ client: Client) {
-        if let id = client.sessionId, let session = sessions[id], session.client === client { session.client = nil }
+        if let session = attachedSession(client), session.client === client { release(session) }
         client.sessionId = nil
+    }
+
+    /// Leaves the session with no client, so its PTY is read again.
+    private func release(_ session: Session) {
+        session.client = nil
+        updateFlow(session)
     }
 
     // MARK: - Frames
@@ -459,9 +486,9 @@ final class DaemonServer {
         detach(client)
         session.client = client
         client.sessionId = id
+        watch(child.master, EVFILT_READ)
         send(.spawned(SpawnedReply(ok: true, sessionId: id, pid: Int(child.pid))), to: client)
 
-        watch(child.master, EVFILT_READ)
         // Fails if the child has exited already.
         if change(UInt(child.pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, UInt32(NOTE_EXIT)) != 0 { unreaped.insert(child.pid) }
     }
@@ -492,9 +519,10 @@ final class DaemonServer {
         if let exit = session.exit {
             send(.exited(code: exit.code), to: client)
             // A client lost during the replay leaves the session for the next attach.
-            if !client.closed { destroy(session) }
+            if !client.closed, !client.gone { destroy(session) }
             return
         }
+        updateFlow(session)
         let size = TerminalSize(cols: request.cols ?? session.size.cols, rows: request.rows ?? session.size.rows,
                                 pixelWidth: request.pixelWidth ?? session.size.pixelWidth,
                                 pixelHeight: request.pixelHeight ?? session.size.pixelHeight)
@@ -551,8 +579,25 @@ final class DaemonServer {
         }
         guard !output.isEmpty else { return false }
         session.replay.append(output)
-        if let client = session.client { send(.output(output), to: client) }
+        if let client = session.client {
+            send(.output(output), to: client)
+            updateFlow(session)
+        }
         return true
+    }
+
+    /// Stops reading the PTY while the client is far behind; resumes once it has
+    /// caught up, or has gone.
+    private func updateFlow(_ session: Session) {
+        guard session.master >= 0 else { return }
+        let waiting = session.client?.outbox.count ?? 0
+        if !session.paused, waiting > Self.outboxHighWater {
+            session.paused = true
+            unwatch(session.master, EVFILT_READ)
+        } else if session.paused, waiting <= Self.outboxLowWater {
+            session.paused = false
+            watch(session.master, EVFILT_READ)
+        }
     }
 
     private func writeInput(_ bytes: Data, to session: Session) {

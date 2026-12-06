@@ -28,6 +28,9 @@ final class TerminalLinkDelegateProxy: TerminalViewDelegate {
     /// this proxy's lifetime through the controller that holds both.
     private unowned let view: LocalProcessTerminalView
     private let onOpenLink: (String) -> Void
+    /// Called when the size changes, after the view's own handling, which reaches
+    /// only a program SwiftTerm runs.
+    var onSizeChanged: (() -> Void)?
 
     init(view: LocalProcessTerminalView, onOpenLink: @escaping (String) -> Void) {
         self.view = view
@@ -44,6 +47,7 @@ final class TerminalLinkDelegateProxy: TerminalViewDelegate {
 
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
         view.sizeChanged(source: source, newCols: newCols, newRows: newRows)
+        onSizeChanged?()
     }
 
     func setTerminalTitle(source: TerminalView, title: String) {

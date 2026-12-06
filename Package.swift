@@ -72,6 +72,8 @@ let package = Package(
                 // wire definitions (AgentStatusReport) rather than keeping a
                 // second copy of the protocol version in sync by hand.
                 "CortlandIPCCore",
+                // Panes that run in cortlandd (DaemonPty).
+                "CortlandDaemonProtocol",
                 .product(name: "SwiftTreeSitter", package: "SwiftTreeSitter"),
                 .product(name: "TreeSitterSwift", package: "tree-sitter-swift"),
                 .product(name: "TreeSitterGo", package: "tree-sitter-go"),

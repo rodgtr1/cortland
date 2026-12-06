@@ -34,7 +34,10 @@ enum ProcessQueries {
 
     private static func isBareShell(_ pid: pid_t) -> Bool {
         guard let name = name(pid), shells.contains(name) else { return false }
-        for arg in arguments(pid).dropFirst() {
+        // Unreadable while the process is in exec: not known to be a bare shell.
+        let argv = arguments(pid)
+        if argv.isEmpty { return false }
+        for arg in argv.dropFirst() {
             if arg == "--" { break }
             if commandFlags.contains(arg) { return false }
         }

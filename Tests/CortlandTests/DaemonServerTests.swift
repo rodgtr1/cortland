@@ -236,6 +236,8 @@ final class DaemonServerTests: XCTestCase {
         try startDaemon()
         let client = try client()
         XCTAssertTrue(try spawn(client, "/bin/sleep", ["60"], id: "s").ok)
+        // Until it has started, the interrupt would reach the daemon's fork of itself.
+        try waitUntil("sleep runs") { try self.session("s", client)?.foregroundName == "sleep" }
         try type("\u{03}", client)
         XCTAssertEqual(try exitCode(client), -1)
     }
@@ -244,6 +246,7 @@ final class DaemonServerTests: XCTestCase {
         try startDaemon()
         let client = try client()
         XCTAssertEqual(try spawn(client, id: "s", meta: ["paneId": .string("p1")]).sessionId, "s")
+        try client.output(containing: "ready$ ")  // in its directory
         let info = try XCTUnwrap(try session("s", client))
         XCTAssertEqual(info.meta, ["paneId": .string("p1")])
         XCTAssertEqual(info.cwd.map { URL(fileURLWithPath: $0).lastPathComponent }, root.lastPathComponent)
@@ -420,6 +423,24 @@ final class DaemonServerTests: XCTestCase {
         try waitUntil("the process is gone") { kill(pid, 0) != 0 }
     }
 
+    /// The shell gets time to end its background jobs, which no one else will.
+    func testKillWaitsForAShellToEndItsJobs() throws {
+        try startDaemon()
+        let client = try client()
+        let script = "set -m; sleep 300 & job=$!; trap 'sleep 0.5; kill $job; exit' HUP; echo job=$job=; "
+            + "while :; do sleep 0.05; done"
+        let shell = pid_t(try XCTUnwrap(try spawn(client, "/bin/bash", ["-c", script], id: "s").pid))
+        let text = try client.output(containing: "=\r\n")
+        let job = try XCTUnwrap(pid_t(text.split(separator: "=")[1]))
+        addTeardownBlock { kill(job, SIGKILL) }
+        try client.send(.kill(sessionId: nil))
+        XCTAssertEqual(try ack(client), AckReply(ok: true, killed: 1))
+        XCTAssertEqual(try list(client), [], "gone to clients at once")
+        XCTAssertFalse(try attach(client, "s").ok)
+        try waitUntil("the job is gone") { kill(job, 0) != 0 }
+        try waitUntil("the shell is gone") { kill(shell, 0) != 0 }
+    }
+
     func testKillAll() throws {
         try startDaemon()
         let client = try client()
@@ -582,8 +603,11 @@ final class DaemonServerTests: XCTestCase {
 
     func testLogsToTheUsersLogDirectory() throws {
         try startDaemon()
-        let log = try String(contentsOf: root.appendingPathComponent("Library/Logs/Cortland/cortlandd.log"), encoding: .utf8)
-        XCTAssertTrue(log.contains("listening on \(socketPath!)"), log)
+        let log = root.appendingPathComponent("Library/Logs/Cortland/cortlandd.log")
+        // It accepts connections a moment before it logs.
+        try waitUntil("it logs") {
+            (try? String(contentsOf: log, encoding: .utf8))?.contains("listening on \(self.socketPath!)") == true
+        }
     }
 
     func testTheLogRotatesAtOneMebibyte() throws {
@@ -591,6 +615,10 @@ final class DaemonServerTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try Data(count: 1024 * 1024).write(to: dir.appendingPathComponent("cortlandd.log"))
         try startDaemon()
+        try waitUntil("it logs") {
+            FileManager.default.fileExists(atPath: dir.appendingPathComponent("cortlandd.log.1").path)
+                && FileManager.default.fileExists(atPath: dir.appendingPathComponent("cortlandd.log").path)
+        }
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("cortlandd.log.1")).count, 1024 * 1024)
         XCTAssertLessThan(try Data(contentsOf: dir.appendingPathComponent("cortlandd.log")).count, 1024)
     }
