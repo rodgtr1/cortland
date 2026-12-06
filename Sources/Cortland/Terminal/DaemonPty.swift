@@ -17,8 +17,16 @@ final class DaemonPty: PtyBackend {
                               environment: environment)
     }
 
-    /// Asked on quitting: the ids of the sessions to leave running. The rest end.
-    static var sessionsToKeepOnQuit: () -> Set<String> = { [] }
+    /// What quitting does with the sessions.
+    struct QuitPlan {
+        /// Busy ones run on. Otherwise all end.
+        var keepRunning = false
+        /// Panes' sessions whose connection was lost.
+        var lost: Set<String> = []
+    }
+
+    /// Asked on quitting.
+    static var quitPlan: () -> QuitPlan = { QuitPlan() }
 
     /// `replaying` is running too, with the session's past output still coming.
     private enum State { case idle, connecting, replaying, running, ended }
@@ -77,15 +85,20 @@ final class DaemonPty: PtyBackend {
 
     func start(_ program: PtyProgram, size: winsize) {
         guard state == .idle else { return }
-        _ = Self.killSessionsOnQuit
+        _ = Self.closeSessionsOnQuit
         state = .connecting
         spawnSize = TerminalSize(size)
         self.size = spawnSize
+        // What reopening it needs, should session.json not know it.
+        var meta: [String: JSONValue] = [:]
+        if let command = program.command { meta["argv"] = .array(command.map(JSONValue.string)) }
+        if let id = program.sessionID { meta["paneId"] = .string(id) }
+        if let name = program.name { meta["name"] = .string(name) }
         let request = SpawnRequest(
             sessionId: program.sessionID, program: program.executable, args: program.args, cwd: program.currentDirectory,
             env: program.environment, replaceEnv: true, cols: spawnSize.cols, rows: spawnSize.rows,
             pixelWidth: spawnSize.pixelWidth, pixelHeight: spawnSize.pixelHeight,
-            meta: program.command.map { ["argv": .array($0.map(JSONValue.string))] }, argv0: program.execName
+            meta: meta, argv0: program.execName
         )
         connection.open(launcher, .spawn(request)) { [weak self] in self?.handle($0) }
     }
@@ -93,7 +106,7 @@ final class DaemonPty: PtyBackend {
     /// Takes up a session that is already there. A failure never ends it.
     func attach(to session: String) {
         guard state == .idle else { return }
-        _ = Self.killSessionsOnQuit
+        _ = Self.closeSessionsOnQuit
         state = .connecting
         connection.open(launcher, .attach(session)) { [weak self] in self?.handle($0) }
     }
@@ -158,11 +171,32 @@ final class DaemonPty: PtyBackend {
         DispatchQueue.main.async { [onExit] in onExit(code) }
     }
 
-    /// Quitting ends what the next launch won't reopen.
-    private static let killSessionsOnQuit: any NSObjectProtocol = NotificationCenter.default.addObserver(
+    private static let closeSessionsOnQuit: any NSObjectProtocol = NotificationCenter.default.addObserver(
         forName: NSApplication.willTerminateNotification, object: nil, queue: nil
     ) { _ in
-        MainActor.assumeIsolated { DaemonConnection.closeAll(keeping: sessionsToKeepOnQuit(), timeout: 2) }
+        MainActor.assumeIsolated { closeSessions(quitPlan(), timeout: 2) }
+    }
+
+    private static func closeSessions(_ plan: QuitPlan, timeout: TimeInterval) {
+        let deadline = Date() + timeout
+        // Two answers to wait for, so at most half the time.
+        func ask(_ message: DaemonMessage) -> DaemonMessage? {
+            launcher.flatMap { try? DaemonConnection.ask(message, at: $0.socketPath, timeout: timeout / 4) }
+        }
+        var sessions: [SessionInfo] = []
+        if plan.keepRunning ? DaemonConnection.anyOpen : !plan.lost.isEmpty, case .sessionList(let list)? = ask(.list) {
+            sessions = list.sessions
+        }
+        if plan.keepRunning {
+            // Only what is known to be a shell at its prompt ends.
+            let idle = sessions.filter { $0.busy == false && !$0.exited }
+            DaemonConnection.closeAll(ending: Set(idle.map(\.sessionId)), timeout: max(0, deadline.timeIntervalSinceNow))
+        } else {
+            DaemonConnection.closeAll(ending: nil, timeout: max(0, deadline.timeIntervalSinceNow))
+            for session in sessions where plan.lost.contains(session.sessionId) && !session.attached && Date() < deadline {
+                _ = ask(.kill(sessionId: session.sessionId))
+            }
+        }
     }
 }
 
@@ -216,7 +250,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     /// As SwiftTerm's LocalProcess.
     private static let timeSliceNs: UInt64 = 4_000_000
     /// How long cortlandd gets to answer.
-    private static let replyTimeout = 5
+    private static let replyTimeout: TimeInterval = 5
 
     /// Connects, then reads.
     private let readQueue = DispatchQueue(label: "app.cortland.terminal.daemon.read", qos: .userInitiated)
@@ -319,7 +353,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             }
         } catch {
             // It may yet start the session.
-            if !isAttach, !answered { send(.kill(sessionId: nil)) }
+            if !isAttach, !answered, lock.withLock({ ending }) != .detached { send(.kill(sessionId: nil)) }
             let failed = fd
             writeQueue.sync {
                 self.fd = -1
@@ -359,8 +393,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
         if closed { sendKill() }
     }
 
-    private func setTimeout(_ fd: Int32, seconds: Int) {
-        var timeout = timeval(tv_sec: seconds, tv_usec: 0)
+    private func setTimeout(_ fd: Int32, seconds: TimeInterval) {
+        var timeout = timeval(tv_sec: Int(seconds), tv_usec: Int32(seconds.truncatingRemainder(dividingBy: 1) * 1_000_000))
         for option in [SO_RCVTIMEO, SO_SNDTIMEO] {
             setsockopt(fd, SOL_SOCKET, option, &timeout, socklen_t(MemoryLayout<timeval>.size))
         }
@@ -438,7 +472,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     private func sendKill() {
         send(.kill(sessionId: nil))
         readQueue.async { self.resumeReading() }
-        readQueue.asyncAfter(deadline: .now() + .seconds(Self.replyTimeout)) { self.finish() }
+        readQueue.asyncAfter(deadline: .now() + Self.replyTimeout) { self.finish() }
     }
 
     private static let registryLock = NSLock()
@@ -456,19 +490,47 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     }
 
     /// Ends every session, waiting at most `timeout` seconds for it.
-    static func killAll(timeout: TimeInterval) { closeAll(keeping: [], timeout: timeout) }
+    static func killAll(timeout: TimeInterval) { closeAll(ending: nil, timeout: timeout) }
 
-    /// Ends every session but those with the ids in `kept`, which run on, waiting
-    /// at most `timeout` seconds for it.
-    static func closeAll(keeping kept: Set<String>, timeout: TimeInterval) {
+    static var anyOpen: Bool { registryLock.withLock { !open.isEmpty } }
+
+    /// Closes every connection, ending the sessions with the ids in `ended`, or
+    /// all for nil. The others run on. Waits at most `timeout` seconds for it.
+    static func closeAll(ending ended: Set<String>?, timeout: TimeInterval) {
         for connection in registryLock.withLock({ Array(open.values) }) {
-            if let id = connection.lock.withLock({ connection.sessionID }), kept.contains(id) {
+            let id = connection.lock.withLock { connection.sessionID }
+            if let ended, id.map(ended.contains) != true {
                 connection.detach()
             } else {
                 connection.kill()
             }
         }
         _ = openGroup.wait(timeout: .now() + timeout)
+    }
+
+    // MARK: - Asking
+
+    /// Sends a message on a connection of its own, to a cortlandd that is already
+    /// running, and returns the answer. Blocks, for at most `timeout` twice.
+    static func ask(_ message: DaemonMessage, at socketPath: String, timeout: TimeInterval = replyTimeout) throws -> DaemonMessage {
+        let connection = DaemonConnection()
+        let fd = try DaemonSocket.connect(socketPath)
+        defer { Darwin.close(fd) }
+        connection.setTimeout(fd, seconds: timeout)
+        try connection.write(.hello(version: DaemonProtocol.protocolVersion), to: fd)
+        guard case .helloAck(let ack) = try connection.receive(fd) else { throw Failure("unexpected answer to Hello") }
+        guard ack.ok else { throw Failure(ack.text) }
+        try connection.write(message, to: fd)
+        return try connection.receive(fd)
+    }
+
+    /// The same without blocking. Nil: no answer.
+    static func ask(_ message: DaemonMessage, at socketPath: String,
+                    then: @escaping @MainActor @Sendable (DaemonMessage?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let answer = try? ask(message, at: socketPath)
+            DispatchQueue.main.async { then(answer) }
+        }
     }
 
     // MARK: - Reading

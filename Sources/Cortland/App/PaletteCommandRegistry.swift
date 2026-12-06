@@ -53,6 +53,8 @@ protocol PaletteCommandHost: AnyObject {
     func openConfigFile()
     /// Hands the active tab's agent off to a fresh session of the same CLI.
     func continueActiveTabInFreshSession()
+    /// Asks first, then ends every session in cortlandd.
+    func stopAllSessions()
     /// Asks for a name for the active tab's focused terminal pane.
     func renameActivePane()
 
@@ -111,7 +113,7 @@ final class PaletteCommandRegistry {
     /// keyboard bindings the way the old hand-maintained ("⌘T") strings did.
     /// Panel-show entries keep a bespoke action because the keyboard command
     /// *toggles* the panel whereas the palette should always *show* it.
-    private func paletteActions() -> [PaletteAction] {
+    func paletteActions() -> [PaletteAction] {
         // (title, SF Symbol, command driving both the action and the shortcut label)
         let routed: [(String, String, KeyboardCommand)] = [
             ("New Tab", "plus.rectangle", .newTab),
@@ -192,6 +194,14 @@ final class PaletteCommandRegistry {
                 self?.host?.toggleMarkdownReadMode()
             }
         )
+
+        if DaemonPty.launcher != nil {
+            actions.append(
+                PaletteAction(title: "Stop All Sessions", subtitle: "End every agent and command in cortlandd", symbolName: "stop.circle") { [weak self] in
+                    self?.host?.stopAllSessions()
+                }
+            )
+        }
 
         // Optional extras only appear while enabled in config.
         if host?.isArcadeEnabled == true {

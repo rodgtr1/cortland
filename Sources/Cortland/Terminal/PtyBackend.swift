@@ -14,6 +14,8 @@ struct PtyProgram {
     var command: [String]? = nil
     /// The id to ask cortlandd for.
     var sessionID: String? = nil
+    /// The pane's name, when it has one.
+    var name: String? = nil
 }
 
 /// What runs a pane's program: SwiftTerm, in this process (`LocalPty`), or

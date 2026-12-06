@@ -53,6 +53,41 @@ final class CloseConfirmationTests: XCTestCase {
                        "Unsaved edits to a.txt, b.txt, and 2 more will be lost. Quit anyway?")
     }
 
+    func testQuitSaysWhatRunsOn() {
+        func text(busy: Int, kept: Int, files: [String] = []) -> String? {
+            CloseConfirmation.quit(busyPaneCount: busy, modifiedFileNames: files,
+                                   runningOn: .init(busyPaneCount: kept, inAppPaneCount: 0))?.informativeText
+        }
+        XCTAssertNil(text(busy: 0, kept: 0), "no prompt where there was none")
+        XCTAssertEqual(text(busy: 1, kept: 1), "The agent will keep running in the background. Quit anyway?")
+        XCTAssertEqual(text(busy: 2, kept: 2), "The agents will keep running in the background. Quit anyway?")
+        XCTAssertEqual(text(busy: 1, kept: 0), "Quitting Cortland will end this session. Quit anyway?")
+        XCTAssertEqual(text(busy: 2, kept: 0), "Quitting Cortland will end these sessions. Quit anyway?")
+        XCTAssertEqual(text(busy: 2, kept: 1),
+                       "1 will keep running in the background. Quitting Cortland will end the other one. Quit anyway?")
+        XCTAssertEqual(text(busy: 5, kept: 2),
+                       "2 will keep running in the background. Quitting Cortland will end the other 3. Quit anyway?")
+        XCTAssertEqual(text(busy: 1, kept: 1, files: ["a.txt"]),
+                       "Unsaved edits to a.txt will be lost. The agent will keep running in the background. Quit anyway?")
+        XCTAssertEqual(text(busy: 0, kept: 0, files: ["a.txt"]), "Unsaved edits to a.txt will be lost. Quit anyway?")
+    }
+
+    func testClosingTheWindowSaysWhatRunsOn() {
+        func text(busy: Int, kept: Int, inApp: Int) -> String {
+            CloseConfirmation.closeWindow(busyPaneCount: busy, modifiedFileNames: [],
+                                          runningOn: .init(busyPaneCount: kept, inAppPaneCount: inApp)).informativeText
+        }
+        XCTAssertEqual(text(busy: 0, kept: 0, inApp: 0), "Running commands will keep running in the background.")
+        XCTAssertEqual(text(busy: 0, kept: 0, inApp: 1),
+                       "Running commands will keep running in the background, except in terminals that run in the app.")
+        XCTAssertEqual(text(busy: 1, kept: 1, inApp: 1), "The agent will keep running in the background.")
+    }
+
+    func testStopAllSessionsSaysHowMany() {
+        XCTAssertEqual(CloseConfirmation.stopAllSessions(count: 1).messageText, "Stop 1 session?")
+        XCTAssertEqual(CloseConfirmation.stopAllSessions(count: 4).messageText, "Stop all 4 sessions?")
+    }
+
     // MARK: - Pane / tab close
 
     /// The mouse X path: `confirm_close` off, nothing unsaved — stays silent,

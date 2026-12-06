@@ -20,6 +20,7 @@ public struct Config: Codable {
     public var commitMessage: CommitMessageConfig?  // Make optional for backwards compatibility
     public var sessionTitles: SessionTitlesConfig?  // Make optional for backwards compatibility
     public var skills: SkillsConfig?  // Make optional for backwards compatibility
+    public var sessions: SessionsConfig?  // Make optional for backwards compatibility
     /// Per-project checks after an agent turn (`Verify`). Nil when the file
     /// has no `[verify]` section.
     public var verify: VerifyConfig?
@@ -38,6 +39,7 @@ public struct Config: Codable {
         case commitMessage = "commit_message"
         case sessionTitles = "session_titles"
         case skills
+        case sessions
         case verify
     }
 
@@ -59,6 +61,7 @@ public struct Config: Codable {
         self.commitMessage = CommitMessageConfig()
         self.sessionTitles = SessionTitlesConfig()
         self.skills = SkillsConfig()
+        self.sessions = SessionsConfig()
     }
 
     public static func load(from path: String = "~/.config/cortland/config.toml") -> Config {
@@ -370,6 +373,12 @@ ollama_model = ""
 # delegate: hand a task to a worker agent in a split pane and review it.
 # On by default; false removes the copies Cortland installed.
 delegate = true
+
+[sessions]
+# keep_running_on_quit: true | false. Only matters for terminals that run in
+#   cortlandd. true: quitting leaves agents and commands running, to reopen at
+#   the next launch. false: quitting ends them.
+keep_running_on_quit = true
 """
 
         // Create directory if needed
@@ -963,6 +972,26 @@ nonisolated public struct SessionTitlesConfig: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
         ollamaModel = try container.decodeIfPresent(String.self, forKey: .ollamaModel) ?? ollamaModel
+    }
+}
+
+/// `[sessions]`: terminal sessions running in cortlandd.
+nonisolated public struct SessionsConfig: Codable, Equatable, Sendable {
+    /// Quitting leaves busy sessions running.
+    public var keepRunningOnQuit: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case keepRunningOnQuit = "keep_running_on_quit"
+    }
+
+    public init(keepRunningOnQuit: Bool = true) {
+        self.keepRunningOnQuit = keepRunningOnQuit
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        keepRunningOnQuit = try container.decodeIfPresent(Bool.self, forKey: .keepRunningOnQuit) ?? keepRunningOnQuit
     }
 }
 

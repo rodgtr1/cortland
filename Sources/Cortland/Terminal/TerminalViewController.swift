@@ -762,8 +762,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// The reopened session's program had ended before.
     private var sessionHadExited = false
     private var reopenedCommand = false
-    /// cortlandd's id for what runs here.
-    private var daemonSessionID: String?
+    /// Called instead of running something else here when the session can't be reopened.
+    var onReopenFailed: (() -> Void)?
+    /// cortlandd's id for what runs here, or may, if the connection was lost.
+    private(set) var daemonSessionID: String?
+    /// The pane's name when it started.
+    private let initialName: String?
     private var lastOutputAt = Date()
     /// Where OSC 52 copies go.
     static var clipboard = NSPasteboard.general
@@ -826,8 +830,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         initialDirectory: String? = nil,
         paneID: UUID = UUID(),
         command: [String]? = nil,
-        session: SavedSession? = nil
+        session: SavedSession? = nil,
+        name: String? = nil
     ) {
+        initialName = name
         sessionToReopen = DaemonPty.launcher == nil ? nil : session
         self.config = config
         self.initialDirectory = initialDirectory
@@ -1377,7 +1383,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                 execName: shellIdiom,
                 currentDirectory: startDirectory,
                 command: initialCommand,
-                sessionID: paneID.uuidString.lowercased()
+                sessionID: paneID.uuidString.lowercased(),
+                name: initialName
             ))
         } else {
             startProgram(PtyProgram(
@@ -1386,7 +1393,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                 environment: environment,
                 execName: shellIdiom,
                 currentDirectory: startDirectory,
-                sessionID: paneID.uuidString.lowercased()
+                sessionID: paneID.uuidString.lowercased(),
+                name: initialName
             ))
         }
 
@@ -1423,6 +1431,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                     let wasReopening = self?.sessionToReopen != nil
                     self?.unreachableSession = self?.sessionToReopen
                     self?.abandonReopening()
+                    if wasReopening, let onReopenFailed = self?.onReopenFailed { return onReopenFailed() }
                     view.pty = LocalPty(view: view)
                     view.pty.start(program, size: view.getWindowSize())
                     // What was typed for a program that isn't here must not run in a shell.
@@ -1468,6 +1477,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         pty.onUnavailable = { [weak self] reason in
             Log.info("cortlandd: \(reason); starting a shell", category: "terminal")
             self?.abandonReopening()
+            if let onReopenFailed = self?.onReopenFailed { return onReopenFailed() }
             self?.startProgram(program)
         }
         pty.attach(to: session.id)
@@ -2214,6 +2224,16 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         guard let pty else { return false }
         let group = pty.foregroundGroup
         return group > 0 && group != pty.pid
+    }
+
+    /// The pane's program runs in cortlandd.
+    var runsInDaemon: Bool {
+        pty is DaemonPty && isProcessRunning
+    }
+
+    /// Quitting can leave what runs here running: it isn't a shell at its prompt.
+    var canRunOnAfterQuit: Bool {
+        runsInDaemon && (startedWithCommand || hasForegroundProgram)
     }
 
     /// The name of the program holding the terminal's foreground, or nil when

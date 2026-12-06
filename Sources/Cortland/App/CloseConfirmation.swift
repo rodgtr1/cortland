@@ -18,16 +18,26 @@ struct CloseConfirmation: Equatable {
     /// proceed / Cancel pair.
     let offersSave: Bool
 
+    /// What runs on in cortlandd after quitting.
+    struct RunningOn: Equatable {
+        /// How many busy panes do.
+        let busyPaneCount: Int
+        /// Terminals that don't, because they run in the app.
+        let inAppPaneCount: Int
+    }
+
     /// Confirmation for ⌘Q or a window close, where everything every tab holds
-    /// goes away. Nil when there's nothing to lose.
-    static func quit(busyPaneCount: Int, modifiedFileNames: [String]) -> CloseConfirmation? {
+    /// goes away, but what `runningOn` counts. Nil when there's nothing to lose.
+    static func quit(busyPaneCount: Int, modifiedFileNames: [String], runningOn: RunningOn? = nil) -> CloseConfirmation? {
         guard busyPaneCount > 0 || !modifiedFileNames.isEmpty else { return nil }
 
         var sentences: [String] = []
         if !modifiedFileNames.isEmpty {
             sentences.append(unsavedSentence(modifiedFileNames))
         }
-        if busyPaneCount > 0 {
+        if busyPaneCount > 0, let runningOn {
+            sentences.append(agentsSentence(busyPaneCount, runningOn: runningOn))
+        } else if busyPaneCount > 0 {
             sentences.append("Quitting Cortland will end "
                 + (busyPaneCount == 1 ? "this session" : "these sessions")
                 + " and any running commands.")
@@ -97,6 +107,48 @@ struct CloseConfirmation: Equatable {
         )
     }
 
+    /// Confirmation for closing the window, and so quitting, when that leaves
+    /// sessions running. It shows when `close` would.
+    static func closeWindow(busyPaneCount: Int, modifiedFileNames: [String], runningOn: RunningOn) -> CloseConfirmation {
+        var sentences: [String] = []
+        if !modifiedFileNames.isEmpty { sentences.append(unsavedSentence(modifiedFileNames)) }
+        if busyPaneCount > 0 {
+            sentences.append(agentsSentence(busyPaneCount, runningOn: runningOn))
+        } else {
+            sentences.append("Running commands will keep running in the background"
+                + (runningOn.inAppPaneCount > 0 ? ", except in terminals that run in the app." : "."))
+        }
+        return CloseConfirmation(
+            messageText: "Close this window?",
+            informativeText: sentences.joined(separator: " "),
+            proceedButtonTitle: "Close",
+            offersSave: !modifiedFileNames.isEmpty
+        )
+    }
+
+    /// Confirmation for Stop All Sessions.
+    static func stopAllSessions(count: Int) -> CloseConfirmation {
+        CloseConfirmation(
+            messageText: count == 1 ? "Stop 1 session?" : "Stop all \(count) sessions?",
+            informativeText: "This ends every agent and command running in cortlandd, including any that no pane shows.",
+            proceedButtonTitle: count == 1 ? "Stop Session" : "Stop All Sessions",
+            offersSave: false
+        )
+    }
+
+    private static func agentsSentence(_ count: Int, runningOn: RunningOn) -> String {
+        let kept = runningOn.busyPaneCount
+        let ended = count - kept
+        if ended == 0 {
+            return (count == 1 ? "The agent" : "The agents") + " will keep running in the background."
+        }
+        if kept == 0 {
+            return "Quitting Cortland will end " + (count == 1 ? "this session." : "these sessions.")
+        }
+        return "\(kept) will keep running in the background. Quitting Cortland will end the other "
+            + (ended == 1 ? "one." : "\(ended).")
+    }
+
     private static func unsavedSentence(_ names: [String]) -> String {
         "Unsaved edits to \(list(names)) will be lost."
     }
@@ -110,5 +162,16 @@ struct CloseConfirmation: Equatable {
         default:
             return "\(names[0]), \(names[1]), and \(names.count - 2) more"
         }
+    }
+}
+
+extension CloseConfirmation.RunningOn {
+    /// Nil when quitting ends everything in `panes`.
+    init?(panes: [PaneModel], config: Config) {
+        let terminals = panes.compactMap(\.terminalViewController)
+        guard config.sessions?.keepRunningOnQuit ?? true, terminals.contains(where: \.runsInDaemon) else { return nil }
+        busyPaneCount = panes.filter { ($0.agentState == .working || $0.agentState == .ready)
+                && $0.terminalViewController?.canRunOnAfterQuit == true }.count
+        inAppPaneCount = terminals.filter { $0.isProcessRunning && !$0.runsInDaemon }.count
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import CortlandDaemonProtocol
 import CortlandTelemetryCore
 
 /// The slice of the window controller `TabController` needs to host tabs: the
@@ -74,13 +75,17 @@ final class TabController: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(terminalSessionStarted), name: .terminalSessionStarted, object: nil
         )
-        DaemonPty.sessionsToKeepOnQuit = { [weak self] in self?.saveSessionToQuit() ?? [] }
+        DaemonPty.quitPlan = { [weak self] in self?.prepareToQuit() ?? DaemonPty.QuitPlan(keepRunning: true) }
 
-        if config.behavior.restoreSession, let session = SessionStore.load(from: sessionFile) {
+        let restores = config.behavior.restoreSession
+        // Read now, as the first tab's session writes a new one.
+        let session = restores || DaemonPty.launcher != nil ? SessionStore.load(from: sessionFile) : nil
+        if restores, let session {
             restoreSession(session)
         } else {
             createNewTab()
         }
+        reopenLostSessions(saved: session?.tabs.flatMap(\.panes) ?? [])
     }
 
     @discardableResult
@@ -128,6 +133,7 @@ final class TabController: NSObject {
             let paneSplitController = PaneSplitController(config: config)
             paneSplitController.delegate = self
             tabSplitControllers[tab.id] = paneSplitController
+            _ = paneSplitController.view  // load it
             // Detached, so the pane focus at the end of the rebuild has no
             // window to take.
             paneSplitController.rebuildSplitView(for: tab)
@@ -331,14 +337,108 @@ final class TabController: NSObject {
         saveSession()
     }
 
-    /// Saves the session and returns the ids of the cortlandd sessions the next
-    /// launch reopens. Writes even an unchanged session: another copy of the app
+    /// Saves the session. Writes even an unchanged session: another copy of the app
     /// may have written its own since.
-    private func saveSessionToQuit() -> Set<String> {
+    private func prepareToQuit() -> DaemonPty.QuitPlan {
         lastSavedSession = nil
         saveSession()
-        guard config.behavior.restoreSession else { return [] }
-        return Set(tabs.flatMap(\.panes).compactMap { $0.terminalViewController?.savedSession?.id })
+        let lost = tabs.flatMap(\.panes).compactMap(\.terminalViewController).filter { !$0.isProcessRunning }
+        return DaemonPty.QuitPlan(keepRunning: config.sessions?.keepRunningOnQuit ?? true,
+                                  lost: Set(lost.compactMap(\.daemonSessionID)))
+    }
+
+    // MARK: - Sessions in cortlandd
+
+    /// The cortlandd sessions panes have, or will try for again.
+    private var claimedSessions: Set<String> {
+        Set(tabs.flatMap(\.panes).compactMap { $0.terminalViewController?.savedSession?.id })
+    }
+
+    /// Opens a tab for each session that no pane and no client has. `saved`
+    /// remembers more about some than cortlandd does.
+    func reopenLostSessions(saved: [SessionPaneState] = []) {
+        guard let launcher = DaemonPty.launcher else { return }
+        let claimedBefore = claimedSessions
+        DaemonConnection.ask(.list, at: launcher.socketPath) { [weak self] answer in
+            guard let self, case .sessionList(let list)? = answer else { return }
+            let claimed = claimedBefore.union(claimedSessions)
+            let lost = list.sessions.filter { !$0.attached && !claimed.contains($0.sessionId) }
+            // A tab over the limit would be closed, and its session ended.
+            let room = max(0, Limits.maxTabs - tabs.count)
+            if lost.count > room {
+                Log.error("\(lost.count - room) running sessions not reopened: too many tabs", category: "app")
+            }
+            // Each goes right after the active tab, so the last goes first.
+            for session in lost.prefix(room).reversed() {
+                reopen(session, saved: saved.first { $0.session?.id == session.sessionId })
+            }
+            if !lost.isEmpty { saveSession() }
+        }
+    }
+
+    private func reopen(_ session: SessionInfo, saved: SessionPaneState?) {
+        func text(_ key: String) -> String? {
+            guard case .string(let text)? = session.meta?[key], !text.isEmpty else { return nil }
+            return text
+        }
+        var isCommand = text("command") != nil
+        if case .array(let argv)? = session.meta?["argv"], !argv.isEmpty { isCommand = true }
+
+        // Its agent's hooks use the pane id it was started with.
+        let pane = PaneModel(id: UUID(uuidString: text("paneId") ?? session.sessionId))
+        pane.name = restoredPaneName(saved?.name ?? text("name"), among: [])
+        pane.createTerminalViewController(
+            config: config,
+            initialDirectory: Self.validatedRestoredDirectory(session.cwd),
+            session: SavedSession(id: session.sessionId, command: isCommand ? true : nil,
+                                  agentState: saved?.session?.agentState, hooks: saved?.session?.hooks)
+        )
+        // Something else has it now, or it's gone.
+        pane.terminalViewController?.onReopenFailed = { [weak self, weak pane] in
+            if let pane { self?.closePanes([pane]) }
+        }
+        let tab = TabModel(createInitialPane: false)
+        tab.panes = [pane]
+        tab.updateTitleFromActivePane()
+        installTab(tab, activate: false)
+    }
+
+    /// Ends every session in cortlandd and closes the panes that had them.
+    /// `confirm` is asked first, with how many there are; `report` is told why
+    /// nothing was stopped.
+    func stopAllSessions(confirm: @escaping (Int) -> Bool, report: @escaping (String) -> Void) {
+        guard let launcher = DaemonPty.launcher else { return }
+        DaemonConnection.ask(.list, at: launcher.socketPath) { [weak self] answer in
+            guard case .sessionList(let list)? = answer else {
+                return report("Cortland couldn't reach cortlandd, so nothing was stopped.")
+            }
+            guard !list.sessions.isEmpty else { return report("No sessions are running in cortlandd.") }
+            guard confirm(list.sessions.count), let self else { return }
+            let panes = tabs.flatMap(\.panes).filter { $0.paneType == .terminal }
+            DaemonConnection.ask(.killAll, at: launcher.socketPath) { [weak self] answer in
+                guard case .ack(let ack)? = answer, ack.ok else {
+                    return report("cortlandd didn't answer, so sessions may still be running.")
+                }
+                self?.closePanes(panes.filter { $0.terminalViewController?.daemonSessionID != nil })
+            }
+        }
+    }
+
+    /// Closes panes without asking. If that leaves no tab, opens one.
+    private func closePanes(_ panes: [PaneModel]) {
+        let shown = activeTab?.id
+        for tab in tabs {
+            let closing = tab.panes.filter(panes.contains)
+            if closing.count == tab.panes.count {
+                if tabs.count == 1 { createNewTab() }
+                guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { continue }
+                closeTab(index: index)
+            } else {
+                closing.forEach { tabSplitControllers[tab.id]?.closePane(id: $0.id) }
+            }
+        }
+        // Closing a pane in another tab shows that tab.
+        if let index = tabs.firstIndex(where: { $0.id == shown }) { switchToTab(index: index) }
     }
 
     func saveSession() {

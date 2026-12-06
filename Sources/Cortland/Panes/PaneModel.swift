@@ -140,7 +140,8 @@ class PaneModel: Identifiable, Hashable {
             initialDirectory: initialDirectory,
             paneID: id,
             command: command,
-            session: session
+            session: session,
+            name: name
         )
         terminalVC.delegate = self
         self.terminalViewController = terminalVC

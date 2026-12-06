@@ -9,13 +9,13 @@ import XCTest
 /// socket, and reopening them from a temporary session.json.
 @MainActor
 final class DaemonReattachTests: XCTestCase {
-    private var root: URL!
-    private var socketPath: String!
-    private var daemon: Process?
-    private var windows: [Window] = []
-    private var clipboard: NSPasteboard!
+    var root: URL!
+    var socketPath: String!
+    var daemon: Process?
+    var windows: [Window] = []
+    var clipboard: NSPasteboard!
 
-    private var sessionFile: URL { root.appendingPathComponent("session.json") }
+    var sessionFile: URL { root.appendingPathComponent("session.json") }
 
     override func setUp() async throws {
         root = URL(fileURLWithPath: "/private/tmp/cortland-re-\(UUID().uuidString.prefix(8))")
@@ -31,7 +31,7 @@ final class DaemonReattachTests: XCTestCase {
         for window in windows { window.tabs.tabs.flatMap(\.panes).forEach { $0.shutdown() } }
         windows = []
         DaemonPty.launcher = nil
-        DaemonPty.sessionsToKeepOnQuit = { [] }
+        DaemonPty.quitPlan = { DaemonPty.QuitPlan() }
         TerminalViewController.clipboard = .general
         clipboard.releaseGlobally()
         if let daemon, daemon.isRunning {
@@ -44,7 +44,7 @@ final class DaemonReattachTests: XCTestCase {
 
     // MARK: - Helpers
 
-    @MainActor private final class Host: TabHost {
+    @MainActor final class Host: TabHost {
         let tabContentView = NSView()
         var tabConfig = Config()
         func reloadTabBar() {}
@@ -55,11 +55,12 @@ final class DaemonReattachTests: XCTestCase {
     }
 
     /// One run of the app.
-    @MainActor private final class Window {
+    @MainActor final class Window {
         let host = Host()
         let tabs: TabController
 
-        init(file: URL) {
+        init(file: URL, config: Config) {
+            host.tabConfig = config
             tabs = TabController(host: host, sessionFile: file)
             tabs.restoreOrCreateInitialTab()
         }
@@ -72,19 +73,19 @@ final class DaemonReattachTests: XCTestCase {
         }
     }
 
-    private func launch(laidOut: Bool = true) -> Window {
-        let window = Window(file: sessionFile)
+    func launch(laidOut: Bool = true, config: Config = Config()) -> Window {
+        let window = Window(file: sessionFile, config: config)
         windows.append(window)
         if laidOut { window.layOut() }
         return window
     }
 
-    private func postQuit() {
+    func postQuit() {
         NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp)
     }
 
     /// The window goes, as when the process ends: nothing in it is told.
-    private func drop(_ window: inout Window?, line: UInt = #line) {
+    func drop(_ window: inout Window?, line: UInt = #line) {
         weak let tabs = window?.tabs
         autoreleasepool {
             windows.removeAll { $0 === window }
@@ -93,7 +94,7 @@ final class DaemonReattachTests: XCTestCase {
         waitUntil("the old window is gone", line: line) { tabs == nil }
     }
 
-    private func useSocket(_ path: String) {
+    func useSocket(_ path: String) {
         DaemonPty.launcher = DaemonLauncher(
             socketPath: path,
             binaryPath: Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("cortlandd").path,
@@ -101,7 +102,7 @@ final class DaemonReattachTests: XCTestCase {
         )
     }
 
-    private func startDaemon(_ arguments: [String] = []) throws {
+    func startDaemon(_ arguments: [String] = []) throws {
         let process = Process()
         let launcher = try XCTUnwrap(DaemonPty.launcher)
         process.executableURL = URL(fileURLWithPath: launcher.binaryPath)
@@ -114,42 +115,42 @@ final class DaemonReattachTests: XCTestCase {
         waitUntil("the daemon listens") { (try? DaemonSocket.connect(self.socketPath)).map { Darwin.close($0) } != nil }
     }
 
-    private func waitUntil(_ what: String, timeout: TimeInterval = 20, line: UInt = #line, _ condition: () -> Bool) {
+    func waitUntil(_ what: String, timeout: TimeInterval = 20, line: UInt = #line, _ condition: () -> Bool) {
         let deadline = Date() + timeout
         while !condition(), Date() < deadline { RunLoop.main.run(until: Date() + 0.02) }
         XCTAssertTrue(condition(), what, line: line)
     }
 
     /// Lets what should have no effect have it.
-    private func pause(_ seconds: TimeInterval = 0.4) {
+    func pause(_ seconds: TimeInterval = 0.4) {
         RunLoop.main.run(until: Date() + seconds)
     }
 
-    private func isGone(_ pid: pid_t) -> Bool { kill(pid, 0) != 0 && errno == ESRCH }
+    func isGone(_ pid: pid_t) -> Bool { kill(pid, 0) != 0 && errno == ESRCH }
 
-    private func client() throws -> DaemonTestClient {
+    func client() throws -> DaemonTestClient {
         let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
         try client.hello()
         return client
     }
 
-    private func sessions() throws -> [SessionInfo] {
+    func sessions() throws -> [SessionInfo] {
         let client = try client()
         defer { client.close() }
         try client.send(.list)
         return try client.next { if case .sessionList(let list) = $0 { return list.sessions } else { return nil } }
     }
 
-    private func session(_ id: String) -> SessionInfo? { try? sessions().first { $0.sessionId == id } }
+    func session(_ id: String) -> SessionInfo? { try? sessions().first { $0.sessionId == id } }
 
-    private func waitUntilNoSessions(line: UInt = #line) {
+    func waitUntilNoSessions(line: UInt = #line) {
         waitUntil("the daemon has no sessions", line: line) { (try? self.sessions().isEmpty) == true }
     }
 
     /// Starts a session running `script`, as an earlier run of the app would have
     /// left it. `until` is output to wait for.
     @discardableResult
-    private func spawn(_ id: String, _ script: String, until: String? = nil, keep: Bool = false) throws -> DaemonTestClient {
+    func spawn(_ id: String, _ script: String, until: String? = nil, keep: Bool = false) throws -> DaemonTestClient {
         let client = try client()
         try client.send(.spawn(SpawnRequest(sessionId: id, program: "/bin/sh", args: ["-c", script], cwd: root.path,
                                             env: ["PATH=/usr/bin:/bin"], replaceEnv: true, cols: 100, rows: 30)))
@@ -163,48 +164,48 @@ final class DaemonReattachTests: XCTestCase {
     }
 
     /// Writes session.json with a tab for each session.
-    private func save(_ saved: [SavedSession], active: Int = 0) {
+    func save(_ saved: [SavedSession], active: Int = 0) {
         SessionStore.save(SessionState(tabs: saved.map {
             SessionTabState(panes: [SessionPaneState(type: "terminal", cwd: root.path, url: nil, session: $0)],
                             activePaneIndex: 0, customTitle: nil)
         }, activeTabIndex: active), to: sessionFile)
     }
 
-    private func savedPanes() -> [SessionPaneState] {
+    func savedPanes() -> [SessionPaneState] {
         SessionStore.load(from: sessionFile)?.tabs.flatMap(\.panes) ?? []
     }
 
-    private func terminal(_ pane: PaneModel) throws -> TerminalViewController { try XCTUnwrap(pane.terminalViewController) }
+    func terminal(_ pane: PaneModel) throws -> TerminalViewController { try XCTUnwrap(pane.terminalViewController) }
 
-    private func view(_ pane: PaneModel) throws -> LocalProcessTerminalView {
+    func view(_ pane: PaneModel) throws -> LocalProcessTerminalView {
         try XCTUnwrap(terminal(pane).view.subviews.compactMap { $0 as? LocalProcessTerminalView }.first)
     }
 
     /// What pane_read returns.
-    private func text(_ pane: PaneModel) -> String {
+    func text(_ pane: PaneModel) -> String {
         guard let terminal = pane.terminalViewController else { return "" }
         return TerminalText.recentRead(terminal.recentReadSnapshot(since: nil), since: nil, lineLimit: nil).text
     }
 
-    private func waitForText(_ wanted: String, in pane: PaneModel, line: UInt = #line) {
+    func waitForText(_ wanted: String, in pane: PaneModel, line: UInt = #line) {
         waitUntil("\(wanted) appears", line: line) { self.text(pane).contains(wanted) }
         if !text(pane).contains(wanted) { XCTFail("the pane shows: \(text(pane).suffix(500).debugDescription)", line: line) }
     }
 
-    private func waitForReplay(_ pane: PaneModel, line: UInt = #line) {
+    func waitForReplay(_ pane: PaneModel, line: UInt = #line) {
         waitUntil("the replay ends", line: line) { pane.terminalViewController?.isReplaying == false }
     }
 
-    private func read(_ name: String) -> String {
+    func read(_ name: String) -> String {
         (try? Data(contentsOf: root.appendingPathComponent(name))).map { String(decoding: $0, as: UTF8.self) } ?? ""
     }
 
     // MARK: - Quitting and crashing
 
-    private static let echo = "echo run-''ning; i=0; while read l; do echo got=$l; i=$((i+1)); done"
+    static let echo = "echo run-''ning; i=0; while read l; do echo got=$l; i=$((i+1)); done"
 
     /// Opens a window with a command pane, beside the first run's login shell.
-    private func openCommandPane(_ script: String) throws -> (Window, PaneModel) {
+    func openCommandPane(_ script: String) throws -> (Window, PaneModel) {
         let window = launch()
         XCTAssertTrue(window.tabs.createNewTab(workingDirectory: root.path, command: ["/bin/sh", "-c", script]))
         window.layOut()
@@ -220,6 +221,9 @@ final class DaemonReattachTests: XCTestCase {
         (window, pane) = try openCommandPane(
             "echo run-''ning; while [ ! -e go ]; do sleep 0.05; done; echo out-while-''away; touch went; while read l; do echo got=$l=; done")
         waitForText("run-ning", in: try XCTUnwrap(pane))
+        // An idle shell would end.
+        window?.panes[0].terminalViewController?.send(text: "/bin/sleep 1000\n")
+        waitUntil("the shell is busy") { (try? self.sessions().first?.foregroundName) == "sleep" }
         let ids = try XCTUnwrap(window).panes.map(\.id)
         let pids = try XCTUnwrap(window).panes.map { $0.terminalViewController?.shellProcessID }
         let names = try XCTUnwrap(window).panes.map { $0.terminalViewController?.savedSession?.id }
@@ -281,28 +285,23 @@ final class DaemonReattachTests: XCTestCase {
         waitForText("got=back", in: again.panes[1])
     }
 
-    func testWithoutRestoreSessionQuittingEndsThem() throws {
+    func testASessionStillStartingAtQuit() throws {
         try startDaemon()
-        try spawn("s", Self.echo, until: "run-ning")
-        save([SavedSession(id: "s")])
-        let window = launch()
-        waitForText("run-ning", in: window.panes[0])
-        let pid = try terminal(window.panes[0]).shellProcessID
-        window.host.tabConfig.behavior.restoreSession = false
-        postQuit()
-        XCTAssertEqual(try sessions(), [])
-        waitUntil("it ends") { self.isGone(pid) }
-    }
-
-    func testASessionStillStartingAtQuitEnds() throws {
-        try startDaemon()
-        let relay = try DaemonRelay(at: root.appendingPathComponent("r.sock").path, to: socketPath)
-        defer { relay.stop() }
-        useSocket(relay.path)
-        _ = launch()
-        waitUntil("the session starts") { (try? self.sessions().count) == 1 }
-        postQuit()  // Spawned is being held, so its id was never saved
-        waitUntilNoSessions()
+        var kept = ""
+        for keep in [true, false] {
+            let relay = try DaemonRelay(at: root.appendingPathComponent("r\(keep).sock").path, to: socketPath)
+            defer { relay.stop() }
+            useSocket(relay.path)
+            var config = Config()
+            config.sessions?.keepRunningOnQuit = keep
+            _ = launch(config: config)
+            waitUntil("the session starts") { (try? self.sessions().count) == (keep ? 1 : 2) }
+            if keep { kept = try sessions()[0].sessionId }
+            postQuit()  // Spawned is being held, so its id was never saved
+            relay.release()
+            pause()
+            XCTAssertEqual(try sessions().map(\.sessionId), [kept])
+        }
     }
 
     // MARK: - Closing
@@ -369,7 +368,7 @@ final class DaemonReattachTests: XCTestCase {
     }
 
     /// What a client sent, seen by a stand-in for cortlandd.
-    private final class Frames: @unchecked Sendable {
+    final class Frames: @unchecked Sendable {
         private let lock = NSLock()
         private var all: [DaemonMessage] = []
         private var ended = false
@@ -382,7 +381,7 @@ final class DaemonReattachTests: XCTestCase {
 
     /// Reopens session "s" from a stand-in that answers each frame with `answer`,
     /// nil to close.
-    private func reopen(answer: @escaping @Sendable (DaemonMessage) -> [DaemonMessage]?) throws -> (PaneModel, Frames) {
+    func reopen(answer: @escaping @Sendable (DaemonMessage) -> [DaemonMessage]?) throws -> (PaneModel, Frames) {
         let frames = Frames()
         let listener = try TestListener(root.appendingPathComponent("f\(windows.count).sock").path) { fd in
             let client = DaemonTestClient(fd: fd)
@@ -402,12 +401,12 @@ final class DaemonReattachTests: XCTestCase {
         return (launch().panes[0], frames)
     }
 
-    nonisolated private static let hello = DaemonMessage.helloAck(HelloAck(serverVersion: 2, ok: true))
-    nonisolated private static let list = DaemonMessage.sessionList(SessionList(sessions: [
+    nonisolated static let hello = DaemonMessage.helloAck(HelloAck(serverVersion: 2, ok: true))
+    nonisolated static let list = DaemonMessage.sessionList(SessionList(sessions: [
         SessionInfo(sessionId: "s", pid: 99_999, attached: false, exited: false, exitCode: -1, replayBytes: 0),
     ]))
 
-    private func assertRunsInTheApp(_ pane: PaneModel, _ frames: Frames, line: UInt = #line) throws {
+    func assertRunsInTheApp(_ pane: PaneModel, _ frames: Frames, line: UInt = #line) throws {
         waitUntil("it runs in the app", line: line) { (try? self.view(pane).process.running) == true }
         waitUntil("the connection closes", line: line) { frames.hasEnded }
         XCTAssertFalse(frames.killed, line: line)
@@ -572,7 +571,7 @@ final class DaemonReattachTests: XCTestCase {
     // MARK: - No side effects
 
     /// What output could set off.
-    @MainActor private final class Alerts {
+    @MainActor final class Alerts {
         var states = 0
         var commands = 0
         var count: Int { states + commands }
@@ -593,9 +592,9 @@ final class DaemonReattachTests: XCTestCase {
         deinit { tokens.forEach { NotificationCenter.default.removeObserver($0) } }
     }
 
-    private static let filler = String(repeating: "filler filler filler filler filler filler filler filler\r\n", count: 30_000)
+    static let filler = String(repeating: "filler filler filler filler filler filler filler filler\r\n", count: 30_000)
 
-    private func payload() -> String {
+    func payload() -> String {
         let copied = Data("stolen".utf8).base64EncodedString()
         return "\u{1B}[6n\u{1B}[c\u{1B}]10;?\u{1B}\\"                 // queries
             + "\u{07}\u{1B}]52;c;\(copied)\u{07}"                       // bell, clipboard
@@ -606,19 +605,19 @@ final class DaemonReattachTests: XCTestCase {
             + "\u{1B}]666;vte.ext.cortland.agent=busy\u{1B}\\"
     }
 
-    private func serverBanners(_ pane: PaneModel) throws -> Int {
+    func serverBanners(_ pane: PaneModel) throws -> Int {
         func buttons(_ view: NSView) -> [NSButton] { view.subviews.flatMap { ($0 as? NSButton).map { [$0] } ?? buttons($0) } }
         return try buttons(terminal(pane).view).filter { $0.title.hasPrefix("Open ") }.count
     }
 
     /// Programs that print the payload, and record what reaches their input.
-    private func payloadScript(_ input: String, waitFor go: String? = nil) -> String {
+    func payloadScript(_ input: String, waitFor go: String? = nil) -> String {
         "stty raw -echo; cat < /dev/tty > \(input) & "
             + (go.map { "while [ ! -e \($0) ]; do sleep 0.02; done; " } ?? "")
             + "cat payload; echo pay-''load-end; while :; do sleep 1; done"
     }
 
-    private func countBells(_ pane: PaneModel, _ count: @escaping () -> Void) throws {
+    func countBells(_ pane: PaneModel, _ count: @escaping () -> Void) throws {
         try XCTUnwrap(view(pane).terminalDelegate as? TerminalLinkDelegateProxy).onBell = count
     }
 

@@ -390,7 +390,8 @@ class MainWindowController: NSWindowController {
         let editors = modifiedEditors(in: tabs.flatMap(\.panes))
         guard let confirmation = CloseConfirmation.quit(
             busyPaneCount: busyAgentPaneCount,
-            modifiedFileNames: editors.map(\.fileName)
+            modifiedFileNames: editors.map(\.fileName),
+            runningOn: CloseConfirmation.RunningOn(panes: tabs.flatMap(\.panes), config: config)
         ) else { return true }
 
         return runConfirmation(confirmation, dirtyEditors: editors)
@@ -414,13 +415,19 @@ class MainWindowController: NSWindowController {
 
     private func confirmClose(target: String, panes: [PaneModel], confirmSessionClose: Bool) -> Bool {
         let editors = modifiedEditors(in: panes)
-        guard let confirmation = CloseConfirmation.close(
+        guard var confirmation = CloseConfirmation.close(
             target: target,
             terminalPaneCount: panes.filter { $0.paneType == .terminal }.count,
             busyPaneCount: panes.filter { $0.agentState == .working || $0.agentState == .ready }.count,
             modifiedFileNames: editors.map(\.fileName),
             confirmSessionClose: confirmSessionClose
         ) else { return true }
+
+        // Closing the window quits.
+        if target == "window", let runningOn = CloseConfirmation.RunningOn(panes: panes, config: config) {
+            confirmation = .closeWindow(busyPaneCount: busyAgentPaneCount, modifiedFileNames: editors.map(\.fileName),
+                                        runningOn: runningOn)
+        }
 
         return runConfirmation(confirmation, dirtyEditors: editors)
     }
@@ -2233,6 +2240,17 @@ extension MainWindowController: PaletteCommandHost {
     func continueActiveTabInFreshSession() {
         guard let tab = tabs[safe: activeTabIndex] else { return }
         sessionHandoffCoordinator.continueInFreshSession(tab: tab)
+    }
+
+    func stopAllSessions() {
+        tabController.stopAllSessions(
+            confirm: { [weak self] in self?.runConfirmation(.stopAllSessions(count: $0), dirtyEditors: []) ?? false },
+            report: { message in
+                let alert = NSAlert()
+                alert.messageText = message
+                alert.runModal()
+            }
+        )
     }
 
     func renameActivePane() {
