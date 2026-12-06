@@ -680,13 +680,39 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         terminalView?.process?.shellPid ?? 0
     }
 
-    /// Kills the pane's shell (SIGTERM) and closes its PTY. SwiftTerm never
+    /// Ends the pane's shell and what runs in it. SwiftTerm never
     /// does this on dealloc — `LocalProcess`'s pending DispatchIO read keeps
     /// itself, the master fd, and the child alive — so every pane/tab close
     /// path must call this or the shell (and anything it runs, like a dev
     /// server holding a port) survives invisibly until app quit.
+    ///
+    /// SwiftTerm's own `terminate` isn't enough: it sends only SIGTERM, which an
+    /// interactive shell ignores, its pending read keeps the PTY open, so nothing
+    /// is hung up, and it stops watching for the exit, so nothing reaps the shell.
     func terminateProcess() {
-        terminalView?.process?.terminate()
+        guard let process = terminalView?.process else { return }
+        guard process.running, process.shellPid > 0 else {
+            process.terminate()
+            return
+        }
+        let shell = process.shellPid
+        let foreground = tcgetpgrp(process.childfd)
+        process.terminate()
+
+        let reaper = DispatchSource.makeProcessSource(identifier: shell, eventMask: .exit, queue: .global(qos: .utility))
+        reaper.setEventHandler { @Sendable in  // not on the main actor
+            var status: Int32 = 0
+            waitpid(shell, &status, 0)
+            reaper.cancel()
+        }
+        reaper.resume()
+
+        // What a closed terminal does. A shell passes it on to its background
+        // jobs, and a stopped program needs SIGCONT to act on it.
+        for group in Set([shell, foreground]) where group > 0 {
+            kill(-group, SIGHUP)
+            kill(-group, SIGCONT)
+        }
     }
     private var initialDirectory: String?
     private let paneID: UUID
