@@ -134,8 +134,7 @@ extension AutomationCoordinator {
             desk.outbox[paneID] = nil
             return
         }
-        let recentKey = terminal.lastKeyAt.map { Date().timeIntervalSince($0) < 1.5 } ?? false
-        let typing = recentKey || terminal.hasUnsentInput
+        let typing = terminal.isBeingTypedIn
         if terminal.hasUnsentInput {
             terminal.setNotice(WorkerDesk.heldNotice)
         } else if terminal.noticeText == WorkerDesk.heldNotice {
@@ -309,6 +308,8 @@ extension AutomationCoordinator {
         if let sender, desk.parentOf[sender] == paneID { workerEvent(sender, type: "message") }
         var result = IPCResult()
         result.from = label
+        // Waiting on the person, not just on the previous message's cooldown.
+        if desk.outbox[paneID] != nil, pane(paneID)?.terminalViewController?.isBeingTypedIn == true { result.held = true }
         completion(IPCResponse(result: result))
     }
 

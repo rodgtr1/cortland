@@ -322,6 +322,94 @@ enum TerminalScrollback {
     }
 }
 
+/// What the person has typed into a pane's prompt and not yet sent or cleared,
+/// judged from the bytes their keys produce.
+nonisolated struct TypedInput {
+    /// How many characters are there, or nil when there may be some but the keys
+    /// don't say how many (a paste, a completion, an edit away from the end).
+    private var characters: Int? = 0
+
+    var isEmpty: Bool { characters == 0 }
+
+    mutating func clear() { characters = 0 }
+
+    mutating func handle(_ bytes: ArraySlice<UInt8>) {
+        guard let first = bytes.first else { return }
+        if first == 0x1B, bytes.count > 1 {
+            if let key = Self.kittyKey(bytes) {
+                handle(key)
+            } else if bytes.starts(with: Array("\u{1B}[200~".utf8)) {
+                characters = nil
+            } else {
+                edit()
+            }
+        } else if bytes.count == 1, first < 0x20 {
+            handleControl(first)
+        } else if bytes.count == 1, first == 0x7F {
+            backspace()
+        } else if String(decoding: bytes, as: UTF8.self).unicodeScalars.count == 1 {
+            type()
+        } else {
+            characters = nil
+        }
+    }
+
+    private mutating func type() { characters = characters.map { $0 + 1 } }
+
+    private mutating func backspace() { characters = characters.map { max(0, $0 - 1) } }
+
+    /// A key that adds no text, but may move the cursor or delete: later
+    /// backspaces can't be counted on, unless there is nothing there.
+    private mutating func edit() {
+        if !isEmpty { characters = nil }
+    }
+
+    private mutating func handleControl(_ byte: UInt8) {
+        switch byte {
+        case 0x0D, 0x0A, 0x03, 0x15, 0x1B: clear()      // Enter, Ctrl+C, Ctrl+U, Esc
+        case 0x08: backspace()
+        case 0x09, 0x16, 0x19, 0x1F: characters = nil   // Tab, Ctrl+V, Ctrl+Y, Ctrl+_: may insert text
+        default: edit()
+        }
+    }
+
+    /// A key in the Kitty keyboard protocol, which Claude Code turns on: Esc,
+    /// Ctrl+C, and Ctrl+U arrive this way there, as `CSI code;modifiers u`.
+    private struct KittyKey {
+        let code: UInt32
+        /// Shift 1, Alt 2, Ctrl 4, and up; without the lock keys' bits.
+        let modifiers: Int
+        let isRelease: Bool
+    }
+
+    private static func kittyKey(_ bytes: ArraySlice<UInt8>) -> KittyKey? {
+        guard bytes.starts(with: [0x1B, 0x5B]), bytes.last == UInt8(ascii: "u") else { return nil }
+        let fields = String(decoding: bytes.dropFirst(2).dropLast(), as: UTF8.self)
+            .split(separator: ";", omittingEmptySubsequences: false)
+            .map { $0.split(separator: ":", omittingEmptySubsequences: false) }
+        guard let code = fields.first?.first.flatMap({ UInt32($0) }) else { return nil }
+        let modifierField = fields.count > 1 ? fields[1] : []
+        let modifiers = modifierField.first.flatMap { Int($0) } ?? 1
+        return KittyKey(code: code, modifiers: (modifiers - 1) & 0x3F,
+                        isRelease: modifierField.count > 1 && modifierField[1] == "3")
+    }
+
+    private mutating func handle(_ key: KittyKey) {
+        if key.isRelease { return }
+        let plain = key.modifiers == 0, plainOrShift = key.modifiers & ~1 == 0
+        switch key.code {
+        case 13 where plain, 57414 where plain, 27 where plain: clear()  // Enter, keypad Enter, Esc
+        case 9 where plain: characters = nil
+        case 127 where plainOrShift: backspace()
+        case 0x61...0x7A where key.modifiers == 4: handleControl(UInt8(key.code) & 0x1F)
+        // Printable: not a control code, or the private-use range the
+        // protocol numbers its functional keys in.
+        case 0x20... where plainOrShift && key.code != 127 && !(0xE000...0xF8FF).contains(key.code): type()
+        default: edit()
+        }
+    }
+}
+
 private final class AgentAwareTerminalView: LocalProcessTerminalView {
     var onOutput: ((String) -> Void)?
     /// Carries the keystroke's bytes so the agent-state detector can tell a
@@ -414,6 +502,16 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
         return bytes.count
     }
 
+    /// Up while the emulator itself sends something: the answer to a program's
+    /// query, a focus or mouse report. Keys and pastes don't come through here.
+    private var isEmulatorSending = false
+
+    override func send(source: Terminal, data: ArraySlice<UInt8>) {
+        isEmulatorSending = true
+        defer { isEmulatorSending = false }
+        super.send(source: source, data: data)
+    }
+
     override func send(source: TerminalView, data: ArraySlice<UInt8>) {
         // Track button state from the press/release reports we forward, so we
         // can tell a hover from a drag below.
@@ -464,10 +562,11 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
             return
         }
         // Focus and mouse reports are emitted by the emulator itself when the
-        // view is focused, clicked, or hovered — the user didn't type them, so
+        // view is focused, clicked, or hovered, and so are its answers to a
+        // program's queries: the user didn't type them, so
         // they must not count as "the user is working" (that flipped a finished
         // agent back to Working whenever its tab was activated).
-        if !MouseReportClassifier.isTerminalGeneratedReport(data) {
+        if !isEmulatorSending, !MouseReportClassifier.isTerminalGeneratedReport(data) {
             onInput?(data)
         }
         super.send(source: source, data: data)
@@ -1796,9 +1895,13 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         agentStateDetector.handleUserInput(bytes: bytes)
         // Text Cortland typed itself (send(text:), send(key:)) isn't the
         // person typing.
-        if programmatic { return }
+        if programmatic {
+            // But its Enter sends what they typed, and its Ctrl+C clears it.
+            if bytes.count == 1, let key = bytes.first, key == 0x0D || key == 0x03 { typedInput.clear() }
+            return
+        }
         lastKeyAt = Date()
-        hasUnsentInput = Self.leavesUnsentInput(after: bytes, before: hasUnsentInput)
+        typedInput.handle(bytes)
     }
 
     // MARK: - Messages from other panes
@@ -1819,25 +1922,15 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     private(set) var lastKeyAt: Date?
 
     /// The person typed or pasted something here and hasn't sent it (Enter),
-    /// or cleared it (Ctrl+C, Ctrl+U, Esc). A message from another pane waits
+    /// or cleared it (Ctrl+C, Ctrl+U, Esc, or deleting it). A message from another pane waits
     /// meanwhile, or it would be glued onto their text and sent with it.
-    private(set) var hasUnsentInput = false
+    var hasUnsentInput: Bool { !typedInput.isEmpty }
 
-    /// Whether the person still has unsent input after typing `bytes`.
-    static func leavesUnsentInput(after bytes: ArraySlice<UInt8>, before: Bool) -> Bool {
-        guard let first = bytes.first else { return before }
-        if bytes.count == 1 {
-            switch first {
-            case 0x0D, 0x0A, 0x03, 0x15, 0x1B: return false  // Enter, Ctrl+C, Ctrl+U, Esc
-            default: return true
-            }
-        }
-        // A bracketed paste is input; any other escape sequence (an arrow, a
-        // function key, a modified Enter like Shift+Enter) leaves it as it was.
-        if first == 0x1B {
-            return Array(bytes.prefix(6)) == Array("\u{1B}[200~".utf8) ? true : before
-        }
-        return true
+    private var typedInput = TypedInput()
+
+    /// The person is typing here: a key in the last moment, or unsent input.
+    var isBeingTypedIn: Bool {
+        hasUnsentInput || lastKeyAt.map { Date().timeIntervalSince($0) < 1.5 } ?? false
     }
 
     /// The pane's program is still running (a worker's command, or the shell).

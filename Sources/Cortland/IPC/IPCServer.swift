@@ -187,6 +187,9 @@ nonisolated struct IPCResult: Codable, Sendable {
     var events: [IPCWorkerEvent]? = nil
     /// `pane_message`: how the sender was named in the envelope.
     var from: String? = nil
+    /// `pane_message`: true when the message waits because the person is
+    /// typing in that pane. Absent otherwise.
+    var held: Bool? = nil
     /// The `task_*` replies (Linux protocol §13.3).
     var task: String? = nil
     var file: String? = nil

@@ -105,7 +105,10 @@ final class WorkerDeskTests: XCTestCase {
 
     func testUnsentInputIsClearedOnlyBySendingOrClearing() {
         func after(_ s: String, _ before: Bool) -> Bool {
-            TerminalViewController.leavesUnsentInput(after: Array(s.utf8)[...], before: before)
+            var typed = TypedInput()
+            if before { typed.handle(Array("b".utf8)[...]) }
+            typed.handle(Array(s.utf8)[...])
+            return !typed.isEmpty
         }
         XCTAssertTrue(after("a", false))
         XCTAssertFalse(after("\r", true))
@@ -115,6 +118,27 @@ final class WorkerDeskTests: XCTestCase {
         XCTAssertTrue(after("\u{1B}[A", true), "an arrow leaves it as it was")
         XCTAssertFalse(after("\u{1B}[A", false))
         XCTAssertTrue(after("\u{1B}[200~pasted\u{1B}[201~", false), "a paste is input")
+        // The Kitty keyboard protocol.
+        XCTAssertFalse(after("\u{1B}[27u", true))
+        XCTAssertFalse(after("\u{1B}[99;5u", true))
+        XCTAssertFalse(after("\u{1B}[117;5u", true))
+        XCTAssertFalse(after("\u{1B}[13;65u", true), "Enter with Caps Lock on")
+        XCTAssertTrue(after("\u{1B}[13;2u", true), "Shift+Enter is a new line")
+        XCTAssertTrue(after("\u{1B}[27;1:3u", true), "a release does nothing")
+        XCTAssertFalse(after("\u{1B}[111;5u", false), "Ctrl+O types nothing")
+        XCTAssertFalse(after("\u{0F}", false), "nor does it without the protocol")
+        XCTAssertFalse(after("\u{1B}[57441;2u", false), "nor does a functional key")
+        XCTAssertTrue(after("\u{1B}[97u", false))
+        // What Tab completes isn't known, so deleting one character isn't enough.
+        XCTAssertTrue(after("\t", false))
+    }
+
+    func testBackspacesDontClearWhatTheyCantBeCountedAgainst() {
+        for edit in ["\u{1B}[D", "\u{01}", "\t", "pasted text", "\u{1B}[200~"] {
+            var typed = TypedInput()
+            for key in ["a", "b", edit, "\u{7F}", "\u{7F}", "\u{7F}"] { typed.handle(Array(key.utf8)[...]) }
+            XCTAssertFalse(typed.isEmpty, edit.debugDescription)
+        }
     }
 
     // MARK: - Parsing
@@ -429,10 +453,10 @@ final class WorkerDeskTests: XCTestCase {
         XCTAssertNil(pane.sessionTitle)
     }
 
-    private func runningCat() throws -> TerminalViewController {
+    private func runningCat(_ command: [String] = ["/bin/cat"]) throws -> TerminalViewController {
         let pane = PaneModel()
         tab.addPane(pane)
-        pane.createTerminalViewController(config: Config(), command: ["/bin/cat"])
+        pane.createTerminalViewController(config: Config(), command: command)
         let terminal = try XCTUnwrap(pane.terminalViewController)
         let started = expectation(description: "cat runs")
         func poll() {
@@ -448,6 +472,140 @@ final class WorkerDeskTests: XCTestCase {
         let drained = expectation(description: "main queue drained")
         DispatchQueue.main.async { drained.fulfill() }
         wait(for: [drained], timeout: 1)
+    }
+
+    // MARK: - Messages held for what the person typed
+
+    private func terminalView(of terminal: TerminalViewController) throws -> LocalProcessTerminalView {
+        try XCTUnwrap(terminal.view.subviews.compactMap { $0 as? LocalProcessTerminalView }.first)
+    }
+
+    private func waitUntil(_ what: String, timeout: TimeInterval = 5, _ condition: () -> Bool) {
+        let deadline = Date() + timeout
+        while !condition(), Date() < deadline { RunLoop.main.run(until: Date() + 0.02) }
+        XCTAssertTrue(condition(), what)
+    }
+
+    /// A pane with the keyboard mode Claude Code turns on (seen from 2.1.337):
+    /// Kitty flags 1 (disambiguate) and 4 (report alternates).
+    private func runningKittyCat() throws -> (TerminalViewController, LocalProcessTerminalView) {
+        let terminal = try runningCat(["/bin/sh", "-c", #"stty raw -echo; printf '\033[>5u'; exec cat"#])
+        let view = try terminalView(of: terminal)
+        waitUntil("the keyboard mode is on") { view.getTerminal().keyboardEnhancementFlags.rawValue == 5 }
+        return (terminal, view)
+    }
+
+    /// A real key press, encoded by SwiftTerm for the mode the pane is in.
+    private func press(_ view: LocalProcessTerminalView, _ characters: String, plain: String? = nil, code: UInt16,
+                       _ flags: NSEvent.ModifierFlags = []) throws {
+        view.keyDown(with: try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+            characters: characters, charactersIgnoringModifiers: plain ?? characters, isARepeat: false, keyCode: code
+        )))
+        drainMain()
+    }
+
+    private func type(_ view: LocalProcessTerminalView, _ text: String) {
+        view.send(source: view, data: Array(text.utf8)[...])
+        drainMain()
+    }
+
+    func testEveryKeyTheHeldNoticeNamesClearsInClaudesKeyboardMode() throws {
+        let (terminal, view) = try runningKittyCat()
+        defer { terminal.terminateProcess() }
+        let keys: [(String, () throws -> Void)] = [
+            ("Enter", { try self.press(view, "\r", code: 36) }),
+            ("Enter with Caps Lock on", { try self.press(view, "\r", code: 36, .capsLock) }),
+            ("Esc", { try self.press(view, "\u{1B}", code: 53) }),
+            ("Ctrl+C", { try self.press(view, "\u{03}", plain: "c", code: 8, .control) }),
+            ("Ctrl+U", { try self.press(view, "\u{15}", plain: "u", code: 32, .control) }),
+        ]
+        for (name, pressKey) in keys {
+            type(view, "x")
+            XCTAssertTrue(terminal.hasUnsentInput, name)
+            try pressKey()
+            XCTAssertFalse(terminal.hasUnsentInput, name)
+        }
+    }
+
+    func testAMessageArrivesOnceThePersonPressesEscInClaudesKeyboardMode() throws {
+        let (terminal, view) = try runningKittyCat()
+        defer { terminal.terminateProcess() }
+        let pane = try XCTUnwrap(tab.panes.first { $0.terminalViewController === terminal })
+        type(view, "x")
+        coordinator.deliver("the message", to: pane.id)
+        XCTAssertEqual(coordinator.desk.outbox[pane.id], ["the message"], "never glued onto what they typed")
+        try press(view, "\u{1B}", code: 53)
+        waitUntil("it is delivered") { self.coordinator.desk.outbox[pane.id] == nil }
+    }
+
+    func testSendSaysWhenItsMessageIsHeld() throws {
+        let terminal = try runningCat()
+        defer { terminal.terminateProcess() }
+        let pane = try XCTUnwrap(tab.panes.first { $0.terminalViewController === terminal })
+        func message() throws -> IPCResult {
+            let box = ResponseBox()
+            coordinator.handlePaneMessage(to: pane.id, text: "hi", callerPID: 0) { box.response = $0 }
+            return try XCTUnwrap(box.response?.result)
+        }
+        XCTAssertNil(try message().held, "delivered")
+        XCTAssertNil(try message().held, "only waiting out the cooldown")
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(try message()), as: UTF8.self).contains("held"))
+        type(try terminalView(of: terminal), "x")
+        XCTAssertEqual(try message().held, true)
+    }
+
+    func testDeletingEverythingTypedClears() throws {
+        let terminal = try runningCat()
+        defer { terminal.terminateProcess() }
+        let view = try terminalView(of: terminal)
+        type(view, "a")
+        type(view, "é")
+        type(view, "\u{7F}")
+        XCTAssertTrue(terminal.hasUnsentInput, "one character is left")
+        type(view, "\u{7F}")
+        XCTAssertFalse(terminal.hasUnsentInput)
+        type(view, "\u{7F}")
+        XCTAssertFalse(terminal.hasUnsentInput, "backspace in an empty prompt types nothing")
+    }
+
+    func testEnterFromAnotherPaneSendsWhatThePersonTyped() throws {
+        let terminal = try runningCat()
+        defer { terminal.terminateProcess() }
+        let view = try terminalView(of: terminal)
+        type(view, "x")
+        terminal.send(text: "more")
+        drainMain()
+        XCTAssertTrue(terminal.hasUnsentInput)
+        _ = terminal.send(key: "escape")
+        drainMain()
+        XCTAssertTrue(terminal.hasUnsentInput, "an agent's Esc interrupts; it doesn't clear the prompt")
+        _ = terminal.send(key: "enter")
+        drainMain()
+        XCTAssertFalse(terminal.hasUnsentInput)
+    }
+
+    func testTheTerminalAnsweringAQueryIsNotThePersonTyping() throws {
+        let terminal = try runningCat()
+        defer { terminal.terminateProcess() }
+        let view = try terminalView(of: terminal)
+        // Device attributes, the cursor's position, the keyboard mode.
+        view.feed(text: "\u{1B}[c\u{1B}[6n\u{1B}[?u")
+        drainMain()
+        XCTAssertNil(terminal.lastKeyAt)
+        // 8-bit answers start with 0x9B, not Esc.
+        view.feed(text: "\u{1B} G\u{1B}[c")
+        drainMain()
+        XCTAssertFalse(terminal.hasUnsentInput)
+        type(view, "x")
+        XCTAssertTrue(terminal.hasUnsentInput, "the person's keystroke still counts")
+    }
+
+    func testACapitalLetterInClaudesKeyboardModeIsTyping() throws {
+        let (terminal, view) = try runningKittyCat()
+        defer { terminal.terminateProcess() }
+        type(view, "\u{1B}[97:65;2u")
+        XCTAssertTrue(terminal.hasUnsentInput)
     }
 
     func testAFilteredProgrammaticSendDoesNotSwallowTheNextKeystroke() throws {
