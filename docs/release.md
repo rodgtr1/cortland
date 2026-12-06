@@ -42,12 +42,29 @@ major × 10000 + minor × 100 + patch (see `docs/release-baseline.md`), so 0.7.0
 is 700 and 1.0.0 is 10000. It must only ever go up: an install on a higher
 build number will never see the release as an update.
 
-### 2. Write the release notes (optional)
+### 2. Write the release notes
 
-`docs/release-notes/<version>.md`, e.g. `docs/release-notes/0.7.0.md`. If the
-file exists, `make-appcast.sh` embeds it in the appcast and Sparkle shows it in
-the update dialog before anyone installs. If it doesn't, the update still works
-and the dialog links to the full CHANGELOG.
+Every release has notes. Write `docs/release-notes/<version>.md`, e.g.
+`docs/release-notes/0.7.0.md`, before building, and commit it with the
+version bump.
+
+List what changed since the last tag:
+
+```sh
+git log --format='%h %s%n%b' v<previous>..HEAD
+```
+
+Write for the people who install it, not for the repo: a one-line summary,
+then New and Fixes. Leave out CI, tests, and internal refactors. Copy the
+shape of the previous version's file.
+
+The one file feeds both places people read it:
+
+- `make-appcast.sh` embeds it in the appcast, so Sparkle shows it in the
+  update dialog before anyone installs.
+- `gh release create --notes-file` in step 4 makes it the GitHub release's
+  body. `gh` refuses to create the release if the file is missing, so a
+  release can't go out without notes.
 
 ### 3. Build, notarize, generate the appcast
 
