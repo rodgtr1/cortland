@@ -320,6 +320,45 @@ final class TurnSnapshotChangesTests: XCTestCase {
         XCTAssertEqual(TurnSnapshotService.turnSnapshot(in: snapshots, followedPane: UUID(), tabPanes: [inTab]), snapshots[1])
     }
 
+    func testLeadsShortTurnDoesNotHideItsWorkingWorker() {
+        // The worker's turn started at 2; the lead, followed after its own
+        // edits, started newer turns at 3 and 4 while the worker kept editing.
+        let lead = UUID()
+        let worker = UUID()
+        let snapshots = [
+            snapshot(pane: lead, sequence: 1, at: 1, sessionStart: true),
+            snapshot(pane: worker, sequence: 1, at: 2, sessionStart: true),
+            snapshot(pane: lead, sequence: 2, at: 3),
+            snapshot(pane: lead, sequence: 3, at: 4)
+        ]
+        let tab: Set<UUID> = [lead, worker]
+        // The lead's turn ended: the worker's live turn shows.
+        XCTAssertEqual(
+            TurnSnapshotService.turnSnapshot(in: snapshots, followedPane: lead, tabPanes: tab, workingPanes: [worker]),
+            snapshots[1])
+        XCTAssertEqual(ChangesScope.thisTurn.snapshot(in: snapshots, followedPane: lead, tabPanes: tab, workingPanes: [worker]), snapshots[1])
+        XCTAssertEqual(ChangesScope.thisSession.snapshot(in: snapshots, followedPane: lead, tabPanes: tab, workingPanes: [worker]), snapshots[1])
+        // Both working: the turn that began first, so nothing either did is hidden.
+        XCTAssertEqual(
+            TurnSnapshotService.turnSnapshot(in: snapshots, tabPanes: tab, workingPanes: [lead, worker]),
+            snapshots[1])
+        // Nobody working: the followed pane's newest, as before.
+        XCTAssertEqual(TurnSnapshotService.turnSnapshot(in: snapshots, followedPane: lead, tabPanes: tab), snapshots[3])
+    }
+
+    func testFollowedPaneThatIsWorkingKeepsItsOwnTurn() {
+        let followed = UUID()
+        let other = UUID()
+        let snapshots = [
+            snapshot(pane: other, sequence: 1, at: 1, sessionStart: true),
+            snapshot(pane: followed, sequence: 1, at: 2, sessionStart: true)
+        ]
+        XCTAssertEqual(
+            TurnSnapshotService.turnSnapshot(
+                in: snapshots, followedPane: followed, tabPanes: [followed, other], workingPanes: [followed, other]),
+            snapshots[1])
+    }
+
     func testTabWithoutSnapshotsFallsBackToNewestInRepository() {
         let paneA = UUID()
         let paneB = UUID()

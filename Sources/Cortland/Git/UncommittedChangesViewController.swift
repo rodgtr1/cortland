@@ -723,6 +723,7 @@ final class UncommittedChangesViewController: NSViewController {
         }
         let request = requests.begin()
         let tabPanes = paneIDsInOwnTab?() ?? []
+        let workingPanes = tabPanes.filter { agentStateForPane?($0) == .working }
 
         DispatchQueue.global(qos: .userInitiated).async { [repositoryPath, gitService, shownSource, scope, source, followedPaneID] in
             // A nil list means the scope has no snapshot to compare against.
@@ -736,7 +737,8 @@ final class UncommittedChangesViewController: NSViewController {
                         repositoryPath: repositoryPath,
                         scope: scope,
                         followedPane: followedPaneID,
-                        tabPanes: tabPanes
+                        tabPanes: tabPanes,
+                        workingPanes: workingPanes
                     )
                     rewindTarget = loaded?.snapshot
                     result = .success(loaded?.sections)
@@ -807,13 +809,15 @@ final class UncommittedChangesViewController: NSViewController {
         repositoryPath: String,
         scope: ChangesScope,
         followedPane: UUID?,
-        tabPanes: Set<UUID>
+        tabPanes: Set<UUID>,
+        workingPanes: Set<UUID>
     ) throws -> (snapshot: TurnSnapshot, sections: [ChangeSection])? {
         let service = TurnSnapshotService.shared
         guard let snapshot = scope.snapshot(
             in: try service.list(repositoryRoot: repositoryPath),
             followedPane: followedPane,
-            tabPanes: tabPanes
+            tabPanes: tabPanes,
+            workingPanes: workingPanes
         ) else { return nil }
         let sections = try service.changesSinceSnapshot(commit: snapshot.commit, repositoryRoot: repositoryPath).map { change in
             ChangeSection(
@@ -2996,13 +3000,20 @@ nonisolated enum ChangesScope: CaseIterable, Equatable, Sendable {
     }
 
     /// The snapshot the scope compares against, from the repository's
-    /// snapshots oldest first, preferring `followedPane`'s, then those of the
-    /// panes in `tabPanes`; nil for `.uncommitted` or when there is none.
-    func snapshot(in snapshots: [TurnSnapshot], followedPane: UUID? = nil, tabPanes: Set<UUID> = []) -> TurnSnapshot? {
+    /// snapshots oldest first, preferring a working agent's live turn (see
+    /// `TurnSnapshotService.turnSnapshot`), then `followedPane`'s, then those
+    /// of the panes in `tabPanes`; nil for `.uncommitted` or when there is none.
+    func snapshot(
+        in snapshots: [TurnSnapshot], followedPane: UUID? = nil, tabPanes: Set<UUID> = [], workingPanes: Set<UUID> = []
+    ) -> TurnSnapshot? {
         switch self {
         case .uncommitted: return nil
-        case .thisTurn: return TurnSnapshotService.turnSnapshot(in: snapshots, followedPane: followedPane, tabPanes: tabPanes)
-        case .thisSession: return TurnSnapshotService.sessionSnapshot(in: snapshots, followedPane: followedPane, tabPanes: tabPanes)
+        case .thisTurn:
+            return TurnSnapshotService.turnSnapshot(
+                in: snapshots, followedPane: followedPane, tabPanes: tabPanes, workingPanes: workingPanes)
+        case .thisSession:
+            return TurnSnapshotService.sessionSnapshot(
+                in: snapshots, followedPane: followedPane, tabPanes: tabPanes, workingPanes: workingPanes)
         }
     }
 
