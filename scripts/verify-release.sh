@@ -10,7 +10,9 @@
 # It fails when any of the following is true, because each one ships a broken
 # download or a broken in-app update:
 #
-#   - Cortland.dmg, Cortland-<version>.dmg, or appcast.xml is missing
+#   - Cortland.dmg, Cortland-<version>.dmg, appcast.xml, or either DMG's
+#     .sha256 is missing, or a .sha256 doesn't match its DMG (install.sh
+#     refuses a DMG without a matching one)
 #   - either DMG is unsigned, or Gatekeeper won't assess it as notarized
 #   - either DMG, or the app inside it, has no stapled notarization ticket —
 #     an unstapled download needs Apple's service reachable on first launch,
@@ -19,7 +21,7 @@
 #     Gatekeeper won't assess it for execution
 #   - the appcast's build/version disagrees with the mounted app
 #   - the appcast's enclosure URL doesn't serve a file
-#   - the release carries an asset outside the supported three (a stray
+#   - the release carries an asset outside the supported five (a stray
 #     Cortland.zip is the usual one; see docs/release.md)
 #
 # Run it on a normal macOS host, as the release operator, from a login shell.
@@ -45,6 +47,8 @@ VERSION="${TAG#v}"
 PLAIN_DMG="Cortland.dmg"
 VERSIONED_DMG="Cortland-${VERSION}.dmg"
 APPCAST="appcast.xml"
+PLAIN_SUM="${PLAIN_DMG}.sha256"
+VERSIONED_SUM="${VERSIONED_DMG}.sha256"
 
 for tool in gh hdiutil codesign spctl plutil curl xcrun; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
@@ -73,7 +77,7 @@ fail() {
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/cortland-verify.XXXXXX")"
 echo "🔍 Verifying ${REPO} ${TAG} in ${WORKDIR}"
 
-# 1. The release carries exactly the three supported assets.
+# 1. The release carries exactly the five supported assets.
 
 if ! ASSETS="$(gh release view "${TAG}" --repo "${REPO}" --json assets \
         --jq '.assets[].name' 2>/dev/null)"; then
@@ -81,7 +85,7 @@ if ! ASSETS="$(gh release view "${TAG}" --repo "${REPO}" --json assets \
     exit 1
 fi
 
-for asset in "${PLAIN_DMG}" "${VERSIONED_DMG}" "${APPCAST}"; do
+for asset in "${PLAIN_DMG}" "${VERSIONED_DMG}" "${APPCAST}" "${PLAIN_SUM}" "${VERSIONED_SUM}"; do
     if ! printf '%s\n' "${ASSETS}" | grep -qx "${asset}"; then
         fail "${TAG} has no ${asset} — the release is incomplete."
     fi
@@ -90,7 +94,7 @@ done
 while IFS= read -r asset; do
     [ -z "${asset}" ] && continue
     case "${asset}" in
-        "${PLAIN_DMG}"|"${VERSIONED_DMG}"|"${APPCAST}") ;;
+        "${PLAIN_DMG}"|"${VERSIONED_DMG}"|"${APPCAST}"|"${PLAIN_SUM}"|"${VERSIONED_SUM}") ;;
         *) fail "${TAG} carries an unsupported asset: ${asset}. Build it from the same stapled app and verify it, or remove it (see docs/release.md)." ;;
     esac
 done <<< "${ASSETS}"
@@ -98,11 +102,24 @@ done <<< "${ASSETS}"
 # 2. Download what's there. A missing asset is already a failure above; keep
 #    going so the operator sees every problem in one run.
 
-for asset in "${PLAIN_DMG}" "${VERSIONED_DMG}" "${APPCAST}"; do
+for asset in "${PLAIN_DMG}" "${VERSIONED_DMG}" "${APPCAST}" "${PLAIN_SUM}" "${VERSIONED_SUM}"; do
     printf '%s\n' "${ASSETS}" | grep -qx "${asset}" || continue
     echo "⬇️  ${asset}"
     gh release download "${TAG}" --repo "${REPO}" --dir "${WORKDIR}" \
         --pattern "${asset}" >/dev/null
+done
+
+# 2b. Each .sha256 names its DMG's hash.
+
+for dmg in "${PLAIN_DMG}" "${VERSIONED_DMG}"; do
+    [ -f "${WORKDIR}/${dmg}" ] && [ -f "${WORKDIR}/${dmg}.sha256" ] || continue
+    want="$(cut -d' ' -f1 "${WORKDIR}/${dmg}.sha256" | head -1)"
+    have="$(shasum -a 256 "${WORKDIR}/${dmg}" | cut -d' ' -f1)"
+    if [ "${want}" = "${have}" ]; then
+        echo "🔢 ${dmg}.sha256 matches (${have})"
+    else
+        fail "${dmg}.sha256 says ${want}, but ${dmg} is ${have}."
+    fi
 done
 
 # 3. Each DMG: signed, notarized, and carrying an app that is both.

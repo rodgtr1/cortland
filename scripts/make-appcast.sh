@@ -14,9 +14,11 @@
 # (Sparkle's default, created once by generate_keys). The key is never written
 # to disk, never passed on the command line, and never in this repo.
 #
-# Output: build/appcast.xml and build/Cortland-<version>.dmg. Attach BOTH to
-# the GitHub release — the versioned DMG is what the appcast's enclosure URL
-# names. See docs/release.md.
+# Output: build/appcast.xml, build/Cortland-<version>.dmg, and a .sha256 beside
+# each DMG (Cortland.dmg.sha256, Cortland-<version>.dmg.sha256). Attach all of
+# them to the GitHub release: the versioned DMG is what the appcast's enclosure
+# URL names, and the one-line installer (cortland.app/install.sh) refuses a
+# DMG without its .sha256. See docs/release.md.
 
 set -e
 
@@ -92,7 +94,18 @@ if ! grep -q "<sparkle:version>${BUILD_NUM}</sparkle:version>" "${BUILD_DIR}/app
     exit 1
 fi
 
+# Checksums of the stapled DMGs, in shasum's "<hash>  <file>" form, which
+# both install.sh and `shasum -c` read.
+(cd "${BUILD_DIR}" && shasum -a 256 Cortland.dmg > Cortland.dmg.sha256 \
+    && shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
+if ! cmp -s <(cut -d' ' -f1 "${BUILD_DIR}/Cortland.dmg.sha256") \
+        <(cut -d' ' -f1 "${BUILD_DIR}/${ARCHIVE_NAME}.sha256"); then
+    echo "❌ Cortland.dmg and ${ARCHIVE_NAME} differ; they must be the same stapled DMG."
+    exit 1
+fi
+
 echo "✅ Appcast at:      ${BUILD_DIR}/appcast.xml"
 echo "✅ Versioned DMG at: ${BUILD_DIR}/${ARCHIVE_NAME}"
+echo "✅ Checksums at:     ${BUILD_DIR}/Cortland.dmg.sha256, ${BUILD_DIR}/${ARCHIVE_NAME}.sha256"
 echo ""
-echo "📤 Attach both to the ${TAG} release (see docs/release.md)."
+echo "📤 Attach all five to the ${TAG} release (see docs/release.md)."

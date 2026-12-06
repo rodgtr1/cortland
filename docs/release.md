@@ -58,20 +58,22 @@ RELEASE=1 ./build-app.sh    # build, embed + sign Sparkle.framework, sign app
 ./scripts/notarize.sh       # submit app archive, staple .app, rebuild
                             # zip + DMG from the stapled app, notarize and
                             # staple the DMG, spctl-assess both
-./scripts/make-appcast.sh   # sign the stapled DMG with the Keychain EdDSA key
-                            # and write build/appcast.xml
+./scripts/make-appcast.sh   # sign the stapled DMG with the Keychain EdDSA key,
+                            # write build/appcast.xml and the DMGs' .sha256
 ```
 
 Order matters: `make-appcast.sh` signs whatever `build/Cortland.dmg` currently
 is, so it has to run **after** stapling. Running it before means shipping a
 signature for a DMG nobody downloads.
 
-It writes two files:
+It writes these files:
 
 | File | Role |
 | --- | --- |
 | `build/appcast.xml` | The feed. One item, describing this release. |
 | `build/Cortland-<version>.dmg` | The archive the feed's enclosure URL names. |
+| `build/Cortland.dmg.sha256` | SHA-256 of the stapled `Cortland.dmg`, in `shasum` form. |
+| `build/Cortland-<version>.dmg.sha256` | The same for the versioned DMG. |
 
 ### 4. Publish
 
@@ -84,7 +86,9 @@ gh release create v0.7.0 \
     --notes-file docs/release-notes/0.7.0.md \
     build/Cortland.dmg \
     build/Cortland-0.7.0.dmg \
-    build/appcast.xml
+    build/appcast.xml \
+    build/Cortland.dmg.sha256 \
+    build/Cortland-0.7.0.dmg.sha256
 ```
 
 Attaching a file to an existing release instead:
@@ -93,7 +97,7 @@ Attaching a file to an existing release instead:
 gh release upload v0.7.0 build/appcast.xml --clobber
 ```
 
-All three attachments matter:
+All five attachments matter:
 
 - `Cortland.dmg` — the unversioned name for the download link on the site.
 - `Cortland-0.7.0.dmg` — the exact filename the appcast's enclosure URL points
@@ -104,8 +108,13 @@ All three attachments matter:
   every shipped build. GitHub resolves `latest` to the newest non-prerelease
   release, so a **prerelease will not be served to anyone**. Publish as a full
   release when the update should go out.
+- `Cortland.dmg.sha256` and `Cortland-0.7.0.dmg.sha256`: the one-line
+  installer (`curl -fsSL https://cortland.app/install.sh | sh`) downloads
+  `Cortland.dmg` and refuses it unless it matches `Cortland.dmg.sha256`. The
+  Homebrew tap (rodgtr1/homebrew-cortland) checks its computed hash against
+  them when it bumps the cask.
 
-Those three, and nothing else. `notarize.sh` also rebuilds `build/Cortland.zip`
+Those five, and nothing else. `notarize.sh` also rebuilds `build/Cortland.zip`
 from the stapled app, but the zip is not part of a release: it exists for local
 update testing. A `Cortland.zip` that has found its way onto a public release
 is either the same stapled app — mounted, `codesign --verify --deep --strict`
@@ -124,7 +133,8 @@ construction; the commands above, run by hand, are the release.
 ```
 
 It downloads the release's public assets into a fresh temp directory and
-checks what a downloader gets: all three assets present and no fourth, both
+checks what a downloader gets: all five assets present and no sixth, each
+`.sha256` matching its DMG, both
 DMGs signed and assessed as "Notarized Developer ID", each DMG and the app
 inside it carrying a stapled ticket (`xcrun stapler validate` — an unstapled
 download needs Apple reachable on first launch, which is the offline case this
