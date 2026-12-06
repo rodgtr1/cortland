@@ -105,6 +105,9 @@ class GitPanelViewController: NSViewController {
     private var branchDiffScrollView: NSScrollView!
     private var branchDiffTableView: NSTableView!
     private var branchDiffHeightConstraint: NSLayoutConstraint!
+    /// The project's checks, above the uncommitted files; hidden when the
+    /// repository has none.
+    private var checksView: ChecksView!
     private let branchDiffRowHeight: CGFloat = 24
     private let branchDiffHeaderHeight: CGFloat = 22
     /// Ceiling on the section's height so a long committed-diff list can't crowd
@@ -173,6 +176,8 @@ class GitPanelViewController: NSViewController {
         setupTableView()
         setupBranchDiffSection()
         setupCommitArea()
+        checksView = ChecksView(style: .gitPanel)
+        view.addSubview(checksView)
         layoutViews()
     }
 
@@ -532,7 +537,10 @@ class GitPanelViewController: NSViewController {
             headerView.heightAnchor.constraint(equalToConstant: 50),
 
             // 68 = 8 (top margin) + 24 (first row) + 4 (spacing) + 24 (second row) + 8 (bottom margin)
-            scrollView.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 68),
+            checksView.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 68),
+            checksView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            checksView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: checksView.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             // The uncommitted list flexes to fill whatever the vs-main section
@@ -584,6 +592,8 @@ class GitPanelViewController: NSViewController {
     /// Replaces the old per-property Combine sinks — the model batches its
     /// updates and fires `onChange` once, so a single repaint stays in sync.
     private func applyModelState() {
+        // A verify.toml added, edited or committed changes what runs.
+        checksView.setRoot(gitStatusModel.repositoryPath)
         tableView.reloadData()
         updateBranchDiffSection()
 

@@ -22,6 +22,8 @@ enum KeyboardCommand: Equatable {
     case zoomReset
     case pasteIntoTerminal
     case focusAgentAttention
+    /// Shows the Agents panel and puts the keys in its inbox.
+    case focusAgentInbox
     case toggleArcade
     case showSessions
     case toggleMarkdownReadMode
@@ -60,6 +62,7 @@ extension KeyboardCommand {
         case .focusPane(let forward): return forward ? "⌘]" : "⌘["
         case .pasteIntoTerminal: return "⌘V"
         case .focusAgentAttention: return "⇧⌘J"
+        case .focusAgentInbox: return "⌃⇧A"
         case .toggleArcade: return "⌃`"
         case .showSessions: return "⌃⇧S"
         case .toggleMarkdownReadMode: return "⇧⌘M"
@@ -100,6 +103,12 @@ struct KeyboardCommandRouter {
         // ⌃⇧Tab is bound, and keyCode 48 returned above), so no collision.
         if keyCode == 1 && modifiers == [.control, .shift] {
             return .showSessions
+        }
+
+        // ⌃⇧A puts the keys in the Agents inbox, as on Linux. ⇧⌘A stays the
+        // panel's show/hide toggle.
+        if keyCode == 0 && modifiers == [.control, .shift] {
+            return .focusAgentInbox
         }
 
         // ⇧⌥F formats the document, as in VS Code. The window controller only

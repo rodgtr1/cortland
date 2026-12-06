@@ -23,6 +23,8 @@ final class UncommittedChangesViewController: NSViewController {
     /// nil to use the newest in the checkout.
     private(set) var followedPaneID: UUID?
     private var scopeControl: NSSegmentedControl?
+    /// The project's checks; nil unless the pane was opened on uncommitted changes.
+    private var checksView: ChecksView?
     /// What the pane shows now: `source`, narrowed by `scope`.
     private var shownSource: ChangesSource {
         ChangesScope.shownSource(createdWith: source, scope: scope)
@@ -163,7 +165,7 @@ final class UncommittedChangesViewController: NSViewController {
         view = rootView
         view.wantsLayer = true
         view.layer?.backgroundColor = DiffColors.background.cgColor
-        setupScrollView(below: setupScopeBar())
+        setupScrollView(below: setupChecksBar(below: setupScopeBar()))
         setupReviewBar()
     }
 
@@ -324,6 +326,21 @@ final class UncommittedChangesViewController: NSViewController {
             buttons.leadingAnchor.constraint(greaterThanOrEqualTo: bar.leadingAnchor, constant: Metrics.horizontalPadding),
             buttons.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -Metrics.horizontalPadding),
             buttons.centerYAnchor.constraint(equalTo: bar.centerYAnchor)
+        ])
+        return bar.bottomAnchor
+    }
+
+    /// The project's checks under the scope bar (`ChecksView`), in a pane
+    /// opened on uncommitted changes; hidden when the repository has none.
+    private func setupChecksBar(below topAnchor: NSLayoutYAxisAnchor) -> NSLayoutYAxisAnchor {
+        guard source == .uncommitted else { return topAnchor }
+        let bar = ChecksView(style: .changesPane)
+        checksView = bar
+        view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.topAnchor.constraint(equalTo: topAnchor),
+            bar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
         return bar.bottomAnchor
     }
@@ -645,6 +662,8 @@ final class UncommittedChangesViewController: NSViewController {
 
     private func loadChanges() {
         isStale = false
+        // A verify.toml added or edited changes what the checks run.
+        checksView?.setRoot(repositoryPath)
         // "Loading" only fills an empty pane; a refresh leaves the current
         // content on screen until the new result is ready.
         if stackView.arrangedSubviews.isEmpty {

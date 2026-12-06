@@ -3,8 +3,7 @@ import CortlandTelemetryCore
 
 protocol AgentDashboardDelegate: AnyObject {
     func agentDashboardTabs(_ dashboard: AgentDashboardViewController) -> [TabModel]
-    func agentDashboard(_ dashboard: AgentDashboardViewController, didSelectTabAt index: Int)
-    /// A task worker's line was clicked: focus its pane.
+    /// A row was clicked, or Enter pressed on it: focus its pane.
     func agentDashboard(_ dashboard: AgentDashboardViewController, didSelectPane paneID: UUID)
     /// A row's "N files changed" line was clicked: show `paneID`'s current
     /// turn in `repositoryPath`'s changes pane, scrolled to `focusedFilePath`
@@ -17,12 +16,20 @@ protocol AgentDashboardDelegate: AnyObject {
     )
 }
 
-/// Sidebar panel showing every tab's agent state with elapsed time.
-/// Clicking a row jumps to that tab.
+/// The Agents panel: edits waiting for review on top, then the inbox, one row
+/// per agent pane, sorted by what needs you: asking, approval waiting, failed,
+/// done, working (`AgentInbox`). A task's workers sit under their lead,
+/// indented on a thin tree line in compact rows; a group ranks by its most
+/// urgent member. A row shows its name and time running, a live status (and
+/// the task, on the lead), repo and branch with cost and turns, what it last
+/// said, the files its turn changed (a link to them) and a context bar; a
+/// worker row keeps only its branch, cost and a thin bar. A click or Enter
+/// focuses the agent's pane. Rows are updated in place by pane id, never
+/// reloaded wholesale.
 final class AgentDashboardViewController: NSViewController {
     weak var delegate: AgentDashboardDelegate?
 
-    private var tableView: NSTableView!
+    private var tableView: InboxTableView!
     private var scrollView: NSScrollView!
     private var emptyLabel: NSTextField!
     /// Bottom roll-up summing cost and tokens across every tab this session; a
@@ -41,46 +48,56 @@ final class AgentDashboardViewController: NSViewController {
     private var approvalsHeader: NSTextField!
     private var approvalCards: [UUID: ApprovalCardView] = [:]
 
-    /// Internal (not private) for unit tests.
-    struct Row: Equatable {
-        let tabIndex: Int
-        let title: String
-        let state: AgentState
+    /// One agent pane's row. Internal (not private) for unit tests.
+    struct Row: Equatable, AgentInbox.Sortable {
+        let paneID: UUID
+        /// The lead's pane, for a task's worker.
+        var parentPane: UUID? = nil
+        let bucket: AgentInbox.Bucket
+        /// When it entered its bucket, for the status clock.
         let since: Date
-        let isActive: Bool
-        /// A pane in this tab failed a command while out of view. When the tab
-        /// is otherwise idle this becomes the row's headline ("Command failed");
-        /// either way it joins the ⇧⌘J attention cycle.
-        let hasCommandAttention: Bool
-        let usage: TranscriptUsage?
-        let cost: Double?
-        /// Every reporting pane in the tab, each priced at its own model. Two
-        /// or more billed panes render one telemetry line each, so a split
-        /// running fable beside opus shows both spends instead of one.
-        let paneTelemetries: [PaneTelemetry]
-        /// How many files the tab's agents changed this turn, from `turnFiles`.
-        let files: AgentRowFiles
-        /// The open task this tab leads, listed under the row with a line per
-        /// worker.
-        var task: TabTaskSummary? = nil
-        /// What the tab's agent session is about, once it has a title. It
-        /// takes the title line and the tab's own title moves to the status
-        /// line.
-        var sessionTitle: String? = nil
+        /// Its `--name`, else a worker's role or id, else its session title,
+        /// else the pane's directory and branch.
+        let title: String
+        /// "reported" or "asked its lead", after a worker's status.
+        var workerNote: String? = nil
+        /// "t3h3s · Mac agent inbox", on a lead and a task's worker.
+        var task: String? = nil
+        var repo: String = ""
+        var branch: String? = nil
+        /// What it last told its lead, else its session title.
+        var lastReply: String? = nil
+        var usage: TranscriptUsage? = nil
+        var cost: Double? = nil
+        /// When an agent first reported here, for "time running".
+        var startedAt: Date? = nil
+        /// How many files its agent changed this turn.
+        var files: AgentRowFiles = .empty
+        /// Its turn's checks (`VerifyModel`), after the files count.
+        var checks: VerifyModel.PaneChecks? = nil
+        /// It's the active tab's focused pane.
+        var isActive: Bool = false
+        var depth = 0
+        var children = 0
+        var groupLast = false
     }
 
     private var rows: [Row] = []
+    /// The focused agent pane the selection last followed, so a re-sort or a
+    /// data change doesn't pull the selection away from a row picked with
+    /// the arrow keys.
+    private var followedActivePane: UUID?
 
     /// Each agent pane's files changed this turn. Recomputed when a pane
     /// stops (ready or done) and when the panel appears; never while a turn
     /// runs.
     private var turnFiles = TurnChangedFilesStore()
 
-    /// Tag on each row's "state · elapsed" label, so the per-second tick can
-    /// refresh it in place instead of reloading the table. A full reloadData
-    /// rebuilds the cells and resets their tooltip tracking rects, which is why
-    /// the telemetry tooltip never survived long enough to appear.
+    /// Tags on a row's status and time-running labels, so the per-second
+    /// tick can refresh them in place instead of rebuilding the cell (which
+    /// would reset its tooltip tracking).
     private static let detailLabelTag = 0x5DE7A11   // "sidetail"
+    private static let runningLabelTag = 0x5DE7A12
 
     /// Identifier of a row's "N files changed" line, so a click can tell it
     /// landed there.
@@ -135,6 +152,18 @@ final class AgentDashboardViewController: NSViewController {
             name: .workerDeskChanged,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(agentStateChanged),
+            name: .paneNameChanged,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(agentStateChanged),
+            name: .verifyChecksChanged,
+            object: nil
+        )
     }
 
     private func applyThemeColors() {
@@ -145,9 +174,12 @@ final class AgentDashboardViewController: NSViewController {
         approvalsHeader?.textColor = AppTheme.mutedText
         footerDivider?.layer?.backgroundColor = AppTheme.divider.cgColor
         footerLabel?.textColor = AppTheme.primaryText
-        tableView?.reloadData()
+        // Cells bake theme colors in; rebuild them where they are.
+        if let tableView, !rows.isEmpty {
+            tableView.reloadData(forRowIndexes: IndexSet(integersIn: 0..<rows.count), columnIndexes: IndexSet(integer: 0))
+        }
         // Cards bake theme colors in at construction; rebuild them. (Loses an
-        // expanded diff on theme switch — a rare, low-cost event.)
+        // expanded diff on theme switch, a rare, low-cost event.)
         for card in approvalCards.values { card.removeFromSuperview() }
         approvalCards.removeAll()
         reloadApprovals()
@@ -174,6 +206,18 @@ final class AgentDashboardViewController: NSViewController {
         refreshTimer = nil
     }
 
+    /// Puts the keys in the inbox, selecting the row that most needs you
+    /// when none is selected.
+    func focusInbox() {
+        guard isViewLoaded else { return }
+        reload()
+        if tableView.selectedRow < 0, !rows.isEmpty {
+            tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            tableView.scrollRowToVisible(0)
+        }
+        view.window?.makeFirstResponder(tableView)
+    }
+
     private func setupViews() {
         approvalsHeader = NSTextField(labelWithString: "PENDING APPROVALS")
         approvalsHeader.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
@@ -191,14 +235,17 @@ final class AgentDashboardViewController: NSViewController {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = AppTheme.sidebarBackground
 
-        tableView = NSTableView()
+        tableView = InboxTableView()
         tableView.headerView = nil
         tableView.backgroundColor = AppTheme.sidebarBackground
         tableView.dataSource = self
         tableView.delegate = self
         tableView.target = self
         tableView.action = #selector(rowClicked)
+        tableView.onEnter = { [weak self] in self?.openSelectedRow() }
         tableView.usesAlternatingRowBackgroundColors = false
+        // No gap between rows, so a group's tree line runs unbroken.
+        tableView.intercellSpacing = NSSize(width: 0, height: 0)
         if #available(macOS 12.0, *) {
             tableView.style = .plain
         }
@@ -208,7 +255,7 @@ final class AgentDashboardViewController: NSViewController {
         tableView.addTableColumn(column)
         scrollView.documentView = tableView
 
-        emptyLabel = NSTextField(labelWithString: "No agent activity.\nAgent states from Claude/Codex\nsessions appear here.")
+        emptyLabel = NSTextField(labelWithString: "No agent activity.\nAgents in panes appear here.")
         emptyLabel.font = NSFont.systemFont(ofSize: 12)
         emptyLabel.textColor = AppTheme.mutedText
         emptyLabel.alignment = .center
@@ -337,54 +384,150 @@ final class AgentDashboardViewController: NSViewController {
         reloadApprovals()
         let tabs = delegate?.agentDashboardTabs(self) ?? []
         updateFooter(tabs)
+        apply(AgentInbox.sort(Self.rows(
+            tabs: tabs,
+            held: Set(ApprovalQueue.shared.pending.compactMap(\.paneID)),
+            files: turnFiles,
+            checks: VerifyModel.shared?.paneChecks ?? [:]
+        )))
+    }
 
-        var newRows = tabs.enumerated().compactMap { index, tab -> Row? in
-            let commandAttention = tab.hasCommandAttention
-            // A tab earns a row for a live agent state OR an unacknowledged
-            // failed command; the latter shows even when the agent is idle.
-            // An open task keeps its row while the lead is idle.
-            guard tab.agentState != .idle || commandAttention || tab.task != nil else { return nil }
-            // When the tab is otherwise idle, the failure drives the row's
-            // headline and its elapsed clock; a live agent state keeps its own.
-            let since = (tab.agentState == .idle ? tab.commandAttentionSince : nil) ?? tab.agentStateChangedAt
-            return Row(
-                tabIndex: index,
-                title: tab.title,
-                state: tab.agentState,
-                since: since,
-                isActive: tab.isActive,
-                hasCommandAttention: commandAttention,
-                usage: tab.telemetry,
-                cost: tab.telemetryCostUSD,
-                paneTelemetries: tab.paneTelemetries,
-                files: AgentRowFiles.make(paneIDs: tab.panes.map(\.id), store: turnFiles),
-                task: tab.task,
-                sessionTitle: Self.sessionTitle(
-                    customTitle: tab.customTitle,
-                    activePaneIndex: tab.activePaneIndex,
-                    paneSessionTitles: tab.panes.map(\.sessionTitle)
+    /// One row per agent pane, unsorted. A pane is listed once an agent has
+    /// shown up in it (a state or billed usage), when it's a task's worker or
+    /// lead, or when a command failed or an edit waits there. Internal for
+    /// unit tests.
+    static func rows(
+        tabs: [TabModel],
+        held: Set<UUID>,
+        files: TurnChangedFilesStore,
+        checks: [UUID: VerifyModel.PaneChecks] = [:]
+    ) -> [Row] {
+        var ledBy: [UUID: TabTaskSummary] = [:]
+        var workerOf: [UUID: (task: TabTaskSummary, worker: TabTaskSummary.Worker)] = [:]
+        for task in tabs.compactMap(\.task) {
+            ledBy[task.leadPane] = task
+            for worker in task.workers {
+                if let paneID = worker.paneID { workerOf[paneID] = (task, worker) }
+            }
+        }
+        var rows: [Row] = []
+        for tab in tabs {
+            for pane in tab.panes where pane.paneType == .terminal {
+                let telemetry = tab.paneTelemetries.first { $0.paneID == pane.id }
+                let worker = workerOf[pane.id]
+                let task = worker?.task ?? ledBy[pane.id]
+                let approval = held.contains(pane.id)
+                guard pane.agentState != .idle || telemetry != nil || task != nil
+                        || pane.failedCommandAttention || approval else { continue }
+                let bucket = AgentInbox.bucket(
+                    state: pane.agentState, approvalWaiting: approval, commandFailed: pane.failedCommandAttention
                 )
-            )
+                let title = rowTitle(
+                    name: pane.name,
+                    workerID: worker?.worker.id,
+                    workerRole: worker?.worker.role,
+                    sessionTitle: pane.sessionTitle,
+                    paneTitle: pane.title
+                )
+                var lastReply = worker?.worker.lastReply ?? ""
+                if lastReply.isEmpty, let sessionTitle = pane.sessionTitle, sessionTitle != title {
+                    lastReply = AutomationCoordinator.oneLine(sessionTitle)
+                }
+                let directory = pane.currentDirectory
+                rows.append(Row(
+                    paneID: pane.id,
+                    parentPane: worker?.task.leadPane,
+                    bucket: bucket,
+                    since: bucket == .failed ? pane.failedCommandAttentionChangedAt : pane.agentStateChangedAt,
+                    title: title,
+                    workerNote: worker.flatMap { workerNote(status: $0.worker.status) },
+                    task: task.map { $0.title.isEmpty ? $0.id : "\($0.id) · \($0.title)" },
+                    repo: directory.isEmpty ? "" : URL(fileURLWithPath: directory).lastPathComponent,
+                    branch: pane.gitBranch.flatMap { $0.isEmpty ? nil : $0 },
+                    lastReply: lastReply.isEmpty ? nil : lastReply,
+                    usage: telemetry?.usage,
+                    cost: telemetry?.costUSD,
+                    startedAt: pane.agentStartedAt,
+                    files: AgentRowFiles.make(paneIDs: [pane.id], store: files),
+                    checks: checks[pane.id],
+                    isActive: tab.isActive && tab.activePane?.id == pane.id
+                ))
+            }
         }
-        // Actionable tabs first: needs-input, then a failed background command,
-        // then working, then done.
-        newRows.sort { lhs, rhs in
-            let l = Self.sortPriority(lhs), r = Self.sortPriority(rhs)
-            return l == r ? lhs.tabIndex < rhs.tabIndex : l < r
-        }
+        return rows
+    }
 
-        // Nothing structural changed (the common per-second tick): just advance
-        // the elapsed times in place. Avoiding reloadData keeps the cells — and
-        // their telemetry tooltip tracking — alive long enough to show on hover.
-        if newRows == rows {
-            refreshElapsedInPlace()
-            return
-        }
+    /// A row's name: the pane's `--name`, else a worker's role, else its id,
+    /// else the session title, else the pane's directory and branch.
+    static func rowTitle(name: String?, workerID: String?, workerRole: String?, sessionTitle: String?, paneTitle: String) -> String {
+        if let name, !name.isEmpty { return name }
+        if let workerID { return workerRole.flatMap { $0.isEmpty ? nil : $0 } ?? workerID }
+        if let sessionTitle, !sessionTitle.isEmpty { return sessionTitle }
+        return paneTitle.isEmpty ? "Terminal" : paneTitle
+    }
 
-        rows = newRows
+    /// What follows a worker's status when it's waiting on its lead.
+    static func workerNote(status: String) -> String? {
+        switch status {
+        case "reported": return "reported"
+        case "waiting on lead": return "asked its lead"
+        default: return nil
+        }
+    }
+
+    /// Brings the table to `newRows` in place: rows that went away are
+    /// removed, new ones inserted, the rest moved to their place and redrawn
+    /// only when their data changed. Never a full reload, so a click lands on
+    /// the row it was aimed at and tooltips survive the per-second tick.
+    private func apply(_ newRows: [Row]) {
+        if newRows != rows {
+            tableView.beginUpdates()
+            let wanted = Set(newRows.map(\.paneID))
+            for i in rows.indices.reversed() where !wanted.contains(rows[i].paneID) {
+                rows.remove(at: i)
+                tableView.removeRows(at: IndexSet(integer: i), withAnimation: [])
+            }
+            // Rows above `i` are final, so the row that belongs at `i` is at
+            // `i` or below it, or is new.
+            var changed = IndexSet()
+            for (i, row) in newRows.enumerated() {
+                guard let at = rows[i...].firstIndex(where: { $0.paneID == row.paneID }) else {
+                    rows.insert(row, at: i)
+                    tableView.insertRows(at: IndexSet(integer: i), withAnimation: [])
+                    continue
+                }
+                if at != i {
+                    rows.insert(rows.remove(at: at), at: i)
+                    tableView.moveRow(at: at, to: i)
+                }
+                if rows[i] != row {
+                    rows[i] = row
+                    changed.insert(i)
+                }
+            }
+            tableView.endUpdates()
+            if !changed.isEmpty {
+                tableView.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0))
+                tableView.noteHeightOfRows(withIndexesChanged: changed)
+            }
+        }
         emptyLabel.isHidden = !rows.isEmpty || !ApprovalQueue.shared.pending.isEmpty
-        tableView.reloadData()
-        selectActiveRow()
+        followActivePane()
+        refreshElapsedInPlace()
+    }
+
+    /// Selects the active tab's focused pane when it changes (Ctrl+Tab, a
+    /// click on a pane), leaving a row picked with the arrow keys alone
+    /// otherwise.
+    private func followActivePane() {
+        let active = rows.first(where: \.isActive)?.paneID
+        guard active != followedActivePane else { return }
+        followedActivePane = active
+        guard let active, let index = rows.firstIndex(where: { $0.paneID == active }) else { return }
+        if tableView.selectedRow != index {
+            tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            tableView.scrollRowToVisible(index)
+        }
     }
 
     /// Refreshes the bottom roll-up from the current tab set, hiding it when
@@ -400,7 +543,6 @@ final class AgentDashboardViewController: NSViewController {
             .map { "\($0.model) · \(TelemetryFormat.cost($0.cost)) · \(TelemetryFormat.compactTokens($0.tokens)) tokens" }
             .joined(separator: "\n")
     }
-
     /// Session roll-up across every reporting pane of every tab: total est-$
     /// and total tokens, plus a per-model breakdown (highest spend first) for
     /// the footer tooltip. Nil when nothing has billed a turn (footer stays
@@ -486,92 +628,18 @@ final class AgentDashboardViewController: NSViewController {
         return tab.title
     }
 
-    /// Keeps the highlighted row in sync with the active tab, so cycling tabs
-    /// (Ctrl+Tab) moves the selection here too — not just the standard arrow
-    /// keys when the table itself is focused.
-    private func selectActiveRow() {
-        guard let activeRow = rows.firstIndex(where: { $0.isActive }) else {
-            tableView.deselectAll(nil)
-            return
-        }
-        if tableView.selectedRow != activeRow {
-            tableView.selectRowIndexes(IndexSet(integer: activeRow), byExtendingSelection: false)
-            tableView.scrollRowToVisible(activeRow)
-        }
-    }
-
-    /// Updates each visible row's "state · elapsed" label from its current data,
-    /// without rebuilding the cell.
+    /// Updates each visible row's status and time-running labels from its
+    /// data, without rebuilding the cell.
     private func refreshElapsedInPlace() {
         let visible = tableView.rows(in: tableView.visibleRect)
         guard visible.length > 0 else { return }
         for row in visible.location ..< (visible.location + visible.length) {
             guard row < rows.count,
-                  let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false),
-                  let detail = cell.viewWithTag(Self.detailLabelTag) as? NSTextField else { continue }
+                  let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) else { continue }
             let rowData = rows[row]
-            let (stateLabel, stateColor) = Self.rowPresentation(rowData)
-            detail.attributedStringValue = Self.statusLine(for: rowData, stateLabel: stateLabel, stateColor: stateColor)
+            (cell.viewWithTag(Self.detailLabelTag) as? NSTextField)?.stringValue = Self.statusText(rowData)
+            (cell.viewWithTag(Self.runningLabelTag) as? NSTextField)?.stringValue = Self.runningText(rowData)
         }
-    }
-
-    /// The session title a tab's row shows: the active pane's, else the first
-    /// titled pane's (the rule the context bar follows, so the row doesn't
-    /// flicker between panes as their states change). Nil when the person
-    /// named the tab: that name beats a session title.
-    static func sessionTitle(customTitle: String?, activePaneIndex: Int, paneSessionTitles: [String?]) -> String? {
-        if let customTitle, !customTitle.isEmpty { return nil }
-        if paneSessionTitles.indices.contains(activePaneIndex),
-           let title = paneSessionTitles[activePaneIndex], !title.isEmpty {
-            return title
-        }
-        return paneSessionTitles.lazy.compactMap { $0 }.first { !$0.isEmpty }
-    }
-
-    /// A row's title line: the session title once there is one, else the tab's.
-    static func rowTitle(tabTitle: String, sessionTitle: String?) -> String {
-        if let sessionTitle, !sessionTitle.isEmpty { return sessionTitle }
-        return tabTitle
-    }
-
-    /// The tab's title when it moved to the status line (the row shows a
-    /// session title), else nil.
-    static func statusTabTitle(tabTitle: String, sessionTitle: String?) -> String? {
-        guard let sessionTitle, !sessionTitle.isEmpty, !tabTitle.isEmpty else { return nil }
-        return tabTitle
-    }
-
-    /// "Working · 12s", then "  ·  cortland (main)" when the tab's title moved
-    /// here. The state comes first so a long folder or branch name can't
-    /// truncate it.
-    static func statusText(state: String, elapsed: String, tabTitle: String?) -> String {
-        let status = "\(state) · \(elapsed)"
-        guard let tabTitle else { return status }
-        return status + tabTitleSeparator + tabTitle
-    }
-
-    private static let tabTitleSeparator = "  ·  "
-
-
-    /// The status line, with the state in its color and a moved tab title muted.
-    private static func statusLine(for row: Row, stateLabel: String, stateColor: NSColor) -> NSAttributedString {
-        let status = statusText(state: stateLabel, elapsed: elapsedString(since: row.since), tabTitle: nil)
-        let font = NSFont.systemFont(ofSize: 11)
-        // An attributed string's own paragraph style wins over the label's
-        // lineBreakMode, so the truncation has to ride in it.
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingTail
-        let line = NSMutableAttributedString(
-            string: status,
-            attributes: [.font: font, .foregroundColor: stateColor, .paragraphStyle: paragraph]
-        )
-        if let tabTitle = statusTabTitle(tabTitle: row.title, sessionTitle: row.sessionTitle) {
-            line.append(NSAttributedString(
-                string: tabTitleSeparator + tabTitle,
-                attributes: [.font: font, .foregroundColor: AppTheme.mutedText, .paragraphStyle: paragraph]
-            ))
-        }
-        return line
     }
 
     @objc private func rowClicked() {
@@ -582,104 +650,94 @@ final class AgentDashboardViewController: NSViewController {
             delegate?.agentDashboard(self, didRequestTurnChangesIn: root, followingPane: paneID, focusedFilePath: nil)
             return
         }
-        if let paneID = clickedWorkerPane(row: row) {
-            delegate?.agentDashboard(self, didSelectPane: paneID)
-            return
-        }
-        delegate?.agentDashboard(self, didSelectTabAt: rows[row].tabIndex)
+        delegate?.agentDashboard(self, didSelectPane: rows[row].paneID)
     }
 
-    /// The pane of the task worker line the click in `row` landed on, if any.
-    private func clickedWorkerPane(row: Int) -> UUID? {
-        guard let event = NSApp.currentEvent,
-              let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) else { return nil }
-        let point = cell.convert(event.locationInWindow, from: nil)
-        let line = cell.subviews.first { view in
-            (view.identifier?.rawValue.hasPrefix(Self.workerLinePrefix) ?? false) && view.frame.contains(point)
-        }
-        return line.flatMap { UUID(uuidString: String($0.identifier!.rawValue.dropFirst(Self.workerLinePrefix.count))) }
+    /// Enter on the selected row focuses its pane.
+    private func openSelectedRow() {
+        let row = tableView.selectedRow
+        guard row >= 0 && row < rows.count else { return }
+        delegate?.agentDashboard(self, didSelectPane: rows[row].paneID)
     }
-
-    /// Identifier prefix of a task worker's line; the rest is its pane id.
-    private static let workerLinePrefix = "worker:"
 
     /// Whether the click in `row` landed on its "N files changed" line.
     private func clickedFilesLine(row: Int) -> Bool {
         guard let event = NSApp.currentEvent,
-              let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) else { return false }
-        let point = cell.convert(event.locationInWindow, from: nil)
-        return cell.subviews.contains { view in
-            view.identifier?.rawValue == Self.filesLineIdentifier && view.frame.contains(point)
+              let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false),
+              let line = Self.descendant(of: cell, identifier: Self.filesLineIdentifier) else { return false }
+        return line.bounds.contains(line.convert(event.locationInWindow, from: nil))
+    }
+
+    private static func descendant(of view: NSView, identifier: String) -> NSView? {
+        for sub in view.subviews {
+            if sub.identifier?.rawValue == identifier { return sub }
+            if let found = descendant(of: sub, identifier: identifier) { return found }
+        }
+        return nil
+    }
+
+    // MARK: - Row text
+
+    /// "Needs input · 12s", "· reported" after a worker waiting on its lead,
+    /// then the task on a top row. Internal for unit tests.
+    static func statusText(_ row: Row, now: Date = Date()) -> String {
+        let clock = elapsedString(since: row.since, now: now)
+        var status: String
+        switch row.bucket {
+        case .asking: status = "Needs input · \(clock)"
+        case .approval: status = "Edit waiting for review"
+        case .failed: status = "Command failed · \(clock)"
+        case .done: status = "Done · \(clock)"
+        case .working: status = "Working · \(clock)"
+        case .quiet: status = "Idle"
+        }
+        if let note = row.workerNote { status += " · \(note)" }
+        // The task, once: on its lead, or on a worker whose lead isn't listed.
+        if row.depth == 0, let task = row.task { status += "  ·  \(task)" }
+        return status
+    }
+
+    /// "cortland ⎇ main  ·  opus-4.8 · $0.36 · 7t": repo and branch, then the
+    /// model, cost and turns. A worker row keeps its branch and cost only.
+    /// Internal for unit tests.
+    static func placeAndUsageText(_ row: Row) -> String {
+        let nested = row.depth > 0
+        let place = nested
+            ? (row.branch.map { "⎇ \($0)" } ?? "")
+            : [row.repo, row.branch ?? ""].filter { !$0.isEmpty }.joined(separator: " ⎇ ")
+        var usage: [String] = []
+        if let billed = row.usage, billed.assistantResponses > 0 {
+            if let model = billed.model { usage.append(TelemetryFormat.shortModel(model)) }
+            if let cost = row.cost { usage.append(TelemetryFormat.cost(cost)) }
+            if !nested { usage.append("\(billed.userPrompts)t") }
+        }
+        return [place, usage.joined(separator: " · ")].filter { !$0.isEmpty }.joined(separator: "  ·  ")
+    }
+
+    /// How long its agent has been running, or "" before one reported.
+    private static func runningText(_ row: Row) -> String {
+        row.startedAt.map { elapsedString(since: $0) } ?? ""
+    }
+
+    static func bucketColor(_ bucket: AgentInbox.Bucket) -> NSColor {
+        switch bucket {
+        case .asking: return AppTheme.success
+        case .approval: return AppTheme.peach
+        case .failed: return AppTheme.error
+        case .done: return AppTheme.accent
+        case .working: return AppTheme.warning
+        case .quiet: return AppTheme.mutedText
         }
     }
 
-    private static func sortPriority(_ row: Row) -> Int {
-        // An idle tab that's here only for a failed command sorts just under
-        // needs-input; when the tab also has a live agent state, that state
-        // keeps its own rank (the attention still counts for the ⇧⌘J cycle).
-        if row.state == .idle && row.hasCommandAttention { return 1 }
-        switch row.state {
-        case .ready: return 0
-        case .working: return 2
-        case .done: return 3
-        case .idle: return 4
-        }
-    }
-
-    /// The row's headline label and color. A failed background command becomes
-    /// the headline only when no live agent state would otherwise occupy it.
-    private static func rowPresentation(_ row: Row) -> (label: String, color: NSColor) {
-        if row.state == .idle && row.hasCommandAttention {
-            return ("Command failed", AppTheme.error)
-        }
-        return describe(row.state)
-    }
-
-    fileprivate static func describe(_ state: AgentState) -> (label: String, color: NSColor) {
-        switch state {
-        case .working: return ("Working", AppTheme.warning)
-        case .ready: return ("Needs input", AppTheme.success)
-        case .done: return ("Done", AppTheme.accent)
-        case .idle: return ("Idle", AppTheme.mutedText)
-        }
-    }
-
-    fileprivate static func elapsedString(since date: Date) -> String {
-        let seconds = max(0, Int(Date().timeIntervalSince(date)))
+    fileprivate static func elapsedString(since date: Date, now: Date = Date()) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
         if seconds < 60 { return "\(seconds)s" }
         if seconds < 3600 { return "\(seconds / 60)m \(seconds % 60)s" }
         return "\(seconds / 3600)h \((seconds % 3600) / 60)m"
     }
 
-    // MARK: - Telemetry formatting
-
-    /// Compact one-line telemetry for a row: `opus-4.8 · $0.36 · 7t`. Cost and
-    /// turns are dropped when unavailable. Returns nil when there's nothing
-    /// billed yet to show.
-    fileprivate static func telemetryLine(_ usage: TranscriptUsage, cost: Double?) -> String? {
-        guard usage.assistantResponses > 0 else { return nil }
-        var parts: [String] = []
-        if let model = usage.model { parts.append(TelemetryFormat.shortModel(model)) }
-        if let cost { parts.append(TelemetryFormat.cost(cost)) }
-        if usage.userPrompts > 0 { parts.append("\(usage.userPrompts)t") }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
-    /// The telemetry lines a row renders. Two or more billed panes get one
-    /// line each (a split tab can run different models side by side); otherwise
-    /// the tab's primary usage keeps its single line.
-    private static func telemetryLines(for row: Row) -> [(line: String, tooltip: String)] {
-        let billed = row.paneTelemetries.filter { $0.usage.assistantResponses > 0 }
-        if billed.count >= 2 {
-            return billed.compactMap { pane in
-                telemetryLine(pane.usage, cost: pane.costUSD).map { ($0, telemetryTooltip(pane.usage)) }
-            }
-        }
-        guard let usage = row.usage, let line = telemetryLine(usage, cost: row.cost) else { return [] }
-        return [(line, telemetryTooltip(usage))]
-    }
-
-    /// Full breakdown for the row tooltip.
+    /// Full usage breakdown for the usage line's tooltip.
     fileprivate static func telemetryTooltip(_ usage: TranscriptUsage) -> String {
         var lines = ["in \(TelemetryFormat.compactTokens(usage.totalInputTokens)) · out \(TelemetryFormat.compactTokens(usage.outputTokens))"]
         if usage.cacheReadTokens > 0 { lines.append("cache read \(TelemetryFormat.compactTokens(usage.cacheReadTokens))") }
@@ -695,10 +753,74 @@ extension AgentDashboardViewController: NSTableViewDataSource {
 }
 
 extension AgentDashboardViewController: NSTableViewDelegate {
+    /// The fonts of a row's lines; a worker row's are a size smaller.
+    private static func fonts(nested: Bool) -> (title: NSFont, line: NSFont, reply: NSFont, running: NSFont) {
+        let line = NSFont.systemFont(ofSize: nested ? 10 : 11)
+        return (
+            NSFont.systemFont(ofSize: nested ? 12 : 13, weight: .medium),
+            line,
+            NSFontManager.shared.convert(line, toHaveTrait: .italicFontMask),
+            NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        )
+    }
+
+    /// Height of a one-line label in `font`.
+    private static func lineHeight(_ font: NSFont) -> CGFloat {
+        ceil(font.ascender - font.descender + font.leading)
+    }
+
+    /// The lines a row shows below its title, in order.
+    private enum Line { case status, placeAndUsage, reply, files, contextBar }
+
+    private static func lines(for row: Row) -> [Line] {
+        let nested = row.depth > 0
+        var lines: [Line] = [.status]
+        if !placeAndUsageText(row).isEmpty { lines.append(.placeAndUsage) }
+        if row.lastReply != nil { lines.append(.reply) }
+        if !nested && row.files.count > 0 { lines.append(.files) }
+        if row.usage?.contextFraction() != nil { lines.append(.contextBar) }
+        return lines
+    }
+
+    /// The thin bar a worker row gets, and the full one with its gap above.
+    private static func contextBarHeight(nested: Bool) -> CGFloat { nested ? 2 : 4 }
+    private static func contextBarGap(nested: Bool) -> CGFloat { nested ? 2 : 5 }
+
+    /// A row's height from the lines it shows. Internal for unit tests.
+    static func rowHeight(_ row: Row) -> CGFloat {
+        let nested = row.depth > 0
+        let fonts = fonts(nested: nested)
+        let spacing: CGFloat = nested ? 1 : 2
+        var height: CGFloat = (nested ? 3 : 5) + lineHeight(fonts.title) + (nested ? 5 : 8)
+        for line in lines(for: row) {
+            switch line {
+            case .status, .placeAndUsage: height += spacing + lineHeight(fonts.line)
+            case .reply: height += spacing + lineHeight(fonts.reply)
+            case .files: height += spacing + lineHeight(NSFont.systemFont(ofSize: 11))
+            case .contextBar: height += contextBarGap(nested: nested) + contextBarHeight(nested: nested)
+            }
+        }
+        return height
+    }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        guard row < rows.count else { return 42 }
+        return Self.rowHeight(rows[row])
+    }
+
+    /// Where a group's tree line runs: down the middle of a top row's dot.
+    private static let treeX: CGFloat = {
+        let dot = NSTextField(labelWithString: "●")
+        dot.font = NSFont.systemFont(ofSize: 10)
+        return 10 + (dot.intrinsicContentSize.width / 2).rounded(.down)
+    }()
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard row < rows.count else { return nil }
         let rowData = rows[row]
-        let (stateLabel, stateColor) = Self.rowPresentation(rowData)
+        let nested = rowData.depth > 0
+        let fonts = Self.fonts(nested: nested)
+        let tone = Self.bucketColor(rowData.bucket)
 
         let cell = NSTableCellView()
         cell.wantsLayer = true
@@ -708,7 +830,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
 
             let accent = NSView()
             accent.wantsLayer = true
-            accent.layer?.backgroundColor = stateColor.withAlphaComponent(0.7).cgColor
+            accent.layer?.backgroundColor = tone.withAlphaComponent(0.7).cgColor
             accent.layer?.cornerRadius = 1
             accent.translatesAutoresizingMaskIntoConstraints = false
             cell.addSubview(accent)
@@ -721,172 +843,172 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         }
 
         let dot = NSTextField(labelWithString: "●")
-        dot.font = NSFont.systemFont(ofSize: 10)
-        dot.textColor = stateColor
+        dot.font = NSFont.systemFont(ofSize: nested ? 9 : 10)
+        dot.textColor = tone
         dot.translatesAutoresizingMaskIntoConstraints = false
-        // The file lines pin to both edges of the row; without this the dot
-        // stretches to take up their slack and pushes the text column right.
         dot.setContentHuggingPriority(.required, for: .horizontal)
-
-        let title = Self.rowTitle(tabTitle: rowData.title, sessionTitle: rowData.sessionTitle)
-        let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        titleLabel.textColor = AppTheme.primaryText
-        titleLabel.lineBreakMode = .byTruncatingTail
-        // Session titles run long; the tooltip shows the whole one.
-        titleLabel.toolTip = title
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let detailLabel = NSTextField(
-            labelWithAttributedString: Self.statusLine(for: rowData, stateLabel: stateLabel, stateColor: stateColor)
-        )
-        // Font and colors ride in the attributed string; setting textColor
-        // here would paint the muted tab title in the state's color.
-        detailLabel.lineBreakMode = .byTruncatingTail
-        detailLabel.tag = Self.detailLabelTag
-        detailLabel.translatesAutoresizingMaskIntoConstraints = false
-
         cell.addSubview(dot)
-        cell.addSubview(titleLabel)
-        cell.addSubview(detailLabel)
-
         NSLayoutConstraint.activate([
-            dot.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 10),
-            dot.topAnchor.constraint(equalTo: cell.topAnchor, constant: 7),
+            dot.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: nested ? 26 : 10),
+            dot.topAnchor.constraint(equalTo: cell.topAnchor, constant: nested ? 4 : 7)
+        ])
+        addTreeLines(to: cell, row: rowData, dot: dot)
 
-            titleLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 7),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -8),
-            titleLabel.topAnchor.constraint(equalTo: cell.topAnchor, constant: 5),
-
-            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
-            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -8)
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = nested ? 1 : 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 7),
+            stack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: cell.topAnchor, constant: nested ? 3 : 5)
         ])
 
-        // Telemetry lines (model · est$ · turns) — one per billed pane when the
-        // tab is split across agents — each with its full breakdown on hover.
-        var lastBottom: NSLayoutYAxisAnchor = detailLabel.bottomAnchor
-        for entry in Self.telemetryLines(for: rowData) {
-            let telemetryLabel = NSTextField(labelWithString: entry.line)
-            telemetryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-            telemetryLabel.textColor = AppTheme.mutedText
-            telemetryLabel.lineBreakMode = .byTruncatingTail
-            telemetryLabel.toolTip = entry.tooltip
-            telemetryLabel.translatesAutoresizingMaskIntoConstraints = false
-            cell.addSubview(telemetryLabel)
-            NSLayoutConstraint.activate([
-                telemetryLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-                telemetryLabel.topAnchor.constraint(equalTo: lastBottom, constant: 2),
-                telemetryLabel.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -8)
-            ])
-            lastBottom = telemetryLabel.bottomAnchor
+        func label(_ text: String, font: NSFont, color: NSColor) -> NSTextField {
+            let field = NSTextField(labelWithString: text)
+            field.font = font
+            field.textColor = color
+            field.lineBreakMode = .byTruncatingTail
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            return field
+        }
+        func addFullWidth(_ view: NSView) {
+            stack.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
-        // Context-window bar: fills left→right with the share of the model's
-        // context window the latest turn occupies. Only shown once a turn has
-        // been billed (fraction != nil).
-        if let usage = rowData.usage, let fraction = usage.contextFraction() {
-            let bar = Self.makeContextBar(fraction: fraction)
-            bar.toolTip = Self.contextTooltip(usage)
-            cell.addSubview(bar)
-            NSLayoutConstraint.activate([
-                bar.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-                bar.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -10),
-                bar.topAnchor.constraint(equalTo: lastBottom, constant: 5)
-            ])
-            lastBottom = bar.bottomAnchor
+        // Its name, with the time it has been running on the right.
+        let titleRow = NSView()
+        let titleLabel = label(rowData.title, font: fonts.title, color: AppTheme.primaryText)
+        titleLabel.toolTip = rowData.title
+        let running = label(Self.runningText(rowData), font: fonts.running, color: AppTheme.mutedText)
+        running.tag = Self.runningLabelTag
+        running.setContentCompressionResistancePriority(.required, for: .horizontal)
+        running.setContentHuggingPriority(.required, for: .horizontal)
+        for view in [titleLabel, running] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            titleRow.addSubview(view)
         }
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: titleRow.leadingAnchor),
+            titleLabel.topAnchor.constraint(equalTo: titleRow.topAnchor),
+            titleLabel.bottomAnchor.constraint(equalTo: titleRow.bottomAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: running.leadingAnchor, constant: -6),
+            running.trailingAnchor.constraint(equalTo: titleRow.trailingAnchor),
+            running.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor)
+        ])
+        addFullWidth(titleRow)
 
-        // "N files changed" for the tab's agents this turn. The line spans
-        // the row so a click anywhere on it opens the turn.
-        var filesBottom = lastBottom
-        if rowData.files.count > 0 {
-            let count = rowData.files.count
-            let label = NSTextField(labelWithString: count == 1 ? "1 file changed" : "\(count) files changed")
-            label.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-            label.textColor = AppTheme.mutedText
-            label.identifier = NSUserInterfaceItemIdentifier(Self.filesLineIdentifier)
-            label.translatesAutoresizingMaskIntoConstraints = false
-            cell.addSubview(label)
-            NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-                label.topAnchor.constraint(equalTo: lastBottom, constant: 2),
-                label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8)
-            ])
-            filesBottom = label.bottomAnchor
-        }
-
-        // The tab's open task: its id and title, then a line per worker that
-        // opens its pane when clicked.
-        if let task = rowData.task {
-            var lines: [(text: String, color: NSColor, paneID: UUID?)] = [
-                ("Task \(task.id)\(task.title.isEmpty ? "" : " · \(task.title)")", AppTheme.mutedText, nil)
-            ]
-            for worker in task.workers {
-                let name = worker.role.isEmpty ? worker.id : "\(worker.id) \(worker.role)"
-                lines.append(("  \(name) · \(worker.status)", PaneHeaderView.color(for: worker.tone), worker.paneID))
-            }
-            for line in lines {
-                let label = NSTextField(labelWithString: line.text)
-                label.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-                label.textColor = line.color
-                label.lineBreakMode = .byTruncatingTail
-                if let paneID = line.paneID {
-                    label.identifier = NSUserInterfaceItemIdentifier(Self.workerLinePrefix + paneID.uuidString)
+        var previous: NSView = titleRow
+        for line in Self.lines(for: rowData) {
+            let view: NSView
+            switch line {
+            case .status:
+                let status = label(Self.statusText(rowData), font: fonts.line, color: tone)
+                status.tag = Self.detailLabelTag
+                view = status
+            case .placeAndUsage:
+                let usage = label(Self.placeAndUsageText(rowData), font: fonts.line, color: AppTheme.secondaryText)
+                usage.toolTip = rowData.usage.map(Self.telemetryTooltip)
+                view = usage
+            case .reply:
+                view = label("“\(rowData.lastReply ?? "")”", font: fonts.reply, color: AppTheme.mutedText)
+            case .files:
+                let count = rowData.files.count
+                let files = label(
+                    count == 1 ? "1 file changed" : "\(count) files changed",
+                    font: NSFont.systemFont(ofSize: 11),
+                    color: AppTheme.mutedText
+                )
+                // Its checks: "1 check failed" in red, "checks running" in
+                // amber, "checks passed" in the line's own muted colour.
+                if let checks = rowData.checks {
+                    let font = NSFont.systemFont(ofSize: 11)
+                    let text = NSMutableAttributedString(string: files.stringValue, attributes: [.font: font, .foregroundColor: AppTheme.mutedText])
+                    text.append(NSAttributedString(string: "  \u{00B7}  ", attributes: [.font: font, .foregroundColor: AppTheme.mutedText]))
+                    let color = checks.state == .failed ? AppTheme.error : checks.state == .running ? AppTheme.warning : AppTheme.mutedText
+                    text.append(NSAttributedString(string: VerifySummary.paneText(checks), attributes: [.font: font, .foregroundColor: color]))
+                    files.attributedStringValue = text
                 }
-                label.translatesAutoresizingMaskIntoConstraints = false
-                cell.addSubview(label)
-                NSLayoutConstraint.activate([
-                    label.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-                    label.topAnchor.constraint(equalTo: filesBottom, constant: 2),
-                    label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8)
-                ])
-                filesBottom = label.bottomAnchor
+                files.identifier = NSUserInterfaceItemIdentifier(Self.filesLineIdentifier)
+                files.toolTip = "Open this turn's changes"
+                view = files
+            case .contextBar:
+                guard let usage = rowData.usage, let fraction = usage.contextFraction() else { continue }
+                let bar = Self.makeContextBar(fraction: fraction, height: Self.contextBarHeight(nested: nested))
+                bar.toolTip = Self.contextTooltip(usage)
+                stack.setCustomSpacing(Self.contextBarGap(nested: nested), after: previous)
+                view = bar
             }
+            addFullWidth(view)
+            previous = view
         }
 
         return cell
     }
 
-    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        guard row < rows.count else { return 42 }
-        let rowData = rows[row]
-        return Self.rowHeight(
-            telemetryLines: Self.telemetryLines(for: rowData).count,
-            hasContextBar: rowData.usage?.contextFraction() != nil,
-            files: rowData.files,
-            taskLines: rowData.task.map { 1 + $0.workers.count } ?? 0
-        )
-    }
-
-    /// A row's height: the title and state lines, 16 per telemetry line and
-    /// for the files-changed line, and the context bar. Internal for unit tests.
-    static func rowHeight(telemetryLines: Int, hasContextBar: Bool, files: AgentRowFiles, taskLines: Int = 0) -> CGFloat {
-        var height: CGFloat = 42 + CGFloat(telemetryLines + files.lineCount + taskLines) * 16
-        if hasContextBar { height += 9 }
-        return height
+    /// A group's tree: down from a lead's dot to the bottom of its row,
+    /// through each worker row, ending at the last worker's dot, with a short
+    /// tick into each worker's dot.
+    private func addTreeLines(to cell: NSView, row: Row, dot: NSView) {
+        let color = AppTheme.mutedText.withAlphaComponent(0.45).cgColor
+        func line() -> NSView {
+            let view = NSView()
+            view.wantsLayer = true
+            view.layer?.backgroundColor = color
+            view.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(view)
+            return view
+        }
+        if row.depth == 0 {
+            guard row.children > 0 else { return }
+            let down = line()
+            NSLayoutConstraint.activate([
+                down.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: Self.treeX),
+                down.widthAnchor.constraint(equalToConstant: 1),
+                down.topAnchor.constraint(equalTo: dot.bottomAnchor),
+                down.bottomAnchor.constraint(equalTo: cell.bottomAnchor)
+            ])
+            return
+        }
+        let down = line()
+        let tick = line()
+        NSLayoutConstraint.activate([
+            down.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: Self.treeX),
+            down.widthAnchor.constraint(equalToConstant: 1),
+            down.topAnchor.constraint(equalTo: cell.topAnchor),
+            row.groupLast
+                ? down.bottomAnchor.constraint(equalTo: dot.centerYAnchor)
+                : down.bottomAnchor.constraint(equalTo: cell.bottomAnchor),
+            tick.leadingAnchor.constraint(equalTo: down.leadingAnchor),
+            tick.trailingAnchor.constraint(equalTo: dot.leadingAnchor, constant: -2),
+            tick.heightAnchor.constraint(equalToConstant: 1),
+            tick.centerYAnchor.constraint(equalTo: dot.centerYAnchor)
+        ])
     }
 
     // MARK: - Context bar
 
     /// A thin two-layer bar (muted track + colored fill) whose fill spans
     /// `fraction` of the width. Color shifts green→yellow→red as it fills.
-    private static func makeContextBar(fraction: Double) -> NSView {
+    private static func makeContextBar(fraction: Double, height: CGFloat) -> NSView {
         let track = NSView()
         track.wantsLayer = true
         track.layer?.backgroundColor = AppTheme.divider.withAlphaComponent(0.6).cgColor
-        track.layer?.cornerRadius = 2
+        track.layer?.cornerRadius = height / 2
 
         let fill = NSView()
         fill.wantsLayer = true
         fill.layer?.backgroundColor = contextBarColor(fraction).cgColor
-        fill.layer?.cornerRadius = 2
+        fill.layer?.cornerRadius = height / 2
         fill.translatesAutoresizingMaskIntoConstraints = false
         track.addSubview(fill)
         track.translatesAutoresizingMaskIntoConstraints = false
 
         NSLayoutConstraint.activate([
-            track.heightAnchor.constraint(equalToConstant: 4),
+            track.heightAnchor.constraint(equalToConstant: height),
             fill.leadingAnchor.constraint(equalTo: track.leadingAnchor),
             fill.topAnchor.constraint(equalTo: track.topAnchor),
             fill.bottomAnchor.constraint(equalTo: track.bottomAnchor),
@@ -910,6 +1032,21 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         let window = usage.contextWindow()
         let percent = Int((fraction * 100).rounded())
         return "context \(TelemetryFormat.compactTokens(usage.contextTokens)) / \(TelemetryFormat.compactTokens(window)) (\(percent)%)"
+    }
+}
+
+/// The inbox's table: Enter opens the selected row.
+private final class InboxTableView: NSTableView {
+    var onEnter: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        // Return and keypad Enter, with no modifiers.
+        if (event.keyCode == 36 || event.keyCode == 76),
+           event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty {
+            onEnter?()
+            return
+        }
+        super.keyDown(with: event)
     }
 }
 

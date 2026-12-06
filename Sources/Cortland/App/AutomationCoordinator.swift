@@ -20,6 +20,15 @@ protocol AutomationHost: DiffApprovalHost {
     func automationCreateNewTab(workingDirectory: String?) -> Bool
     func automationOpenFile(_ url: URL)
     func automationSetActiveTabAgentState(_ state: AgentState)
+    /// `verify_run`: runs the checks for the pane's repository; `done` gets
+    /// the run's start, its results (`wait`), or why it can't run.
+    func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void)
+}
+
+extension AutomationHost {
+    func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void) {
+        done(.failed("Checks aren't available in this window"))
+    }
 }
 
 /// Translates IPC commands (from `cortland-ctl`, `cortland-mcp`, and the
@@ -580,7 +589,60 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             handleExtensionInstall(url: url, completion: completion)
         case .extensionUpdate(let id):
             handleExtensionUpdate(id: id, completion: completion)
+        case .verifyRun(let ref, let wait):
+            var target: UUID?
+            if let ref {
+                guard let resolved = resolvedPaneID(ref, orFail: completion) else { return }
+                target = resolved
+            } else {
+                target = callerPane(callerPID)
+            }
+            handleVerifyRun(paneID: target, wait: wait, completion: completion)
         }
+    }
+
+    /// `verify_run` (Linux protocol §13.7): the per-project checks for a
+    /// pane's repository, answered when they start, or with `wait` when they
+    /// finish.
+    private func handleVerifyRun(paneID: UUID?, wait: Bool, completion: @escaping @Sendable (IPCResponse) -> Void) {
+        guard let paneID else {
+            completion(IPCResponse(ok: false, error: "verify needs a pane: run it inside one, or name one with --pane"))
+            return
+        }
+        guard let pane = automationPane(id: paneID)?.pane, pane.paneType == .terminal else {
+            completion(IPCResponse(ok: false, error: "Terminal pane not found"))
+            return
+        }
+        host?.automationRunChecks(paneID: pane.id, wait: wait) { reply in
+            completion(Self.verifyResponse(reply))
+        }
+    }
+
+    static func verifyResponse(_ reply: VerifyModel.ControlReply) -> IPCResponse {
+        var result = IPCResult()
+        switch reply {
+        case .failed(let error):
+            return IPCResponse(ok: false, error: error)
+        case .started(let root):
+            result.root = root
+            result.status = "running"
+        case .finished(let state):
+            result.root = state.root
+            result.status = state.status.rawValue
+            result.passed = state.passed
+            result.failed = state.failed
+            result.checks = state.checks.map {
+                IPCVerifyCheck(
+                    name: $0.name,
+                    command: $0.command,
+                    state: $0.state == .timedOut ? "timed_out" : $0.state.rawValue,
+                    exitCode: $0.exitCode,
+                    durationMS: $0.durationMs,
+                    outputTail: $0.outputTail
+                )
+            }
+        }
+        return IPCResponse(ok: true, result: result)
     }
 
     // MARK: - Per-command handlers

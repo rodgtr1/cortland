@@ -56,9 +56,11 @@ nonisolated struct IPCCommand: Codable, Sendable {
     let role: String?
     let doneWhen: String?
     let brief: Bool?
+    /// `verify_run`: answer when the checks finish rather than when they start.
+    var wait: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief
+        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief, wait
         case doneWhen = "done_when"
         case paneID = "pane_id"
         case timeoutMS = "timeout_ms"
@@ -193,6 +195,13 @@ nonisolated struct IPCResult: Codable, Sendable {
     var done: Bool? = nil
     var lead: String? = nil
     var workers: [IPCTaskWorker]? = nil
+    /// `verify_run` (Linux protocol §13.7): the repository root, the run's
+    /// status, and with `wait` its results.
+    var root: String? = nil
+    var status: String? = nil
+    var passed: Int? = nil
+    var failed: Int? = nil
+    var checks: [IPCVerifyCheck]? = nil
 
     init(
         panes: [IPCPaneInfo]? = nil,
@@ -242,6 +251,24 @@ nonisolated struct IPCWorkerEvent: Codable, Sendable, Equatable {
         case type, name, at, state, task, worker
         case paneID = "pane_id"
         case exitCode = "exit_code"
+    }
+}
+
+/// One check's result, for `verify_run` with `wait`.
+nonisolated struct IPCVerifyCheck: Codable, Sendable, Equatable {
+    let name: String
+    let command: String
+    /// passed, failed, timed_out or cancelled
+    let state: String
+    let exitCode: Int
+    let durationMS: Int
+    let outputTail: String
+
+    enum CodingKeys: String, CodingKey {
+        case name, command, state
+        case exitCode = "exit_code"
+        case durationMS = "duration_ms"
+        case outputTail = "output_tail"
     }
 }
 
@@ -360,6 +387,8 @@ nonisolated enum IPCCommandType {
     case extensionValidate(folder: String)
     case extensionInstall(url: String)
     case extensionUpdate(id: String)
+    /// Runs the per-project checks for a pane's repository; nil pane: the caller's.
+    case verifyRun(paneID: PaneRef?, wait: Bool)
 
     /// Outcome of parsing an `IPCCommand`, distinguishing "unknown command"
     /// from "known command, invalid arguments" straight from the switch in
@@ -555,6 +584,12 @@ nonisolated enum IPCCommandType {
                 return .invalidArguments
             }
             return .command(.extensionUpdate(id: id))
+        case "verify_run":
+            if let raw = command.paneID {
+                guard let paneID = PaneRef(raw) else { return .invalidArguments }
+                return .command(.verifyRun(paneID: paneID, wait: command.wait ?? false))
+            }
+            return .command(.verifyRun(paneID: nil, wait: command.wait ?? false))
         default:
             return .unknownAction
         }

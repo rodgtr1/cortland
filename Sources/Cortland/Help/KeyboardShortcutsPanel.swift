@@ -63,6 +63,7 @@ class KeyboardShortcutsPanel: NSPanel {
 
         // Agents
         (.focusAgentAttention, "Jump to next agent needing attention", "Agents"),
+        (.focusAgentInbox, "Put the keys in the Agents inbox (Up/Down, Enter opens)", "Agents"),
 
         // Files
         (.quickOpen, "Quick open: search file names", "Files"),

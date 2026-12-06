@@ -392,6 +392,12 @@ extension AutomationCoordinator {
         return (status, tone)
     }
 
+    /// `text` on one line, at most 200 characters, for an Agents panel row.
+    static func oneLine(_ text: String) -> String {
+        let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return line.count > 200 ? String(line.prefix(199)) + "…" : line
+    }
+
     /// Puts each task's state on its panes' headers and its lead's tab, and
     /// tells the Agents panel.
     func refreshTaskViews() {
@@ -414,19 +420,36 @@ extension AutomationCoordinator {
                             status: waiting > 0 ? "\(waiting) waiting on lead" : open == 1 ? "1 worker" : "\(open) workers",
                             tone: waiting > 0 ? .waiting : .quiet
                         )
-                        summary = TabTaskSummary(id: task.id, title: task.title, workers: task.workers.map { worker in
-                            let badge = workerTag(worker)
-                            return TabTaskSummary.Worker(
-                                id: worker.id, role: worker.role, status: badge.status, tone: badge.tone, paneID: worker.paneID
-                            )
-                        })
+                        summary = taskSummary(task)
                     }
                 }
                 pane.taskTag = tag
             }
+            // A lead whose task is done still heads the workers of it whose
+            // panes are open: the newest such task.
+            if summary == nil {
+                let paneIDs = Set(tab.panes.map(\.id))
+                summary = desk.tasks.values
+                    .filter { paneIDs.contains($0.leadPane) && $0.workers.contains { $0.paneID.map { self.pane($0) != nil } ?? false } }
+                    .max { $0.created < $1.created }
+                    .map(taskSummary)
+            }
             tab.task = summary
         }
         NotificationCenter.default.post(name: .workerDeskChanged, object: nil)
+    }
+
+    /// `task` and its workers for the Agents panel.
+    private func taskSummary(_ task: TaskBoard.Task) -> TabTaskSummary {
+        TabTaskSummary(id: task.id, title: task.title, leadPane: task.leadPane, done: task.done, workers: task.workers.map { worker in
+            let badge = workerTag(worker)
+            // Its last word to the lead: the newest entry it wrote that isn't a note.
+            let last = task.log.last { $0.from == worker.label && $0.kind != "note" }?.text ?? ""
+            return TabTaskSummary.Worker(
+                id: worker.id, role: worker.role, status: badge.status, tone: badge.tone, paneID: worker.paneID,
+                lastReply: Self.oneLine(last)
+            )
+        })
     }
 
     private func taskResult(_ task: TaskBoard.Task) -> IPCResult {

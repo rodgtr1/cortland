@@ -307,7 +307,10 @@ final class WorkerDeskTests: XCTestCase {
         XCTAssertTrue(file.contains("- keep the old route (you)"))
         XCTAssertTrue(file.contains("## Outcome\n\nRenamed."))
         XCTAssertNil(lead.taskTag, "a done task leaves the lead's header")
-        XCTAssertNil(tab.task)
+        // Its worker's pane is still open here, so the Agents panel keeps it
+        // under its lead.
+        XCTAssertEqual(tab.task?.done, true)
+        XCTAssertEqual(tab.task?.leadPane, lead.id)
     }
 
     func testAClosedWorkerIsRecordedAsClosed() {

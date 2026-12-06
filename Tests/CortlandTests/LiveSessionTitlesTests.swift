@@ -327,30 +327,14 @@ final class LiveSessionTitlesTests: XCTestCase {
 
     // MARK: - Agents panel
 
-    func testTabTitlingPane() {
+    func testRowTitlePrefersNameThenWorkerThenSessionTitle() {
         typealias D = AgentDashboardViewController
-        XCTAssertEqual(D.sessionTitle(customTitle: nil, activePaneIndex: 1, paneSessionTitles: ["A", "B"]), "B")
-        // The active pane has none: the first titled pane's.
-        XCTAssertEqual(D.sessionTitle(customTitle: nil, activePaneIndex: 0, paneSessionTitles: [nil, "B", "C"]), "B")
-        XCTAssertNil(D.sessionTitle(customTitle: nil, activePaneIndex: 0, paneSessionTitles: [nil, ""]))
-        // A name the person gave the tab wins.
-        XCTAssertNil(D.sessionTitle(customTitle: "Mine", activePaneIndex: 0, paneSessionTitles: ["A"]))
-        XCTAssertEqual(D.sessionTitle(customTitle: "", activePaneIndex: 0, paneSessionTitles: ["A"]), "A")
-    }
-
-    func testRowTitleAndStatusLine() {
-        typealias D = AgentDashboardViewController
-        XCTAssertEqual(D.rowTitle(tabTitle: "cortland (main)", sessionTitle: "Fix flaky watcher"), "Fix flaky watcher")
-        XCTAssertEqual(D.rowTitle(tabTitle: "cortland (main)", sessionTitle: nil), "cortland (main)")
-
-        let moved = D.statusTabTitle(tabTitle: "cortland (main)", sessionTitle: "Fix flaky watcher")
-        XCTAssertEqual(moved, "cortland (main)")
-        XCTAssertEqual(D.statusText(state: "Working", elapsed: "12s", tabTitle: moved), "Working · 12s  ·  cortland (main)")
-
-        // No session title: the status line is what it always was.
-        XCTAssertNil(D.statusTabTitle(tabTitle: "cortland (main)", sessionTitle: nil))
-        XCTAssertEqual(D.statusText(state: "Working", elapsed: "12s", tabTitle: nil), "Working · 12s")
-        XCTAssertNil(D.statusTabTitle(tabTitle: "", sessionTitle: "Fix flaky watcher"))
+        XCTAssertEqual(D.rowTitle(name: "fixer", workerID: "t1abc.1", workerRole: "impl", sessionTitle: "S", paneTitle: "p"), "fixer")
+        XCTAssertEqual(D.rowTitle(name: nil, workerID: "t1abc.1", workerRole: "impl", sessionTitle: "S", paneTitle: "p"), "impl")
+        XCTAssertEqual(D.rowTitle(name: nil, workerID: "t1abc.1", workerRole: "", sessionTitle: "S", paneTitle: "p"), "t1abc.1")
+        XCTAssertEqual(D.rowTitle(name: nil, workerID: nil, workerRole: nil, sessionTitle: "Fix flaky watcher", paneTitle: "cortland (main)"), "Fix flaky watcher")
+        XCTAssertEqual(D.rowTitle(name: "", workerID: nil, workerRole: nil, sessionTitle: nil, paneTitle: "cortland (main)"), "cortland (main)")
+        XCTAssertEqual(D.rowTitle(name: nil, workerID: nil, workerRole: nil, sessionTitle: "", paneTitle: ""), "Terminal")
     }
 
     // MARK: - IPC

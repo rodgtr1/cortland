@@ -247,27 +247,27 @@ final class AgentDashboardTurnFilesTests: XCTestCase {
     }
 
     func testRowHeightAddsOneLineForAnyNumberOfFiles() {
-        let base = AgentDashboardViewController.rowHeight(telemetryLines: 1, hasContextBar: true, files: .empty)
-        XCTAssertEqual(base, 42 + 16 + 9)
-        XCTAssertEqual(AgentDashboardViewController.rowHeight(telemetryLines: 1, hasContextBar: true, files: rowFiles(0)), base)
-        XCTAssertEqual(AgentDashboardViewController.rowHeight(telemetryLines: 1, hasContextBar: true, files: rowFiles(1)), base + 16)
-        XCTAssertEqual(AgentDashboardViewController.rowHeight(telemetryLines: 1, hasContextBar: true, files: rowFiles(8)), base + 16)
-        XCTAssertEqual(AgentDashboardViewController.rowHeight(telemetryLines: 0, hasContextBar: false, files: .empty), 42)
+        typealias D = AgentDashboardViewController
+        let base = D.rowHeight(row(.empty))
+        XCTAssertEqual(D.rowHeight(row(rowFiles(0))), base)
+        XCTAssertEqual(D.rowHeight(row(rowFiles(1))), D.rowHeight(row(rowFiles(8))))
+        XCTAssertGreaterThan(D.rowHeight(row(rowFiles(1))), base)
+        // A worker row under its lead has no files line.
+        var worker = row(rowFiles(3))
+        worker.depth = 1
+        var emptyWorker = row(.empty)
+        emptyWorker.depth = 1
+        XCTAssertEqual(D.rowHeight(worker), D.rowHeight(emptyWorker))
     }
 
     // MARK: - 5. Row equality
 
     private func row(_ files: AgentRowFiles) -> AgentDashboardViewController.Row {
         AgentDashboardViewController.Row(
-            tabIndex: 0,
-            title: "agent",
-            state: .done,
+            paneID: paneA,
+            bucket: .done,
             since: Date(timeIntervalSince1970: 10),
-            isActive: false,
-            hasCommandAttention: false,
-            usage: nil,
-            cost: nil,
-            paneTelemetries: [],
+            title: "agent",
             files: files
         )
     }

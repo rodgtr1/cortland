@@ -52,8 +52,15 @@ class PaneModel: Identifiable, Hashable {
     /// True when `currentDirectory` sits inside a linked git worktree (never the
     /// primary checkout). Drives the muted worktree glyph in the tab bar.
     var isInWorktree: Bool = false
-    var agentState: AgentState = .idle
+    var agentState: AgentState = .idle {
+        didSet {
+            if agentState != .idle, agentStartedAt == nil { agentStartedAt = Date() }
+        }
+    }
     var agentStateChangedAt = Date()
+    /// When an agent first reported a state here: the Agents panel's "time
+    /// running". Nil until then.
+    private(set) var agentStartedAt: Date?
     /// What the agent session running here is about, for the Agents panel.
     /// Set by AutomationCoordinator; nil when the pane has no titled session.
     var sessionTitle: String?

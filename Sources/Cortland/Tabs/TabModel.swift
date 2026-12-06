@@ -203,10 +203,16 @@ struct TabTaskSummary: Equatable {
         let status: String
         let tone: TaskTone
         let paneID: UUID?
+        /// What it last told its lead, on one line; empty when nothing yet.
+        var lastReply: String = ""
     }
 
     let id: String
     let title: String
+    /// The lead's pane, so the Agents panel can list workers under it.
+    let leadPane: UUID
+    /// The task is done; its lead still heads the workers whose panes are open.
+    var done = false
     let workers: [Worker]
 }
 

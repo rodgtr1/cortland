@@ -50,7 +50,10 @@ struct CortlandCtl {
 
         do {
             let request = try makeRequest(args)
-            guard let response = client.send(request) else {
+            // The server drops a parked wait_children when its client hangs up,
+            // and a half-closed write side reads as a hang-up there.
+            let waitsForChildren = request["action"] as? String == "wait_children"
+            guard let response = client.send(request, halfCloseWrite: !waitsForChildren) else {
                 fail("Cortland is not responding")
             }
             guard response["ok"] as? Bool == true else {
@@ -116,6 +119,10 @@ struct CortlandCtl {
                 if (response["result"] as? [String: Any])?["delivered"] as? Bool == false {
                     warn("warning: the lead's pane isn't taking messages; the \(args[0] == "ask" ? "question" : "report") is only in the task file")
                 }
+            } else if args.first == "verify" {
+                let result = response["result"] as? [String: Any] ?? [:]
+                printJSON(result)
+                if (result["failed"] as? Int ?? 0) > 0 { exit(1) }
             } else if args.prefix(2).elementsEqual(["worktree", "prune"]) {
                 if let text = (response["result"] as? [String: Any])?["text"] as? String, !text.isEmpty {
                     print(text)
@@ -168,9 +175,35 @@ struct CortlandCtl {
             return try worktreeRequest(Array(args.dropFirst()))
         case "extension":
             return try extensionRequest(Array(args.dropFirst()))
+        case "verify":
+            return try verifyRequest(Array(args.dropFirst()))
         default:
             throw CLIError("Unknown command: \(args[0])")
         }
+    }
+
+    /// `verify [--pane pane] [--wait]`: the pane this shell runs in, unless
+    /// one is named.
+    private static func verifyRequest(_ args: [String]) throws -> [String: Any] {
+        var request: [String: Any] = ["action": "verify_run", "wait": false]
+        var index = 0
+        while index < args.count {
+            switch args[index] {
+            case "--wait":
+                request["wait"] = true
+            case "--pane":
+                index += 1
+                guard index < args.count else { throw CLIError("--pane requires a pane") }
+                request["pane_id"] = args[index]
+            default:
+                throw CLIError("verify supports only --pane <pane> and --wait")
+            }
+            index += 1
+        }
+        if request["pane_id"] == nil, let paneID = ProcessInfo.processInfo.environment["CORTLAND_PANE_ID"] {
+            request["pane_id"] = paneID
+        }
+        return request
     }
 
     /// `extension validate <folder>`: the folder is sent as an absolute path,
@@ -651,6 +684,9 @@ struct CortlandCtl {
           worktree list [--cwd dir]                        list worktrees as JSON (branch, path, head)
           worktree remove <branch> [--cwd dir] [--force]   tear down a --worktree split
           worktree prune [--cwd dir]                       drop stale worktree entries
+          verify [--pane pane] [--wait]                    run this repository's checks ([verify] commands, or its
+                              allowed .cortland/verify.toml) as after an agent's turn;
+                              --wait prints the results as JSON and exits 1 if any failed
           events [--follow] [--pane pane] [--type agent_state|command|diff]
                               stream events as JSONL; replays current pane state on connect
           extension validate <folder>                      check an extension folder (need not be installed);

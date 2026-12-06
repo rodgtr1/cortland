@@ -20,6 +20,9 @@ public struct Config: Codable {
     public var commitMessage: CommitMessageConfig?  // Make optional for backwards compatibility
     public var sessionTitles: SessionTitlesConfig?  // Make optional for backwards compatibility
     public var skills: SkillsConfig?  // Make optional for backwards compatibility
+    /// Per-project checks after an agent turn (`Verify`). Nil when the file
+    /// has no `[verify]` section.
+    public var verify: VerifyConfig?
 
     /// True when this value is the defaults returned because the on-disk file
     /// existed but could not be read or parsed — as opposed to a legitimate
@@ -35,6 +38,7 @@ public struct Config: Codable {
         case commitMessage = "commit_message"
         case sessionTitles = "session_titles"
         case skills
+        case verify
     }
 
     public init() {
@@ -320,6 +324,26 @@ enabled = false
 #   "tab":   open it in a new tab in the background.
 #   "off":   do nothing.
 show_on_agent_done = "split"
+
+[verify]
+# Checks Cortland runs after an agent's turn that changed files, shown at the
+# top of the changes pane, in the Git panel and on the agent's row in the
+# Agents panel: each command runs through `sh -c` in the repository (or
+# worktree) root, one after another. Entries are a shell string, named after
+# its first word, or a table naming it:
+#   commands = ["swift test", { name = "lint", run = "swiftlint --strict" }]
+# A repository can set the same keys in .cortland/verify.toml (at the top
+# level or under [verify]); its commands replace these for that repository.
+# A file made on this machine runs as it is; one that came from the
+# repository's remote (a clone or pull) runs only after you allow it, and
+# Cortland asks again whenever it changes.
+commands = []
+# timeout_seconds: how long one command may run before it's stopped.
+timeout_seconds = 600
+# auto_send: hand failures to the agent whose turn it was without asking, at
+# most max_auto_rounds times in a row (reset when the checks pass).
+auto_send = false
+max_auto_rounds = 2
 
 [commit_message]
 # The Generate button in the Git panel.

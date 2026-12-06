@@ -16,6 +16,7 @@ protocol PaletteCommandHost: AnyObject {
     func cycleTabs(forward: Bool)
     func closeActiveTab()
     func focusAgentAttentionTab()
+    func focusAgentInbox()
 
     // Panes
     func splitActivePane(direction: SplitDirection)
@@ -280,6 +281,8 @@ final class PaletteCommandRegistry {
             break // handled in handleKeyDown
         case .focusAgentAttention:
             host.focusAgentAttentionTab()
+        case .focusAgentInbox:
+            host.focusAgentInbox()
         case .toggleArcade:
             toggleArcade()
         case .toggleMarkdownReadMode:

@@ -192,6 +192,10 @@ class MainWindowController: NSWindowController {
     private var sessionSaveTimer: Timer?
     /// Owns IPC command translation and the hook diff-approval queue.
     private var automationCoordinator: AutomationCoordinator!
+    /// Per-project checks after a turn that changed files (`VerifyModel`).
+    private let verifyModel = VerifyModel()
+    /// The question about a fetched verify.toml, while it's up.
+    private var verifyDialog: VerifyTrustDialog?
     private lazy var sessionHandoffCoordinator = SessionHandoffCoordinator(host: self)
     /// Mirrors pane attention events to native macOS notifications (opt-in).
     private var notificationCoordinator: NotificationCoordinator!
@@ -253,6 +257,8 @@ class MainWindowController: NSWindowController {
 
         setupIPC()
         Log.debug("✅ IPC server started", category: "app")
+
+        setupVerify()
 
         notificationCoordinator = NotificationCoordinator(
             host: self,
@@ -453,6 +459,7 @@ class MainWindowController: NSWindowController {
         // Don't strand hook processes blocked on approval: let the coordinator
         // cancel the visible sheet and resolve the queue.
         automationCoordinator?.prepareForWindowClose()
+        verifyModel.stopAll()
 
         // Tie Preferences to the main window's lifecycle. Otherwise it's a
         // separate NSWindow that keeps the app alive (and visible) after the
@@ -653,6 +660,7 @@ class MainWindowController: NSWindowController {
 
         notificationCoordinator?.updateConfig(newConfig.notifications ?? NotificationsConfig())
         syncAgentAutoApprove()
+        verifyModel.reloadAll()
     }
 
     private func configureWindowBackgroundEffect() {
@@ -760,6 +768,18 @@ class MainWindowController: NSWindowController {
             name: .pendingApprovalsChanged,
             object: nil
         )
+
+        // A failed command counts toward the Agents badge.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(paneCommandAttentionChanged),
+            name: .paneCommandAttentionChanged,
+            object: nil
+        )
+    }
+
+    @objc private func paneCommandAttentionChanged() {
+        refreshAgentsBadge()
     }
 
     @objc private func terminalCWDChanged(_ notification: Notification) {
@@ -922,10 +942,12 @@ class MainWindowController: NSWindowController {
     }
 
     /// Updates the activity-bar badge with everything waiting on the user:
-    /// tabs whose agent needs input, plus edits queued for approval.
+    /// agents that need input or whose command failed (not counting one held
+    /// by an edit for review), plus edits queued for approval.
     func refreshAgentsBadge() {
-        let waiting = tabs.filter { $0.agentState == .ready }.count
-        activityBarView.updateAgentsBadge(count: waiting + ApprovalQueue.shared.pending.count)
+        let pending = ApprovalQueue.shared.pending
+        let waiting = AgentInbox.needsYou(panes: tabs.flatMap(\.panes), held: Set(pending.compactMap(\.paneID)))
+        activityBarView.updateAgentsBadge(count: waiting + pending.count)
     }
 
     /// The last pending-approval count, so queue-change notifications can tell
@@ -1325,13 +1347,12 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     /// After an agent pane finishes a turn: when that turn took a snapshot
-    /// and changed files, shows the turn in a changes pane per
-    /// `[changes] show_on_agent_done`. The lookup and diff run on the
+    /// and changed files, runs the project's checks (`VerifyModel`) and shows
+    /// the turn in a changes pane per `[changes] show_on_agent_done` ("off"
+    /// only keeps the pane from opening). The lookup and diff run on the
     /// snapshot queue, after the turn's own snapshot.
     private func showChangesIfTurnChangedFiles(pane: PaneModel, from previous: AgentState, to next: AgentState) {
-        guard next == .done,
-              (config.changes ?? ChangesConfig()).showOnAgentDoneSetting != .off,
-              let cwd = pane.resolvedWorkingDirectory() else { return }
+        guard next == .done, let cwd = pane.resolvedWorkingDirectory() else { return }
         let paneID = pane.id
         let turnStartedAt = pane.terminalViewController?.turnSnapshotRequestedAt
         TurnSnapshotService.queue.async {
@@ -1346,7 +1367,85 @@ extension MainWindowController: SidebarContainerDelegate {
             )
             guard snapshot != nil else { return }
             DispatchQueue.main.async { [weak self] in
-                self?.showFinishedTurn(agentPaneID: paneID, repositoryPath: root)
+                guard let self else { return }
+                self.verifyModel.turnFinished(pane: paneID, root: root)
+                if (self.config.changes ?? ChangesConfig()).showOnAgentDoneSetting != .off {
+                    self.showFinishedTurn(agentPaneID: paneID, repositoryPath: root)
+                }
+            }
+        }
+    }
+
+    // MARK: - Per-project checks
+
+    private func setupVerify() {
+        VerifyModel.shared = verifyModel
+        verifyModel.environment = VerifyModel.Environment(
+            globalTable: { [weak self] in self?.config.verify },
+            panes: { [weak self] in self?.verifyPanes() ?? [] },
+            sendToAgent: { [weak self] paneID, text in self?.sendReviewComments(text, toPane: paneID) ?? false },
+            copyToClipboard: { text in
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        )
+        // An answer that couldn't be saved: said where it can't be missed.
+        verifyModel.onTrustSaveFailed = { [weak self] _, message in
+            guard let window = self?.window else { return }
+            let alert = NSAlert()
+            alert.messageText = "Couldn't Save Your Answer"
+            alert.informativeText = message
+            alert.addButton(withTitle: "OK")
+            alert.beginSheetModal(for: window)
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(verifyChecksChanged), name: .verifyChecksChanged, object: verifyModel
+        )
+    }
+
+    /// Every terminal pane, for the checks: where it is, whether an agent
+    /// runs there, and how failures sent to it name it.
+    private func verifyPanes() -> [VerifyModel.PaneInfo] {
+        tabs.flatMap { tab in
+            tab.panes.enumerated().compactMap { index, pane -> VerifyModel.PaneInfo? in
+                guard pane.paneType == .terminal else { return nil }
+                let name = automationCoordinator?.paneTelemetry[pane.id]?.model.map(TelemetryFormat.shortModel) ?? "Agent"
+                let place = tab.panes.count > 1 ? "\(tab.title) · pane \(index + 1)" : tab.title
+                return VerifyModel.PaneInfo(
+                    id: pane.id,
+                    directory: pane.resolvedWorkingDirectory() ?? pane.currentDirectory,
+                    runsAgent: pane.agentState != .idle && pane.terminalViewController != nil,
+                    label: "\(name) · \(place)"
+                )
+            }
+        }
+    }
+
+    /// Shows the question about a fetched verify.toml, one at a time, and
+    /// keeps the one that's up current.
+    @objc private func verifyChecksChanged() {
+        let wanted = verifyModel.prompt
+        if let dialog = verifyDialog {
+            guard dialog.prompt != wanted else { return }
+            // Answered elsewhere, or the file changed: close it unanswered
+            // and show what's wanted now.
+            verifyDialog = nil
+            dialog.close()
+        }
+        guard let wanted, let window else { return }
+        let dialog = VerifyTrustDialog(prompt: wanted)
+        verifyDialog = dialog
+        dialog.present(on: window) { [weak self] answer in
+            guard let self, self.verifyDialog === dialog else { return }
+            self.verifyDialog = nil
+            switch answer {
+            case .allowAlways: self.verifyModel.allowAlways(wanted.root, hash: wanted.hash)
+            case .allowOnce: self.verifyModel.allowOnce(wanted.root, hash: wanted.hash)
+            case .deny: self.verifyModel.deny(wanted.root, hash: wanted.hash)
+            case .notNow: self.verifyModel.dismiss(wanted.root)
+            case .openFile:
+                self.verifyModel.dismiss(wanted.root)
+                self.openFileInEditor(URL(fileURLWithPath: wanted.file))
             }
         }
     }
@@ -1948,6 +2047,22 @@ extension MainWindowController: AutomationHost {
         createNewTab(workingDirectory: workingDirectory)
     }
 
+    func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void) {
+        guard let cwd = tabs.lazy.flatMap(\.panes).first(where: { $0.id == paneID })?.resolvedWorkingDirectory() else {
+            done(.failed("That pane isn't in a git repository"))
+            return
+        }
+        // Called back on the main thread only.
+        nonisolated(unsafe) let done = done
+        DispatchQueue.global(qos: .userInitiated).async {
+            let root = GitService().repositoryRoot(from: cwd)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return done(.failed("Checks aren't available in this window")) }
+                self.verifyModel.runForPane(paneID, root: root, wait: wait, done: done)
+            }
+        }
+    }
+
     func automationOpenFile(_ url: URL) {
         openFileInEditor(url)
     }
@@ -2008,6 +2123,11 @@ extension MainWindowController: PaletteCommandHost {
 
     func focusAgentAttentionTab() {
         jumpToNextAttentionTab()
+    }
+
+    func focusAgentInbox() {
+        showPanel(.agents)
+        sidebarContainerView.focusAgentInbox()
     }
 
     func splitActivePane(direction: SplitDirection) {

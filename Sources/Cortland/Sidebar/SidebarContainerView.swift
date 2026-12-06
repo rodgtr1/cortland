@@ -215,6 +215,11 @@ class SidebarContainerView: NSView {
         }
     }
 
+    /// Puts the keys in the Agents panel's inbox; call after showing it.
+    func focusAgentInbox() {
+        (controller(for: .agents) as? AgentDashboardViewController)?.focusInbox()
+    }
+
     func showPanel(_ panel: SidebarPanel) {
         // Hide the current panel's view (only if it was ever created).
         panelControllers[currentPanel]?.view.removeFromSuperview()
@@ -468,10 +473,6 @@ class SidebarContainerView: NSView {
 extension SidebarContainerView: AgentDashboardDelegate {
     func agentDashboardTabs(_ dashboard: AgentDashboardViewController) -> [TabModel] {
         delegate?.sidebarContainerTabs(self) ?? []
-    }
-
-    func agentDashboard(_ dashboard: AgentDashboardViewController, didSelectTabAt index: Int) {
-        delegate?.sidebarContainer(self, didRequestSwitchToTab: index)
     }
 
     func agentDashboard(_ dashboard: AgentDashboardViewController, didSelectPane paneID: UUID) {
