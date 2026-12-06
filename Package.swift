@@ -154,9 +154,18 @@ let package = Package(
                 .unsafeFlags(["-swift-version", "6"])
             ]
         ),
+        // The cortlandd wire protocol (framing and Milestone 1 messages),
+        // byte-compatible with cortland-linux's src/daemonprotocol.h.
+        .target(
+            name: "CortlandDaemonProtocol",
+            path: "Sources/CortlandDaemonProtocol",
+            swiftSettings: [
+                .unsafeFlags(["-swift-version", "6"])
+            ]
+        ),
         .testTarget(
             name: "CortlandTests",
-            dependencies: ["Cortland", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandMCPCore"],
+            dependencies: ["Cortland", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandMCPCore", "CortlandDaemonProtocol"],
             path: "Tests/CortlandTests"
         ),
     ]

@@ -1,0 +1,404 @@
+import Foundation
+
+// Typed Milestone 1 messages (cortland-linux docs/cortlandd.md, "Protocol
+// Version Handshake" and "Session & I/O Frames"; binary layouts from
+// daemonprotocol.h). JSON payloads are written the way Qt's
+// QJsonDocument::Compact writes a QJsonObject: no whitespace, keys in sorted
+// order, `/` unescaped. Decoding ignores JSON fields it does not know, so later
+// additive fields (agentState, windowToken, displaced, attachedCount, ...) are
+// tolerated.
+
+public enum DaemonMessage: Equatable, Sendable {
+    case hello(version: UInt32)
+    case helloAck(HelloAck)
+    case spawn(SpawnRequest)
+    case spawned(SpawnedReply)
+    case attach(AttachRequest)
+    case attached(AttachedReply)
+    /// Raw PTY input bytes.
+    case input(Data)
+    /// Raw PTY output bytes (live output and replay chunks alike).
+    case output(Data)
+    case resize(TerminalSize)
+    /// nil kills the session attached on this connection (an empty payload).
+    case kill(sessionId: String?)
+    case exited(code: Int32)
+    case replayDone
+    case killAll
+    case ack(AckReply)
+    case list
+    case sessionList(SessionList)
+    case error(String)
+    /// A frame type this module does not model (handoff, Milestone 2+, or unassigned).
+    case unknown(type: UInt8, payload: Data)
+
+    public var frame: DaemonFrame {
+        get throws {
+            switch self {
+            case .hello(let version):
+                var p = Data()
+                appendUInt32BE(version, to: &p)
+                return DaemonFrame(.hello, payload: p)
+            case .helloAck(let ack):
+                var p = Data()
+                appendUInt32BE(ack.serverVersion, to: &p)
+                p.append(ack.ok ? 1 : 0)
+                p.append(Data(ack.text.utf8))
+                return DaemonFrame(.helloAck, payload: p)
+            case .spawn(let v): return DaemonFrame(.spawn, payload: try encodeJSON(v))
+            case .spawned(let v): return DaemonFrame(.spawned, payload: try encodeJSON(v))
+            case .attach(let v): return DaemonFrame(.attach, payload: try encodeJSON(v))
+            case .attached(let v): return DaemonFrame(.attached, payload: try encodeJSON(v))
+            case .input(let bytes): return DaemonFrame(.input, payload: bytes)
+            case .output(let bytes): return DaemonFrame(.output, payload: bytes)
+            case .resize(let size):
+                var p = Data()
+                appendUInt16BE(clampUInt16(size.cols), to: &p)
+                appendUInt16BE(clampUInt16(size.rows), to: &p)
+                appendUInt16BE(clampUInt16(size.pixelWidth), to: &p)
+                appendUInt16BE(clampUInt16(size.pixelHeight), to: &p)
+                return DaemonFrame(.resize, payload: p)
+            case .kill(let sessionId):
+                return DaemonFrame(.kill, payload: Data((sessionId ?? "").utf8))
+            case .exited(let code):
+                var p = Data()
+                appendUInt32BE(UInt32(bitPattern: code), to: &p)
+                return DaemonFrame(.exited, payload: p)
+            case .replayDone: return DaemonFrame(.replayDone)
+            case .killAll: return DaemonFrame(.killAll)
+            case .ack(let v): return DaemonFrame(.ack, payload: try encodeJSON(v))
+            case .list: return DaemonFrame(.list)
+            case .sessionList(let v): return DaemonFrame(.sessionList, payload: try encodeJSON(v))
+            case .error(let message): return DaemonFrame(.error, payload: Data(message.utf8))
+            case .unknown(let type, let payload): return DaemonFrame(type: type, payload: payload)
+            }
+        }
+    }
+
+    /// The full wire bytes for this message.
+    public func encoded() throws -> Data {
+        try frame.encoded()
+    }
+
+    public init(frame: DaemonFrame) throws {
+        guard let type = frame.frameType else {
+            self = .unknown(type: frame.type, payload: frame.payload)
+            return
+        }
+        let p = frame.payload
+        switch type {
+        case .hello:
+            // decodeHello: exactly 4 bytes.
+            guard p.count == 4 else { throw DaemonProtocolError.malformedPayload(type, "expected 4 bytes, got \(p.count)") }
+            self = .hello(version: readUInt32BE(p, at: p.startIndex))
+        case .helloAck:
+            // decodeHelloAck: at least 5 bytes; any non-zero ok byte is true.
+            guard p.count >= 5 else { throw DaemonProtocolError.malformedPayload(type, "expected at least 5 bytes, got \(p.count)") }
+            let s = p.startIndex
+            self = .helloAck(HelloAck(
+                serverVersion: readUInt32BE(p, at: s),
+                ok: p[s + 4] != 0,
+                text: String(decoding: p[(s + 5)...], as: UTF8.self)
+            ))
+        case .spawn: self = .spawn(try decodeJSON(type, p))
+        case .spawned: self = .spawned(try decodeJSON(type, p))
+        case .attach: self = .attach(try decodeJSON(type, p))
+        case .attached: self = .attached(try decodeJSON(type, p))
+        case .input: self = .input(p)
+        case .output: self = .output(p)
+        case .resize:
+            // decodeResize: exactly 8 bytes.
+            guard p.count == 8 else { throw DaemonProtocolError.malformedPayload(type, "expected 8 bytes, got \(p.count)") }
+            let s = p.startIndex
+            self = .resize(TerminalSize(
+                cols: Int(readUInt16BE(p, at: s)),
+                rows: Int(readUInt16BE(p, at: s + 2)),
+                pixelWidth: Int(readUInt16BE(p, at: s + 4)),
+                pixelHeight: Int(readUInt16BE(p, at: s + 6))
+            ))
+        case .kill:
+            // handleKill: empty payload means the attached session; otherwise a trimmed UTF-8 id.
+            let id = String(decoding: p, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            self = .kill(sessionId: p.isEmpty ? nil : id)
+        case .exited:
+            // decodeExited: exactly 4 bytes, int32 BE.
+            guard p.count == 4 else { throw DaemonProtocolError.malformedPayload(type, "expected 4 bytes, got \(p.count)") }
+            self = .exited(code: Int32(bitPattern: readUInt32BE(p, at: p.startIndex)))
+        case .replayDone: self = .replayDone
+        case .killAll: self = .killAll
+        case .ack: self = .ack(try decodeJSON(type, p))
+        case .list: self = .list
+        case .sessionList: self = .sessionList(try decodeJSON(type, p))
+        case .error: self = .error(String(decoding: p, as: UTF8.self))
+        }
+    }
+}
+
+// MARK: - Payload types
+
+/// HelloAck: uint32 BE server version, uint8 ok, then UTF-8 text that is the
+/// server's buildId when ok, or the error message when not.
+public struct HelloAck: Equatable, Sendable {
+    public var serverVersion: UInt32
+    public var ok: Bool
+    public var text: String
+
+    public init(serverVersion: UInt32, ok: Bool, text: String = "") {
+        self.serverVersion = serverVersion
+        self.ok = ok
+        self.text = text
+    }
+
+    public var buildId: String? { ok ? text : nil }
+    public var error: String? { ok ? nil : text }
+}
+
+/// Resize payload: 4 x uint16 BE. Values are clamped to 0...65535 on encode, as
+/// encodeResize does.
+public struct TerminalSize: Equatable, Sendable {
+    public var cols: Int
+    public var rows: Int
+    public var pixelWidth: Int
+    public var pixelHeight: Int
+
+    public init(cols: Int, rows: Int, pixelWidth: Int = 0, pixelHeight: Int = 0) {
+        self.cols = cols
+        self.rows = rows
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+    }
+}
+
+/// Spawn (0x03): `{sessionId?, program, args, cwd, env, replaceEnv?, cols, rows,
+/// pixelWidth, pixelHeight, scopedToSelf, replayCapacity?, meta?}`. `env` is a
+/// list of `KEY=VALUE` strings.
+public struct SpawnRequest: Codable, Equatable, Sendable {
+    public var sessionId: String?
+    public var program: String
+    public var args: [String]
+    public var cwd: String
+    public var env: [String]
+    public var replaceEnv: Bool?
+    public var cols: Int
+    public var rows: Int
+    public var pixelWidth: Int
+    public var pixelHeight: Int
+    public var scopedToSelf: Bool
+    public var replayCapacity: Int?
+    public var meta: [String: JSONValue]?
+
+    public init(sessionId: String? = nil, program: String, args: [String] = [], cwd: String, env: [String] = [],
+                replaceEnv: Bool? = nil, cols: Int, rows: Int, pixelWidth: Int = 0, pixelHeight: Int = 0,
+                scopedToSelf: Bool = false, replayCapacity: Int? = nil, meta: [String: JSONValue]? = nil) {
+        self.sessionId = sessionId
+        self.program = program
+        self.args = args
+        self.cwd = cwd
+        self.env = env
+        self.replaceEnv = replaceEnv
+        self.cols = cols
+        self.rows = rows
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.scopedToSelf = scopedToSelf
+        self.replayCapacity = replayCapacity
+        self.meta = meta
+    }
+
+    /// Missing fields take daemonserver.cpp handleSpawn's defaults: empty
+    /// program/args/cwd/env, cols 80 and rows 24 (at least 1), pixel sizes 0 (at
+    /// least 0), scopedToSelf false. A remote-mode client sends `serverPrepare`
+    /// and `argv` without `program`; those fields are not modelled.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        program = try c.decodeIfPresent(String.self, forKey: .program) ?? ""
+        args = try c.decodeIfPresent([String].self, forKey: .args) ?? []
+        cwd = try c.decodeIfPresent(String.self, forKey: .cwd) ?? ""
+        env = try c.decodeIfPresent([String].self, forKey: .env) ?? []
+        replaceEnv = try c.decodeIfPresent(Bool.self, forKey: .replaceEnv)
+        cols = max(1, try c.decodeIfPresent(Int.self, forKey: .cols) ?? 80)
+        rows = max(1, try c.decodeIfPresent(Int.self, forKey: .rows) ?? 24)
+        pixelWidth = max(0, try c.decodeIfPresent(Int.self, forKey: .pixelWidth) ?? 0)
+        pixelHeight = max(0, try c.decodeIfPresent(Int.self, forKey: .pixelHeight) ?? 0)
+        scopedToSelf = try c.decodeIfPresent(Bool.self, forKey: .scopedToSelf) ?? false
+        replayCapacity = try c.decodeIfPresent(Int.self, forKey: .replayCapacity)
+        meta = try c.decodeIfPresent([String: JSONValue].self, forKey: .meta)
+    }
+}
+
+/// Spawned (0x04): `{ok, sessionId?, pid?, error?}`.
+public struct SpawnedReply: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var sessionId: String?
+    public var pid: Int?
+    public var error: String?
+
+    public init(ok: Bool, sessionId: String? = nil, pid: Int? = nil, error: String? = nil) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.pid = pid
+        self.error = error
+    }
+}
+
+/// Attach (0x05): `{sessionId, cols, rows, pixelWidth, pixelHeight, replay?,
+/// keepHeadless?}`. `replay` defaults to true on the daemon. A missing size
+/// field means the session's last size (daemonserver.cpp handleAttach), so the
+/// sizes are optional; a missing sessionId decodes as "" (session not found).
+public struct AttachRequest: Codable, Equatable, Sendable {
+    public var sessionId: String
+    public var cols: Int?
+    public var rows: Int?
+    public var pixelWidth: Int?
+    public var pixelHeight: Int?
+    public var replay: Bool?
+    public var keepHeadless: Bool?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        cols = try c.decodeIfPresent(Int.self, forKey: .cols)
+        rows = try c.decodeIfPresent(Int.self, forKey: .rows)
+        pixelWidth = try c.decodeIfPresent(Int.self, forKey: .pixelWidth)
+        pixelHeight = try c.decodeIfPresent(Int.self, forKey: .pixelHeight)
+        replay = try c.decodeIfPresent(Bool.self, forKey: .replay)
+        keepHeadless = try c.decodeIfPresent(Bool.self, forKey: .keepHeadless)
+    }
+
+    public init(sessionId: String, cols: Int?, rows: Int?, pixelWidth: Int? = 0, pixelHeight: Int? = 0,
+                replay: Bool? = nil, keepHeadless: Bool? = nil) {
+        self.sessionId = sessionId
+        self.cols = cols
+        self.rows = rows
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.replay = replay
+        self.keepHeadless = keepHeadless
+    }
+}
+
+/// Attached (0x06): `{ok, sessionId?, pid?, exited?, exitCode?, replayBytes?, error?}`.
+/// `replayBytes` counts exactly the replay bytes (Output frames) before ReplayDone.
+public struct AttachedReply: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var sessionId: String?
+    public var pid: Int?
+    public var exited: Bool?
+    public var exitCode: Int?
+    public var replayBytes: Int?
+    public var error: String?
+
+    public init(ok: Bool, sessionId: String? = nil, pid: Int? = nil, exited: Bool? = nil, exitCode: Int? = nil,
+                replayBytes: Int? = nil, error: String? = nil) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.pid = pid
+        self.exited = exited
+        self.exitCode = exitCode
+        self.replayBytes = replayBytes
+        self.error = error
+    }
+}
+
+/// Ack (0x0E), the reply to Kill and KillAll: `{ok, killed?, error?}`.
+public struct AckReply: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var killed: Int?
+    public var error: String?
+
+    public init(ok: Bool, killed: Int? = nil, error: String? = nil) {
+        self.ok = ok
+        self.killed = killed
+        self.error = error
+    }
+}
+
+/// SessionList (0x10), the reply to List: `{sessions: [...]}`.
+public struct SessionList: Codable, Equatable, Sendable {
+    public var sessions: [SessionInfo]
+
+    public init(sessions: [SessionInfo]) {
+        self.sessions = sessions
+    }
+}
+
+/// `{sessionId, pid, attached, exited, exitCode, replayBytes, busy?, cwd?, meta?}`.
+public struct SessionInfo: Codable, Equatable, Sendable {
+    public var sessionId: String
+    public var pid: Int
+    public var attached: Bool
+    public var exited: Bool
+    public var exitCode: Int
+    public var replayBytes: Int
+    public var busy: Bool?
+    public var cwd: String?
+    public var meta: [String: JSONValue]?
+
+    public init(sessionId: String, pid: Int, attached: Bool, exited: Bool, exitCode: Int, replayBytes: Int,
+                busy: Bool? = nil, cwd: String? = nil, meta: [String: JSONValue]? = nil) {
+        self.sessionId = sessionId
+        self.pid = pid
+        self.attached = attached
+        self.exited = exited
+        self.exitCode = exitCode
+        self.replayBytes = replayBytes
+        self.busy = busy
+        self.cwd = cwd
+        self.meta = meta
+    }
+}
+
+/// An arbitrary JSON value, for the free-form `meta` object.
+public enum JSONValue: Codable, Equatable, Sendable {
+    case null
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let b = try? c.decode(Bool.self) { self = .bool(b) }
+        else if let n = try? c.decode(Double.self) { self = .number(n) }
+        else if let s = try? c.decode(String.self) { self = .string(s) }
+        else if let a = try? c.decode([JSONValue].self) { self = .array(a) }
+        else { self = .object(try c.decode([String: JSONValue].self)) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let b): try c.encode(b)
+        case .number(let n):
+            // Integral numbers are written without a fraction, as Qt does.
+            if n.rounded() == n, abs(n) < 1e15 { try c.encode(Int64(n)) } else { try c.encode(n) }
+        case .string(let s): try c.encode(s)
+        case .array(let a): try c.encode(a)
+        case .object(let o): try c.encode(o)
+        }
+    }
+}
+
+// MARK: - Helpers
+
+private func clampUInt16(_ v: Int) -> UInt16 {
+    UInt16(min(max(v, 0), 65535))
+}
+
+private func encodeJSON<T: Encodable>(_ value: T) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    return try encoder.encode(value)
+}
+
+private func decodeJSON<T: Decodable>(_ type: FrameType, _ payload: Data) throws -> T {
+    do {
+        return try JSONDecoder().decode(T.self, from: payload)
+    } catch {
+        throw DaemonProtocolError.malformedPayload(type, "invalid JSON: \(error)")
+    }
+}
