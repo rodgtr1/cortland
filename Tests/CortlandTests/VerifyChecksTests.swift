@@ -274,6 +274,7 @@ final class VerifyChecksTests: XCTestCase {
         var global = VerifyConfig()
         var sent: [(UUID, String)] = []
         var clipboard = ""
+        var opened: [String] = []
         let pane = UUID()
         let model: VerifyModel
 
@@ -287,7 +288,8 @@ final class VerifyChecksTests: XCTestCase {
                     self.sent.append((id, text))
                     return true
                 },
-                copyToClipboard: { [unowned self] in self.clipboard = $0 }
+                copyToClipboard: { [unowned self] in self.clipboard = $0 },
+                openFile: { [unowned self] in self.opened.append($0) }
             )
         }
     }
@@ -472,6 +474,36 @@ final class VerifyChecksTests: XCTestCase {
         XCTAssertEqual(s.checks.map(\.outputTail), ["local"])
         XCTAssertEqual(s.trigger, .control)
         XCTAssertNil(rig.model.prompt)
+    }
+
+    func testChecksSayWhereTheyAreDefined() throws {
+        // Commands from config.toml: the link names and opens config.toml.
+        let plain = try makeRepo("global-only")
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust.json").path, repo: plain)
+        rig.global = VerifyConfig(commands: [.command("echo global")])
+        let fromConfig = rig.model.state(for: plain.path)
+        XCTAssertEqual(fromConfig.definedIn, Verify.globalConfigPath)
+        XCTAssertFalse(fromConfig.definedInRepo)
+        XCTAssertTrue(VerifySummary.definedTip(fromConfig).hasPrefix("Defined in [verify] in ~/.config/cortland/config.toml."))
+        rig.model.openDefinition(plain.path)
+        XCTAssertEqual(rig.opened, [Verify.globalConfigPath])
+
+        // A repository file listing commands: it names and opens that file.
+        let local = try makeRepo("repo-file")
+        try writeVerifyFile("commands = [\"echo local\"]\n", in: local)
+        let fromRepo = rig.model.state(for: local.path)
+        XCTAssertEqual(fromRepo.definedIn, Verify.repoFilePath(local.path))
+        XCTAssertTrue(fromRepo.definedInRepo)
+        XCTAssertEqual(
+            VerifySummary.definedTip(fromRepo),
+            "Defined in this repository's .cortland/verify.toml. They run after each agent turn that changes files.\nClick to open it.")
+        rig.model.openDefinition(local.path)
+        XCTAssertEqual(rig.opened.last, Verify.repoFilePath(local.path))
+
+        // A repository file that only sets a timeout: the commands are still config.toml's.
+        let timeoutOnly = try makeRepo("timeout-only")
+        try writeVerifyFile("timeout_seconds = 30\n", in: timeoutOnly)
+        XCTAssertEqual(rig.model.state(for: timeoutOnly.path).definedIn, Verify.globalConfigPath)
     }
 
     func testNoCommandsIsOff() throws {

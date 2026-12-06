@@ -207,6 +207,9 @@ nonisolated enum Verify {
         var settings = Settings()
     }
 
+    /// config.toml, whose [verify] table holds the person's own checks.
+    static let globalConfigPath = NSString(string: "~/.config/cortland/config.toml").expandingTildeInPath
+
     static func repoFilePath(_ root: String) -> String {
         (root as NSString).appendingPathComponent(".cortland/verify.toml")
     }

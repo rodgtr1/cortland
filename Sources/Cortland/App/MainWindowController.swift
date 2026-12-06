@@ -1391,7 +1391,8 @@ extension MainWindowController: SidebarContainerDelegate {
             copyToClipboard: { text in
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
-            }
+            },
+            openFile: { [weak self] path in self?.openFileInEditor(URL(fileURLWithPath: path)) }
         )
         // An answer that couldn't be saved: said where it can't be missed.
         verifyModel.onTrustSaveFailed = { [weak self] _, message in

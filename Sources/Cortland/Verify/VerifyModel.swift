@@ -40,6 +40,8 @@ final class VerifyModel {
         var panes: () -> [PaneInfo] = { [] }
         var sendToAgent: (UUID, String) -> Bool = { _, _ in false }
         var copyToClipboard: (String) -> Void = { _ in }
+        /// Opens a file in the editor (where the checks are defined).
+        var openFile: (String) -> Void = { _ in }
     }
 
     /// "off" (nothing to run), "checking" (looking up, off the main thread,
@@ -78,6 +80,12 @@ final class VerifyModel {
         /// The question is up or queued.
         var asked = false
         var trigger: Trigger = .manual
+        /// The file the commands come from: the repository's
+        /// .cortland/verify.toml when it lists them, else config.toml.
+        var definedIn = ""
+
+        /// Whether `definedIn` is the repository's own file.
+        var definedInRepo: Bool { !definedIn.isEmpty && definedIn == file }
 
         var hasResults: Bool { (status == .running || status == .done) && !checks.isEmpty }
         var allPassed: Bool { status == .done && !checks.isEmpty && passed == checks.count }
@@ -338,7 +346,14 @@ final class VerifyModel {
         s.hash = r.fileHash
         s.asked = askQueue.contains(r.root)
         s.trigger = r.trigger
+        s.definedIn = r.fileCommands.isEmpty ? Verify.globalConfigPath : s.file
         return s
+    }
+
+    /// Opens the file a root's checks are defined in.
+    func openDefinition(_ rootIn: String) {
+        let s = state(for: rootIn)
+        if !s.definedIn.isEmpty { environment.openFile(s.definedIn) }
     }
 
     /// The question to show now; nil when nothing waits for an answer.

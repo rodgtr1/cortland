@@ -78,6 +78,15 @@ enum VerifySummary {
     }
 
     /// Why there are no results to show; empty when there are.
+    /// The "Checks" label's tooltip: where the commands are defined, when
+    /// they run, and that a click opens the file.
+    static func definedTip(_ s: VerifyModel.RootState) -> String {
+        let place = s.definedInRepo
+            ? "this repository's .cortland/verify.toml"
+            : "[verify] in ~/.config/cortland/config.toml"
+        return "Defined in \(place). They run after each agent turn that changes files.\nClick to open it."
+    }
+
     static func statusText(_ s: VerifyModel.RootState) -> String {
         switch s.status {
         case .idle: return "Not run yet"
@@ -453,6 +462,23 @@ final class ChecksView: NSView {
         VerifyModel.shared?.sendFailures(root)
     }
 
+    @objc private func definitionClicked() {
+        VerifyModel.shared?.openDefinition(root)
+    }
+
+    /// "Checks", as a quiet link to the file the checks are defined in.
+    private func definitionLink() -> NSButton {
+        let link = LinkLabelButton(title: "", target: self, action: #selector(definitionClicked))
+        link.isBordered = false
+        link.attributedTitle = NSAttributedString(string: "Checks", attributes: [
+            .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+            .foregroundColor: AppTheme.primaryText,
+        ])
+        link.toolTip = VerifySummary.definedTip(state)
+        link.refusesFirstResponder = true
+        return link
+    }
+
     private func button(_ title: String, action: Selector, primary: Bool = false, tip: String) -> NSButton {
         let b = NSButton(title: title, target: self, action: action)
         b.bezelStyle = .rounded
@@ -502,7 +528,7 @@ final class ChecksView: NSView {
         // The summary and pills, or why there are none.
         var items: [NSView] = []
         if style == .changesPane {
-            items.append(label("Checks", color: AppTheme.primaryText, bold: true))
+            items.append(definitionLink())
         }
         if isCollapsed {
             let pill = CheckPillView(
@@ -838,5 +864,12 @@ final class VerifyTrustDialog {
     @objc private func openFile() {
         openFileChosen = true
         if let window { window.endSheet(alert.window) }
+    }
+}
+
+/// A borderless button that reads as a label and shows the pointing hand.
+final class LinkLabelButton: NSButton {
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
     }
 }
