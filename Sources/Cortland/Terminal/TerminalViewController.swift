@@ -1413,7 +1413,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         cwdTimer = nil
     }
 
-    func processTerminated(source: TerminalView, exitCode: Int32?) {
+    func processTerminated(source: TerminalView, exitCode waitStatus: Int32?) {
+        // SwiftTerm passes waitpid's raw status (exit 3 arrives as 768). Decode
+        // it as Linux does: the exit code, or -1 when a signal ended it.
+        let exitCode = waitStatus.map { $0 & 0x7f == 0 ? ($0 >> 8) & 0xff : -1 }
         handleProcessTerminated()
         // A worker's lead hears that its program ended (WorkerDesk).
         NotificationCenter.default.post(
