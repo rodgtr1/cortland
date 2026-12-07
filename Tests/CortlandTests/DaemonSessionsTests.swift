@@ -130,9 +130,27 @@ extension DaemonReattachTests {
         let window = launch(config: config(restore: true))
         window.panes.forEach { waitForReplay($0) }
         XCTAssertEqual(CloseConfirmation.RunningOn(panes: window.panes, config: config())?.sessionCount, 1)
-        window.tabs.endsSessionsOnQuit = true
+        window.tabs.keepsSessionsOnQuit = false
         postQuit()
         waitUntilNoSessions()
+    }
+
+    func testChoosingToKeepThemOverridesTheSetting() throws {
+        try startDaemon()
+        try spawn("busy", Self.echo, until: "run-ning")
+        save([SavedSession(id: "busy", command: true)])
+        let window = launch(config: config(restore: true, keep: false))
+        window.panes.forEach { waitForReplay($0) }
+        XCTAssertNil(CloseConfirmation.RunningOn(panes: window.panes, config: config(keep: false)))
+        XCTAssertEqual(CloseConfirmation.RunningOn(panes: window.panes)?.sessionCount, 1)
+        window.tabs.keepsSessionsOnQuit = true
+        postQuit()
+        pause()
+        XCTAssertEqual(try sessions().map(\.sessionId), ["busy"])
+        // The next launch, with the setting still off, reopens it.
+        let again = launch(config: config(restore: true, keep: false))
+        again.panes.forEach { waitForReplay($0) }
+        XCTAssertEqual(again.panes.compactMap(sessionID), ["busy"])
     }
 
     func testNotKeepingThemEndsThemAll() throws {

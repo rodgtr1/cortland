@@ -388,7 +388,7 @@ class MainWindowController: NSWindowController {
     /// buffers with unsaved edits alike, in one alert. Sessions that can run on
     /// get an alert of their own, to keep or end them.
     func confirmCloseWithUnsavedWork() -> Bool {
-        tabController.endsSessionsOnQuit = false
+        tabController.keepsSessionsOnQuit = nil
         let editors = modifiedEditors(in: tabs.flatMap(\.panes))
         if let keepOrEnd = keepOrEndConfirmation() {
             if let unsaved = CloseConfirmation.quit(busyPaneCount: 0, modifiedFileNames: editors.map(\.fileName)),
@@ -405,25 +405,27 @@ class MainWindowController: NSWindowController {
     }
 
     private func keepOrEndConfirmation() -> CloseConfirmation? {
-        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: tabs.flatMap(\.panes), config: config),
+        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: tabs.flatMap(\.panes)),
                              confirmSessionClose: config.behavior.confirmClose)
     }
 
+    /// `keep_running_on_quit` picks the default button.
     private func runKeepOrEnd(_ confirmation: CloseConfirmation) -> Bool {
         let alert = NSAlert()
         alert.messageText = confirmation.messageText
         alert.informativeText = confirmation.informativeText
         alert.alertStyle = .warning
-        alert.addButton(withTitle: confirmation.proceedButtonTitle)
-        alert.addButton(withTitle: confirmation.endButtonTitle ?? "").hasDestructiveAction = true
+        let keepFirst = config.sessions?.keepRunningOnQuit ?? true
+        let titles = [confirmation.proceedButtonTitle, confirmation.endButtonTitle ?? ""]
+        let buttons = (keepFirst ? titles : titles.reversed()).map { alert.addButton(withTitle: $0) }
+        if keepFirst { buttons[1].hasDestructiveAction = true }
         alert.addButton(withTitle: "Cancel")
         switch alert.runModal() {
-        case .alertFirstButtonReturn: return true
-        case .alertSecondButtonReturn:
-            tabController.endsSessionsOnQuit = true
-            return true
+        case .alertFirstButtonReturn: tabController.keepsSessionsOnQuit = keepFirst
+        case .alertSecondButtonReturn: tabController.keepsSessionsOnQuit = !keepFirst
         default: return false
         }
+        return true
     }
 
     /// Confirmation for keyboard-driven closes (⌘W tab, ⇧⌘W pane), so a stray

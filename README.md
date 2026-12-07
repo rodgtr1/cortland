@@ -486,7 +486,7 @@ Closing a pane or tab still ends what runs in it.
   background jobs it started (`npm run dev &`). Run what should keep going in
   the foreground.
 - **Quitting asks** whether to keep or end what's running.
-- **To end everything on every quit**, set `keep_running_on_quit = false`
+- **To make ending everything the default**, set `keep_running_on_quit = false`
   under `[sessions]` in `config.toml`.
 - **Stop All Sessions**, in the command palette, ends every agent and command
   in `cortlandd`, after asking.

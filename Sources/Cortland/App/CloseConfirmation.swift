@@ -195,8 +195,14 @@ struct CloseConfirmation: Equatable {
 extension CloseConfirmation.RunningOn {
     /// Nil when quitting ends everything in `panes`.
     init?(panes: [PaneModel], config: Config) {
+        guard config.sessions?.keepRunningOnQuit ?? true else { return nil }
+        self.init(panes: panes)
+    }
+
+    /// What in `panes` can run on. Nil when nothing there runs in cortlandd.
+    init?(panes: [PaneModel]) {
         let terminals = panes.compactMap(\.terminalViewController)
-        guard config.sessions?.keepRunningOnQuit ?? true, terminals.contains(where: \.runsInDaemon) else { return nil }
+        guard terminals.contains(where: \.runsInDaemon) else { return nil }
         busyPaneCount = panes.filter { ($0.agentState == .working || $0.agentState == .ready)
                 && $0.terminalViewController?.canRunOnAfterQuit == true }.count
         sessionCount = terminals.filter(\.canRunOnAfterQuit).count
