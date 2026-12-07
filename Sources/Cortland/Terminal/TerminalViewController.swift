@@ -2243,7 +2243,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         guard hasForegroundProgram, let pty else { return nil }
         var name = [CChar](repeating: 0, count: 256)
         guard proc_name(pty.foregroundGroup, &name, UInt32(name.count)) > 0 else { return nil }
-        return String(cString: name)
+        return String(decoding: name.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
     /// A one-line notice at the top of the pane, or nil to take it down.

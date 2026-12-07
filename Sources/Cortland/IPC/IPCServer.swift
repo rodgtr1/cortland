@@ -1120,7 +1120,7 @@ nonisolated final class IPCServer: @unchecked Sendable {
                 }
             }
             let includeBacklog = command.backlog ?? true
-            let reader = Thread { [weak self] in
+            let reader = Thread { [weak self, filter] in
                 EventBroadcaster.shared.addSubscriber(clientFD, filter: filter, includeBacklog: includeBacklog)
                 var drain = [UInt8](repeating: 0, count: 256)
                 // The broadcaster made the fd non-blocking, so wait for input (or
