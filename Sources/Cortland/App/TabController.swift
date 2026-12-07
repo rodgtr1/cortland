@@ -413,13 +413,16 @@ final class TabController: NSObject {
                 return report("Cortland couldn't reach cortlandd, so nothing was stopped.")
             }
             guard !list.sessions.isEmpty else { return report("No sessions are running in cortlandd.") }
-            guard confirm(list.sessions.count), let self else { return }
-            let panes = tabs.flatMap(\.panes).filter { $0.paneType == .terminal }
+            guard confirm(list.sessions.count), self != nil else { return }
             DaemonConnection.ask(.killAll, at: launcher.socketPath) { [weak self] answer in
                 guard case .ack(let ack)? = answer, ack.ok else {
                     return report("cortlandd didn't answer, so sessions may still be running.")
                 }
-                self?.closePanes(panes.filter { $0.terminalViewController?.daemonSessionID != nil })
+                // One still starting may have had its session ended too.
+                guard let self else { return }
+                closePanes(tabs.flatMap(\.panes).filter {
+                    $0.terminalViewController.map { $0.daemonSessionID != nil || $0.runsInDaemon } == true
+                })
             }
         }
     }

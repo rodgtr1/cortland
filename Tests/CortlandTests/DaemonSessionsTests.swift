@@ -52,7 +52,7 @@ extension DaemonReattachTests {
     private func spawnShell(_ id: String, meta: [String: JSONValue]? = nil, cwd: String? = nil) throws {
         let client = try client()
         try client.send(.spawn(SpawnRequest(sessionId: id, program: "/bin/sh", cwd: cwd ?? root.path,
-                                            env: ["PATH=/usr/bin:/bin", "PS1=ready> "], replaceEnv: true,
+                                            env: ["PATH=/usr/bin:/bin", "PS1=ready> ", "HISTFILE="], replaceEnv: true,
                                             cols: 100, rows: 30, meta: meta)))
         _ = try client.next { if case .spawned(let reply) = $0 { return reply } else { return nil } }
         client.close()
@@ -408,6 +408,9 @@ extension DaemonReattachTests {
         editor.createEditorViewController(for: file)
         mixed.addPane(editor)
         window.tabs.splitController(forTab: mixed.id)?.addPane(editor)
+        let editing = try XCTUnwrap(editor.editorViewController)
+        try XCTUnwrap(editing._textView).insertText("unsaved ", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(editing.isModified)
         window.tabs.createNewTab(workingDirectory: root.path, command: ["/bin/cat"])
         waitUntil("both run") { window.panes.compactMap(self.sessionID).count == 2 }
         window.tabs.switchToTab(index: 0)
@@ -430,7 +433,10 @@ extension DaemonReattachTests {
         XCTAssertEqual(window.panes, [local, editor])
         XCTAssertTrue(window.tabs.activeTab?.activePane === local, "still showing")
         XCTAssertTrue(try view(local).process.running)
-        XCTAssertNotNil(editor.editorViewController)
+        XCTAssertTrue(editor.editorViewController === editing)
+        XCTAssertTrue(editing.isModified)
+        XCTAssertEqual(editing._textView?.string, "unsaved text")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "text")
         XCTAssertEqual(try sessions(), [])
         for pid in pids { waitUntil("it ends") { self.isGone(pid) } }
 
@@ -453,6 +459,27 @@ extension DaemonReattachTests {
         XCTAssertEqual(window.tabs.activeTabIndex, 0)
         pause()
         XCTAssertEqual(try sessions().count, 1)
+    }
+
+    /// Its session is there, but the pane doesn't know yet.
+    func testStopAllSessionsClosesAPaneStillStarting() throws {
+        try startDaemon()
+        let window = launchInTheApp()
+        let local = window.panes[0]
+        let relay = try DaemonRelay(at: root.appendingPathComponent("r.sock").path, to: socketPath)
+        defer { relay.stop() }
+        useSocket(relay.path)
+        window.tabs.createNewTab(workingDirectory: root.path, command: ["/bin/cat"])
+        waitUntil("the session starts") { (try? self.sessions().count) == 1 }
+        XCTAssertNil(sessionID(window.panes[1]))
+        useSocket(socketPath)
+        window.tabs.stopAllSessions(confirm: { $0 == 1 }, report: { XCTFail($0) })
+        waitUntil("the pane closes") { window.panes == [local] }
+        relay.release()
+        pause()
+        XCTAssertEqual(try sessions(), [])
+        XCTAssertEqual(window.panes, [local])
+        XCTAssertTrue(try view(local).process.running)
     }
 
     func testStopAllSessionsWithoutAnAnswerClosesNothing() throws {

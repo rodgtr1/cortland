@@ -932,14 +932,19 @@ class MainWindowController: NSWindowController {
             // PaneModel has already stored the new state. Aggregate all panes
             // so an idle sibling cannot mask one that is working or blocked.
             tab.updateAgentStateFromPanes()
-            applyAgentState(tab.agentState, to: tab, alerting: notification.userInfo?["recovered"] == nil)
+            applyAgentState(tab.agentState, to: tab, alerting: Self.alerts(notification, to: tab.agentState))
         }
+    }
+
+    /// A change to `state` bounces the Dock icon.
+    static func alerts(_ notification: Notification? = nil, to state: AgentState) -> Bool {
+        notification?.userInfo?["recovered"] == nil && (state == .ready || state == .done)
     }
 
     /// Single path for agent state changes regardless of how they arrived
     /// (OSC termprop from the shell vs the IPC socket): updates the tab dot,
     /// the activity-bar badge, and alerts the user when input is needed.
-    private func applyAgentState(_ state: AgentState, to tab: TabModel, alerting: Bool = true) {
+    private func applyAgentState(_ state: AgentState, to tab: TabModel, alerting: Bool) {
         tab.agentState = state
         updateTabBar()
         refreshAgentsBadge()
@@ -947,7 +952,7 @@ class MainWindowController: NSWindowController {
         // Dock-bounce attention stays unconditional; the actual system
         // notification for ready/done is handled opt-in by NotificationCoordinator
         // (observing .paneAgentStateChanged), gated by the [notifications] config.
-        if alerting, state == .ready || state == .done {
+        if alerting {
             NSApp.requestUserAttention(.informationalRequest)
         }
     }
@@ -2111,7 +2116,7 @@ extension MainWindowController: AutomationHost {
 
     func automationSetActiveTabAgentState(_ state: AgentState) {
         guard let tab = tabs[safe: activeTabIndex] else { return }
-        applyAgentState(state, to: tab)
+        applyAgentState(state, to: tab, alerting: Self.alerts(to: state))
     }
 }
 

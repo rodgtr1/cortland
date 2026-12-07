@@ -36,9 +36,12 @@ final class NotificationCoordinator: NSObject {
     private weak var host: NotificationCoordinatorHost?
     private var config: NotificationsConfig
 
+    /// The system has an app to show notifications for, and it isn't a test.
+    private static var canNotify: Bool { Bundle.main.bundleIdentifier != nil && !TestProcess.isRunning }
+
     /// The trigger currently showing for each pane, so a resolution event knows
     /// whether (and what) to withdraw. Keyed by `PaneModel.id`.
-    private var delivered: [UUID: NotificationTrigger] = [:]
+    private(set) var delivered: [UUID: NotificationTrigger] = [:]
 
     /// Last agent state we saw per pane. `.paneAgentStateChanged` fires on every
     /// detection, not just changes, so we diff against this to find real
@@ -60,7 +63,7 @@ final class NotificationCoordinator: NSObject {
         self.backgroundSince = NSApp.isActive ? nil : Date()
         super.init()
 
-        if Bundle.main.bundleIdentifier != nil {
+        if Self.canNotify {
             UNUserNotificationCenter.current().delegate = self
         }
         observe()
@@ -84,7 +87,7 @@ final class NotificationCoordinator: NSObject {
     /// the caller should point the user there; `.authorized`/`.provisional` need
     /// nothing. Called from a Preferences toggle — a user action, never launch.
     func ensureAuthorization(completion: @escaping @MainActor (UNAuthorizationStatus) -> Void) {
-        guard Bundle.main.bundleIdentifier != nil else { return }
+        guard Self.canNotify else { return }
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
             switch settings.authorizationStatus {
@@ -237,7 +240,7 @@ final class NotificationCoordinator: NSObject {
     /// Schedule (or replace, since the identifier is per-pane) a system
     /// notification. No sound by default — quiet hours are macOS Focus/DND's job.
     private func post(identifier: String, title: String, subtitle: String, body: String, paneID: UUID) {
-        guard Bundle.main.bundleIdentifier != nil else { return }
+        guard Self.canNotify else { return }
         let center = UNUserNotificationCenter.current()
         let content = UNMutableNotificationContent()
         content.title = title
@@ -267,7 +270,7 @@ final class NotificationCoordinator: NSObject {
 
     private func withdraw(paneID: UUID) {
         guard delivered.removeValue(forKey: paneID) != nil else { return }
-        guard Bundle.main.bundleIdentifier != nil else { return }
+        guard Self.canNotify else { return }
         let id = paneID.uuidString
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [id])
@@ -278,7 +281,7 @@ final class NotificationCoordinator: NSObject {
         guard !delivered.isEmpty else { return }
         let ids = delivered.keys.map { $0.uuidString }
         delivered.removeAll()
-        guard Bundle.main.bundleIdentifier != nil else { return }
+        guard Self.canNotify else { return }
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ids)
         center.removeDeliveredNotifications(withIdentifiers: ids)

@@ -321,6 +321,47 @@ final class DaemonReattachTests: XCTestCase {
         waitUntil("only the other is left") { (try? self.sessions().map(\.sessionId)) == ["b"] }
     }
 
+    /// After the connection was lost.
+    func testClosingAPaneCutOffFromItsSessionEndsIt() throws {
+        try startDaemon()
+        let relay = try DaemonRelay(at: root.appendingPathComponent("r.sock").path, to: socketPath)
+        defer { relay.stop() }
+        relay.release()
+        try spawn("reopened", Self.echo, until: "run-ning")
+        try spawn("taken", Self.echo, until: "run-ning")
+        save([SavedSession(id: "reopened"), SavedSession(id: "taken")])
+        useSocket(relay.path)
+        let window = launch()
+        window.panes.forEach { waitForReplay($0) }
+        window.tabs.switchToTab(index: 1)
+        window.tabs.createNewTab(workingDirectory: root.path, command: ["/bin/sh", "-c", Self.echo])
+        let panes = window.panes
+        waitUntil("it starts") { panes[2].terminalViewController?.daemonSessionID != nil }
+        let started = try XCTUnwrap(panes[2].terminalViewController?.daemonSessionID)
+        let pids = panes.map { $0.terminalViewController?.shellProcessID ?? 0 }
+
+        relay.cut()
+        waitUntil("the panes end") { panes.allSatisfy { $0.terminalViewController?.isProcessRunning == false } }
+        waitUntil("the daemon notices") { (try? self.sessions())?.contains(where: \.attached) == false }
+        pause()
+        XCTAssertEqual(try sessions().count, 3, "still running")
+
+        let other = try client()
+        try other.send(.attach(AttachRequest(sessionId: "taken", cols: 80, rows: 24)))
+        waitUntil("another client has one") { self.session("taken")?.attached == true }
+        panes[1].shutdown()
+        pause()
+        XCTAssertEqual(session("taken")?.attached, true)
+
+        panes[2].shutdown()
+        waitUntil("the one started here ends") { self.session(started) == nil && self.isGone(pids[2]) }
+        window.tabs.closeTab(index: 0)
+        waitUntil("the one reopened ends") { self.session("reopened") == nil && self.isGone(pids[0]) }
+        XCTAssertEqual(kill(pids[1], 0), 0)
+        try other.send(.input(Data("mine\n".utf8)))
+        try other.output(containing: "got=mine")
+    }
+
     func testClosingWhileAttachingEndsTheProgram() throws {
         try startDaemon()
         for (index, wait) in [0, 1_000, 4_000, 20_000].enumerated() {

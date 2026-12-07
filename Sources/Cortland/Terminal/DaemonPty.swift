@@ -4,17 +4,30 @@ import Darwin
 
 /// A pane's program run by cortlandd, over one connection per pane.
 final class DaemonPty: PtyBackend {
-    /// How to reach cortlandd, or nil to run panes in this process. Off unless
-    /// `CORTLAND_DAEMON_PANES=1`.
-    static var launcher = launcher(environment: ProcessInfo.processInfo.environment)
+    /// How to reach cortlandd, or nil to run panes in this process.
+    static var launcher = initialLauncher(environment: ProcessInfo.processInfo.environment)
 
-    /// cortlandd sits next to the app's executable, in the bundle and in .build.
-    static func launcher(environment: [String: String]) -> DaemonLauncher? {
-        guard environment["CORTLAND_DAEMON_PANES"] == "1",
-              let directory = Bundle.main.executableURL?.deletingLastPathComponent() else { return nil }
+    /// Nil in tests, which would otherwise use the person's own sessions.
+    static func initialLauncher(environment: [String: String]) -> DaemonLauncher? {
+        TestProcess.isRunning ? nil : launcher(environment: environment)
+    }
+
+    /// cortlandd sits next to the app's executable. An app in a bundle that has
+    /// one uses it unless `CORTLAND_DAEMON_PANES=0`; run from .build, only with
+    /// `=1`, so as not to share the installed app's sessions.
+    static func launcher(environment: [String: String],
+                         executable: URL? = Bundle.main.executableURL) -> DaemonLauncher? {
+        guard let directory = executable?.deletingLastPathComponent() else { return nil }
+        let binary = directory.appendingPathComponent("cortlandd").path
+        switch environment["CORTLAND_DAEMON_PANES"] {
+        case "0": return nil
+        case "1": break
+        default:
+            guard directory.path.hasSuffix(".app/Contents/MacOS"),
+                  FileManager.default.isExecutableFile(atPath: binary) else { return nil }
+        }
         return DaemonLauncher(socketPath: DaemonSocket.defaultPath(environment: environment),
-                              binaryPath: directory.appendingPathComponent("cortlandd").path,
-                              environment: environment)
+                              binaryPath: binary, environment: environment)
     }
 
     /// What quitting does with the sessions.
@@ -47,6 +60,8 @@ final class DaemonPty: PtyBackend {
     private let onFailure: (String, [UInt8]) -> Void
     private let connection = DaemonConnection()
     private var state = State.idle
+    /// The connection was lost, so the session may still be running.
+    private var isLost = false
     /// What was typed before the program started.
     private var earlyInput: [UInt8] = []
     private var spawnSize = TerminalSize(cols: 80, rows: 24)
@@ -127,7 +142,12 @@ final class DaemonPty: PtyBackend {
 
     func terminate() {
         state = .ended
-        connection.kill()
+        if isLost {
+            isLost = false
+            connection.killLost(at: launcher.socketPath)
+        } else {
+            connection.kill()
+        }
     }
 
     private func handle(_ event: DaemonConnection.Event) {
@@ -159,6 +179,7 @@ final class DaemonPty: PtyBackend {
         case .exited(let code):
             end(code)
         case .lost:
+            isLost = true
             onOutput(ArraySlice("\r\n[Lost the connection to cortlandd]\r\n".utf8))
             end(nil)
         }
@@ -446,6 +467,16 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     /// Ends the session, however far it has got. No events follow.
     func kill() {
         if close(.killed), lock.withLock({ requestSent }) { sendKill() }
+    }
+
+    /// Ends the session of a connection that was lost, unless another client has it.
+    func killLost(at socketPath: String) {
+        guard let id = lock.withLock({ sessionID }) else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard case .sessionList(let list)? = try? Self.ask(.list, at: socketPath),
+                  list.sessions.contains(where: { $0.sessionId == id && !$0.attached }) else { return }
+            _ = try? Self.ask(.kill(sessionId: id), at: socketPath)
+        }
     }
 
     /// Closes the connection, once what was sent has gone, and leaves the session

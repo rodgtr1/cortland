@@ -1340,6 +1340,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         // Start the shell with SwiftTerm's default environment plus
         // TERM_PROGRAM so the shell-integration script can detect Cortland.
         var environment = Terminal.getEnvironmentVariables()
+        if TestProcess.isRunning { environment += TestProcess.shellEnvironment }
         environment.append("TERM_PROGRAM=\(ShellIntegration.termProgram)")
         environment.append("CORTLAND_ENV=1")
         environment.append("CORTLAND_PANE_ID=\(paneID.uuidString.lowercased())")

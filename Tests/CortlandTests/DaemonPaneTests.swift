@@ -490,18 +490,43 @@ final class DaemonPaneTests: XCTestCase {
 
     // MARK: - The switch
 
-    func testOffUnlessTheEnvironmentSaysOne() throws {
-        XCTAssertNil(DaemonPty.launcher(environment: [:]))
-        XCTAssertNil(DaemonPty.launcher(environment: ["CORTLAND_DAEMON_PANES": "0"]))
-        let launcher = try XCTUnwrap(DaemonPty.launcher(environment: ["CORTLAND_DAEMON_PANES": "1",
-                                                                     "CORTLAND_DAEMON_SOCKET": "/tmp/x.sock"]))
-        XCTAssertEqual(launcher.socketPath, "/tmp/x.sock")
-        XCTAssertEqual(launcher.binaryPath,
-                       Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("cortlandd").path)
+    func testOnInABundleAndOtherwiseOnlyWhenAsked() throws {
+        func launcher(_ value: String?, _ executable: URL) -> DaemonLauncher? {
+            var environment = ["CORTLAND_DAEMON_SOCKET": "/tmp/x.sock"]
+            environment["CORTLAND_DAEMON_PANES"] = value
+            return DaemonPty.launcher(environment: environment, executable: executable)
+        }
+        func executable(in directory: String, cortlandd: Bool = true) throws -> URL {
+            let directory = root.appendingPathComponent(directory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if cortlandd {
+                try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: directory.appendingPathComponent("cortlandd").path)
+            }
+            return directory.appendingPathComponent("Cortland")
+        }
+        let bundled = try executable(in: "Cortland.app/Contents/MacOS")
+        let without = try executable(in: "Without.app/Contents/MacOS", cortlandd: false)
+        let built = try executable(in: ".build/debug")
+        for on in [launcher(nil, bundled), launcher("", bundled), launcher("1", bundled), launcher("1", built)] {
+            XCTAssertEqual(on?.socketPath, "/tmp/x.sock")
+        }
+        XCTAssertEqual(launcher(nil, bundled)?.binaryPath, bundled.deletingLastPathComponent().path + "/cortlandd")
+        XCTAssertEqual(launcher("1", built)?.binaryPath, built.deletingLastPathComponent().path + "/cortlandd")
+        for off in [launcher("0", bundled), launcher(nil, without), launcher(nil, built), launcher("", built), launcher("0", built)] {
+            XCTAssertNil(off)
+        }
+    }
+
+    func testATestNeverStartsWithTheRealDaemon() {
+        for value in ["1", "0", ""] {
+            XCTAssertNil(DaemonPty.initialLauncher(environment: ["CORTLAND_DAEMON_PANES": value]))
+        }
+        // The control: it's being a test that does it.
+        XCTAssertNotNil(DaemonPty.launcher(environment: ["CORTLAND_DAEMON_PANES": "1"]))
     }
 
     func testSwitchedOffNoDaemonStarts() throws {
-        DaemonPty.launcher = DaemonPty.launcher(environment: ["CORTLAND_DAEMON_SOCKET": socketPath])
+        DaemonPty.launcher = DaemonPty.launcher(environment: ["CORTLAND_DAEMON_SOCKET": socketPath, "CORTLAND_DAEMON_PANES": "0"])
         let pane = try pane(["/bin/cat"])
         XCTAssertTrue(pane.view.process.running, "started at once, in the app")
         pane.terminal.send(text: "hello\n")
@@ -653,6 +678,33 @@ final class DaemonPaneTests: XCTestCase {
             kill(daemon.processIdentifier, SIGCONT)
         }
         waitUntilNoSessions()
+    }
+}
+
+/// What nothing in a test has set: alone here, so the first use in this process
+/// when run by itself.
+@MainActor
+final class DaemonStartingLauncherTests: XCTestCase {
+    func testItIsNil() {
+        XCTAssertNil(DaemonPty.launcher)
+    }
+
+    func testPanesShellsKeepNoHistory() throws {
+        let pane = PaneModel()
+        pane.createTerminalViewController(config: Config())
+        defer { pane.shutdown() }
+        let terminal = try XCTUnwrap(pane.terminalViewController)
+        terminal.loadViewIfNeeded()
+        terminal.view.setFrameSize(NSSize(width: 900, height: 600))
+        terminal.view.layoutSubtreeIfNeeded()
+        terminal.send(text: "echo \"history=${HISTFILE}=$(env | grep ^HISTFILE)=\" e''nd\n")
+        func text() -> String {
+            TerminalText.recentRead(terminal.recentReadSnapshot(since: nil), since: nil, lineLimit: nil).text
+        }
+        let deadline = Date() + 20
+        while !text().contains("= end"), Date() < deadline { RunLoop.main.run(until: Date() + 0.02) }
+        // Empty in the environment too, for a bash run from here.
+        XCTAssertTrue(text().contains("history==HISTFILE== end"), text())
     }
 }
 

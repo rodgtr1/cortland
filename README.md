@@ -51,7 +51,8 @@ Cortland to Applications. To build it yourself, see [Quick Start](#quick-start).
 **Terminal**: SwiftTerm-powered emulation, auto-detected shell, cwd + git
 branch in the tab title, Catppuccin Mocha/Latte themes (or drop in your own
 JSON palette), tabs, up to 16 panes per tab, and full session restore
-(tabs/panes/cwd) across restarts.
+(tabs/panes/cwd) across restarts. Agents [keep running when you
+quit](#agents-keep-running-when-you-quit).
 
 **Sidebar**: Files (with git status and a hidden-file toggle), Search,
 Git (stage/unstage/commit/push/pull), Worktrees (create/open/remove with a
@@ -474,6 +475,28 @@ current afterwards is the upgrade path's job.
   session. Cortland marks the copies it installs and never overwrites or
   removes a `delegate` skill directory you already have.
 
+## Agents Keep Running When You Quit
+
+Terminals run in `cortlandd`, a small background process that ships inside the
+app. Quit Cortland, update it, or have it crash, and your agents and commands
+keep working; the next launch reopens their panes with the output you missed.
+Closing a pane or tab still ends what runs in it.
+
+- **Idle shells end on quit.** A shell at its prompt ends, along with any
+  background jobs it started (`npm run dev &`). Run what should keep going in
+  the foreground.
+- **To end everything on quit instead**, set `keep_running_on_quit = false`
+  under `[sessions]` in `config.toml`.
+- **Stop All Sessions**, in the command palette, ends every agent and command
+  in `cortlandd`, after asking.
+- **While Cortland is quit**, `cortland-ctl` and the MCP server don't work, and
+  agents ask for edit approvals in their own terminal.
+
+To turn it off and run terminals inside the app, start Cortland with
+`CORTLAND_DAEMON_PANES=0` in its environment (`launchctl setenv
+CORTLAND_DAEMON_PANES 0` sets it until you log out). A build run from `.build`
+leaves it off unless that variable is `1`.
+
 ## Upgrading
 
 Two paths, each complete on its own:
@@ -552,6 +575,9 @@ mouse_autohide = true
 audible_bell = false
 restore_session = true
 confirm_close = true         # ask before Cmd+W / Shift+Cmd+W closes a tab or pane
+
+[sessions]
+keep_running_on_quit = true  # quitting leaves agents and commands running
 
 [shell]
 program = ""                 # empty = use $SHELL
