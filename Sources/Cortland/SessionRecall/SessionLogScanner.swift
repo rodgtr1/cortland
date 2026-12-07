@@ -474,21 +474,34 @@ nonisolated enum SessionLogScanner {
     /// The last thing the person asked, and when, read backward from the end of
     /// the log a chunk at a time.
     private static func lastPrompt(at url: URL, agent: SessionAgent) -> (text: String, date: Date?)? {
-        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? file.close() }
-        guard let size = try? file.seekToEnd() else { return nil }
-        let floor = size > UInt64(maxTailBytes) ? size - UInt64(maxTailBytes) : 0
         // Cheap test that spares most lines a JSON parse.
         let marker = Data((agent == .agy ? "USER_EXPLICIT" : "user").utf8)
         let queuedMarker = Data("queued_command".utf8)
+        var found: (text: String, date: Date?)?
+        forEachLineFromEnd(at: url, maxBytes: maxTailBytes) { line in
+            guard line.range(of: marker) != nil || line.range(of: queuedMarker) != nil,
+                  let record = jsonObject(from: line),
+                  let text = typedPrompt(in: record, agent: agent) else { return true }
+            found = (collapse(text), date(of: record))
+            return false
+        }
+        return found
+    }
+
+    /// Hands a log's lines to `handle`, last line first, until it returns false
+    /// or `maxBytes` have been read. Lines past `maxBytesPerLine` are skipped.
+    static func forEachLineFromEnd(at url: URL, maxBytes: Int, _ handle: (Data) -> Bool) {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? file.close() }
+        guard let size = try? file.seekToEnd() else { return }
+        let floor = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
         var offset = size
         // The start of a line whose beginning is in an earlier chunk.
         var carry = Data()
 
         while offset > floor {
             let start = max(floor, offset > UInt64(tailChunkBytes) ? offset - UInt64(tailChunkBytes) : 0)
-            var found: (text: String, date: Date?)?
-            let readOK = autoreleasepool { () -> Bool in
+            let goOn = autoreleasepool { () -> Bool in
                 guard (try? file.seek(toOffset: start)) != nil,
                       let chunk = try? file.read(upToCount: Int(offset - start)), !chunk.isEmpty
                 else { return false }
@@ -496,23 +509,29 @@ nonisolated enum SessionLogScanner {
                 // The first line is whole only at the start of the file.
                 carry = start > 0 ? Data(lines.removeFirst()) : Data()
                 for line in lines.reversed() where line.count <= maxBytesPerLine {
-                    guard line.range(of: marker) != nil || line.range(of: queuedMarker) != nil,
-                          let record = jsonObject(from: line) else { continue }
-                    let text = humanPrompt(in: record, agent: agent)
-                    guard !isWrapper(text), !text.hasPrefix("# AGENTS.md instructions") else { continue }
-                    found = (text, parseTimestamp(record["timestamp"] ?? record["created_at"]))
-                    return true
+                    if !handle(line) { return false }
                 }
                 return true
             }
-            if let found { return found }
-            guard readOK else { return nil }
+            guard goOn else { return }
             offset = start
         }
-        return nil
     }
 
-    /// The collapsed text a log record says the person typed, or "" when the
+    /// What a log record says the person typed, line breaks kept, or nil when
+    /// the record is something else (or an injected wrapper).
+    static func typedPrompt(in record: [String: Any], agent: SessionAgent) -> String? {
+        let text = humanPrompt(in: record, agent: agent)
+        let collapsed = collapse(text)
+        guard !isWrapper(collapsed), !collapsed.hasPrefix("# AGENTS.md instructions") else { return nil }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func date(of record: [String: Any]) -> Date? {
+        parseTimestamp(record["timestamp"] ?? record["created_at"])
+    }
+
+    /// The text a log record says the person typed, or "" when the
     /// record is something else (a tool result, a skill body, a subagent's turn).
     private static func humanPrompt(in record: [String: Any], agent: SessionAgent) -> String {
         var text = ""
@@ -556,9 +575,9 @@ nonisolated enum SessionLogScanner {
         }
         // Pasted text and images arrive in tags of their own, which would make
         // the prompt look like a wrapper.
-        return collapse(text.replacingOccurrences(
+        return text.replacingOccurrences(
             of: #"</?(pasted_content|image)\b[^>]*>"#, with: " ", options: .regularExpression
-        ))
+        )
     }
 
     // MARK: - Parsing helpers

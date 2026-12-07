@@ -102,15 +102,17 @@ final class SessionPreviewPanel: NSPanel {
     }
 
     /// The preview's frame: on whichever side of `panel` has more room, narrowed
-    /// to fit there, top edges aligned. Overlaps `panel` only when neither side
-    /// has a readable width.
+    /// to fit there, top edges aligned. When neither side has a readable width,
+    /// over `panel`'s right side, which leaves its list in view.
     nonisolated static func frame(beside panel: NSRect, in screen: NSRect) -> NSRect {
         let gap: CGFloat = 8
         let left = panel.minX - screen.minX - gap
         let right = screen.maxX - panel.maxX - gap
-        let width = min(700, max(320, max(left, right)))
+        let room = max(left, right)
+        let width = room < 320 ? min(700, screen.width) : min(700, room)
         let height = min(600, screen.height)
-        let x = right >= left ? panel.maxX + gap : panel.minX - gap - width
+        let x = room < 320 ? panel.maxX - width
+            : right >= left ? panel.maxX + gap : panel.minX - gap - width
         return NSRect(
             x: min(max(x, screen.minX), screen.maxX - width),
             y: min(max(panel.maxY - height, screen.minY), screen.maxY - height),
@@ -187,9 +189,9 @@ final class SessionPreviewPanel: NSPanel {
         let result = NSMutableAttributedString()
         for (index, turn) in turns.enumerated() {
             if index > 0 { result.append(NSAttributedString(string: "\n\n")) }
-            result.append(NSAttributedString(string: header(for: turn.role, agent: agent) + "\n", attributes: [
+            result.append(NSAttributedString(string: Self.header(for: turn.role, agent: agent) + "\n", attributes: [
                 .font: NSFont.boldSystemFont(ofSize: 13),
-                .foregroundColor: headerColor(for: turn.role)
+                .foregroundColor: Self.headerColor(for: turn.role)
             ]))
             result.append(NSAttributedString(string: turn.text, attributes: [
                 .font: bodyFont(for: turn.role),
@@ -199,7 +201,7 @@ final class SessionPreviewPanel: NSPanel {
         return result
     }
 
-    private func header(for role: SessionTranscript.Role, agent: SessionAgent) -> String {
+    static func header(for role: SessionTranscript.Role, agent: SessionAgent) -> String {
         switch role {
         case .user: return "You"
         case .assistant:
@@ -213,7 +215,7 @@ final class SessionPreviewPanel: NSPanel {
         }
     }
 
-    private func headerColor(for role: SessionTranscript.Role) -> NSColor {
+    static func headerColor(for role: SessionTranscript.Role) -> NSColor {
         switch role {
         case .user: return AppTheme.primaryText
         case .assistant: return AppTheme.accent

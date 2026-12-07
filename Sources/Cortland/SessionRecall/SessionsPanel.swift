@@ -7,7 +7,8 @@ protocol SessionsPanelDelegate: AnyObject {
 
 /// ⌃⇧S Session Recall: lists past Claude/Codex/Antigravity sessions, last active first,
 /// filters as you type (with an All/Claude/Codex/Antigravity/Pi agent filter, ⌘1-⌘5), and on
-/// Enter resumes the selected one in a new tab.
+/// Enter resumes the selected one in a new tab. The selected session's last few
+/// exchanges show beside the list when the panel has room.
 /// The panel chrome (search field, table, key handling) lives in
 /// `FilterableListPanel`; this subclass supplies the records and the async
 /// cache load. Data (parse/cache/query) lives in the rest of `SessionRecall/`.
@@ -24,6 +25,14 @@ final class SessionsPanel: FilterableListPanel {
     /// most recent sessions by default; typing narrows across all of them. Keeps
     /// the panel a quick pick instead of an endless scroll.
     private let displayLimit = 50
+
+    /// The selected session's last exchanges, beside the list.
+    private let tailView = SessionTailView()
+    /// Below this width the list has the panel to itself.
+    private static let minWidthForTail: CGFloat = 860
+    private static let preferredSize = NSSize(width: 1160, height: 640)
+    /// Sized to the screen once; after that, as the person left it.
+    private var hasBeenSized = false
 
     /// The read-only transcript preview (⌘↩). Owned/retained here and reused, so
     /// previewing many sessions never spawns a second window. Built on first
@@ -127,8 +136,8 @@ final class SessionsPanel: FilterableListPanel {
     init() {
         super.init(chrome: Chrome(
             title: "Sessions",
-            placeholder: "Search past sessions…    ⌘↩ to preview",
-            size: NSSize(width: 620, height: 420),
+            placeholder: "Search past sessions…    ⌘↩: transcript",
+            size: Self.preferredSize,
             columnIdentifier: "SessionRecord",
             hidesOnDeactivate: true,
             // Two-line rows (title + "agent · repo · age") need more than the
@@ -141,6 +150,19 @@ final class SessionsPanel: FilterableListPanel {
         accessories.spacing = 10
         installHeaderAccessory(accessories)
         installFooter(footerLabel)
+        installSideView(tailView, fraction: 0.44)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(panelResized), name: NSWindow.didResizeNotification, object: self
+        )
+        panelResized()
+    }
+
+    @objc private func panelResized() {
+        setSideViewShown(frame.width >= Self.minWidthForTail)
+        contentView?.layoutSubtreeIfNeeded()
+        tableView.sizeLastColumnToFit()
+        tailView.scrollToEnd()
+        updatePreview()
     }
 
     // MARK: - FilterableListPanel hooks
@@ -218,11 +240,13 @@ final class SessionsPanel: FilterableListPanel {
         panel.show(record: filtered[row], beside: self)
     }
 
-    /// Point an open preview at the selected session.
+    /// Point the preview beside the list, and an open transcript, at the
+    /// selected session.
     private func updatePreview() {
         let row = tableView.selectedRow
-        guard let previewPanel, previewPanel.isVisible, row >= 0, row < filtered.count else { return }
-        previewPanel.load(filtered[row])
+        let record = row >= 0 && row < filtered.count ? filtered[row] : nil
+        if !tailView.isHidden { tailView.show(record) }
+        if let record, let previewPanel, previewPanel.isVisible { previewPanel.load(record) }
     }
 
     private func applyFilter() {
@@ -477,11 +501,12 @@ final class SessionsPanel: FilterableListPanel {
     }
 
     func show(relativeTo parentWindow: NSWindow) {
-        let parentFrame = parentWindow.frame
-        setFrameOrigin(NSPoint(
-            x: parentFrame.midX - frame.width / 2,
-            y: parentFrame.midY + 80
-        ))
+        if let screen = parentWindow.screen ?? NSScreen.main {
+            let size = hasBeenSized ? frame.size : Self.preferredSize
+            hasBeenSized = true
+            setFrame(Self.frame(size: size, over: parentWindow.frame, in: screen.visibleFrame), display: false)
+        }
+        tailView.invalidate()
 
         searchField.stringValue = ""
         currentQuery = ""
@@ -494,6 +519,31 @@ final class SessionsPanel: FilterableListPanel {
         searchField.becomeFirstResponder()
 
         loadSessions()
+    }
+
+    /// Centered over `window`, made to fit on `screen`.
+    nonisolated static func frame(size: NSSize, over window: NSRect, in screen: NSRect) -> NSRect {
+        let width = min(size.width, screen.width - 80)
+        let height = min(size.height, screen.height - 80)
+        return NSRect(
+            x: min(max(window.midX - width / 2, screen.minX), screen.maxX - width),
+            y: min(max(window.midY - height / 2, screen.minY), screen.maxY - height),
+            width: width,
+            height: height
+        )
+    }
+
+    /// Show these sessions.
+    func setSessions(_ records: [SessionRecord]) {
+        all = records
+        // The body index was keyed to the previous record set; drop it
+        // so deep mode rebuilds against the fresh logs. Bump the
+        // generation so any in-flight build discards itself instead of
+        // reinstalling an index built from the old records.
+        deepIndex = nil
+        deepGeneration += 1
+        applyFilter()
+        reloadAndSelectFirst()
     }
 
     /// Refresh the unified session list off the main thread (the module is
@@ -525,15 +575,7 @@ final class SessionsPanel: FilterableListPanel {
                 guard let self else { return }
                 // Collapse Codex's per-subagent rollout files down to one row per
                 // logical session before anything else sees the records.
-                self.all = SessionQuery.dedupeSessions(backfilled)
-                // The body index was keyed to the previous record set; drop it
-                // so deep mode rebuilds against the fresh logs. Bump the
-                // generation so any in-flight build discards itself instead of
-                // reinstalling an index built from the old records.
-                self.deepIndex = nil
-                self.deepGeneration += 1
-                self.applyFilter()
-                self.reloadAndSelectFirst()
+                self.setSessions(SessionQuery.dedupeSessions(backfilled))
                 self.queueTitleGeneration()
             }
         }

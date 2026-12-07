@@ -271,6 +271,91 @@ final class SessionLastPromptTests: XCTestCase {
     }
 
     @MainActor
+    func testFramesFitTheScreen() {
+        let screen = NSRect(x: 0, y: 0, width: 1512, height: 900)
+        let panel = SessionsPanel.frame(size: NSSize(width: 1160, height: 640), over: NSRect(x: 0, y: 0, width: 600, height: 400), in: screen)
+        XCTAssertEqual(panel.size, NSSize(width: 1160, height: 640))
+        XCTAssertTrue(screen.contains(panel))
+        let small = NSRect(x: 0, y: 0, width: 800, height: 500)
+        XCTAssertTrue(small.contains(SessionsPanel.frame(size: NSSize(width: 1160, height: 640), over: screen, in: small)))
+        // No room beside the panel: the transcript leaves the list in view.
+        let centered = NSRect(x: 176, y: 130, width: 1160, height: 640)
+        let transcript = SessionPreviewPanel.frame(beside: centered, in: screen)
+        XCTAssertEqual(transcript.maxX, centered.maxX)
+        XCTAssertEqual(transcript.width, 700)
+    }
+
+    func testTailHasTheLastExchangesOfEachAgent() throws {
+        func tail(_ agent: SessionAgent, _ lines: [String], exchanges: Int = 4) throws -> [String] {
+            SessionTranscript.tail(at: try write("tail.jsonl", lines), agent: agent, exchanges: exchanges, maxChars: 20)
+                .map { ($0.role == .user ? "> " : "") + $0.text }
+        }
+        func user(_ text: String) -> String { #"{"type":"user","message":{"role":"user","content":"\#(text)"}}"# }
+        func says(_ text: String, _ extra: String = "") -> String {
+            #"{"type":"assistant",\#(extra)"message":{"role":"assistant","content":[{"type":"text","text":"\#(text)"},{"type":"tool_use","input":{"command":"ls"}}]}}"#
+        }
+        let result = #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"output"}]}}"#
+        // The last reply to each, without tools, subagents or wrappers.
+        XCTAssertEqual(try tail(.claude, [
+            user("one"), says("thinking"), result, says("done one"), says("sub", #""isSidechain":true,"#),
+            user("<system>x"), user(#"two\nlines"#), says(String(repeating: "x", count: 30)),
+        ]), ["> one", "done one", "> two\nlines", String(repeating: "x", count: 20) + "…"])
+        XCTAssertEqual(try tail(.claude, [user("one"), says("a"), user("two"), says("b")], exchanges: 1), ["> two", "b"])
+
+        XCTAssertEqual(try tail(.codex, [
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}"#,
+            #"{"type":"event_msg","payload":{"type":"agent_message","message":"hello"}}"#,
+        ]), ["> hi", "hello"])
+        XCTAssertEqual(try tail(.agy, [
+            #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>hi</USER_REQUEST>"}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"RUNNING","content":"hel"}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"hello"}"#,
+        ]), ["> hi", "hello"])
+        XCTAssertEqual(try tail(.pi, [
+            #"{"type":"message","message":{"role":"user","content":"hi"}}"#,
+            #"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}"#,
+        ]), ["> hi", "hello"])
+        XCTAssertEqual(SessionTranscript.tail(at: base.appendingPathComponent("missing"), agent: .claude).count, 0)
+    }
+
+    @MainActor
+    func testThePreviewBesideTheListFollowsTheSelection() throws {
+        func session(_ name: String) throws -> SessionRecord {
+            let ask = #"{"type":"user","timestamp":"2026-11-03T10:00:00Z","message":{"role":"user","content":"ask \#(name)"}}"#
+            return record(name, start: nil, logPath: try write("claude/p/\(name).jsonl", [ask]).path)
+        }
+        let panel = SessionsPanel()
+        defer { panel.close() }
+        panel.setSessions([try session("one"), try session("two")])
+        func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+            view as? T ?? view.subviews.lazy.compactMap { find(type, in: $0) }.first
+        }
+        let content = try XCTUnwrap(panel.contentView)
+        let tail = try XCTUnwrap(find(SessionTailView.self, in: content))
+        let text = try XCTUnwrap(find(NSTextView.self, in: tail))
+        func wait(for words: String) {
+            let deadline = Date().addingTimeInterval(5)
+            while !text.string.contains(words), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            XCTAssertTrue(text.string.contains(words), text.string)
+        }
+        XCTAssertFalse(tail.isHidden)
+        wait(for: "ask one")
+        panel.moveSelection(by: 1)
+        wait(for: "ask two")
+        // The list and the preview share the width, and neither spills.
+        XCTAssertEqual(tail.frame.width, content.frame.width * 0.44, accuracy: 1)
+        XCTAssertLessThanOrEqual(panel.scrollView.frame.maxX, tail.frame.minX)
+        XCTAssertLessThanOrEqual(panel.tableView.frame.width, panel.scrollView.contentSize.width + 1)
+
+        panel.setContentSize(NSSize(width: 700, height: 500))
+        XCTAssertTrue(tail.isHidden)
+        XCTAssertEqual(panel.scrollView.frame.maxX, content.frame.width - 20, accuracy: 1)
+        panel.setContentSize(NSSize(width: 1000, height: 500))
+        XCTAssertFalse(tail.isHidden)
+    }
+
+    @MainActor
     func testPreviewOpensAtTheEnd() throws {
         let line = #"{"type":"user","message":{"role":"user","content":"a prompt that takes up a line or two of the preview panel"}}"#
         let url = try write("claude/p/long.jsonl", Array(repeating: line, count: 800))

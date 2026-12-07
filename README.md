@@ -84,10 +84,11 @@ agents never fight over the same working tree.
 **Session Recall**: `⌃⇧S` opens a searchable list of every Claude Code and
 Codex session on the machine, across all repos, newest first: each row shows
 a one-line title (Claude's own AI title, or one generated locally for Codex),
-the repo, and the session's age. Enter resumes the selected session in a new
+the repo, and the session's age, and the selected session's last few exchanges
+show beside the list. Enter resumes the selected session in a new
 tab that is already sitting in the session's original directory, so
-`claude --resume` and `codex resume` just work; `⌘↩` opens a read-only
-transcript preview instead, for when you only need to re-read a conversation
+`claude --resume` and `codex resume` just work; `⌘↩` opens the whole
+transcript, read-only, instead, for when you only need to re-read a conversation
 (and copy from it) without resuming anything. A Deep toggle searches inside
 transcript bodies (prompts, replies, and the commands the agent ran) for the
 "I remember a phrase but not which session" case, entirely in memory. No

@@ -7,7 +7,8 @@
 - **One Changes panel (⇧⌘G)** replaces Git and Worktrees. Pick a worktree to see its files, commits, checks, and pull request, and to commit, merge, or remove it. It follows the focused pane until you pick one.
 - **A worktree without its own `.cortland/verify.toml`** uses the main checkout's.
 - **Session Recall shows the last thing you asked** on each row, searches it, and lists the sessions you used most recently first.
-- **The session preview (⌘↩) follows the selection** beside the list, opens at the end, and leaves the keyboard in the list. ⌘↩ again closes it.
+- **Session Recall previews the selected session** beside the list: its last four exchanges. The panel is bigger to fit it; make it narrow and the list has it to itself.
+- **The session transcript (⌘↩) follows the selection** beside the list, opens at the end, and leaves the keyboard in the list. ⌘↩ again closes it.
 
 ### Fixes
 

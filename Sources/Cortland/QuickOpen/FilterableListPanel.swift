@@ -44,6 +44,11 @@ class FilterableListPanel: NSPanel {
     /// The scroll view's bottom constraint, held so an optional footer can be
     /// inserted beneath the list (see `installFooter`). Nil until `setupUI` runs.
     private var scrollViewBottom: NSLayoutConstraint?
+    /// The scroll view's trailing constraint, held so an optional view can sit
+    /// beside the list (see `installSideView`). Nil until `setupUI` runs.
+    private var scrollViewTrailing: NSLayoutConstraint?
+    private var sideView: NSView?
+    private var sideViewConstraints: [NSLayoutConstraint] = []
     /// Fixed row height, from `Chrome.rowHeight`. Two-line rows (title +
     /// subtitle) need more than the single-line default.
     private let rowHeight: CGFloat
@@ -146,6 +151,10 @@ class FilterableListPanel: NSPanel {
             equalTo: containerView.bottomAnchor, constant: -20
         )
         scrollViewBottom = scrollBottom
+        let scrollTrailing = scrollView.trailingAnchor.constraint(
+            equalTo: containerView.trailingAnchor, constant: -20
+        )
+        scrollViewTrailing = scrollTrailing
 
         NSLayoutConstraint.activate([
             containerView.topAnchor.constraint(equalTo: contentView.topAnchor),
@@ -160,7 +169,7 @@ class FilterableListPanel: NSPanel {
 
             scrollView.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 12),
             scrollView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor, constant: 20),
-            scrollView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor, constant: -20),
+            scrollTrailing,
             scrollBottom
         ])
 
@@ -257,6 +266,35 @@ class FilterableListPanel: NSPanel {
             view.bottomAnchor.constraint(equalTo: containerView.bottomAnchor, constant: -8),
             scrollView.bottomAnchor.constraint(equalTo: view.topAnchor, constant: -8)
         ])
+    }
+
+    /// Put a view beside the list, on its right, taking `fraction` of the
+    /// panel's width. Hidden until `setSideViewShown(true)`.
+    func installSideView(_ view: NSView, fraction: CGFloat) {
+        guard let containerView = scrollView.superview else { return }
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.isHidden = true
+        containerView.addSubview(view)
+        sideView = view
+        sideViewConstraints = [
+            view.topAnchor.constraint(equalTo: scrollView.topAnchor),
+            view.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor),
+            view.leadingAnchor.constraint(equalTo: scrollView.trailingAnchor, constant: 12),
+            view.trailingAnchor.constraint(equalTo: containerView.trailingAnchor, constant: -20),
+            view.widthAnchor.constraint(equalTo: containerView.widthAnchor, multiplier: fraction)
+        ]
+    }
+
+    func setSideViewShown(_ shown: Bool) {
+        guard let sideView, let scrollViewTrailing, sideView.isHidden == shown else { return }
+        sideView.isHidden = !shown
+        if shown {
+            scrollViewTrailing.isActive = false
+            NSLayoutConstraint.activate(sideViewConstraints)
+        } else {
+            NSLayoutConstraint.deactivate(sideViewConstraints)
+            scrollViewTrailing.isActive = true
+        }
     }
 
     // MARK: - Subclass hooks
