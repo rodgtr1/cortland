@@ -17,6 +17,8 @@ struct CloseConfirmation: Equatable {
     /// leads with a Save button (Save / Cancel / proceed) instead of the plain
     /// proceed / Cancel pair.
     let offersSave: Bool
+    /// The button that quits and ends the sessions `proceedButtonTitle` keeps.
+    var endButtonTitle: String?
 
     /// What runs on in cortlandd after quitting.
     struct RunningOn: Equatable {
@@ -24,6 +26,31 @@ struct CloseConfirmation: Equatable {
         let busyPaneCount: Int
         /// Terminals that don't, because they run in the app.
         let inAppPaneCount: Int
+        /// How many panes do: agents, busy or not, and commands.
+        var sessionCount = 0
+    }
+
+    /// Confirmation for quitting with sessions that can run on: keep them or
+    /// end them. Nil when there are none, or none is busy and
+    /// `confirmSessionClose` (`behavior.confirm_close`) is off.
+    static func quitKeepingOrEnding(runningOn: RunningOn?, confirmSessionClose: Bool) -> CloseConfirmation? {
+        guard let runningOn, runningOn.sessionCount > 0,
+              confirmSessionClose || runningOn.busyPaneCount > 0 else { return nil }
+        let one = runningOn.sessionCount == 1
+        var sentences = ["\(one ? "It" : "They") can keep running in the background until you open Cortland again."]
+        if runningOn.busyPaneCount > 0 {
+            sentences.insert(runningOn.busyPaneCount == 1
+                ? "An agent is still working."
+                : "\(runningOn.busyPaneCount) agents are still working.", at: 0)
+        }
+        if runningOn.inAppPaneCount > 0 { sentences.append("Terminals that run in the app end either way.") }
+        return CloseConfirmation(
+            messageText: one ? "1 session is still running" : "\(runningOn.sessionCount) sessions are still running",
+            informativeText: sentences.joined(separator: " "),
+            proceedButtonTitle: one ? "Quit and Keep Session" : "Quit and Keep Sessions",
+            offersSave: false,
+            endButtonTitle: one ? "Quit and End Session" : "Quit and End Sessions"
+        )
     }
 
     /// Confirmation for ⌘Q or a window close, where everything every tab holds
@@ -172,6 +199,7 @@ extension CloseConfirmation.RunningOn {
         guard config.sessions?.keepRunningOnQuit ?? true, terminals.contains(where: \.runsInDaemon) else { return nil }
         busyPaneCount = panes.filter { ($0.agentState == .working || $0.agentState == .ready)
                 && $0.terminalViewController?.canRunOnAfterQuit == true }.count
+        sessionCount = terminals.filter(\.canRunOnAfterQuit).count
         inAppPaneCount = terminals.filter { $0.isProcessRunning && !$0.runsInDaemon }.count
     }
 }

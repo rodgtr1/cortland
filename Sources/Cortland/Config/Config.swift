@@ -173,7 +173,8 @@ mouse_autohide = true
 audible_bell = false
 # restore_session: true | false — restore tabs and working dirs on launch.
 restore_session = true
-# confirm_close: true | false — ask before Cmd+W / Shift+Cmd+W closes a tab or pane.
+# confirm_close: true | false — ask before Cmd+W / Shift+Cmd+W closes a tab or pane,
+# and before quitting with idle agents or commands running.
 confirm_close = true
 
 [shell]

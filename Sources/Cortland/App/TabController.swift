@@ -49,6 +49,9 @@ final class TabController: NSObject {
     /// Last session state written, to skip identical autosave writes.
     private var lastSavedSession: SessionState?
 
+    /// This quit ends every session, whatever `keep_running_on_quit` says.
+    var endsSessionsOnQuit = false
+
     private let sessionFile: URL
 
     init(host: TabHost, sessionFile: URL = SessionStore.defaultFileURL) {
@@ -343,7 +346,7 @@ final class TabController: NSObject {
         lastSavedSession = nil
         saveSession()
         let lost = tabs.flatMap(\.panes).compactMap(\.terminalViewController).filter { !$0.isProcessRunning }
-        return DaemonPty.QuitPlan(keepRunning: config.sessions?.keepRunningOnQuit ?? true,
+        return DaemonPty.QuitPlan(keepRunning: !endsSessionsOnQuit && config.sessions?.keepRunningOnQuit ?? true,
                                   lost: Set(lost.compactMap(\.daemonSessionID)))
     }
 

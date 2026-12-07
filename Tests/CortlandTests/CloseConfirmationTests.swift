@@ -72,6 +72,29 @@ final class CloseConfirmationTests: XCTestCase {
         XCTAssertEqual(text(busy: 0, kept: 0, files: ["a.txt"]), "Unsaved edits to a.txt will be lost. Quit anyway?")
     }
 
+    func testQuittingOffersToKeepOrEndSessions() {
+        func ask(sessions: Int, busy: Int = 0, inApp: Int = 0, confirm: Bool = true) -> CloseConfirmation? {
+            .quitKeepingOrEnding(runningOn: .init(busyPaneCount: busy, inAppPaneCount: inApp, sessionCount: sessions),
+                                 confirmSessionClose: confirm)
+        }
+        XCTAssertNil(CloseConfirmation.quitKeepingOrEnding(runningOn: nil, confirmSessionClose: true))
+        XCTAssertNil(ask(sessions: 0))
+        XCTAssertNil(ask(sessions: 2, confirm: false))
+        XCTAssertNotNil(ask(sessions: 2, busy: 1, confirm: false))
+
+        let one = ask(sessions: 1)
+        XCTAssertEqual(one?.messageText, "1 session is still running")
+        XCTAssertEqual(one?.proceedButtonTitle, "Quit and Keep Session")
+        XCTAssertEqual(one?.endButtonTitle, "Quit and End Session")
+        XCTAssertEqual(one?.informativeText, "It can keep running in the background until you open Cortland again.")
+        let many = ask(sessions: 3, busy: 2, inApp: 1)
+        XCTAssertEqual(many?.messageText, "3 sessions are still running")
+        XCTAssertEqual(many?.proceedButtonTitle, "Quit and Keep Sessions")
+        XCTAssertEqual(many?.endButtonTitle, "Quit and End Sessions")
+        XCTAssertEqual(many?.informativeText, "2 agents are still working. They can keep running in the background "
+            + "until you open Cortland again. Terminals that run in the app end either way.")
+    }
+
     func testClosingTheWindowSaysWhatRunsOn() {
         func text(busy: Int, kept: Int, inApp: Int) -> String {
             CloseConfirmation.closeWindow(busyPaneCount: busy, modifiedFileNames: [],

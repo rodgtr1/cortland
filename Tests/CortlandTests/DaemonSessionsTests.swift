@@ -122,6 +122,19 @@ extension DaemonReattachTests {
         }
     }
 
+    func testChoosingToEndThemEndsThemAll() throws {
+        try startDaemon()
+        try spawn("busy", Self.echo, until: "run-ning")
+        try spawnShell("idle")
+        save([SavedSession(id: "busy", command: true), SavedSession(id: "idle")])
+        let window = launch(config: config(restore: true))
+        window.panes.forEach { waitForReplay($0) }
+        XCTAssertEqual(CloseConfirmation.RunningOn(panes: window.panes, config: config())?.sessionCount, 1)
+        window.tabs.endsSessionsOnQuit = true
+        postQuit()
+        waitUntilNoSessions()
+    }
+
     func testNotKeepingThemEndsThemAll() throws {
         try startDaemon()
         for restore in [true, false] {
@@ -205,13 +218,13 @@ extension DaemonReattachTests {
         waitUntil("the shell is idle") { self.session(self.sessionID(idle) ?? "")?.busy == false }
         func runningOn(keep: Bool = true) -> CloseConfirmation.RunningOn? { .init(panes: window.panes, config: config(keep: keep)) }
 
-        XCTAssertEqual(runningOn(), .init(busyPaneCount: 0, inAppPaneCount: 1))
+        XCTAssertEqual(runningOn(), .init(busyPaneCount: 0, inAppPaneCount: 1, sessionCount: 1))
         local.agentState = .working
-        XCTAssertEqual(runningOn(), .init(busyPaneCount: 0, inAppPaneCount: 1))
+        XCTAssertEqual(runningOn(), .init(busyPaneCount: 0, inAppPaneCount: 1, sessionCount: 1))
         command.agentState = .ready
-        XCTAssertEqual(runningOn(), .init(busyPaneCount: 1, inAppPaneCount: 1))
+        XCTAssertEqual(runningOn(), .init(busyPaneCount: 1, inAppPaneCount: 1, sessionCount: 1))
         idle.agentState = .ready  // left over from what ran there
-        XCTAssertEqual(runningOn(), .init(busyPaneCount: 1, inAppPaneCount: 1))
+        XCTAssertEqual(runningOn(), .init(busyPaneCount: 1, inAppPaneCount: 1, sessionCount: 1))
         XCTAssertNil(runningOn(keep: false))
     }
 

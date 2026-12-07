@@ -385,9 +385,16 @@ class MainWindowController: NSWindowController {
     /// user confirmed via the alert. Returns false to abort the close. Called
     /// from both windowShouldClose (close button) and applicationShouldTerminate
     /// (⌘Q), so it covers everything every tab holds — busy agents and editor
-    /// buffers with unsaved edits alike, in one alert.
+    /// buffers with unsaved edits alike, in one alert. Sessions that can run on
+    /// get an alert of their own, to keep or end them.
     func confirmCloseWithUnsavedWork() -> Bool {
+        tabController.endsSessionsOnQuit = false
         let editors = modifiedEditors(in: tabs.flatMap(\.panes))
+        if let keepOrEnd = keepOrEndConfirmation() {
+            if let unsaved = CloseConfirmation.quit(busyPaneCount: 0, modifiedFileNames: editors.map(\.fileName)),
+               !runConfirmation(unsaved, dirtyEditors: editors) { return false }
+            return runKeepOrEnd(keepOrEnd)
+        }
         guard let confirmation = CloseConfirmation.quit(
             busyPaneCount: busyAgentPaneCount,
             modifiedFileNames: editors.map(\.fileName),
@@ -395,6 +402,28 @@ class MainWindowController: NSWindowController {
         ) else { return true }
 
         return runConfirmation(confirmation, dirtyEditors: editors)
+    }
+
+    private func keepOrEndConfirmation() -> CloseConfirmation? {
+        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: tabs.flatMap(\.panes), config: config),
+                             confirmSessionClose: config.behavior.confirmClose)
+    }
+
+    private func runKeepOrEnd(_ confirmation: CloseConfirmation) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = confirmation.messageText
+        alert.informativeText = confirmation.informativeText
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: confirmation.proceedButtonTitle)
+        alert.addButton(withTitle: confirmation.endButtonTitle ?? "").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return true
+        case .alertSecondButtonReturn:
+            tabController.endsSessionsOnQuit = true
+            return true
+        default: return false
+        }
     }
 
     /// Confirmation for keyboard-driven closes (⌘W tab, ⇧⌘W pane), so a stray
@@ -414,6 +443,8 @@ class MainWindowController: NSWindowController {
     }
 
     private func confirmClose(target: String, panes: [PaneModel], confirmSessionClose: Bool) -> Bool {
+        // Closing the window quits, so it asks what quitting does.
+        if target == "window", keepOrEndConfirmation() != nil { return confirmCloseWithUnsavedWork() }
         let editors = modifiedEditors(in: panes)
         guard var confirmation = CloseConfirmation.close(
             target: target,
