@@ -272,6 +272,28 @@ final class ChangesPanelTests: XCTestCase {
 
     // MARK: - Per-root operations and discard safety
 
+    func testCommitWithNothingStagedSaysSo() throws {
+        let rig = try makeWorktreeRig(branches: ["one", "two"], prefix: "unstaged")
+        try write("edited\n", to: rig.at("one") + "/src/a.txt")
+        try write("new\n", to: rig.at("two") + "/new.txt")
+
+        let model = GitStatusModel()
+        var outputs: [String] = []
+        model.onOperationFinished = { _, ok, output, _ in
+            XCTAssertFalse(ok)
+            outputs.append(output)
+        }
+
+        // `one` has only a modified file, `two` only an untracked one: git words these differently.
+        for branch in ["one", "two"] {
+            model.showRepository(rig.at(branch))
+            let before = outputs.count
+            model.commit(message: "forgot to stage")
+            XCTAssertTrue(waitUntil { outputs.count == before + 1 })
+            XCTAssertEqual(outputs.last, GitStatusModel.nothingStagedMessage)
+        }
+    }
+
     func testPanelActionsStayInTheWorktreeTheyWereStartedFor() throws {
         let rig = try makeWorktreeRig(branches: ["one", "two"], prefix: "ops")
         for branch in ["one", "two"] {

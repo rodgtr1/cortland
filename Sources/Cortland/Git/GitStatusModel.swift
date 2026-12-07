@@ -642,6 +642,13 @@ class GitStatusModel {
         }
     }
 
+    nonisolated static let nothingStagedMessage = "No files are staged. Stage the files you want to include, then commit again."
+
+    /// Whether a failed `git commit`'s stdout says there were changes but none staged.
+    private nonisolated static func isNothingStaged(_ output: String) -> Bool {
+        output.contains("no changes added to commit") || output.contains("nothing added to commit")
+    }
+
     func commit(message: String, completion: (@MainActor (Bool, String?) -> Void)? = nil) {
         let root = _repositoryPath
         guard !root.isEmpty, operations[root] == nil else { return }
@@ -667,7 +674,9 @@ class GitStatusModel {
                 self.onOperationFinished?("Commit", true, text, root)
                 completion?(true, nil)
             } else {
-                let err = Self.displayOutput(errorOutput?.isEmpty == false ? errorOutput! : (output ?? "Failed to commit changes"))
+                let err = Self.isNothingStaged(output ?? "")
+                    ? Self.nothingStagedMessage
+                    : Self.displayOutput(errorOutput?.isEmpty == false ? errorOutput! : (output ?? "Failed to commit changes"))
                 self.onOperationFinished?("Commit", false, err, root)
                 completion?(false, err)
             }

@@ -2213,6 +2213,10 @@ final class ChangesPanelViewController: NSViewController {
         let alert = NSAlert()
         alert.alertStyle = success ? .informational : .warning
         alert.messageText = success ? "\(scopedTitle) succeeded" : "\(scopedTitle) failed"
+        if !success && output == GitStatusModel.nothingStagedMessage {
+            alert.alertStyle = .informational
+            alert.messageText = "Nothing was committed"
+        }
         if trimmed.isEmpty {
             alert.informativeText = success ? "Done." : "git gave no reason."
         } else {
