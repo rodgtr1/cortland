@@ -70,7 +70,7 @@ The one file feeds both places people read it:
 
 ```sh
 RELEASE=1 ./build-app.sh    # build, embed + sign Sparkle.framework, sign app
-                            # + 4 helpers + DMG with Developer ID, hardened
+                            # + 5 helpers + DMG with Developer ID, hardened
                             # runtime, timestamps
 ./scripts/notarize.sh       # submit app archive, staple .app, rebuild
                             # zip + DMG from the stapled app, notarize and
