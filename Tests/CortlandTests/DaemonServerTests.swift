@@ -823,10 +823,18 @@ final class DaemonServerTests: XCTestCase {
         let launcher = launcher(binary: "/usr/bin/true")
         let results = Results()
         let start = Date()
-        DispatchQueue.concurrentPerform(iterations: 6) { _ in
-            let result = Result { try launcher.connect(timeout: 1) }
-            results.lock.withLock { results.all.append(result) }
+        // A thread each: concurrentPerform takes turns on a machine with few cores.
+        let finished = DispatchGroup()
+        for _ in 0..<6 {
+            finished.enter()
+            Thread.detachNewThread {
+                let result = Result { try launcher.connect(timeout: 1) }
+                results.lock.withLock { results.all.append(result) }
+                finished.leave()
+            }
         }
+        finished.wait()
+        XCTAssertEqual(results.all.count, 6)
         for result in results.all {
             XCTAssertThrowsError(try result.get()) { XCTAssertEqual($0 as? DaemonConnectError, .timedOut) }
         }

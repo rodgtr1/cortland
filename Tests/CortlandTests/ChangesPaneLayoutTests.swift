@@ -9,8 +9,6 @@ final class ChangesPaneLayoutTests: XCTestCase {
     private var directory: URL!
 
     override func setUpWithError() throws {
-        // Not a repository, so the pane's own load fails and leaves the
-        // sections the test displays in place.
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ChangesPaneLayoutTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -20,8 +18,17 @@ final class ChangesPaneLayoutTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
+    /// Fails the pane's own load, however late it lands, which leaves the
+    /// sections the test displays in place.
+    private struct NoGit: ProcessRunning {
+        func run(executableURL: URL, arguments: [String], currentDirectoryURL: URL?, environment: [String: String]?) throws -> ProcessResult {
+            throw CocoaError(.fileNoSuchFile)
+        }
+    }
+
     private func makePane(focusedFilePath: String? = nil) -> UncommittedChangesViewController {
-        let pane = UncommittedChangesViewController(repositoryPath: directory.path, focusedFilePath: focusedFilePath)
+        let pane = UncommittedChangesViewController(repositoryPath: directory.path, focusedFilePath: focusedFilePath,
+                                                    gitService: GitService(runner: NoGit()))
         pane.view.frame = NSRect(x: 0, y: 0, width: 600, height: 500)
         pane.view.layoutSubtreeIfNeeded()
         return pane
@@ -161,7 +168,7 @@ final class ChangesPaneLayoutTests: XCTestCase {
     /// control kept its segments crushed into a sliver after it had room
     /// again, until a click relaid them out.
     @MainActor func testScopeControlKeepsItsWidthInANarrowPane() {
-        let pane = UncommittedChangesViewController(repositoryPath: directory.path)
+        let pane = UncommittedChangesViewController(repositoryPath: directory.path, gitService: GitService(runner: NoGit()))
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 300))
         pane.view.translatesAutoresizingMaskIntoConstraints = true
         host.addSubview(pane.view)
@@ -181,7 +188,7 @@ final class ChangesPaneLayoutTests: XCTestCase {
     /// root view. The wrapped diffs must still grow to their full height
     /// there, or their tails are clipped and the pane cannot scroll to them.
     func testRefreshInAWindowSizesWrappedDiffsToTheirContent() {
-        let pane = UncommittedChangesViewController(repositoryPath: directory.path)
+        let pane = UncommittedChangesViewController(repositoryPath: directory.path, gitService: GitService(runner: NoGit()))
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
             styleMask: [.titled], backing: .buffered, defer: false
@@ -223,7 +230,7 @@ final class ChangesPaneLayoutTests: XCTestCase {
     /// points of width puts one glyph on each line, and growing the diffs to
     /// that height once fed a layout loop that ran the app out of memory.
     func testSliverWidthPaneKeepsDiffHeightsBounded() {
-        let pane = UncommittedChangesViewController(repositoryPath: directory.path)
+        let pane = UncommittedChangesViewController(repositoryPath: directory.path, gitService: GitService(runner: NoGit()))
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
             styleMask: [.titled], backing: .buffered, defer: false

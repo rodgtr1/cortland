@@ -204,7 +204,8 @@ final class DaemonPaneTests: XCTestCase {
         XCTAssertEqual(exit.code, 0)
         XCTAssertTrue(try XCTUnwrap(exit.text).contains("hello there $HOME"))
         XCTAssertFalse(pane.terminal.isProcessRunning)
-        XCTAssertEqual(pane.model.agentState, .done)
+        // The state comes a turn of the main queue after the exit.
+        waitUntil("it is done") { pane.model.agentState == .done }
     }
 
     func testTheExitCodeComesAfterTheLastOutput() throws {
