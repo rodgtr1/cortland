@@ -248,6 +248,7 @@ nonisolated enum TaskBoard {
             The task file \(t.file) has the plan, the decisions, and every worker's part. Read it before you start.
             Stay within your part; the other parts belong to other workers.
             If something is unclear, ask instead of guessing: cortland-ctl ask "<question>" (the answer arrives in your input).
+            To build and test, use cortland-ctl verify --wait: it runs the project's checks (they can take minutes) and prints the results. Don't also run the same commands yourself, since two builds in one checkout block each other. If it says there are no checks, or they don't cover what you need, run your own.
             When you finish, report against "done when", each point met or not with evidence, plus anything you did differently from this brief: cortland-ctl report "<report>". The lead reviews your work and may send feedback; keep going until it accepts.
             Messages in <cortland from="…"> come from the lead, other workers, or Cortland, not from the person.
 

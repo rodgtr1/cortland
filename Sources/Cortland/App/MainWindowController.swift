@@ -1383,7 +1383,8 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     /// After an agent pane finishes a turn: when that turn took a snapshot
-    /// and changed files, runs the project's checks (`VerifyModel`) and shows
+    /// and changed files, runs the project's checks (`VerifyModel`; a task
+    /// worker's once it has reported) and shows
     /// the turn in a changes pane per `[changes] show_on_agent_done` ("off"
     /// only keeps the pane from opening). The lookup and diff run on the
     /// snapshot queue, after the turn's own snapshot.
@@ -1401,10 +1402,18 @@ extension MainWindowController: SidebarContainerDelegate {
                 paneSnapshots: (try? service.list(repositoryRoot: root, paneID: paneID)) ?? [],
                 changeCount: { try service.changesSinceSnapshot(commit: $0.commit, repositoryRoot: root).count }
             )
-            guard snapshot != nil else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.verifyModel.turnFinished(pane: paneID, root: root)
+                let hold = self.automationCoordinator?.desk.holdsChecks(pane: paneID) ?? false
+                guard snapshot != nil else {
+                    if !hold { self.verifyModel.startHeld(pane: paneID) }
+                    return
+                }
+                if hold {
+                    self.verifyModel.turnHeld(pane: paneID, root: root)
+                } else {
+                    self.verifyModel.turnFinished(pane: paneID, root: root)
+                }
                 self.sidebarContainerView.refreshWorktreesIfVisible()
                 if (self.config.changes ?? ChangesConfig()).showOnAgentDoneSetting != .off {
                     self.showFinishedTurn(agentPaneID: paneID, repositoryPath: root)

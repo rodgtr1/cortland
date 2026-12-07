@@ -220,6 +220,8 @@ final class VerifyModel {
     private var roots: [String: Root] = [:]
     /// Consecutive automatic sends per pane.
     private var autoRounds: [UUID: Int] = [:]
+    /// Panes of workers whose checks wait for their report, and the root.
+    private var held: [UUID: String] = [:]
     private var paneResults: [UUID: PaneChecks] = [:]
     /// Roots waiting for an answer.
     private var askQueue: [String] = []
@@ -470,6 +472,7 @@ final class VerifyModel {
     func turnFinished(pane: UUID, root rootIn: String) {
         guard !rootIn.isEmpty else { return }
         let root = Verify.cleanPath(rootIn)
+        held[pane] = nil
         // A run in progress tests code this turn has changed: start over.
         if let existing = roots[root] {
             if existing.run != nil { cancel(existing) }
@@ -482,6 +485,26 @@ final class VerifyModel {
         r.pane = pane
         afterTurn(r, pane: pane)
         bump()
+    }
+
+    /// A task worker's turn in `pane` changed files in `root`, and it hasn't
+    /// reported yet: its checks wait for that (`startHeld`), so they don't
+    /// contend with the builds it's still running.
+    func turnHeld(pane: UUID, root rootIn: String) {
+        guard !rootIn.isEmpty else { return }
+        let root = Verify.cleanPath(rootIn)
+        let running = roots[root].flatMap { $0.run == nil ? nil : $0 }
+        (running ?? load(root)).changeSeq += 1
+        held[pane] = root
+        bump()
+    }
+
+    /// The worker in `pane` reported and its turn ended: the checks its
+    /// earlier turns held, unless a run since covers them.
+    func startHeld(pane: UUID) {
+        guard let root = held.removeValue(forKey: pane), let r = roots[root],
+              (r.run?.seq ?? r.ranSeq) < r.changeSeq else { return }
+        turnFinished(pane: pane, root: root)
     }
 
     private func failWaiters(_ r: Root) {

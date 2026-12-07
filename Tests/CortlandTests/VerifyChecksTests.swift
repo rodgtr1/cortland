@@ -397,6 +397,38 @@ final class VerifyChecksTests: XCTestCase {
         XCTAssertTrue(rig.model.state(for: repo.path).stale)
     }
 
+    func testAWorkersChecksWaitForItsReport() throws {
+        let repo = try makeRepo("held")
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust.json").path, repo: repo)
+        rig.global = VerifyConfig(commands: [.command("true")])
+        rig.model.turnHeld(pane: rig.pane, root: repo.path)
+        XCTAssertFalse(rig.model.isRunning(repo.path))
+        rig.model.startHeld(pane: rig.pane)
+        XCTAssertTrue(rig.model.isRunning(repo.path))
+        settle(rig.model, repo.path)
+        XCTAssertFalse(rig.model.state(for: repo.path).stale)
+        // Once only.
+        rig.model.startHeld(pane: rig.pane)
+        XCTAssertFalse(rig.model.isRunning(repo.path))
+
+        // Checks asked for since (cortland-ctl verify) cover the held turn.
+        rig.model.turnHeld(pane: rig.pane, root: repo.path)
+        XCTAssertTrue(rig.model.state(for: repo.path).stale)
+        rig.model.runForPane(rig.pane, root: repo.path, wait: false) { _ in }
+        settle(rig.model, repo.path)
+        rig.model.startHeld(pane: rig.pane)
+        XCTAssertFalse(rig.model.isRunning(repo.path))
+
+        // A held turn leaves a run in progress alone.
+        rig.global = VerifyConfig(commands: [.command("sleep 0.5")])
+        rig.model.run(repo.path)
+        rig.model.turnHeld(pane: rig.pane, root: repo.path)
+        XCTAssertTrue(rig.model.isRunning(repo.path))
+        settle(rig.model, repo.path)
+        XCTAssertEqual(rig.model.state(for: repo.path).checks.map(\.state), [.passed])
+        XCTAssertTrue(rig.model.state(for: repo.path).stale)
+    }
+
     func testFetchedFileAsksAndRemembersTheAnswer() throws {
         let origin = try makeRepo("origin")
         try writeVerifyFile("commands = [\"echo from-remote\"]\n", in: origin)

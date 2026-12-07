@@ -99,6 +99,7 @@ final class WorkerDeskTests: XCTestCase {
         XCTAssertTrue(brief.contains("<<<\nRename the nav label\nand the page titles\n>>>"))
         XCTAssertTrue(brief.contains("Your part: the nav label\nDone when: tests pass\n"))
         XCTAssertTrue(brief.contains("cortland-ctl report"))
+        XCTAssertTrue(brief.contains("cortland-ctl verify --wait"))
     }
 
     // MARK: - Typing
@@ -335,6 +336,19 @@ final class WorkerDeskTests: XCTestCase {
         // under its lead.
         XCTAssertEqual(tab.task?.done, true)
         XCTAssertEqual(tab.task?.leadPane, lead.id)
+    }
+
+    func testAWorkerHoldsItsChecksUntilItReports() {
+        let desk = WorkerDesk()
+        let lead = UUID(), pane = UUID()
+        var task = TaskBoard.Task(id: "tk3f9", title: "", request: "r", leadPane: lead, file: "/tmp/tk3f9.md", created: Date())
+        for (status, holds) in [("starting", true), ("working", true), ("waiting on lead", true),
+                                ("reported", false), ("accepted", false), ("exited 0", false)] {
+            task.workers = [.init(id: "tk3f9.1", paneID: pane, role: "", part: "p", doneWhen: "", command: "claude", status: status)]
+            desk.tasks = ["tk3f9": task]
+            XCTAssertEqual(desk.holdsChecks(pane: pane), holds, status)
+        }
+        XCTAssertFalse(desk.holdsChecks(pane: lead))
     }
 
     func testAClosedWorkerIsRecordedAsClosed() {

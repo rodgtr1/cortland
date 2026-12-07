@@ -35,6 +35,13 @@ final class WorkerDesk {
         return nil
     }
 
+    /// Whether `pane` is a worker that hasn't reported yet, so the checks
+    /// after its turns wait.
+    func holdsChecks(pane: UUID) -> Bool {
+        guard let (id, index) = task(ofWorker: pane), let status = tasks[id]?.workers[index].status else { return false }
+        return ["starting", "working", "waiting on lead"].contains(status)
+    }
+
     /// The pane shows this while messages wait on what the person typed.
     static let heldNotice = "Messages from other agents are waiting: send or clear what you've typed (Enter, Ctrl+C, Ctrl+U, or Esc) to receive them."
 
@@ -293,8 +300,8 @@ extension AutomationCoordinator {
             let to: String
             if let toWorker, toWorker.id == taskID {
                 to = task.workers[toWorker.index].label
-                // The lead answering a worker's question lets it go on.
-                if sender == task.leadPane, task.workers[toWorker.index].status == "waiting on lead" {
+                // The lead's answer, or feedback on a report, sets it going again.
+                if sender == task.leadPane, ["waiting on lead", "reported"].contains(task.workers[toWorker.index].status) {
                     task.workers[toWorker.index].status = "working"
                     desk.tasks[taskID] = task
                 }

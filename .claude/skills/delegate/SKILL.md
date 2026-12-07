@@ -120,6 +120,9 @@ cortland-ctl task spawn tk3f9 --role impl \
 # {"worker":"tk3f9.1","name":"impl","pane_id":"…"}
 ```
 
+- **Checks.** If the project has Cortland checks (`.cortland/verify.toml`),
+  say "`cortland-ctl verify --wait` passes" in done-when instead of naming the
+  same build and test commands.
 - **No prompt in the command.** Cortland writes it. `--part` holds up to 8000
   characters and `--done-when` 4000; longer detail goes in `task note`.
 - The worker id (`tk3f9.1`) works anywhere a pane does.
@@ -163,7 +166,11 @@ review against what the user asked, then:
 
 - `git status` and `git diff` (in the worker's worktree if it has one): read
   the actual changes.
-- Run the done-when commands yourself.
+- Run the done-when commands yourself, except those the project's checks
+  cover: for these, `cortland-ctl verify --pane <worker> --wait` (give it
+  several minutes). Cortland runs the checks once the worker reports, and this
+  waits for that run; building alongside it makes both wait on each other.
+  If it says there are no checks, run the commands.
 - Check for scope creep: files or behavior the part didn't call for.
 
 **If it fails**, send one consolidated round of feedback, not a drip:

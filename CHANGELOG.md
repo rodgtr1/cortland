@@ -11,6 +11,7 @@
 
 ### Fixes
 
+- **A task worker's checks wait until it reports**, instead of running after each of its turns and holding up its own builds. Workers are told to build and test with `cortland-ctl verify --wait`.
 - **Open PR never pushes to the base branch.** A branch made from `origin/main` could push its commits to `main`.
 - **An agent in a worktree inside its repository's folder** no longer counts as the main checkout's.
 - **Long paths in the changes pane's file list** stay on one line in a narrow pane, instead of wrapping over the next row.
