@@ -1,10 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 (2026-12-06)
 
 ### New features
 
 - **Agents keep running when Cortland quits.** Terminals now run in `cortlandd`, a background process inside the app, so quitting, updating, or a crash no longer ends your agents and commands. The next launch reopens them with the output you missed. Idle shells still end on quit, including any with background jobs. `[sessions] keep_running_on_quit = false` ends everything on quit, Stop All Sessions in the command palette ends everything now, and `CORTLAND_DAEMON_PANES=0` turns it off.
+
+### Fixes
+
+- **Closing a pane ends what runs in it**: an interactive shell ignored the SIGTERM it got, so a closed pane's shell and agent kept running unseen until the app quit.
+- **Agents' messages are no longer held for typing that is gone**: with Claude Code's Kitty keyboard protocol on, clearing your text with Esc, Ctrl+C, or Ctrl+U never released a waiting message, and neither did deleting it. `cortland-ctl send` now says when its message is held.
 
 ## 0.11.0 (2026-12-05)
 
