@@ -834,6 +834,9 @@ final class ChangesPanelViewController: NSViewController {
 
         NSLayoutConstraint.activate([
             document.widthAnchor.constraint(equalTo: bodyScrollView.contentView.widthAnchor),
+            // At least as tall as the visible area, so the spacer below can
+            // push "Committed vs base" down onto the commit box.
+            document.heightAnchor.constraint(greaterThanOrEqualTo: bodyScrollView.contentView.heightAnchor),
             bodyStack.topAnchor.constraint(equalTo: document.topAnchor),
             bodyStack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
             bodyStack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
@@ -965,7 +968,15 @@ final class ChangesPanelViewController: NSViewController {
         handoffContainer.isHidden = true
         bodyStack.addArrangedSubview(handoffContainer)
 
-        // Committed vs base: last, just above the commit box
+        // Spacer takes up any slack so the next section sits on the commit box.
+        let bottomSpacer = NSView()
+        bottomSpacer.translatesAutoresizingMaskIntoConstraints = false
+        bottomSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .vertical)
+        bottomSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .vertical)
+        bottomSpacer.heightAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
+        bodyStack.addArrangedSubview(bottomSpacer)
+
+        // Committed vs base: pinned to the bottom, just above the commit box
         committedHeader = SectionHeaderView(title: "Committed", open: committedOpen)
         committedHeader.onToggle = { [weak self] in
             guard let self else { return }
