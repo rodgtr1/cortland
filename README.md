@@ -55,9 +55,8 @@ JSON palette), tabs, up to 16 panes per tab, and full session restore
 quit](#agents-keep-running-when-you-quit).
 
 **Sidebar**: Files (with git status and a hidden-file toggle), Search,
-Git (stage/unstage/commit/push/pull), Worktrees (create/open/remove with a
-guard against discarding uncommitted work), and Hosts (jump straight into an
-`ssh` session for anything in `~/.ssh/config`).
+Git (stage/unstage/commit/push/pull), and Worktrees (create/open/remove with a
+guard against discarding uncommitted work).
 
 **Agent orchestration**: an Agents dashboard with live state per tab and a
 per-agent context-usage bar (green → yellow → red as a session's context

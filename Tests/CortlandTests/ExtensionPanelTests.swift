@@ -528,7 +528,7 @@ final class ExtensionPanelTests: XCTestCase {
         let container = SidebarContainerView(frame: NSRect(x: 0, y: 0, width: 240, height: 400))
         container.setVisible(false)
         container.setExtensionPanels([widgets])
-        container.showPanel(.hosts)
+        container.showPanel(.search)
         container.showExtensionPanel("acme.widgets")
 
         container.setExtensionPanels([])
@@ -549,7 +549,7 @@ final class ExtensionPanelTests: XCTestCase {
         container.setVisible(true)
         XCTAssertTrue(controller.refresher.isActive)
 
-        container.showPanel(.hosts)
+        container.showPanel(.search)
         XCTAssertFalse(controller.refresher.isActive)
 
         container.showExtensionPanel("acme.widgets")

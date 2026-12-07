@@ -17,14 +17,14 @@ final class SidebarLazyPanelTests: XCTestCase {
     func testShowingAPanelInstantiatesOnlyThatPanel() {
         let container = SidebarContainerView(frame: NSRect(x: 0, y: 0, width: 240, height: 400))
 
-        container.showPanel(.hosts)
-        XCTAssertEqual(container._instantiatedPanels, [.hosts])
+        container.showPanel(.search)
+        XCTAssertEqual(container._instantiatedPanels, [.search])
         // The expensive panels stayed lazy.
         XCTAssertFalse(container._instantiatedPanels.contains(.files))
         XCTAssertFalse(container._instantiatedPanels.contains(.git))
 
         container.showPanel(.agents)
-        XCTAssertEqual(container._instantiatedPanels, [.hosts, .agents])
+        XCTAssertEqual(container._instantiatedPanels, [.search, .agents])
     }
 
     func testSeedingDirectoryThenShowingGitAndSearchDoesNotCrash() {
@@ -45,11 +45,11 @@ final class SidebarLazyPanelTests: XCTestCase {
     func testReshowingAPanelReusesTheSameController() {
         let container = SidebarContainerView(frame: NSRect(x: 0, y: 0, width: 240, height: 400))
 
-        container.showPanel(.hosts)
+        container.showPanel(.search)
         container.showPanel(.agents)
-        container.showPanel(.hosts)
-        // Switching back doesn't create a second Hosts controller.
-        XCTAssertEqual(container._instantiatedPanels, [.hosts, .agents])
+        container.showPanel(.search)
+        // Switching back doesn't create a second Search controller.
+        XCTAssertEqual(container._instantiatedPanels, [.search, .agents])
     }
 
     func testBecomingVisibleMaterializesCurrentPanel() {

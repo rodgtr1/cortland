@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- **The Hosts panel is gone**, and with it ⇧⌘H. Run `ssh` in a terminal instead.
+
 ## 0.12.0 (2026-12-06)
 
 ### New features

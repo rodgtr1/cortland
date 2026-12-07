@@ -50,7 +50,6 @@ extension KeyboardCommand {
         case .showPanel(.git): return "⇧⌘G"
         case .showPanel(.search): return "⇧⌘F"
         case .showPanel(.agents): return "⇧⌘A"
-        case .showPanel(.hosts): return "⇧⌘H"
         case .toggleSidebar: return "⌘B"
         case .toggleHiddenFiles: return "⇧⌘."
         case .zoomIn: return "⌘="
@@ -124,7 +123,6 @@ struct KeyboardCommandRouter {
             case 5: return .showPanel(.git)
             case 3: return .showPanel(.search)
             case 0: return .showPanel(.agents)
-            case 4: return .showPanel(.hosts)
             case 13: return .closeCurrentPane
             case 2: return .splitPane(.vertical)
             case 17: return .newTab

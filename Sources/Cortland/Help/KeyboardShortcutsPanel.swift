@@ -58,7 +58,6 @@ class KeyboardShortcutsPanel: NSPanel {
         (.showPanel(.git), "Show git panel", "Sidebar"),
         (.showPanel(.search), "Show search-in-files panel", "Sidebar"),
         (.showPanel(.agents), "Show agents panel", "Sidebar"),
-        (.showPanel(.hosts), "Show SSH hosts panel", "Sidebar"),
         (.toggleHiddenFiles, "Toggle hidden files in the file tree", "Sidebar"),
 
         // Agents

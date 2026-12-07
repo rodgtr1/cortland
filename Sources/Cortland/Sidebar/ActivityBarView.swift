@@ -13,7 +13,6 @@ enum SidebarPanel: String, CaseIterable {
     case search = "Search"
     case git = "Git"
     case worktrees = "Worktrees"
-    case hosts = "Hosts"
 
     var icon: String {
         switch self {
@@ -22,7 +21,6 @@ enum SidebarPanel: String, CaseIterable {
         case .worktrees: return "arrow.triangle.branch"
         case .search: return "magnifyingglass"
         case .agents: return "sparkles"
-        case .hosts: return "server.rack"
         }
     }
 
@@ -33,7 +31,6 @@ enum SidebarPanel: String, CaseIterable {
         case .git: return "⌘⇧G"
         case .search: return "⌘⇧F"
         case .agents: return "⌘⇧A"
-        case .hosts: return "⌘⇧H"
         case .worktrees: return ""
         }
     }
@@ -46,7 +43,6 @@ enum SidebarPanel: String, CaseIterable {
         case .search: return "search"
         case .git: return "source-control"
         case .agents: return "sparkle"
-        case .hosts: return "server"
         case .worktrees: return "source-control"   // unused: falls back to SF Symbol
         }
     }

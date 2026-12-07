@@ -208,10 +208,6 @@ class SidebarContainerView: NSView {
             let agentDashboardVC = AgentDashboardViewController()
             agentDashboardVC.delegate = self
             return agentDashboardVC
-        case .hosts:
-            let hostsPanelVC = HostsPanelViewController()
-            hostsPanelVC.delegate = self
-            return hostsPanelVC
         }
     }
 
@@ -531,12 +527,6 @@ extension SidebarContainerView: WorktreesPanelDelegate {
 
     func worktreesPanel(_ panel: WorktreesPanelViewController, didSelectWorktree path: String) {
         delegate?.sidebarContainer(self, didSelectWorktreeForGitPanel: path)
-    }
-}
-
-extension SidebarContainerView: HostsPanelDelegate {
-    func hostsPanel(_ panel: HostsPanelViewController, didRequestConnectCommand command: String) {
-        delegate?.sidebarContainer(self, didRequestConnectCommand: command)
     }
 }
 
