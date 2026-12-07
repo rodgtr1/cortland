@@ -475,6 +475,171 @@ final class DaemonPaneTests: XCTestCase {
         waitUntilNoSessions()
     }
 
+    // MARK: - A daemon that exits as a pane connects
+
+    /// Closes its first connections before HelloAck, then passes the rest on.
+    private func closingListener(times: Int, sending bytes: Data = Data()) throws -> (TestListener, Counter) {
+        let path = root.appendingPathComponent("closing.sock").path
+        let count = Counter()
+        let daemonPath = socketPath!
+        let listener = try TestListener(path) { fd in
+            if count.next() <= times {
+                bytes.withUnsafeBytes { _ = Darwin.write(fd, $0.baseAddress, $0.count) }
+                Darwin.close(fd)
+            } else if let daemon = try? DaemonSocket.connect(daemonPath) {
+                Thread.detachNewThread { DaemonRelay.copy(from: fd, to: daemon) }
+                DaemonRelay.copy(from: daemon, to: fd)
+            }
+        }
+        return (listener, count)
+    }
+
+    final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var value: Int { lock.withLock { count } }
+        func next() -> Int {
+            lock.withLock {
+                count += 1
+                return count
+            }
+        }
+    }
+
+    func testAConnectionClosedBeforeHelloAckIsTriedAgain() throws {
+        try startDaemon()
+        // With part of an answer, which the next must not be read after.
+        let (listener, count) = try closingListener(times: 1, sending: Data([0, 0]))
+        defer { listener.stop() }
+        useSocket(listener.path)
+        let pane = try pane(["/bin/cat"])
+        waitUntil("it runs") { pane.terminal.shellProcessID > 0 }
+        try assertInDaemon(pane)
+        XCTAssertEqual(count.value, 2)
+    }
+
+    func testAConnectionClosedBeforeHelloAckIsTriedAgainOnce() throws {
+        let (listener, count) = try closingListener(times: .max)
+        defer { listener.stop() }
+        useSocket(listener.path)
+        try assertFallsBack()
+        XCTAssertEqual(count.value, 2)
+    }
+
+    func testAConnectionClosedAfterSpawnIsNotTriedAgain() throws {
+        let path = root.appendingPathComponent("spawn.sock").path
+        let count = Counter()
+        let listener = try TestListener(path) { fd in
+            _ = count.next()
+            let client = DaemonTestClient(fd: fd)
+            _ = try? client.next()
+            try? client.send(.helloAck(HelloAck(serverVersion: 2, ok: true, text: "test")))
+            _ = try? client.next()
+            client.close()
+        }
+        defer { listener.stop() }
+        useSocket(path)
+        try assertFallsBack()
+        XCTAssertEqual(count.value, 1)
+    }
+
+    // MARK: - A connection that is stuck or garbled
+
+    /// What a stand-in daemon got after Spawn, and whether the pane's end closed.
+    private final class Received: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _killed = false, _closed = false
+        var killed: Bool { lock.withLock { _killed } }
+        var closed: Bool { lock.withLock { _closed } }
+        func kill() { lock.withLock { _killed = true } }
+        func close() { lock.withLock { _closed = true } }
+    }
+
+    /// A stand-in daemon that starts a session and waits for `go`. Then it sends
+    /// `bytes`, and reads, or if it is `stuck` waits for `go` again.
+    private func standIn(_ name: String, sending bytes: Data, stuck: Bool) throws -> (TestListener, DispatchSemaphore, Received) {
+        let go = DispatchSemaphore(value: 0)
+        let received = Received()
+        let listener = try TestListener(root.appendingPathComponent(name).path) { fd in
+            let client = DaemonTestClient(fd: fd)
+            _ = try? client.next()
+            try? client.send(.helloAck(HelloAck(serverVersion: 2, ok: true, text: "test")))
+            _ = try? client.next()
+            try? client.send(.spawned(SpawnedReply(ok: true, sessionId: "s", pid: 99_999)))
+            go.wait()
+            bytes.withUnsafeBytes { _ = Darwin.write(fd, $0.baseAddress, $0.count) }
+            if stuck {
+                go.wait()  // nothing is read
+            } else {
+                while let message = try? client.next() { if case .kill = message { received.kill() } }
+            }
+            received.close()
+            client.close()
+        }
+        return (listener, go, received)
+    }
+
+    private func open(_ path: String, onEvent: @escaping @MainActor @Sendable (DaemonConnection.Event) -> Void) -> DaemonConnection {
+        let connection = DaemonConnection()
+        connection.open(DaemonLauncher(socketPath: path, binaryPath: "/usr/bin/true", environment: [:]),
+                        .spawn(SpawnRequest(program: "/bin/cat", args: [], cwd: "/", env: [], replaceEnv: true, cols: 80, rows: 24)),
+                        onEvent: onEvent)
+        return connection
+    }
+
+    private static let badFrame = Data([0, 0, 0, 0])
+
+    func testAGarbledConnectionKillsItsSession() throws {
+        let (listener, go, received) = try standIn("g.sock", sending: Self.badFrame, stuck: false)
+        defer { listener.stop() }
+        var lost = 0
+        let connection = open(listener.path) { if case .lost = $0 { lost += 1 } }
+        waitUntil("it starts") { connection.pid > 0 }
+        go.signal()
+        waitUntil("it is lost") { lost > 0 }
+        waitUntil("it closes") { received.closed }
+        XCTAssertTrue(received.killed)
+        XCTAssertEqual(lost, 1)
+    }
+
+    func testAStuckWriteDoesNotKeepAConnectionOpen() throws {
+        let (garbler, go, _) = try standIn("g.sock", sending: Self.badFrame, stuck: true)
+        let (listener, go2, _) = try standIn("d.sock", sending: Data(), stuck: true)
+        defer {
+            for go in [go, go2] { go.signal() }
+            garbler.stop()
+            listener.stop()
+        }
+        var lost = 0
+        let first = open(garbler.path) { if case .lost = $0 { lost += 1 } }
+        let second = open(listener.path) { _ in }
+        waitUntil("they start") { first.pid > 0 && second.pid > 0 }
+        for connection in [first, second] { connection.sendInput(Data(count: 4_000_000)) }
+        Thread.sleep(forTimeInterval: 0.2)  // the writes block
+        go.signal()
+        go2.signal()
+        second.detach()
+        waitUntil("it is lost", timeout: 3) { lost > 0 }
+        waitUntil("they close") { !DaemonConnection.anyOpen }
+    }
+
+    /// The write is slow, not stuck.
+    func testDetachingSendsWhatWasTypedFirst() throws {
+        try startDaemon()
+        let script = "stty raw -echo; echo ready; sleep 0.5; head -c 300000 | wc -c > got; mv got count"
+        let connection = DaemonConnection()
+        var ready = false
+        connection.open(try XCTUnwrap(DaemonPty.launcher),
+                        .spawn(SpawnRequest(program: "/bin/sh", args: ["-c", script], cwd: root.path, env: ["PATH=/usr/bin:/bin"],
+                                            replaceEnv: true, cols: 80, rows: 24))) { if case .output = $0 { ready = true } }
+        waitUntil("it starts") { ready }
+        connection.sendInput(Data(repeating: 0x78, count: 300_000))
+        connection.detach()
+        let count = root.appendingPathComponent("count")
+        waitUntil("it all arrives") { FileManager.default.fileExists(atPath: count.path) }
+        XCTAssertEqual(try String(contentsOf: count, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), "300000")
+    }
+
     func testConnectionLossEndsThePaneWithAReason() throws {
         try startDaemon()
         let pane = try shPane()
@@ -782,7 +947,7 @@ final class DaemonRelay: @unchecked Sendable {
         listener.stop()
     }
 
-    private static func copy(from: Int32, to: Int32) {
+    static func copy(from: Int32, to: Int32) {
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
             let n = Darwin.read(from, &buffer, buffer.count)

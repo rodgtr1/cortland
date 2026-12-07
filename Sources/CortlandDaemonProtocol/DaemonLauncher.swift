@@ -95,8 +95,29 @@ public struct DaemonLauncher: Sendable {
         self.environment = environment
     }
 
+    /// Held while starting a daemon, so panes opening together start one.
+    private static let startLock = NSLock()
+    /// Under `startLock`: the last start that failed.
+    nonisolated(unsafe) private static var lastFailure: (launcher: DaemonLauncher, error: any Error, at: DispatchTime)?
+
     public func connect(timeout: TimeInterval = 3) throws -> Connection {
         if let fd = try connectIfListening() { return Connection(fd: fd, startedPid: nil) }
+        let asked = DispatchTime.now()
+        return try Self.startLock.withLock {
+            if let fd = try connectIfListening() { return Connection(fd: fd, startedPid: nil) }
+            // It failed while this waited for it, so don't wait as long again.
+            if let last = Self.lastFailure, last.at >= asked,
+               last.launcher.socketPath == socketPath, last.launcher.binaryPath == binaryPath { throw last.error }
+            do {
+                return try startAndConnect(timeout: timeout)
+            } catch {
+                Self.lastFailure = (self, error, .now())
+                throw error
+            }
+        }
+    }
+
+    private func startAndConnect(timeout: TimeInterval) throws -> Connection {
         let pid = try start()
         let deadline = DispatchTime.now() + timeout
         repeat {

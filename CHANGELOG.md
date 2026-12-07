@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Closing a pane ends a program that ignores the hangup**: one running in front of a shell kept running unseen once the shell had exited.
+- **A terminal opened just as an idle `cortlandd` exits** now starts a new one, instead of running in the app and ending when Cortland quits.
+
 ### Removed
 
 - **The Hosts panel is gone**, and with it ⇧⌘H. Run `ssh` in a terminal instead.

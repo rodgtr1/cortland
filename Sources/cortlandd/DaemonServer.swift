@@ -121,8 +121,10 @@ final class DaemonServer {
 
     /// Children whose NOTE_EXIT arrived before waitpid could reap them.
     private var unreaped: Set<pid_t> = []
-    /// Children of killed sessions: hung up, then SIGKILLed at `killAt` if still alive.
-    private var dying: [(pid: pid_t, foreground: pid_t, killAt: Int, killed: Bool)] = []
+    /// Killed sessions: hung up, then SIGKILLed at `killAt` if still alive. `reaped`
+    /// is for the child, which can end before its foreground group; `foreground`
+    /// is 0 once that has ended or been killed.
+    private var dying: [(pid: pid_t, reaped: Bool, foreground: pid_t, killAt: Int, killed: Bool)] = []
     private var idleSince: Int?
     private var stopping = false
 
@@ -205,6 +207,11 @@ final class DaemonServer {
         guard lockFd >= 0 else { throw DaemonError(description: "cannot open \(path): \(describe(errno))") }
         for _ in 0..<60 {  // longer than `shutDown` takes
             if flock(lockFd, LOCK_EX | LOCK_NB) == 0 { return }
+            // One that is shutting down has no socket any more.
+            if let fd = try? DaemonSocket.connect(config.socketPath) {
+                close(fd)
+                break
+            }
             usleep(50_000)
         }
         throw DaemonError(description: "cortlandd is already running for \(config.socketPath)")
@@ -501,7 +508,7 @@ final class DaemonServer {
         }
         // Milestone 1: one attachment per session. The old connection stays open
         // but gets no more output and its input is ignored.
-        session.client?.sessionId = nil
+        forget(id)
         detach(client)
         session.client = client
         client.sessionId = id
@@ -537,6 +544,12 @@ final class DaemonServer {
         }
     }
 
+    /// No connection's frames go to session `id` any more: not its client's, nor
+    /// those still unread from one that is gone.
+    private func forget(_ id: String) {
+        for client in clients.values where client.sessionId == id { client.sessionId = nil }
+    }
+
     private func attachedSession(_ client: Client) -> Session? {
         client.sessionId.flatMap { sessions[$0] }
     }
@@ -548,18 +561,23 @@ final class DaemonServer {
             guard case .string(let s)? = session.meta[key], !s.isEmpty else { return nil }
             return s
         }
-        var isCommand = text("command") != nil
-        if case .array(let argv)? = session.meta["argv"], !argv.isEmpty { isCommand = true }
         let cwd = ProcessQueries.workingDirectory(foreground ?? session.pid) ?? text("cwd") ?? session.spawnCwd
         // A live session's exitCode is -1 here, and 0 in Attached, as on Linux.
         return SessionInfo(
             sessionId: session.id, pid: Int(session.pid), attached: session.client != nil,
             exited: session.exit != nil, exitCode: Int(session.exit?.code ?? -1), replayBytes: session.replay.count,
             busy: session.exit == nil
-                && ProcessQueries.isBusy(root: session.pid, foreground: group, isCommandPane: isCommand),
+                && isBusy(session, foreground: group),
             cwd: cwd.isEmpty ? nil : cwd, meta: session.meta.isEmpty ? nil : session.meta,
             foregroundPid: foreground.map(Int.init), foregroundName: foreground.flatMap(ProcessQueries.name)
         )
+    }
+
+    private func isBusy(_ session: Session, foreground: pid_t) -> Bool {
+        var isCommand = false
+        if case .string(let command)? = session.meta["command"], !command.isEmpty { isCommand = true }
+        if case .array(let argv)? = session.meta["argv"], !argv.isEmpty { isCommand = true }
+        return ProcessQueries.isBusy(root: session.pid, foreground: foreground, isCommandPane: isCommand)
     }
 
     // MARK: - PTY I/O
@@ -676,14 +694,17 @@ final class DaemonServer {
     /// Forgets the session, hanging up its child if it is still running.
     private func destroy(_ session: Session) {
         sessions[session.id] = nil
-        session.client?.sessionId = nil
+        forget(session.id)
         session.client = nil
         if session.pid > 0 {
             let group = tcgetpgrp(session.master)
-            let foreground = group > 0 && group != session.pid ? group : 0
-            if foreground > 0 { kill(-foreground, SIGHUP) }
-            kill(-session.pid, SIGHUP)
-            dying.append((session.pid, foreground, now() + Self.killGraceMs, false))
+            // With a shell at its prompt, none: the rest of its group is in the background.
+            let foreground = group > 0 && isBusy(session, foreground: group) ? group : 0
+            for group in Set([session.pid, foreground]) where group > 0 {
+                kill(-group, SIGHUP)
+                kill(-group, SIGCONT)  // a stopped program acts on no signal
+            }
+            dying.append((session.pid, false, foreground, now() + Self.killGraceMs, false))
         }
         closeMaster(session)
     }
@@ -697,15 +718,20 @@ final class DaemonServer {
 
     private func reapDying() {
         for index in dying.indices.reversed() {
-            let child = dying[index]
+            var child = dying[index]
             var status: Int32 = 0
-            if waitpid(child.pid, &status, WNOHANG) != 0 {
-                dying.remove(at: index)
-            } else if !child.killed, now() >= child.killAt {
-                if child.foreground > 0 { kill(-child.foreground, SIGKILL) }
-                kill(-child.pid, SIGKILL)
-                dying[index].killed = true
+            if !child.reaped { child.reaped = waitpid(child.pid, &status, WNOHANG) != 0 }
+            // The child's pid is its session's id. Once gone, the group's id can be reused.
+            if child.foreground > 0, !ProcessQueries.isAlive(group: child.foreground, session: child.pid) {
+                child.foreground = 0
             }
+            if !child.killed, now() >= child.killAt {
+                if child.foreground > 0 { kill(-child.foreground, SIGKILL) }
+                if !child.reaped { kill(-child.pid, SIGKILL) }
+                child.foreground = 0
+                child.killed = true
+            }
+            if child.reaped, child.foreground == 0 { dying.remove(at: index) } else { dying[index] = child }
         }
     }
 

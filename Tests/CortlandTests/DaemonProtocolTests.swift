@@ -239,6 +239,28 @@ final class DaemonProtocolDecodingTests: XCTestCase {
         .unknown(type: 0x22, payload: Data("{}".utf8)),
     ]
 
+    func testALargeFramesMemoryIsLetGo() throws {
+        func inUse() -> Int {
+            var statistics = malloc_statistics_t()
+            malloc_zone_statistics(nil, &statistics)
+            return Int(statistics.size_in_use)
+        }
+        let size = 15 * 1024 * 1024
+        var decoder = DaemonFrameDecoder()
+        let before = inUse()
+        try autoreleasepool {
+            // In pieces, as read, so that the decoder's buffer is its own.
+            let bytes = try DaemonFrame(.output, payload: Data(count: size)).encoded()
+            for start in stride(from: 0, to: bytes.count, by: 64 * 1024) {
+                decoder.append(Data(bytes[start..<min(start + 64 * 1024, bytes.count)]))
+            }
+            XCTAssertEqual(try decoder.next()?.payload.count, size)
+        }
+        XCTAssertLessThan(inUse() - before, size / 2)
+        decoder.append(try DaemonFrame(.ack).encoded())  // still in use
+        XCTAssertEqual(try decoder.next()?.frameType, .ack)
+    }
+
     func testRoundTripEveryMessage() throws {
         for message in sample {
             let frame = try message.frame

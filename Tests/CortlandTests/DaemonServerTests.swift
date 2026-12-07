@@ -460,6 +460,131 @@ final class DaemonServerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
     }
 
+    // MARK: - Programs that ignore the hangup
+
+    private func isGone(_ pid: pid_t) -> Bool { kill(pid, 0) != 0 && errno == ESRCH }
+
+    /// Runs perl `code` in the foreground of an interactive zsh, and returns its pid.
+    /// The code prints it, as `pid=N=`.
+    private func runInFront(_ code: String, _ client: DaemonTestClient, id: String) throws -> (shell: pid_t, perl: pid_t) {
+        let shell = pid_t(try XCTUnwrap(try spawn(client, "/bin/zsh", ["-f"], id: id).pid))
+        try client.output(containing: "ready$ ")
+        try type("perl -e '\(code)'\n", client)
+        let perl = try printedPid(try client.output(containing: "=\r\n"))
+        try waitUntil("perl is in the foreground") { try self.session(id, client)?.foregroundPid == Int(perl) }
+        return (shell, perl)
+    }
+
+    private func printedPid(_ text: String) throws -> pid_t {
+        let match = try XCTUnwrap(text.range(of: #"pid=\d+="#, options: .regularExpression), text)
+        let pid = try XCTUnwrap(pid_t(text[match].dropFirst(4).dropLast()))
+        addTeardownBlock { kill(pid, SIGKILL) }
+        return pid
+    }
+
+    private static let ignoresHangup = #"$SIG{HUP} = "IGNORE"; $| = 1; print "pid=$$=\n"; sleep 60 while 1"#
+
+    /// The shell exits at once, and the program in front of it doesn't.
+    func testKillEndsAForegroundProgramThatIgnoresHangup() throws {
+        try startDaemon()
+        let client = try client()
+        let one = try runInFront(Self.ignoresHangup, client, id: "one")
+        try client.send(.kill(sessionId: nil))
+        _ = try ack(client)
+        try waitUntil("the shell is gone") { self.isGone(one.shell) }
+        XCTAssertFalse(isGone(one.perl), "it gets the grace period")
+        let two = try runInFront(Self.ignoresHangup, client, id: "two")
+        // No shell of its own group: the program that leads the session exits first.
+        let script = #"perl -e '\#(Self.ignoresHangup)'; :"#
+        let three = pid_t(try XCTUnwrap(try spawn(client, "/bin/sh", ["-c", script], id: "three").pid))
+        let threePerl = try printedPid(try client.output(containing: "=\r\n"))
+        try client.send(.killAll)
+        _ = try ack(client)
+        try waitUntil("the shells are gone") { self.isGone(two.shell) && self.isGone(three) }
+        try waitUntil("the programs are gone") { [one.perl, two.perl, threePerl].allSatisfy(self.isGone) }
+    }
+
+    func testStoppingTheDaemonEndsAForegroundProgramThatIgnoresHangup() throws {
+        try startDaemon()
+        let (_, perl) = try runInFront(Self.ignoresHangup, try client(), id: "s")
+        daemon?.terminate()
+        daemon?.waitUntilExit()
+        try waitUntil("the program is gone", timeout: 1) { self.isGone(perl) }
+    }
+
+    func testAStoppedProgramActsOnTheHangup() throws {
+        try startDaemon()
+        let client = try client()
+        let code = #"$SIG{HUP} = sub { open F, ">", "hung-up"; close F; exit }; $| = 1; print "pid=$$=\n"; sleep 60 while 1"#
+        XCTAssertTrue(try spawn(client, "/usr/bin/perl", ["-e", code], id: "s").ok)
+        let pid = try printedPid(try client.output(containing: "=\r\n"))
+        kill(pid, SIGSTOP)
+        try client.send(.kill(sessionId: nil))
+        _ = try ack(client)
+        try waitUntil("it is gone") { self.isGone(pid) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("hung-up").path))
+    }
+
+    func testABackgroundJobThatIgnoresHangupSurvivesAKill() throws {
+        try startDaemon(["--idle-timeout", "1000"])
+        let client = try client()
+        let shell = pid_t(try XCTUnwrap(try spawn(client, "/bin/zsh", ["-f"], id: "s").pid))
+        try client.output(containing: "ready$ ")
+        try type("nohup sleep 60 >/dev/null 2>&1 &!\necho \"pid=$!=\"\n", client)
+        let job = try printedPid(try client.output(containing: "=\r\n"))
+        let (_, perl) = try runInFront(Self.ignoresHangup, client, id: "front")
+        try client.send(.killAll)
+        _ = try ack(client)
+        client.close()
+        try waitUntil("the shell is gone") { self.isGone(shell) }
+        // It exits once it is done with both sessions.
+        try waitUntil("the daemon exits") { self.daemon?.isRunning == false }
+        XCTAssertTrue(isGone(perl))
+        XCTAssertFalse(isGone(job))
+    }
+
+    /// The daemon is idle, and exits a second later, without the grace period.
+    func testANormalCloseIsPrompt() throws {
+        try startDaemon(["--idle-timeout", "1000"])
+        let client = try client()
+        XCTAssertTrue(try spawn(client, "/bin/zsh", ["-f"], id: "s").ok)
+        try client.output(containing: "ready$ ")
+        try type("sleep 60\n", client)
+        try waitUntil("sleep is in the foreground") { try self.session("s", client)?.foregroundName == "sleep" }
+        let start = Date()
+        try client.send(.kill(sessionId: nil))
+        _ = try ack(client)
+        client.close()
+        try waitUntil("the daemon exits") { self.daemon?.isRunning == false }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.8)
+    }
+
+    // MARK: - A client that is gone
+
+    /// The daemon finds it can't write to the first client, then gets the second's
+    /// Attach, then reads the first's Kill.
+    func testAGoneClientsKillSparesASessionAnotherHasTaken() throws {
+        try startDaemon()
+        let pid = try XCTUnwrap(daemon).processIdentifier
+        for id in ["a", "b", "c"] {
+            let first = try client()
+            XCTAssertTrue(try spawn(first, "/bin/sh", ["-c", "while :; do echo tick; sleep 0.01; done"], id: id).ok)
+            try first.output(containing: "tick")
+            let second = try client()
+            kill(pid, SIGSTOP)
+            usleep(100_000)  // there is output to write
+            try second.send(.attach(AttachRequest(sessionId: id, cols: 80, rows: 24)))
+            usleep(20_000)
+            try first.send(.kill(sessionId: nil))
+            first.close()
+            kill(pid, SIGCONT)
+            let reply: AttachedReply = try second.next { if case .attached(let reply) = $0 { return reply } else { return nil } }
+            XCTAssertTrue(reply.ok)
+            usleep(100_000)
+            XCTAssertNotNil(try session(id, try client()), id)
+        }
+    }
+
     // MARK: - Exit and retention
 
     func testChildExitSendsTheCodeAfterItsLastOutput() throws {
@@ -670,6 +795,80 @@ final class DaemonServerTests: XCTestCase {
 
         kill(pid, SIGTERM)
         try waitUntil("the daemon exits and is reaped") { kill(pid, 0) != 0 }
+    }
+
+    private func launcher(binary: String? = nil) -> DaemonLauncher {
+        DaemonLauncher(socketPath: socketPath, binaryPath: binary ?? Self.binary.path, environment: daemonEnvironment())
+    }
+
+    func testSimultaneousConnectsStartOneDaemon() throws {
+        let launcher = launcher()
+        let results = Results()
+        DispatchQueue.concurrentPerform(iterations: 12) { _ in
+            let result = Result { try launcher.connect() }
+            results.lock.withLock { results.all.append(result) }
+        }
+        let connections = results.all.compactMap { try? $0.get() }
+        let started = connections.compactMap(\.startedPid)
+        defer {
+            connections.forEach { Darwin.close($0.fd) }
+            started.forEach { kill($0, SIGTERM) }
+            try? waitUntil("the daemon exits") { started.allSatisfy(self.isGone) }
+        }
+        XCTAssertEqual(connections.count, 12)
+        XCTAssertEqual(started.count, 1)
+    }
+
+    func testSimultaneousConnectsFailTogether() {
+        let launcher = launcher(binary: "/usr/bin/true")
+        let results = Results()
+        let start = Date()
+        DispatchQueue.concurrentPerform(iterations: 6) { _ in
+            let result = Result { try launcher.connect(timeout: 1) }
+            results.lock.withLock { results.all.append(result) }
+        }
+        for result in results.all {
+            XCTAssertThrowsError(try result.get()) { XCTAssertEqual($0 as? DaemonConnectError, .timedOut) }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.9)
+    }
+
+    private final class Results: @unchecked Sendable {
+        let lock = NSLock()
+        var all: [Result<DaemonLauncher.Connection, any Error>] = []
+    }
+
+    private func startSecond() throws -> Process {
+        let second = Process()
+        second.executableURL = Self.binary
+        second.arguments = ["--socket", socketPath]
+        second.environment = daemonEnvironment()
+        second.standardError = FileHandle.nullDevice
+        try second.run()
+        return second
+    }
+
+    func testASecondDaemonExitsAtOnce() throws {
+        try startDaemon()
+        let start = Date()
+        let second = try startSecond()
+        second.waitUntilExit()
+        XCTAssertEqual(second.terminationStatus, 1)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
+    /// The first takes its grace period over a program that ignores the hangup.
+    func testASecondDaemonWaitsForOneThatIsShuttingDown() throws {
+        try startDaemon()
+        let first = try XCTUnwrap(daemon)
+        _ = try runInFront(Self.ignoresHangup, try client(), id: "s")
+        first.terminate()
+        try waitUntil("its socket is gone") { !FileManager.default.fileExists(atPath: self.socketPath) }
+        XCTAssertTrue(first.isRunning)
+        daemon = try startSecond()
+        try waitUntil("the second listens") { (try? DaemonSocket.connect(self.socketPath)).map { Darwin.close($0) } != nil }
+        first.waitUntilExit()
+        XCTAssertEqual(daemon?.isRunning, true)
     }
 
     func testLauncherReportsAMissingBinary() {

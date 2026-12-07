@@ -252,7 +252,12 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
 
     private struct Failure: Error, CustomStringConvertible {
         let description: String
-        init(_ description: String) { self.description = description }
+        /// cortlandd closed the connection.
+        let closed: Bool
+        init(_ description: String, closed: Bool = false) {
+            self.description = description
+            self.closed = closed
+        }
     }
 
     private struct Unavailable: Error {
@@ -283,6 +288,10 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     private var source: (any DispatchSourceRead)?
     private var suspended = false
     private var finished = false
+    /// Out of step with the daemon, so what it sends is ignored.
+    private var garbled = false
+    /// No larger, as every pane keeps one.
+    private var readBuffer = [UInt8](repeating: 0, count: 16 * 1024)
     private var isAttach = false
 
     // On writeQueue, from when Spawn or Attach has been sent.
@@ -326,14 +335,12 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                 throw Failure("the pane was closed")
             }
             do {
-                fd = try launcher.connect().fd
-            } catch {
-                throw Failure("cannot connect (\(error))")
+                fd = try greet(launcher)
+            } catch let failure as Failure where failure.closed {
+                // It was just exiting, idle. The next one won't be.
+                decoder = DaemonFrameDecoder()
+                fd = try greet(launcher)
             }
-            setTimeout(fd, seconds: Self.replyTimeout)
-            try write(.hello(version: DaemonProtocol.protocolVersion), to: fd)
-            guard case .helloAck(let ack) = try receive(fd) else { throw Failure("unexpected answer to Hello") }
-            guard ack.ok else { throw Failure(ack.text) }
             switch request {
             case .spawn(let spawn):
                 guard lock.withLock({ ending }) == nil else { throw Failure("the pane was closed") }
@@ -403,6 +410,30 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
         handleFrames()  // any that came with the answer
     }
 
+    /// Connects and says Hello.
+    private func greet(_ launcher: DaemonLauncher) throws -> Int32 {
+        let fd: Int32
+        do {
+            fd = try launcher.connect().fd
+        } catch {
+            throw Failure("cannot connect (\(error))")
+        }
+        do {
+            try hello(fd, timeout: Self.replyTimeout)
+        } catch {
+            Darwin.close(fd)
+            throw error
+        }
+        return fd
+    }
+
+    private func hello(_ fd: Int32, timeout: TimeInterval) throws {
+        setTimeout(fd, seconds: timeout)
+        try write(.hello(version: DaemonProtocol.protocolVersion), to: fd)
+        guard case .helloAck(let ack) = try receive(fd) else { throw Failure("unexpected answer to Hello") }
+        guard ack.ok else { throw Failure(ack.text) }
+    }
+
     /// From here a session may be this connection's, and only Kill ends it. cortlandd
     /// takes frames in order, so Kill need not wait for the answer.
     private func didSendRequest(on fd: Int32) {
@@ -428,7 +459,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             if let frame = try decoder.next() { return try DaemonMessage(frame: frame) }
             let n = Darwin.read(fd, &buffer, buffer.count)
             if n < 0, errno == EINTR { continue }
-            guard n != 0 else { throw Failure("it closed the connection") }
+            guard n != 0, n > 0 || errno != ECONNRESET else { throw Failure("it closed the connection", closed: true) }
             guard n > 0 else { throw Failure(errno == EAGAIN ? "no answer" : String(cString: strerror(errno))) }
             decoder.append(Data(buffer[..<n]))
         }
@@ -440,7 +471,9 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             while written < bytes.count {
                 let n = Darwin.write(fd, bytes.baseAddress! + written, bytes.count - written)
                 if n < 0, errno == EINTR { continue }
-                guard n > 0 else { throw Failure("cannot write (\(String(cString: strerror(errno))))") }
+                guard n > 0 else {
+                    throw Failure("cannot write (\(String(cString: strerror(errno))))", closed: errno == EPIPE)
+                }
                 written += n
             }
         }
@@ -482,8 +515,13 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     /// Closes the connection, once what was sent has gone, and leaves the session
     /// running. No events follow.
     func detach() {
-        guard close(.detached) else { return }
+        if close(.detached) { finishWhenSent() }
+    }
+
+    /// Closes the connection once what was sent has gone, or won't go.
+    private func finishWhenSent() {
         writeQueue.async { self.readQueue.async { self.finish() } }
+        readQueue.asyncAfter(deadline: .now() + Self.replyTimeout) { self.finish() }
     }
 
     /// False if it was closed already.
@@ -547,10 +585,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
         let connection = DaemonConnection()
         let fd = try DaemonSocket.connect(socketPath)
         defer { Darwin.close(fd) }
-        connection.setTimeout(fd, seconds: timeout)
-        try connection.write(.hello(version: DaemonProtocol.protocolVersion), to: fd)
-        guard case .helloAck(let ack) = try connection.receive(fd) else { throw Failure("unexpected answer to Hello") }
-        guard ack.ok else { throw Failure(ack.text) }
+        try connection.hello(fd, timeout: timeout)
         try connection.write(message, to: fd)
         return try connection.receive(fd)
     }
@@ -567,11 +602,11 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     // MARK: - Reading
 
     private func readAvailable(_ fd: Int32) {
-        var buffer = [UInt8](repeating: 0, count: 128 * 1024)
-        let n = recv(fd, &buffer, buffer.count, MSG_DONTWAIT)
+        let n = recv(fd, &readBuffer, readBuffer.count, MSG_DONTWAIT)
         if n < 0, errno == EINTR || errno == EAGAIN { return }
         guard n > 0 else { return lose() }
-        decoder.append(Data(buffer[..<n]))
+        if garbled { return }
+        decoder.append(Data(readBuffer[..<n]))
         handleFrames()
     }
 
@@ -581,11 +616,11 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
         } catch {
             // Out of step with the daemon, so it must be told to end a session
             // started here.
-            if !isAttach {
-                send(.kill(sessionId: nil))
-                writeQueue.sync {}
-            }
-            lose()
+            if isAttach { return lose() }
+            post([.lost])
+            garbled = true
+            send(.kill(sessionId: nil))
+            finishWhenSent()
         }
     }
 
@@ -610,7 +645,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
 
     private func lose() {
         guard !finished else { return }
-        post([.lost])
+        if !garbled { post([.lost]) }
         finish()
     }
 

@@ -75,9 +75,17 @@ enum ProcessQueries {
         return false
     }
 
-    private static func children(_ pid: pid_t) -> [pid_t] {
+    /// Whether process group `group` has a live process in session `session`. Says
+    /// no for a group that is all zombies, and for another's that reused the id.
+    static func isAlive(group: pid_t, session: pid_t) -> Bool {
+        pids(PROC_PGRP_ONLY, group).contains { getsid($0) == session }
+    }
+
+    private static func children(_ pid: pid_t) -> [pid_t] { pids(PROC_PPID_ONLY, pid) }
+
+    private static func pids(_ type: Int32, _ id: pid_t) -> [pid_t] {
         var pids = [pid_t](repeating: 0, count: 256)
-        let bytes = proc_listpids(UInt32(PROC_PPID_ONLY), UInt32(pid), &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        let bytes = proc_listpids(UInt32(type), UInt32(id), &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
         guard bytes > 0 else { return [] }
         return pids.prefix(Int(bytes) / MemoryLayout<pid_t>.size).filter { $0 > 0 }
     }
