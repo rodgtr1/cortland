@@ -897,36 +897,7 @@ final class ChangesPanelViewController: NSViewController {
         ])
         bodyStack.addArrangedSubview(cleanContainer)
 
-        // Section 2: Committed vs base
-        committedHeader = SectionHeaderView(title: "Committed", open: committedOpen)
-        committedHeader.onToggle = { [weak self] in
-            guard let self else { return }
-            self.committedOpen.toggle()
-            self.committedHeader.isOpen = self.committedOpen
-            self.updateCommittedSection()
-        }
-        committedHeader.isHidden = true
-        bodyStack.addArrangedSubview(committedHeader)
-
-        committedTableView = NSTableView()
-        committedTableView.headerView = nil
-        committedTableView.backgroundColor = AppTheme.sidebarBackground
-        committedTableView.usesAlternatingRowBackgroundColors = false
-        committedTableView.selectionHighlightStyle = .regular
-        committedTableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        if #available(macOS 12.0, *) { committedTableView.style = .plain }
-        committedTableView.dataSource = self
-        committedTableView.delegate = self
-        committedTableView.target = self
-        committedTableView.action = #selector(committedTableClicked)
-        addFileColumns(to: committedTableView, includeAction: false)
-        committedTableView.translatesAutoresizingMaskIntoConstraints = false
-        committedTableHeight = committedTableView.heightAnchor.constraint(equalToConstant: 0)
-        committedTableHeight.isActive = true
-        committedTableView.isHidden = true
-        bodyStack.addArrangedSubview(committedTableView)
-
-        // Section 3: Checks
+        // Section 2: Checks
         checksSectionContainer = NSStackView()
         checksSectionContainer.orientation = .vertical
         checksSectionContainer.alignment = .width
@@ -953,7 +924,7 @@ final class ChangesPanelViewController: NSViewController {
         checksSectionContainer.addArrangedSubview(checksBodyStack)
         bodyStack.addArrangedSubview(checksSectionContainer)
 
-        // Section 4: Pull Request
+        // Section 3: Pull Request
         prSectionContainer = NSStackView()
         prSectionContainer.orientation = .vertical
         prSectionContainer.alignment = .width
@@ -993,6 +964,35 @@ final class ChangesPanelViewController: NSViewController {
         handoffContainer.edgeInsets = NSEdgeInsets(top: 2, left: 12, bottom: 8, right: 12)
         handoffContainer.isHidden = true
         bodyStack.addArrangedSubview(handoffContainer)
+
+        // Committed vs base: last, just above the commit box
+        committedHeader = SectionHeaderView(title: "Committed", open: committedOpen)
+        committedHeader.onToggle = { [weak self] in
+            guard let self else { return }
+            self.committedOpen.toggle()
+            self.committedHeader.isOpen = self.committedOpen
+            self.updateCommittedSection()
+        }
+        committedHeader.isHidden = true
+        bodyStack.addArrangedSubview(committedHeader)
+
+        committedTableView = NSTableView()
+        committedTableView.headerView = nil
+        committedTableView.backgroundColor = AppTheme.sidebarBackground
+        committedTableView.usesAlternatingRowBackgroundColors = false
+        committedTableView.selectionHighlightStyle = .regular
+        committedTableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        if #available(macOS 12.0, *) { committedTableView.style = .plain }
+        committedTableView.dataSource = self
+        committedTableView.delegate = self
+        committedTableView.target = self
+        committedTableView.action = #selector(committedTableClicked)
+        addFileColumns(to: committedTableView, includeAction: false)
+        committedTableView.translatesAutoresizingMaskIntoConstraints = false
+        committedTableHeight = committedTableView.heightAnchor.constraint(equalToConstant: 0)
+        committedTableHeight.isActive = true
+        committedTableView.isHidden = true
+        bodyStack.addArrangedSubview(committedTableView)
     }
 
     private func addFileColumns(to table: NSTableView, includeAction: Bool) {
@@ -2568,18 +2568,7 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
             label.alignment = .center
             return label
         case "File":
-            let attr = NSMutableAttributedString(string: file.filename, attributes: [
-                .font: NSFont.systemFont(ofSize: 12),
-                .foregroundColor: AppTheme.primaryText
-            ])
-            if !file.directory.isEmpty {
-                attr.append(NSAttributedString(string: "  \(file.directory)", attributes: [
-                    .font: NSFont.systemFont(ofSize: 10),
-                    .foregroundColor: AppTheme.mutedText
-                ]))
-            }
-            let label = NSTextField(labelWithAttributedString: attr)
-            label.lineBreakMode = .byTruncatingTail
+            let label = makeFileLabel(filename: file.filename, directory: file.directory)
             var tip = "\(file.displayStatus.displayName): \(file.path)"
             if let orig = file.originalPath { tip += "\nfrom \(orig)" }
             label.toolTip = tip
@@ -2600,6 +2589,34 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
         }
     }
 
+    /// One line: filename, then the directory dimmed, truncated at the tail.
+    /// The paragraph style matters: an attributed string without one wraps
+    /// regardless of the label's lineBreakMode, and the fixed row height
+    /// clipped the second line.
+    private func makeFileLabel(filename: String, directory: String) -> NSTextField {
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingTail
+        let attr = NSMutableAttributedString(string: filename, attributes: [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: AppTheme.primaryText,
+            .paragraphStyle: para
+        ])
+        if !directory.isEmpty {
+            attr.append(NSAttributedString(string: "  \(directory)", attributes: [
+                .font: NSFont.systemFont(ofSize: 10),
+                .foregroundColor: AppTheme.mutedText,
+                .paragraphStyle: para
+            ]))
+        }
+        let label = NSTextField(labelWithAttributedString: attr)
+        label.lineBreakMode = .byTruncatingTail
+        label.usesSingleLineMode = true
+        label.maximumNumberOfLines = 1
+        label.cell?.wraps = false
+        label.cell?.truncatesLastVisibleLine = true
+        return label
+    }
+
     private func makeCommittedCell(file: GitBranchDiffItem, column: NSTableColumn?) -> NSView? {
         guard let id = column?.identifier.rawValue else { return nil }
         switch id {
@@ -2610,18 +2627,7 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
             label.alignment = .center
             return label
         case "File":
-            let attr = NSMutableAttributedString(string: file.filename, attributes: [
-                .font: NSFont.systemFont(ofSize: 12),
-                .foregroundColor: AppTheme.primaryText
-            ])
-            if !file.directory.isEmpty {
-                attr.append(NSAttributedString(string: "  \(file.directory)", attributes: [
-                    .font: NSFont.systemFont(ofSize: 10),
-                    .foregroundColor: AppTheme.mutedText
-                ]))
-            }
-            let label = NSTextField(labelWithAttributedString: attr)
-            label.lineBreakMode = .byTruncatingTail
+            let label = makeFileLabel(filename: file.filename, directory: file.directory)
             label.toolTip = "\(file.status.displayName): \(file.path)"
             return label
         default:
