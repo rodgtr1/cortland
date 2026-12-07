@@ -6,15 +6,14 @@ extension Notification.Name {
     static let pullRequestChanged = Notification.Name("CortlandPullRequestChanged")
 }
 
-/// The Git panel's Pull request section (and the changes pane's PR button):
-/// the PR for the Git panel's repository and branch, its checks, and handing
-/// CI failures or review comments to an agent.
+/// The Changes panel's Pull request section (and the changes pane's PR button):
+/// the PR for the selected worktree's branch, its checks, and handing CI
+/// failures or review comments to an agent.
 ///
-/// One `gh pr view --json` per refresh. It refreshes when the repository or
-/// branch changes while the panel shows, when the panel is shown, after a
-/// push or commit, and when the app becomes active; it polls only while
-/// checks run on an open PR and the panel is visible (30 s, backing off to
-/// 2 min).
+/// One `gh pr view --json` per refresh. What it learned about a worktree is
+/// remembered per root so returning to a worktree shows its PR immediately.
+/// Every operation keeps the root it was started for, whatever is shown when
+/// it finishes, and callbacks carry that root.
 final class PullRequestModel: NSObject {
     /// The window's model, for the views.
     static weak var shared: PullRequestModel?
@@ -25,6 +24,11 @@ final class PullRequestModel: NSObject {
 
     /// What runs in the background, if anything.
     enum Operation: String { case create, prepare, failures, reviews }
+
+    struct KnownPR: Equatable {
+        let number: Int
+        let branch: String
+    }
 
     struct Environment {
         var agentPanes: () -> [ChangesComments.AgentPane] = { [] }
@@ -43,7 +47,6 @@ final class PullRequestModel: NSObject {
 
     private(set) var root = ""
     private(set) var branch = ""
-    private(set) var operation: Operation?
     /// Where the last Send went, for a line under the buttons.
     private(set) var note = ""
     private(set) var panelVisible = false
@@ -61,14 +64,25 @@ final class PullRequestModel: NSObject {
     nonisolated(unsafe) private var pollTimer: Timer?
     private(set) var nextPollInterval: TimeInterval = PullRequestModel.pollInterval
 
-    /// The dialog's answers.
-    var onDraftReady: ((GitHubPR.Draft) -> Void)?
-    var onCreated: ((String) -> Void)?
-    var onCreateFailed: ((String) -> Void)?
+    /// Per-root busy operation, so switching worktrees never hides or blocks another root's work.
+    private var operations: [String: Operation] = [:]
+
+    private struct Known {
+        var branch: String
+        var snapshot: GitHubPR.Snapshot
+        var repo: GitHubPR.RepoInfo?
+        var fetched: Date?
+    }
+    private var knownByRoot: [String: Known] = [:]
+
+    /// The dialog's answers, each carrying the root it was started for.
+    var onDraftReady: ((GitHubPR.Draft, String) -> Void)?
+    var onCreated: ((String, String) -> Void)?
+    var onCreateFailed: ((String, String) -> Void)?
     /// A refresh landed (tests wait on it).
     var onRefreshed: (() -> Void)?
-    /// A Send finished: the note.
-    var onHandedOff: ((String) -> Void)?
+    /// A Send finished: `(note, root)`.
+    var onHandedOff: ((String, String) -> Void)?
 
     init(client: GitHubPR.Client = GitHubPR.Client()) {
         self.client = client
@@ -92,6 +106,9 @@ final class PullRequestModel: NSObject {
 
     // MARK: - What the views show
 
+    var operation: Operation? { operations[root] }
+    func operation(for worktreeRoot: String) -> Operation? { operations[Verify.cleanPath(worktreeRoot)] }
+
     var pr: GitHubPR.PullRequest? { snapshot.pr }
     var defaultBranch: String { repo?.defaultBranch ?? "" }
     var error: String { snapshot.error }
@@ -99,6 +116,23 @@ final class PullRequestModel: NSObject {
     var failed: Int { pr?.count(.failed) ?? 0 }
     var pending: Int { pr?.count(.pending) ?? 0 }
     var isPolling: Bool { pollTimer != nil }
+
+    /// Pull requests seen so far, keyed by clean worktree root.
+    var known: [String: KnownPR] {
+        var out: [String: KnownPR] = [:]
+        for (key, entry) in knownByRoot {
+            if let pr = entry.snapshot.pr {
+                out[key] = KnownPR(number: pr.number, branch: entry.branch)
+            }
+        }
+        return out
+    }
+
+    func knownPR(for worktreeRoot: String) -> KnownPR? {
+        let key = Verify.cleanPath(worktreeRoot)
+        guard let entry = knownByRoot[key], let pr = entry.snapshot.pr else { return nil }
+        return KnownPR(number: pr.number, branch: entry.branch)
+    }
 
     private var isHiddenBranch: Bool {
         root.isEmpty || branch.isEmpty || branch.hasPrefix("(") || branch == "unknown"
@@ -135,9 +169,29 @@ final class PullRequestModel: NSObject {
 
     // MARK: - Inputs
 
-    /// Follows the Git panel's repository and branch. A change refreshes when
-    /// the panel shows, else marks the model stale.
-    func setRepository(root newRoot: String, branch newBranch: String) {
+    private func remember() {
+        guard !root.isEmpty else { return }
+        knownByRoot[root] = Known(branch: branch, snapshot: snapshot, repo: repo, fetched: lastRefresh)
+    }
+
+    /// `worktreeRoot`'s pull request may have changed (a push or PR creation
+    /// there): fetched again now if it is the one shown, else when it next is.
+    func invalidate(root worktreeRoot: String) {
+        let key = Verify.cleanPath(worktreeRoot)
+        if var entry = knownByRoot[key] {
+            entry.fetched = nil
+            knownByRoot[key] = entry
+        }
+        if key == root {
+            refresh()
+        }
+    }
+
+    /// Follows the Changes panel's repository and branch. A worktree seen
+    /// before shows what it showed then immediately, and fetches again only
+    /// when that is stale or old.
+    func setRepository(root rawRoot: String, branch newBranch: String) {
+        let newRoot = rawRoot.isEmpty ? "" : Verify.cleanPath(rawRoot)
         guard newRoot != root || newBranch != branch else { return }
         let newRootChosen = newRoot != root
         root = newRoot
@@ -154,8 +208,17 @@ final class PullRequestModel: NSObject {
         stopPolling()
         lastRefresh = nil
         stale = true
+
+        if let known = knownByRoot[newRoot], known.branch == newBranch, !newBranch.isEmpty {
+            snapshot = known.snapshot
+            repo = known.repo
+            repoRoot = known.repo != nil ? newRoot : ""
+            lastRefresh = known.fetched
+            stale = lastRefresh == nil
+            schedulePoll(previousPending: pending)
+        }
         changed()
-        if panelVisible { refresh() }
+        if panelVisible { ensureFresh() }
     }
 
     func setPanelVisible(_ visible: Bool) {
@@ -220,6 +283,7 @@ final class PullRequestModel: NSObject {
         }
         snapshot = s
         lastRefresh = Date()
+        if s.availability == .ready && s.error.isEmpty { remember() }
         schedulePoll(previousPending: previousPending)
         changed()
     }
@@ -248,65 +312,97 @@ final class PullRequestModel: NSObject {
         nextPollInterval = min(nextPollInterval * 2, Self.maxPollInterval)
     }
 
-    // MARK: - Actions
+    // MARK: - Actions (per-root safe)
 
     func openInBrowser() {
         let u = pr?.url ?? repo?.url ?? ""
         if !u.isEmpty { environment.openURL(u) }
     }
 
-    private func setOperation(_ op: Operation?) {
-        guard op != operation else { return }
-        operation = op
+    private func setOperation(_ op: Operation?, for worktreeRoot: String) {
+        guard operations[worktreeRoot] != op else { return }
+        if let op {
+            operations[worktreeRoot] = op
+        } else {
+            operations.removeValue(forKey: worktreeRoot)
+        }
         changed()
     }
 
-    /// Builds the Open PR dialog's title and body; `onDraftReady` answers.
+    /// Builds the Open PR dialog's title and body; `onDraftReady` answers with `(draft, root)`.
     func prepareCreate() {
-        guard !root.isEmpty, operation == nil else { return }
-        setOperation(.prepare)
-        let (root, base, branch, client) = (root, defaultBranch, branch, client)
+        guard !root.isEmpty, operations[root] == nil else { return }
+        let targetRoot = root
+        setOperation(.prepare, for: targetRoot)
+        let (base, branch, client) = (defaultBranch, branch, client)
         DispatchQueue.global(qos: .userInitiated).async {
-            let d = client.draftFor(root: root, base: base, branch: branch)
+            let d = client.draftFor(root: targetRoot, base: base, branch: branch)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }
-                    self.setOperation(nil)
-                    self.onDraftReady?(d)
+                    self.setOperation(nil, for: targetRoot)
+                    self.onDraftReady?(d, targetRoot)
                 }
             }
         }
     }
 
-    func create(title: String, body: String, draft: Bool) {
-        guard !root.isEmpty, operation == nil else { return }
-        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else {
-            onCreateFailed?("A pull request needs a title.")
+    /// Creates a PR in `explicitRoot` (or the shown root when nil) against
+    /// `explicitBase` (or `defaultBranch` when nil).
+    func create(
+        title: String,
+        body: String,
+        draft: Bool,
+        root explicitRoot: String? = nil,
+        base explicitBase: String? = nil
+    ) {
+        let targetRoot: String
+        let targetBase: String
+        if let explicitRoot, !explicitRoot.isEmpty {
+            targetRoot = Verify.cleanPath(explicitRoot)
+            targetBase = explicitBase ?? ""
+        } else {
+            targetRoot = root
+            targetBase = explicitBase ?? defaultBranch
+        }
+        guard !targetRoot.isEmpty else { return }
+        if let existing = operations[targetRoot] {
+            if existing != .create {
+                onCreateFailed?("Still busy with this branch. Try again in a moment.", targetRoot)
+            }
             return
         }
-        setOperation(.create)
-        let (root, base, client) = (root, defaultBranch, client)
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else {
+            onCreateFailed?("A pull request needs a title.", targetRoot)
+            return
+        }
+        setOperation(.create, for: targetRoot)
+        let client = client
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = client.createPullRequest(root: root, base: base, title: t, body: body, draft: draft)
+            let r = client.createPullRequest(root: targetRoot, base: targetBase, title: t, body: body, draft: draft)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }
-                    self.setOperation(nil)
-                    if r.error.isEmpty { self.onCreated?(r.url) } else { self.onCreateFailed?(r.error) }
-                    if root == self.root {
-                        self.stale = true
-                        self.refresh()
+                    self.setOperation(nil, for: targetRoot)
+                    if r.error.isEmpty {
+                        self.onCreated?(r.url, targetRoot)
+                    } else {
+                        self.onCreateFailed?(r.error, targetRoot)
                     }
+                    if targetRoot == self.root { self.stale = true }
+                    self.invalidate(root: targetRoot)
                 }
             }
         }
     }
 
-    private func handedOff(_ text: String) {
-        note = text
-        changed()
-        onHandedOff?(text)
+    private func handedOff(_ text: String, root targetRoot: String) {
+        if targetRoot == root {
+            note = text
+            changed()
+        }
+        onHandedOff?(text, targetRoot)
     }
 
     /// Clears the note (the view does after a while).
@@ -316,50 +412,53 @@ final class PullRequestModel: NSObject {
         changed()
     }
 
-    private func deliver(_ text: String, what: String) {
+    /// Delivers a prompt to an agent in `targetRoot` (the worktree it was
+    /// started for, even when another worktree is shown by now).
+    private func deliver(_ text: String, what: String, root targetRoot: String) {
         let panes = environment.agentPanes()
-        if let target = GitHubPR.pickAgentPane(panes, root: root, focused: environment.focusedPane()),
+        if let target = GitHubPR.pickAgentPane(panes, root: targetRoot, focused: environment.focusedPane()),
            environment.sendToAgent(target.id, text) {
-            handedOff("Sent \(what) to \(target.label.isEmpty ? "the agent" : target.label).")
+            handedOff("Sent \(what) to \(target.label.isEmpty ? "the agent" : target.label).", root: targetRoot)
             return
         }
         environment.copyToClipboard(text)
-        handedOff("No agent is running in this repository, so \(what) were copied to the clipboard.")
+        handedOff("No agent is running in this repository, so \(what) were copied to the clipboard.", root: targetRoot)
     }
 
     func sendFailuresToAgent() {
-        guard let pr, failed > 0, operation == nil else { return }
-        setOperation(.failures)
-        let (root, client) = (root, client)
+        guard let pr, failed > 0, operations[root] == nil else { return }
+        let targetRoot = root
+        setOperation(.failures, for: targetRoot)
+        let client = client
         DispatchQueue.global(qos: .userInitiated).async {
-            let prompt = client.fetchFailurePrompt(root: root, pr: pr)
+            let prompt = client.fetchFailurePrompt(root: targetRoot, pr: pr)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }
-                    self.setOperation(nil)
-                    if root == self.root { self.deliver(prompt, what: "the CI failures") }
+                    self.setOperation(nil, for: targetRoot)
+                    self.deliver(prompt, what: "the CI failures", root: targetRoot)
                 }
             }
         }
     }
 
     func sendReviewCommentsToAgent() {
-        guard let pr, operation == nil else { return }
-        setOperation(.reviews)
-        let (root, client) = (root, client)
+        guard let pr, operations[root] == nil else { return }
+        let targetRoot = root
+        setOperation(.reviews, for: targetRoot)
+        let client = client
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = client.fetchReviewPrompt(root: root, pr: pr)
+            let r = client.fetchReviewPrompt(root: targetRoot, pr: pr)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }
-                    self.setOperation(nil)
-                    guard root == self.root else { return }
+                    self.setOperation(nil, for: targetRoot)
                     if !r.error.isEmpty {
-                        self.handedOff(r.error)
+                        self.handedOff(r.error, root: targetRoot)
                     } else if r.prompt.isEmpty {
-                        self.handedOff("This pull request has no review comments yet.")
+                        self.handedOff("This pull request has no review comments yet.", root: targetRoot)
                     } else {
-                        self.deliver(r.prompt, what: "the review comments")
+                        self.deliver(r.prompt, what: "the review comments", root: targetRoot)
                     }
                 }
             }

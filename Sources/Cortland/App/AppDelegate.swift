@@ -266,9 +266,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         filesItem.target = self
         viewMenu.addItem(filesItem)
 
-        let gitItem = NSMenuItem(title: "Show Git", action: #selector(showGitPanel), keyEquivalent: "")
-        gitItem.target = self
-        viewMenu.addItem(gitItem)
+        let changesItem = NSMenuItem(title: "Show Changes", action: #selector(showChangesPanel), keyEquivalent: "")
+        changesItem.target = self
+        viewMenu.addItem(changesItem)
 
         let searchItem = NSMenuItem(title: "Show Search", action: #selector(showSearchPanel), keyEquivalent: "")
         searchItem.target = self
@@ -369,8 +369,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         mainWindowController?.showPanel(.files)
     }
 
-    @objc private func showGitPanel() {
-        mainWindowController?.showPanel(.git)
+    @objc private func showChangesPanel() {
+        mainWindowController?.showPanel(.changes)
     }
 
     @objc private func showSearchPanel() {

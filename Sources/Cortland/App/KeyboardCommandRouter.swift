@@ -47,7 +47,7 @@ extension KeyboardCommand {
         case .quickOpen: return "⌘P"
         case .commandPalette: return "⇧⌘P"
         case .showPanel(.files): return "⇧⌘E"
-        case .showPanel(.git): return "⇧⌘G"
+        case .showPanel(.changes): return "⇧⌘G"
         case .showPanel(.search): return "⇧⌘F"
         case .showPanel(.agents): return "⇧⌘A"
         case .toggleSidebar: return "⌘B"
@@ -120,7 +120,7 @@ struct KeyboardCommandRouter {
         if modifiers == [.command, .shift] {
             switch keyCode {
             case 14: return .showPanel(.files)
-            case 5: return .showPanel(.git)
+            case 5: return .showPanel(.changes)
             case 3: return .showPanel(.search)
             case 0: return .showPanel(.agents)
             case 13: return .closeCurrentPane

@@ -74,6 +74,18 @@ nonisolated enum ChangesComments {
         let label: String
         let directory: String?
         let runsAgent: Bool
+        /// The linked worktree the pane is in, nil when it isn't in one: a
+        /// worktree kept inside its repository's folder (e.g. `.claude/worktrees/x`)
+        /// isn't part of the main checkout.
+        let worktree: String?
+
+        init(id: UUID, label: String, directory: String?, runsAgent: Bool, worktree: String? = nil) {
+            self.id = id
+            self.label = label
+            self.directory = directory
+            self.runsAgent = runsAgent
+            self.worktree = worktree
+        }
     }
 
     static let maxQuotedLines = 8
@@ -178,11 +190,17 @@ nonisolated enum ChangesComments {
         return directory.hasPrefix(root.hasSuffix("/") ? root : root + "/")
     }
 
-    /// Panes running an agent whose working directory is in the repository.
+    /// Panes running an agent whose working directory is in the repository
+    /// (excluding panes inside a nested linked worktree when asking for the
+    /// enclosing checkout).
     static func candidates(_ panes: [AgentPane], repositoryPath: String) -> [Agent] {
         panes.compactMap { pane in
             guard pane.runsAgent, let directory = pane.directory,
                   isWithin(directory, root: repositoryPath) else { return nil }
+            if let worktree = pane.worktree, !worktree.isEmpty,
+               !isWithin(repositoryPath, root: worktree) {
+                return nil
+            }
             return Agent(id: pane.id, label: pane.label)
         }
     }

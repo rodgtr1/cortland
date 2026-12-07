@@ -607,4 +607,83 @@ final class VerifyChecksTests: XCTestCase {
         let rows = AgentDashboardViewController.rows(tabs: [tab], held: [], files: TurnChangedFilesStore(), checks: [pane.id: checks])
         XCTAssertEqual(rows.first?.checks, checks)
     }
+
+    /// A worktree without `.cortland/verify.toml` inherits the main checkout's
+    /// file and runs its commands in the worktree; its own file (including a
+    /// dangling symlink) wins.
+    func testWorktreeUsesTheMainCheckoutsFile() throws {
+        let repo = try makeRepo("wt-inherit")
+        let wtURL = temp.appendingPathComponent("wt-side")
+        try Self.git(["worktree", "add", "-q", "-b", "side", wtURL.path], in: repo)
+        let wt = wtURL.resolvingSymlinksInPath().path
+        let mainPath = repo.resolvingSymlinksInPath().path
+
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust-wt.json").path, repo: repo)
+        rig.global = VerifyConfig(commands: [.command("true")])
+        XCTAssertEqual(rig.model.state(for: wt).source, .config)
+
+        try writeVerifyFile("commands = [{ name = \"here\", run = \"pwd\" }]\n", in: repo)
+        rig.model.refresh(wt)
+        settle(rig.model, wt) { rig.model.state(for: wt).status == .idle }
+        var state = rig.model.state(for: wt)
+        XCTAssertEqual(state.source, .file)
+        XCTAssertTrue(state.inherited)
+        XCTAssertEqual(Verify.cleanPath(state.file), Verify.cleanPath(Verify.repoFilePath(mainPath)))
+        XCTAssertEqual(state.runs, ["here"])
+
+        XCTAssertTrue(rig.model.run(wt))
+        settle(rig.model, wt) { rig.model.state(for: wt).status == .done }
+        state = rig.model.state(for: wt)
+        XCTAssertEqual(
+            URL(fileURLWithPath: state.checks[0].outputTail).resolvingSymlinksInPath().path,
+            wt
+        )
+
+        // Own file wins over inherited main checkout file.
+        try writeVerifyFile("commands = [{ name = \"own\", run = \"true\" }]\n", in: wtURL)
+        rig.model.refresh(wt)
+        settle(rig.model, wt) { rig.model.state(for: wt).runs == ["own"] }
+        XCTAssertFalse(rig.model.state(for: wt).inherited)
+
+        // A dangling symlink at wt/.cortland/verify.toml still counts as its own.
+        try FileManager.default.removeItem(at: wtURL.appendingPathComponent(".cortland/verify.toml"))
+        try FileManager.default.createSymbolicLink(
+            atPath: wtURL.appendingPathComponent(".cortland/verify.toml").path,
+            withDestinationPath: "/nonexistent/verify.toml"
+        )
+        XCTAssertEqual(Verify.cleanPath(Verify.repoFileRoot(wt, repository: mainPath)), Verify.cleanPath(wt))
+    }
+
+    /// The main checkout's fetched verify.toml is judged by where it actually
+    /// lives, so a worktree without its own file asks before running it.
+    func testWorktreeAsksAboutTheMainCheckoutsFetchedFile() throws {
+        let origin = temp.appendingPathComponent("wt-origin.git")
+        try FileManager.default.createDirectory(at: origin, withIntermediateDirectories: true)
+        try Self.git(["init", "-q", "--bare", "-b", "main"], in: origin)
+
+        let repo = try makeRepo("wt-fetched")
+        try Self.git(["remote", "add", "origin", origin.path], in: repo)
+        try Self.git(["push", "-q", "-u", "origin", "main"], in: repo)
+
+        let wtURL = temp.appendingPathComponent("wt-fetched-side")
+        try Self.git(["worktree", "add", "-q", "-b", "side", wtURL.path], in: repo)
+        let wt = wtURL.resolvingSymlinksInPath().path
+        let mainPath = repo.resolvingSymlinksInPath().path
+
+        // Commit and push verify.toml in main checkout so it is on origin/main.
+        try writeVerifyFile("commands = [\"touch ran\"]\n", in: repo)
+        try Self.git(["add", ".cortland/verify.toml"], in: repo)
+        try Self.git(["commit", "-qm", "add verify"], in: repo)
+        try Self.git(["push", "-q", "origin", "main"], in: repo)
+
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust-wt-fetched.json").path, repo: repo)
+        rig.model.refresh(wt)
+        settle(rig.model, wt) { rig.model.state(for: wt).status == .untrusted }
+        XCTAssertFalse(rig.model.run(wt))
+        XCTAssertEqual(
+            Verify.cleanPath(rig.model.prompt?.file ?? ""),
+            Verify.cleanPath(Verify.repoFilePath(mainPath))
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wtURL.appendingPathComponent("ran").path))
+    }
 }

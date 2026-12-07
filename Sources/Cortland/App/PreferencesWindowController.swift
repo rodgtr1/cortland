@@ -509,7 +509,7 @@ class PreferencesWindowController: NSWindowController {
         commitMessageProviderPopup.action = #selector(commitMessageProviderChanged(_:))
 
         let commitMessageHelp = Self.wrappingLabel(
-            "The Generate button in the Git panel. Every choice except Ollama sends the diff (up to 10,000 characters) to that provider. Claude runs with its tools turned off; Codex runs in its read-only sandbox, which blocks writes but still lets it read files. Pick an Ollama model with ollama_model under [commit_message] in config.toml.",
+            "The Generate button in the Changes panel. Every choice except Ollama sends the diff (up to 10,000 characters) to that provider. Claude runs with its tools turned off; Codex runs in its read-only sandbox, which blocks writes but still lets it read files. Pick an Ollama model with ollama_model under [commit_message] in config.toml.",
             fontSize: 11,
             maxLines: 5,
             preferredWidth: 420

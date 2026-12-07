@@ -1,6 +1,6 @@
 import Cocoa
 
-/// The Git panel's Pull request section. Nothing for a repository gh can't
+/// The Changes panel's Pull request section. Nothing for a repository gh can't
 /// serve (not on GitHub, the default branch, detached HEAD); one hint line
 /// when gh is missing or logged out; else Open PR…, or the PR with its
 /// state, checks and review decision. A closed or merged PR shows its state
@@ -217,13 +217,15 @@ final class PullRequestSectionView: NSView {
 
 /// Open PR: title and body prefilled from the branch's commits, a Draft box,
 /// and Create, which pushes the branch when needed and runs `gh pr create`.
-/// Shared by the Git panel and the changes pane. It stays open until gh
+/// Shared by the Changes panel and the changes pane. It stays open until gh
 /// answers, and shows gh's error when it fails.
 final class PullRequestDialog: NSObject, NSTextFieldDelegate {
     private static var current: PullRequestDialog?
 
     private let sheet: NSPanel
     private weak var parent: NSWindow?
+    private let targetRoot: String
+    private let targetBase: String
     private let titleField = NSTextField()
     private let bodyView = NSTextView()
     private let draftBox = NSButton(checkboxWithTitle: "Draft", target: nil, action: nil)
@@ -243,20 +245,26 @@ final class PullRequestDialog: NSObject, NSTextFieldDelegate {
 
     private init(model: PullRequestModel) {
         sheet = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 360), styleMask: [.titled], backing: .buffered, defer: true)
+        targetRoot = model.root
+        targetBase = model.defaultBranch
         super.init()
         build(model)
-        model.onDraftReady = { [weak self] d in
-            guard let self, self.waitingForDraft else { return }
+        model.onDraftReady = { [weak self] d, root in
+            guard let self, self.waitingForDraft, root == self.targetRoot else { return }
             self.waitingForDraft = false
             if self.titleField.stringValue.isEmpty { self.titleField.stringValue = d.title }
             if self.bodyView.string.isEmpty { self.bodyView.string = d.body }
             self.updateButtons()
         }
-        model.onCreated = { [weak self] _ in self?.close() }
-        model.onCreateFailed = { [weak self] error in
-            self?.failureLabel.stringValue = error
-            self?.failureLabel.isHidden = false
-            self?.updateButtons()
+        model.onCreated = { [weak self] _, root in
+            guard let self, root == self.targetRoot else { return }
+            self.close()
+        }
+        model.onCreateFailed = { [weak self] error, root in
+            guard let self, root == self.targetRoot else { return }
+            self.failureLabel.stringValue = error
+            self.failureLabel.isHidden = false
+            self.updateButtons()
         }
         NotificationCenter.default.addObserver(self, selector: #selector(modelChanged), name: .pullRequestChanged, object: model)
     }
@@ -336,7 +344,7 @@ final class PullRequestDialog: NSObject, NSTextFieldDelegate {
         updateButtons()
     }
 
-    private var busy: Bool { PullRequestModel.shared?.operation == .create }
+    private var busy: Bool { PullRequestModel.shared?.operation(for: targetRoot) == .create }
 
     private func updateButtons() {
         let busy = busy
@@ -357,7 +365,13 @@ final class PullRequestDialog: NSObject, NSTextFieldDelegate {
     @objc private func createClicked() {
         guard !busy else { return }
         failureLabel.isHidden = true
-        PullRequestModel.shared?.create(title: titleField.stringValue, body: bodyView.string, draft: draftBox.state == .on)
+        PullRequestModel.shared?.create(
+            title: titleField.stringValue,
+            body: bodyView.string,
+            draft: draftBox.state == .on,
+            root: targetRoot,
+            base: targetBase
+        )
     }
 
     private func close() {

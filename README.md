@@ -15,7 +15,7 @@ entire terminal through [MCP](https://modelcontextprotocol.io), so agents
 can orchestrate other agents.
 
 It's also still a normal terminal (tabs, splits, session restore, a file
-tree, a git panel), written in Swift and AppKit, not Electron. And every
+tree, a Changes panel), written in Swift and AppKit, not Electron. And every
 opinionated bit (built-in editor vs. your own `$EDITOR`/nvim, sidebar
 visibility, theme) is a config toggle, not a requirement.
 
@@ -54,9 +54,9 @@ JSON palette), tabs, up to 16 panes per tab, and full session restore
 (tabs/panes/cwd) across restarts. Agents [keep running when you
 quit](#agents-keep-running-when-you-quit).
 
-**Sidebar**: Files (with git status and a hidden-file toggle), Search,
-Git (stage/unstage/commit/push/pull), and Worktrees (create/open/remove with a
-guard against discarding uncommitted work).
+**Sidebar**: Files (with git status and a hidden-file toggle), Agents, Search,
+and Changes (worktrees, uncommitted and branch changes, per-project checks,
+pull requests, commit box, and merge/remove actions).
 
 **Agent orchestration**: an Agents dashboard with live state per tab and a
 per-agent context-usage bar (green → yellow → red as a session's context
@@ -268,7 +268,7 @@ via `⌘K` ("Keyboard Shortcuts").
 | `⌘1`–`⌘9` | Switch to tab by number |
 | `⌘D` / `⇧⌘D` | Split right / split down |
 | `⌘[` / `⌘]` | Focus previous / next pane |
-| `⇧⌘E` / `⇧⌘G` / `⇧⌘F` | Files / Git / Search panel |
+| `⇧⌘E` / `⇧⌘G` / `⇧⌘F` | Files / Changes / Search panel |
 | `⌘P` / `⇧⌘P` | Quick open / command palette |
 | `⇧⌘J` | Jump to the next agent that needs attention |
 | `⇧⌘M` | Markdown: switch an editor pane between reader and editor |

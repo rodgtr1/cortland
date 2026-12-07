@@ -18,25 +18,11 @@ protocol SidebarContainerDelegate: AnyObject {
         focusedFilePath: String?
     )
     func sidebarContainer(_ container: SidebarContainerView, didRequestConnectCommand command: String)
-    /// Repository root for the active tab's pane, or nil when not in a git repo.
-    func sidebarContainerActiveRepoRoot(_ container: SidebarContainerView) -> String?
-    /// Open or focus a pane sitting in the worktree at `path`.
-    func sidebarContainer(_ container: SidebarContainerView, didRequestOpenWorktree path: String)
-    /// Create a worktree for `branch`, optionally launching `agent` in its pane.
-    func sidebarContainer(_ container: SidebarContainerView, didRequestCreateWorktree branch: String, agent: WorktreeAgent)
-    /// Remove the worktree registered for `branch`; `force` overrides the guard.
-    func sidebarContainer(_ container: SidebarContainerView, didRequestRemoveWorktree branch: String, force: Bool)
-    /// Merge `branch`'s worktree into the repository's primary checkout, first
-    /// staging all and committing in `worktreePath` when `commitMessage` is set.
-    func sidebarContainer(
-        _ container: SidebarContainerView,
-        didRequestMergeWorktree branch: String,
-        worktreePath: String,
-        commitMessage: String?,
-        completion: @escaping @MainActor (WorktreeMergeOutcome) -> Void
-    )
-    /// A worktree row was selected: point the git panel (only) at that checkout.
-    func sidebarContainer(_ container: SidebarContainerView, didSelectWorktreeForGitPanel path: String)
+    /// Open or focus a pane sitting in the worktree at `path` (or open a new
+    /// tab there running `command` when provided).
+    func sidebarContainer(_ container: SidebarContainerView, didRequestOpenWorktree path: String, command: [String]?)
+    /// Retarget the active tab's open changes pane to `repositoryPath`.
+    func sidebarContainer(_ container: SidebarContainerView, didRequestRetargetChanges repositoryPath: String)
 }
 
 class SidebarContainerView: NSView {
@@ -71,17 +57,17 @@ class SidebarContainerView: NSView {
     /// git / search panel still opens on the right directory and hidden-files
     /// setting.
     private var currentPath: String?
-    /// A transient git-panel-only repository override set by selecting a worktree
-    /// row. It repoints just the git panel (not the file tree/search), and is
-    /// cleared on the next `updateFileTree` (tab switch / cwd change) so the panel
-    /// reverts to tracking the active tab, as before.
-    private var gitPanelOverridePath: String?
+    private var currentPaneID: String = ""
     private var showHiddenFiles: Bool = false
     private var commitMessageConfig: CommitMessageConfig = CommitMessageConfig()
 
     private let headerHeight: CGFloat = 32
     private var headerView: NSView!
     private var titleLabel: NSTextField!
+    private var repoNameLabel: NSTextField!
+    private var changesHeaderButtons: NSStackView!
+    private var addWorktreeButton: NSButton!
+    private var refreshChangesButton: NSButton!
     private var contentView: NSView!
     private var themeObserver: ThemeObserver?
 
@@ -119,6 +105,9 @@ class SidebarContainerView: NSView {
     private func applyThemeColors() {
         applyBackground(enableBlur: true)
         titleLabel?.textColor = AppTheme.primaryText
+        repoNameLabel?.textColor = AppTheme.mutedText
+        addWorktreeButton?.contentTintColor = AppTheme.mutedText
+        refreshChangesButton?.contentTintColor = AppTheme.mutedText
     }
 
     private func setupHeader() {
@@ -130,8 +119,30 @@ class SidebarContainerView: NSView {
         titleLabel = NSTextField(labelWithString: "FILES")
         titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         titleLabel.textColor = AppTheme.primaryText
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         headerView.addSubview(titleLabel)
+
+        repoNameLabel = NSTextField(labelWithString: "")
+        repoNameLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        repoNameLabel.textColor = AppTheme.mutedText
+        repoNameLabel.lineBreakMode = .byTruncatingTail
+        repoNameLabel.isHidden = true
+        repoNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        repoNameLabel.translatesAutoresizingMaskIntoConstraints = false
+        headerView.addSubview(repoNameLabel)
+
+        addWorktreeButton = makeHeaderButton(symbol: "plus", tooltip: "New worktree", action: #selector(addWorktreeClicked))
+        refreshChangesButton = makeHeaderButton(symbol: "arrow.clockwise", tooltip: "Refresh", action: #selector(refreshChangesClicked))
+
+        changesHeaderButtons = NSStackView(views: [addWorktreeButton, refreshChangesButton])
+        changesHeaderButtons.orientation = .horizontal
+        changesHeaderButtons.spacing = 4
+        changesHeaderButtons.isHidden = true
+        changesHeaderButtons.translatesAutoresizingMaskIntoConstraints = false
+        headerView.addSubview(changesHeaderButtons)
 
         NSLayoutConstraint.activate([
             headerView.topAnchor.constraint(equalTo: topAnchor),
@@ -140,8 +151,57 @@ class SidebarContainerView: NSView {
             headerView.heightAnchor.constraint(equalToConstant: headerHeight),
 
             titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-            titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 12)
+            titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 12),
+
+            repoNameLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            repoNameLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
+            repoNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: changesHeaderButtons.leadingAnchor, constant: -6),
+
+            changesHeaderButtons.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            changesHeaderButtons.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -8)
         ])
+    }
+
+    private func makeHeaderButton(symbol: String, tooltip: String, action: Selector) -> NSButton {
+        let button = NSButton()
+        button.bezelStyle = .regularSquare
+        button.isBordered = false
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        button.contentTintColor = AppTheme.mutedText
+        button.toolTip = tooltip
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 20),
+            button.heightAnchor.constraint(equalToConstant: 20)
+        ])
+        return button
+    }
+
+    @objc private func addWorktreeClicked() {
+        (panelControllers[.changes] as? ChangesPanelViewController)?.toggleNewWorktreeForm()
+    }
+
+    @objc private func refreshChangesClicked() {
+        (panelControllers[.changes] as? ChangesPanelViewController)?.refreshAll()
+    }
+
+    private func updateHeaderChrome() {
+        let showingChanges = currentExtensionPanelID == nil && currentPanel == .changes
+        changesHeaderButtons?.isHidden = !showingChanges
+        if showingChanges, let changesVC = panelControllers[.changes] as? ChangesPanelViewController {
+            titleLabel.stringValue = "CHANGES"
+            let repo = changesVC.headerRepoName
+            repoNameLabel?.stringValue = repo
+            repoNameLabel?.isHidden = repo.isEmpty
+        } else {
+            repoNameLabel?.isHidden = true
+        }
+    }
+
+    func refreshWorktreesIfVisible() {
+        (panelControllers[.changes] as? ChangesPanelViewController)?.refreshWorktreesIfVisible()
     }
 
     private func setupContent() {
@@ -186,24 +246,19 @@ class SidebarContainerView: NSView {
             fileTreeVC.setShowHidden(showHiddenFiles)
             if let currentPath { fileTreeVC.loadFileTree(for: currentPath) }
             return fileTreeVC
-        case .git:
-            let gitPanelVC = GitPanelViewController()
-            gitPanelVC.delegate = self
-            gitPanelVC.applyCommitMessageConfig(commitMessageConfig)
-            // A pending worktree-selection override wins over the active tab's
-            // path so a panel created after the selection opens on that checkout.
-            if let path = gitPanelOverridePath ?? currentPath { gitPanelVC.setRepositoryPath(path) }
-            return gitPanelVC
+        case .changes:
+            let changesVC = ChangesPanelViewController()
+            changesVC.delegate = self
+            changesVC.applyCommitMessageConfig(commitMessageConfig)
+            if let currentPath {
+                changesVC.follow(paneID: currentPaneID, directory: currentPath)
+            }
+            return changesVC
         case .search:
             let searchPanelVC = SearchPanelViewController()
             searchPanelVC.delegate = self
             if let currentPath { searchPanelVC.updateWorkingDirectory(currentPath) }
             return searchPanelVC
-        case .worktrees:
-            let worktreesVC = WorktreesPanelViewController()
-            worktreesVC.delegate = self
-            worktreesVC.applyCommitMessageConfig(commitMessageConfig)
-            return worktreesVC
         case .agents:
             let agentDashboardVC = AgentDashboardViewController()
             agentDashboardVC.delegate = self
@@ -244,9 +299,7 @@ class SidebarContainerView: NSView {
             (panelControllers[.agents] as? AgentDashboardViewController)?.reload()
         }
 
-        if panel == .worktrees {
-            (panelControllers[.worktrees] as? WorktreesPanelViewController)?.reload()
-        }
+        updateHeaderChrome()
         updateExtensionPanelActivity()
     }
 
@@ -261,6 +314,7 @@ class SidebarContainerView: NSView {
 
         currentExtensionPanelID = extensionID
         titleLabel.stringValue = spec.title.uppercased()
+        updateHeaderChrome()
 
         let controller: ExtensionPanelViewController
         if let existing = extensionControllers[extensionID] {
@@ -386,27 +440,29 @@ class SidebarContainerView: NSView {
         return isVisible && !isHidden
     }
 
-    func updateFileTree(path: String) {
-        // Remember the directory so a not-yet-created files/git/search panel
-        // opens on it when first shown.
+    func updateFileTree(path: String, paneID: String? = nil) {
         currentPath = path
-        // A tab switch / cwd change repoints the git panel as normal, so the
-        // transient worktree-selection override no longer applies.
-        gitPanelOverridePath = nil
+        if let paneID {
+            currentPaneID = paneID
+        }
 
         if let fileTreeVC = panelControllers[.files] as? FileTreeViewController {
             fileTreeVC.loadFileTree(for: path)
         }
 
-        // Also update git panel if it exists
-        if let gitPanelVC = panelControllers[.git] as? GitPanelViewController {
-            gitPanelVC.setRepositoryPath(path)
+        if let changesVC = panelControllers[.changes] as? ChangesPanelViewController {
+            changesVC.follow(paneID: currentPaneID, directory: path)
         }
 
-        // Update search panel working directory
         if let searchPanelVC = panelControllers[.search] as? SearchPanelViewController {
             searchPanelVC.updateWorkingDirectory(path)
         }
+    }
+
+    func promptReturned(paneID: String, directory: String) {
+        currentPath = directory
+        currentPaneID = paneID
+        (panelControllers[.changes] as? ChangesPanelViewController)?.promptReturned(paneID: paneID, directory: directory)
     }
 
     func toggleHiddenFiles() {
@@ -423,34 +479,14 @@ class SidebarContainerView: NSView {
     }
 
     func setCommitMessageConfig(_ config: CommitMessageConfig) {
-        // Track it so a lazily-created Git panel reflects live config changes
-        // even when updated before the panel is first opened.
         commitMessageConfig = config
-        if let gitPanelVC = panelControllers[.git] as? GitPanelViewController {
-            gitPanelVC.applyCommitMessageConfig(config)
-        }
-        (panelControllers[.worktrees] as? WorktreesPanelViewController)?.applyCommitMessageConfig(config)
+        (panelControllers[.changes] as? ChangesPanelViewController)?.applyCommitMessageConfig(config)
     }
 
     func refreshFileTree() {
         if let fileTreeVC = panelControllers[.files] as? FileTreeViewController {
             fileTreeVC.refresh()
         }
-    }
-
-    /// Points the git panel (only — not the file tree or search) at `path`,
-    /// e.g. after a worktree row is selected. If the git panel isn't
-    /// instantiated yet, the override is remembered so it opens on this checkout
-    /// when first shown. Transient: cleared by the next `updateFileTree`.
-    func retargetGitPanel(toRepositoryPath path: String) {
-        gitPanelOverridePath = path
-        (panelControllers[.git] as? GitPanelViewController)?.setRepositoryPath(path)
-    }
-
-    /// Re-list worktrees after a create/remove completes, so the row appears or
-    /// disappears without waiting for the next refresh trigger.
-    func refreshWorktrees() {
-        (panelControllers[.worktrees] as? WorktreesPanelViewController)?.reload()
     }
 
     func revealFile(_ url: URL) {
@@ -485,48 +521,37 @@ extension SidebarContainerView: AgentDashboardDelegate {
     }
 }
 
-extension SidebarContainerView: WorktreesPanelDelegate {
-    func worktreesPanelActiveRepoRoot(_ panel: WorktreesPanelViewController) -> String? {
-        delegate?.sidebarContainerActiveRepoRoot(self)
-    }
-
-    func worktreesPanelTabs(_ panel: WorktreesPanelViewController) -> [TabModel] {
+extension SidebarContainerView: ChangesPanelDelegate {
+    func changesPanelTabs(_ panel: ChangesPanelViewController) -> [TabModel] {
         delegate?.sidebarContainerTabs(self) ?? []
     }
 
-    func worktreesPanel(_ panel: WorktreesPanelViewController, didRequestOpenWorktree path: String) {
-        delegate?.sidebarContainer(self, didRequestOpenWorktree: path)
+    func changesPanel(_ panel: ChangesPanelViewController, didRequestUncommittedChangesFor repositoryPath: String, focusedFilePath: String?) {
+        delegate?.sidebarContainer(self, didRequestUncommittedChangesFor: repositoryPath, focusedFilePath: focusedFilePath)
     }
 
-    func worktreesPanel(_ panel: WorktreesPanelViewController, didRequestDiffForWorktree path: String) {
-        // A worktree's diff is just its uncommitted-changes view, keyed by the
-        // checkout path — reuse the existing route.
-        delegate?.sidebarContainer(self, didRequestUncommittedChangesFor: path, focusedFilePath: nil)
+    func changesPanel(_ panel: ChangesPanelViewController, didRequestBranchChangesFor repositoryPath: String, defaultBranch: String, focusedFilePath: String?) {
+        delegate?.sidebarContainer(self, didRequestBranchChangesFor: repositoryPath, defaultBranch: defaultBranch, focusedFilePath: focusedFilePath)
     }
 
-    func worktreesPanel(_ panel: WorktreesPanelViewController, didRequestCreateBranch branch: String, agent: WorktreeAgent) {
-        delegate?.sidebarContainer(self, didRequestCreateWorktree: branch, agent: agent)
+    func changesPanel(_ panel: ChangesPanelViewController, didRequestOpenFile url: URL) {
+        delegate?.sidebarContainer(self, didOpenFile: url)
     }
 
-    func worktreesPanel(_ panel: WorktreesPanelViewController, didRequestRemoveBranch branch: String, force: Bool) {
-        delegate?.sidebarContainer(self, didRequestRemoveWorktree: branch, force: force)
+    func changesPanel(_ panel: ChangesPanelViewController, didRequestOpenWorktree path: String, command: [String]?) {
+        delegate?.sidebarContainer(self, didRequestOpenWorktree: path, command: command)
     }
 
-    func worktreesPanel(
-        _ panel: WorktreesPanelViewController,
-        didRequestMergeBranch branch: String,
-        worktreePath: String,
-        commitMessage: String?,
-        completion: @escaping @MainActor (WorktreeMergeOutcome) -> Void
-    ) {
-        delegate?.sidebarContainer(
-            self, didRequestMergeWorktree: branch, worktreePath: worktreePath,
-            commitMessage: commitMessage, completion: completion
-        )
+    func changesPanel(_ panel: ChangesPanelViewController, didRequestRetargetChanges repositoryPath: String) {
+        delegate?.sidebarContainer(self, didRequestRetargetChanges: repositoryPath)
     }
 
-    func worktreesPanel(_ panel: WorktreesPanelViewController, didSelectWorktree path: String) {
-        delegate?.sidebarContainer(self, didSelectWorktreeForGitPanel: path)
+    func changesPanel(_ panel: ChangesPanelViewController, didUpdateTitle repoName: String) {
+        if currentExtensionPanelID == nil && currentPanel == .changes {
+            titleLabel.stringValue = "CHANGES"
+            repoNameLabel?.stringValue = repoName
+            repoNameLabel?.isHidden = repoName.isEmpty
+        }
     }
 }
 
@@ -537,25 +562,6 @@ extension SidebarContainerView: FileTreeDelegate {
 
     func fileTree(_ fileTree: FileTreeViewController, didOpenFile url: URL) {
         delegate?.sidebarContainer(self, didOpenFile: url)
-    }
-}
-
-extension SidebarContainerView: GitPanelDelegate {
-    func gitPanel(_ panel: GitPanelViewController, didRequestUncommittedChangesFor repositoryPath: String, focusedFilePath: String?) {
-        delegate?.sidebarContainer(
-            self,
-            didRequestUncommittedChangesFor: repositoryPath,
-            focusedFilePath: focusedFilePath
-        )
-    }
-
-    func gitPanel(_ panel: GitPanelViewController, didRequestBranchChangesFor repositoryPath: String, defaultBranch: String, focusedFilePath: String?) {
-        delegate?.sidebarContainer(
-            self,
-            didRequestBranchChangesFor: repositoryPath,
-            defaultBranch: defaultBranch,
-            focusedFilePath: focusedFilePath
-        )
     }
 }
 

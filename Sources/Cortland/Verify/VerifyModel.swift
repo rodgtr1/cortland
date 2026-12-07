@@ -31,6 +31,16 @@ final class VerifyModel {
         let directory: String
         let runsAgent: Bool
         let label: String
+        /// The linked worktree the pane is in, nil when not in one.
+        let worktree: String?
+
+        init(id: UUID, directory: String, runsAgent: Bool, label: String, worktree: String? = nil) {
+            self.id = id
+            self.directory = directory
+            self.runsAgent = runsAgent
+            self.label = label
+            self.worktree = worktree
+        }
     }
 
     struct Environment {
@@ -56,6 +66,8 @@ final class VerifyModel {
 
     enum Trigger: String { case turn, manual, control }
 
+    enum Source: String, Equatable { case none, file, config }
+
     /// A root's checks, as the views and cortland-ctl see them.
     struct RootState: Equatable {
         var root = ""
@@ -64,6 +76,12 @@ final class VerifyModel {
         /// What the repository's verify.toml would run.
         var commands: [String] = []
         var file = ""
+        /// Command names that Run checks runs.
+        var runs: [String] = []
+        /// Where the commands come from: `.file`, `.config`, or `.none`.
+        var source: Source = .none
+        /// True when a worktree inherits `.cortland/verify.toml` from its main checkout.
+        var inherited = false
         var checks: [Verify.CheckResult] = []
         var running = false
         /// A later turn changed files since these results.
@@ -80,12 +98,12 @@ final class VerifyModel {
         /// The question is up or queued.
         var asked = false
         var trigger: Trigger = .manual
-        /// The file the commands come from: the repository's
+        /// The file the commands come from: the repository's (or main checkout's)
         /// .cortland/verify.toml when it lists them, else config.toml.
         var definedIn = ""
 
-        /// Whether `definedIn` is the repository's own file.
-        var definedInRepo: Bool { !definedIn.isEmpty && definedIn == file }
+        /// Whether `definedIn` is a `.cortland/verify.toml` file (own or inherited).
+        var definedInRepo: Bool { source == .file || (!definedIn.isEmpty && definedIn == file) }
 
         var hasResults: Bool { (status == .running || status == .done) && !checks.isEmpty }
         var allPassed: Bool { status == .done && !checks.isEmpty && passed == checks.count }
@@ -151,6 +169,9 @@ final class VerifyModel {
         var fileHash = ""
         /// For the prompt.
         var fileCommands: [String] = []
+        var fromFile = false
+        /// The checkout the verify.toml actually lives in (`Verify.repoFileRoot`).
+        var fileRoot: String
         var remote = ""
         /// Allow once: until the next turn finishes.
         var onceHash = ""
@@ -187,6 +208,7 @@ final class VerifyModel {
         init(root: String) {
             self.root = root
             self.repository = Verify.mainRepository(root)
+            self.fileRoot = root
         }
     }
 
@@ -246,10 +268,13 @@ final class VerifyModel {
         if r.run != nil { return r }  // settings stay as the run started with them
 
         r.reason = ""
+        r.fromFile = false
+        r.fileRoot = key
         r.fileHash = ""
         r.fileCommands = []
         let global = Verify.settings(from: environment.globalTable() ?? VerifyConfig())
-        let file = Verify.readRepoFile(key)
+        r.fileRoot = Verify.repoFileRoot(key, repository: r.repository)
+        let file = Verify.readRepoFile(r.fileRoot)
         r.settings = global
         var status: Status?
         if file.exists {
@@ -259,21 +284,22 @@ final class VerifyModel {
                 r.reason = ".cortland/verify.toml: \(file.error)"
                 r.settings = Verify.Settings()
             } else if file.settings.hasCommands && !file.settings.commands.isEmpty {
+                r.fromFile = true
                 r.fileCommands = file.settings.commands.map(\.command)
                 let answer = trust.answer(repository: r.repository, hash: file.hash)
                 var trusted = answer == .allowed || r.onceHash == file.hash
                 var checking = false
                 if !trusted && answer == .none {
-                    // Made here or fetched (Verify.provenance)? Looked up once
-                    // per content, off the main thread: git can take seconds
-                    // in a big repository. Nothing runs until it has.
+                    // Made here or fetched (Verify.provenance)? Judged where
+                    // the file actually lives (`r.fileRoot`), off the main thread.
                     if r.checkedHash != file.hash {
                         checking = true
                         if r.checkingHash != file.hash {
                             r.checkingHash = file.hash
                             let hash = file.hash
+                            let provenanceRoot = r.fileRoot
                             DispatchQueue.global(qos: .userInitiated).async {
-                                let p = Verify.provenance(key)
+                                let p = Verify.provenance(provenanceRoot)
                                 DispatchQueue.main.async { [weak self] in
                                     self?.checked(root: key, hash: hash, provenance: p)
                                 }
@@ -303,7 +329,7 @@ final class VerifyModel {
         return r
     }
 
-    /// Re-reads a root's settings (a changes pane or the Git panel shows it).
+    /// Re-reads a root's settings (a changes pane or the Changes panel shows it).
     func refresh(_ root: String) {
         guard !root.isEmpty else { return }
         let before = roots[Verify.cleanPath(root)].map { state(of: $0) }
@@ -332,7 +358,10 @@ final class VerifyModel {
         s.status = r.run != nil ? .running : r.status
         s.reason = r.reason
         s.commands = r.fileCommands
-        s.file = Verify.repoFilePath(r.root)
+        s.file = Verify.repoFilePath(r.fileRoot)
+        s.runs = r.settings.commands.map(\.name)
+        s.source = (r.fromFile || r.status == .error) ? .file : (s.runs.isEmpty ? .none : .config)
+        s.inherited = s.source == .file && Verify.cleanPath(r.fileRoot) != Verify.cleanPath(r.root)
         s.checks = r.checks
         s.running = r.run != nil
         s.stale = r.run == nil && r.ranSeq >= 0 && r.ranSeq < r.changeSeq
@@ -346,7 +375,11 @@ final class VerifyModel {
         s.hash = r.fileHash
         s.asked = askQueue.contains(r.root)
         s.trigger = r.trigger
-        s.definedIn = r.fileCommands.isEmpty ? Verify.globalConfigPath : s.file
+        switch s.source {
+        case .file: s.definedIn = s.file
+        case .config: s.definedIn = Verify.globalConfigPath
+        case .none: s.definedIn = ""
+        }
         return s
     }
 
@@ -364,7 +397,7 @@ final class VerifyModel {
             return Prompt(
                 root: r.root,
                 repoName: name.isEmpty ? r.repository : name,
-                file: Verify.repoFilePath(r.root),
+                file: Verify.repoFilePath(r.fileRoot),
                 commands: r.fileCommands,
                 remote: r.remote,
                 hash: r.fileHash,
@@ -483,7 +516,7 @@ final class VerifyModel {
         guard let r = roots[Verify.cleanPath(rootIn)], r.run == nil else { return nil }
         // Decide only about what the dialog showed: if the file changed
         // since, show the new content instead.
-        let now = Verify.readRepoFile(r.root)
+        let now = Verify.readRepoFile(Verify.repoFileRoot(r.root, repository: r.repository))
         if hash.isEmpty || now.hash != hash || r.fileHash != hash {
             load(r.root)
             let note = "The file changed while this was open. This is its new content."
@@ -720,7 +753,11 @@ final class VerifyModel {
         // The agent whose turn it was, else any agent in this checkout.
         let panes = environment.panes()
         var targets = panes.filter { $0.id == r.pane && $0.runsAgent }
-        targets += panes.filter { $0.id != r.pane && $0.runsAgent && Self.isInside($0.directory, root: r.root) }
+        targets += panes.filter { pane in
+            guard pane.id != r.pane, pane.runsAgent, Self.isInside(pane.directory, root: r.root) else { return false }
+            if let wt = pane.worktree, !wt.isEmpty, !Self.isInside(r.root, root: wt) { return false }
+            return true
+        }
         for p in targets where environment.sendToAgent(p.id, text) {
             let who = p.label.isEmpty ? "the agent" : p.label
             if automatic {

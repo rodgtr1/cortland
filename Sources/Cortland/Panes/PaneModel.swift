@@ -23,6 +23,12 @@ class PaneModel: Identifiable, Hashable {
         }
     }
 
+    /// True when this pane hosts a task worker (e.g. "t97q2.1"), not the lead
+    /// or an ordinary user terminal.
+    var isWorkerPane: Bool {
+        taskTag.map { TaskBoard.isWorkerID($0.title) } ?? false
+    }
+
     /// Every pane alive in the app, so a new pane's id can avoid the short ids
     /// already in use. Weak, so a closed pane drops out once released.
     private static let livePanes = NSHashTable<PaneModel>.weakObjects()

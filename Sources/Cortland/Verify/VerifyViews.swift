@@ -81,9 +81,12 @@ enum VerifySummary {
     /// The "Checks" label's tooltip: where the commands are defined, when
     /// they run, and that a click opens the file.
     static func definedTip(_ s: VerifyModel.RootState) -> String {
-        let place = s.definedInRepo
-            ? "this repository's .cortland/verify.toml"
-            : "[verify] in ~/.config/cortland/config.toml"
+        let place: String
+        if s.definedInRepo {
+            place = s.inherited ? "the main checkout's .cortland/verify.toml" : "this repository's .cortland/verify.toml"
+        } else {
+            place = "[verify] in ~/.config/cortland/config.toml"
+        }
         return "Defined in \(place). They run after each agent turn that changes files.\nClick to open it."
     }
 
@@ -318,7 +321,7 @@ final class FlowView: NSView {
 
 /// A repository's checks: the changes pane's Checks bar (one row of a summary
 /// and pills with the actions on the right, a note, and the clicked check's
-/// output), or the Git panel's Checks section (a compact column). Hidden
+/// output), or the Changes panel's Checks section (a compact column). Hidden
 /// when the repository has nothing to run. Follows `VerifyModel.shared`.
 final class ChecksView: NSView {
     enum Style { case changesPane, gitPanel }
@@ -842,7 +845,7 @@ final class VerifyTrustDialog {
         let open = NSButton(title: "Open File", target: self, action: #selector(openFile))
         open.isBordered = false
         open.contentTintColor = .linkColor
-        open.toolTip = "Opens \(prompt.file) in the editor. Nothing runs until you answer: Review\u{2026} in the changes pane or the Git panel asks again."
+        open.toolTip = "Opens \(prompt.file) in the editor. Nothing runs until you answer: Review\u{2026} in the changes pane or the Changes panel asks again."
         views.add(open)
 
         let stack = NSStackView(views: views.compactMap { $0 as? NSView })

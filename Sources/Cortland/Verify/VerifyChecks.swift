@@ -4,7 +4,7 @@ import TOMLKit
 
 // Per-project checks: after an agent turn that changed files, Cortland runs
 // the project's test and lint commands in the repository (or worktree) and
-// shows the results in the changes pane, the Git panel and the Agents panel,
+// shows the results in the changes pane, the Changes panel and the Agents panel,
 // where failures can go back to the agent.
 //
 // Where the commands come from:
@@ -274,6 +274,21 @@ nonisolated enum Verify {
         // <main>/.git/worktrees/<name>
         guard let at = gitdir.range(of: "/.git/worktrees/", options: .backwards) else { return clean }
         return String(gitdir[..<at.lowerBound])
+    }
+
+    /// The checkout whose `.cortland/verify.toml` `root` uses: its own, or the
+    /// main checkout's (`repository`) for a worktree without one (an ignored
+    /// `.cortland` isn't checked out into a new worktree). A dangling symlink
+    /// still counts as the worktree's own.
+    static func repoFileRoot(_ root: String, repository: String) -> String {
+        let ownPath = repoFilePath(root)
+        let ownExists = FileManager.default.fileExists(atPath: ownPath)
+        // attributesOfItem does not follow symlinks, so a dangling symlink succeeds here.
+        let ownIsSymlink = ((try? FileManager.default.attributesOfItem(atPath: ownPath))?[.type] as? FileAttributeType) == .typeSymbolicLink
+        if ownExists || ownIsSymlink || !FileManager.default.fileExists(atPath: repoFilePath(repository)) {
+            return root
+        }
+        return repository
     }
 
     // MARK: - Provenance

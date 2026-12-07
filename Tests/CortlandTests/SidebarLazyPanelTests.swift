@@ -21,7 +21,7 @@ final class SidebarLazyPanelTests: XCTestCase {
         XCTAssertEqual(container._instantiatedPanels, [.search])
         // The expensive panels stayed lazy.
         XCTAssertFalse(container._instantiatedPanels.contains(.files))
-        XCTAssertFalse(container._instantiatedPanels.contains(.git))
+        XCTAssertFalse(container._instantiatedPanels.contains(.changes))
 
         container.showPanel(.agents)
         XCTAssertEqual(container._instantiatedPanels, [.search, .agents])
@@ -37,9 +37,9 @@ final class SidebarLazyPanelTests: XCTestCase {
         container.updateFileTree(path: NSTemporaryDirectory())
         XCTAssertTrue(container._instantiatedPanels.isEmpty)
 
-        container.showPanel(.git)
+        container.showPanel(.changes)
         container.showPanel(.search)
-        XCTAssertEqual(container._instantiatedPanels, [.git, .search])
+        XCTAssertEqual(container._instantiatedPanels, [.changes, .search])
     }
 
     func testReshowingAPanelReusesTheSameController() {

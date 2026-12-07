@@ -37,7 +37,7 @@ nonisolated struct GitBranchDiffEntry: Equatable, Sendable {
     let status: Character
 }
 
-/// One-glance dirtiness of a working tree, for the Worktrees panel. `conflicted`
+/// One-glance dirtiness of a working tree, for the Changes panel. `conflicted`
 /// counts files in a merge-conflict state; `changed` counts every other
 /// modified/untracked file. `clean` means no entries at all.
 nonisolated struct WorktreeStatusSummary: Equatable, Sendable {

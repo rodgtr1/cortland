@@ -1,7 +1,25 @@
 import Foundation
 
+/// Agent a new worktree can be launched with from the create form. `argv` is
+/// the command typed into the new pane, or nil for a plain terminal.
+nonisolated enum WorktreeAgent: String, CaseIterable, Sendable {
+    case none = "a shell"
+    case claude = "claude"
+    case codex = "codex"
+    case pi = "pi"
+
+    var argv: [String]? {
+        switch self {
+        case .none: return nil
+        case .claude: return ["claude"]
+        case .codex: return ["codex"]
+        case .pi: return ["pi"]
+        }
+    }
+}
+
 /// One entry from `git worktree list --porcelain`. A pure value type so the
-/// Worktrees panel and tests can reason over it without shelling out.
+/// Changes panel and tests can reason over it without shelling out.
 nonisolated struct GitWorktree: Equatable, Sendable {
     /// Absolute checkout path.
     let path: String
@@ -162,6 +180,49 @@ nonisolated struct WorktreeService: Sendable {
         return path
     }
 
+    /// Checks that `worktreePath` is still registered for `branch` in the
+    /// repository whose main checkout is `primaryRoot`. Throws `.gitFailed`
+    /// when the worktree moved, switched branches, or disappeared since a
+    /// dialog was opened.
+    func verifyWorktree(atPath worktreePath: String, branch: String, primaryRoot: String) throws {
+        guard Self.isValidBranchName(branch) else {
+            throw WorktreeError.gitFailed("invalid branch name: \(branch)")
+        }
+        let listed = try listWorktrees(repoRoot: primaryRoot)
+        let wantPath = Self.cleanPath(worktreePath)
+        guard listed.contains(where: { Self.cleanPath($0.path) == wantPath && $0.branch == branch }) else {
+            throw WorktreeError.gitFailed("'\(branch)' is no longer checked out in \(worktreePath).")
+        }
+    }
+
+    /// Removes the worktree at `worktreePath` after verifying it still has
+    /// `branch` checked out, running from `primaryRoot` so the removal never
+    /// depends on the folder being deleted.
+    @discardableResult
+    func removeWorktree(
+        atPath worktreePath: String,
+        branch: String,
+        primaryRoot: String,
+        force: Bool = false
+    ) throws -> String {
+        try verifyWorktree(atPath: worktreePath, branch: branch, primaryRoot: primaryRoot)
+        return try removeWorktree(forBranch: branch, directory: primaryRoot, force: force)
+    }
+
+    /// Merges `branch` from `worktreePath` into `primaryRoot`, verifying first
+    /// that `worktreePath` still has `branch` checked out.
+    @discardableResult
+    func mergeWorktree(atPath worktreePath: String, branch: String, primaryRoot: String) throws -> String {
+        try verifyWorktree(atPath: worktreePath, branch: branch, primaryRoot: primaryRoot)
+        return try mergeBranch(branch, intoPrimaryFrom: primaryRoot)
+    }
+
+    private static func cleanPath(_ path: String) -> String {
+        var p = URL(fileURLWithPath: path).standardizedFileURL.path
+        while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+        return p
+    }
+
     /// Merges `branch` into the repository's primary checkout, run entirely in
     /// the primary root (never a linked worktree). Resolving the primary from
     /// `directory` means the caller can pass any path inside the repo family —
@@ -227,9 +288,32 @@ nonisolated struct WorktreeService: Sendable {
     /// empty, they're the same, or git fails.
     func commitsAhead(branch: String, target: String, repoRoot: String) -> Int {
         guard !target.isEmpty, !branch.isEmpty, target != branch,
+              !target.hasPrefix("-"), !branch.hasPrefix("-"),
               let count = try? git.run(repositoryRoot: repoRoot, arguments: ["rev-list", "--count", "\(target)..\(branch)"]),
               count.succeeded else { return 0 }
         return Int(count.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    }
+
+    /// `commitsAhead` for every local branch at once, keyed by branch name;
+    /// empty on older git without `ahead-behind`, where callers fall back to
+    /// `commitsAhead`.
+    func commitsAheadOf(target: String, repoRoot: String) -> [String: Int] {
+        guard !target.isEmpty, !target.hasPrefix("-"),
+              let result = try? git.run(
+                repositoryRoot: repoRoot,
+                arguments: ["for-each-ref", "--format=%(refname:short)%00%(ahead-behind:\(target))", "refs/heads"]
+              ),
+              result.succeeded else { return [:] }
+        var out: [String: Int] = [:]
+        for line in result.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
+            let parts = line.split(separator: "\0", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+            let aheadStr = parts[1].split(separator: " ", maxSplits: 1).first
+            if let aheadStr, let ahead = Int(aheadStr) {
+                out[String(parts[0])] = ahead
+            }
+        }
+        return out
     }
 
     /// Stage all (`git add -A`) and commit in `worktreePath`, returning git's

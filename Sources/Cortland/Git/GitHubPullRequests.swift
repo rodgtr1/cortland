@@ -478,39 +478,48 @@ nonisolated enum GitHubPR {
             return s
         }
 
-        /// Pushes the branch first when it has no upstream (`git push -u
-        /// origin HEAD`) or unpushed commits, then `gh pr create`.
+        /// Pushes the branch first when it isn't on a remote yet or has
+        /// unpushed commits, then `gh pr create`.
         func createPullRequest(root: String, base: String, title: String, body: String, draft: Bool) -> CreateResult {
             var out = CreateResult()
-            let branch = git(root, ["symbolic-ref", "--short", "HEAD"], timeout: 30)
-            guard let branch, branch.succeeded else {
+            let symbolic = git(root, ["symbolic-ref", "--short", "HEAD"], timeout: 30)
+            guard let symbolic, symbolic.succeeded else {
                 out.error = "Check out a branch before opening a pull request."
                 return out
             }
-            var head = branch.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let upstream = git(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], timeout: 30)
-            func pushFailed(_ r: ProcessResult?) -> String {
-                let err = (r?.stderr ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                return err.isEmpty ? "git push failed." : "git push failed: \(err)"
+            func trimmed(_ r: ProcessResult?) -> String {
+                (r?.stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if let upstream, upstream.succeeded {
-                let name = upstream.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let slash = name.firstIndex(of: "/"), slash > name.startIndex {
-                    head = String(name[name.index(after: slash)...])
-                }
-                let ahead = git(root, ["rev-list", "--count", "@{upstream}..HEAD"], timeout: 30)
-                let count = Int(ahead?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
-                if count > 0 {
-                    let r = git(root, ["push"], timeout: gitTimeout)
-                    guard r?.succeeded == true else {
-                        out.error = pushFailed(r)
-                        return out
-                    }
-                }
-            } else {
-                let r = git(root, ["push", "-u", "origin", "HEAD"], timeout: gitTimeout)
+            let branch = trimmed(symbolic)
+            let into = base.isEmpty
+                ? ((try? GitService(runner: runner).defaultBranch(repositoryRoot: root)) ?? nil) ?? ""
+                : base
+            guard branch != into else {
+                out.error = "Make a branch first: a pull request can't go from \(into) into itself."
+                return out
+            }
+            // Where the branch is pushed: to the branch it tracks on a remote,
+            // or else to one of its own name on origin. Tracking the base (as
+            // after `git checkout -b fix origin/main`) only says where it
+            // started: pushing there would put the commits on the base itself.
+            let tracks = git(root, ["rev-parse", "--verify", "--quiet", "@{upstream}"], timeout: 30)?.succeeded == true
+            func branchConfig(_ key: String) -> String {
+                tracks ? trimmed(git(root, ["config", "--get", "branch.\(branch).\(key)"], timeout: 30)) : ""
+            }
+            let refs = "refs/heads/"
+            let trackedRemote = branchConfig("remote")
+            let merge = branchConfig("merge")
+            let tracked = merge.hasPrefix(refs) ? String(merge.dropFirst(refs.count)) : ""
+            let own = !trackedRemote.isEmpty && trackedRemote != "." && !tracked.isEmpty && tracked != into
+            let head = own ? tracked : branch
+            let ahead = own ? Int(trimmed(git(root, ["rev-list", "--count", "@{upstream}..HEAD"], timeout: 30))) ?? 0 : 0
+            if !own || ahead > 0 {
+                // Both ends named, so the user's push.default can't send it elsewhere.
+                let push = ["push"] + (own ? [trackedRemote] : ["-u", "origin"]) + ["HEAD:" + refs + head]
+                let r = git(root, push, timeout: gitTimeout)
                 guard r?.succeeded == true else {
-                    out.error = pushFailed(r)
+                    let err = (r?.stderr ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    out.error = err.isEmpty ? "git push failed." : "git push failed: \(err)"
                     return out
                 }
             }

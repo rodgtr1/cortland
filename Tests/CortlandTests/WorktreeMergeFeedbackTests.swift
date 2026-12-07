@@ -2,7 +2,7 @@ import Cocoa
 import XCTest
 @testable import Cortland
 
-/// The Worktrees panel's merge feedback: progress and result text, the merge
+/// The Changes panel's merge feedback: progress and result text, the merge
 /// check (what Stage all would commit), whether a drafted message still
 /// applies, and commit-then-merge outcomes against temporary repositories.
 @MainActor
@@ -94,18 +94,10 @@ final class WorktreeMergeFeedbackTests: XCTestCase {
         XCTAssertFalse(WorktreeMergeFeedback.draftApplies(draftedFor: "/r.worktrees/a", openDialogPath: nil))
     }
 
-    func testTheMergeSpinnerShowsOnlyInTheRepositoryItRunsIn() {
-        let running = "Merging feature into main…"
-        XCTAssertEqual(WorktreesPanelViewController.shownActivity(running, startedIn: "/r", primaryRoot: "/r/"), running)
-        XCTAssertNil(WorktreesPanelViewController.shownActivity(running, startedIn: "/r", primaryRoot: "/other"))
-        XCTAssertNil(WorktreesPanelViewController.shownActivity(running, startedIn: "/r", primaryRoot: nil))
-        XCTAssertNil(WorktreesPanelViewController.shownActivity(nil, startedIn: "/r", primaryRoot: "/r"))
-    }
-
     func testADraftNeverOverwritesWhatThePersonTypedMeanwhile() {
-        XCTAssertTrue(GitPanelViewController.draftMayFill(typedBefore: "", typedNow: ""))
-        XCTAssertTrue(GitPanelViewController.draftMayFill(typedBefore: "wip", typedNow: "wip"))
-        XCTAssertFalse(GitPanelViewController.draftMayFill(typedBefore: "", typedNow: "Fix the watcher"))
+        XCTAssertTrue(ChangesPanelViewController.draftMayFill(typedBefore: "", typedNow: ""))
+        XCTAssertTrue(ChangesPanelViewController.draftMayFill(typedBefore: "wip", typedNow: "wip"))
+        XCTAssertFalse(ChangesPanelViewController.draftMayFill(typedBefore: "", typedNow: "Fix the watcher"))
     }
 
     // MARK: - Real git (temporary repositories)
@@ -150,7 +142,7 @@ final class WorktreeMergeFeedbackTests: XCTestCase {
         let (repo, worktree) = try makeRepoWithWorktree()
         // The active root is the linked worktree, as `--show-toplevel` reports it.
         let listed = try WorktreeService().listWorktrees(repoRoot: worktree.path)
-        let primary = try XCTUnwrap(WorktreesPanelViewController.primaryPath(in: listed))
+        let primary = try XCTUnwrap(WorktreeModel.primaryPath(in: listed))
         XCTAssertEqual(
             URL(fileURLWithPath: primary).resolvingSymlinksInPath().path,
             repo.resolvingSymlinksInPath().path
@@ -161,15 +153,15 @@ final class WorktreeMergeFeedbackTests: XCTestCase {
         let bare = GitWorktree(path: "/r.git", branch: nil, head: nil, isDetached: false, isLocked: false, isBare: true)
         let main = GitWorktree(path: "/r", branch: "main", head: "a", isDetached: false, isLocked: false, isBare: false)
         let linked = GitWorktree(path: "/r-x", branch: "x", head: "b", isDetached: false, isLocked: false, isBare: false)
-        XCTAssertEqual(WorktreesPanelViewController.primaryPath(in: [bare, main, linked]), "/r")
-        XCTAssertNil(WorktreesPanelViewController.primaryPath(in: [bare]))
+        XCTAssertEqual(WorktreeModel.primaryPath(in: [bare, main, linked]), "/r")
+        XCTAssertNil(WorktreeModel.primaryPath(in: [bare]))
     }
 
     func testMessageSurvivesSwitchingWorktreesOfOneRepository() {
-        XCTAssertTrue(WorktreesPanelViewController.sameRepository(messageRoot: "/r", primaryRoot: "/r/"))
-        XCTAssertFalse(WorktreesPanelViewController.sameRepository(messageRoot: "/r", primaryRoot: "/other"))
-        XCTAssertFalse(WorktreesPanelViewController.sameRepository(messageRoot: nil, primaryRoot: "/r"))
-        XCTAssertFalse(WorktreesPanelViewController.sameRepository(messageRoot: "/r", primaryRoot: nil))
+        XCTAssertTrue(WorktreeModel.sameRepository(messageRoot: "/r", primaryRoot: "/r/"))
+        XCTAssertFalse(WorktreeModel.sameRepository(messageRoot: "/r", primaryRoot: "/other"))
+        XCTAssertFalse(WorktreeModel.sameRepository(messageRoot: nil, primaryRoot: "/r"))
+        XCTAssertFalse(WorktreeModel.sameRepository(messageRoot: "/r", primaryRoot: nil))
     }
 
     func testMergeCheckCountsCommitsAheadAndListsWhatStageAllCommits() throws {
@@ -204,52 +196,51 @@ final class WorktreeMergeFeedbackTests: XCTestCase {
         XCTAssertEqual(try git(["log", "-1", "--format=%s"], in: worktree).trimmingCharacters(in: .whitespacesAndNewlines), "Add new file")
     }
 
-    // MARK: - Flow outcomes
+    // MARK: - WorktreeModel merge outcomes
 
-    private final class FakeHost: WorktreeFlowHost {
-        let directory: String
-        var refreshes = 0
-        init(directory: String) { self.directory = directory }
-        var worktreeWindow: NSWindow? { nil }
-        var worktreeTabs: [TabModel] { [] }
-        func worktreeWorkingDirectory() -> String? { directory }
-        func worktreeSwitchToTab(index: Int) {}
-        func worktreeCreateTab(workingDirectory: String?, command: [String]?) -> Bool { true }
-        func worktreeRefreshPanel() { refreshes += 1 }
-    }
-
-    private func merge(
-        host: FakeHost, worktree: URL, commitMessage: String?
-    ) -> WorktreeMergeOutcome? {
-        let flow = WorktreeFlowController(host: host)
+    private func runModelMerge(
+        repo: URL, worktree: URL, commitMessage: String?
+    ) -> (kind: WorktreeModel.MessageKind?, message: String, detail: String, succeeded: Bool) {
+        let model = WorktreeModel()
         let done = expectation(description: "merge finished")
-        var result: WorktreeMergeOutcome?
-        flow.mergeWorktree(branch: "feature", worktreePath: worktree.path, commitMessage: commitMessage) { outcome in
-            result = outcome
-            done.fulfill()
+        var succeeded = false
+        model.onMergeSucceeded = { _, _ in succeeded = true }
+        model.onMessageChange = {
+            if !model.message.isEmpty {
+                done.fulfill()
+            }
+        }
+        if let commitMessage {
+            model.commitAndMerge(
+                path: worktree.path, branch: "feature", message: commitMessage,
+                primary: repo.path, target: "main"
+            )
+        } else {
+            model.merge(path: worktree.path, branch: "feature", primary: repo.path, target: "main")
         }
         wait(for: [done], timeout: 30)
-        return result
+        return (model.messageKind, model.message, model.messageDetail, succeeded)
     }
 
     func testCommitThenMergeSucceeds() throws {
         let (repo, worktree) = try makeRepoWithWorktree()
         try "feature\n".write(to: worktree.appendingPathComponent("feature.txt"), atomically: true, encoding: .utf8)
-        let host = FakeHost(directory: repo.path)
 
-        let outcome = try XCTUnwrap(merge(host: host, worktree: worktree, commitMessage: "Add feature"))
-        guard case .merged(_, let committed) = outcome else { return XCTFail("\(outcome)") }
-        XCTAssertTrue(committed)
+        let res = runModelMerge(repo: repo, worktree: worktree, commitMessage: "Add feature")
+        XCTAssertEqual(res.kind, .ok)
+        XCTAssertTrue(res.succeeded)
+        XCTAssertTrue(res.message.contains("Committed & merged"), res.message)
         XCTAssertTrue(FileManager.default.fileExists(atPath: repo.appendingPathComponent("feature.txt").path))
-        XCTAssertEqual(host.refreshes, 1)
     }
 
     func testCommitFailureMergesNothing() throws {
         let (repo, worktree) = try makeRepoWithWorktree()
         // Nothing to commit: the commit step fails.
-        let outcome = try XCTUnwrap(merge(host: FakeHost(directory: repo.path), worktree: worktree, commitMessage: "Empty"))
-        guard case .commitFailed(let error) = outcome else { return XCTFail("\(outcome)") }
-        XCTAssertFalse(error.isEmpty)
+        let res = runModelMerge(repo: repo, worktree: worktree, commitMessage: "Empty")
+        XCTAssertEqual(res.kind, .error)
+        XCTAssertFalse(res.succeeded)
+        XCTAssertTrue(res.message.contains("Commit in 'feature' failed"), res.message)
+        XCTAssertFalse(res.detail.isEmpty)
     }
 
     func testCommittedButMergeConflicts() throws {
@@ -258,9 +249,11 @@ final class WorktreeMergeFeedbackTests: XCTestCase {
         try git(["commit", "-qam", "main edit"], in: repo)
         try "feature side\n".write(to: worktree.appendingPathComponent("file.txt"), atomically: true, encoding: .utf8)
 
-        let outcome = try XCTUnwrap(merge(host: FakeHost(directory: repo.path), worktree: worktree, commitMessage: "Feature edit"))
-        guard case .committedButMergeFailed(let error) = outcome else { return XCTFail("\(outcome)") }
-        XCTAssertTrue(error.contains("CONFLICT"), error)
+        let res = runModelMerge(repo: repo, worktree: worktree, commitMessage: "Feature edit")
+        XCTAssertEqual(res.kind, .error)
+        XCTAssertFalse(res.succeeded)
+        XCTAssertTrue(res.message.contains("Committed in 'feature', but merging into 'main' failed"), res.message)
+        XCTAssertTrue(res.detail.contains("CONFLICT"), res.detail)
         // The commit stays on the branch and main is left clean.
         XCTAssertEqual(try git(["log", "-1", "--format=%s", "feature"], in: repo).trimmingCharacters(in: .whitespacesAndNewlines), "Feature edit")
         XCTAssertTrue(try git(["status", "--porcelain"], in: repo).isEmpty)
@@ -270,8 +263,10 @@ final class WorktreeMergeFeedbackTests: XCTestCase {
         let (repo, worktree) = try makeRepoWithWorktree()
         // A dirty primary refuses the merge before git runs it.
         try "dirty\n".write(to: repo.appendingPathComponent("file.txt"), atomically: true, encoding: .utf8)
-        let outcome = try XCTUnwrap(merge(host: FakeHost(directory: repo.path), worktree: worktree, commitMessage: nil))
-        guard case .mergeFailed(let error) = outcome else { return XCTFail("\(outcome)") }
-        XCTAssertTrue(error.contains("uncommitted changes"), error)
+        let res = runModelMerge(repo: repo, worktree: worktree, commitMessage: nil)
+        XCTAssertEqual(res.kind, .error)
+        XCTAssertFalse(res.succeeded)
+        XCTAssertTrue(res.message.contains("Merge of 'feature' into 'main' failed"), res.message)
+        XCTAssertTrue(res.detail.contains("uncommitted changes"), res.detail)
     }
 }

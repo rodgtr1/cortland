@@ -1,0 +1,742 @@
+import XCTest
+import AppKit
+@testable import Cortland
+
+/// Tests for the combined Changes panel: ChangesSelection, late lookups,
+/// per-root operations and discard safety, merge/remove path+branch checks,
+/// PR per-root behavior, nested worktree agents, and changes pane retarget.
+@MainActor
+final class ChangesPanelTests: XCTestCase {
+    nonisolated(unsafe) private var tempDirs: [URL] = []
+
+    override func tearDown() {
+        for url in tempDirs {
+            try? FileManager.default.removeItem(at: url)
+        }
+        tempDirs.removeAll()
+        super.tearDown()
+    }
+
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cortland-changes-\(prefix)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempDirs.append(dir)
+        return dir.resolvingSymlinksInPath()
+    }
+
+    @discardableResult
+    private func git(_ args: [String], in dir: String) throws -> String {
+        var env = ProcessInfo.processInfo.environment
+        if let first = args.first, ["status", "log", "rev-parse", "diff"].contains(first) {
+            env["GIT_OPTIONAL_LOCKS"] = "0"
+        }
+        let result = try ProcessRunner.shared.run(
+            executableURL: URL(fileURLWithPath: "/usr/bin/git"),
+            arguments: ["-C", dir] + args,
+            currentDirectoryURL: URL(fileURLWithPath: dir),
+            environment: env
+        )
+        guard result.succeeded else {
+            throw NSError(domain: "ChangesPanelTests", code: Int(result.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: "git \(args.joined(separator: " ")): \(result.stderr)"])
+        }
+        return result.stdout
+    }
+
+    private func write(_ content: String, to path: String) throws {
+        let url = URL(fileURLWithPath: path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try content.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    private struct WorktreeRig {
+        let root: String
+        let worktrees: [String: String]
+        func at(_ branch: String) -> String { worktrees[branch]! }
+    }
+
+    private func makeWorktreeRig(branches: [String], prefix: String = "rig") throws -> WorktreeRig {
+        let base = try makeTempDir(prefix)
+        let repo = base.appendingPathComponent("repo").path
+        try FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
+        try git(["init", "-q", "-b", "main"], in: repo)
+        try git(["config", "user.email", "test@example.com"], in: repo)
+        try git(["config", "user.name", "Test"], in: repo)
+        try write("base\n", to: repo + "/src/a.txt")
+        try git(["add", "."], in: repo)
+        try git(["commit", "-qm", "first"], in: repo)
+
+        var map: [String: String] = [:]
+        for branch in branches {
+            let wt = base.appendingPathComponent("wt-\(branch)").path
+            try git(["worktree", "add", "-q", "-b", branch, wt], in: repo)
+            map[branch] = URL(fileURLWithPath: wt).resolvingSymlinksInPath().path
+        }
+        return WorktreeRig(root: URL(fileURLWithPath: repo).resolvingSymlinksInPath().path, worktrees: map)
+    }
+
+    private func waitUntil(timeout: TimeInterval = 10, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        return condition()
+    }
+
+    // MARK: - SidebarPanel persisted name migration
+
+    func testPersistedPanelNamesMapGitAndWorktreesToChanges() {
+        XCTAssertEqual(SidebarPanel.fromPersistedName("git"), .changes)
+        XCTAssertEqual(SidebarPanel.fromPersistedName("Git"), .changes)
+        XCTAssertEqual(SidebarPanel.fromPersistedName("worktrees"), .changes)
+        XCTAssertEqual(SidebarPanel.fromPersistedName("Worktrees"), .changes)
+        XCTAssertEqual(SidebarPanel.fromPersistedName("changes"), .changes)
+        XCTAssertEqual(SidebarPanel.fromPersistedName("files"), .files)
+        XCTAssertNil(SidebarPanel.fromPersistedName("unknown"))
+    }
+
+    // MARK: - Selection rules
+
+    func testSelectionMovesEveryModelToTheClickedWorktree() throws {
+        let rig = try makeWorktreeRig(branches: ["one", "two"], prefix: "sel")
+        try write("one\n", to: rig.at("one") + "/src/a.txt")
+
+        let gitModel = GitStatusModel()
+        let worktrees = WorktreeModel()
+        let selection = ChangesSelection(git: gitModel, worktrees: worktrees)
+        let prModel = PullRequestModel()
+        gitModel.onChange = { prModel.setRepository(root: gitModel.repositoryPath, branch: gitModel.currentBranch) }
+        worktrees.onChange = { selection.handleWorktreesChanged() }
+        gitModel.setPanelVisible(true)
+
+        // Follows focused pane until a row is clicked.
+        selection.follow(paneID: "pane", directory: rig.root + "/src")
+        worktrees.refresh(directory: rig.root + "/src")
+        XCTAssertTrue(waitUntil { gitModel.currentBranch == "main" })
+        XCTAssertTrue(waitUntil { worktrees.worktrees.count == 3 })
+        XCTAssertFalse(selection.picked)
+
+        // Clicking a row moves git & PR models immediately so row and files never disagree.
+        selection.select(root: rig.at("one"))
+        XCTAssertTrue(selection.picked)
+        XCTAssertEqual(gitModel.repositoryPath, rig.at("one"))
+        XCTAssertEqual(prModel.root, rig.at("one"))
+        XCTAssertEqual(gitModel.files.count, 0)
+        XCTAssertTrue(waitUntil { gitModel.files.count == 1 && gitModel.currentBranch == "one" })
+        XCTAssertEqual(prModel.branch, "one")
+
+        // Prompts and `cd` inside the same worktree keep the picked row.
+        selection.promptReturned(paneID: "pane", directory: rig.root + "/src")
+        selection.follow(paneID: "pane", directory: rig.root)
+        selection.promptReturned(paneID: "pane", directory: rig.root)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(gitModel.repositoryPath, rig.at("one"))
+
+        // Another pane getting focus ends the pick.
+        selection.follow(paneID: "other", directory: rig.root)
+        XCTAssertFalse(selection.picked)
+        XCTAssertTrue(waitUntil { gitModel.repositoryPath == rig.root })
+
+        // Same pane `cd`ing to another worktree ends the pick.
+        selection.select(root: rig.at("one"))
+        XCTAssertTrue(selection.picked)
+        selection.follow(paneID: "other", directory: rig.at("two"))
+        XCTAssertFalse(selection.picked)
+        XCTAssertTrue(waitUntil { gitModel.repositoryPath == rig.at("two") })
+        XCTAssertTrue(waitUntil { prModel.branch == "two" })
+    }
+
+    func testRemovingTheSelectedWorktreeShowsTheMainCheckout() throws {
+        let rig = try makeWorktreeRig(branches: ["one"], prefix: "rem-sel")
+        let gitModel = GitStatusModel()
+        let worktrees = WorktreeModel()
+        let selection = ChangesSelection(git: gitModel, worktrees: worktrees)
+        worktrees.onRemoved = { path, primary in selection.handleWorktreeRemoved(path: path, primary: primary) }
+        worktrees.onChange = { selection.handleWorktreesChanged() }
+        gitModel.setPanelVisible(true)
+
+        selection.follow(paneID: "pane", directory: rig.at("one"))
+        worktrees.refresh(directory: rig.at("one"))
+        XCTAssertTrue(waitUntil { gitModel.currentBranch == "one" })
+        XCTAssertTrue(waitUntil { worktrees.worktrees.count == 2 })
+
+        worktrees.remove(path: rig.at("one"), branch: "one", force: false, primary: rig.root)
+        XCTAssertTrue(waitUntil { gitModel.repositoryPath == rig.root })
+        XCTAssertTrue(waitUntil { worktrees.worktrees.count == 1 })
+
+        // A prompt returned in the deleted folder does not empty the panel.
+        selection.promptReturned(paneID: "pane", directory: rig.at("one"))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(gitModel.repositoryPath, rig.root)
+    }
+
+    func testExternallyRemovedWorktreeReturnsToFocusedPane() throws {
+        let rig = try makeWorktreeRig(branches: ["one"], prefix: "ext-rem")
+        let gitModel = GitStatusModel()
+        let worktrees = WorktreeModel()
+        let selection = ChangesSelection(git: gitModel, worktrees: worktrees)
+        worktrees.onChange = { selection.handleWorktreesChanged() }
+        gitModel.setPanelVisible(true)
+
+        selection.follow(paneID: "pane", directory: rig.root)
+        worktrees.refresh(directory: rig.root)
+        XCTAssertTrue(waitUntil { worktrees.worktrees.count == 2 && gitModel.repositoryPath == rig.root })
+
+        selection.select(root: rig.at("one"))
+        XCTAssertTrue(selection.picked)
+        XCTAssertEqual(gitModel.repositoryPath, rig.at("one"))
+
+        // Remove worktree outside Cortland, then refresh list.
+        try git(["worktree", "remove", rig.at("one")], in: rig.root)
+        worktrees.refresh(directory: rig.root)
+        XCTAssertTrue(waitUntil { worktrees.worktrees.count == 1 })
+        XCTAssertFalse(selection.picked)
+        XCTAssertTrue(waitUntil { gitModel.repositoryPath == rig.root })
+    }
+
+    // MARK: - Late lookup after a click
+
+    nonisolated private final class SlowLookupRunner: ProcessRunning, @unchecked Sendable {
+        let lock = NSLock()
+        var delayPredicate: @Sendable ([String]) -> TimeInterval
+        var lookupFinished = false
+
+        init(delayPredicate: @escaping @Sendable ([String]) -> TimeInterval) {
+            self.delayPredicate = delayPredicate
+        }
+
+        func run(
+            executableURL: URL,
+            arguments: [String],
+            currentDirectoryURL: URL?,
+            environment: [String: String]?
+        ) throws -> ProcessResult {
+            try run(
+                executableURL: executableURL,
+                arguments: arguments,
+                currentDirectoryURL: currentDirectoryURL,
+                environment: environment,
+                timeout: 30
+            )
+        }
+
+        func run(
+            executableURL: URL,
+            arguments: [String],
+            currentDirectoryURL: URL?,
+            environment: [String: String]?,
+            timeout: TimeInterval
+        ) throws -> ProcessResult {
+            let delay = delayPredicate(arguments)
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            let result = try ProcessRunner.shared.run(
+                executableURL: executableURL,
+                arguments: arguments,
+                currentDirectoryURL: currentDirectoryURL,
+                environment: environment,
+                timeout: timeout
+            )
+            if arguments.contains("--show-toplevel") {
+                lock.lock()
+                lookupFinished = true
+                lock.unlock()
+            }
+            return result
+        }
+
+        var didFinishLookup: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return lookupFinished
+        }
+    }
+
+    func testSelectionOutlastsALookupInProgress() throws {
+        let rig = try makeWorktreeRig(branches: ["one"], prefix: "late")
+        let runner = SlowLookupRunner { args in
+            args.contains("--show-toplevel") ? 0.25 : 0
+        }
+        let gitModel = GitStatusModel(gitService: GitService(runner: runner))
+        let worktrees = WorktreeModel()
+        let selection = ChangesSelection(git: gitModel, worktrees: worktrees)
+
+        selection.follow(paneID: "pane", directory: rig.root)
+        selection.select(root: rig.at("one"))
+
+        XCTAssertTrue(waitUntil { runner.didFinishLookup })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(gitModel.repositoryPath, rig.at("one"))
+    }
+
+    // MARK: - Per-root operations and discard safety
+
+    func testPanelActionsStayInTheWorktreeTheyWereStartedFor() throws {
+        let rig = try makeWorktreeRig(branches: ["one", "two"], prefix: "ops")
+        for branch in ["one", "two"] {
+            try write("edited\n", to: rig.at(branch) + "/src/a.txt")
+            try write("new\n", to: rig.at(branch) + "/new.txt")
+        }
+        let twoStatusBefore = try git(["status", "--porcelain"], in: rig.at("two"))
+
+        let runner = SlowLookupRunner { args in
+            if args.contains("add") || args.contains("commit") || args.contains("push") { return 0.25 }
+            return 0
+        }
+        let model = GitStatusModel(gitService: GitService(runner: runner))
+        model.setPanelVisible(true)
+
+        var committedRoots: [String] = []
+        var finishedOps: [(title: String, ok: Bool, output: String, root: String)] = []
+        model.onCommitted = { committedRoots.append($0) }
+        model.onOperationFinished = { title, ok, output, root in finishedOps.append((title, ok, output, root)) }
+
+        func show(_ branch: String) {
+            model.showRepository(rig.at(branch))
+            XCTAssertTrue(waitUntil { model.currentBranch == branch })
+        }
+
+        // Stage started on `one`, selection moves to `two` while running.
+        show("one")
+        model.stage(path: "src/a.txt")
+        show("two")
+        XCTAssertTrue(waitUntil { (try? self.git(["status", "--porcelain"], in: rig.at("one")))?.hasPrefix("M  src/a.txt") == true })
+        XCTAssertEqual(model.stagedCount, 0)
+
+        // Commit started on `one`, selection moves to `two`: busy state is per-root.
+        show("one")
+        XCTAssertTrue(waitUntil { model.stagedCount == 1 })
+        model.commit(message: "in one")
+        XCTAssertEqual(model.operation, .commit)
+        model.showRepository(rig.at("two"))
+        XCTAssertNil(model.operation)
+        XCTAssertTrue(waitUntil { committedRoots.count == 1 })
+        XCTAssertEqual(committedRoots.first, rig.at("one"))
+        XCTAssertEqual(finishedOps.last?.root, rig.at("one"))
+        XCTAssertEqual(try git(["log", "-1", "--format=%s"], in: rig.at("one")).trimmingCharacters(in: .whitespacesAndNewlines), "in one")
+        XCTAssertEqual(try git(["log", "-1", "--format=%s"], in: rig.at("two")).trimmingCharacters(in: .whitespacesAndNewlines), "first")
+
+        // Failed push reports with its original root even after moving away.
+        show("one")
+        model.push()
+        show("two")
+        XCTAssertTrue(waitUntil { finishedOps.count >= 2 && finishedOps.last?.title == "Push" })
+        XCTAssertEqual(finishedOps.last?.ok, false)
+        XCTAssertEqual(finishedOps.last?.root, rig.at("one"))
+
+        // Explicit-root discard/stage/unstage for `one` while `two` is shown.
+        try write("again\n", to: rig.at("one") + "/src/a.txt")
+        model.discard(path: "src/a.txt", in: rig.at("one"))
+        model.discard(path: "new.txt", in: rig.at("one"))
+        XCTAssertTrue(waitUntil { (try? self.git(["status", "--porcelain"], in: rig.at("one")))?.isEmpty == true })
+        XCTAssertEqual(try String(contentsOfFile: rig.at("one") + "/src/a.txt", encoding: .utf8), "edited\n")
+
+        try write("x\n", to: rig.at("one") + "/more.txt")
+        model.stage(path: "more.txt", in: rig.at("one"))
+        XCTAssertTrue(waitUntil { (try? self.git(["status", "--porcelain"], in: rig.at("one"))) == "A  more.txt\n" })
+        model.unstage(path: "more.txt", in: rig.at("one"))
+        XCTAssertTrue(waitUntil { (try? self.git(["status", "--porcelain"], in: rig.at("one"))) == "?? more.txt\n" })
+
+        // `two` was completely untouched.
+        XCTAssertEqual(try git(["status", "--porcelain"], in: rig.at("two")), twoStatusBefore)
+        XCTAssertEqual(try String(contentsOfFile: rig.at("two") + "/src/a.txt", encoding: .utf8), "edited\n")
+    }
+
+    // MARK: - Merge & Remove path+branch checks
+
+    func testMergeAndRemoveStayInTheRepositoryTheyWereAskedAbout() throws {
+        let asked = try makeWorktreeRig(branches: ["work"], prefix: "asked")
+        let other = try makeWorktreeRig(branches: ["work"], prefix: "other")
+        for rig in [asked, other] {
+            try write("x\n", to: rig.at("work") + "/done.txt")
+            try git(["add", "-A"], in: rig.at("work"))
+            try git(["commit", "-qm", "done"], in: rig.at("work"))
+        }
+
+        let gitModel = GitStatusModel()
+        let worktrees = WorktreeModel()
+        let selection = ChangesSelection(git: gitModel, worktrees: worktrees)
+        worktrees.onRemoved = { path, primary in selection.handleWorktreeRemoved(path: path, primary: primary) }
+        selection.follow(paneID: "pane", directory: other.root)
+        worktrees.refresh(directory: other.root)
+        XCTAssertTrue(waitUntil { worktrees.worktrees.count == 2 && gitModel.repositoryPath == other.root })
+
+        var mergedPaths: [String] = []
+        worktrees.onMergeSucceeded = { _, path in mergedPaths.append(path) }
+        worktrees.merge(path: asked.at("work"), branch: "work", primary: asked.root, target: "main")
+        XCTAssertTrue(waitUntil { mergedPaths.count == 1 })
+        XCTAssertEqual(mergedPaths[0], asked.at("work"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: asked.root + "/done.txt"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: other.root + "/done.txt"))
+
+        // Commit & merge on `asked` leaves `other`'s uncommitted file alone.
+        try write("x\n", to: asked.at("work") + "/late.txt")
+        try write("x\n", to: other.at("work") + "/late.txt")
+        worktrees.commitAndMerge(path: asked.at("work"), branch: "work", message: "late", primary: asked.root, target: "main")
+        XCTAssertTrue(waitUntil { mergedPaths.count == 2 })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: asked.root + "/late.txt"))
+        XCTAssertEqual(try git(["status", "--porcelain"], in: other.at("work")), "?? late.txt\n")
+
+        // Remove on `asked` removes `asked`'s worktree and leaves `other` untouched.
+        var removedPaths: [String] = []
+        worktrees.onRemoved = { path, primary in
+            removedPaths.append(path)
+            selection.handleWorktreeRemoved(path: path, primary: primary)
+        }
+        worktrees.remove(path: asked.at("work"), branch: "work", force: false, primary: asked.root)
+        XCTAssertTrue(waitUntil { removedPaths.count == 1 })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: asked.at("work")))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.at("work")))
+        XCTAssertTrue(waitUntil { !worktrees.busy })
+        XCTAssertEqual(gitModel.repositoryPath, other.root)
+
+        // Path+branch check: worktree switched to another branch is refused.
+        try git(["switch", "-q", "-c", "elsewhere"], in: other.at("work"))
+        worktrees.remove(path: other.at("work"), branch: "work", force: true, primary: other.root)
+        XCTAssertTrue(waitUntil { worktrees.message.contains("no longer checked out") })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.at("work") + "/late.txt"))
+    }
+
+    // MARK: - PR per-root behavior
+
+    nonisolated private final class FakeGHRunner: ProcessRunning, @unchecked Sendable {
+        let lock = NSLock()
+        var logLines: [String] = []
+        var slowFailures = false
+
+        func run(
+            executableURL: URL,
+            arguments: [String],
+            currentDirectoryURL: URL?,
+            environment: [String: String]?
+        ) throws -> ProcessResult {
+            try run(
+                executableURL: executableURL,
+                arguments: arguments,
+                currentDirectoryURL: currentDirectoryURL,
+                environment: environment,
+                timeout: 30
+            )
+        }
+
+        func run(
+            executableURL: URL,
+            arguments: [String],
+            currentDirectoryURL: URL?,
+            environment: [String: String]?,
+            timeout: TimeInterval
+        ) throws -> ProcessResult {
+            if executableURL.lastPathComponent != "gh" {
+                return try ProcessRunner.shared.run(
+                    executableURL: executableURL,
+                    arguments: arguments,
+                    currentDirectoryURL: currentDirectoryURL,
+                    environment: environment,
+                    timeout: timeout
+                )
+            }
+            let cwd = currentDirectoryURL?.resolvingSymlinksInPath().path ?? ""
+            lock.lock()
+            logLines.append("\(cwd)|\(arguments.joined(separator: " "))")
+            let shouldDelay = slowFailures && arguments.first == "run"
+            lock.unlock()
+            if shouldDelay { Thread.sleep(forTimeInterval: 0.25) }
+
+            let cmd = arguments.prefix(2).joined(separator: " ")
+            switch cmd {
+            case "auth status":
+                return ProcessResult(terminationStatus: 0, stdout: "Logged in", stderr: "")
+            case "repo view":
+                return ProcessResult(
+                    terminationStatus: 0,
+                    stdout: #"{"url":"https://github.com/o/r","nameWithOwner":"o/r","defaultBranchRef":{"name":"main"}}"#,
+                    stderr: ""
+                )
+            case "pr view":
+                let json = #"{"number":7,"url":"https://github.com/o/r/pull/7","state":"OPEN","isDraft":false,"title":"Fix","baseRefName":"main","headRefName":"one","reviewDecision":"","statusCheckRollup":[{"__typename":"CheckRun","name":"build","workflowName":"CI","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/o/r/actions/runs/111/job/1","startedAt":"2026-01-01T00:00:00Z"}]}"#
+                return ProcessResult(terminationStatus: 0, stdout: json, stderr: "")
+            case "run view":
+                return ProcessResult(terminationStatus: 0, stdout: "FAIL: broken test\n", stderr: "")
+            case "pr create":
+                return ProcessResult(terminationStatus: 0, stdout: "https://github.com/o/r/pull/8\n", stderr: "")
+            default:
+                return ProcessResult(terminationStatus: 0, stdout: "", stderr: "")
+            }
+        }
+
+        var log: String {
+            lock.lock()
+            defer { lock.unlock() }
+            return logLines.joined(separator: "\n")
+        }
+    }
+
+    func testPullRequestActionsStayInTheWorktreeTheyWereStartedFor() throws {
+        let rig = try makeWorktreeRig(branches: ["one", "two"], prefix: "pr")
+        let origin = try makeTempDir("pr-origin").path
+        try git(["init", "-q", "--bare", "-b", "main"], in: origin)
+        try git(["remote", "add", "origin", origin], in: rig.root)
+        try git(["push", "-q", "origin", "main"], in: rig.root)
+
+        let fake = FakeGHRunner()
+        fake.slowFailures = true
+        let client = GitHubPR.Client(runner: fake, ghPath: { "/fake/gh" })
+        let model = PullRequestModel(client: client)
+
+        let oneAgent = UUID()
+        let twoAgent = UUID()
+        var focused: UUID? = oneAgent
+        var sentTo: UUID?
+        var handed: [(String, String)] = []
+        var created: [(String, String)] = []
+        var refreshCount = 0
+
+        model.environment = PullRequestModel.Environment(
+            agentPanes: {
+                [
+                    ChangesComments.AgentPane(id: twoAgent, label: "two", directory: rig.at("two"), runsAgent: true, worktree: rig.at("two")),
+                    ChangesComments.AgentPane(id: oneAgent, label: "one", directory: rig.at("one"), runsAgent: true, worktree: rig.at("one"))
+                ]
+            },
+            focusedPane: { focused },
+            sendToAgent: { id, _ in sentTo = id; return true },
+            copyToClipboard: { _ in },
+            openURL: { _ in }
+        )
+        model.onRefreshed = { refreshCount += 1 }
+        model.onHandedOff = { note, root in handed.append((note, root)) }
+        model.onCreated = { url, root in created.append((url, root)) }
+
+        model.setPanelVisible(true)
+        model.setRepository(root: rig.at("one"), branch: "one")
+        XCTAssertTrue(waitUntil { refreshCount >= 1 && model.state == .pullRequest })
+
+        // Start sendFailures on `one`, then switch to `two` and focus `two`'s agent.
+        model.sendFailuresToAgent()
+        model.setRepository(root: rig.at("two"), branch: "two")
+        focused = twoAgent
+        XCTAssertNil(model.operation)
+        XCTAssertTrue(waitUntil { handed.count == 1 })
+        XCTAssertEqual(sentTo, oneAgent)
+        XCTAssertEqual(handed[0].1, rig.at("one"))
+
+        // Returning to `one` shows its cached PR immediately.
+        XCTAssertTrue(waitUntil { model.state == .pullRequest })
+        XCTAssertEqual(model.known[rig.at("one")]?.number, 7)
+        model.setRepository(root: rig.at("one"), branch: "one")
+        XCTAssertEqual(model.state, .pullRequest)
+        XCTAssertEqual(model.pr?.number, 7)
+
+        // Open PR confirmed for `one` while `two` is shown.
+        model.setRepository(root: rig.at("two"), branch: "two")
+        model.create(title: "Title", body: "Body", draft: false, root: rig.at("one"), base: "main")
+        XCTAssertTrue(waitUntil(timeout: 15) { created.count == 1 })
+        XCTAssertEqual(created[0].1, rig.at("one"))
+        XCTAssertTrue(fake.log.contains("\(rig.at("one"))|pr create --head one"))
+        XCTAssertTrue(try git(["branch", "--list", "one"], in: origin).contains("one"))
+        XCTAssertTrue(try git(["branch", "--list", "two"], in: origin).isEmpty)
+    }
+
+    // MARK: - Nested worktree agents
+
+    func testAgentsInANestedWorktreeBelongToIt() {
+        let nested = "/repo/.claude/worktrees/x"
+        let id = UUID()
+        let panes = [
+            ChangesComments.AgentPane(
+                id: id,
+                label: "Opus",
+                directory: nested + "/src",
+                runsAgent: true,
+                worktree: nested
+            )
+        ]
+
+        // Review comments & PR handoff exclude the nested agent from the main checkout.
+        XCTAssertTrue(ChangesComments.candidates(panes, repositoryPath: "/repo").isEmpty)
+        XCTAssertEqual(ChangesComments.candidates(panes, repositoryPath: nested).map(\.id), [id])
+        XCTAssertNil(GitHubPR.pickAgentPane(panes, root: "/repo", focused: id))
+        XCTAssertEqual(GitHubPR.pickAgentPane(panes, root: nested, focused: nil)?.id, id)
+
+        // Worktree row mapping / go-to-pane also exclude it from the main checkout.
+        XCTAssertFalse(WorktreeFlowController.paneBelongsToWorktree(
+            cwd: nested + "/src", paneLinkedWorktree: nested, targetWorktree: "/repo"
+        ))
+        XCTAssertTrue(WorktreeFlowController.paneBelongsToWorktree(
+            cwd: nested + "/src", paneLinkedWorktree: nested, targetWorktree: nested
+        ))
+    }
+
+    // MARK: - Changes pane retarget
+
+    func testChangesPaneMovesToAnotherWorktreeUnlessBlocked() throws {
+        let rig = try makeWorktreeRig(branches: ["one", "two"], prefix: "retarget")
+        try write("one\n", to: rig.at("one") + "/src/a.txt")
+        try write("two\n", to: rig.at("two") + "/src/a.txt")
+        try write("two\n", to: rig.at("two") + "/b.txt")
+
+        let vc = UncommittedChangesViewController(repositoryPath: rig.at("one"))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = vc
+        _ = vc.view
+        XCTAssertTrue(waitUntil { vc._displayedSectionCount == 1 })
+
+        // Unsent review comment blocks retarget.
+        let comment = ChangesComments.Comment(
+            id: UUID(), path: "src/a.txt", text: "hm", lines: [], location: nil, anchor: .pending
+        )
+        vc._setTestComments([comment])
+        XCTAssertFalse(vc.retarget(toRepositoryPath: rig.at("two")))
+        XCTAssertEqual(Verify.cleanPath(vc.repositoryPath), rig.at("one"))
+        XCTAssertEqual(vc._displayedSectionCount, 1)
+        vc._setTestComments([])
+
+        // Open comment editor blocks retarget.
+        vc._setTestCommentEditorOpen(true)
+        XCTAssertFalse(vc.retarget(toRepositoryPath: rig.at("two")))
+        XCTAssertEqual(Verify.cleanPath(vc.repositoryPath), rig.at("one"))
+        vc._setTestCommentEditorOpen(false)
+
+        // Rewind in progress blocks retarget.
+        vc._setTestRewinding(true)
+        XCTAssertFalse(vc.retarget(toRepositoryPath: rig.at("two")))
+        XCTAssertEqual(Verify.cleanPath(vc.repositoryPath), rig.at("one"))
+        vc._setTestRewinding(false)
+
+        // Once clear, retarget clears the old worktree immediately and loads the new one.
+        XCTAssertTrue(vc.retarget(toRepositoryPath: rig.at("two")))
+        XCTAssertEqual(Verify.cleanPath(vc.repositoryPath), rig.at("two"))
+        XCTAssertEqual(vc._displayedSectionCount, 0)
+        XCTAssertTrue(waitUntil { vc._displayedSectionCount == 2 })
+    }
+
+    // MARK: - Review round 1 regression tests
+
+    func testSlowPushDoesNotBlockStagingInAnotherWorktree() throws {
+        let rig = try makeWorktreeRig(branches: ["one", "two"], prefix: "concurrent")
+        try write("two\n", to: rig.at("two") + "/src/a.txt")
+
+        let pushGate = DispatchSemaphore(value: 0)
+        let pushStarted = DispatchSemaphore(value: 0)
+        let runner = SlowLookupRunner { args in
+            if args.contains("push") {
+                pushStarted.signal()
+                _ = pushGate.wait(timeout: .now() + 5)
+            }
+            return 0
+        }
+        defer { pushGate.signal() }
+
+        let model = GitStatusModel(gitService: GitService(runner: runner))
+        model.showRepository(rig.at("one"))
+        XCTAssertTrue(waitUntil { model.currentBranch == "one" })
+        model.push()
+        XCTAssertEqual(pushStarted.wait(timeout: .now() + 5), .success)
+
+        // While push is blocked in `one`, staging in `two` finishes immediately.
+        model.stage(path: "src/a.txt", in: rig.at("two"))
+        XCTAssertTrue(waitUntil(timeout: 3) {
+            (try? self.git(["status", "--porcelain"], in: rig.at("two")))?.hasPrefix("M  src/a.txt") == true
+        })
+    }
+
+    func testDiscardChecksCurrentKindBeforeActing() throws {
+        let rig = try makeWorktreeRig(branches: ["one"], prefix: "discard-kind")
+        let root = rig.at("one")
+        try write("fresh\n", to: root + "/fresh.txt")
+
+        let model = GitStatusModel()
+        model.showRepository(root)
+        XCTAssertTrue(waitUntil { model.files.contains(where: { $0.path == "fresh.txt" }) })
+
+        let item = try XCTUnwrap(model.files.first(where: { $0.path == "fresh.txt" }))
+        let openedKind = GitStatusModel.discardKind(for: item)
+        XCTAssertEqual(openedKind, .untrackedFile)
+
+        // Before the user confirms, the file is staged (becomes .added instead of .untrackedFile).
+        try git(["add", "fresh.txt"], in: root)
+
+        var outcome: (Bool, String?)?
+        model.discard(path: "fresh.txt", expectedKind: openedKind, in: root) { ok, err in
+            outcome = (ok, err)
+        }
+        XCTAssertTrue(waitUntil { outcome != nil })
+        XCTAssertEqual(outcome?.0, false)
+        XCTAssertTrue(outcome?.1?.contains("changed") == true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/fresh.txt"))
+
+        // With the current kind (.added), discard proceeds and removes it.
+        outcome = nil
+        model.discard(path: "fresh.txt", expectedKind: .added, in: root) { ok, err in
+            outcome = (ok, err)
+        }
+        XCTAssertTrue(waitUntil { outcome != nil })
+        XCTAssertEqual(outcome?.0, true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root + "/fresh.txt"))
+    }
+
+    func testWorktreeRefreshDoesNotMarkModelBusy() throws {
+        let rig = try makeWorktreeRig(branches: ["one"], prefix: "refresh-busy")
+        let runner = SlowLookupRunner { args in
+            args.contains("worktree") ? 0.2 : 0
+        }
+        let model = WorktreeModel(gitService: GitService(runner: runner))
+        model.refresh(directory: rig.root)
+        XCTAssertFalse(model.busy)
+        XCTAssertTrue(waitUntil { model.worktrees.count == 2 })
+        XCTAssertFalse(model.busy)
+    }
+
+    private final class FakeOpenHost: WorktreeFlowHost {
+        var worktreeTabs: [TabModel]
+        var focusedPaneIDs: [UUID] = []
+        var createdTabs: [String?] = []
+        init(tabs: [TabModel]) { self.worktreeTabs = tabs }
+        func worktreeFocusPane(id: UUID) { focusedPaneIDs.append(id) }
+        func worktreeCreateTab(workingDirectory: String?, command: [String]?) -> Bool {
+            createdTabs.append(workingDirectory)
+            return true
+        }
+    }
+
+    func testOpenWorktreeSkipsChangesAndWorkerPanesAndFocusesTerminalPane() throws {
+        let rig = try makeWorktreeRig(branches: ["one"], prefix: "open-wt")
+        let wtPath = rig.at("one")
+
+        let changesPane = PaneModel()
+        changesPane.paneType = .uncommittedChanges
+        changesPane.currentDirectory = wtPath
+
+        let workerPane = PaneModel()
+        workerPane.paneType = .terminal
+        workerPane.currentDirectory = wtPath
+        workerPane.taskTag = PaneTaskTag(title: "t97q2.1", role: "impl", status: "working", tone: .active)
+
+        let tabOnlyNonMatching = TabModel()
+        tabOnlyNonMatching.panes = [changesPane, workerPane]
+
+        let host1 = FakeOpenHost(tabs: [tabOnlyNonMatching])
+        let flow1 = WorktreeFlowController(host: host1)
+        flow1.openWorktree(path: wtPath)
+        XCTAssertTrue(host1.focusedPaneIDs.isEmpty)
+        XCTAssertEqual(host1.createdTabs, [wtPath])
+
+        let userTerminal = PaneModel()
+        userTerminal.paneType = .terminal
+        userTerminal.currentDirectory = wtPath
+        let tabWithUser = TabModel()
+        tabWithUser.panes = [changesPane, userTerminal]
+
+        let host2 = FakeOpenHost(tabs: [tabOnlyNonMatching, tabWithUser])
+        let flow2 = WorktreeFlowController(host: host2)
+        flow2.openWorktree(path: wtPath)
+        XCTAssertEqual(host2.focusedPaneIDs, [userTerminal.id])
+        XCTAssertTrue(host2.createdTabs.isEmpty)
+    }
+}

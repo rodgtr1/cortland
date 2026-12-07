@@ -330,7 +330,7 @@ show_on_agent_done = "split"
 
 [verify]
 # Checks Cortland runs after an agent's turn that changed files, shown at the
-# top of the changes pane, in the Git panel and on the agent's row in the
+# top of the changes pane, in the Changes panel and on the agent's row in the
 # Agents panel: each command runs through `sh -c` in the repository (or
 # worktree) root, one after another. Entries are a shell string, named after
 # its first word, or a table naming it:
@@ -349,7 +349,7 @@ auto_send = false
 max_auto_rounds = 2
 
 [commit_message]
-# The Generate button in the Git panel.
+# The Generate button in the Changes panel.
 # provider: "auto" (Ollama first if it has a model, then Claude and Codex CLIs)
 #   | "ollama" | "claude" | "codex" | "off". Unrecognized values fall back to
 #   "auto". Every choice except Ollama sends the diff (up to 10,000 characters)
@@ -895,7 +895,7 @@ nonisolated public struct ChangesConfig: Codable, Sendable {
 
 // MARK: - Commit Message Configuration
 
-/// Provider selection for AI-drafted commit messages in the Git panel.
+/// Provider selection for AI-drafted commit messages in the Changes panel.
 /// Unrecognized values (including providers not supported on macOS) fall back
 /// to `.auto` while preserving the raw string in `CommitMessageConfig`.
 nonisolated public enum CommitMessageProvider: String, CaseIterable, Equatable, Sendable {

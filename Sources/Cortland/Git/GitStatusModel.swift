@@ -43,13 +43,15 @@ nonisolated enum GitFileStatus: String, CaseIterable, Sendable {
     }
 }
 
-nonisolated struct GitFileItem: Sendable {
+nonisolated struct GitFileItem: Sendable, Equatable {
     let path: String
     let filename: String
+    let directory: String
     let stagedStatus: GitFileStatus
     let unstagedStatus: GitFileStatus
     let isStaged: Bool
     let isConflicted: Bool
+    let isUntracked: Bool
     let isDirectory: Bool
     /// The source path of a rename or copy; nil for every other entry.
     let originalPath: String?
@@ -57,13 +59,21 @@ nonisolated struct GitFileItem: Sendable {
     init(path: String, stagedChar: Character, unstagedChar: Character, originalPath: String? = nil) {
         self.path = path
         self.originalPath = originalPath
-        self.filename = URL(fileURLWithPath: path).lastPathComponent
+        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+        if let slash = trimmed.lastIndex(of: "/") {
+            self.directory = String(trimmed[..<slash])
+            self.filename = String(trimmed[trimmed.index(after: slash)...])
+        } else {
+            self.directory = ""
+            self.filename = trimmed
+        }
         self.stagedStatus = GitFileStatus(rawValue: String(stagedChar)) ?? .unmodified
         self.unstagedStatus = GitFileStatus(rawValue: String(unstagedChar)) ?? .unmodified
         self.isConflicted = GitStatusEntry(path: path, stagedStatus: stagedChar, unstagedStatus: unstagedChar).isConflicted
         // A conflicted file isn't "staged" in any useful sense; the action
         // that makes sense for it is Stage, which marks it resolved.
         self.isStaged = !isConflicted && stagedChar != " " && stagedChar != "?"
+        self.isUntracked = stagedChar == "?" && unstagedChar == "?"
         // git porcelain reports an untracked *directory* with a trailing slash
         // (e.g. "build/"). Discarding such an entry removes the whole subtree, so
         // the UI must warn accordingly rather than treating it as a single file.
@@ -81,39 +91,56 @@ nonisolated struct GitFileItem: Sendable {
     }
 }
 
-/// One committed file changed vs the default branch, for the git panel's
-/// read-only "Changes vs <default>" review section. Unlike GitFileItem it
+/// One committed file changed vs the default branch, for the Changes panel's
+/// read-only "Committed vs <default>" review section. Unlike GitFileItem it
 /// carries a single status (from `git diff --name-status`), no staged/unstaged
-/// split — these rows are never staged from the panel.
-nonisolated struct GitBranchDiffItem: Sendable {
+/// split: these rows are never staged from the panel.
+nonisolated struct GitBranchDiffItem: Sendable, Equatable {
     let path: String
     let filename: String
+    let directory: String
     let status: GitFileStatus
 
     init(path: String, status: Character) {
         self.path = path
-        self.filename = URL(fileURLWithPath: path).lastPathComponent
+        if let slash = path.lastIndex(of: "/") {
+            self.directory = String(path[..<slash])
+            self.filename = String(path[path.index(after: slash)...])
+        } else {
+            self.directory = ""
+            self.filename = path
+        }
         self.status = GitFileStatus(rawValue: String(status)) ?? .modified
     }
 }
 
 class GitStatusModel {
-    /// Fired on the main actor after a batch of state changes settles (a status
-    /// refresh, a repository switch, or a commit clearing the message). The git
-    /// panel reads the properties below and repaints. A plain callback rather
-    /// than Combine `@Published`, matching the app's dominant model→view idiom
-    /// (`RepositoryWatcher.onChange`, `ConfigWatcher.onChange`). Set before use.
+    enum Operation: String, Equatable {
+        case commit, pull, push, fetch, generate
+    }
+
+    /// Fired on the main actor after a batch of state changes settles.
     var onChange: (() -> Void)?
+    /// Fired when `operation` changes for the currently shown repository.
+    var onOperationChange: (() -> Void)?
+    /// Fired when a user operation (or failed stage/unstage/discard) finishes:
+    /// `(title, success, output, root)`.
+    var onOperationFinished: ((String, Bool, String, String) -> Void)?
+    /// Fired when a commit succeeds in `root`, so the panel clears that worktree's draft.
+    var onCommitted: ((String) -> Void)?
+    /// Fired when commit message generation finishes: `(message, error, root)`.
+    var onCommitMessageGenerated: ((String, String?, String) -> Void)?
 
     var files: [GitFileItem] = []
     /// Files committed on this branch vs the default branch (three-dot diff),
-    /// shown in the panel's read-only "Changes vs <default>" section. Empty when
-    /// HEAD is the default branch or detection failed.
+    /// shown in the panel's read-only "Committed vs <default>" section. Empty
+    /// when HEAD is the default branch or detection failed.
     var branchDiffFiles: [GitBranchDiffItem] = []
     /// The default branch these committed changes are compared against (e.g.
-    /// "main"), or empty when the section is hidden (HEAD is the default branch).
+    /// "main"), or empty when the section is hidden.
     var branchDiffBaseBranch: String = ""
     var currentBranch: String = ""
+    var upstream: String = ""
     var aheadCount: Int = 0
     var behindCount: Int = 0
     var isClean: Bool = true
@@ -121,43 +148,45 @@ class GitStatusModel {
     var isLoading: Bool = false
     var error: String?
 
+    private var _directory: String = ""
     private var _repositoryPath: String = ""
+    private var rootCache: [String: String] = [:]
+    private var resolveGeneration: Int = 0
+
     // Fallback poll for changes FSEvents can't see (e.g. edits over NFS).
     private let fallbackRefreshInterval: TimeInterval = 30.0
     // How long to keep ignoring watcher events after an app-owned git mutation
-    // finishes, so the mutation's own FSEvents (delivered up to the stream's
-    // latency late) don't trigger a redundant refresh on top of the explicit one.
+    // finishes, so the mutation's own FSEvents don't trigger a redundant refresh.
     private let watcherSettleDelay: TimeInterval = 0.6
     // Set on the main actor; torn down in the nonisolated deinit at end-of-life.
     nonisolated(unsafe) private var refreshTimer: Timer?
-    // The app's shared FSEvents change detector — see RepositoryWatcher.
-    // The minimum interval caps sustained writes at one refresh a second.
     private let watcher = RepositoryWatcher(minimumInterval: 1.0)
     private let gitService: GitService
+    /// Serializes git index mutations per repository root so concurrent clicks
+    /// in one worktree never race on `.git/index.lock`, while operations in
+    /// other worktrees (and slow network ops like pull/push/fetch) run freely.
+    private var rootMutationQueues: [String: DispatchQueue] = [:]
+
+    private func mutationQueue(for root: String) -> DispatchQueue {
+        if let existing = rootMutationQueues[root] { return existing }
+        let queue = DispatchQueue(label: "com.cortland.git.mutations.\(root)", qos: .userInitiated)
+        rootMutationQueues[root] = queue
+        return queue
+    }
     private var refreshGeneration: Int = 0
-    // Coalesce overlapping refreshes: while a background git query is running, a
-    // new request just sets `refreshAgainWhenDone` instead of spawning another
-    // set of `git status`/`rev-list` processes whose results the generation guard
-    // would only throw away. The trailing request runs once the current finishes.
     private var refreshInFlight = false
     private var refreshAgainWhenDone = false
-    // Number of in-flight git mutations the app itself started. While > 0 (and
-    // for a short settle window after), watcher-driven refreshes are suppressed:
-    // those operations refresh explicitly when they finish, so reacting to their
-    // `.git` writes is redundant work that lands on the main thread mid-typing.
-    private var pendingMutationCount: Int = 0
+    /// Long-running operation in progress, keyed by repository root.
+    private var operations: [String: Operation] = [:]
+    /// In-flight app-owned mutations, keyed by repository root.
+    private var pendingMutations: [String: Int] = [:]
     private var watcherSuppressed: Bool = false
     private var unsuppressWork: DispatchWorkItem?
-    // Whether the git panel is on screen. While it is not, watcher and
-    // fallback-timer ticks only mark the model stale (the panel is its only
-    // reader), and showing the panel again refreshes once.
     private var isPanelVisible = true
     private(set) var isStale = false
 
     init(gitService: GitService = GitService()) {
         self.gitService = gitService
-        // App-owned mutations (stage/commit/checkout/…) refresh themselves when
-        // they complete; ignore the `.git` churn they generate in the meantime.
         watcher.onChange = { [weak self] in
             guard let self, !self.watcherSuppressed else { return }
             self.backgroundRefresh()
@@ -177,72 +206,156 @@ class GitStatusModel {
     /// Called by the panel whenever it may have been shown or hidden.
     func setPanelVisible(_ visible: Bool) {
         isPanelVisible = visible
-        guard visible, isStale else { return }
-        refreshStatus()
+        guard visible else { return }
+        if isStale {
+            refreshStatus()
+        } else if _repositoryPath.isEmpty && !_directory.isEmpty {
+            resolveDirectory(_directory, bypassCache: true)
+        }
     }
 
-    var repositoryPath: String {
-        return _repositoryPath
+    var repositoryPath: String { _repositoryPath }
+
+    var operation: Operation? { operations[_repositoryPath] }
+
+    var stagedCount: Int {
+        files.reduce(0) { $0 + ($1.isStaged ? 1 : 0) }
     }
 
     var hasStagedChanges: Bool {
         files.contains { $0.isStaged }
     }
 
-    /// Notify the observing panel that the published state above changed. Called
-    /// on the main actor at the end of each batch update.
     private func notifyChanged() {
         onChange?()
     }
 
-    // Tear down the fallback timer directly: it's nonisolated(unsafe) so this
-    // nonisolated deinit can reach it without hopping to the main actor (which a
-    // deinit can't await). The FSEvents stream is owned by `watcher`, whose own
-    // deinit stops it when this model releases its last reference.
+    private func setOperation(_ op: Operation?, for root: String) {
+        guard operations[root] != op else { return }
+        if let op {
+            operations[root] = op
+        } else {
+            operations.removeValue(forKey: root)
+        }
+        if root == _repositoryPath {
+            onOperationChange?()
+        }
+    }
+
     deinit {
         refreshTimer?.invalidate()
     }
 
+    // MARK: - Following the selected worktree
+
+    /// Follows the repository containing `directory` (the focused pane's
+    /// working directory). Resolves off the main thread with a generation guard
+    /// so a late lookup never overrides a click (`showRepository`).
+    func setDirectory(_ directory: String) {
+        guard !directory.isEmpty, directory != _directory else { return }
+        _directory = directory
+        resolveDirectory(directory, bypassCache: false)
+    }
+
+    /// Shows the checkout whose top folder is `root` (a worktree's path, as git
+    /// lists it) immediately: nothing is left showing, or acting on, the last
+    /// checkout while a lookup runs, and any in-flight lookup is dropped.
+    func showRepository(_ root: String) {
+        guard !root.isEmpty else { return }
+        let clean = Verify.cleanPath(root)
+        _directory = clean
+        rootCache[clean] = clean
+        resolveGeneration += 1
+        rootResolved(clean)
+    }
+
+    /// Called when the focused pane returns to its shell prompt (OSC 133).
+    /// Re-resolves without cache so `git init` or `cd` updates the panel.
+    func onPromptReturned(directory: String = "") {
+        let target = directory.isEmpty ? _directory : directory
+        if !target.isEmpty && target != _directory {
+            _directory = target
+        }
+        guard !_directory.isEmpty else { return }
+        resolveDirectory(_directory, bypassCache: true)
+    }
+
+    /// Synchronous convenience used by existing tests and callers that already
+    /// have a directory path and expect immediate root resolution.
     func setRepositoryPath(_ path: String) {
-        // Every OSC7 cwd report re-asserts the path — i.e. once per command any
-        // agent runs — so this runs on the main thread constantly. The memoized
-        // lookup keeps a burst of reports from forking a `git rev-parse` each.
+        _directory = path
+        resolveGeneration += 1
         guard let repositoryRoot = WorkspaceResolver.cachedGitRoot(from: path) else {
-            stopAutoRefresh()
-            refreshGeneration += 1
-            _repositoryPath = ""
-            currentBranch = ""
-            aheadCount = 0
-            behindCount = 0
-            files = []
-            branchDiffFiles = []
-            branchDiffBaseBranch = ""
-            isClean = true
-            isLoading = false
-            error = nil
-            notifyChanged()
+            rootResolved("")
             return
         }
+        let clean = Verify.cleanPath(repositoryRoot)
+        rootCache[path] = clean
+        rootResolved(clean)
+    }
 
-        // Same repository as before: the cwd only moved within it (the common
-        // case, since a cd inside the repo re-reports the path). Forcing a
-        // refresh and restarting the watcher here would rerun the whole status
-        // chain on every command; the watcher and fallback poll already cover it.
-        guard repositoryRoot != _repositoryPath else { return }
-
-        _repositoryPath = repositoryRoot
-        refreshStatus(force: true)
-        startAutoRefresh()
-        // In a linked worktree, HEAD/index live in the main repo's
-        // .git/worktrees/<name> dir, not under the checkout root — watch both so
-        // an agent's stages/commits fire the watcher, not just the fallback poll.
-        var watchPaths = [repositoryRoot]
-        let linkedGitDir = Self.linkedWorktreeGitDir(forRoot: repositoryRoot)
-        if let linkedGitDir {
-            watchPaths.append(linkedGitDir)
+    private func resolveDirectory(_ directory: String, bypassCache: Bool) {
+        guard !directory.isEmpty else { return }
+        if !bypassCache, let cached = rootCache[directory] {
+            resolveGeneration += 1
+            rootResolved(cached)
+            return
         }
-        let status = GitWatchFilter.statusFilter(root: repositoryRoot, linkedGitDir: linkedGitDir)
-        watcher.start(paths: watchPaths, filter: status.filter, onFire: status.onFire)
+        resolveGeneration += 1
+        let generation = resolveGeneration
+        let service = gitService
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let root = service.repositoryRoot(from: directory).map(Verify.cleanPath) ?? ""
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if !root.isEmpty {
+                        self.rootCache[directory] = root
+                    } else {
+                        self.rootCache.removeValue(forKey: directory)
+                    }
+                    if generation == self.resolveGeneration {
+                        self.rootResolved(root)
+                    }
+                }
+            }
+        }
+    }
+
+    private func rootResolved(_ root: String) {
+        guard root != _repositoryPath else { return }
+        _repositoryPath = root
+        refreshGeneration += 1
+        currentBranch = ""
+        upstream = ""
+        aheadCount = 0
+        behindCount = 0
+        files = []
+        branchDiffFiles = []
+        branchDiffBaseBranch = ""
+        isClean = true
+        error = nil
+        isStale = false
+        stopAutoRefresh()
+        unsuppressWork?.cancel()
+        unsuppressWork = nil
+        watcherSuppressed = (pendingMutations[root] ?? 0) > 0
+
+        if !root.isEmpty {
+            startAutoRefresh()
+            var watchPaths = [root]
+            let linkedGitDir = Self.linkedWorktreeGitDir(forRoot: root)
+            if let linkedGitDir {
+                watchPaths.append(linkedGitDir)
+            }
+            let status = GitWatchFilter.statusFilter(root: root, linkedGitDir: linkedGitDir)
+            watcher.start(paths: watchPaths, filter: status.filter, onFire: status.onFire)
+            refreshStatus(force: true)
+        } else {
+            isLoading = false
+        }
+        notifyChanged()
+        onOperationChange?()
     }
 
     /// The repository's git directory: `<root>/.git` when that is a directory,
@@ -258,8 +371,7 @@ class GitStatusModel {
 
     /// For a linked worktree whose root `.git` is a *file*, the resolved git
     /// directory it points at (`<mainrepo>/.git/worktrees/<name>`); nil for a
-    /// normal repo whose `.git` is a directory. A relative pointer is resolved
-    /// against the worktree root.
+    /// normal repo whose `.git` is a directory.
     nonisolated static func linkedWorktreeGitDir(forRoot root: String) -> String? {
         let dotGit = URL(fileURLWithPath: root).appendingPathComponent(".git")
         var isDirectory: ObjCBool = false
@@ -274,13 +386,15 @@ class GitStatusModel {
     }
 
     func refreshStatus(force: Bool = false) {
-        guard !_repositoryPath.isEmpty else { return }
+        if _repositoryPath.isEmpty {
+            if !_directory.isEmpty {
+                resolveDirectory(_directory, bypassCache: true)
+            }
+            return
+        }
         guard force || !isLoading else { return }
-        // A refresh is running or about to, so nothing is left behind.
         isStale = false
 
-        // A query is already running — fold this request into a single trailing
-        // refresh instead of launching a second, redundant set of git processes.
         if refreshInFlight {
             refreshAgainWhenDone = true
             return
@@ -299,13 +413,13 @@ class GitStatusModel {
             let branch = self.getCurrentBranch(repositoryRoot: repositoryPath)
             let statusItems = self.getGitStatus(repositoryRoot: repositoryPath)
             let counts = self.getAheadBehindCounts(repositoryRoot: repositoryPath)
+            let upstreamName = self.getUpstream(repositoryRoot: repositoryPath)
             let branchDiff = self.getBranchDiff(repositoryRoot: repositoryPath, currentBranch: branch)
 
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self.refreshInFlight = false
                     defer {
-                        // Service a request that arrived while this one was running.
                         if self.refreshAgainWhenDone {
                             self.refreshAgainWhenDone = false
                             self.refreshStatus(force: true)
@@ -316,12 +430,11 @@ class GitStatusModel {
                           self._repositoryPath == repositoryPath else { return }
 
                     self.currentBranch = branch
+                    self.upstream = upstreamName
                     self.aheadCount = counts.ahead
                     self.behindCount = counts.behind
                     self.branchDiffBaseBranch = branchDiff.baseBranch
                     self.branchDiffFiles = branchDiff.files
-                    // nil means the status query failed — keep the prior file
-                    // list rather than clearing to a false "clean" state.
                     if let statusItems {
                         self.files = statusItems
                         self.isClean = statusItems.isEmpty
@@ -346,10 +459,6 @@ class GitStatusModel {
         watcher.stop()
     }
 
-    // These run on the background queue from refreshStatus. They touch only the
-    // Sendable `gitService` (an immutable let) and their arguments, so they're
-    // nonisolated; results are folded back into the observable state on the
-    // main actor by the caller.
     private nonisolated func getCurrentBranch(repositoryRoot: String) -> String {
         do {
             return try gitService.currentBranch(repositoryRoot: repositoryRoot)
@@ -358,19 +467,23 @@ class GitStatusModel {
         }
     }
 
+    private nonisolated func getUpstream(repositoryRoot: String) -> String {
+        guard let r = try? gitService.run(
+            repositoryRoot: repositoryRoot,
+            arguments: ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+            allowOptionalLocks: false
+        ), r.succeeded else { return "" }
+        return r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private nonisolated func getAheadBehindCounts(repositoryRoot: String) -> (ahead: Int, behind: Int) {
         ((try? gitService.aheadBehindCounts(repositoryRoot: repositoryRoot)) ?? nil) ?? (ahead: 0, behind: 0)
     }
 
-    /// Committed changes vs the default branch, for the panel's review section.
-    /// Empty (and no base branch) when HEAD *is* the default branch, when the
-    /// default can't be resolved, or when there are no such changes — those are
-    /// all the "hide the section entirely" case.
     private nonisolated func getBranchDiff(
         repositoryRoot: String,
         currentBranch: String
     ) -> (baseBranch: String, files: [GitBranchDiffItem]) {
-        // `try?` flattens the throwing Optional result to a single Optional.
         guard let baseBranch = try? gitService.defaultBranch(repositoryRoot: repositoryRoot),
               baseBranch != currentBranch else {
             return ("", [])
@@ -420,33 +533,55 @@ class GitStatusModel {
         return nil
     }
 
-    // MARK: - Git Operations
+    /// Normalizes carriage-return progress rewrites in git's output.
+    nonisolated static func displayOutput(_ output: String) -> String {
+        output
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { rawLine -> String in
+                var line = String(rawLine)
+                if line.hasSuffix("\r") { line.removeLast() }
+                if let cr = line.lastIndex(of: "\r") {
+                    return String(line[line.index(after: cr)...])
+                }
+                return line
+            }
+            .joined(separator: "\n")
+    }
 
-    func stageFile(_ file: GitFileItem) {
-        // `--` so a path beginning with "-" can't be parsed as a flag.
-        executeGitCommand(["add", "--", file.path]) { [weak self] success in
+    // MARK: - Git Operations (all per-root safe)
+
+    func stageFile(_ file: GitFileItem, in root: String? = nil) {
+        stage(path: file.path, in: root)
+    }
+
+    func stage(path: String, in explicitRoot: String? = nil) {
+        let root = resolvedRoot(explicitRoot)
+        guard !root.isEmpty else { return }
+        executeGitCommand(["add", "--", path], in: root, title: "Stage") { [weak self] success in
+            guard let self, root == self._repositoryPath else { return }
             if success {
-                self?.applyOptimisticStaging(to: file.path, staged: true)
-                self?.refreshStatus(force: true)
+                self.applyOptimisticStaging(to: path, staged: true)
+                self.refreshStatus(force: true)
             }
         }
     }
 
-    func unstageFile(_ file: GitFileItem) {
-        executeGitCommand(["reset", "HEAD", "--", file.path]) { [weak self] success in
+    func unstageFile(_ file: GitFileItem, in root: String? = nil) {
+        unstage(path: file.path, in: root)
+    }
+
+    func unstage(path: String, in explicitRoot: String? = nil) {
+        let root = resolvedRoot(explicitRoot)
+        guard !root.isEmpty else { return }
+        executeGitCommand(["reset", "HEAD", "--", path], in: root, title: "Unstage") { [weak self] success in
+            guard let self, root == self._repositoryPath else { return }
             if success {
-                self?.applyOptimisticStaging(to: file.path, staged: false)
-                self?.refreshStatus(force: true)
+                self.applyOptimisticStaging(to: path, staged: false)
+                self.refreshStatus(force: true)
             }
         }
     }
 
-    /// Flips one row's staged/unstaged status the moment its `git add`/`git reset`
-    /// returns, so the row's button reflects the new state immediately. The
-    /// confirming refresh runs several git processes and may queue behind an
-    /// in-flight one, which left the button stale for a second or more under load.
-    /// It remains the source of truth: when it lands it overwrites this guess,
-    /// including whatever subtlety (renames, partial adds) the guess got wrong.
     private func applyOptimisticStaging(to path: String, staged: Bool) {
         guard let index = files.firstIndex(where: { $0.path == path }) else { return }
         guard let chars = Self.optimisticStatusChars(for: files[index], staged: staged) else { return }
@@ -458,10 +593,6 @@ class GitStatusModel {
         notifyChanged()
     }
 
-    /// The porcelain status chars `file` takes on after a successful stage
-    /// (`staged: true`) or unstage. Nil when the transition isn't worth guessing —
-    /// a conflicted entry, whose two-char states staging resolves in ways only
-    /// `git status` can report.
     nonisolated static func optimisticStatusChars(
         for file: GitFileItem,
         staged: Bool
@@ -469,9 +600,6 @@ class GitStatusModel {
         guard !file.isConflicted else { return nil }
 
         if staged {
-            // `git add` folds the worktree change into the index: untracked ("??")
-            // becomes an add, a modify or delete keeps its letter in the staged
-            // slot, and an already-clean worktree leaves the index as it was.
             let stagedChar: Character
             switch file.unstagedStatus {
             case .untracked: stagedChar = "A"
@@ -481,9 +609,6 @@ class GitStatusModel {
             return (stagedChar, " ")
         }
 
-        // `git reset HEAD` moves the index change back to the worktree. A staged
-        // add returns to untracked, which porcelain reports in *both* slots
-        // ("??"); anything else drops to its unstaged equivalent.
         if file.stagedStatus == .added {
             return ("?", "?")
         }
@@ -499,148 +624,306 @@ class GitStatusModel {
         status.rawValue.first ?? " "
     }
 
-    func stageAllFiles() {
-        executeGitCommand(["add", "."]) { [weak self] success in
-            if success {
-                self?.refreshStatus(force: true)
-            }
+    func stageAllFiles(in explicitRoot: String? = nil) {
+        let root = resolvedRoot(explicitRoot)
+        guard !root.isEmpty else { return }
+        executeGitCommand(["add", "."], in: root, title: "Stage") { [weak self] success in
+            guard let self, success, root == self._repositoryPath else { return }
+            self.refreshStatus(force: true)
         }
     }
 
-    func unstageAllFiles() {
-        executeGitCommand(["reset", "HEAD"]) { [weak self] success in
-            if success {
-                self?.refreshStatus(force: true)
-            }
+    func unstageAllFiles(in explicitRoot: String? = nil) {
+        let root = resolvedRoot(explicitRoot)
+        guard !root.isEmpty else { return }
+        executeGitCommand(["reset", "HEAD"], in: root, title: "Unstage") { [weak self] success in
+            guard let self, success, root == self._repositoryPath else { return }
+            self.refreshStatus(force: true)
         }
     }
 
-    func commit(message: String, completion: @escaping @MainActor (Bool, String?) -> Void) {
-        guard !message.isEmpty else {
-            completion(false, "Commit message cannot be empty")
+    func commit(message: String, completion: (@MainActor (Bool, String?) -> Void)? = nil) {
+        let root = _repositoryPath
+        guard !root.isEmpty, operations[root] == nil else { return }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            onOperationFinished?("Commit", false, "Commit message cannot be empty", root)
+            completion?(false, "Commit message cannot be empty")
             return
         }
 
-        executeGitCommand(["commit", "-m", message], timeout: Self.userOperationTimeout) { [weak self] success in
+        setOperation(.commit, for: root)
+        executeGitCommandWithOutput(["commit", "-m", trimmed], in: root, timeout: Self.userOperationTimeout) { [weak self] success, output, errorOutput in
+            guard let self else { return }
+            self.setOperation(nil, for: root)
             if success {
-                self?.commitMessage = ""
-                self?.notifyChanged()
-                self?.refreshStatus(force: true)
-                completion(true, nil)
+                if root == self._repositoryPath {
+                    self.commitMessage = ""
+                    self.notifyChanged()
+                    self.refreshStatus(force: true)
+                }
+                self.onCommitted?(root)
+                let text = Self.displayOutput(output ?? "")
+                self.onOperationFinished?("Commit", true, text, root)
+                completion?(true, nil)
             } else {
-                completion(false, "Failed to commit changes")
+                let err = Self.displayOutput(errorOutput?.isEmpty == false ? errorOutput! : (output ?? "Failed to commit changes"))
+                self.onOperationFinished?("Commit", false, err, root)
+                completion?(false, err)
             }
         }
     }
 
-    /// Completion reports failure with git's stderr so the panel can show it
-    /// the way it shows a failed pull or push, instead of silently doing nothing.
-    func discardChanges(_ file: GitFileItem, completion: @escaping @MainActor (Bool, String?) -> Void) {
-        let command: [String]
-        // Runs after `command` succeeds, for the one case that needs two steps.
-        var followUp: [String]?
+    /// Generates a commit message for the currently shown worktree, tracking
+    /// busy state per root and reporting `root` when done so a late result
+    /// fills the right worktree's draft.
+    func generateCommitMessage(
+        config: CommitMessageConfig,
+        generator: CommitMessageGenerator = CommitMessageGenerator()
+    ) {
+        let root = _repositoryPath
+        guard !root.isEmpty, operations[root] == nil else { return }
+        let stagedOnly = hasStagedChanges
+        setOperation(.generate, for: root)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = generator.generate(in: root, stagedOnly: stagedOnly, config: config)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.setOperation(nil, for: root)
+                    switch result {
+                    case .success(let message):
+                        self.onCommitMessageGenerated?(message, nil, root)
+                    case .failure(let error):
+                        self.onCommitMessageGenerated?("", error.message, root)
+                    }
+                }
+            }
+        }
+    }
 
-        // Handle different file states
+    /// Discards changes to `file` in `explicitRoot` (or the shown repository
+    /// when nil). Safe even if the user switched worktrees while a confirmation
+    /// dialog was open.
+    func discardChanges(
+        _ file: GitFileItem,
+        in explicitRoot: String? = nil,
+        completion: (@MainActor (Bool, String?) -> Void)? = nil
+    ) {
+        let root = resolvedRoot(explicitRoot)
+        guard !root.isEmpty else {
+            completion?(false, "No repository selected")
+            return
+        }
+        let commands = Self.discardCommands(for: file)
+        runDiscardCommands(commands, in: root, completion: completion)
+    }
+
+    nonisolated enum DiscardKind: Equatable, Sendable {
+        case untrackedDirectory
+        case untrackedFile
+        case added
+        case tracked
+    }
+
+    nonisolated static func discardKind(for file: GitFileItem) -> DiscardKind {
         if file.unstagedStatus == .untracked {
-            // For untracked entries let git remove them. `git clean -fd` deletes
-            // untracked files and directories but deliberately leaves nested git
-            // repositories intact (removing those needs -ff) — unlike a blind
-            // FileManager.removeItem, which would wipe a nested repo's contents
-            // too. The trailing-slash path from porcelain works as a clean arg.
-            command = ["clean", "-fd", "--", file.path]
+            return file.isDirectory ? .untrackedDirectory : .untrackedFile
+        }
+        if file.stagedStatus == .added {
+            return .added
+        }
+        return .tracked
+    }
+
+    /// Discards `path` in `explicitRoot` (or the shown repository when nil).
+    /// Always re-reads the file's current status from `explicitRoot` right
+    /// before running git; when `expectedKind` is supplied and the file has
+    /// changed kind since the confirmation dialog opened, does nothing and
+    /// reports that it changed.
+    func discard(
+        path: String,
+        expectedKind: DiscardKind? = nil,
+        in explicitRoot: String? = nil,
+        completion: (@MainActor (Bool, String?) -> Void)? = nil
+    ) {
+        let root = resolvedRoot(explicitRoot)
+        guard !root.isEmpty else {
+            completion?(false, "No repository selected")
+            return
+        }
+        let service = gitService
+        let queue = mutationQueue(for: root)
+        beginAppMutation(for: root)
+        queue.async { [weak self] in
+            let outcome: (Bool, String?)
+            do {
+                let entries = try service.status(repositoryRoot: root)
+                if let entry = entries.first(where: { $0.path == path }) {
+                    let item = GitFileItem(
+                        path: entry.path, stagedChar: entry.stagedStatus,
+                        unstagedChar: entry.unstagedStatus, originalPath: entry.originalPath
+                    )
+                    if let expectedKind, Self.discardKind(for: item) != expectedKind {
+                        outcome = (false, "'\(path)' changed since the dialog opened. Nothing was discarded.")
+                    } else {
+                        let cmds = Self.discardCommands(for: item)
+                        var failed: String?
+                        for args in cmds {
+                            let res = try service.run(repositoryRoot: root, arguments: args)
+                            if !res.succeeded {
+                                failed = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if failed?.isEmpty == true { failed = "Failed to discard changes" }
+                                break
+                            }
+                        }
+                        outcome = (failed == nil, failed)
+                    }
+                } else if expectedKind != nil {
+                    outcome = (false, "'\(path)' changed since the dialog opened. Nothing was discarded.")
+                } else {
+                    outcome = (true, nil)
+                }
+            } catch {
+                outcome = (false, error.localizedDescription)
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.endAppMutation(for: root)
+                    if !outcome.0 {
+                        self.onOperationFinished?("Discard", false, outcome.1 ?? "Failed to discard changes", root)
+                    } else if root == self._repositoryPath {
+                        self.refreshStatus(force: true)
+                    }
+                    completion?(outcome.0, outcome.1)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func discardCommands(for file: GitFileItem) -> [[String]] {
+        if file.unstagedStatus == .untracked {
+            return [["clean", "-fd", "--", file.path]]
         } else if file.stagedStatus == .added {
-            // A staged new file isn't in HEAD, so there is nothing to restore:
-            // discarding it means unstaging and deleting it.
-            command = ["rm", "-f", "--", file.path]
+            return [["rm", "-f", "--", file.path]]
         } else if (file.stagedStatus == .renamed || file.stagedStatus == .copied), let source = file.originalPath {
-            // The destination isn't in HEAD: remove it from the index and the
-            // working tree, unstaged edits included. A rename then gets its
-            // source back from HEAD; a copy's source was never touched.
-            command = ["rm", "-f", "--", file.path]
-            if file.stagedStatus == .renamed { followUp = ["checkout", "HEAD", "--", source] }
+            var cmds = [["rm", "-f", "--", file.path]]
+            if file.stagedStatus == .renamed {
+                cmds.append(["checkout", "HEAD", "--", source])
+            }
+            return cmds
         } else if file.isStaged {
-            // For staged files, restore from HEAD (discards both staged and unstaged changes).
-            command = ["checkout", "HEAD", "--", file.path]
+            return [["checkout", "HEAD", "--", file.path]]
         } else {
-            // For unstaged files, restore from index (discards unstaged changes only)
-            command = ["checkout", "--", file.path]
+            return [["checkout", "--", file.path]]
         }
+    }
 
-        let followUpCommand = followUp
-        executeGitCommandWithOutput(command) { [weak self] success, _, errorOutput in
-            guard success else {
-                completion(false, errorOutput ?? "Failed to discard changes")
-                return
-            }
-            guard let followUpCommand else {
-                self?.refreshStatus(force: true)
-                completion(true, nil)
-                return
-            }
+    private func runDiscardCommands(
+        _ commands: [[String]],
+        in root: String,
+        completion: (@MainActor (Bool, String?) -> Void)?
+    ) {
+        guard let first = commands.first else {
+            if root == _repositoryPath { refreshStatus(force: true) }
+            completion?(true, nil)
+            return
+        }
+        let rest = Array(commands.dropFirst())
+        executeGitCommandWithOutput(first, in: root) { [weak self] success, _, errorOutput in
             guard let self else {
-                completion(false, "Failed to discard changes")
+                completion?(false, "Failed to discard changes")
                 return
             }
-            self.executeGitCommandWithOutput(followUpCommand) { [weak self] success, _, errorOutput in
-                self?.refreshStatus(force: true)
-                completion(success, success ? nil : errorOutput ?? "Failed to discard changes")
+            guard success else {
+                let err = errorOutput ?? "Failed to discard changes"
+                self.onOperationFinished?("Discard", false, err, root)
+                completion?(false, err)
+                return
             }
-        }
-    }
-
-    func pull(completion: @escaping @MainActor (Bool, String?) -> Void) {
-        executeGitCommandWithOutput(["pull"], timeout: Self.userOperationTimeout) { [weak self] success, output, errorOutput in
-            if success {
-                self?.refreshStatus(force: true)
-                completion(true, output)
+            if rest.isEmpty {
+                if root == self._repositoryPath { self.refreshStatus(force: true) }
+                completion?(true, nil)
             } else {
-                completion(false, errorOutput ?? "Failed to pull changes")
+                self.runDiscardCommands(rest, in: root, completion: completion)
             }
         }
     }
 
-    func push(completion: @escaping @MainActor (Bool, String?) -> Void) {
-        executeGitCommandWithOutput(["push"], timeout: Self.userOperationTimeout) { [weak self] success, output, errorOutput in
+    func pull(completion: (@MainActor (Bool, String?) -> Void)? = nil) {
+        runUserOperation(.pull, title: "Pull", arguments: ["pull"], completion: completion)
+    }
+
+    func push(completion: (@MainActor (Bool, String?) -> Void)? = nil) {
+        runUserOperation(.push, title: "Push", arguments: ["push"], completion: completion)
+    }
+
+    func fetch(completion: (@MainActor (Bool, String?) -> Void)? = nil) {
+        runUserOperation(.fetch, title: "Fetch", arguments: ["fetch"], completion: completion)
+    }
+
+    private func runUserOperation(
+        _ op: Operation,
+        title: String,
+        arguments: [String],
+        completion: (@MainActor (Bool, String?) -> Void)?
+    ) {
+        let root = _repositoryPath
+        guard !root.isEmpty, operations[root] == nil else { return }
+        setOperation(op, for: root)
+        // Network operations (pull/push/fetch) can take minutes; run them
+        // outside the per-root index mutation queue so staging/committing in
+        // other worktrees (or this one) is not blocked behind a slow remote.
+        executeGitCommandWithOutput(
+            arguments, in: root, timeout: Self.userOperationTimeout, serializeInRoot: false
+        ) { [weak self] success, output, errorOutput in
+            guard let self else { return }
+            self.setOperation(nil, for: root)
             if success {
-                self?.refreshStatus(force: true)
-                completion(true, output)
+                if root == self._repositoryPath { self.refreshStatus(force: true) }
+                let text = Self.displayOutput(output ?? "")
+                self.onOperationFinished?(title, true, text, root)
+                completion?(true, text)
             } else {
-                completion(false, errorOutput ?? "Failed to push changes")
+                let err = Self.displayOutput(errorOutput?.isEmpty == false ? errorOutput! : (output ?? "Failed to \(title.lowercased())"))
+                self.onOperationFinished?(title, false, err, root)
+                completion?(false, err)
             }
         }
     }
 
-    func fetch(completion: @escaping @MainActor (Bool, String?) -> Void) {
-        executeGitCommandWithOutput(["fetch"], timeout: Self.userOperationTimeout) { [weak self] success, output, errorOutput in
-            if success {
-                self?.refreshStatus(force: true)
-                completion(true, output)
-            } else {
-                completion(false, errorOutput ?? "Failed to fetch changes")
-            }
+    private func resolvedRoot(_ explicitRoot: String?) -> String {
+        if let explicitRoot, !explicitRoot.isEmpty {
+            return Verify.cleanPath(explicitRoot)
         }
+        return _repositoryPath
     }
 
-    /// Commit, pull, push, and fetch are started by the user and can run long
-    /// (a big push on a slow link, a pre-commit hook running tests), so they
-    /// get far more than the runner's two-minute backstop.
     private static let userOperationTimeout: TimeInterval = 30 * 60
 
     private func executeGitCommand(
         _ arguments: [String],
+        in repoPath: String,
+        title: String,
         timeout: TimeInterval = ProcessRunner.defaultTimeout,
         completion: @escaping @MainActor (Bool) -> Void
     ) {
         let service = gitService
-        let repoPath = _repositoryPath
-        beginAppMutation()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let queue = mutationQueue(for: repoPath)
+        beginAppMutation(for: repoPath)
+        queue.async { [weak self] in
             do {
                 let result = try service.run(repositoryRoot: repoPath, arguments: arguments, timeout: timeout)
                 let success = result.succeeded
+                let err = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.endAppMutation()
+                        guard let self else { return }
+                        self.endAppMutation(for: repoPath)
+                        if !success {
+                            self.onOperationFinished?(title, false, err.isEmpty ? "git \(title.lowercased()) failed" : err, repoPath)
+                        }
                         completion(success)
                     }
                 }
@@ -648,8 +931,12 @@ class GitStatusModel {
                 let message = error.localizedDescription
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.endAppMutation()
-                        self?.error = "Failed to execute git command: \(message)"
+                        guard let self else { return }
+                        self.endAppMutation(for: repoPath)
+                        if repoPath == self._repositoryPath {
+                            self.error = "Failed to execute git command: \(message)"
+                        }
+                        self.onOperationFinished?(title, false, message, repoPath)
                         completion(false)
                     }
                 }
@@ -659,20 +946,21 @@ class GitStatusModel {
 
     private func executeGitCommandWithOutput(
         _ arguments: [String],
+        in repoPath: String,
         timeout: TimeInterval = ProcessRunner.defaultTimeout,
+        serializeInRoot: Bool = true,
         completion: @escaping @MainActor (Bool, String?, String?) -> Void
     ) {
         let service = gitService
-        let repoPath = _repositoryPath
-        beginAppMutation()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let queue = serializeInRoot ? mutationQueue(for: repoPath) : DispatchQueue.global(qos: .userInitiated)
+        beginAppMutation(for: repoPath)
+        queue.async { [weak self] in
             do {
                 let result = try service.run(repositoryRoot: repoPath, arguments: arguments, timeout: timeout)
                 let success = result.succeeded
-
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.endAppMutation()
+                        self?.endAppMutation(for: repoPath)
                         completion(success, result.stdout, result.stderr)
                     }
                 }
@@ -680,8 +968,10 @@ class GitStatusModel {
                 let message = error.localizedDescription
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.endAppMutation()
-                        self?.error = "Failed to execute git command: \(message)"
+                        self?.endAppMutation(for: repoPath)
+                        if repoPath == self?._repositoryPath {
+                            self?.error = "Failed to execute git command: \(message)"
+                        }
                         completion(false, nil, message)
                     }
                 }
@@ -689,20 +979,24 @@ class GitStatusModel {
         }
     }
 
-    // MARK: - App-owned mutation suppression
+    // MARK: - App-owned mutation suppression (per root)
 
-    private func beginAppMutation() {
-        pendingMutationCount += 1
+    private func beginAppMutation(for root: String) {
+        pendingMutations[root, default: 0] += 1
+        guard root == _repositoryPath else { return }
         watcherSuppressed = true
         unsuppressWork?.cancel()
         unsuppressWork = nil
     }
 
-    private func endAppMutation() {
-        pendingMutationCount = max(0, pendingMutationCount - 1)
-        guard pendingMutationCount == 0 else { return }
-        // Keep suppressing briefly so trailing FSEvents from the finished
-        // mutation are swallowed; the caller's explicit refresh covers the update.
+    private func endAppMutation(for root: String) {
+        let left = max(0, (pendingMutations[root] ?? 1) - 1)
+        if left > 0 {
+            pendingMutations[root] = left
+        } else {
+            pendingMutations.removeValue(forKey: root)
+        }
+        guard left == 0, root == _repositoryPath else { return }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated { self?.watcherSuppressed = false }
         }

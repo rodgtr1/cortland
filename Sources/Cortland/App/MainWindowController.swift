@@ -196,7 +196,7 @@ class MainWindowController: NSWindowController {
     private let verifyModel = VerifyModel()
     /// The question about a fetched verify.toml, while it's up.
     private var verifyDialog: VerifyTrustDialog?
-    /// The Git panel's pull request through gh (`PullRequestModel`).
+    /// The Changes panel's pull request through gh (`PullRequestModel`).
     private let pullRequestModel = PullRequestModel()
     private lazy var sessionHandoffCoordinator = SessionHandoffCoordinator(host: self)
     /// Mirrors pane attention events to native macOS notifications (opt-in).
@@ -254,7 +254,7 @@ class MainWindowController: NSWindowController {
         // while every subsequent pane gets them.
         syncAgentAutoApprove()
 
-        // Before the UI: the Git panel follows it as soon as it exists.
+        // Before the UI: the Changes panel follows it as soon as it exists.
         setupPullRequests()
         setupUI()
         Log.debug("✅ UI setup completed", category: "app")
@@ -787,23 +787,41 @@ class MainWindowController: NSWindowController {
             name: .paneCommandAttentionChanged,
             object: nil
         )
+
+        // Shell prompt returned (OSC 133 D): re-check git root without cache.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(paneCommandFinished(_:)),
+            name: .paneCommandStatusChanged,
+            object: nil
+        )
     }
 
     @objc private func paneCommandAttentionChanged() {
         refreshAgentsBadge()
     }
 
+    @objc private func paneCommandFinished(_ notification: Notification) {
+        guard let pane = notification.object as? PaneModel,
+              let activeTab = tabs[safe: activeTabIndex],
+              activeTab.activePane?.id == pane.id,
+              let directory = pane.resolvedWorkingDirectory() else { return }
+        sidebarContainerView.promptReturned(paneID: pane.id.uuidString, directory: directory)
+    }
+
     @objc private func terminalCWDChanged(_ notification: Notification) {
         guard let userInfo = notification.userInfo,
               let directory = userInfo["directory"] as? String else { return }
 
+        var paneID: String?
         if let pane = notification.object as? PaneModel,
            let activeTab = tabs[safe: activeTabIndex] {
             guard activeTab.activePane?.id == pane.id else { return }
+            paneID = pane.id.uuidString
         }
 
         // Update sidebar panels to show current active pane directory.
-        sidebarContainerView.updateFileTree(path: directory)
+        sidebarContainerView.updateFileTree(path: directory, paneID: paneID)
     }
 
     @objc private func paneDirtyStateChanged(_ notification: Notification) {
@@ -1006,7 +1024,8 @@ class MainWindowController: NSWindowController {
         sidebarContainerView.refreshAgents()
 
         guard let directory = currentSidebarDirectoryForActiveTab() else { return }
-        sidebarContainerView.updateFileTree(path: directory)
+        let paneID = tabs[safe: activeTabIndex]?.activePane?.id.uuidString
+        sidebarContainerView.updateFileTree(path: directory, paneID: paneID)
 
         // Keep the file tree pointed at whatever the active tab is editing:
         // expand to and highlight that file, or clear the selection otherwise.
@@ -1156,42 +1175,43 @@ extension MainWindowController: SidebarContainerDelegate {
         terminal?.sendOnShellReady(command)
     }
 
-    // MARK: Worktrees panel
+    // MARK: Changes panel worktree actions
 
-    // These forward to WorktreeFlowController, which owns the worktree flows.
-
-    func sidebarContainerActiveRepoRoot(_ container: SidebarContainerView) -> String? {
-        worktreeFlowController.activeRepoRoot()
+    func sidebarContainer(_ container: SidebarContainerView, didRequestOpenWorktree path: String, command: [String]?) {
+        if let command {
+            createNewTab(workingDirectory: path, command: command)
+        } else {
+            worktreeFlowController.openWorktree(path: path)
+        }
     }
 
-    func sidebarContainer(_ container: SidebarContainerView, didRequestOpenWorktree path: String) {
-        worktreeFlowController.openWorktree(path: path)
-    }
-
-    func sidebarContainer(_ container: SidebarContainerView, didRequestCreateWorktree branch: String, agent: WorktreeAgent) {
-        worktreeFlowController.createWorktree(branch: branch, agent: agent)
-    }
-
-    func sidebarContainer(_ container: SidebarContainerView, didRequestRemoveWorktree branch: String, force: Bool) {
-        worktreeFlowController.removeWorktree(branch: branch, force: force)
-    }
-
-    func sidebarContainer(
-        _ container: SidebarContainerView,
-        didRequestMergeWorktree branch: String,
-        worktreePath: String,
-        commitMessage: String?,
-        completion: @escaping @MainActor (WorktreeMergeOutcome) -> Void
-    ) {
-        worktreeFlowController.mergeWorktree(
-            branch: branch, worktreePath: worktreePath, commitMessage: commitMessage, completion: completion
-        )
-    }
-
-    func sidebarContainer(_ container: SidebarContainerView, didSelectWorktreeForGitPanel path: String) {
-        // Retarget the git panel only (not the file tree / search) — transient
-        // until the next tab switch or cwd change, per the worktrees-panel design.
-        container.retargetGitPanel(toRepositoryPath: path)
+    func sidebarContainer(_ container: SidebarContainerView, didRequestRetargetChanges repositoryPath: String) {
+        guard let activeTab = tabs[safe: activeTabIndex] else { return }
+        let clean = Verify.cleanPath(repositoryPath)
+        let open = activeTab.panes.filter { $0.paneType == .uncommittedChanges && $0.uncommittedChangesViewController != nil }
+        if open.contains(where: { Verify.cleanPath($0.uncommittedChangesViewController?.repositoryPath ?? "") == clean }) {
+            return
+        }
+        var agentPaneID: UUID?
+        for pane in activeTab.panes where pane.paneType == .terminal && pane.agentState != .idle {
+            let cwd = pane.resolvedWorkingDirectory()
+            if WorktreeFlowController.paneBelongsToWorktree(
+                cwd: cwd,
+                paneLinkedWorktree: cwd.flatMap { WorkspaceResolver.linkedWorktreeRoot(from: $0) },
+                targetWorktree: clean
+            ) {
+                agentPaneID = pane.id
+            }
+        }
+        for pane in open {
+            if pane.uncommittedChangesViewController?.retarget(
+                toRepositoryPath: repositoryPath,
+                followedPaneID: agentPaneID
+            ) == true {
+                pane.currentDirectory = repositoryPath
+                return
+            }
+        }
     }
 
     func sidebarContainer(_ container: SidebarContainerView, didOpenFile url: URL) {
@@ -1385,6 +1405,7 @@ extension MainWindowController: SidebarContainerDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.verifyModel.turnFinished(pane: paneID, root: root)
+                self.sidebarContainerView.refreshWorktreesIfVisible()
                 if (self.config.changes ?? ChangesConfig()).showOnAgentDoneSetting != .off {
                     self.showFinishedTurn(agentPaneID: paneID, repositoryPath: root)
                 }
@@ -1446,7 +1467,10 @@ extension MainWindowController: SidebarContainerDelegate {
     /// comments name it.
     private func pullRequestAgentPanes() -> [ChangesComments.AgentPane] {
         verifyPanes().map {
-            ChangesComments.AgentPane(id: $0.id, label: $0.label, directory: $0.directory, runsAgent: $0.runsAgent)
+            ChangesComments.AgentPane(
+                id: $0.id, label: $0.label, directory: $0.directory,
+                runsAgent: $0.runsAgent, worktree: $0.worktree
+            )
         }
     }
 
@@ -1458,11 +1482,13 @@ extension MainWindowController: SidebarContainerDelegate {
                 guard pane.paneType == .terminal else { return nil }
                 let name = automationCoordinator?.paneTelemetry[pane.id]?.model.map(TelemetryFormat.shortModel) ?? "Agent"
                 let place = tab.panes.count > 1 ? "\(tab.title) · pane \(index + 1)" : tab.title
+                let dir = pane.resolvedWorkingDirectory() ?? pane.currentDirectory
                 return VerifyModel.PaneInfo(
                     id: pane.id,
-                    directory: pane.resolvedWorkingDirectory() ?? pane.currentDirectory,
+                    directory: dir,
                     runsAgent: pane.agentState != .idle && pane.terminalViewController != nil,
-                    label: "\(name) · \(place)"
+                    label: "\(name) · \(place)",
+                    worktree: WorkspaceResolver.linkedWorktreeRoot(from: dir)
                 )
             }
         }
@@ -1555,11 +1581,13 @@ extension MainWindowController: SidebarContainerDelegate {
             tab.panes.enumerated().map { index, pane in
                 let name = automationCoordinator?.paneTelemetry[pane.id]?.model.map(TelemetryFormat.shortModel) ?? "Agent"
                 let place = tab.panes.count > 1 ? "\(tab.title) · pane \(index + 1)" : tab.title
+                let dir = pane.resolvedWorkingDirectory()
                 return ChangesComments.AgentPane(
                     id: pane.id,
                     label: "\(name) · \(place)",
-                    directory: pane.resolvedWorkingDirectory(),
-                    runsAgent: pane.paneType == .terminal && pane.agentState != .idle && pane.terminalViewController != nil
+                    directory: dir,
+                    runsAgent: pane.paneType == .terminal && pane.agentState != .idle && pane.terminalViewController != nil,
+                    worktree: dir.flatMap { WorkspaceResolver.linkedWorktreeRoot(from: $0) }
                 )
             }
         }
@@ -1770,7 +1798,7 @@ extension MainWindowController {
     private func handleKeyDown(_ event: NSEvent) -> Bool {
         // When the GUI file editor has focus, let it own a few shortcuts that
         // otherwise route to panes/terminal: ⌘F (find bar), ⌘] / ⌘[ (indent /
-        // outdent), ⇧⌘G (find previous, otherwise the Git panel). The terminal
+        // outdent), ⇧⌘G (find previous, otherwise the Changes panel). The terminal
         // and nvim are not CodeTextViews, so they keep the default pane behavior.
         if window?.firstResponder is CodeTextView {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -2293,24 +2321,15 @@ extension MainWindowController: SessionHandoffHost {
 
 // MARK: - WorktreeFlowHost
 extension MainWindowController: WorktreeFlowHost {
-    var worktreeWindow: NSWindow? { window }
     var worktreeTabs: [TabModel] { tabs }
 
-    func worktreeWorkingDirectory() -> String? {
-        tabController.currentWorkingDirectoryForNewTerminal()
-    }
-
-    func worktreeSwitchToTab(index: Int) {
-        switchToTab(index: index)
+    func worktreeFocusPane(id: UUID) {
+        focusPaneFromNotification(paneID: id)
     }
 
     @discardableResult
     func worktreeCreateTab(workingDirectory: String?, command: [String]?) -> Bool {
         createNewTab(workingDirectory: workingDirectory, command: command)
-    }
-
-    func worktreeRefreshPanel() {
-        sidebarContainerView.refreshWorktrees()
     }
 }
 

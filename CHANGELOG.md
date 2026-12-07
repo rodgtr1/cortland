@@ -4,11 +4,15 @@
 
 ### New features
 
+- **One Changes panel (⇧⌘G)** replaces Git and Worktrees. Pick a worktree to see its files, commits, checks, and pull request, and to commit, merge, or remove it. It follows the focused pane until you pick one.
+- **A worktree without its own `.cortland/verify.toml`** uses the main checkout's.
 - **Session Recall shows the last thing you asked** on each row, searches it, and lists the sessions you used most recently first.
 - **The session preview (⌘↩) follows the selection** beside the list, opens at the end, and leaves the keyboard in the list. ⌘↩ again closes it.
 
 ### Fixes
 
+- **Open PR never pushes to the base branch.** A branch made from `origin/main` could push its commits to `main`.
+- **An agent in a worktree inside its repository's folder** no longer counts as the main checkout's.
 - **Long paths in the changes pane's file list** stay on one line in a narrow pane, instead of wrapping over the next row.
 - **The changes pane's top buttons** move to a second row when the pane is narrow, instead of overlapping each other and the close button.
 

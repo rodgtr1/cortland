@@ -13,7 +13,7 @@ final class UncommittedChangesViewController: NSViewController {
     /// session prefer their snapshots when no pane is followed.
     var paneIDsInOwnTab: (() -> Set<UUID>)?
 
-    private var repositoryPath: String
+    private(set) var repositoryPath: String
     /// The changes the pane was opened on, fixed at creation.
     let source: ChangesSource
     /// The scope picked in the scope control; per pane, never saved. Only a
@@ -40,7 +40,7 @@ final class UncommittedChangesViewController: NSViewController {
     /// The buttons beside the scope control, or under it in a narrow pane.
     private var buttonsBeside: [NSLayoutConstraint] = []
     private var buttonsBelow: [NSLayoutConstraint] = []
-    /// Open PR… / PR #N, from the Git panel's pull request model when it
+    /// Open PR… / PR #N, from the Changes panel's pull request model when it
     /// follows this repository.
     private var pullRequestButton: NSButton?
     private var pullRequestWasOurs = false
@@ -251,6 +251,62 @@ final class UncommittedChangesViewController: NSViewController {
     func reload(focusedFilePath: String?) {
         self.focusedFilePath = focusedFilePath
         loadChanges()
+    }
+
+    /// Moves this changes pane to another worktree when the user clicks a row
+    /// in the Changes panel. Refuses when unsent review comments, an open
+    /// comment editor, or a rewind in progress would be lost. Nothing of the
+    /// old worktree stays actionable while the new one loads.
+    @discardableResult
+    func retarget(
+        toRepositoryPath newRoot: String,
+        followedPaneID newFollowedPaneID: UUID? = nil,
+        focusedFilePath: String? = nil
+    ) -> Bool {
+        guard !newRoot.isEmpty else { return false }
+        let cleanNew = Verify.cleanPath(newRoot)
+        let cleanOld = Verify.cleanPath(repositoryPath)
+        if cleanNew == cleanOld {
+            if let focusedFilePath { reload(focusedFilePath: focusedFilePath) }
+            return true
+        }
+        guard comments.isEmpty, commentPopover == nil, !isRewinding else { return false }
+
+        repositoryPath = cleanNew
+        self.focusedFilePath = focusedFilePath
+        followedPaneID = newFollowedPaneID
+        sectionStates = ChangesSectionStates()
+        rewindOffer = nil
+        hasRewindUndo = false
+        lastRewind = nil
+        isStale = false
+        // Invalidate any load of the old worktree still running.
+        _ = requests.begin()
+
+        if isViewLoaded {
+            clearStack()
+            updateRewindButtons()
+            checksView?.setRoot(cleanNew)
+            updatePullRequestButton()
+            watcher.stop()
+            startWatching()
+            loadChanges()
+        }
+        return true
+    }
+
+    /// Test hooks for verifying retarget guards without a live UI popover or
+    /// rewind process.
+    var _displayedSectionCount: Int { displayedSections?.count ?? 0 }
+    func _setTestComments(_ testComments: [ChangesComments.Comment]) {
+        comments = testComments
+        if isViewLoaded { updateReviewBar() }
+    }
+    func _setTestCommentEditorOpen(_ open: Bool) {
+        commentPopover = open ? NSPopover() : nil
+    }
+    func _setTestRewinding(_ rewinding: Bool) {
+        isRewinding = rewinding
     }
 
     /// Switches to This turn, following `paneID`'s snapshots, and refreshes,

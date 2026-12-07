@@ -360,7 +360,7 @@ final class GitHubPullRequestTests: XCTestCase {
         var notes: [String] = []
         func handoff(_ action: () -> Void) async {
             let e = expectation(description: "handed off")
-            model.onHandedOff = { notes.append($0); e.fulfill() }
+            model.onHandedOff = { note, _ in notes.append(note); e.fulfill() }
             action()
             await fulfillment(of: [e], timeout: 20)
         }
@@ -388,7 +388,7 @@ final class GitHubPullRequestTests: XCTestCase {
         // pushes the upstream-less branch first.
         let drafted = expectation(description: "draft")
         var draft: GitHubPR.Draft?
-        model.onDraftReady = { draft = $0; drafted.fulfill() }
+        model.onDraftReady = { d, _ in draft = d; drafted.fulfill() }
         model.prepareCreate()
         await fulfillment(of: [drafted], timeout: 20)
         XCTAssertEqual(draft, .init(title: "Second change", body: "- First change\n- Second change"))
@@ -396,8 +396,8 @@ final class GitHubPullRequestTests: XCTestCase {
         let created = expectation(description: "created")
         var createdURL = ""
         var createError = ""
-        model.onCreated = { createdURL = $0; created.fulfill() }
-        model.onCreateFailed = { createError = $0; created.fulfill() }
+        model.onCreated = { url, _ in createdURL = url; created.fulfill() }
+        model.onCreateFailed = { err, _ in createError = err; created.fulfill() }
         model.create(title: "My PR", body: "Body text", draft: true)
         XCTAssertEqual(model.operation, .create)
         await fulfillment(of: [created], timeout: 60)
@@ -446,6 +446,56 @@ final class GitHubPullRequestTests: XCTestCase {
         model.setRepository(root: wt, branch: "(abc1234)")
         XCTAssertEqual(model.state, .hidden)
         XCTAssertFalse(model.isPolling)
+    }
+
+    /// A branch that tracks the base (`git checkout -b fix origin/main`) is
+    /// pushed to its own name, even when push.default would send it to main.
+    func testOpeningAPullRequestNeverPushesToTheBase() throws {
+        let temp = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath()
+            .appendingPathComponent("gh-base-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: temp) }
+        let origin = temp + "/origin.git", repo = temp + "/repo"
+        try FileManager.default.createDirectory(atPath: origin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
+        try Self.git(["init", "-q", "--bare", "-b", "main"], in: origin)
+        try Self.git(["init", "-q", "-b", "main"], in: repo)
+        try Self.git(["commit", "-q", "--allow-empty", "-m", "initial"], in: repo)
+        try Self.git(["remote", "add", "origin", origin], in: repo)
+        try Self.git(["push", "-q", "-u", "origin", "main"], in: repo)
+        let mainBefore = try Self.git(["rev-parse", "main"], in: origin)
+
+        let fake = FakeGh()
+        let client = GitHubPR.Client(runner: fake, ghPath: { FakeGh.path }, searchPath: { "/usr/bin:/bin" })
+        for mode in ["simple", "upstream", "matching"] {
+            let fix = "fix-" + mode
+            try Self.git(["config", "push.default", mode], in: repo)
+            try Self.git(["checkout", "-q", "-b", fix, "--track", "origin/main"], in: repo)
+            // The second time, it tracks its own branch; new commits go there too.
+            for message in ["one", "two"] {
+                try Self.git(["commit", "-q", "--allow-empty", "-m", message], in: repo)
+                let made = client.createPullRequest(root: repo, base: "main", title: "T", body: "B", draft: false)
+                XCTAssertEqual(made.error, "", mode)
+                XCTAssertEqual(fake.log.last, repo + "|pr create --head \(fix) --title T --body B --base main")
+                XCTAssertEqual(try Self.git(["rev-parse", fix], in: origin), try Self.git(["rev-parse", "HEAD"], in: repo), mode)
+                XCTAssertEqual(try Self.git(["rev-parse", "main"], in: origin), mainBefore, mode)
+            }
+        }
+
+        // From a branch tracking a local one: pushed to origin, not to ".".
+        try Self.git(["checkout", "-q", "-b", "local", "--track", "fix-simple"], in: repo)
+        try Self.git(["commit", "-q", "--allow-empty", "-m", "local"], in: repo)
+        XCTAssertEqual(client.createPullRequest(root: repo, base: "main", title: "T", body: "B", draft: false).error, "")
+        XCTAssertEqual(try Self.git(["rev-parse", "local"], in: origin), try Self.git(["rev-parse", "HEAD"], in: repo))
+
+        // From the base itself, named or looked up: refused, nothing pushed.
+        try Self.git(["checkout", "-q", "main"], in: repo)
+        try Self.git(["commit", "-q", "--allow-empty", "-m", "on main"], in: repo)
+        let calls = fake.log.count
+        for base in ["main", ""] {
+            XCTAssertNotEqual(client.createPullRequest(root: repo, base: base, title: "T", body: "B", draft: false).error, "")
+        }
+        XCTAssertEqual(fake.log.count, calls)
+        XCTAssertEqual(try Self.git(["rev-parse", "main"], in: origin), mainBefore)
     }
 
     func testMissingGhGivesTheInstallHint() async {

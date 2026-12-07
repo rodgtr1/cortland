@@ -4,7 +4,7 @@ import XCTest
 @MainActor
 final class WorktreeRemoveDecisionTests: XCTestCase {
     func testCleanWorktreeSaysCleanAndDoesNotForce() {
-        let decision = WorktreesPanelViewController.removeDecision(
+        let decision = WorktreeModel.removeDecision(
             name: "feat", summary: WorktreeStatusSummary(changed: 0, conflicted: 0), hasPane: false
         )
         XCTAssertEqual(decision.message, "feat is clean. Remove its worktree?")
@@ -13,7 +13,7 @@ final class WorktreeRemoveDecisionTests: XCTestCase {
     }
 
     func testOpenPaneWarnsWithoutForcing() {
-        let decision = WorktreesPanelViewController.removeDecision(
+        let decision = WorktreeModel.removeDecision(
             name: "feat", summary: WorktreeStatusSummary(changed: 0, conflicted: 0), hasPane: true
         )
         XCTAssertEqual(decision.message, "feat has an active agent pane. Removing it may delete local work.")
@@ -22,19 +22,19 @@ final class WorktreeRemoveDecisionTests: XCTestCase {
     }
 
     func testCommitsTheTargetLacksAreNamed() {
-        let clean = WorktreesPanelViewController.removeDecision(
+        let clean = WorktreeModel.removeDecision(
             name: "feat/x", summary: WorktreeStatusSummary(changed: 0, conflicted: 0), hasPane: false,
             ahead: 1, target: "main"
         )
         XCTAssertEqual(clean.message, "feat/x is clean. Remove its worktree? The branch keeps its 1 commit not in main.")
         XCTAssertFalse(clean.warn)
-        let dirty = WorktreesPanelViewController.removeDecision(
+        let dirty = WorktreeModel.removeDecision(
             name: "feat/x", summary: WorktreeStatusSummary(changed: 1, conflicted: 0), hasPane: false,
             ahead: 3, target: "main"
         )
         XCTAssertEqual(dirty.message,
                        "feat/x has 1 changed file. Removing it may delete local work. The branch keeps its 3 commits not in main.")
-        let noTarget = WorktreesPanelViewController.removeDecision(
+        let noTarget = WorktreeModel.removeDecision(
             name: "feat/x", summary: WorktreeStatusSummary(changed: 0, conflicted: 0), hasPane: false,
             ahead: 2, target: ""
         )
@@ -42,7 +42,7 @@ final class WorktreeRemoveDecisionTests: XCTestCase {
     }
 
     func testDirtyWorktreeWarnsAndForces() {
-        let decision = WorktreesPanelViewController.removeDecision(
+        let decision = WorktreeModel.removeDecision(
             name: "feat", summary: WorktreeStatusSummary(changed: 2, conflicted: 1), hasPane: false
         )
         XCTAssertEqual(decision.message, "feat has 2 changed files and 1 conflicted. Removing it may delete local work.")
@@ -51,7 +51,7 @@ final class WorktreeRemoveDecisionTests: XCTestCase {
     }
 
     func testUnreadableStatusWarnsAndForces() {
-        let decision = WorktreesPanelViewController.removeDecision(name: "feat", summary: nil, hasPane: false)
+        let decision = WorktreeModel.removeDecision(name: "feat", summary: nil, hasPane: false)
         XCTAssertEqual(decision.message, "feat's status could not be read. Removing it may delete local work.")
         XCTAssertTrue(decision.force)
         XCTAssertTrue(decision.warn)

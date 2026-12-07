@@ -11,14 +11,24 @@ enum SidebarPanel: String, CaseIterable {
     case files = "Files"
     case agents = "Agents"
     case search = "Search"
-    case git = "Git"
-    case worktrees = "Worktrees"
+    case changes = "Changes"
+
+    /// Resolves a persisted or configured panel name (case-insensitive).
+    /// Legacy "git" and "worktrees" names map to `.changes`.
+    static func fromPersistedName(_ raw: String) -> SidebarPanel? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "files": return .files
+        case "agents": return .agents
+        case "search": return .search
+        case "changes", "git", "worktrees": return .changes
+        default: return nil
+        }
+    }
 
     var icon: String {
         switch self {
         case .files: return "folder"
-        case .git: return "arrow.branch"
-        case .worktrees: return "arrow.triangle.branch"
+        case .changes: return "arrow.branch"
         case .search: return "magnifyingglass"
         case .agents: return "sparkles"
         }
@@ -28,30 +38,26 @@ enum SidebarPanel: String, CaseIterable {
     var shortcut: String {
         switch self {
         case .files: return "⌘⇧E"
-        case .git: return "⌘⇧G"
+        case .changes: return "⌘⇧G"
         case .search: return "⌘⇧F"
         case .agents: return "⌘⇧A"
-        case .worktrees: return ""
         }
     }
 
-    /// The Codicon (VS Code icon font) name backing this panel's icon. Using
-    /// one icon family keeps every activity-bar icon visually consistent.
+    /// The Codicon (VS Code icon font) name backing this panel's icon.
     var codiconName: String {
         switch self {
         case .files: return "folder"
         case .search: return "search"
-        case .git: return "source-control"
+        case .changes: return "source-control"
         case .agents: return "sparkle"
-        case .worktrees: return "source-control"   // unused: falls back to SF Symbol
         }
     }
 
     /// This panel's icon as a tinted template image. Returns nil to fall back
-    /// to `icon` (an SF Symbol) — used for Agents and Worktrees, which keep
-    /// their SF Symbol rather than a Codicon.
+    /// to `icon` (an SF Symbol) for Agents.
     func customImage(pointSize: CGFloat) -> NSImage? {
-        if self == .agents || self == .worktrees { return nil }
+        if self == .agents { return nil }
         return SidebarIcons.codicon(codiconName, pointSize: pointSize)
     }
 }

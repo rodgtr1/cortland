@@ -142,7 +142,7 @@ final class PaletteCommandRegistry {
         // Panel-show entries: always show (not toggle), so keep explicit actions.
         let panels: [(String, String, SidebarPanel)] = [
             ("Show Files Panel", "folder", .files),
-            ("Show Git Panel", "arrow.branch", .git),
+            ("Show Changes Panel", "arrow.branch", .changes),
             ("Show Search Panel", "magnifyingglass.circle", .search)
         ]
         actions.append(contentsOf: panels.map { title, symbol, panel in

@@ -29,7 +29,7 @@ nonisolated struct WorktreeMergeCheck: Equatable, Sendable {
     var canMerge: Bool { ahead > 0 }
 }
 
-/// Text for the Worktrees panel's merge progress, result, and dialog, kept
+/// Text for the Changes panel's merge progress, result, and dialog, kept
 /// pure so tests can check it without AppKit or git.
 nonisolated enum WorktreeMergeFeedback {
     static let fileLimit = 50
