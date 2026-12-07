@@ -28,6 +28,13 @@ nonisolated enum SessionLogScanner {
     /// whose opening prompt is megabytes long showing "(no prompt found)".
     static let maxBytesPerLine = 4 << 20
 
+    /// How far back from the end of a log to look for the last human prompt,
+    /// 8 MiB. Reading stops at the first one found, so most logs cost far less;
+    /// a prompt followed by more output than this is missed, and the session is
+    /// then dated by its log's mtime.
+    static let maxTailBytes = 8 << 20
+    private static let tailChunkBytes = 256 << 10
+
     /// Prefixes that mark an injected wrapper / system / tooling payload rather
     /// than a real human prompt. Compared case-sensitively against the
     /// collapsed candidate text.
@@ -443,6 +450,8 @@ nonisolated enum SessionLogScanner {
             // cwd unknown (unrecoverable): the user must cd there themselves.
             resumeCommand = "\(verb) \(resumeID)"
         }
+        let url = URL(fileURLWithPath: logPath)
+        let last = lastPrompt(at: url, agent: agent)
         return SessionRecord(
             agent: agent,
             cwd: cwd,
@@ -454,8 +463,102 @@ nonisolated enum SessionLogScanner {
             aiTitle: aiTitle,
             resumeCommand: resumeCommand,
             logPath: logPath,
-            isRootThread: isRootThread
+            isRootThread: isRootThread,
+            lastPrompt: last.map { String($0.text.prefix(300)) },
+            lastActivity: last?.date ?? fileModificationDate(of: url, fileManager: .default)
         )
+    }
+
+    // MARK: - Last prompt
+
+    /// The last thing the person asked, and when, read backward from the end of
+    /// the log a chunk at a time.
+    private static func lastPrompt(at url: URL, agent: SessionAgent) -> (text: String, date: Date?)? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let size = try? file.seekToEnd() else { return nil }
+        let floor = size > UInt64(maxTailBytes) ? size - UInt64(maxTailBytes) : 0
+        // Cheap test that spares most lines a JSON parse.
+        let marker = Data((agent == .agy ? "USER_EXPLICIT" : "user").utf8)
+        let queuedMarker = Data("queued_command".utf8)
+        var offset = size
+        // The start of a line whose beginning is in an earlier chunk.
+        var carry = Data()
+
+        while offset > floor {
+            let start = max(floor, offset > UInt64(tailChunkBytes) ? offset - UInt64(tailChunkBytes) : 0)
+            var found: (text: String, date: Date?)?
+            let readOK = autoreleasepool { () -> Bool in
+                guard (try? file.seek(toOffset: start)) != nil,
+                      let chunk = try? file.read(upToCount: Int(offset - start)), !chunk.isEmpty
+                else { return false }
+                var lines = (chunk + carry).split(separator: 0x0A, omittingEmptySubsequences: false)
+                // The first line is whole only at the start of the file.
+                carry = start > 0 ? Data(lines.removeFirst()) : Data()
+                for line in lines.reversed() where line.count <= maxBytesPerLine {
+                    guard line.range(of: marker) != nil || line.range(of: queuedMarker) != nil,
+                          let record = jsonObject(from: line) else { continue }
+                    let text = humanPrompt(in: record, agent: agent)
+                    guard !isWrapper(text), !text.hasPrefix("# AGENTS.md instructions") else { continue }
+                    found = (text, parseTimestamp(record["timestamp"] ?? record["created_at"]))
+                    return true
+                }
+                return true
+            }
+            if let found { return found }
+            guard readOK else { return nil }
+            offset = start
+        }
+        return nil
+    }
+
+    /// The collapsed text a log record says the person typed, or "" when the
+    /// record is something else (a tool result, a skill body, a subagent's turn).
+    private static func humanPrompt(in record: [String: Any], agent: SessionAgent) -> String {
+        var text = ""
+        switch agent {
+        case .claude:
+            // A prompt typed while Claude works is logged as a queued_command
+            // attachment instead of a user record.
+            let attachment = record["attachment"] as? [String: Any]
+            let source = attachment ?? record
+            let origin = (source["origin"] as? [String: Any])?["kind"] as? String
+            guard source["isMeta"] as? Bool != true,
+                  record["isSidechain"] as? Bool != true,
+                  origin == nil || origin == "human" else { return "" }
+            if let attachment {
+                guard attachment["type"] as? String == "queued_command",
+                      attachment["commandMode"] as? String == "prompt" else { return "" }
+                text = textFromContent(attachment["prompt"])
+            } else if record["type"] as? String == "user",
+                      let message = record["message"] as? [String: Any],
+                      message["role"] as? String == "user" {
+                let parts = message["content"] as? [[String: Any]] ?? []
+                guard !parts.contains(where: { $0["type"] as? String == "tool_result" }) else { return "" }
+                text = textFromContent(message["content"])
+            }
+        case .codex:
+            guard let payload = record["payload"] as? [String: Any] else { return "" }
+            if payload["type"] as? String == "message", payload["role"] as? String == "user" {
+                text = textFromContent(payload["content"])
+            } else if payload["type"] as? String == "user_message" {
+                text = payload["message"] as? String ?? ""
+            }
+        case .agy:
+            if record["type"] as? String == "USER_INPUT", record["source"] as? String == "USER_EXPLICIT" {
+                text = AgySessionLog.userText(record["content"] as? String ?? "")
+            }
+        case .pi:
+            if record["type"] as? String == "message", let message = record["message"] as? [String: Any],
+               message["role"] as? String == "user" {
+                text = textFromContent(message["content"])
+            }
+        }
+        // Pasted text and images arrive in tags of their own, which would make
+        // the prompt look like a wrapper.
+        return collapse(text.replacingOccurrences(
+            of: #"</?(pasted_content|image)\b[^>]*>"#, with: " ", options: .regularExpression
+        ))
     }
 
     // MARK: - Parsing helpers

@@ -28,7 +28,15 @@ nonisolated enum SessionRecallCache {
         /// a newer index re-parses the record even when the transcript is
         /// unchanged. Nil for other agents (and caches written before this).
         var summariesMTime: Date? = nil
+        /// The `recordVersion` that parsed `record`; nil in caches written
+        /// before it existed.
+        var recordVersion: Int? = nil
     }
+
+    /// Bumped when the scanner starts recording something new, so records
+    /// cached without it are re-parsed once even though their log is unchanged.
+    /// 1 added `lastPrompt` and `lastActivity`.
+    private static let recordVersion = 1
 
     /// The whole persisted cache. A wrapper struct (rather than a bare array)
     /// leaves room to bump a schema version later without breaking decoding.
@@ -49,7 +57,8 @@ nonisolated enum SessionRecallCache {
     /// Refresh the unified session list against the two roots, re-parsing only
     /// what changed:
     /// - unchanged files (same mtime as the cache) reuse their cached record,
-    /// - new or modified files are re-parsed,
+    /// - new or modified files, and records from an older `recordVersion`, are
+    ///   re-parsed,
     /// - files that no longer exist are dropped (they aren't rediscovered).
     ///
     /// The updated cache is written back to `cacheURL` and the fresh unified
@@ -83,6 +92,7 @@ nonisolated enum SessionRecallCache {
 
             if let mtime,
                let cached = byPath[path],
+               cached.recordVersion == recordVersion,
                sameMTime(cached.mtime, mtime),
                sameMTime(cached.summariesMTime, indexMTime) {
                 // Unchanged since last scan: reuse the cached record, no parse.
@@ -97,6 +107,7 @@ nonisolated enum SessionRecallCache {
             var entry = Entry(path: path, mtime: mtime ?? Date(timeIntervalSince1970: 0), record: record)
             entry.generatedTitle = byPath[path]?.generatedTitle
             entry.summariesMTime = indexMTime
+            entry.recordVersion = recordVersion
             entries.append(entry)
         }
 

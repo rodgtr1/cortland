@@ -61,6 +61,25 @@ nonisolated struct SessionRecord: Codable, Sendable, Equatable {
     /// first prompt for display, but below Claude's `aiTitle`. Nil until titled;
     /// persisted in the cache so a session is titled at most once ever.
     var generatedTitle: String? = nil
+    /// The last genuine human prompt, whitespace-collapsed and truncated to 300
+    /// chars. Nil when none was found near the end of the log.
+    var lastPrompt: String? = nil
+    /// When the session was last active: the last human prompt's time, else the
+    /// log's mtime. Distinct from `timestamp`, which stays the start time.
+    var lastActivity: Date? = nil
+
+    /// The title shown for this session.
+    var displayTitle: String { aiTitle ?? generatedTitle ?? title }
+
+    /// The last prompt, when it says something the displayed title doesn't.
+    /// `title` is cut to 100 chars, so only that much is compared.
+    var lastAsked: String? {
+        guard let lastPrompt, lastPrompt.prefix(100) != displayTitle.prefix(100) else { return nil }
+        return lastPrompt
+    }
+
+    /// What the session list sorts by and shows as the age.
+    var activityDate: Date? { lastActivity ?? timestamp }
 
     /// The bare ARGV that resumes this session, for launching a process
     /// directly (a new tab's `command:`) rather than pasting a shell string.
@@ -82,16 +101,16 @@ nonisolated struct SessionRecord: Codable, Sendable, Equatable {
 
 // MARK: - Codable (custom decode for backward-compatible new fields)
 
-/// Hand-written `init(from:)` so that cache files written before `isRootThread`
-/// and `generatedTitle` existed still decode: the flag defaults to `true`
-/// (every pre-existing record was effectively a root), and the generated title
-/// to `nil`. Declared in an extension so the synthesized memberwise initializer
+/// Hand-written `init(from:)` so that cache files written before `isRootThread`,
+/// `generatedTitle`, `lastPrompt` and `lastActivity` existed still decode: the
+/// flag defaults to `true` (every pre-existing record was effectively a root),
+/// and the others to `nil`. Declared in an extension so the synthesized memberwise initializer
 /// (used all over the parser and tests) is preserved, and `encode(to:)` stays
 /// synthesized from the same `CodingKeys`.
 extension SessionRecord {
     enum CodingKeys: String, CodingKey {
         case agent, cwd, repo, sessionID, resumeID, timestamp, title, aiTitle
-        case resumeCommand, logPath, isRootThread, generatedTitle
+        case resumeCommand, logPath, isRootThread, generatedTitle, lastPrompt, lastActivity
     }
 
     nonisolated init(from decoder: Decoder) throws {
@@ -108,5 +127,7 @@ extension SessionRecord {
         logPath = try container.decode(String.self, forKey: .logPath)
         isRootThread = try container.decodeIfPresent(Bool.self, forKey: .isRootThread) ?? true
         generatedTitle = try container.decodeIfPresent(String.self, forKey: .generatedTitle)
+        lastPrompt = try container.decodeIfPresent(String.self, forKey: .lastPrompt)
+        lastActivity = try container.decodeIfPresent(Date.self, forKey: .lastActivity)
     }
 }

@@ -138,6 +138,69 @@ final class ChangesFileListTests: XCTestCase {
         text.contains("\u{2014}") || text.contains("\u{2013}")
     }
 
+    // MARK: - Narrow pane
+
+    func testALongPathStaysOnOneLineInANarrowPane() throws {
+        let pane = makePane()
+        pane.display([section("a.swift"), section("Sources/Cortland/SessionRecall/SessionLaunchLedger.swift")])
+        pane.view.frame.size.width = 320
+        settle(pane)
+        let labels = rows(pane).map(\.pathLabel)
+        XCTAssertEqual(labels.count, 2)
+        func textHeight(_ label: NSTextField) throws -> CGFloat {
+            try XCTUnwrap(label.cell).cellSize(
+                forBounds: NSRect(x: 0, y: 0, width: label.bounds.width, height: 1000)
+            ).height
+        }
+        XCTAssertLessThan(labels[1].bounds.width, labels[1].attributedStringValue.size().width, "it doesn't fit")
+        XCTAssertEqual(try textHeight(labels[1]), try textHeight(labels[0]), accuracy: 1)
+    }
+
+    /// A file name too long for its section header must not widen the content
+    /// past the pane, which pushed the file list off both edges.
+    func testALongFileNameKeepsTheContentInsideANarrowPane() {
+        let pane = makePane()
+        pane.display([section("a.swift"), section("Sources/Cortland/Git/UncommittedChangesViewController.swift", added: 104)])
+        for width in [600, 410, 320] as [CGFloat] {
+            pane.view.frame.size.width = width
+            settle(pane)
+            XCTAssertEqual(stack(pane).frame.width, width, accuracy: 1)
+            for view in stack(pane).arrangedSubviews {
+                XCTAssertEqual(view.frame.minX, 12, accuracy: 1, "width \(width)")
+                XCTAssertEqual(view.frame.maxX, width - 12, accuracy: 1, "width \(width)")
+            }
+        }
+    }
+
+    /// The header's controls keep clear of each other and of the close button
+    /// the split puts over the pane's top trailing corner.
+    func testTheHeaderControlsNeverOverlap() throws {
+        let pane = makePane()
+        let control = try XCTUnwrap(descendants(of: pane.view, NSSegmentedControl.self).first)
+        let button = try XCTUnwrap(collapseAllButton(pane))
+        let buttons = try XCTUnwrap(button.superview as? NSStackView)
+        let bar = try XCTUnwrap(buttons.superview)
+        let rewind = try XCTUnwrap(descendants(of: buttons, NSButton.self).first { $0.title.hasPrefix("Rewind") })
+
+        for rewindShows in [false, true] {
+            rewind.isHidden = !rewindShows
+            pane.view.needsLayout = true
+            for width in [900, 600, 450, 410, 360, 320, 900] as [CGFloat] {
+                pane.view.frame.size.width = width
+                settle(pane)
+                let message = "width \(width), rewind \(rewindShows)"
+                let close = NSRect(x: width - 30, y: bar.bounds.maxY - 30, width: 22, height: 22)
+                XCTAssertFalse(control.frame.intersects(buttons.frame), message)
+                XCTAssertFalse(control.frame.intersects(close), message)
+                XCTAssertFalse(buttons.frame.intersects(close), message)
+                XCTAssertTrue(bar.bounds.contains(control.frame), message)
+                XCTAssertTrue(bar.bounds.contains(buttons.frame), message)
+                XCTAssertEqual(bar.frame.width, width, message)
+            }
+            XCTAssertEqual(bar.frame.height, 30, "one row again with room")
+        }
+    }
+
     // MARK: - 1. Summary model
 
     func testTotalsSumEveryFile() {

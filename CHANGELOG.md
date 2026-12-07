@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### New features
+
+- **Session Recall shows the last thing you asked** on each row, searches it, and lists the sessions you used most recently first.
+- **The session preview (⌘↩) follows the selection** beside the list, opens at the end, and leaves the keyboard in the list. ⌘↩ again closes it.
+
+### Fixes
+
+- **Long paths in the changes pane's file list** stay on one line in a narrow pane, instead of wrapping over the next row.
+- **The changes pane's top buttons** move to a second row when the pane is narrow, instead of overlapping each other and the close button.
+
 ## 0.13.0 (2026-12-06)
 
 ### Fixes

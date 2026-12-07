@@ -11,7 +11,18 @@ import Cocoa
 final class SessionPreviewPanel: NSPanel {
     private let textView = PreviewTextView()
 
-    /// Bumped on every `show(record:)`. A background parse captures the value at
+    /// Called when the panel closes while it has keyboard focus.
+    var onCloseWhileKey: (() -> Void)?
+
+    /// Parses one log at a time. The pending parse is cancelled by the next
+    /// `load`, so arrowing past huge logs never queues more than one.
+    private static let parseQueue = DispatchQueue(label: "app.cortland.session-recall.preview", qos: .userInitiated)
+    private static let loadDelay: TimeInterval = 0.15
+    private var pendingParse: DispatchWorkItem?
+    /// The log on screen or on its way there.
+    private var loadedPath: String?
+
+    /// Bumped on every `load`. A background parse captures the value at
     /// dispatch and only installs its result if it still matches on completion —
     /// so previewing a second record before the first finishes parsing can't let
     /// the stale (slower) parse overwrite the newer preview.
@@ -34,7 +45,8 @@ final class SessionPreviewPanel: NSPanel {
         // The owner keeps a strong reference and reuses this instance, so closing
         // must order it out rather than release it.
         isReleasedWhenClosed = false
-        center()
+        // The Sessions panel keeps the keyboard until the text is clicked.
+        becomesKeyOnlyIfNeeded = true
     }
 
     private func setupUI() {
@@ -80,27 +92,65 @@ final class SessionPreviewPanel: NSPanel {
 
     // MARK: - Presentation
 
-    /// Present the panel immediately (with a "Loading…" placeholder) for the
-    /// given session, then parse its transcript OFF the main thread and swap in
-    /// the rendered turns — mirroring how `SessionsPanel.loadSessions` drains work
-    /// off-main and applies on main. The window title shows the session's display
-    /// title.
-    func show(record: SessionRecord) {
+    /// Show the panel next to `window` without taking its keyboard focus.
+    func show(record: SessionRecord, beside window: NSWindow) {
+        load(record)
+        if let screen = window.screen ?? NSScreen.main {
+            setFrame(Self.frame(beside: window.frame, in: screen.visibleFrame), display: false)
+        }
+        orderFront(nil)
+    }
+
+    /// The preview's frame: on whichever side of `panel` has more room, narrowed
+    /// to fit there, top edges aligned. Overlaps `panel` only when neither side
+    /// has a readable width.
+    nonisolated static func frame(beside panel: NSRect, in screen: NSRect) -> NSRect {
+        let gap: CGFloat = 8
+        let left = panel.minX - screen.minX - gap
+        let right = screen.maxX - panel.maxX - gap
+        let width = min(700, max(320, max(left, right)))
+        let height = min(600, screen.height)
+        let x = right >= left ? panel.maxX + gap : panel.minX - gap - width
+        return NSRect(
+            x: min(max(x, screen.minX), screen.maxX - width),
+            y: min(max(panel.maxY - height, screen.minY), screen.maxY - height),
+            width: width,
+            height: height
+        )
+    }
+
+    /// Switch to the given session: a "Loading…" placeholder now, then, after a
+    /// short pause, parse its transcript OFF the main thread and swap in the
+    /// rendered turns. The window title shows the session's display title.
+    func load(_ record: SessionRecord) {
+        guard record.logPath != loadedPath else { return }
+        loadedPath = record.logPath
         title = record.aiTitle ?? record.title
         generation += 1
         let requestGeneration = generation
         setPlaceholder("Loading…")
-        makeKeyAndOrderFront(nil)
 
         let url = URL(fileURLWithPath: record.logPath)
         let agent = record.agent
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        pendingParse?.cancel()
+        let work = DispatchWorkItem { @Sendable [weak self] in
             let turns = SessionTranscript.turns(at: url)
             DispatchQueue.main.async {
                 guard let self, requestGeneration == self.generation else { return }
                 self.render(turns: turns, agent: agent)
             }
         }
+        pendingParse = work
+        Self.parseQueue.asyncAfter(deadline: .now() + Self.loadDelay, execute: work)
+    }
+
+    override func close() {
+        let wasKey = isKeyWindow
+        pendingParse?.cancel()
+        generation += 1
+        loadedPath = nil
+        super.close()
+        if wasKey { onCloseWhileKey?() }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -119,7 +169,7 @@ final class SessionPreviewPanel: NSPanel {
             return
         }
         textView.textStorage?.setAttributedString(attributedTranscript(turns, agent: agent))
-        textView.scrollToBeginningOfDocument(nil)
+        textView.scrollToEndOfDocument(nil)
     }
 
     /// A single "Loading…" / empty-state line in muted text.
@@ -186,6 +236,9 @@ final class SessionPreviewPanel: NSPanel {
 /// Escape before the panel's `keyDown` sees it.
 private final class PreviewTextView: NSTextView {
     var onEscape: (() -> Void)?
+
+    /// Clicking the text focuses it, so a selection can be copied.
+    override var needsPanelToBecomeKey: Bool { true }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { // Escape

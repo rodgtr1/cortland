@@ -5,7 +5,7 @@ protocol SessionsPanelDelegate: AnyObject {
     func sessionsPanel(_ panel: SessionsPanel, didSelect record: SessionRecord)
 }
 
-/// ⌃⇧S Session Recall: lists past Claude/Codex/Antigravity sessions newest-first,
+/// ⌃⇧S Session Recall: lists past Claude/Codex/Antigravity sessions, last active first,
 /// filters as you type (with an All/Claude/Codex/Antigravity/Pi agent filter, ⌘1-⌘5), and on
 /// Enter resumes the selected one in a new tab.
 /// The panel chrome (search field, table, key handling) lives in
@@ -20,15 +20,15 @@ final class SessionsPanel: FilterableListPanel {
     private var filtered: [SessionRecord] = []
     /// The query in effect, re-applied when a background refresh lands.
     private var currentQuery: String = ""
-    /// Cap the rows shown. The list is sorted newest-first, so this surfaces the
+    /// Cap the rows shown. The list is sorted last-active-first, so this surfaces the
     /// most recent sessions by default; typing narrows across all of them. Keeps
     /// the panel a quick pick instead of an endless scroll.
     private let displayLimit = 50
 
     /// The read-only transcript preview (⌘↩). Owned/retained here and reused, so
-    /// previewing many sessions never spawns a second window. Built lazily on
-    /// first preview.
-    private lazy var previewPanel = SessionPreviewPanel()
+    /// previewing many sessions never spawns a second window. Built on first
+    /// preview.
+    private var previewPanel: SessionPreviewPanel?
 
     // MARK: - Codex titling (background, local Ollama)
 
@@ -120,6 +120,10 @@ final class SessionsPanel: FilterableListPanel {
         return label
     }()
 
+    private static let twoLineRowHeight: CGFloat = 46
+    /// With the last-asked line between the title and the subtitle.
+    private static let threeLineRowHeight: CGFloat = 62
+
     init() {
         super.init(chrome: Chrome(
             title: "Sessions",
@@ -129,7 +133,7 @@ final class SessionsPanel: FilterableListPanel {
             hidesOnDeactivate: true,
             // Two-line rows (title + "agent · repo · age") need more than the
             // single-line default, or the subtitle clips into the next row.
-            rowHeight: 46
+            rowHeight: Self.twoLineRowHeight
         ))
         // One accessory slot: stack the agent filter and the Deep toggle.
         let accessories = NSStackView(views: [agentControl, deepToggle])
@@ -150,6 +154,21 @@ final class SessionsPanel: FilterableListPanel {
         return cell
     }
 
+    override func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        guard row < filtered.count, filtered[row].lastAsked != nil else { return Self.twoLineRowHeight }
+        return Self.threeLineRowHeight
+    }
+
+    override func reloadAndSelectFirst() {
+        super.reloadAndSelectFirst()
+        // Row 0 may already have been selected, but hold another session now.
+        updatePreview()
+    }
+
+    @objc func tableViewSelectionDidChange(_ notification: Notification) {
+        updatePreview()
+    }
+
     override func queryChanged(_ query: String) {
         currentQuery = query
         applyFilter()
@@ -162,7 +181,8 @@ final class SessionsPanel: FilterableListPanel {
         sessionsDelegate?.sessionsPanel(self, didSelect: record)
     }
 
-    /// ⌘↩ previews the selected session read-only instead of resuming it. A
+    /// ⌘↩ previews the selected session read-only instead of resuming it, and
+    /// again closes the preview. A
     /// command-key equivalent reaches the panel here even while the search
     /// field's field editor holds focus — plain Return does not; it goes via the
     /// `SearchFieldDelegate` and still resumes (`activateRow`), unchanged. The
@@ -183,9 +203,26 @@ final class SessionsPanel: FilterableListPanel {
     }
 
     private func previewSelectedRow() {
+        if let previewPanel, previewPanel.isVisible {
+            previewPanel.close()
+            return
+        }
         let row = tableView.selectedRow
         guard row >= 0, row < filtered.count else { return }
-        previewPanel.show(record: filtered[row])
+        let panel = previewPanel ?? SessionPreviewPanel()
+        previewPanel = panel
+        panel.onCloseWhileKey = { [weak self] in
+            guard let self, self.isVisible else { return }
+            self.makeKeyAndOrderFront(nil)
+        }
+        panel.show(record: filtered[row], beside: self)
+    }
+
+    /// Point an open preview at the selected session.
+    private func updatePreview() {
+        let row = tableView.selectedRow
+        guard let previewPanel, previewPanel.isVisible, row >= 0, row < filtered.count else { return }
+        previewPanel.load(filtered[row])
     }
 
     private func applyFilter() {
@@ -197,10 +234,10 @@ final class SessionsPanel: FilterableListPanel {
     }
 
     /// Title/metadata filter via `SessionQuery`, with one refinement over the
-    /// raw query: sessions whose *title/aiTitle* contain the phrase rank above
+    /// raw query: sessions whose title, aiTitle or last prompt contain the phrase rank above
     /// sessions that only matched via their cwd/repo path (typing "mac" matches
     /// everything under cortland-term-mac; those shouldn't bury actual title
-    /// hits). Newest-first is preserved within each group.
+    /// hits). Last-active-first is preserved within each group.
     private func applyShallowFilter() {
         // Turning Deep off mid-search must not let that search land on top of
         // the shallow rows a moment later.
@@ -214,6 +251,7 @@ final class SessionsPanel: FilterableListPanel {
             let needle = currentQuery.lowercased()
             let titleHits = matches.filter {
                 $0.title.lowercased().contains(needle) || $0.aiTitle?.lowercased().contains(needle) == true
+                    || $0.lastPrompt?.lowercased().contains(needle) == true
             }
             let pathOnly = matches.filter { record in !titleHits.contains(where: { $0.logPath == record.logPath }) }
             filtered = Array((titleHits + pathOnly).prefix(displayLimit))
@@ -427,6 +465,7 @@ final class SessionsPanel: FilterableListPanel {
     /// persists across opens; the next deep use rebuilds the index fresh.
     override func close() {
         super.close()
+        previewPanel?.close()
         deepIndex = nil
         snippets = [:]
         deepGeneration += 1
@@ -548,17 +587,20 @@ final class SessionsPanel: FilterableListPanel {
             forRowIndexes: IndexSet(integer: row),
             columnIndexes: IndexSet(integer: 0)
         )
+        // A new title can make the last-asked line appear.
+        tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integer: row))
     }
 }
 
 // MARK: - Row cell
 
-/// One session row: an agent glyph, the (aiTitle-preferred) title, and a muted
-/// subtitle of "agent · repo · relative age". Modeled on the palette's
+/// One session row: an agent glyph, the (aiTitle-preferred) title, the last thing
+/// asked (when the title doesn't already say it), and a muted subtitle of "agent · repo · relative age". Modeled on the palette's
 /// `PaletteActionCellView`, using `AppTheme` colors.
-private final class SessionRowCellView: NSTableCellView {
+final class SessionRowCellView: NSTableCellView {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
+    private let askedLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
 
     private static let ageFormatter: RelativeDateTimeFormatter = {
@@ -584,16 +626,24 @@ private final class SessionRowCellView: NSTableCellView {
         titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         titleLabel.textColor = AppTheme.primaryText
         titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        askedLabel.font = NSFont.systemFont(ofSize: 11)
+        askedLabel.textColor = AppTheme.mutedText
+        askedLabel.lineBreakMode = .byTruncatingTail
 
         subtitleLabel.font = NSFont.systemFont(ofSize: 11)
         subtitleLabel.textColor = AppTheme.mutedText
         subtitleLabel.lineBreakMode = .byTruncatingTail
-        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        // A stack, so a hidden last-asked line takes no space.
+        let lines = NSStackView(views: [titleLabel, askedLabel, subtitleLabel])
+        lines.orientation = .vertical
+        lines.alignment = .leading
+        lines.spacing = 1
+        lines.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(iconView)
-        addSubview(titleLabel)
-        addSubview(subtitleLabel)
+        addSubview(lines)
 
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
@@ -601,14 +651,10 @@ private final class SessionRowCellView: NSTableCellView {
             iconView.widthAnchor.constraint(equalToConstant: 18),
             iconView.heightAnchor.constraint(equalToConstant: 18),
 
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
-
-            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
-            subtitleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
-            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
-            subtitleLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4)
+            lines.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            lines.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
+            lines.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
+            lines.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -4)
         ])
     }
 
@@ -620,7 +666,9 @@ private final class SessionRowCellView: NSTableCellView {
             systemSymbolName: SessionsPanel.iconSymbol(for: record.agent),
             accessibilityDescription: record.agent.rawValue
         )
-        titleLabel.stringValue = record.aiTitle ?? record.generatedTitle ?? record.title
+        titleLabel.stringValue = record.displayTitle
+        askedLabel.stringValue = record.lastAsked ?? ""
+        askedLabel.isHidden = record.lastAsked == nil
         if let snippet, !snippet.isEmpty {
             subtitleLabel.stringValue = snippet
         } else {
@@ -633,7 +681,7 @@ private final class SessionRowCellView: NSTableCellView {
         if let repo = record.repo, !repo.isEmpty {
             parts.append(repo)
         }
-        if let age = relativeAge(record.timestamp) {
+        if let age = relativeAge(record.activityDate) {
             parts.append(age)
         }
         return parts.joined(separator: " · ")

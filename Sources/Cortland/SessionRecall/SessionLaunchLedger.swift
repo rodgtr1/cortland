@@ -177,7 +177,9 @@ nonisolated enum SessionLaunchLedger {
                 resumeCommand: resumeCommand(agent: record.agent, resumeID: record.resumeID, cwd: cwd),
                 logPath: record.logPath,
                 isRootThread: record.isRootThread,
-                generatedTitle: record.generatedTitle
+                generatedTitle: record.generatedTitle,
+                lastPrompt: record.lastPrompt,
+                lastActivity: record.lastActivity
             )
         }
     }

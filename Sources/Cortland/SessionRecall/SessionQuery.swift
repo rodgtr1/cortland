@@ -7,14 +7,14 @@ import Foundation
 /// Stateless and `nonisolated` so it can run off the main thread despite the
 /// module's `@MainActor` default isolation.
 nonisolated enum SessionQuery {
-    /// Filter, sort newest-first, and optionally cap `records`.
+    /// Filter, sort by last activity (newest first), and optionally cap `records`.
     ///
     /// - Parameters:
     ///   - agent: keep only this agent's sessions, when set.
     ///   - repo: case-insensitive substring matched against each record's repo
     ///     OR cwd.
     ///   - search: case-insensitive substring matched against title OR aiTitle
-    ///     OR cwd.
+    ///     OR the last prompt OR cwd.
     ///   - limit: cap applied *after* sorting; a negative limit is ignored.
     static func run(
         _ records: [SessionRecord],
@@ -42,13 +42,14 @@ nonisolated enum SessionQuery {
             results = results.filter { record in
                 record.title.lowercased().contains(needle)
                     || record.aiTitle?.lowercased().contains(needle) == true
+                    || record.lastPrompt?.lowercased().contains(needle) == true
                     || record.cwd?.lowercased().contains(needle) == true
             }
         }
 
-        // Newest first; records with no timestamp sink to the bottom.
+        // Last active first; records with no date sink to the bottom.
         results.sort { lhs, rhs in
-            switch (lhs.timestamp, rhs.timestamp) {
+            switch (lhs.activityDate, rhs.activityDate) {
             case let (l?, r?): return l > r
             case (_?, nil): return true
             case (nil, _?): return false

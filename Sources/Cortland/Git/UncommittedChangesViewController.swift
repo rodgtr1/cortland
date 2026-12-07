@@ -35,6 +35,11 @@ final class UncommittedChangesViewController: NSViewController {
     private var undoRewindButton: NSButton?
     /// The scope bar's Collapse All / Expand All button, in every pane.
     private var collapseAllButton: NSButton!
+    private var scopeBarButtons: NSStackView?
+    private var scopeBarHeight: NSLayoutConstraint?
+    /// The buttons beside the scope control, or under it in a narrow pane.
+    private var buttonsBeside: [NSLayoutConstraint] = []
+    private var buttonsBelow: [NSLayoutConstraint] = []
     /// Open PR… / PR #N, from the Git panel's pull request model when it
     /// follows this repository.
     private var pullRequestButton: NSButton?
@@ -134,6 +139,10 @@ final class UncommittedChangesViewController: NSViewController {
         }
         static let reviewBarHeight: CGFloat = 34
         static let scopeBarHeight: CGFloat = 30
+        /// What a row of buttons under the scope control adds.
+        static let scopeBarSecondRow: CGFloat = 26
+        /// Kept clear for the split's close button over the top trailing corner.
+        static let closeButtonInset: CGFloat = 38
         static let commentIconSize: CGFloat = 12
     }
 
@@ -266,6 +275,7 @@ final class UncommittedChangesViewController: NSViewController {
         let bar = NSView()
         bar.wantsLayer = true
         bar.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+        bar.layer?.masksToBounds = true
         bar.translatesAutoresizingMaskIntoConstraints = false
 
         let divider = NSView()
@@ -319,33 +329,55 @@ final class UncommittedChangesViewController: NSViewController {
             // Never squeeze the segments. A new pane lays out at zero width
             // first; a control compressed then keeps its segments crushed into
             // a sliver once it has room again, until a click relays them out.
-            // Too narrow a pane lets it run under the buttons instead.
+            // Too narrow a pane moves the buttons to a second row instead.
             control.setContentCompressionResistancePriority(.required, for: .horizontal)
-            let clearOfButtons = control.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -8)
-            clearOfButtons.priority = .defaultHigh
             NSLayoutConstraint.activate([
                 control.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: Metrics.horizontalPadding),
-                control.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-                clearOfButtons
+                control.centerYAnchor.constraint(equalTo: bar.topAnchor, constant: Metrics.scopeBarHeight / 2)
             ])
         }
+
+        let height = bar.heightAnchor.constraint(equalToConstant: Metrics.scopeBarHeight)
+        scopeBarHeight = height
+        scopeBarButtons = buttons
+        buttonsBeside = [
+            buttons.leadingAnchor.constraint(greaterThanOrEqualTo: bar.leadingAnchor, constant: Metrics.horizontalPadding),
+            buttons.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -Metrics.closeButtonInset),
+            buttons.centerYAnchor.constraint(equalTo: bar.topAnchor, constant: Metrics.scopeBarHeight / 2)
+        ]
+        buttonsBelow = [
+            buttons.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: Metrics.horizontalPadding),
+            buttons.centerYAnchor.constraint(
+                equalTo: bar.topAnchor, constant: Metrics.scopeBarHeight + Metrics.scopeBarSecondRow / 2 - 2
+            )
+        ]
+        NSLayoutConstraint.activate(buttonsBeside)
 
         NSLayoutConstraint.activate([
             bar.topAnchor.constraint(equalTo: view.topAnchor),
             bar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bar.heightAnchor.constraint(equalToConstant: Metrics.scopeBarHeight),
+            height,
 
             divider.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
             divider.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
-            divider.heightAnchor.constraint(equalToConstant: 1),
-
-            buttons.leadingAnchor.constraint(greaterThanOrEqualTo: bar.leadingAnchor, constant: Metrics.horizontalPadding),
-            buttons.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -Metrics.horizontalPadding),
-            buttons.centerYAnchor.constraint(equalTo: bar.centerYAnchor)
+            divider.heightAnchor.constraint(equalToConstant: 1)
         ])
         return bar.bottomAnchor
+    }
+
+    /// Puts the scope bar's buttons beside the scope control when both fit, else
+    /// under it.
+    private func arrangeScopeBar() {
+        guard let control = scopeControl, let buttons = scopeBarButtons, view.bounds.width > 0 else { return }
+        let needed = Metrics.horizontalPadding + control.intrinsicContentSize.width + 8
+            + buttons.fittingSize.width + Metrics.closeButtonInset
+        let below = needed > view.bounds.width
+        guard below != buttonsBelow[0].isActive else { return }
+        NSLayoutConstraint.deactivate(below ? buttonsBeside : buttonsBelow)
+        NSLayoutConstraint.activate(below ? buttonsBelow : buttonsBeside)
+        scopeBarHeight?.constant = Metrics.scopeBarHeight + (below ? Metrics.scopeBarSecondRow : 0)
     }
 
     /// The project's checks under the scope bar (`ChecksView`), in a pane
@@ -370,9 +402,11 @@ final class UncommittedChangesViewController: NSViewController {
         guard let model = PullRequestModel.shared, model.follows(repositoryPath),
               model.state == .none || model.state == .pullRequest else {
             button.isHidden = true
+            view.needsLayout = true
             return
         }
         button.isHidden = false
+        view.needsLayout = true
         button.isEnabled = model.operation == nil
         if model.state == .pullRequest, let pr = model.pr {
             button.title = "PR #\(pr.number)"
@@ -428,6 +462,7 @@ final class UncommittedChangesViewController: NSViewController {
         rewindButton?.toolTip = rewind.toolTip
         undoRewindButton?.isEnabled = !isRewinding && undo.isEnabled
         undoRewindButton?.toolTip = undo.toolTip
+        view.needsLayout = true  // what fits beside the scope control may change
     }
 
     /// Rewind waits for the agent in the pane that took the snapshot.
@@ -1176,6 +1211,11 @@ final class UncommittedChangesViewController: NSViewController {
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
+    override func viewWillLayout() {
+        super.viewWillLayout()
+        arrangeScopeBar()
+    }
+
     override func viewDidLayout() {
         super.viewDidLayout()
         fitDiffHeights()
@@ -1450,7 +1490,7 @@ final class UncommittedChangesViewController: NSViewController {
         path.font = NSFont.systemFont(ofSize: 12)
         path.textColor = DiffColors.context
         path.lineBreakMode = .byTruncatingMiddle
-        path.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        path.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
         path.setContentHuggingPriority(.required, for: .horizontal)
         path.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1458,7 +1498,9 @@ final class UncommittedChangesViewController: NSViewController {
         fileName.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         fileName.textColor = AppTheme.primaryText
         fileName.lineBreakMode = .byTruncatingMiddle
-        fileName.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        // A long name truncates instead of widening the document past the pane:
+        // weaker than anything in the stack's layout, but the directory goes first.
+        fileName.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(2), for: .horizontal)
         fileName.setContentHuggingPriority(.required, for: .horizontal)
         fileName.translatesAutoresizingMaskIntoConstraints = false
 
@@ -2691,7 +2733,7 @@ private final class ChangeSectionHeaderView: NSView {
 }
 
 /// One file's row in the file list: its status, its path (directory dimmed,
-/// truncated in the middle when narrow), and its counts. A click anywhere on
+/// truncated at the start when narrow), and its counts. A click anywhere on
 /// it reports through `onClick`.
 final class ChangesFileListRowView: NSView {
     let path: String
@@ -2704,8 +2746,7 @@ final class ChangesFileListRowView: NSView {
         pathLabel = NSTextField(labelWithString: "")
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        pathLabel.lineBreakMode = .byTruncatingMiddle
-        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pathLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
         pathLabel.translatesAutoresizingMaskIntoConstraints = false
         applyPathText()
 
@@ -2738,13 +2779,18 @@ final class ChangesFileListRowView: NSView {
 
     private func applyPathText() {
         let directory = (path as NSString).deletingLastPathComponent
+        // Attributed text ignores the label's lineBreakMode and would wrap.
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingHead
         let text = NSMutableAttributedString(string: directory.isEmpty ? "" : directory + "/", attributes: [
             .font: NSFont.systemFont(ofSize: 12),
-            .foregroundColor: DiffColors.context
+            .foregroundColor: DiffColors.context,
+            .paragraphStyle: style
         ])
         text.append(NSAttributedString(string: (path as NSString).lastPathComponent, attributes: [
             .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: isViewed ? AppTheme.mutedText : AppTheme.primaryText
+            .foregroundColor: isViewed ? AppTheme.mutedText : AppTheme.primaryText,
+            .paragraphStyle: style
         ]))
         pathLabel.attributedStringValue = text
     }
