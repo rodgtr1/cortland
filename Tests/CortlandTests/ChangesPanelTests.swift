@@ -638,6 +638,53 @@ final class ChangesPanelTests: XCTestCase {
         XCTAssertTrue(waitUntil { vc._displayedSectionCount == 2 })
     }
 
+    func testShowingAFileLeavesThisTurn() throws {
+        let rig = try makeWorktreeRig(branches: [], prefix: "scope")
+        try write("changed\n", to: rig.root + "/src/a.txt")
+        let vc = UncommittedChangesViewController(repositoryPath: rig.root)
+        // A hidden pane doesn't refresh.
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = vc
+        XCTAssertTrue(waitUntil { vc._displayedSectionCount == 1 })
+
+        // No turn was recorded, so This turn has no files.
+        vc.showTurn(following: UUID())
+        XCTAssertTrue(waitUntil { vc._displayedSectionCount == 0 })
+
+        vc.reload(focusedFilePath: rig.root + "/src/a.txt")
+        XCTAssertTrue(waitUntil(timeout: 3) { vc._displayedSectionCount == 1 })
+    }
+
+    func testPanelNamesAFileByItsFullPath() throws {
+        let rig = try makeWorktreeRig(branches: [], prefix: "click")
+        try write("changed\n", to: rig.root + "/src/a.txt")
+        let panel = ChangesPanelViewController()
+        let delegate = FileRequestRecorder()
+        panel.delegate = delegate
+        _ = panel.view
+        panel.gitStatusModel.showRepository(rig.root)
+        func tables(_ view: NSView) -> [NSTableView] {
+            ((view as? NSTableView).map { [$0] } ?? []) + view.subviews.flatMap(tables)
+        }
+        func fileTable() -> NSTableView? {
+            tables(panel.view).first { $0.numberOfColumns == 3 && $0.numberOfRows == 1 }
+        }
+        XCTAssertTrue(waitUntil { fileTable() != nil })
+        let table = try XCTUnwrap(fileTable())
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        let returnKey = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
+        ))
+        table.keyDown(with: returnKey)
+        XCTAssertEqual(delegate.uncommitted, [rig.root + "/src/a.txt"])
+    }
+
     // MARK: - Review round 1 regression tests
 
     func testSlowPushDoesNotBlockStagingInAnotherWorktree() throws {
@@ -808,4 +855,17 @@ final class ChangesPanelTests: XCTestCase {
         XCTAssertEqual(host2.focusedPaneIDs, [userTerminal.id])
         XCTAssertTrue(host2.createdTabs.isEmpty)
     }
+}
+
+@MainActor private final class FileRequestRecorder: ChangesPanelDelegate {
+    var uncommitted: [String?] = []
+    func changesPanelTabs(_ panel: ChangesPanelViewController) -> [TabModel] { [] }
+    func changesPanel(_ panel: ChangesPanelViewController, didRequestUncommittedChangesFor repositoryPath: String, focusedFilePath: String?) {
+        uncommitted.append(focusedFilePath)
+    }
+    func changesPanel(_ panel: ChangesPanelViewController, didRequestBranchChangesFor repositoryPath: String, defaultBranch: String, focusedFilePath: String?) {}
+    func changesPanel(_ panel: ChangesPanelViewController, didRequestOpenFile url: URL) {}
+    func changesPanel(_ panel: ChangesPanelViewController, didRequestOpenWorktree path: String, command: [String]?) {}
+    func changesPanel(_ panel: ChangesPanelViewController, didRequestRetargetChanges repositoryPath: String) {}
+    func changesPanel(_ panel: ChangesPanelViewController, didUpdateTitle title: String) {}
 }

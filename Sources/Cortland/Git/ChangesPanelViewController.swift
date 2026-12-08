@@ -877,7 +877,7 @@ final class ChangesPanelViewController: NSViewController {
         uncommittedTableView.action = #selector(uncommittedTableClicked)
         uncommittedTableView.onReturnKey = { [weak self] row in
             guard let self, let file = self.gitStatusModel.files[safe: row] else { return }
-            self.delegate?.changesPanel(self, didRequestUncommittedChangesFor: self.currentRoot, focusedFilePath: file.path)
+            self.delegate?.changesPanel(self, didRequestUncommittedChangesFor: self.currentRoot, focusedFilePath: self.fullPath(file.path, in: self.currentRoot))
         }
         uncommittedTableView.onSpaceKey = { [weak self] row in
             guard let self, let file = self.gitStatusModel.files[safe: row] else { return }
@@ -1994,10 +1994,15 @@ final class ChangesPanelViewController: NSViewController {
         }
     }
 
+    /// The changes pane finds a file by its absolute path; git lists relative ones.
+    private func fullPath(_ path: String, in root: String) -> String {
+        URL(fileURLWithPath: root).appendingPathComponent(path).path
+    }
+
     @objc private func uncommittedTableClicked() {
         let row = uncommittedTableView.clickedRow
         guard let file = gitStatusModel.files[safe: row] else { return }
-        delegate?.changesPanel(self, didRequestUncommittedChangesFor: currentRoot, focusedFilePath: file.path)
+        delegate?.changesPanel(self, didRequestUncommittedChangesFor: currentRoot, focusedFilePath: fullPath(file.path, in: currentRoot))
     }
 
     @objc private func committedTableClicked() {
@@ -2008,7 +2013,7 @@ final class ChangesPanelViewController: NSViewController {
             self,
             didRequestBranchChangesFor: currentRoot,
             defaultBranch: gitStatusModel.branchDiffBaseBranch,
-            focusedFilePath: file.path
+            focusedFilePath: fullPath(file.path, in: currentRoot)
         )
     }
 
@@ -2186,7 +2191,7 @@ final class ChangesPanelViewController: NSViewController {
 
     @objc private func fileMenuShowChanges() {
         guard let file = contextMenuFile, !contextMenuFileRoot.isEmpty else { return }
-        delegate?.changesPanel(self, didRequestUncommittedChangesFor: contextMenuFileRoot, focusedFilePath: file.path)
+        delegate?.changesPanel(self, didRequestUncommittedChangesFor: contextMenuFileRoot, focusedFilePath: fullPath(file.path, in: contextMenuFileRoot))
     }
 
     @objc private func fileMenuOpenInEditor() {

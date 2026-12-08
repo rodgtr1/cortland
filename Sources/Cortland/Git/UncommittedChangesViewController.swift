@@ -248,8 +248,16 @@ final class UncommittedChangesViewController: NSViewController {
         )
     }
 
+    /// Shows everything the pane was opened on, leaving This turn or This
+    /// session, which may not include the file asked for.
     func reload(focusedFilePath: String?) {
         self.focusedFilePath = focusedFilePath
+        if scope != .uncommitted {
+            scope = .uncommitted
+            scopeControl?.selectedSegment = ChangesScope.allCases.firstIndex(of: .uncommitted) ?? 0
+            rewindOffer = nil
+            updateRewindButtons()
+        }
         loadChanges()
     }
 
