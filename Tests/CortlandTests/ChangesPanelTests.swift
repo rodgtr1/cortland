@@ -668,6 +668,53 @@ final class ChangesPanelTests: XCTestCase {
         })
     }
 
+    /// A clone with a commit of its own whose origin has another, both unpulled.
+    private func makeDivergedClone(_ prefix: String) throws -> String {
+        let rig = try makeWorktreeRig(branches: [], prefix: prefix)
+        let clone = URL(fileURLWithPath: rig.root).deletingLastPathComponent().appendingPathComponent("clone").path
+        try git(["clone", "-q", rig.root, clone], in: rig.root)
+        try git(["config", "user.email", "test@example.com"], in: clone)
+        try git(["config", "user.name", "Test"], in: clone)
+        for (dir, name) in [(rig.root, "theirs"), (clone, "ours")] {
+            try write(name, to: dir + "/\(name).txt")
+            try git(["add", "."], in: dir)
+            try git(["commit", "-qm", name], in: dir)
+        }
+        return clone
+    }
+
+    private func pull(in clone: String) -> (ok: Bool, text: String)? {
+        let model = GitStatusModel()
+        model.showRepository(clone)
+        XCTAssertTrue(waitUntil { model.currentBranch == "main" })
+        var result: (ok: Bool, text: String)?
+        model.pull { result = ($0, $1 ?? "") }
+        XCTAssertTrue(waitUntil { result != nil })
+        return result
+    }
+
+    func testPullCombinesNewCommitsOnBothSides() throws {
+        let clone = try makeDivergedClone("pull")
+        try write("unsaved\n", to: clone + "/src/a.txt")
+        let result = try XCTUnwrap(pull(in: clone))
+        XCTAssertTrue(result.ok, result.text)
+        let log = try git(["log", "--format=%s"], in: clone)
+        XCTAssertTrue(log.contains("ours") && log.contains("theirs"), log)
+        XCTAssertEqual(try String(contentsOfFile: clone + "/src/a.txt", encoding: .utf8), "unsaved\n")
+    }
+
+    func testPullFollowsGitConfig() throws {
+        let rebasing = try makeDivergedClone("pull-rebase")
+        try git(["config", "branch.main.rebase", "true"], in: rebasing)
+        XCTAssertEqual(pull(in: rebasing)?.ok, true)
+        XCTAssertEqual(try git(["log", "--format=%s"], in: rebasing), "ours\ntheirs\nfirst\n")
+
+        let ffOnly = try makeDivergedClone("pull-ff")
+        try git(["config", "pull.ff", "only"], in: ffOnly)
+        XCTAssertEqual(pull(in: ffOnly)?.ok, false)
+        XCTAssertEqual(try git(["log", "--format=%s"], in: ffOnly), "ours\nfirst\n")
+    }
+
     func testDiscardChecksCurrentKindBeforeActing() throws {
         let rig = try makeWorktreeRig(branches: ["one"], prefix: "discard-kind")
         let root = rig.at("one")

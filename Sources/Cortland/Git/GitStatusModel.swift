@@ -861,7 +861,21 @@ class GitStatusModel {
     }
 
     func pull(completion: (@MainActor (Bool, String?) -> Void)? = nil) {
-        runUserOperation(.pull, title: "Pull", arguments: ["pull"], completion: completion)
+        let root = _repositoryPath
+        guard !root.isEmpty, operations[root] == nil else { return }
+        // With new commits on both sides, git refuses to pull unless it's told
+        // whether to merge or rebase. Merge when the person's config doesn't say.
+        let branchKey = "branch.\(currentBranch).rebase"
+        executeGitCommandWithOutput(
+            ["config", "--get-regexp", #"^(pull\.(rebase|ff)|branch\..*\.rebase)$"#], in: root, serializeInRoot: false
+        ) { [weak self] _, output, _ in
+            guard let self else { return }
+            let configured = (output ?? "").split(separator: "\n").contains {
+                $0.hasPrefix("pull.") || $0.hasPrefix(branchKey + " ")
+            }
+            self.runUserOperation(.pull, title: "Pull", arguments: configured ? ["pull"] : ["pull", "--no-rebase"],
+                                  in: root, completion: completion)
+        }
     }
 
     func push(completion: (@MainActor (Bool, String?) -> Void)? = nil) {
@@ -876,9 +890,10 @@ class GitStatusModel {
         _ op: Operation,
         title: String,
         arguments: [String],
+        in explicitRoot: String? = nil,
         completion: (@MainActor (Bool, String?) -> Void)?
     ) {
-        let root = _repositoryPath
+        let root = explicitRoot ?? _repositoryPath
         guard !root.isEmpty, operations[root] == nil else { return }
         setOperation(op, for: root)
         // Network operations (pull/push/fetch) can take minutes; run them
