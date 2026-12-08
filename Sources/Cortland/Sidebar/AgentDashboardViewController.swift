@@ -1236,6 +1236,18 @@ private final class ApprovalCardView: NSView {
         ])
         diffScroll = scroll
 
+        if approval.isTruncated {
+            let notice = NSAttributedString(
+                string: "Edit is too large to display in full.",
+                attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]
+            )
+            textView.textStorage?.setAttributedString(notice)
+            return
+        }
+
         let (old, new, path) = (approval.old, approval.new, approval.path)
         DispatchQueue.global(qos: .userInitiated).async { [weak textView] in
             let diffText = UnifiedDiff.text(old: old, new: new, path: path)

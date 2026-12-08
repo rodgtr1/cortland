@@ -694,7 +694,9 @@ final class DaemonReattachTests: XCTestCase {
         XCTAssertEqual(clipboard.string(forType: .string), "mine")
         XCTAssertEqual(alerts.count, 0)
         XCTAssertFalse(pane.failedCommandAttention)
-        XCTAssertEqual(pane.agentState, .idle)
+        // Step 2a: cortlandd tracks OSC 666 live and restores .working on reattach
+        // (with alerts.count == 0 above, so replay still has no alert side effects).
+        XCTAssertEqual(pane.agentState, .working)
         XCTAssertNil(try terminal(pane).turnSnapshotRequestedAt)
         XCTAssertEqual(try serverBanners(pane), 0)
 

@@ -2,25 +2,6 @@ import Foundation
 import Cocoa
 import CortlandTelemetryCore
 
-enum AgentState: String, Codable, CaseIterable {
-    case idle       // No agent activity
-    case working    // Agent is processing
-    case ready      // Agent is ready for input (waiting for user)
-    case done       // Agent finished the last run
-
-    /// Higher values require more immediate attention. Used to aggregate
-    /// per-pane state into the tab indicator without one idle pane masking a
-    /// working or blocked sibling.
-    var priority: Int {
-        switch self {
-        case .idle: return 0
-        case .done: return 1
-        case .working: return 2
-        case .ready: return 3
-        }
-    }
-}
-
 /// One pane's reported usage plus its cost priced at that pane's own model.
 struct PaneTelemetry: Equatable {
     let paneID: UUID

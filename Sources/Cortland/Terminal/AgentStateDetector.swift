@@ -31,6 +31,9 @@ final class AgentStateDetector {
     // and no hook reports that, so the screen scrape runs even though the pane is
     // hook-authoritative. See `applyExplicitState`.
     private var escalationWatch = false
+    /// True only when the most recent state transition was a gated escalation
+    /// from working to ready detected by `pollForBlockedState`.
+    private(set) var lastTransitionWasGatedEscalation = false
     // nonisolated(unsafe) only so deinit's off-main branch can hand the timers
     // to the main queue for invalidation; every other access is MainActor.
     nonisolated(unsafe) private var agentDoneTimer: Timer?
@@ -48,30 +51,14 @@ final class AgentStateDetector {
     /// Maps a raw OSC 666 status token to an agent state; nil for unknown
     /// tokens.
     nonisolated static func state(fromStatus status: String) -> AgentState? {
-        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "busy", "working", "running":
-            return .working
-        case "ready", "prompt", "waiting", "needs-user", "needs_user":
-            return .ready
-        case "done", "finished", "complete":
-            return .done
-        case "idle", "clear", "reset":
-            return .idle
-        case "gated":
-            // An approval request a machine reviewer is answering: the agent is
-            // still working, and the pane must not say "Needs input" for a
-            // question the human was never asked.
-            return .working
-        default:
-            return nil
-        }
+        AgentStatusTokens.state(fromStatus: status)
     }
 
     /// Whether a raw status token is an approval request under a machine
     /// reviewer, which is `.working` like any other but wants the escalation
     /// watch armed.
     nonisolated static func isGated(_ raw: String) -> Bool {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "gated"
+        AgentStatusTokens.isGated(raw)
     }
 
     /// Applies an explicit OSC 666 status report. Unknown tokens are ignored
@@ -136,7 +123,7 @@ final class AgentStateDetector {
         if !actionablePromptMarkers.isEmpty {
             agentDoneTimer?.invalidate()
             agentDoneTimer = nil
-            notifyStateChange(.ready)
+            notifyStateChange(.ready, gatedEscalation: escalationWatch)
         } else if Self.containsAgentWorkingCue(normalizedCurrentOutput),
                   state != .ready {
             notifyStateChange(.working)
@@ -191,9 +178,7 @@ final class AgentStateDetector {
     /// briefly; the submit that follows resumes the agent and the next hook
     /// report re-asserts the truth either way.
     nonisolated static func isPromptAnswerKey(_ bytes: ArraySlice<UInt8>) -> Bool {
-        guard let last = bytes.last else { return false }
-        if last == 0x0D || last == 0x0A { return true }             // CR / LF
-        return bytes.count == 1 && (0x31...0x39).contains(last)     // '1'-'9'
+        AgentStatusTokens.isPromptAnswerKey(bytes)
     }
 
     /// Returns agent tracking to a clean slate (state idle, heuristics
@@ -251,10 +236,11 @@ final class AgentStateDetector {
         }
     }
 
-    private func notifyStateChange(_ state: AgentState) {
+    private func notifyStateChange(_ state: AgentState, gatedEscalation: Bool = false) {
         guard state != self.state else { return }
         let previousState = self.state
         self.state = state
+        lastTransitionWasGatedEscalation = gatedEscalation
 
         // Blocked-polling scrapes the visible screen for permission dialogs —
         // a heuristic only needed when no hook reports .ready. Hook-authoritative
@@ -407,7 +393,7 @@ final class AgentStateDetector {
         if !visibleMarkers.subtracting(suppressedPromptMarkers).isEmpty {
             agentDoneTimer?.invalidate()
             agentDoneTimer = nil
-            notifyStateChange(.ready)
+            notifyStateChange(.ready, gatedEscalation: escalationWatch)
         }
     }
 

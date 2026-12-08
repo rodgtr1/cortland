@@ -1468,11 +1468,21 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         reopenedCommand = session.command == true
         recovering = session
 
-        pty.onAttach = { [weak self, weak view] size, exited in
+        pty.onAttach = { [weak self, weak view, weak pty] size, exited in
             self?.sessionToReopen = nil
             self?.daemonSessionID = session.id
             self?.sessionHadExited = exited
             view?.prepareForReplay(cols: size.cols, rows: size.rows)
+            if let daemonState = pty?.attachedAgentState,
+               let parsed = AgentState(rawValue: daemonState.state),
+               daemonState.hookAuthoritative || parsed != .idle {
+                self?.recovering = nil
+                self?.agentStateDetector.recover(parsed, hookAuthoritative: daemonState.hookAuthoritative)
+                self?.lastAgentState = parsed
+                if parsed != .idle {
+                    self?.delegate?.terminalDidRecoverAgentState(self!, state: parsed)
+                }
+            }
         }
         pty.onReplayDone = { [weak self] in self?.replayDidFinish() }
         pty.onUnavailable = { [weak self] reason in
@@ -2321,9 +2331,28 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// Reports a state Cortland itself knows the agent to be in — the edit-gate
     /// desk parking a pane on its hook. Carries the same authority as a hook's
     /// own report, because the agent really is blocked in that hook.
+    /// True when the pane's latest state change was a gated-approval escalation
+    /// detected by screen polling.
+    var lastTransitionWasGatedEscalation: Bool {
+        agentStateDetector.lastTransitionWasGatedEscalation
+    }
+
     func applyAgentStatusReport(_ state: AgentState) {
         finishRecovery()
         agentStateDetector.handleStatusReport(state)
+    }
+
+    /// Applies an authoritative state update pushed by `cortlandd` over the
+    /// window control channel (Step 2a).
+    func applyDaemonAgentState(_ state: AgentState, hookAuthoritative: Bool) {
+        recovering = nil
+        if hookAuthoritative {
+            agentStateDetector.handleStatusReport(state)
+        } else {
+            agentStateDetector.recover(state, hookAuthoritative: false)
+            lastAgentState = state
+            delegate?.terminalDidRecoverAgentState(self, state: state)
+        }
     }
 
     @discardableResult

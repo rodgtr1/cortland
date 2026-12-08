@@ -154,6 +154,8 @@ final class DiffApprovalCoordinator {
     /// list exists to force a human decision, so without a window to review in
     /// they fail CLOSED (reject) rather than slip through unreviewed.
     func prepareForWindowClose() {
+        // When cortlandd owns approvals, parked requests survive window close.
+        guard queue.daemonResolver == nil else { return }
         queue.drainAll { [weak self] entry in
             let alwaysAsk = self?.isAlwaysAsk(entry.path, pane: entry.paneID) ?? true
             return ApprovalOutcome(accepted: !alwaysAsk, remember: .none)

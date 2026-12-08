@@ -21,8 +21,8 @@ public enum DaemonProtocol {
     public static let replayChunkSize = 64 * 1024
 }
 
-/// The Milestone 1 frame types, with the codes from `enum class FrameType` in
-/// daemonprotocol.h. Handoff (0x11...0x18) and Milestone 2+ frames are not
+/// The cortlandd frame types, with the codes from `enum class FrameType` in
+/// daemonprotocol.h. Handoff (0x11...0x18) and Milestone 3+ frames are not
 /// modelled; they decode as `DaemonMessage.unknown`.
 public enum FrameType: UInt8, Sendable, CaseIterable {
     case hello = 0x01
@@ -41,6 +41,13 @@ public enum FrameType: UInt8, Sendable, CaseIterable {
     case ack = 0x0E
     case list = 0x0F
     case sessionList = 0x10
+    // Milestone 2 (Step 2a): window control channel (protocol v2 additive frames).
+    case windowAttach = 0x20
+    case windowAttachAck = 0x21
+    case stateEvent = 0x22
+    case windowUpdate = 0x23
+    case forwardRequest = 0x24
+    case forwardResponse = 0x25
     case error = 0x7F
 }
 

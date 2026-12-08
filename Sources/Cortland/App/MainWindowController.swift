@@ -704,6 +704,7 @@ class MainWindowController: NSWindowController {
 
         notificationCoordinator?.updateConfig(newConfig.notifications ?? NotificationsConfig())
         syncAgentAutoApprove()
+        automationCoordinator?.notifyDaemonConfigReload()
         verifyModel.reloadAll()
     }
 
@@ -1050,11 +1051,13 @@ class MainWindowController: NSWindowController {
 
     private func updateTabBar() {
         tabBarView.updateTabs(tabs, activeIndex: activeTabIndex)
+        automationCoordinator?.notifyDaemonTabTitles()
     }
 
     func syncSidebarToActiveTab() {
         // Keep the agents panel's highlighted row on the active tab's agent.
         sidebarContainerView.refreshAgents()
+        automationCoordinator?.notifyDaemonFocus(paneID: tabs[safe: activeTabIndex]?.activePane?.id)
 
         guard let directory = currentSidebarDirectoryForActiveTab() else { return }
         let paneID = tabs[safe: activeTabIndex]?.activePane?.id.uuidString
@@ -1805,7 +1808,28 @@ extension MainWindowController: SidebarContainerDelegate {
         automationCoordinator = AutomationCoordinator(host: self)
         IPCServer.shared.delegate = automationCoordinator
         automationCoordinator.setSessionTitles(config.sessionTitles ?? SessionTitlesConfig())
+
+        if let launcher = DaemonPty.launcher {
+            let client = DaemonControlClient()
+            if client.attach(
+                launcher: launcher,
+                controlSocketPath: launcher.controlSocketPath,
+                configPath: launcher.configPath,
+                sessionAutoApprove: sessionAutoApproveEdits,
+                timeout: 2.0
+            ) {
+                automationCoordinator.attachDaemonControlClient(client) {
+                    IPCServer.shared.start()
+                }
+                return
+            }
+            Log.info("DaemonControlClient fallback to in-process IPCServer: \(client.lastError ?? "unavailable")", category: "ipc")
+        }
         IPCServer.shared.start()
+    }
+
+    func detachDaemonControlClient() {
+        automationCoordinator?.detachDaemonControlClient()
     }
 }
 
@@ -2154,6 +2178,7 @@ extension MainWindowController: AutomationHost {
     func toggleAutoApproveEdits() {
         sessionAutoApproveEdits.toggle()
         syncAgentAutoApprove()
+        automationCoordinator?.notifyDaemonSessionAutoApprove(sessionAutoApproveEdits)
     }
 
     func automationSplitController(forTab tabID: UUID) -> PaneSplitController? {

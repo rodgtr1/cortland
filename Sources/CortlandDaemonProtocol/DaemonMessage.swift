@@ -28,8 +28,14 @@ public enum DaemonMessage: Equatable, Sendable {
     case ack(AckReply)
     case list
     case sessionList(SessionList)
+    case windowAttach(WindowAttachRequest)
+    case windowAttachAck(WindowAttachAck)
+    case stateEvent([String: JSONValue])
+    case windowUpdate([String: JSONValue])
+    case forwardRequest(ForwardRequestMessage)
+    case forwardResponse(ForwardResponseMessage)
     case error(String)
-    /// A frame type this module does not model (handoff, Milestone 2+, or unassigned).
+    /// A frame type this module does not model (handoff, Milestone 3+, or unassigned).
     case unknown(type: UInt8, payload: Data)
 
     public var frame: DaemonFrame {
@@ -69,6 +75,12 @@ public enum DaemonMessage: Equatable, Sendable {
             case .ack(let v): return DaemonFrame(.ack, payload: try encodeJSON(v))
             case .list: return DaemonFrame(.list)
             case .sessionList(let v): return DaemonFrame(.sessionList, payload: try encodeJSON(v))
+            case .windowAttach(let v): return DaemonFrame(.windowAttach, payload: try encodeJSON(v))
+            case .windowAttachAck(let v): return DaemonFrame(.windowAttachAck, payload: try encodeJSON(v))
+            case .stateEvent(let v): return DaemonFrame(.stateEvent, payload: try encodeJSON(v))
+            case .windowUpdate(let v): return DaemonFrame(.windowUpdate, payload: try encodeJSON(v))
+            case .forwardRequest(let v): return DaemonFrame(.forwardRequest, payload: try encodeJSON(v))
+            case .forwardResponse(let v): return DaemonFrame(.forwardResponse, payload: try encodeJSON(v))
             case .error(let message): return DaemonFrame(.error, payload: Data(message.utf8))
             case .unknown(let type, let payload): return DaemonFrame(type: type, payload: payload)
             }
@@ -129,6 +141,12 @@ public enum DaemonMessage: Equatable, Sendable {
         case .ack: self = .ack(try decodeJSON(type, p))
         case .list: self = .list
         case .sessionList: self = .sessionList(try decodeJSON(type, p))
+        case .windowAttach: self = .windowAttach(try decodeJSON(type, p))
+        case .windowAttachAck: self = .windowAttachAck(try decodeJSON(type, p))
+        case .stateEvent: self = .stateEvent(try decodeJSON(type, p))
+        case .windowUpdate: self = .windowUpdate(try decodeJSON(type, p))
+        case .forwardRequest: self = .forwardRequest(try decodeJSON(type, p))
+        case .forwardResponse: self = .forwardResponse(try decodeJSON(type, p))
         case .error: self = .error(String(decoding: p, as: UTF8.self))
         }
     }
@@ -284,7 +302,7 @@ public struct AttachRequest: Codable, Equatable, Sendable {
 }
 
 /// Attached (0x06): `{ok, sessionId?, pid?, exited?, exitCode?, replayBytes?, cols?,
-/// rows?, error?}`. `replayBytes` counts exactly the replay bytes (Output frames)
+/// rows?, agentState?, error?}`. `replayBytes` counts exactly the replay bytes (Output frames)
 /// before ReplayDone. `cols` and `rows` are additive Mac fields: the size the
 /// session had before this Attach, which its replay was written for.
 public struct AttachedReply: Codable, Equatable, Sendable {
@@ -296,10 +314,12 @@ public struct AttachedReply: Codable, Equatable, Sendable {
     public var replayBytes: Int?
     public var cols: Int?
     public var rows: Int?
+    public var agentState: AgentStateSnapshot?
     public var error: String?
 
     public init(ok: Bool, sessionId: String? = nil, pid: Int? = nil, exited: Bool? = nil, exitCode: Int? = nil,
-                replayBytes: Int? = nil, cols: Int? = nil, rows: Int? = nil, error: String? = nil) {
+                replayBytes: Int? = nil, cols: Int? = nil, rows: Int? = nil,
+                agentState: AgentStateSnapshot? = nil, error: String? = nil) {
         self.ok = ok
         self.sessionId = sessionId
         self.pid = pid
@@ -308,6 +328,7 @@ public struct AttachedReply: Codable, Equatable, Sendable {
         self.replayBytes = replayBytes
         self.cols = cols
         self.rows = rows
+        self.agentState = agentState
         self.error = error
     }
 }
@@ -335,7 +356,7 @@ public struct SessionList: Codable, Equatable, Sendable {
 }
 
 /// `{sessionId, pid, attached, exited, exitCode, replayBytes, busy?, cwd?, meta?,
-/// foregroundPid?, foregroundName?}`. The two foreground fields are additive Mac
+/// agentState?, foregroundPid?, foregroundName?}`. The two foreground fields are additive Mac
 /// fields that Linux ignores: the PTY's foreground process group and its leader's
 /// program name, absent once the session has exited.
 public struct SessionInfo: Codable, Equatable, Sendable {
@@ -348,11 +369,13 @@ public struct SessionInfo: Codable, Equatable, Sendable {
     public var busy: Bool?
     public var cwd: String?
     public var meta: [String: JSONValue]?
+    public var agentState: AgentStateSnapshot?
     public var foregroundPid: Int?
     public var foregroundName: String?
 
     public init(sessionId: String, pid: Int, attached: Bool, exited: Bool, exitCode: Int, replayBytes: Int,
                 busy: Bool? = nil, cwd: String? = nil, meta: [String: JSONValue]? = nil,
+                agentState: AgentStateSnapshot? = nil,
                 foregroundPid: Int? = nil, foregroundName: String? = nil) {
         self.sessionId = sessionId
         self.pid = pid
@@ -363,8 +386,132 @@ public struct SessionInfo: Codable, Equatable, Sendable {
         self.busy = busy
         self.cwd = cwd
         self.meta = meta
+        self.agentState = agentState
         self.foregroundPid = foregroundPid
         self.foregroundName = foregroundName
+    }
+}
+
+/// Optional per-session agent state snapshot carried on `Attached` (0x06),
+/// `SessionList` (0x10), `WindowAttachAck` (0x21), and `StateEvent` (0x22).
+public struct AgentStateSnapshot: Codable, Equatable, Sendable {
+    public var state: String
+    public var changedAtMs: Int64
+    public var hookAuthoritative: Bool
+    public var staleHelper: Bool?
+    public var name: String?
+    public var tabId: String?
+    public var tabTitle: String?
+    public var telemetry: [String: JSONValue]?
+    public var logPath: String?
+    public var agent: String?
+
+    public init(state: String, changedAtMs: Int64, hookAuthoritative: Bool,
+                staleHelper: Bool? = nil, name: String? = nil, tabId: String? = nil,
+                tabTitle: String? = nil, telemetry: [String: JSONValue]? = nil,
+                logPath: String? = nil, agent: String? = nil) {
+        self.state = state
+        self.changedAtMs = changedAtMs
+        self.hookAuthoritative = hookAuthoritative
+        self.staleHelper = staleHelper
+        self.name = name
+        self.tabId = tabId
+        self.tabTitle = tabTitle
+        self.telemetry = telemetry
+        self.logPath = logPath
+        self.agent = agent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "idle"
+        changedAtMs = try c.decodeIfPresent(Int64.self, forKey: .changedAtMs) ?? 0
+        hookAuthoritative = try c.decodeIfPresent(Bool.self, forKey: .hookAuthoritative) ?? false
+        staleHelper = try c.decodeIfPresent(Bool.self, forKey: .staleHelper)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        tabId = try c.decodeIfPresent(String.self, forKey: .tabId)
+        tabTitle = try c.decodeIfPresent(String.self, forKey: .tabTitle)
+        telemetry = try c.decodeIfPresent([String: JSONValue].self, forKey: .telemetry)
+        logPath = try c.decodeIfPresent(String.self, forKey: .logPath)
+        agent = try c.decodeIfPresent(String.self, forKey: .agent)
+    }
+}
+
+/// WindowAttach (0x20): `{controlSocketPath?, configPath?, sessionAutoApprove?}`.
+public struct WindowAttachRequest: Codable, Equatable, Sendable {
+    public var controlSocketPath: String?
+    public var configPath: String?
+    public var sessionAutoApprove: Bool?
+
+    public init(controlSocketPath: String? = nil, configPath: String? = nil, sessionAutoApprove: Bool? = nil) {
+        self.controlSocketPath = controlSocketPath
+        self.configPath = configPath
+        self.sessionAutoApprove = sessionAutoApprove
+    }
+}
+
+/// WindowAttachAck (0x21): `{ok, ownsControlSocket, controlSocketPath?, snapshot?, error?}`.
+public struct WindowAttachAck: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var ownsControlSocket: Bool
+    public var controlSocketPath: String?
+    public var snapshot: [String: JSONValue]?
+    public var error: String?
+
+    public init(ok: Bool, ownsControlSocket: Bool, controlSocketPath: String? = nil,
+                snapshot: [String: JSONValue]? = nil, error: String? = nil) {
+        self.ok = ok
+        self.ownsControlSocket = ownsControlSocket
+        self.controlSocketPath = controlSocketPath
+        self.snapshot = snapshot
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        ownsControlSocket = try c.decodeIfPresent(Bool.self, forKey: .ownsControlSocket) ?? false
+        controlSocketPath = try c.decodeIfPresent(String.self, forKey: .controlSocketPath)
+        snapshot = try c.decodeIfPresent([String: JSONValue].self, forKey: .snapshot)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+/// ForwardRequest (0x24): `{reqId, restricted, peerPid, callerPane?, request}`.
+public struct ForwardRequestMessage: Codable, Equatable, Sendable {
+    public var reqId: Int
+    public var restricted: Bool
+    public var peerPid: Int64
+    public var callerPane: String?
+    public var request: [String: JSONValue]
+
+    public init(reqId: Int, restricted: Bool = false, peerPid: Int64 = 0,
+                callerPane: String? = nil, request: [String: JSONValue]) {
+        self.reqId = reqId
+        self.restricted = restricted
+        self.peerPid = peerPid
+        self.callerPane = callerPane
+        self.request = request
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        reqId = try c.decodeIfPresent(Int.self, forKey: .reqId) ?? 0
+        restricted = try c.decodeIfPresent(Bool.self, forKey: .restricted) ?? false
+        peerPid = try c.decodeIfPresent(Int64.self, forKey: .peerPid) ?? 0
+        callerPane = try c.decodeIfPresent(String.self, forKey: .callerPane)
+        request = try c.decodeIfPresent([String: JSONValue].self, forKey: .request) ?? [:]
+    }
+}
+
+/// ForwardResponse (0x25): `{reqId, response}`.
+public struct ForwardResponseMessage: Codable, Equatable, Sendable {
+    public var reqId: Int
+    public var response: [String: JSONValue]
+
+    public init(reqId: Int, response: [String: JSONValue]) {
+        self.reqId = reqId
+        self.response = response
     }
 }
 
@@ -399,6 +546,41 @@ public enum JSONValue: Codable, Equatable, Sendable {
         case .array(let a): try c.encode(a)
         case .object(let o): try c.encode(o)
         }
+    }
+
+    public var stringValue: String? {
+        guard case .string(let s) = self else { return nil }
+        return s
+    }
+
+    public var boolValue: Bool? {
+        guard case .bool(let b) = self else { return nil }
+        return b
+    }
+
+    public var doubleValue: Double? {
+        guard case .number(let n) = self else { return nil }
+        return n
+    }
+
+    public var intValue: Int? {
+        guard case .number(let n) = self, n.rounded() == n, abs(n) < 1e15 else { return nil }
+        return Int(n)
+    }
+
+    public var int64Value: Int64? {
+        guard case .number(let n) = self, n.rounded() == n, abs(n) < 1e15 else { return nil }
+        return Int64(n)
+    }
+
+    public var arrayValue: [JSONValue]? {
+        guard case .array(let a) = self else { return nil }
+        return a
+    }
+
+    public var objectValue: [String: JSONValue]? {
+        guard case .object(let o) = self else { return nil }
+        return o
     }
 }
 

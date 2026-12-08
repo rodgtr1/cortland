@@ -1,0 +1,251 @@
+import Foundation
+
+/// Provider-neutral permission intent. The persisted string remains tolerant so
+/// configs written before Codex auto-review existed keep working: the old
+/// `claude-auto` spelling now means the shared safety-reviewed mode.
+public enum ApprovalMode: String, CaseIterable, Sendable {
+    case ask
+    case auto
+    case review
+    case bypass
+
+    public init(configValue: String) {
+        switch configValue.lowercased() {
+        case "auto": self = .auto
+        case "review", "claude-auto": self = .review
+        case "bypass": self = .bypass
+        default: self = .ask
+        }
+    }
+
+    public var autoApprovesEdits: Bool { self != .ask }
+}
+
+public struct ApprovalConfig: Codable, Sendable {
+    public var mode: String
+    public var autoAllow: [String]
+    public var alwaysAsk: [String]
+    public var worktreeAutoApprove: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case autoAllow = "auto_allow"
+        case alwaysAsk = "always_ask"
+        case worktreeAutoApprove = "worktree_auto_approve"
+    }
+
+    public init(mode: String = "ask", autoAllow: [String] = [], alwaysAsk: [String] = [], worktreeAutoApprove: Bool = false) {
+        self.mode = mode
+        self.autoAllow = autoAllow
+        self.alwaysAsk = alwaysAsk
+        self.worktreeAutoApprove = worktreeAutoApprove
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? mode
+        autoAllow = try container.decodeIfPresent([String].self, forKey: .autoAllow) ?? autoAllow
+        alwaysAsk = try container.decodeIfPresent([String].self, forKey: .alwaysAsk) ?? alwaysAsk
+        worktreeAutoApprove = try container.decodeIfPresent(Bool.self, forKey: .worktreeAutoApprove) ?? worktreeAutoApprove
+    }
+
+    /// True when edits should be approved without a popup.
+    public var autoApprove: Bool {
+        ApprovalMode(configValue: mode).autoApprovesEdits
+    }
+}
+
+/// How long a user-granted "approve & remember" allowance lasts. Every scope
+/// is session-only (cleared on relaunch), matching the Auto-approve Agent Edits
+/// menu toggle.
+public enum RememberScope: String, Sendable {
+    case none       // Just this once
+    case file       // This exact file, rest of session
+    case folder     // This folder and everything under it, rest of session
+    case session    // Every edit, rest of session (same as the menu toggle)
+
+    public static func parse(_ text: String?) -> RememberScope? {
+        guard let text, !text.isEmpty else { return RememberScope.none }
+        switch text {
+        case "none": return RememberScope.none
+        case "file": return .file
+        case "folder": return .folder
+        case "session": return .session
+        default: return nil
+        }
+    }
+}
+
+/// The outcome of a diff-approval decision: whether the edit was accepted, and
+/// whether the user asked to remember the decision for similar future edits.
+public struct ApprovalOutcome: Sendable {
+    public let accepted: Bool
+    public let remember: RememberScope
+
+    public init(accepted: Bool, remember: RememberScope) {
+        self.accepted = accepted
+        self.remember = remember
+    }
+
+    public static let rejected = ApprovalOutcome(accepted: false, remember: .none)
+}
+
+/// Session-scoped allowances the user granted through "approve & remember".
+/// In-memory only; relaunch resets it.
+public struct SessionApprovals: Sendable {
+    public var sessionWide = false
+    public private(set) var files: Set<String> = []
+    public private(set) var folders: [String] = []
+
+    public init() {}
+
+    public mutating func record(_ scope: RememberScope, path: String) {
+        let canonicalPath = ApprovalPolicy.canonical(path)
+        switch scope {
+        case .none:
+            break
+        case .file:
+            files.insert(canonicalPath)
+        case .folder:
+            folders.append((canonicalPath as NSString).deletingLastPathComponent)
+        case .session:
+            sessionWide = true
+        }
+    }
+
+    public func allows(_ path: String) -> Bool {
+        if sessionWide { return true }
+        let canonicalPath = ApprovalPolicy.canonical(path)
+        if files.contains(canonicalPath) { return true }
+        return folders.contains { folder in
+            canonicalPath == folder || canonicalPath.hasPrefix(folder + "/")
+        }
+    }
+}
+
+/// Decides whether an agent edit to a given path is approved silently or needs
+/// human review. Precedence, highest first:
+///   1. `always_ask` globs (fail closed on invalid patterns)
+///   2. session "approve & remember" allowances
+///   3. worktree-scoped auto-approve
+///   4. `auto_allow` globs (ignore over-broad or invalid patterns)
+///   5. global auto toggle
+public enum ApprovalPolicy {
+    public enum Decision: Sendable { case ask, allow }
+
+    public static func decide(
+        path: String,
+        globalAuto: Bool,
+        autoAllow: [String],
+        alwaysAsk: [String],
+        session: SessionApprovals,
+        workingRoot: String? = nil,
+        worktreeAutoApprove: Bool = false
+    ) -> Decision {
+        let canonicalPath = canonical(path)
+        for pattern in alwaysAsk {
+            switch globMatch(pattern, canonicalPath: canonicalPath) {
+            case .match, .invalid:
+                return .ask
+            case .noMatch:
+                continue
+            }
+        }
+        if session.allows(canonicalPath) { return .allow }
+        if worktreeAutoApprove, let workingRoot,
+           isPath(canonicalPath, withinRoot: canonical(workingRoot)) {
+            return .allow
+        }
+        for pattern in autoAllow {
+            if isOverBroad(pattern) { continue }
+            if globMatch(pattern, canonicalPath: canonicalPath) == .match { return .allow }
+        }
+        return globalAuto ? .allow : .ask
+    }
+
+    public static func isAlwaysAsk(path: String, alwaysAsk: [String]) -> Bool {
+        let canonicalPath = canonical(path)
+        return alwaysAsk.contains { pattern in
+            globMatch(pattern, canonicalPath: canonicalPath) != .noMatch
+        }
+    }
+
+    public static func isOverBroad(_ pattern: String) -> Bool {
+        let trimmed = pattern.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return true }
+        let probes = [
+            "/a",
+            "/z/y/x/w.txt",
+            "/Users/nobody/.env",
+            "/etc/hosts",
+        ]
+        return probes.allSatisfy { globMatch(trimmed, canonicalPath: $0) == .match }
+    }
+
+    public static func isPath(_ path: String, withinRoot root: String) -> Bool {
+        if path == root { return true }
+        let boundary = root.hasSuffix("/") ? root : root + "/"
+        return path.hasPrefix(boundary)
+    }
+
+    public static func canonical(_ path: String) -> String {
+        let expanded = (path as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else { return expanded }
+        return URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    public static func glob(_ pattern: String, matches path: String) -> Bool {
+        globMatch(pattern, canonicalPath: canonical(path)) == .match
+    }
+
+    public enum GlobResult: Sendable { case match, noMatch, invalid }
+
+    public static func globMatch(_ pattern: String, canonicalPath path: String) -> GlobResult {
+        guard !pattern.isEmpty else { return .noMatch }
+        let expandedPattern = (pattern as NSString).expandingTildeInPath
+        let anchored = expandedPattern.hasPrefix("/")
+        let body = regexBody(expandedPattern)
+        let prefix = anchored ? "^" : "(^|/)"
+        guard let regex = try? NSRegularExpression(pattern: prefix + body + "$", options: [.caseInsensitive]) else {
+            return .invalid
+        }
+        let range = NSRange(path.startIndex..., in: path)
+        return regex.firstMatch(in: path, range: range) != nil ? .match : .noMatch
+    }
+
+    private static func regexBody(_ pattern: String) -> String {
+        var result = ""
+        let chars = Array(pattern)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            switch c {
+            case "*":
+                if i + 1 < chars.count && chars[i + 1] == "*" {
+                    let prevIsBoundary = (i == 0) || (chars[i - 1] == "/")
+                    let afterIndex = i + 2
+                    let nextIsBoundary = afterIndex >= chars.count || chars[afterIndex] == "/"
+                    if prevIsBoundary && nextIsBoundary {
+                        result += ".*"
+                        i = afterIndex
+                        if i < chars.count && chars[i] == "/" { i += 1 }
+                        continue
+                    }
+                    result += "[^/]*"
+                    i += 2
+                    continue
+                }
+                result += "[^/]*"
+            case "?":
+                result += "[^/]"
+            case ".", "(", ")", "+", "|", "^", "$", "{", "}", "[", "]", "\\":
+                result += "\\" + String(c)
+            default:
+                result += String(c)
+            }
+            i += 1
+        }
+        return result
+    }
+}

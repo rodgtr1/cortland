@@ -16,6 +16,25 @@ public enum DaemonSocket {
         return (home as NSString).appendingPathComponent("Library/Application Support/Cortland/run/cortlandd.sock")
     }
 
+    /// `$CORTLAND_SOCKET_PATH` if set and non-empty, else `~/.config/cortland/cortland.sock`.
+    public static func defaultControlPath(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        if let path = environment["CORTLAND_SOCKET_PATH"], !path.isEmpty { return path }
+        let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
+        return (home as NSString).appendingPathComponent(".config/cortland/cortland.sock")
+    }
+
+    /// True when a process is actively listening on the Unix socket at `path`.
+    public static func isControlSocketAlive(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        guard let rc = withAddress(path, { Darwin.connect(fd, $0, $1) }) else { return false }
+        return rc == 0 || errno == EINPROGRESS
+    }
+
     /// Calls `body` with the socket address for `path`, or returns nil when the path is too long.
     public static func withAddress<T>(_ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T? {
         let bytes = Array(path.utf8)
@@ -87,12 +106,17 @@ public struct DaemonLauncher: Sendable {
     public var socketPath: String
     public var binaryPath: String
     public var environment: [String: String]
+    public var controlSocketPath: String?
+    public var configPath: String?
 
     public init(socketPath: String, binaryPath: String,
-                environment: [String: String] = ProcessInfo.processInfo.environment) {
+                environment: [String: String] = ProcessInfo.processInfo.environment,
+                controlSocketPath: String? = nil, configPath: String? = nil) {
         self.socketPath = socketPath
         self.binaryPath = binaryPath
         self.environment = environment
+        self.controlSocketPath = controlSocketPath
+        self.configPath = configPath
     }
 
     /// Held while starting a daemon, so panes opening together start one.
@@ -156,7 +180,13 @@ public struct DaemonLauncher: Sendable {
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT
                                               | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
 
-        let arguments: [String] = [binaryPath, "--socket", socketPath]
+        var arguments: [String] = [binaryPath, "--socket", socketPath]
+        if let controlSocketPath, !controlSocketPath.isEmpty {
+            arguments += ["--control-socket", controlSocketPath]
+        }
+        if let configPath, !configPath.isEmpty {
+            arguments += ["--config", configPath]
+        }
         let variables: [String] = environment.map { "\($0.key)=\($0.value)" }
         var argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) } + [nil]
         var envp: [UnsafeMutablePointer<CChar>?] = variables.map { strdup($0) } + [nil]

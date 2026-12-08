@@ -1,4 +1,6 @@
 import AppKit
+import CortlandDaemonProtocol
+import CortlandIPCCore
 import CortlandTelemetryCore
 
 /// The surface `AutomationCoordinator` needs from the window controller to
@@ -41,6 +43,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     /// Workers that report back, messages between panes, and tasks.
     let desk = WorkerDesk()
+
+    /// Connected when `cortlandd` owns the control socket (Step 2a).
+    private(set) var daemonControlClient: DaemonControlClient?
+    private var applyingDaemonState = false
 
     /// Owns the hook diff-approval queue, review presentation, and per-pane
     /// "approve & remember" grants. Reports the diff lifecycle back through
@@ -249,6 +255,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         if let error = renameError(for: pane, to: raw) { return error }
         guard case .success(let name) = PaneNames.normalized(raw) else { return nil }
         pane.name = name.isEmpty ? nil : name
+        notifyDaemonPaneMeta(pane: pane)
         return nil
     }
 
@@ -386,6 +393,34 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         }
         emitAgentStateEvent(for: pane)
         workerAgentStateChanged(pane)
+        if !applyingDaemonState, let client = daemonControlClient, client.isAttached {
+            if pane.terminalViewController?.lastTransitionWasGatedEscalation == true {
+                client.sendWindowUpdate([
+                    "kind": .string("gated_escalation"),
+                    "paneId": .string(pane.id.uuidString.lowercased()),
+                ])
+            } else if pane.terminalViewController?.daemonSessionID == nil,
+                      let context = automationPane(id: pane.id) {
+                var event = CortlandEvent(type: "agent_state", at: pane.agentStateChangedAt)
+                event.paneID = pane.id.uuidString.lowercased()
+                event.tabID = context.tab.id.uuidString.lowercased()
+                event.state = pane.agentState.rawValue
+                if let data = try? JSONEncoder().encode(event),
+                   let dict = try? JSONDecoder().decode([String: JSONValue].self, from: data) {
+                    client.sendWindowUpdate([
+                        "kind": .string("ipc_event"),
+                        "event": .object(dict),
+                    ])
+                }
+            } else {
+                client.sendWindowUpdate([
+                    "kind": .string("heuristic_state"),
+                    "paneId": .string(pane.id.uuidString.lowercased()),
+                    "state": .string(pane.agentState.rawValue),
+                    "changedAtMs": .number(Double(Int64(pane.agentStateChangedAt.timeIntervalSince1970 * 1000))),
+                ])
+            }
+        }
     }
 
     /// Fails every in-flight wait that targets a pane the moment it closes.
@@ -411,6 +446,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         guard let pane = notification.object as? PaneModel,
               let status = notification.userInfo?["status"] as? TerminalCommandStatus else { return }
         emitCommandEvent(for: pane, status: status)
+        // Notify cortlandd that the shell got its prompt back so a hooked
+        // agent that exited without an idle hook does not stay stuck in the daemon.
+        notifyDaemonCommandFinished(paneID: pane.id)
         // The shell got its prompt back, so whatever agent session the pane
         // was in has ended; its title goes with it.
         endSession(paneID: pane.id)
@@ -431,7 +469,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     }
 
     private func emitCommandEvent(for pane: PaneModel, status: TerminalCommandStatus) {
-        guard EventBroadcaster.shared.hasSubscribers,
+        let daemonAttached = daemonControlClient?.isAttached == true
+        guard EventBroadcaster.shared.hasSubscribers || daemonAttached,
               let context = automationPane(id: pane.id) else { return }
         // The just-finished command line lives in the terminal's last record;
         // fall back to the status alone if integration didn't capture it.
@@ -442,7 +481,19 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         event.command = lastRecord?.command
         event.exitCode = status.exitCode
         event.duration = status.duration
-        EventBroadcaster.shared.emit(event)
+        if EventBroadcaster.shared.hasSubscribers {
+            EventBroadcaster.shared.emit(event)
+        }
+        // Forward window-originated `command` events to cortlandd so
+        // `cortland-ctl events` subscribers receive them when cortlandd owns the socket.
+        if daemonAttached,
+           let data = try? JSONEncoder().encode(event),
+           let dict = try? JSONDecoder().decode([String: JSONValue].self, from: data) {
+            daemonControlClient?.sendWindowUpdate([
+                "kind": .string("ipc_event"),
+                "event": .object(dict),
+            ])
+        }
     }
 
     /// Emits a `telemetry` event so a supervisor following the stream sees token
@@ -598,6 +649,350 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 target = callerPane(callerPID)
             }
             handleVerifyRun(paneID: target, wait: wait, completion: completion)
+        case .approvalList(let ref):
+            var filterPane: UUID?
+            if let ref {
+                guard let resolved = resolvedPaneID(ref, orFail: completion) else { return }
+                filterPane = resolved
+            }
+            handleApprovalList(paneID: filterPane, completion: completion)
+        case .approvalResolve(let id, let accepted, let rememberRaw):
+            handleApprovalResolve(id: id, accepted: accepted, rememberRaw: rememberRaw, callerPID: callerPID, completion: completion)
+        }
+    }
+
+    private func handleApprovalList(paneID: UUID?, completion: @escaping @Sendable (IPCResponse) -> Void) {
+        let home = NSHomeDirectory()
+        let cards: [IPCApprovalCard] = ApprovalQueue.shared.pending.compactMap { entry in
+            if let paneID, entry.paneID != paneID { return nil }
+            let numericID = entry.daemonID ?? entry.localID
+            let diff = TextDiff.diff(old: entry.old, new: entry.new, context: 3)
+            let nsPath = entry.path as NSString
+            let dirRaw = nsPath.deletingLastPathComponent
+            let dir = dirRaw == home ? "~" : (dirRaw.hasPrefix(home + "/") ? "~" + dirRaw.dropFirst(home.count) : dirRaw)
+            let requestedAt = entry.requestedAt.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: true))
+            return IPCApprovalCard(
+                id: numericID,
+                paneID: entry.paneID?.uuidString.lowercased(),
+                path: entry.path,
+                name: nsPath.lastPathComponent,
+                directory: dir,
+                isNew: entry.old.isEmpty,
+                added: diff.added,
+                removed: diff.removed,
+                lines: diff.lines,
+                alwaysAsk: entry.isAlwaysAsk,
+                requestedAt: requestedAt
+            )
+        }
+        var result = IPCResult()
+        result.approvals = cards
+        completion(IPCResponse(ok: true, result: result))
+    }
+
+    private func handleApprovalResolve(
+        id: Int,
+        accepted: Bool,
+        rememberRaw: String?,
+        callerPID: pid_t,
+        completion: @escaping @Sendable (IPCResponse) -> Void
+    ) {
+        guard let remember = RememberScope.parse(rememberRaw) else {
+            completion(IPCResponse(ok: false, error: "Invalid remember value \"\(rememberRaw ?? "")\": expected none, file, folder, or session"))
+            return
+        }
+        if let caller = callerPane(callerPID) {
+            let approvalPane = ApprovalQueue.shared.pending.first(where: { ($0.daemonID ?? $0.localID) == id })?.paneID
+            let callerState = automationPane(id: caller)?.pane.agentState ?? .idle
+            if caller == approvalPane || callerState != .idle {
+                completion(IPCResponse(ok: false, error: "Approvals are for the person to decide: they can't be resolved from an agent's pane"))
+                return
+            }
+        }
+        let outcome = ApprovalOutcome(accepted: accepted, remember: remember)
+        guard ApprovalQueue.shared.resolve(localID: id, outcome: outcome) else {
+            completion(IPCResponse(ok: false, error: "No pending approval \(id)"))
+            return
+        }
+        completion(IPCResponse(ok: true))
+    }
+
+    // MARK: - Daemon control client (Step 2a)
+
+    func attachDaemonControlClient(_ client: DaemonControlClient, onDisconnectFallback: @escaping () -> Void) {
+        daemonControlClient = client
+        ApprovalQueue.shared.daemonResolver = { [weak client] daemonID, outcome in
+            client?.sendWindowUpdate([
+                "kind": .string("approval_resolve"),
+                "id": .number(Double(daemonID)),
+                "accepted": .bool(outcome.accepted),
+                "remember": .string(outcome.remember.rawValue),
+            ])
+        }
+        client.onStateEvent = { [weak self] event in
+            self?.handleDaemonStateEvent(event)
+        }
+        client.onForwardRequest = { [weak self] request in
+            self?.handleDaemonForwardRequest(request)
+        }
+        client.onDisconnect = { [weak self] in
+            self?.detachDaemonControlClient()
+            onDisconnectFallback()
+        }
+        hydrateFromDaemonSnapshot(client.snapshot)
+        syncWindowStateToDaemon()
+    }
+
+    func detachDaemonControlClient() {
+        daemonControlClient?.detach()
+        daemonControlClient = nil
+        ApprovalQueue.shared.daemonResolver = nil
+        ApprovalQueue.shared.clearDaemonEntries()
+    }
+
+    func syncWindowStateToDaemon() {
+        guard let host, let client = daemonControlClient, client.isAttached else { return }
+        notifyDaemonTabTitles()
+        if let activeTabID = host.activeAutomationTabID,
+           let activeTab = host.automationTabs.first(where: { $0.id == activeTabID }) {
+            notifyDaemonFocus(paneID: activeTab.activePane?.id)
+        }
+        for tab in host.automationTabs {
+            for pane in tab.panes {
+                notifyDaemonPaneMeta(pane: pane, tab: tab)
+            }
+        }
+    }
+
+    func notifyDaemonPaneMeta(pane: PaneModel, tab: TabModel? = nil) {
+        guard let client = daemonControlClient, client.isAttached else { return }
+        let ownerTab = tab ?? automationPane(id: pane.id)?.tab
+        var meta: [String: JSONValue] = [
+            "paneId": .string(pane.id.uuidString.lowercased()),
+            "name": .string(pane.name ?? ""),
+        ]
+        if let ownerTab {
+            meta["tabId"] = .string(ownerTab.id.uuidString.lowercased())
+            meta["tabTitle"] = .string(ownerTab.title)
+        }
+        if let workerRef = desk.task(ofWorker: pane.id),
+           let worker = desk.tasks[workerRef.id]?.workers[workerRef.index] {
+            meta["worker"] = .string(worker.id)
+        }
+        if pane.isInWorktree, let branch = pane.gitBranch, !branch.isEmpty {
+            meta["worktreeBranch"] = .string(branch)
+        } else {
+            meta["worktreeBranch"] = .string("")
+        }
+        client.sendWindowUpdate([
+            "kind": .string("pane_meta"),
+            "paneId": .string(pane.id.uuidString.lowercased()),
+            "meta": .object(meta),
+        ])
+    }
+
+    func notifyDaemonCommandFinished(paneID: UUID) {
+        guard let client = daemonControlClient, client.isAttached else { return }
+        client.sendWindowUpdate([
+            "kind": .string("command_finished"),
+            "paneId": .string(paneID.uuidString.lowercased()),
+        ])
+    }
+
+    func notifyDaemonFocus(paneID: UUID?) {
+        guard let client = daemonControlClient, client.isAttached else { return }
+        client.sendWindowUpdate([
+            "kind": .string("focus"),
+            "paneId": .string(paneID?.uuidString.lowercased() ?? ""),
+        ])
+    }
+
+    func notifyDaemonTabTitles() {
+        guard let client = daemonControlClient, client.isAttached, let host else { return }
+        var titles: [String: JSONValue] = [:]
+        for tab in host.automationTabs {
+            titles[tab.id.uuidString.lowercased()] = .string(tab.title)
+        }
+        client.sendWindowUpdate([
+            "kind": .string("tab_titles"),
+            "titles": .object(titles),
+        ])
+    }
+
+    func notifyDaemonSessionAutoApprove(_ enabled: Bool) {
+        guard let client = daemonControlClient, client.isAttached else { return }
+        client.sendWindowUpdate([
+            "kind": .string("session_auto_approve"),
+            "enabled": .bool(enabled),
+        ])
+    }
+
+    func notifyDaemonConfigReload() {
+        guard let client = daemonControlClient, client.isAttached else { return }
+        client.sendWindowUpdate(["kind": .string("config_reload")])
+    }
+
+    private func hydrateFromDaemonSnapshot(_ snapshot: [String: JSONValue]) {
+        if let approvals = snapshot["approvals"]?.arrayValue {
+            hydrateDaemonApprovals(approvals)
+        }
+        if let sessions = snapshot["sessions"]?.objectValue {
+            for (_, val) in sessions {
+                guard let entry = val.objectValue,
+                      let paneStr = entry["paneId"]?.stringValue,
+                      let paneID = UUID(uuidString: paneStr) else { continue }
+                if let telObj = entry["telemetry"]?.objectValue, !telObj.isEmpty,
+                   let data = try? JSONEncoder().encode(telObj),
+                   let usage = try? JSONDecoder().decode(TranscriptUsage.self, from: data) {
+                    paneTelemetry[paneID] = usage
+                }
+                if let agentStr = entry["agent"]?.stringValue, !agentStr.isEmpty {
+                    noteReportedAgent(paneID: paneID, agent: agentStr)
+                }
+                if let lp = entry["logPath"]?.stringValue, !lp.isEmpty {
+                    paneSessionLog[paneID] = lp
+                }
+                if let stateStr = entry["state"]?.stringValue,
+                   let st = AgentState(rawValue: stateStr),
+                   let vc = automationPane(id: paneID)?.pane.terminalViewController {
+                    applyingDaemonState = true
+                    vc.applyDaemonAgentState(st, hookAuthoritative: entry["hookAuthoritative"]?.boolValue ?? false)
+                    applyingDaemonState = false
+                }
+            }
+            NotificationCenter.default.post(name: .paneTelemetryChanged, object: nil)
+        }
+    }
+
+    private func hydrateDaemonApprovals(_ items: [JSONValue]) {
+        let entries: [PendingApproval] = items.compactMap { val in
+            guard let obj = val.objectValue,
+                  let daemonID = obj["id"]?.intValue,
+                  let path = obj["path"]?.stringValue else { return nil }
+            let paneID = obj["paneId"]?.stringValue.flatMap(UUID.init(uuidString:))
+            let oldText = obj["old"]?.stringValue ?? ""
+            let newText = obj["new"]?.stringValue ?? ""
+            let alwaysAsk = obj["alwaysAsk"]?.boolValue ?? false
+            let reqMs = obj["requestedAt"]?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
+            let truncated = obj["truncated"]?.boolValue ?? false
+            return PendingApproval(
+                id: UUID(),
+                paneID: paneID,
+                path: path,
+                old: oldText,
+                new: newText,
+                requestedAt: Date(timeIntervalSince1970: Double(reqMs) / 1000.0),
+                isAlwaysAsk: alwaysAsk,
+                daemonID: daemonID,
+                localID: daemonID,
+                isTruncated: truncated
+            )
+        }
+        ApprovalQueue.shared.syncFromDaemon(entries)
+    }
+
+    private func handleDaemonStateEvent(_ event: [String: JSONValue]) {
+        guard let kind = event["kind"]?.stringValue else { return }
+        switch kind {
+        case "agent_state":
+            // OSC 666 sequences in PTY output are already parsed locally
+            // by TerminalViewController; don't double-apply them from StateEvent.
+            if event["source"]?.stringValue == "osc" { return }
+            guard let paneStr = event["paneId"]?.stringValue,
+                  let paneID = UUID(uuidString: paneStr),
+                  let vc = automationPane(id: paneID)?.pane.terminalViewController else { return }
+            if event["staleHelper"]?.boolValue == true {
+                let version = event["protocolVersion"]?.intValue ?? AgentStatusReport.legacyProtocolVersion
+                vc.noteStaleAgentStatusHelper(reportedVersion: version)
+            }
+            applyingDaemonState = true
+            if let rawToken = event["token"]?.stringValue, !rawToken.isEmpty {
+                vc.applyAgentStatusReport(token: rawToken)
+            } else if let stateObj = event["agentState"]?.objectValue,
+                      let stateStr = stateObj["state"]?.stringValue,
+                      let st = AgentState(rawValue: stateStr) {
+                vc.applyDaemonAgentState(st, hookAuthoritative: stateObj["hookAuthoritative"]?.boolValue ?? true)
+            }
+            applyingDaemonState = false
+
+        case "telemetry":
+            guard let paneStr = event["paneId"]?.stringValue,
+                  let paneID = UUID(uuidString: paneStr) else { return }
+            let telObj = event["telemetry"]?.objectValue
+            let isReset = event["reset"]?.boolValue ?? (telObj?.isEmpty ?? true)
+            let logPath = event["logPath"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+            let agentStr = event["agent"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+            // Match in-process reportTelemetry / resetTelemetry handlers.
+            noteReportedAgent(paneID: paneID, agent: agentStr)
+            noteSession(paneID: paneID, logPath: logPath, agent: agentStr, isReset: isReset)
+            if !isReset, let telObj, !telObj.isEmpty,
+               let data = try? JSONEncoder().encode(telObj),
+               let usage = try? JSONDecoder().decode(TranscriptUsage.self, from: data) {
+                paneTelemetry[paneID] = usage
+                pruneStaleTelemetry(keeping: paneID)
+            } else {
+                paneTelemetry.removeValue(forKey: paneID)
+            }
+            let tab = automationPane(id: paneID)?.tab
+            tab.map(updateTabTelemetry)
+            NotificationCenter.default.post(name: .paneTelemetryChanged, object: tab)
+
+        case "approvals":
+            if let approvals = event["approvals"]?.arrayValue {
+                hydrateDaemonApprovals(approvals)
+            }
+
+        case "pane_renamed":
+            guard let paneStr = event["paneId"]?.stringValue,
+                  let paneID = UUID(uuidString: paneStr),
+                  let name = event["name"]?.stringValue,
+                  let pane = automationPane(id: paneID)?.pane else { return }
+            pane.name = name.isEmpty ? nil : name
+
+        default:
+            break
+        }
+    }
+
+    private func sendForwardReply(reqId: Int, response: IPCResponse) {
+        guard let client = daemonControlClient else { return }
+        let dict: [String: JSONValue]
+        if let data = try? JSONEncoder().encode(response),
+           let decoded = try? JSONDecoder().decode([String: JSONValue].self, from: data) {
+            dict = decoded
+        } else {
+            dict = ["ok": .bool(false), "error": .string("Failed to encode response")]
+        }
+        client.sendForwardResponse(reqId: reqId, response: dict)
+    }
+
+    private func handleDaemonForwardRequest(_ msg: ForwardRequestMessage) {
+        guard daemonControlClient != nil else { return }
+        let reqId = msg.reqId
+        guard let data = try? JSONEncoder().encode(msg.request),
+              let command = try? JSONDecoder().decode(IPCCommand.self, from: data) else {
+            sendForwardReply(reqId: reqId, response: IPCResponse(ok: false, error: "Invalid JSON command"))
+            return
+        }
+        switch IPCCommandType.parse(command) {
+        case .command(let parsed):
+            ipcServer(
+                IPCServer.shared,
+                didReceiveCommand: parsed,
+                fromProcess: pid_t(msg.peerPid),
+                onClientDisconnect: { _ in },
+                completion: { [weak self] response in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self?.sendForwardReply(reqId: reqId, response: response)
+                        }
+                    }
+                }
+            )
+        case .invalidArguments:
+            sendForwardReply(reqId: reqId, response: IPCResponse(ok: false, error: "Invalid arguments for command: \(command.action)"))
+        case .unknownAction:
+            sendForwardReply(reqId: reqId, response: IPCResponse(ok: false, error: "Unknown command: \(command.action)"))
         }
     }
 
@@ -833,6 +1228,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         let onCreated: @MainActor (PaneModel) -> Void = { [weak self] pane in
             if let parent { self?.desk.parentOf[pane.id] = parent }
             onCreated?(pane)
+            self?.notifyDaemonPaneMeta(pane: pane)
         }
         // The new pane's name is checked before anything is split. It can't
         // collide with the new pane's own short id: names never look like one.

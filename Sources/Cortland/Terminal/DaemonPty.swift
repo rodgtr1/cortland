@@ -26,8 +26,12 @@ final class DaemonPty: PtyBackend {
             guard directory.path.hasSuffix(".app/Contents/MacOS"),
                   FileManager.default.isExecutableFile(atPath: binary) else { return nil }
         }
+        let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
+        let configPath = (home as NSString).appendingPathComponent(".config/cortland/config.toml")
         return DaemonLauncher(socketPath: DaemonSocket.defaultPath(environment: environment),
-                              binaryPath: binary, environment: environment)
+                              binaryPath: binary, environment: environment,
+                              controlSocketPath: DaemonSocket.defaultControlPath(environment: environment),
+                              configPath: configPath)
     }
 
     /// What quitting does with the sessions.
@@ -49,6 +53,8 @@ final class DaemonPty: PtyBackend {
     /// Attached to the session: the size its past output, which follows, was
     /// written for, and whether its program has ended.
     var onAttach: (TerminalSize, Bool) -> Void = { _, _ in }
+    /// The daemon-owned agent state carried on `Attached` (0x06), if any.
+    private(set) var attachedAgentState: AgentStateSnapshot?
     /// All the past output has gone to `onOutput`.
     var onReplayDone: () -> Void = {}
     /// The session to attach to is gone, or another client has it.
@@ -159,8 +165,9 @@ final class DaemonPty: PtyBackend {
             if size != spawnSize { connection.send(.resize(size)) }
             connection.sendInput(Data(earlyInput))
             earlyInput = []
-        case .attached(let size, let exited):
+        case .attached(let size, let exited, let agentState):
             state = .replaying
+            attachedAgentState = agentState
             onAttach(size, exited)
             connection.sendInput(Data(earlyInput))
             earlyInput = []
@@ -238,7 +245,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
 
     enum Event: Sendable {
         case spawned(String)
-        case attached(TerminalSize, exited: Bool)
+        case attached(TerminalSize, exited: Bool, agentState: AgentStateSnapshot?)
         case replayDone
         /// The session could not be started, or attached to. Nothing follows.
         case failed(String)
@@ -377,7 +384,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                 guard reply.ok else { throw Unavailable(reason: reply.error ?? "Attach refused") }
                 lock.withLock { sessionPid = pid_t(reply.pid ?? 0) }
                 started = .attached(TerminalSize(cols: reply.cols ?? 80, rows: reply.rows ?? 24),
-                                    exited: reply.exited == true)
+                                    exited: reply.exited == true,
+                                    agentState: reply.agentState)
             }
         } catch {
             // It may yet start the session.

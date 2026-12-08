@@ -98,6 +98,8 @@ struct CortlandCtl {
                 if !matched { exit(1) }
             } else if args.first == "agent-list" {
                 printJSON((response["result"] as? [String: Any])?["agents"] ?? [])
+            } else if args.prefix(2).elementsEqual(["approval", "list"]) {
+                printJSON((response["result"] as? [String: Any])?["approvals"] ?? [])
             } else if args.prefix(2).elementsEqual(["worktree", "list"]) {
                 printJSON((response["result"] as? [String: Any])?["worktrees"] ?? [])
             } else if args.prefix(2).elementsEqual(["extension", "validate"]) {
@@ -181,6 +183,8 @@ struct CortlandCtl {
             return try extensionRequest(Array(args.dropFirst()))
         case "verify":
             return try verifyRequest(Array(args.dropFirst()))
+        case "approval":
+            return try approvalRequest(Array(args.dropFirst()))
         default:
             throw CLIError("Unknown command: \(args[0])")
         }
@@ -208,6 +212,57 @@ struct CortlandCtl {
             request["pane_id"] = paneID
         }
         return request
+    }
+
+    /// `approval list [--pane <pane>]`
+    /// `approval accept <id> [--remember file|folder|session]`
+    /// `approval reject <id>`
+    private static func approvalRequest(_ args: [String]) throws -> [String: Any] {
+        guard let subcommand = args.first else {
+            throw CLIError("approval requires a subcommand: list | accept <id> | reject <id>")
+        }
+        switch subcommand {
+        case "list":
+            var request: [String: Any] = ["action": "approval_list"]
+            var index = 1
+            while index < args.count {
+                switch args[index] {
+                case "--pane":
+                    index += 1
+                    guard index < args.count else { throw CLIError("--pane requires a pane") }
+                    request["pane_id"] = args[index]
+                default:
+                    throw CLIError("Unknown approval list option: \(args[index])")
+                }
+                index += 1
+            }
+            return request
+        case "accept":
+            guard args.count >= 2, let id = Int(args[1]) else {
+                throw CLIError("approval accept requires a numeric approval id")
+            }
+            var request: [String: Any] = ["action": "approval_resolve", "id": id, "accepted": true]
+            var index = 2
+            while index < args.count {
+                switch args[index] {
+                case "--remember":
+                    index += 1
+                    guard index < args.count else { throw CLIError("--remember requires none, file, folder, or session") }
+                    request["remember"] = args[index]
+                default:
+                    throw CLIError("Unknown approval accept option: \(args[index])")
+                }
+                index += 1
+            }
+            return request
+        case "reject":
+            guard args.count == 2, let id = Int(args[1]) else {
+                throw CLIError("approval reject requires a numeric approval id")
+            }
+            return ["action": "approval_resolve", "id": id, "accepted": false]
+        default:
+            throw CLIError("Unknown approval subcommand: \(subcommand)")
+        }
     }
 
     /// `extension validate <folder>`: the folder is sent as an absolute path,

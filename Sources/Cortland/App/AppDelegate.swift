@@ -111,6 +111,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationWillTerminate(_ notification: Notification) {
         mainWindowController?.saveSession()
         mainWindowController?.recordSessionCosts()
+        mainWindowController?.detachDaemonControlClient()
         IPCServer.shared.stop()
     }
 

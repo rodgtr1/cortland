@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CortlandDaemonProtocol
 import CortlandIPCCore
 import CortlandTelemetryCore
 
@@ -46,6 +47,12 @@ nonisolated struct IPCCommand: Codable, Sendable {
     let url: String?
     /// Extension id for `extension_update`.
     let id: String?
+    /// Numeric approval id for `approval_resolve` (shares the JSON key `id`).
+    var approvalID: Int? = nil
+    /// `approval_resolve`: accept or reject.
+    var accepted: Bool? = nil
+    /// `approval_resolve`: optional remember scope ("none", "file", "folder", "session").
+    var remember: String? = nil
     /// A pane's new name for `pane_rename`, or the new pane's for `pane_split`.
     let name: String?
     /// `pane_split`: the new pane reports to the pane the request came from.
@@ -60,13 +67,65 @@ nonisolated struct IPCCommand: Codable, Sendable {
     var wait: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief, wait
+        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief, wait, accepted, remember
         case doneWhen = "done_when"
         case paneID = "pane_id"
         case timeoutMS = "timeout_ms"
         case protocolVersion = "protocol_version"
         case logPath = "log_path"
         case agent
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        action = try c.decode(String.self, forKey: .action)
+        path = try c.decodeIfPresent(String.self, forKey: .path)
+        old = try c.decodeIfPresent(String.self, forKey: .old)
+        new = try c.decodeIfPresent(String.self, forKey: .new)
+        cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        paneID = try c.decodeIfPresent(String.self, forKey: .paneID)
+        direction = try c.decodeIfPresent(String.self, forKey: .direction)
+        focus = try c.decodeIfPresent(Bool.self, forKey: .focus)
+        command = try c.decodeIfPresent([String].self, forKey: .command)
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+        key = try c.decodeIfPresent(String.self, forKey: .key)
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        lines = try c.decodeIfPresent(Int.self, forKey: .lines)
+        since = try c.decodeIfPresent(String.self, forKey: .since)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        match = try c.decodeIfPresent(String.self, forKey: .match)
+        timeoutMS = try c.decodeIfPresent(Int.self, forKey: .timeoutMS)
+        format = try c.decodeIfPresent(String.self, forKey: .format)
+        worktree = try c.decodeIfPresent(String.self, forKey: .worktree)
+        force = try c.decodeIfPresent(Bool.self, forKey: .force)
+        type = try c.decodeIfPresent(String.self, forKey: .type)
+        backlog = try c.decodeIfPresent(Bool.self, forKey: .backlog)
+        telemetry = try c.decodeIfPresent(String.self, forKey: .telemetry)
+        logPath = try c.decodeIfPresent(String.self, forKey: .logPath)
+        agent = try c.decodeIfPresent(String.self, forKey: .agent)
+        protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion)
+        url = try c.decodeIfPresent(String.self, forKey: .url)
+        if c.contains(.id), try !c.decodeNil(forKey: .id) {
+            if let intVal = try? c.decode(Int.self, forKey: .id) {
+                id = nil
+                approvalID = intVal
+            } else {
+                id = try c.decode(String.self, forKey: .id)
+                approvalID = nil
+            }
+        } else {
+            id = nil
+            approvalID = nil
+        }
+        accepted = try c.decodeIfPresent(Bool.self, forKey: .accepted)
+        remember = try c.decodeIfPresent(String.self, forKey: .remember)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        report = try c.decodeIfPresent(Bool.self, forKey: .report)
+        task = try c.decodeIfPresent(String.self, forKey: .task)
+        role = try c.decodeIfPresent(String.self, forKey: .role)
+        doneWhen = try c.decodeIfPresent(String.self, forKey: .doneWhen)
+        brief = try c.decodeIfPresent(Bool.self, forKey: .brief)
+        wait = try c.decodeIfPresent(Bool.self, forKey: .wait)
     }
 }
 
@@ -205,6 +264,8 @@ nonisolated struct IPCResult: Codable, Sendable {
     var passed: Int? = nil
     var failed: Int? = nil
     var checks: [IPCVerifyCheck]? = nil
+    /// `approval_list`: currently parked approval cards.
+    var approvals: [IPCApprovalCard]? = nil
 
     init(
         panes: [IPCPaneInfo]? = nil,
@@ -294,16 +355,45 @@ nonisolated struct IPCTaskWorker: Codable, Sendable, Equatable {
     }
 }
 
+nonisolated struct IPCApprovalCard: Codable, Sendable {
+    let id: Int
+    let paneID: String?
+    let path: String
+    let name: String
+    let directory: String
+    let isNew: Bool
+    let added: Int
+    let removed: Int
+    let lines: [TextDiff.Line]
+    let alwaysAsk: Bool
+    let requestedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, path, name, directory, added, removed, lines
+        case paneID = "pane_id"
+        case isNew = "is_new"
+        case alwaysAsk = "always_ask"
+        case requestedAt = "requested_at"
+    }
+}
+
 nonisolated struct IPCResponse: Codable, Sendable {
     let ok: Bool
     let error: String?
     let accepted: Bool?
+    let noWindow: Bool?
     let result: IPCResult?
 
-    init(ok: Bool = true, error: String? = nil, accepted: Bool? = nil, result: IPCResult? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case ok, error, accepted, result
+        case noWindow = "no_window"
+    }
+
+    init(ok: Bool = true, error: String? = nil, accepted: Bool? = nil, noWindow: Bool? = nil, result: IPCResult? = nil) {
         self.ok = ok
         self.error = error
         self.accepted = accepted
+        self.noWindow = noWindow
         self.result = result
     }
 }
@@ -392,6 +482,8 @@ nonisolated enum IPCCommandType {
     case extensionUpdate(id: String)
     /// Runs the per-project checks for a pane's repository; nil pane: the caller's.
     case verifyRun(paneID: PaneRef?, wait: Bool)
+    case approvalList(paneID: PaneRef?)
+    case approvalResolve(id: Int, accepted: Bool, remember: String?)
 
     /// Outcome of parsing an `IPCCommand`, distinguishing "unknown command"
     /// from "known command, invalid arguments" straight from the switch in
@@ -593,6 +685,16 @@ nonisolated enum IPCCommandType {
                 return .command(.verifyRun(paneID: paneID, wait: command.wait ?? false))
             }
             return .command(.verifyRun(paneID: nil, wait: command.wait ?? false))
+        case "approval_list":
+            if let raw = command.paneID {
+                guard let paneID = PaneRef(raw) else { return .invalidArguments }
+                return .command(.approvalList(paneID: paneID))
+            }
+            return .command(.approvalList(paneID: nil))
+        case "approval_resolve":
+            guard let id = command.approvalID,
+                  let accepted = command.accepted else { return .invalidArguments }
+            return .command(.approvalResolve(id: id, accepted: accepted, remember: command.remember))
         default:
             return .unknownAction
         }
@@ -839,28 +941,47 @@ nonisolated final class IPCServer: @unchecked Sendable {
 
     static let shared = IPCServer()
 
-    private init() {
-        // Socket path: ~/.config/cortland/cortland.sock
-        let homeDirectory = FileManager.default.homeDirectoryForCurrentUser
-        let configDirectory = homeDirectory.appendingPathComponent(".config/cortland")
-        socketURL = configDirectory.appendingPathComponent("cortland.sock")
-    }
-
-    func start() {
+    var listening: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard !isRunning else { return }
+        return isRunning
+    }
+
+    init(socketURL: URL? = nil) {
+        if let socketURL {
+            self.socketURL = socketURL
+        } else {
+            // Socket path: ~/.config/cortland/cortland.sock
+            let homeDirectory = FileManager.default.homeDirectoryForCurrentUser
+            let configDirectory = homeDirectory.appendingPathComponent(".config/cortland")
+            self.socketURL = configDirectory.appendingPathComponent("cortland.sock")
+        }
+    }
+
+    @discardableResult
+    func start() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !isRunning else { return true }
+
+        // SAFETY: never unlink or steal a control socket that cortlandd (or another
+        // live listener) already owns.
+        if DaemonSocket.isControlSocketAlive(socketURL.path) {
+            Log.info("IPCServer: live listener already on \(socketURL.path); not taking over", category: "ipc")
+            return false
+        }
 
         setupSocketDirectory()
         cleanupExistingSocket()
 
-        guard let fd = bindAndListen() else { return }
+        guard let fd = bindAndListen() else { return false }
         serverFD = fd
         isRunning = true
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.acceptLoop(serverFD: fd)
         }
+        return true
     }
 
     func stop() {

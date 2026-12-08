@@ -44,6 +44,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CortlandCore",
+            path: "Sources/CortlandCore",
+            swiftSettings: [
+                .unsafeFlags(["-swift-version", "6"])
+            ]
+        ),
+        .target(
             name: "CortlandTelemetryCore",
             path: "Sources/CortlandTelemetryCore",
             swiftSettings: [
@@ -67,6 +74,7 @@ let package = Package(
             dependencies: [
                 "SwiftTerm",
                 "TOMLKit",
+                "CortlandCore",
                 "CortlandTelemetryCore",
                 // The app parses what the CLI helpers send, so it shares their
                 // wire definitions (AgentStatusReport) rather than keeping a
@@ -166,10 +174,16 @@ let package = Package(
                 .unsafeFlags(["-swift-version", "6"])
             ]
         ),
-        // The persistent PTY daemon (Milestone 1).
+        // The persistent PTY daemon (Milestone 1 & Step 2a).
         .executableTarget(
             name: "cortlandd",
-            dependencies: ["CortlandDaemonProtocol"],
+            dependencies: [
+                "CortlandCore",
+                "CortlandDaemonProtocol",
+                "CortlandIPCCore",
+                "CortlandTelemetryCore",
+                "TOMLKit",
+            ],
             path: "Sources/cortlandd",
             swiftSettings: [
                 .unsafeFlags(["-swift-version", "6"])
@@ -177,7 +191,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CortlandTests",
-            dependencies: ["Cortland", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandMCPCore", "CortlandDaemonProtocol", "cortlandd"],
+            dependencies: ["Cortland", "CortlandCore", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandMCPCore", "CortlandDaemonProtocol", "cortlandd"],
             path: "Tests/CortlandTests"
         ),
     ]

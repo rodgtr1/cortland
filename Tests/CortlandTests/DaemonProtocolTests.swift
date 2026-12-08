@@ -56,7 +56,10 @@ final class DaemonProtocolGoldenTests: XCTestCase {
         let expected: [FrameType: UInt8] = [
             .hello: 0x01, .helloAck: 0x02, .spawn: 0x03, .spawned: 0x04, .attach: 0x05, .attached: 0x06,
             .input: 0x07, .output: 0x08, .resize: 0x09, .kill: 0x0A, .exited: 0x0B, .replayDone: 0x0C,
-            .killAll: 0x0D, .ack: 0x0E, .list: 0x0F, .sessionList: 0x10, .error: 0x7F,
+            .killAll: 0x0D, .ack: 0x0E, .list: 0x0F, .sessionList: 0x10,
+            .windowAttach: 0x20, .windowAttachAck: 0x21, .stateEvent: 0x22,
+            .windowUpdate: 0x23, .forwardRequest: 0x24, .forwardResponse: 0x25,
+            .error: 0x7F,
         ]
         XCTAssertEqual(expected.count, FrameType.allCases.count)
         for type in FrameType.allCases {
@@ -236,7 +239,7 @@ final class DaemonProtocolDecodingTests: XCTestCase {
         .list,
         .sessionList(SessionList(sessions: [])),
         .error("bad"),
-        .unknown(type: 0x22, payload: Data("{}".utf8)),
+        .unknown(type: 0x34, payload: Data("{}".utf8)),
     ]
 
     func testALargeFramesMemoryIsLetGo() throws {
@@ -427,9 +430,9 @@ final class DaemonProtocolDecodingTests: XCTestCase {
     // MARK: - Unknown types and fields
 
     func testUnknownFrameTypesDecodeAndPassThrough() throws {
-        // Handoff, Milestone 2 and unassigned codes are not rejected by the
+        // Handoff, Milestone 3 and unassigned codes are not rejected by the
         // framing (decodeFrame takes any type byte); they surface as .unknown.
-        for type: UInt8 in [0x00, 0x11, 0x18, 0x20, 0x22, 0x34, 0x7E, 0x80, 0xFF] {
+        for type: UInt8 in [0x00, 0x11, 0x18, 0x34, 0x7E, 0x80, 0xFF] {
             var decoder = DaemonFrameDecoder()
             decoder.append(Data([0, 0, 0, 3, type, 0xAB, 0xCD]) + (try DaemonMessage.list.encoded()))
             let first = try XCTUnwrap(try decoder.next())
@@ -446,11 +449,13 @@ final class DaemonProtocolDecodingTests: XCTestCase {
         // Spawned with displaced.
         let attached = #"{"agentState":{"state":"working","changedAtMs":1796234400000},"exitCode":0,"exited":false,"ok":true,"pid":7,"replayBytes":0,"sessionId":"s"}"#
         XCTAssertEqual(try DaemonMessage(frame: DaemonFrame(.attached, payload: Data(attached.utf8))),
-                       .attached(AttachedReply(ok: true, sessionId: "s", pid: 7, exited: false, exitCode: 0, replayBytes: 0)))
+                       .attached(AttachedReply(ok: true, sessionId: "s", pid: 7, exited: false, exitCode: 0, replayBytes: 0,
+                                               agentState: AgentStateSnapshot(state: "working", changedAtMs: 1_796_234_400_000, hookAuthoritative: false))))
 
         let list = #"{"sessions":[{"agentState":{},"attached":true,"attachedCount":2,"exitCode":0,"exited":false,"pid":9,"replayBytes":3,"sessionId":"a"}],"tabLayouts":[]}"#
         XCTAssertEqual(try DaemonMessage(frame: DaemonFrame(.sessionList, payload: Data(list.utf8))),
-                       .sessionList(SessionList(sessions: [SessionInfo(sessionId: "a", pid: 9, attached: true, exited: false, exitCode: 0, replayBytes: 3)])))
+                       .sessionList(SessionList(sessions: [SessionInfo(sessionId: "a", pid: 9, attached: true, exited: false, exitCode: 0, replayBytes: 3,
+                                                                       agentState: AgentStateSnapshot(state: "idle", changedAtMs: 0, hookAuthoritative: false))])))
 
         let spawned = #"{"displaced":true,"error":"Window displaced by takeover","ok":false}"#
         XCTAssertEqual(try DaemonMessage(frame: DaemonFrame(.spawned, payload: Data(spawned.utf8))),
