@@ -492,11 +492,7 @@ nonisolated enum AgentIntegrationInstaller {
     /// disables it, falls back to `acceptEdits` so a locked-down machine still gets
     /// the strongest available silencing instead of a rejected launch.
     static func claudePermissionMode(forApprovalMode mode: String) -> String? {
-        guard let target = claudeMode(forApprovalMode: mode) else { return nil }
-        if target == bypassMode, managedBypassDisabled() {
-            return autoApproveMode
-        }
-        return target
+        PaneLaunch.claudePermissionMode(forApprovalMode: mode)
     }
 
     /// Removes any Cortland-managed `permissions.defaultMode` (acceptEdits /
@@ -579,12 +575,7 @@ nonisolated enum AgentIntegrationInstaller {
     /// Centralizes the agent-specific mapping so callers only deal in the
     /// abstract level.
     static func claudeMode(forApprovalMode mode: String) -> String? {
-        switch ApprovalMode(configValue: mode) {
-        case .ask: return nil
-        case .auto: return autoApproveMode
-        case .review: return claudeAutoPermissionMode
-        case .bypass: return bypassMode
-        }
+        PaneLaunch.claudeMode(forApprovalMode: mode)
     }
 
     // MARK: - Codex auto-approve
@@ -609,24 +600,7 @@ nonisolated enum AgentIntegrationInstaller {
     /// permitted one and notify the user, so a locked-down machine degrades
     /// gracefully on its own without Cortland pre-checking the policy.
     static func codexApprovalFlags(forApprovalMode mode: String) -> [String] {
-        switch ApprovalMode(configValue: mode) {
-        case .ask:
-            return codexArgs(sandbox: "read-only", approval: "on-request", reviewer: "user")
-        case .auto:
-            return codexArgs(
-                sandbox: codexAutoSettings.sandbox,
-                approval: codexAutoSettings.approval,
-                reviewer: "user"
-            )
-        case .review:
-            return codexArgs(
-                sandbox: codexAutoSettings.sandbox,
-                approval: codexAutoSettings.approval,
-                reviewer: "auto_review"
-            )
-        case .bypass:
-            return ["--sandbox", codexBypassSettings.sandbox, "--ask-for-approval", codexBypassSettings.approval]
-        }
+        PaneLaunch.codexApprovalFlags(forApprovalMode: mode)
     }
 
     private static func codexArgs(sandbox: String, approval: String, reviewer: String) -> [String] {
@@ -641,77 +615,26 @@ nonisolated enum AgentIntegrationInstaller {
     /// is already present Cortland leaves the command untouched (its scoped flags
     /// would otherwise be redundant or conflict). Mirrors the `--permission-mode`
     /// guard on the Claude path.
-    static let codexApprovalFlagNames: Set<String> = [
-        "--sandbox", "-s", "--ask-for-approval", "-a",
-        "--full-auto", "--yolo", "--dangerously-bypass-approvals-and-sandbox"
-    ]
+    static var codexApprovalFlagNames: Set<String> { PaneLaunch.codexApprovalFlagNames }
 
     static func isCodexApprovalOverride(_ argument: String) -> Bool {
-        codexApprovalFlagNames.contains(argument)
-            || argument.hasPrefix("--sandbox=")
-            || argument.hasPrefix("--ask-for-approval=")
-            || argument.hasPrefix("-s=")
-            || argument.hasPrefix("-a=")
+        PaneLaunch.isCodexApprovalOverride(argument)
     }
 
-    /// Whether `command` hands a caller's own `approvals_reviewer` to Codex,
-    /// which takes approval control the same way a sandbox flag does: injecting a
-    /// second, conflicting `approvals_reviewer` alongside it would leave
-    /// Cortland's reviewer stamp naming whoever lost — and a pane stamped
-    /// `auto_review` whose reviewer is really the human hides genuine prompts.
-    ///
-    /// Needs the whole argv because the bare `approvals_reviewer=…` form only
-    /// means anything as the VALUE of a preceding `-c`/`--config`. On its own it
-    /// is prose the caller is passing through, as in
-    /// `codex exec "approvals_reviewer=auto_review behaves incorrectly"`.
     static func commandContainsCodexReviewerOverride(_ command: [String]) -> Bool {
-        var previous: String?
-        for argument in command {
-            if argument.hasPrefix("-c=approvals_reviewer=")
-                || argument.hasPrefix("--config=approvals_reviewer=") {
-                return true
-            }
-            if (previous == "-c" || previous == "--config")
-                && argument.hasPrefix("approvals_reviewer=") {
-                return true
-            }
-            previous = argument
-        }
-        return false
+        PaneLaunch.commandContainsCodexReviewerOverride(command)
     }
 
-    // MARK: - agy approval modes
-
-    /// The `agy` flags for a Cortland approval level (protocol §7.5), applied
-    /// per session like `codexApprovalFlags`. agy's out-of-the-box mode is its
-    /// own Auto, an AI reviewer, so `ask` has to choose Default explicitly, and
-    /// Default has no `--mode` value, only the session-only setting.
     static func agyApprovalFlags(forApprovalMode mode: String) -> [String] {
-        switch ApprovalMode(configValue: mode) {
-        case .ask: return ["--settings", #"{"agentMode":""}"#]
-        case .auto: return ["--mode", "accept-edits"]
-        case .review: return ["--mode", "auto"]
-        case .bypass: return ["--dangerously-skip-permissions"]
-        }
+        PaneLaunch.agyApprovalFlags(forApprovalMode: mode)
     }
 
-    /// Whether an argument is a caller's own agy mode choice, which leaves the
-    /// command as given.
     static func isAgyApprovalOverride(_ argument: String) -> Bool {
-        argument == "--mode" || argument.hasPrefix("--mode=")
-            || argument == "--settings" || argument.hasPrefix("--settings=")
-            || argument == "--dangerously-skip-permissions"
+        PaneLaunch.isAgyApprovalOverride(argument)
     }
 
-    /// `command` with `flags` injected after the program when the program is
-    /// `agy` and the caller chose no mode of their own; otherwise unchanged.
     static func applyingAgyApprovalFlags(_ command: [String], flags: [String]) -> [String] {
-        guard !flags.isEmpty,
-              let program = command.first,
-              URL(fileURLWithPath: program).lastPathComponent == "agy",
-              !command.contains(where: isAgyApprovalOverride)
-        else { return command }
-        return [program] + flags + command.dropFirst()
+        PaneLaunch.applyingAgyApprovalFlags(command, flags: flags)
     }
 
     /// Removes any Cortland-managed `approval_policy` + `sandbox_mode` combo an

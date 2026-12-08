@@ -5,14 +5,14 @@ import Foundation
 /// reporting a worker's exit to the pane that started it. Cortland, not the
 /// sender, writes the envelope, so a message's `from` can be trusted:
 ///
-///     <cortland from="reviewer">One leftover: plugins.astro:6 …</cortland>
+///     <cortland from="reviewer">One leftover: plugins.astro:6 ...</cortland>
 ///
 /// The receiving agent reads it as a report from another agent, not as the
 /// person's own instruction. The same contract as Cortland for Linux
-/// (docs/protocol.md §13.2 there).
-nonisolated enum AgentMail {
+/// (docs/protocol.md 13.2).
+public enum AgentMail {
     /// How a pane is named in an envelope: its name, else "#" and its short id.
-    static func label(name: String?, shortID: String) -> String {
+    public static func label(name: String?, shortID: String) -> String {
         guard let name, !name.isEmpty else { return "#" + shortID }
         return name
     }
@@ -20,7 +20,7 @@ nonisolated enum AgentMail {
     /// The text as it goes inside an envelope: control and format characters
     /// other than newline and tab removed (CR becomes newline), anything that
     /// would open or close an envelope defused, and at most 16000 characters.
-    static func clean(_ text: String) -> String {
+    public static func clean(_ text: String) -> String {
         var out = String.UnicodeScalarView()
         for scalar in text.unicodeScalars {
             switch scalar {
@@ -49,7 +49,7 @@ nonisolated enum AgentMail {
     /// `text` in an envelope from `from` (empty: Cortland itself, with no from
     /// attribute), with more attributes after it, e.g. task and kind. An
     /// attribute with an empty value is left out.
-    static func wrap(from: String, _ text: String, attributes: [(String, String)] = []) -> String {
+    public static func wrap(from: String, _ text: String, attributes: [(String, String)] = []) -> String {
         func attribute(_ value: String) -> String {
             clean(value).replacingOccurrences(of: "\"", with: "'").replacingOccurrences(of: "\n", with: " ")
         }
@@ -63,7 +63,7 @@ nonisolated enum AgentMail {
 
     /// The last `count` non-blank lines of a screen, trimmed and joined with
     /// " · ", at most `maxChars` characters (the start is cut, with "…").
-    static func lastLines(_ screen: String, count: Int = 3, maxChars: Int = 300) -> String {
+    public static func lastLines(_ screen: String, count: Int = 3, maxChars: Int = 300) -> String {
         var kept: [String] = []
         for line in screen.components(separatedBy: "\n").reversed() where kept.count < count {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -76,7 +76,7 @@ nonisolated enum AgentMail {
 
     /// What Cortland tells a lead when its worker's program ends. A nil code
     /// means the program couldn't start or was ended by Cortland.
-    static func exitReport(exitCode: Int?, screen: String, readTarget: String) -> String {
+    public static func exitReport(exitCode: Int?, screen: String, readTarget: String) -> String {
         var head = exitCode.map { "exited \($0)." }
             ?? "ended without an exit code (it couldn't start, or was closed)."
         let tail = lastLines(screen)
@@ -90,7 +90,7 @@ nonisolated enum AgentMail {
     /// The pane a process runs in: follow `parentOf` from `pid` up the process
     /// tree until reaching a pane's own process (`panePIDs`: pid to pane id).
     /// Nil when the process isn't inside any pane, or after 64 steps.
-    static func pane<ID>(forPID pid: pid_t, panePIDs: [pid_t: ID], parentOf: (pid_t) -> pid_t) -> ID? {
+    public static func pane<ID>(forPID pid: pid_t, panePIDs: [pid_t: ID], parentOf: (pid_t) -> pid_t) -> ID? {
         var current = pid
         for _ in 0..<64 where current > 1 {
             if let pane = panePIDs[current] { return pane }
@@ -100,7 +100,7 @@ nonisolated enum AgentMail {
     }
 
     /// A process's parent, from the kernel; 0 when unknown.
-    static func parentPID(of pid: pid_t) -> pid_t {
+    public static func parentPID(of pid: pid_t) -> pid_t {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]

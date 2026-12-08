@@ -9,6 +9,7 @@ import Foundation
 final class DaemonControlClient {
     private(set) var isAttached = false
     private(set) var ownsControlSocket = false
+    private(set) var ownsTasks = false
     private(set) var lastError: String?
     private(set) var snapshot: [String: JSONValue] = [:]
 
@@ -28,6 +29,12 @@ final class DaemonControlClient {
         controlSocketPath: String? = nil,
         configPath: String? = nil,
         sessionAutoApprove: Bool = false,
+        windowEnv: [String]? = nil,
+        termProgramVersion: String? = nil,
+        approvalModeFilePath: String? = nil,
+        shimDirectoryPath: String? = nil,
+        initialTasks: [JSONValue]? = nil,
+        initialParentOf: [String: String]? = nil,
         timeout: TimeInterval = 2.0
     ) -> Bool {
         detach()
@@ -39,6 +46,12 @@ final class DaemonControlClient {
             controlSocketPath: controlSocketPath,
             configPath: configPath,
             sessionAutoApprove: sessionAutoApprove,
+            windowEnv: windowEnv,
+            termProgramVersion: termProgramVersion,
+            approvalModeFilePath: approvalModeFilePath,
+            shimDirectoryPath: shimDirectoryPath,
+            initialTasks: initialTasks,
+            initialParentOf: initialParentOf,
             timeout: timeout
         )
         switch result {
@@ -48,6 +61,7 @@ final class DaemonControlClient {
         case .success(let attached):
             isAttached = true
             ownsControlSocket = true
+            ownsTasks = attached.ownsTasks
             snapshot = attached.snapshot
             let conn = attached.connection
             connection = conn
@@ -72,6 +86,7 @@ final class DaemonControlClient {
         connection = nil
         isAttached = false
         ownsControlSocket = false
+        ownsTasks = false
         old?.close()
     }
 
@@ -101,6 +116,7 @@ final class DaemonControlClient {
         guard isAttached else { return }
         isAttached = false
         ownsControlSocket = false
+        ownsTasks = false
         connection = nil
         onDisconnect?()
     }
@@ -116,6 +132,7 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
     struct Attached {
         let connection: DaemonControlConnection
         let snapshot: [String: JSONValue]
+        let ownsTasks: Bool
     }
 
     private let readQueue = DispatchQueue(label: "app.cortland.daemon.control.read", qos: .userInitiated)
@@ -141,6 +158,12 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
         controlSocketPath: String?,
         configPath: String?,
         sessionAutoApprove: Bool,
+        windowEnv: [String]?,
+        termProgramVersion: String?,
+        approvalModeFilePath: String?,
+        shimDirectoryPath: String?,
+        initialTasks: [JSONValue]?,
+        initialParentOf: [String: String]?,
         timeout: TimeInterval
     ) -> Result<Attached, AttachError> {
         let deadline = Date().addingTimeInterval(max(0.1, timeout))
@@ -177,7 +200,13 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
         let attachReq = WindowAttachRequest(
             controlSocketPath: controlSocketPath,
             configPath: configPath,
-            sessionAutoApprove: sessionAutoApprove
+            sessionAutoApprove: sessionAutoApprove,
+            windowEnv: windowEnv,
+            termProgramVersion: termProgramVersion,
+            approvalModeFilePath: approvalModeFilePath,
+            shimDirectoryPath: shimDirectoryPath,
+            initialTasks: initialTasks,
+            initialParentOf: initialParentOf
         )
         guard writeMessage(.windowAttach(attachReq), to: fd, deadline: deadline) else {
             return fail("failed to send WindowAttach")
@@ -199,8 +228,10 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
             return fail("cortlandd does not own control socket")
         }
 
+        let snap = ack.snapshot ?? [:]
+        let daemonOwnsTasks = ack.ownsTasks == true || (snap["tasks"] != nil && snap["parentOf"] != nil)
         let conn = DaemonControlConnection(fd: fd, decoder: decoder)
-        return .success(Attached(connection: conn, snapshot: ack.snapshot ?? [:]))
+        return .success(Attached(connection: conn, snapshot: snap, ownsTasks: daemonOwnsTasks))
     }
 
     func startAsyncIO(

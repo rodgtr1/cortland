@@ -46,6 +46,18 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     /// Connected when `cortlandd` owns the control socket (Step 2a).
     private(set) var daemonControlClient: DaemonControlClient?
+    /// True when attached to a Step-2b cortlandd that owns tasks, mail, and worktrees.
+    var daemonOwnsTasks: Bool {
+        daemonControlClient?.isAttached == true && daemonControlClient?.ownsTasks == true
+    }
+    /// IDs of tasks and child panes currently owned by `cortlandd` (as opposed to
+    /// local in-process LocalPty tasks owned by the window).
+    var daemonTaskIDs: Set<String> = []
+    var daemonParentChildren: Set<UUID> = []
+
+    func isDaemonOwnedTask(_ taskID: String) -> Bool {
+        daemonOwnsTasks && daemonTaskIDs.contains(taskID)
+    }
     private var applyingDaemonState = false
 
     /// Owns the hook diff-approval queue, review presentation, and per-pane
@@ -744,10 +756,21 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     }
 
     func detachDaemonControlClient() {
+        let mirroredIds = daemonTaskIDs
         daemonControlClient?.detach()
         daemonControlClient = nil
+        daemonTaskIDs.removeAll()
+        daemonParentChildren.removeAll()
         ApprovalQueue.shared.daemonResolver = nil
         ApprovalQueue.shared.clearDaemonEntries()
+        // Before the window can take over any mirrored task, reload its full
+        // request/log/summary from the task file's hidden block so the compact
+        // window mirror can never overwrite the disk file with trimmed data.
+        for id in mirroredIds {
+            guard let mirrored = desk.tasks[id],
+                  let full = TaskBoard.loadFullTask(fromFile: mirrored.file, expectedID: id) else { continue }
+            desk.tasks[id] = full
+        }
     }
 
     func syncWindowStateToDaemon() {
@@ -783,6 +806,21 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             meta["worktreeBranch"] = .string(branch)
         } else {
             meta["worktreeBranch"] = .string("")
+        }
+        if let cwd = pane.resolvedWorkingDirectory(), !cwd.isEmpty {
+            meta["cwd"] = .string(cwd)
+        }
+        if let terminal = pane.terminalViewController {
+            let pid = pane.id.uuidString.lowercased()
+            terminal.onTypingStateChanged = { [weak self] hasUnsent, typed in
+                guard let self, let c = self.daemonControlClient, c.isAttached else { return }
+                c.sendWindowUpdate([
+                    "kind": .string("typing_state"),
+                    "paneId": .string(pid),
+                    "hasUnsentInput": .bool(hasUnsent),
+                    "typed": .bool(typed),
+                ])
+            }
         }
         client.sendWindowUpdate([
             "kind": .string("pane_meta"),
@@ -836,6 +874,27 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         if let approvals = snapshot["approvals"]?.arrayValue {
             hydrateDaemonApprovals(approvals)
         }
+        if daemonOwnsTasks {
+            let daemonTasks = snapshot["tasks"]?.arrayValue ?? []
+            if daemonTasks.isEmpty && (!desk.tasks.isEmpty || !desk.parentOf.isEmpty) {
+                let encodedTasks: [JSONValue] = desk.tasks.values.compactMap { task in
+                    guard let data = TaskBoard.encodeJSON(task),
+                          let val = try? JSONDecoder().decode(JSONValue.self, from: data) else { return nil }
+                    return val
+                }
+                var encodedParents: [String: JSONValue] = [:]
+                for (child, lead) in desk.parentOf {
+                    encodedParents[child.uuidString.lowercased()] = .string(lead.uuidString.lowercased())
+                }
+                daemonControlClient?.sendWindowUpdate([
+                    "kind": .string("adopt_tasks"),
+                    "tasks": .array(encodedTasks),
+                    "parentOf": .object(encodedParents),
+                ])
+            } else {
+                hydrateDaemonTasks(snapshot)
+            }
+        }
         if let sessions = snapshot["sessions"]?.objectValue {
             for (_, val) in sessions {
                 guard let entry = val.objectValue,
@@ -852,12 +911,19 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 if let lp = entry["logPath"]?.stringValue, !lp.isEmpty {
                     paneSessionLog[paneID] = lp
                 }
-                if let stateStr = entry["state"]?.stringValue,
-                   let st = AgentState(rawValue: stateStr),
-                   let vc = automationPane(id: paneID)?.pane.terminalViewController {
-                    applyingDaemonState = true
-                    vc.applyDaemonAgentState(st, hookAuthoritative: entry["hookAuthoritative"]?.boolValue ?? false)
-                    applyingDaemonState = false
+                if let vc = pane(paneID)?.terminalViewController {
+                    if let stateStr = entry["state"]?.stringValue,
+                       let st = AgentState(rawValue: stateStr) {
+                        applyingDaemonState = true
+                        vc.applyDaemonAgentState(st, hookAuthoritative: entry["hookAuthoritative"]?.boolValue ?? false)
+                        applyingDaemonState = false
+                    }
+                    if entry["hasUnsentInput"]?.boolValue == true {
+                        vc.recoverUnsentInput()
+                    }
+                    if entry["mailHeld"]?.boolValue == true {
+                        vc.setNotice(WorkerDesk.heldNotice)
+                    }
                 }
             }
             NotificationCenter.default.post(name: .paneTelemetryChanged, object: nil)
@@ -949,9 +1015,76 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                   let pane = automationPane(id: paneID)?.pane else { return }
             pane.name = name.isEmpty ? nil : name
 
+        case "tasks":
+            guard daemonOwnsTasks else { return }
+            hydrateDaemonTasks(event)
+
+        case "close_pane":
+            guard let paneStr = event["paneId"]?.stringValue,
+                  let paneID = UUID(uuidString: paneStr) else { return }
+            closeWorkerPane(paneID)
+
+        case "mail_held":
+            guard let paneStr = event["paneId"]?.stringValue,
+                  let paneID = UUID(uuidString: paneStr),
+                  let held = event["held"]?.boolValue,
+                  let terminal = pane(paneID)?.terminalViewController else { return }
+            if held {
+                terminal.setNotice(WorkerDesk.heldNotice)
+            } else if terminal.noticeText == WorkerDesk.heldNotice {
+                terminal.setNotice(nil)
+            }
+
         default:
             break
         }
+    }
+
+    private func hydrateDaemonTasks(_ payload: [String: JSONValue]) {
+        if let parentObj = payload["parentOf"]?.objectValue {
+            for oldChild in daemonParentChildren {
+                desk.parentOf.removeValue(forKey: oldChild)
+            }
+            var nextDaemonChildren: Set<UUID> = []
+            for (k, v) in parentObj {
+                if let childID = UUID(uuidString: k),
+                   let leadStr = v.stringValue,
+                   let leadID = UUID(uuidString: leadStr) {
+                    desk.parentOf[childID] = leadID
+                    nextDaemonChildren.insert(childID)
+                }
+            }
+            daemonParentChildren = nextDaemonChildren
+        }
+        if let tasksArr = payload["tasks"]?.arrayValue {
+            for oldID in daemonTaskIDs {
+                desk.tasks.removeValue(forKey: oldID)
+            }
+            var nextDaemonTaskIDs: Set<String> = []
+            for val in tasksArr {
+                if let data = try? JSONEncoder().encode(val),
+                   let task = TaskBoard.decodeJSON(data) {
+                    desk.tasks[task.id] = task
+                    nextDaemonTaskIDs.insert(task.id)
+                }
+            }
+            daemonTaskIDs = nextDaemonTaskIDs
+        }
+        if let single = payload["task"],
+           let data = try? JSONEncoder().encode(single),
+           let task = TaskBoard.decodeJSON(data) {
+            desk.tasks[task.id] = task
+            daemonTaskIDs.insert(task.id)
+        }
+        if let removedArr = payload["removed"]?.arrayValue {
+            for val in removedArr {
+                if let id = val.stringValue {
+                    desk.tasks.removeValue(forKey: id)
+                    daemonTaskIDs.remove(id)
+                }
+            }
+        }
+        refreshTaskViews()
     }
 
     private func sendForwardReply(reqId: Int, response: IPCResponse) {
@@ -1679,15 +1812,6 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     }
 
     private static func worktreeErrorMessage(_ error: Error) -> String {
-        switch error {
-        case WorktreeService.WorktreeError.notAGitRepository:
-            return "Not a git repository — worktree commands need a directory inside one"
-        case WorktreeService.WorktreeError.noWorktreeForBranch(let branch):
-            return "No worktree registered for branch '\(branch)'"
-        case WorktreeService.WorktreeError.gitFailed(let message):
-            return "git worktree failed: \(message)"
-        default:
-            return "Worktree operation failed: \(error.localizedDescription)"
-        }
+        WorktreeCore.errorMessage(error)
     }
 }

@@ -324,94 +324,6 @@ enum TerminalScrollback {
     }
 }
 
-/// What the person has typed into a pane's prompt and not yet sent or cleared,
-/// judged from the bytes their keys produce.
-nonisolated struct TypedInput {
-    /// How many characters are there, or nil when there may be some but the keys
-    /// don't say how many (a paste, a completion, an edit away from the end).
-    private var characters: Int? = 0
-
-    var isEmpty: Bool { characters == 0 }
-
-    mutating func clear() { characters = 0 }
-
-    mutating func handle(_ bytes: ArraySlice<UInt8>) {
-        guard let first = bytes.first else { return }
-        if first == 0x1B, bytes.count > 1 {
-            if let key = Self.kittyKey(bytes) {
-                handle(key)
-            } else if bytes.starts(with: Array("\u{1B}[200~".utf8)) {
-                characters = nil
-            } else {
-                edit()
-            }
-        } else if bytes.count == 1, first < 0x20 {
-            handleControl(first)
-        } else if bytes.count == 1, first == 0x7F {
-            backspace()
-        } else if String(decoding: bytes, as: UTF8.self).unicodeScalars.count == 1 {
-            type()
-        } else {
-            characters = nil
-        }
-    }
-
-    private mutating func type() { characters = characters.map { $0 + 1 } }
-
-    private mutating func backspace() { characters = characters.map { max(0, $0 - 1) } }
-
-    /// A key that adds no text, but may move the cursor or delete: later
-    /// backspaces can't be counted on, unless there is nothing there.
-    private mutating func edit() {
-        if !isEmpty { characters = nil }
-    }
-
-    private mutating func handleControl(_ byte: UInt8) {
-        switch byte {
-        case 0x0D, 0x0A, 0x03, 0x15, 0x1B: clear()      // Enter, Ctrl+C, Ctrl+U, Esc
-        case 0x08: backspace()
-        case 0x09, 0x16, 0x19, 0x1F: characters = nil   // Tab, Ctrl+V, Ctrl+Y, Ctrl+_: may insert text
-        default: edit()
-        }
-    }
-
-    /// A key in the Kitty keyboard protocol, which Claude Code turns on: Esc,
-    /// Ctrl+C, and Ctrl+U arrive this way there, as `CSI code;modifiers u`.
-    private struct KittyKey {
-        let code: UInt32
-        /// Shift 1, Alt 2, Ctrl 4, and up; without the lock keys' bits.
-        let modifiers: Int
-        let isRelease: Bool
-    }
-
-    private static func kittyKey(_ bytes: ArraySlice<UInt8>) -> KittyKey? {
-        guard bytes.starts(with: [0x1B, 0x5B]), bytes.last == UInt8(ascii: "u") else { return nil }
-        let fields = String(decoding: bytes.dropFirst(2).dropLast(), as: UTF8.self)
-            .split(separator: ";", omittingEmptySubsequences: false)
-            .map { $0.split(separator: ":", omittingEmptySubsequences: false) }
-        guard let code = fields.first?.first.flatMap({ UInt32($0) }) else { return nil }
-        let modifierField = fields.count > 1 ? fields[1] : []
-        let modifiers = modifierField.first.flatMap { Int($0) } ?? 1
-        return KittyKey(code: code, modifiers: (modifiers - 1) & 0x3F,
-                        isRelease: modifierField.count > 1 && modifierField[1] == "3")
-    }
-
-    private mutating func handle(_ key: KittyKey) {
-        if key.isRelease { return }
-        let plain = key.modifiers == 0, plainOrShift = key.modifiers & ~1 == 0
-        switch key.code {
-        case 13 where plain, 57414 where plain, 27 where plain: clear()  // Enter, keypad Enter, Esc
-        case 9 where plain: characters = nil
-        case 127 where plainOrShift: backspace()
-        case 0x61...0x7A where key.modifiers == 4: handleControl(UInt8(key.code) & 0x1F)
-        // Printable: not a control code, or the private-use range the
-        // protocol numbers its functional keys in.
-        case 0x20... where plainOrShift && key.code != 127 && !(0xE000...0xF8FF).contains(key.code): type()
-        default: edit()
-        }
-    }
-}
-
 private final class AgentAwareTerminalView: LocalProcessTerminalView {
     var onOutput: ((String) -> Void)?
     /// Carries the keystroke's bytes so the agent-state detector can tell a
@@ -1191,8 +1103,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             let bytes = [UInt8](data)
             // Read now, not on the hop: the flag is up only during the send.
             let programmatic = self?.isProgrammaticSend ?? false
-            DispatchQueue.main.async {
+            if Thread.isMainThread {
                 self?.handleTerminalInput(bytes[...], programmatic: programmatic)
+            } else {
+                DispatchQueue.main.async {
+                    self?.handleTerminalInput(bytes[...], programmatic: programmatic)
+                }
             }
         }
         terminalView = agentAwareTerminalView
@@ -1254,150 +1170,44 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         }
     }
 
-    /// Fixed launch script for direct workers, run as the user's shell's `-c`
-    /// command. `exec "$@"` runs the requested argv without re-parsing it. The
-    /// PATH prepend runs after the shell's rc files (which may rewrite PATH),
-    /// putting Cortland's worker shims first, so an agent CLI resolved anywhere
-    /// in the worker's process tree — even inside a `sh -c 'exec claude …'`
-    /// wrapper, which the argv injection below cannot see through — still
-    /// receives the pane-scoped approval flags. Internal for tests.
-    static let workerLaunchScript =
-        #"[ -n "$CORTLAND_SHIM_DIR" ] && PATH="$CORTLAND_SHIM_DIR:$PATH"; exec "$@""#
+    static var workerLaunchScript: String { PaneLaunch.workerLaunchScript }
 
-    /// Injects `--permission-mode <mode>` into a Cortland-launched `claude` worker
-    /// when an auto/bypass approval level is active. Workers run via `exec`, which
-    /// bypasses the shell-integration `claude` wrapper, so the flag must go on the
-    /// argv directly. Leaves a caller-supplied `--permission-mode` untouched and
-    /// only touches commands whose program is `claude`.
-    private static func applyingClaudePermissionMode(_ command: [String]) -> [String] {
-        guard let mode = AgentApprovalState.claudePermissionMode,
-              let program = command.first,
-              URL(fileURLWithPath: program).lastPathComponent == "claude",
-              !command.contains(where: { $0 == "--permission-mode" || $0.hasPrefix("--permission-mode=") })
-        else { return command }
-        return [program, "--permission-mode", mode] + command.dropFirst()
-    }
-
-    /// Injects Cortland's scoped Codex approval/sandbox flags into a
-    /// Cortland-launched `codex` worker when an auto/bypass level is active. Like
-    /// the Claude path: workers run via `exec`, bypassing the shell-integration
-    /// `codex` wrapper, so the flags must go on the argv directly. Leaves a
-    /// caller-supplied approval/sandbox flag untouched and only touches commands
-    /// whose program is `codex`.
-    private static func applyingCodexApprovalFlags(_ command: [String]) -> [String] {
-        let flags = AgentApprovalState.codexApprovalArgs
-        guard codexApprovalReviewer(command: command, flags: flags) != nil,
-              let program = command.first else { return command }
-        return [program] + flags + command.dropFirst()
-    }
-
-    /// The agy counterpart: Cortland's mode flags on a Cortland-launched `agy`
-    /// worker, unless the caller chose a mode of their own.
-    private static func applyingAgyApprovalFlags(_ command: [String]) -> [String] {
-        AgentIntegrationInstaller.applyingAgyApprovalFlags(command, flags: AgentApprovalState.agyApprovalArgs)
-    }
-
-    /// Who answers approval requests for a worker Cortland is about to launch
-    /// with `flags`, or nil when Cortland is not the one choosing: another
-    /// program, no flags to inject, or a caller's own approval flags (which win,
-    /// so the reviewer is theirs to know).
-    ///
-    /// Stamped into the worker's environment, where its hooks inherit it. Only
-    /// `-c approvals_reviewer=auto_review` puts a machine in charge; every other
-    /// flag set Cortland injects leaves the human answering.
     static func codexApprovalReviewer(command: [String], flags: [String]) -> String? {
-        guard !flags.isEmpty,
-              let program = command.first,
-              URL(fileURLWithPath: program).lastPathComponent == "codex",
-              !command.contains(where: AgentIntegrationInstaller.isCodexApprovalOverride),
-              !AgentIntegrationInstaller.commandContainsCodexReviewerOverride(command)
-        else { return nil }
-        let autoReview = "approvals_reviewer=\(AgentStatusReport.autoReviewReviewer)"
-        return flags.contains(autoReview)
-            ? AgentStatusReport.autoReviewReviewer
-            : AgentStatusReport.userReviewer
+        PaneLaunch.codexApprovalReviewer(command: command, flags: flags)
     }
 
     private func startConfiguredProcess() {
-        let shell = getShell()
-        let shellIdiom = "-" + NSString(string: shell).lastPathComponent
         let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.path
+        let baseEnv = Terminal.getEnvironmentVariables()
+        let extraEnv = TestProcess.isRunning ? TestProcess.shellEnvironment : []
+        let plan = PaneLaunch.build(PaneLaunch.Request(
+            paneID: paneID.uuidString.lowercased(),
+            shell: getShell(),
+            startDirectory: initialDirectory,
+            homeDirectory: homeDirectory,
+            command: initialCommand,
+            baseEnvironment: baseEnv,
+            extraEnvironment: extraEnv,
+            socketPath: Self.socketPath,
+            termProgramVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+            approvalMode: AgentApprovalState.mode,
+            approvalModeFilePath: AgentApprovalState.modeFileURL.path,
+            shimDirectoryPath: ShellIntegration.shimDirectoryURL.path
+        ))
 
-        // Use initialDirectory if provided, otherwise use home directory.
-        // Validate before handing it to SwiftTerm so a stale tracked cwd falls back cleanly.
-        let requestedDirectory = initialDirectory ?? homeDirectory
-        var isDirectory: ObjCBool = false
-        let startDirectory: String
-        if FileManager.default.fileExists(atPath: requestedDirectory, isDirectory: &isDirectory),
-           isDirectory.boolValue {
-            startDirectory = requestedDirectory
-        } else {
-            startDirectory = homeDirectory
-        }
-
+        let startDirectory = plan.workingDirectory
         currentCWD = startDirectory
 
-        // Start the shell with SwiftTerm's default environment plus
-        // TERM_PROGRAM so the shell-integration script can detect Cortland.
-        var environment = Terminal.getEnvironmentVariables()
-        if TestProcess.isRunning { environment += TestProcess.shellEnvironment }
-        environment.append("TERM_PROGRAM=\(ShellIntegration.termProgram)")
-        environment.append("CORTLAND_ENV=1")
-        environment.append("CORTLAND_PANE_ID=\(paneID.uuidString.lowercased())")
-        environment.append("CORTLAND_SOCKET_PATH=\(Self.socketPath)")
-        if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
-            environment.append("TERM_PROGRAM_VERSION=\(version)")
-        }
-        // Interactive shells resolve the live mode again whenever an agent starts,
-        // so a Preferences change reaches the next launch in an existing pane.
-        // The env value is a safe fallback if the snapshot file cannot be read.
-        // Always fail closed if the live file is missing or unreadable. It is the
-        // authority; the fallback must not preserve a stale permissive pane mode.
-        environment.append("CORTLAND_APPROVAL_MODE=ask")
-        environment.append("CORTLAND_APPROVAL_MODE_FILE=\(AgentApprovalState.modeFileURL.path)")
-        // Consumed by the worker launch script below; interactive panes never
-        // touch it (their wrapper functions already scope the mode).
-        environment.append("CORTLAND_SHIM_DIR=\(ShellIntegration.shimDirectoryURL.path)")
-        // Names the reviewer the argv injection below is about to put in charge,
-        // for the worker's status hooks to read. Interactive panes and
-        // wrapper-hidden workers get theirs from the wrapper/shim that injects
-        // the flags there; leaving it unset says the human answers.
-        if let reviewer = Self.codexApprovalReviewer(
-            command: initialCommand ?? [], flags: AgentApprovalState.codexApprovalArgs) {
-            environment.append("\(AgentStatusReport.activeApprovalReviewerEnvVar)=\(reviewer)")
-        }
-        if let command = initialCommand
-            .map(Self.applyingClaudePermissionMode)
-            .map(Self.applyingCodexApprovalFlags)
-            .map(Self.applyingAgyApprovalFlags) {
-            // Launch the worker through the user's login+interactive shell so
-            // it inherits the same PATH and version-manager setup a normal pane
-            // gets (e.g. ~/.local/bin, nvm). The command string is a fixed
-            // literal; the requested argv arrives as positional
-            // parameters, so the shell never re-parses it — no interpolation or
-            // command-injection. `exec` replaces the shell so the worker is the
-            // pane's root process and its exit transitions the pane to .done.
-            startProgram(PtyProgram(
-                executable: shell,
-                args: ["-i", "-c", Self.workerLaunchScript, shellIdiom] + command,
-                environment: environment,
-                execName: shellIdiom,
-                currentDirectory: startDirectory,
-                command: initialCommand,
-                sessionID: paneID.uuidString.lowercased(),
-                name: initialName
-            ))
-        } else {
-            startProgram(PtyProgram(
-                executable: shell,
-                args: [],
-                environment: environment,
-                execName: shellIdiom,
-                currentDirectory: startDirectory,
-                sessionID: paneID.uuidString.lowercased(),
-                name: initialName
-            ))
-        }
+        startProgram(PtyProgram(
+            executable: plan.executable,
+            args: plan.args,
+            environment: plan.environment,
+            execName: plan.execName,
+            currentDirectory: startDirectory,
+            command: initialCommand,
+            sessionID: paneID.uuidString.lowercased(),
+            name: initialName
+        ))
 
         // Publish the initial title/CWD once the process is up. If OSC 7 already
         // reported a real directory within this window (fast shell integration),
@@ -1473,14 +1283,18 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             self?.daemonSessionID = session.id
             self?.sessionHadExited = exited
             view?.prepareForReplay(cols: size.cols, rows: size.rows)
-            if let daemonState = pty?.attachedAgentState,
-               let parsed = AgentState(rawValue: daemonState.state),
-               daemonState.hookAuthoritative || parsed != .idle {
-                self?.recovering = nil
-                self?.agentStateDetector.recover(parsed, hookAuthoritative: daemonState.hookAuthoritative)
-                self?.lastAgentState = parsed
-                if parsed != .idle {
-                    self?.delegate?.terminalDidRecoverAgentState(self!, state: parsed)
+            if let daemonState = pty?.attachedAgentState {
+                if daemonState.hasUnsentInput == true {
+                    self?.recoverUnsentInput()
+                }
+                if let parsed = AgentState(rawValue: daemonState.state),
+                   daemonState.hookAuthoritative || parsed != .idle {
+                    self?.recovering = nil
+                    self?.agentStateDetector.recover(parsed, hookAuthoritative: daemonState.hookAuthoritative)
+                    self?.lastAgentState = parsed
+                    if parsed != .idle {
+                        self?.delegate?.terminalDidRecoverAgentState(self!, state: parsed)
+                    }
                 }
             }
         }
@@ -2177,17 +1991,27 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         terminalView.scrollDown(lines: target - currentTop)
     }
 
-    private func handleTerminalInput(_ bytes: ArraySlice<UInt8>, programmatic: Bool) {
+    /// Called synchronously on the main thread when the person types or clears
+    /// unsent input, before bytes are sent to the PTY, so `cortlandd` can mirror
+    /// today's exact typing rules (excluding programmatic sends, focus, and mouse).
+    var onTypingStateChanged: ((_ hasUnsentInput: Bool, _ typed: Bool) -> Void)?
+
+    func handleTerminalInput(_ bytes: ArraySlice<UInt8>, programmatic: Bool) {
         agentStateDetector.handleUserInput(bytes: bytes)
         // Text Cortland typed itself (send(text:), send(key:)) isn't the
         // person typing.
         if programmatic {
             // But its Enter sends what they typed, and its Ctrl+C clears it.
-            if bytes.count == 1, let key = bytes.first, key == 0x0D || key == 0x03 { typedInput.clear() }
+            if bytes.count == 1, let key = bytes.first, key == 0x0D || key == 0x03 {
+                let wasUnsent = hasUnsentInput
+                typedInput.clear()
+                if wasUnsent { onTypingStateChanged?(false, false) }
+            }
             return
         }
         lastKeyAt = Date()
         typedInput.handle(bytes)
+        onTypingStateChanged?(hasUnsentInput, true)
     }
 
     // MARK: - Messages from other panes
@@ -2206,6 +2030,13 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     /// When the person last pressed a key in this pane.
     private(set) var lastKeyAt: Date?
+
+    /// Marks this pane as starting with an unknown draft reported by `cortlandd`
+    /// across a reopen, so typing and backspacing or programmatic sends cannot
+    /// clear it; only Enter, Ctrl+C, Ctrl+U, or Esc clears it.
+    func recoverUnsentInput() {
+        typedInput.markUnknown()
+    }
 
     /// The person typed or pasted something here and hasn't sent it (Enter),
     /// or cleared it (Ctrl+C, Ctrl+U, Esc, or deleting it). A message from another pane waits
@@ -2240,6 +2071,15 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// The pane's program runs in cortlandd.
     var runsInDaemon: Bool {
         pty is DaemonPty && isProcessRunning
+    }
+
+    /// True whenever this pane's backend is `DaemonPty` (even right after exit).
+    var isDaemonBacked: Bool {
+        pty is DaemonPty
+    }
+
+    static func defaultBaseEnvironment() -> [String] {
+        Terminal.getEnvironmentVariables()
     }
 
     /// Quitting can leave what runs here running: it isn't a shell at its prompt.

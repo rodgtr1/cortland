@@ -36,35 +36,20 @@ enum AgentApprovalState {
     }
 
     static func persistMode(to url: URL = modeFileURL) throws {
-        let fileManager = FileManager.default
-        try fileManager.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+        try PaneLaunch.persistApprovalMode(mode, to: url)
+    }
 
-        // Fail closed before replacing a previous value. If the atomic rename of
-        // the requested mode later fails (disk full, directory permissions, and
-        // so on), an existing shell sees `ask`, never a stale `bypass`. Avoid
-        // following a user-created symlink at this data path.
-        if fileManager.fileExists(atPath: url.path) {
-            let isSymlink = (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
-            if isSymlink {
-                try fileManager.removeItem(at: url)
-            } else {
-                let askData = Data((ApprovalMode.ask.rawValue + "\n").utf8)
-                do {
-                    try askData.write(to: url)
-                    try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-                } catch {
-                    // Deleting also makes the shell use its fail-closed env
-                    // fallback. If neither operation is possible, propagate the
-                    // failure so the in-process worker policy is downgraded too.
-                    try fileManager.removeItem(at: url)
-                }
-            }
+    /// Restores `url` to the persistent config mode (clearing any per-session
+    /// auto-approve toggle) on app quit, keeping `persistMode`'s fail-closed
+    /// behavior.
+    static func restoreConfigMode(_ configMode: String, to url: URL = modeFileURL) {
+        let parsed = ApprovalMode(configValue: configMode)
+        mode = parsed
+        do {
+            try persistMode(to: url)
+        } catch {
+            mode = .ask
+            Log.error("Failed to restore agent approval mode on quit; falling back to ask: \(error)", category: "app")
         }
-
-        let data = Data((mode.rawValue + "\n").utf8)
-        try AtomicFile.replace(url, with: data, permissions: 0o600)
     }
 }

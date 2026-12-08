@@ -70,7 +70,7 @@ nonisolated struct WorktreeStatusSummary: Equatable, Sendable {
 // background queues that feed the git/worktree panels, so it opts out of the
 // module's default main-actor isolation.
 nonisolated final class GitService: Sendable {
-    private let runner: ProcessRunning
+    let runner: ProcessRunning
 
     init(runner: ProcessRunning = ProcessRunner.shared) {
         self.runner = runner

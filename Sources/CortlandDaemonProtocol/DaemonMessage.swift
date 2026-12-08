@@ -405,11 +405,13 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
     public var telemetry: [String: JSONValue]?
     public var logPath: String?
     public var agent: String?
+    public var hasUnsentInput: Bool?
 
     public init(state: String, changedAtMs: Int64, hookAuthoritative: Bool,
                 staleHelper: Bool? = nil, name: String? = nil, tabId: String? = nil,
                 tabTitle: String? = nil, telemetry: [String: JSONValue]? = nil,
-                logPath: String? = nil, agent: String? = nil) {
+                logPath: String? = nil, agent: String? = nil,
+                hasUnsentInput: Bool? = nil) {
         self.state = state
         self.changedAtMs = changedAtMs
         self.hookAuthoritative = hookAuthoritative
@@ -420,6 +422,7 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
         self.telemetry = telemetry
         self.logPath = logPath
         self.agent = agent
+        self.hasUnsentInput = hasUnsentInput
     }
 
     public init(from decoder: Decoder) throws {
@@ -434,34 +437,67 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
         telemetry = try c.decodeIfPresent([String: JSONValue].self, forKey: .telemetry)
         logPath = try c.decodeIfPresent(String.self, forKey: .logPath)
         agent = try c.decodeIfPresent(String.self, forKey: .agent)
+        hasUnsentInput = try c.decodeIfPresent(Bool.self, forKey: .hasUnsentInput)
     }
 }
 
-/// WindowAttach (0x20): `{controlSocketPath?, configPath?, sessionAutoApprove?}`.
+/// WindowAttach (0x20): `{controlSocketPath?, configPath?, sessionAutoApprove?,
+/// windowEnv?, termProgramVersion?, approvalModeFilePath?, shimDirectoryPath?,
+/// initialTasks?, initialParentOf?}`.
 public struct WindowAttachRequest: Codable, Equatable, Sendable {
     public var controlSocketPath: String?
     public var configPath: String?
     public var sessionAutoApprove: Bool?
+    public var windowEnv: [String]?
+    public var termProgramVersion: String?
+    public var approvalModeFilePath: String?
+    public var shimDirectoryPath: String?
+    public var initialTasks: [JSONValue]?
+    public var initialParentOf: [String: String]?
 
-    public init(controlSocketPath: String? = nil, configPath: String? = nil, sessionAutoApprove: Bool? = nil) {
+    public init(
+        controlSocketPath: String? = nil,
+        configPath: String? = nil,
+        sessionAutoApprove: Bool? = nil,
+        windowEnv: [String]? = nil,
+        termProgramVersion: String? = nil,
+        approvalModeFilePath: String? = nil,
+        shimDirectoryPath: String? = nil,
+        initialTasks: [JSONValue]? = nil,
+        initialParentOf: [String: String]? = nil
+    ) {
         self.controlSocketPath = controlSocketPath
         self.configPath = configPath
         self.sessionAutoApprove = sessionAutoApprove
+        self.windowEnv = windowEnv
+        self.termProgramVersion = termProgramVersion
+        self.approvalModeFilePath = approvalModeFilePath
+        self.shimDirectoryPath = shimDirectoryPath
+        self.initialTasks = initialTasks
+        self.initialParentOf = initialParentOf
     }
 }
 
-/// WindowAttachAck (0x21): `{ok, ownsControlSocket, controlSocketPath?, snapshot?, error?}`.
+/// WindowAttachAck (0x21): `{ok, ownsControlSocket, ownsTasks?, controlSocketPath?, snapshot?, error?}`.
 public struct WindowAttachAck: Codable, Equatable, Sendable {
     public var ok: Bool
     public var ownsControlSocket: Bool
+    public var ownsTasks: Bool?
     public var controlSocketPath: String?
     public var snapshot: [String: JSONValue]?
     public var error: String?
 
-    public init(ok: Bool, ownsControlSocket: Bool, controlSocketPath: String? = nil,
-                snapshot: [String: JSONValue]? = nil, error: String? = nil) {
+    public init(
+        ok: Bool,
+        ownsControlSocket: Bool,
+        ownsTasks: Bool? = nil,
+        controlSocketPath: String? = nil,
+        snapshot: [String: JSONValue]? = nil,
+        error: String? = nil
+    ) {
         self.ok = ok
         self.ownsControlSocket = ownsControlSocket
+        self.ownsTasks = ownsTasks
         self.controlSocketPath = controlSocketPath
         self.snapshot = snapshot
         self.error = error
@@ -471,6 +507,7 @@ public struct WindowAttachAck: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
         ownsControlSocket = try c.decodeIfPresent(Bool.self, forKey: .ownsControlSocket) ?? false
+        ownsTasks = try c.decodeIfPresent(Bool.self, forKey: .ownsTasks)
         controlSocketPath = try c.decodeIfPresent(String.self, forKey: .controlSocketPath)
         snapshot = try c.decodeIfPresent([String: JSONValue].self, forKey: .snapshot)
         error = try c.decodeIfPresent(String.self, forKey: .error)

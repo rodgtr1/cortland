@@ -8,7 +8,10 @@ enum ProcessQueries {
         return buf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 
+    /// Nil for a child that hasn't reached its exec yet: it is still a copy of
+    /// cortlandd, so it may be in cortlandd's directory and not its own.
     static func workingDirectory(_ pid: pid_t) -> String? {
+        guard pid > 0, executable(pid) != executable(getpid()) else { return nil }
         var info = proc_vnodepathinfo()
         let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
         guard pid > 0, proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
@@ -18,6 +21,12 @@ enum ProcessQueries {
         return path.isEmpty ? nil : path
     }
 
+    private static func executable(_ pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
+        return buf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+    }
+
     /// Linux's ptyutil::isProcessBusy: anything but a bare shell sitting at its
     /// prompt with no stopped job.
     static func isBusy(root: pid_t, foreground: pid_t, isCommandPane: Bool) -> Bool {
@@ -25,6 +34,20 @@ enum ProcessQueries {
         guard root > 0 else { return false }
         if foreground > 0, foreground != root { return true }
         return !isBareShell(root) || hasStoppedJob(root)
+    }
+
+    /// True only when `pid` is a live non-shell process (or a shell running `-c`).
+    /// Fails closed (false) if the process cannot be inspected or is a bare shell.
+    static func isRunningNonShellCommand(_ pid: pid_t) -> Bool {
+        guard pid > 0, let procName = name(pid), !procName.isEmpty else { return false }
+        if !shells.contains(procName) { return true }
+        let argv = arguments(pid)
+        guard !argv.isEmpty else { return false }
+        for arg in argv.dropFirst() {
+            if arg == "--" { break }
+            if commandFlags.contains(arg) { return true }
+        }
+        return false
     }
 
     private static let shells: Set<String> = [

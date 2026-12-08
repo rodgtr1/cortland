@@ -15,8 +15,14 @@ public struct ShellIntegrationParser: Sendable {
         }
     }
 
+    public enum Event: Equatable, Sendable {
+        case commandMark(CommandMark)
+        case agentStatus(String)
+    }
+
     private var commandMarkBuffer = ""
     private var agentStatusBuffer = ""
+    private var combinedBuffer = ""
 
     public init() {}
 
@@ -28,6 +34,34 @@ public struct ShellIntegrationParser: Sendable {
         let pattern = "\u{001B}\\]666;\(escapedTermprop)=([A-Za-z_-]+)(?:\u{001B}\\\\|\u{0007})"
         return try? NSRegularExpression(pattern: pattern)
     }()
+
+    private static let combinedEventRegex: NSRegularExpression? = {
+        let escapedTermprop = NSRegularExpression.escapedPattern(for: agentStatusTermprop)
+        let pattern = "\u{001B}\\](?:133;([A-Za-z])(?:;([^\u{001B}\u{0007}]*))?|666;\(escapedTermprop)=([A-Za-z_-]+))(?:\u{001B}\\\\|\u{0007})"
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    /// Consumes both OSC 133 command marks and OSC 666 agent statuses in exact
+    /// stream order so `133;D` followed by `666=busy` (or vice versa) never
+    /// reorders state transitions.
+    public mutating func consumeEvents(from output: String) -> [Event] {
+        var events: [Event] = []
+        Self.consumeBufferedSequences(from: output, into: &combinedBuffer, regex: Self.combinedEventRegex) { match, buffer in
+            if match.range(at: 1).location != NSNotFound,
+               let kindRange = Range(match.range(at: 1), in: buffer) {
+                var parameter: String?
+                if match.range(at: 2).location != NSNotFound,
+                   let parameterRange = Range(match.range(at: 2), in: buffer) {
+                    parameter = String(buffer[parameterRange])
+                }
+                events.append(.commandMark(CommandMark(kind: String(buffer[kindRange]), parameter: parameter)))
+            } else if match.range(at: 3).location != NSNotFound,
+                      let statusRange = Range(match.range(at: 3), in: buffer) {
+                events.append(.agentStatus(String(buffer[statusRange])))
+            }
+        }
+        return events
+    }
 
     public mutating func consumeCommandMarks(from output: String) -> [CommandMark] {
         var marks: [CommandMark] = []

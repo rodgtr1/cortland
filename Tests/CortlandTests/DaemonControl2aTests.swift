@@ -14,6 +14,7 @@ final class DaemonControl2aTests: XCTestCase {
     private var configPath: String!
     private var daemon: Process?
     private var openFds: [Int32] = []
+    private var readBuffers: [Int32: Data] = [:]
 
     private static var cortlanddBinary: URL {
         Bundle(for: DaemonControl2aTests.self).bundleURL
@@ -39,6 +40,7 @@ final class DaemonControl2aTests: XCTestCase {
     override func tearDown() {
         for fd in openFds where fd >= 0 { Darwin.close(fd) }
         openFds = []
+        readBuffers.removeAll()
         if let daemon, daemon.isRunning {
             daemon.terminate()
             daemon.waitUntilExit()
@@ -60,6 +62,7 @@ final class DaemonControl2aTests: XCTestCase {
         ] + extraArgs
         // Never inherit CORTLAND_SOCKET_PATH or real HOME.
         p.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin"]
+        p.currentDirectoryURL = root
         p.standardError = FileHandle.nullDevice
         try p.run()
         daemon = p
@@ -80,7 +83,10 @@ final class DaemonControl2aTests: XCTestCase {
 
     private func sendControl(_ request: [String: Any], timeout: TimeInterval = 5) throws -> [String: Any] {
         let fd = try DaemonSocket.connect(controlSocketPath)
-        defer { Darwin.close(fd) }
+        defer {
+            readBuffers.removeValue(forKey: fd)
+            Darwin.close(fd)
+        }
         var data = try JSONSerialization.data(withJSONObject: request)
         data.append(UInt8(ascii: "\n"))
         writeAll(data, to: fd)
@@ -118,13 +124,22 @@ final class DaemonControl2aTests: XCTestCase {
 
     private func readLine(from fd: Int32, timeout: TimeInterval = 5) -> Data? {
         let deadline = Date().addingTimeInterval(timeout)
-        var buf = Data()
+        var buf = readBuffers[fd] ?? Data()
         var tmp = [UInt8](repeating: 0, count: 4096)
-        while Date() < deadline {
+        while true {
             if let nl = buf.firstIndex(of: UInt8(ascii: "\n")) {
-                return Data(buf[..<nl])
+                let line = Data(buf[..<nl])
+                let rest = buf.index(after: nl)
+                if rest < buf.endIndex {
+                    readBuffers[fd] = Data(buf[rest...])
+                } else {
+                    readBuffers.removeValue(forKey: fd)
+                }
+                return line
             }
-            let rem = Int32(max(1, Int(deadline.timeIntervalSinceNow * 1000)))
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { break }
+            let rem = Int32(max(1, Int(remaining * 1000)))
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let rc = poll(&pfd, 1, rem)
             if rc < 0 && errno == EINTR { continue }
@@ -136,6 +151,7 @@ final class DaemonControl2aTests: XCTestCase {
                 break
             }
         }
+        readBuffers.removeValue(forKey: fd)
         return buf.isEmpty ? nil : buf
     }
 
@@ -1098,6 +1114,7 @@ final class DaemonControl2aTests: XCTestCase {
         p.executableURL = Self.cortlanddBinary
         p.arguments = ["--socket", socketPath, "--control-socket", controlSocketPath, "--config", configPath, "--idle-timeout", "30000"]
         p.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin"]
+        p.currentDirectoryURL = root
         p.standardError = FileHandle.nullDevice
         try p.run()
         daemon = p

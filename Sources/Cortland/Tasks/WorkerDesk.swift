@@ -43,12 +43,10 @@ final class WorkerDesk {
     }
 
     /// The pane shows this while messages wait on what the person typed.
-    static let heldNotice = "Messages from other agents are waiting: send or clear what you've typed (Enter, Ctrl+C, Ctrl+U, or Esc) to receive them."
+    static var heldNotice: String { TaskBoard.heldNotice }
 
     /// Agent CLIs that get Cortland's brief as their prompt by default.
-    static let briefedAgents: Set<String> = [
-        "claude", "codex", "pi", "agy", "antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot",
-    ]
+    static var briefedAgents: Set<String> { TaskBoard.briefedAgents }
 
     struct PanePID {
         let pane: UUID
@@ -67,7 +65,7 @@ final class WorkerDesk {
     /// Who may add a note to `task`: its lead, the person (outside every
     /// task), or one of its own workers. Not a worker on another task.
     static func mayNote(_ task: TaskBoard.Task, caller: UUID?, callerTask: String?) -> Bool {
-        caller == task.leadPane || callerTask == nil || callerTask == task.id
+        TaskBoard.mayNote(task, caller: caller, callerTask: callerTask)
     }
 
     static func timestamp(_ date: Date = Date()) -> String {
@@ -210,6 +208,10 @@ extension AutomationCoordinator {
         // Worktrees launch, task spawn) has no shell prompt to end its
         // session, so the program's exit does.
         endSession(paneID: pane.id)
+        if daemonOwnsTasks && terminal.isDaemonBacked {
+            let isLocalTaskWorker = desk.task(ofWorker: pane.id).map { !daemonTaskIDs.contains($0.id) } ?? false
+            if !isLocalTaskWorker { return }
+        }
         guard let lead = desk.parentOf[pane.id] else { return }
         let exitCode = notification.userInfo?["exitCode"] as? Int
         let workerRef = desk.task(ofWorker: pane.id)
@@ -236,7 +238,9 @@ extension AutomationCoordinator {
     /// A running worker finished a turn or stopped for input: its lead's wait
     /// wakes. (A worker whose program ended reports that as its exit instead.)
     func workerAgentStateChanged(_ pane: PaneModel) {
-        if desk.parentOf[pane.id] != nil, pane.terminalViewController?.isProcessRunning == true,
+        let isLocalTaskWorker = desk.task(ofWorker: pane.id).map { !daemonTaskIDs.contains($0.id) } ?? false
+        if !(daemonOwnsTasks && pane.terminalViewController?.isDaemonBacked == true && !isLocalTaskWorker),
+           desk.parentOf[pane.id] != nil, pane.terminalViewController?.isProcessRunning == true,
            pane.agentState == .done || pane.agentState == .ready {
             workerEvent(pane.id, type: "agent_state", state: pane.agentState.rawValue)
         }
@@ -247,6 +251,25 @@ extension AutomationCoordinator {
     /// it, and a wait on it fails. A closed worker's lead hears of it, so its
     /// `wait_children` doesn't sit until the timeout.
     func workerPaneClosed(_ id: UUID) {
+        if daemonOwnsTasks {
+            daemonControlClient?.sendWindowUpdate([
+                "kind": .string("pane_closed"),
+                "paneId": .string(id.uuidString.lowercased()),
+            ])
+            let isDaemonTaskWorker = desk.task(ofWorker: id).map { daemonTaskIDs.contains($0.id) } ?? false
+            let isDaemonManaged = daemonParentChildren.contains(id)
+                || isDaemonTaskWorker
+                || pane(id)?.terminalViewController?.isDaemonBacked == true
+            if isDaemonManaged {
+                let waiting = desk.childWaiters.filter { $0.lead == id }
+                desk.childWaiters.removeAll { $0.lead == id }
+                for waiter in waiting {
+                    waiter.timer.invalidate()
+                    waiter.completion(IPCResponse(ok: false, error: "Pane closed while waiting"))
+                }
+                return
+            }
+        }
         if desk.parentOf[id] != nil { workerEvent(id, type: "closed") }
         desk.parentOf[id] = nil
         desk.parentOf = desk.parentOf.filter { $0.value != id }
@@ -367,6 +390,7 @@ extension AutomationCoordinator {
     // MARK: - Tasks
 
     private func saveTask(_ taskID: String) {
+        guard !isDaemonOwnedTask(taskID) else { return }
         guard let task = desk.tasks[taskID] else { return }
         if case .failure(let error) = TaskBoard.save(TaskBoard.render(task), to: URL(fileURLWithPath: task.file)) {
             Log.error(error.message, category: "tasks")
@@ -492,7 +516,7 @@ extension AutomationCoordinator {
     }
 
     /// Closes a worker's pane, unless it's alone in its tab.
-    private func closeWorkerPane(_ id: UUID) {
+    func closeWorkerPane(_ id: UUID) {
         guard let context = automationPane(id: id), context.tab.panes.count > 1 else { return }
         context.controller.closePane(id: id)
     }

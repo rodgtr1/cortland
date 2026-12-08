@@ -1,0 +1,1754 @@
+import CortlandCore
+import CortlandDaemonProtocol
+import Darwin
+import Foundation
+
+// MARK: - Step 2b types
+
+struct EvictedTask {
+    let id: String
+    let file: String
+    let leadPane: String
+    let workerIds: [String]
+    let workerPanes: [String]
+}
+
+/// An open task found on disk whose lead's pane has not come back since cortlandd started.
+struct WaitingTask {
+    let id: String
+    let file: String
+    let leadPane: UUID
+    let projectRoot: String
+
+    init(_ task: TaskBoard.Task, projectRoot: String) {
+        id = task.id
+        file = task.file
+        leadPane = task.leadPane
+        self.projectRoot = projectRoot
+    }
+}
+
+/// A restored task's worker whose pane has not come back. Its `paneID` is nil until then.
+struct WaitingWorker {
+    let taskId: String
+    let workerId: String
+    let pane: UUID
+    let projectRoot: String
+}
+
+struct PendingMailEnter {
+    let sessionId: String
+    let paneId: String
+    let sendEnterAt: Int
+}
+
+struct ChildWaiter {
+    let clientFd: Int32
+    let leadPane: String
+    let deadlineAt: Int
+}
+
+// MARK: - DaemonServer Step 2b extension
+
+extension DaemonServer {
+    private static let maxEvictedTasks = 64
+    private static let maxWaitingTasksPerFolder = 64
+    private static let maxWaitingTasks = 1024
+    private static let maxWaitingWorkersPerTask = 64
+    private static let maxWaitingWorkers = 1024
+    private static let dirtyTaskDebounceMs = 250
+    private static let mailEnterDelayMs = 150
+    private static let mailCooldownSentMs = 800
+    private static let mailCooldownTypingMs = 500
+    private static let maxTaskFrameBytes = 8 * 1024 * 1024
+    private static let maxChildEventsPerLead = 100
+    private static let maxMailOutboxPerPane = 64
+    private static let maxMailOutboxBytesPerPane = 256 * 1024
+
+    // MARK: - Timers
+
+    func handleTaskTimers() {
+        let t = now()
+
+        // 1. Batched dirty task file writes.
+        if let flushAt = dirtyTaskFlushAt, t >= flushAt {
+            flushDirtyTasks()
+        }
+
+        // 2. Pending mail Enters (150 ms after body): recheck runsAgent right before sending!
+        for idx in pendingMailEnters.indices.reversed() {
+            let entry = pendingMailEnters[idx]
+            guard t >= entry.sendEnterAt else { continue }
+            pendingMailEnters.remove(at: idx)
+            guard let session = sessions[entry.sessionId], session.runsAgent else { continue }
+            let cr = Data("\r".utf8)
+            handleSessionInput(cr, for: session)
+            writeInput(cr, to: session)
+        }
+
+        // 3. Mail outbox cooldowns / typing retries.
+        let expiredCooldowns = mailCooldownUntil.filter { t >= $0.value }.map(\.key)
+        for paneId in expiredCooldowns {
+            mailCooldownUntil.removeValue(forKey: paneId)
+            flushOutbox(paneId)
+        }
+
+        // 4. wait_children deadlines and client hangup checks.
+        for idx in childWaiters.indices.reversed() {
+            let waiter = childWaiters[idx]
+            guard let client = controlClients[waiter.clientFd], !client.closed else {
+                childWaiters.remove(at: idx)
+                continue
+            }
+            if isPeerHungUp(client.fd) {
+                childWaiters.remove(at: idx)
+                closeControlNow(client)
+                continue
+            }
+            if t >= waiter.deadlineAt {
+                childWaiters.remove(at: idx)
+                replyControl(client, ipcOk(["matched": .bool(false), "events": .array([])]))
+            }
+        }
+    }
+
+    func nextTaskTimeout() -> Int? {
+        let t = now()
+        var waits: [Int] = []
+        if let flushAt = dirtyTaskFlushAt {
+            waits.append(flushAt - t)
+        }
+        for entry in pendingMailEnters {
+            waits.append(entry.sendEnterAt - t)
+        }
+        for until in mailCooldownUntil.values {
+            waits.append(until - t)
+        }
+        for waiter in childWaiters {
+            waits.append(min(waiter.deadlineAt - t, 200))
+        }
+        return waits.min().map { max($0, 0) }
+    }
+
+    // MARK: - Task lookup & persistence
+
+    func taskOfWorker(paneId: String) -> (id: String, index: Int)? {
+        guard let uuid = UUID(uuidString: paneId) else { return nil }
+        for (id, task) in tasks {
+            if let index = task.workerIndex(pane: uuid) {
+                return (id, index)
+            }
+        }
+        return nil
+    }
+
+    func findWorkerById(_ workerId: String) -> (id: String, index: Int)? {
+        let lower = workerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        for (id, task) in tasks {
+            if let index = task.workerIndex(id: lower) {
+                return (id, index)
+            }
+        }
+        return nil
+    }
+
+    func shortIdOf(paneId: String) -> String {
+        var all = orderedSessions().filter { $0.exit == nil }.map(\.paneId)
+        if !all.contains(paneId) { all.append(paneId) }
+        return PaneNames.shortID(paneId, allIDs: all)
+    }
+
+    func senderLabel(paneId: String) -> String {
+        if let ref = taskOfWorker(paneId: paneId), let worker = tasks[ref.id]?.workers[ref.index] {
+            return worker.label
+        }
+        let s = findSession(paneId: paneId)
+        return AgentMail.label(name: s?.name, shortID: shortIdOf(paneId: paneId))
+    }
+
+    func writeTaskFile(_ task: TaskBoard.Task) {
+        dirtyTasks.remove(task.id)
+        if dirtyTasks.isEmpty { dirtyTaskFlushAt = nil }
+        guard !task.file.isEmpty else { return }
+        // Keep the panes of workers that have not come back, in case cortlandd restarts again.
+        var saved = task
+        for waiting in waitingWorkers where waiting.taskId == task.id {
+            guard let index = saved.workerIndex(id: waiting.workerId),
+                  saved.workers[index].paneID == nil, Self.mayReturn(saved.workers[index]) else { continue }
+            saved.workers[index].paneID = waiting.pane
+        }
+        if case .failure(let err) = TaskBoard.save(TaskBoard.render(saved), to: URL(fileURLWithPath: task.file)) {
+            DaemonLog.write("saveTask(\(task.id)) failed: \(err.message)")
+        }
+    }
+
+    func saveTask(_ task: TaskBoard.Task) {
+        writeTaskFile(task)
+        pushTaskChange(changed: task)
+        if task.done { evictTaskIfFinished(task.id) }
+    }
+
+    func markTaskDirty(_ task: TaskBoard.Task) {
+        dirtyTasks.insert(task.id)
+        if dirtyTaskFlushAt == nil {
+            dirtyTaskFlushAt = now() + Self.dirtyTaskDebounceMs
+        }
+        pushTaskChange(changed: task)
+    }
+
+    func flushDirtyTasks() {
+        dirtyTaskFlushAt = nil
+        let batch = dirtyTasks
+        dirtyTasks.removeAll()
+        for id in batch {
+            if let task = tasks[id] {
+                writeTaskFile(task)
+            }
+        }
+    }
+
+    func logToTask(_ taskId: String, from: String, to: String, kind: String, text: String) {
+        guard var task = tasks[taskId] else { return }
+        task.log.append(TaskBoard.Entry(at: Date(), from: from, to: to, kind: kind, text: AgentMail.clean(text)))
+        tasks[taskId] = task
+        if task.done {
+            saveTask(task)
+        } else {
+            markTaskDirty(task)
+        }
+    }
+
+    func evictTaskIfFinished(_ taskId: String) {
+        guard let task = tasks[taskId], task.done else { return }
+        for w in task.workers {
+            if let pid = w.paneID?.uuidString.lowercased(),
+               let s = findSession(paneId: pid), s.exit == nil {
+                return
+            }
+        }
+        if dirtyTasks.contains(taskId) {
+            writeTaskFile(task)
+        }
+        let rec = EvictedTask(
+            id: task.id,
+            file: task.file,
+            leadPane: task.leadPane.uuidString.lowercased(),
+            workerIds: task.workers.map(\.id),
+            workerPanes: task.workers.compactMap { $0.paneID?.uuidString.lowercased() }
+        )
+        evictedTasks.removeAll { $0.id == rec.id }
+        evictedTasks.append(rec)
+        if evictedTasks.count > Self.maxEvictedTasks {
+            evictedTasks.removeFirst(evictedTasks.count - Self.maxEvictedTasks)
+        }
+        tasks.removeValue(forKey: taskId)
+        waitingTasks.removeAll { $0.id == taskId }
+        waitingWorkers.removeAll { $0.taskId == taskId }
+        pushTaskChange(changed: nil, removedId: taskId)
+    }
+
+    func evictedTask(matching key: String) -> EvictedTask? {
+        let lower = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        return evictedTasks.reversed().first {
+            $0.id == lower || $0.workerIds.contains(where: { $0.lowercased() == lower }) || $0.workerPanes.contains(lower)
+        }
+    }
+
+    private func replyEvictedTask(client: ControlClient, action: String, record: EvictedTask) {
+        if action != "task_status" {
+            replyControl(client, ipcFail("Task \(record.id) is already done (\(record.file))"))
+            return
+        }
+        var result: [String: JSONValue] = [
+            "task": .string(record.id),
+            "file": .string(record.file),
+            "done": .bool(true),
+            "lead": .string(record.leadPane),
+        ]
+        var st = stat()
+        if lstat(record.file, &st) == 0,
+           (st.st_mode & S_IFMT) == S_IFREG,
+           st.st_size < 4 * 1024 * 1024,
+           let text = try? String(contentsOfFile: record.file, encoding: .utf8),
+           var parsed = TaskBoard.parse(text),
+           parsed.id == record.id {
+            parsed.file = record.file
+            parsed.done = true
+            result = taskStatusJSON(parsed)
+        }
+        replyControl(client, ipcOk(result))
+    }
+
+    // MARK: - Bounded task serialization for window sync
+
+    private func taskToJSONValue(_ task: TaskBoard.Task) -> JSONValue? {
+        guard let data = TaskBoard.encodeJSON(task),
+              let val = try? JSONDecoder().decode(JSONValue.self, from: data) else { return nil }
+        return val
+    }
+
+    /// Trims a task's log, request, and summary for the window mirror so
+    /// `pushTaskChange` is O(workers) (never quadratic) and never pushes a frame
+    /// past `maxFrameSize` (16 MiB). The daemon and disk file keep the full task.
+    private func compactTaskForWindow(_ task: TaskBoard.Task, minimal: Bool = false) -> TaskBoard.Task {
+        var keptLog: [TaskBoard.Entry] = []
+        if !minimal {
+            for worker in task.workers {
+                if let last = task.log.last(where: { $0.from == worker.label && $0.kind != "note" }) {
+                    let shortText = last.text.count > 512 ? String(last.text.prefix(512)) : last.text
+                    keptLog.append(TaskBoard.Entry(at: last.at, from: last.from, to: last.to, kind: last.kind, text: shortText))
+                }
+            }
+        }
+        let boundedRequest = minimal ? "" : (task.request.count > 4096 ? String(task.request.prefix(4096)) : task.request)
+        let boundedSummary = minimal ? "" : (task.summary.count > 1024 ? String(task.summary.prefix(1024)) : task.summary)
+        return TaskBoard.Task(
+            id: task.id,
+            title: task.title,
+            request: boundedRequest,
+            leadPane: task.leadPane,
+            file: task.file,
+            created: task.created,
+            workers: task.workers,
+            log: keptLog,
+            summary: boundedSummary,
+            done: task.done,
+            nextWorker: task.nextWorker
+        )
+    }
+
+    private func parentOfJSON() -> [String: JSONValue] {
+        var obj: [String: JSONValue] = [:]
+        for (k, v) in parentOf { obj[k] = .string(v) }
+        return obj
+    }
+
+    func boundedTasksSnapshotJSON() -> [String: JSONValue] {
+        let sortedTasks = tasks.values.sorted { $0.created < $1.created }
+        let compactArr = sortedTasks.compactMap { taskToJSONValue(compactTaskForWindow($0)) }
+        let snap: [String: JSONValue] = [
+            "tasks": .array(compactArr),
+            "parentOf": .object(parentOfJSON()),
+        ]
+        if let encoded = encodeCompactJSON(snap), encoded.count <= Self.maxTaskFrameBytes {
+            return snap
+        }
+        let minimalArr = sortedTasks.compactMap { taskToJSONValue(compactTaskForWindow($0, minimal: true)) }
+        var bounded: [JSONValue] = []
+        var usedBytes = 1024
+        for item in minimalArr {
+            let itemBytes = (try? JSONEncoder().encode(item).count) ?? 0
+            if usedBytes + itemBytes > Self.maxTaskFrameBytes { break }
+            bounded.append(item)
+            usedBytes += itemBytes
+        }
+        return [
+            "tasks": .array(bounded),
+            "parentOf": .object(parentOfJSON()),
+        ]
+    }
+
+    func pushTasksState() {
+        guard windowClient != nil else { return }
+        var ev = boundedTasksSnapshotJSON()
+        ev["kind"] = .string("tasks")
+        pushStateEvent(ev)
+    }
+
+    func pushTaskChange(changed: TaskBoard.Task?, removedId: String? = nil) {
+        guard windowClient != nil else { return }
+        var ev: [String: JSONValue] = [
+            "kind": .string("tasks"),
+            "parentOf": .object(parentOfJSON()),
+        ]
+        if let changed {
+            if let compact = taskToJSONValue(compactTaskForWindow(changed)) {
+                ev["task"] = compact
+                if let encoded = encodeCompactJSON(ev), encoded.count > Self.maxTaskFrameBytes,
+                   let minimal = taskToJSONValue(compactTaskForWindow(changed, minimal: true)) {
+                    ev["task"] = minimal
+                }
+            }
+        }
+        if let removedId, !removedId.isEmpty {
+            ev["removed"] = .array([.string(removedId)])
+        }
+        pushStateEvent(ev)
+    }
+
+    func adoptInitialTasks(_ initialTasks: [JSONValue]?, parentOf initialParentOf: [String: String]?) {
+        if tasks.isEmpty, let initialTasks {
+            for val in initialTasks {
+                guard let data = try? JSONEncoder().encode(val),
+                      let task = TaskBoard.decodeJSON(data),
+                      TaskBoard.isTaskID(task.id) else { continue }
+                // Prefer the full task from disk if present so a compact window
+                // mirror never overwrites the full request/log/summary.
+                if let full = TaskBoard.loadFullTask(fromFile: task.file, expectedID: task.id) {
+                    tasks[full.id] = full
+                } else {
+                    tasks[task.id] = task
+                }
+            }
+        }
+        if parentOf.isEmpty, let initialParentOf {
+            for (k, v) in initialParentOf where !k.isEmpty && !v.isEmpty {
+                parentOf[k.lowercased()] = v.lowercased()
+            }
+        }
+    }
+
+    // MARK: - Task reload from disk (untrusted files)
+
+    func reloadOpenTasksFromSessions() {
+        var candidateDirs: [String: String] = [:] // canonical tasksDir -> canonical projectRoot
+        let fm = FileManager.default
+        for s in sessions.values where s.exit == nil {
+            let cwd = s.currentCwd
+            guard !cwd.isEmpty else { continue }
+            if !s.repoRoot.isEmpty {
+                let root = ApprovalPolicy.canonical(s.repoRoot)
+                let tdir = TaskBoard.tasksDirectory(repositoryRoot: root, directory: cwd).path
+                if fm.fileExists(atPath: tdir) {
+                    candidateDirs[ApprovalPolicy.canonical(tdir)] = root
+                }
+            }
+            var walk = ApprovalPolicy.canonical(cwd)
+            for _ in 0..<16 {
+                let tdir = (walk as NSString).appendingPathComponent(".cortland/tasks")
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: tdir, isDirectory: &isDir), isDir.boolValue {
+                    candidateDirs[ApprovalPolicy.canonical(tdir)] = walk
+                }
+                let dotGit = (walk as NSString).appendingPathComponent(".git")
+                if fm.fileExists(atPath: dotGit) { break }
+                let parent = (walk as NSString).deletingLastPathComponent
+                if parent == walk || parent.isEmpty { break }
+                walk = parent
+            }
+        }
+
+        var changed = false
+
+        // Tasks whose lead's pane had not come back yet. Once it has, read the file
+        // again: the task may have finished or changed since the scan.
+        waitingTasks = waitingTasks.compactMap { waiting in
+            guard tasks[waiting.id] == nil else { return nil }
+            guard isAlive(pane: waiting.leadPane, inRepo: waiting.projectRoot) else { return waiting }
+            guard let task = TaskBoard.loadFullTask(fromFile: waiting.file, expectedID: waiting.id),
+                  !task.done else { return nil }
+            if restoreTask(task, projectRoot: waiting.projectRoot) {
+                changed = true
+                return nil
+            }
+            return WaitingTask(task, projectRoot: waiting.projectRoot)
+        }
+
+        for (dirPath, projectRoot) in candidateDirs {
+            // Reload each tasks folder only once when first seen.
+            guard reloadedTaskDirs.insert(dirPath).inserted else { continue }
+            var waiting: [TaskBoard.Task] = []
+            for task in TaskBoard.loadOpenTasks(in: URL(fileURLWithPath: dirPath, isDirectory: true)) {
+                guard TaskBoard.isTaskID(task.id), tasks[task.id] == nil else { continue }
+                if restoreTask(task, projectRoot: projectRoot) {
+                    changed = true
+                } else {
+                    waiting.append(task)
+                }
+            }
+            // The newest, so old unfinished tasks or a hostile folder can't crowd out the rest.
+            let newest = waiting.sorted { $0.created < $1.created }.suffix(Self.maxWaitingTasksPerFolder)
+            waitingTasks += newest.map { WaitingTask($0, projectRoot: projectRoot) }
+            waitingTasks = waitingTasks.suffix(Self.maxWaitingTasks)
+        }
+
+        if linkReturnedWorkers() { changed = true }
+        if changed { pushTasksState() }
+    }
+
+    /// Untrusted task files may only claim panes that are alive in their repository:
+    /// the task loads only if its lead is, and each worker is linked once its pane is.
+    private func restoreTask(_ task: TaskBoard.Task, projectRoot: String) -> Bool {
+        guard isAlive(pane: task.leadPane, inRepo: projectRoot) else { return false }
+        var restored = task
+        var waiting: [WaitingWorker] = []
+        for (index, worker) in task.workers.enumerated() {
+            restored.workers[index].paneID = nil
+            guard let pane = worker.paneID, Self.mayReturn(worker) else { continue }
+            waiting.append(WaitingWorker(taskId: task.id, workerId: worker.id, pane: pane, projectRoot: projectRoot))
+        }
+        tasks[task.id] = restored
+        waitingWorkers.removeAll { $0.taskId == task.id }
+        waitingWorkers += waiting.suffix(Self.maxWaitingWorkersPerTask)
+        waitingWorkers = waitingWorkers.suffix(Self.maxWaitingWorkers)
+        return true
+    }
+
+    /// Links each restored task's workers whose panes have come back.
+    private func linkReturnedWorkers() -> Bool {
+        var linked = false
+        waitingWorkers = waitingWorkers.filter { waiting in
+            guard let task = tasks[waiting.taskId], !task.done,
+                  let index = task.workerIndex(id: waiting.workerId),
+                  task.workers[index].paneID == nil,
+                  Self.mayReturn(task.workers[index]) else { return false }
+            let paneId = waiting.pane.uuidString.lowercased()
+            let leadId = task.leadPane.uuidString.lowercased()
+            guard isAlive(pane: waiting.pane, inRepo: waiting.projectRoot),
+                  let lead = findSession(paneId: leadId), lead.exit == nil,
+                  taskOfWorker(paneId: paneId) == nil,
+                  (parentOf[paneId] ?? leadId) == leadId else { return true }
+            tasks[task.id]?.workers[index].paneID = waiting.pane
+            parentOf[paneId] = leadId
+            linked = true
+            return false
+        }
+        return linked
+    }
+
+    private static func mayReturn(_ worker: TaskBoard.Worker) -> Bool {
+        !worker.status.hasPrefix("accepted") && !worker.status.hasSuffix("closed")
+    }
+
+    /// Closes workers whose panes had not come back, so they can't any more.
+    private func closeWaitingWorkers(where matches: (WaitingWorker) -> Bool) {
+        let closing = waitingWorkers.filter(matches)
+        waitingWorkers.removeAll(where: matches)
+        for waiting in closing {
+            guard var task = tasks[waiting.taskId], let index = task.workerIndex(id: waiting.workerId),
+                  task.workers[index].paneID == nil, Self.mayReturn(task.workers[index]) else { continue }
+            task.workers[index].status = "closed"
+            tasks[task.id] = task
+            saveTask(task)
+        }
+    }
+
+    private func isAlive(pane: UUID, inRepo projectRoot: String) -> Bool {
+        findSession(paneId: pane.uuidString.lowercased()).map { sessionBelongsToRepo($0, projectRoot: projectRoot) } ?? false
+    }
+
+    private func sessionBelongsToRepo(_ session: Session, projectRoot: String) -> Bool {
+        guard session.exit == nil else { return false }
+        let cwd = ApprovalPolicy.canonical(session.currentCwd)
+        if cwd == projectRoot || cwd.hasPrefix(projectRoot + "/") { return true }
+        if !session.repoRoot.isEmpty {
+            let sr = ApprovalPolicy.canonical(session.repoRoot)
+            if sr == projectRoot || sr.hasPrefix(projectRoot + "/") { return true }
+        }
+        return linkedWorktreePointsToRepo(cwd: cwd, primaryRepo: projectRoot)
+    }
+
+    private func linkedWorktreePointsToRepo(cwd: String, primaryRepo: String) -> Bool {
+        var current = cwd
+        let fm = FileManager.default
+        let expectedPrefix = primaryRepo + "/.git/worktrees/"
+        for _ in 0..<16 {
+            let dotGit = (current as NSString).appendingPathComponent(".git")
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: dotGit, isDirectory: &isDir) {
+                if isDir.boolValue { return false }
+                guard let text = try? String(contentsOfFile: dotGit, encoding: .utf8),
+                      text.hasPrefix("gitdir:") else { return false }
+                let rawTarget = text.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedTarget: String
+                if rawTarget.hasPrefix("/") {
+                    resolvedTarget = ApprovalPolicy.canonical(rawTarget)
+                } else {
+                    resolvedTarget = ApprovalPolicy.canonical((current as NSString).appendingPathComponent(rawTarget))
+                }
+                return resolvedTarget.hasPrefix(expectedPrefix)
+            }
+            let parent = (current as NSString).deletingLastPathComponent
+            if parent == current || parent.isEmpty { break }
+            current = parent
+        }
+        return false
+    }
+
+    // MARK: - Agent mail outbox & human typing safety
+
+    func clearDraft(for session: Session) {
+        session.typedInput.clear()
+        session.windowHasUnsentInput = nil
+        session.recentInputHoldUntil = 0
+        if session.mailHeldNoticeShown {
+            session.mailHeldNoticeShown = false
+            pushStateEvent([
+                "kind": .string("mail_held"),
+                "paneId": .string(session.paneId),
+                "held": .bool(false),
+            ])
+        }
+    }
+
+    func daemonHomeDirectory() -> String {
+        if let envHome = ProcessInfo.processInfo.environment["HOME"], !envHome.isEmpty {
+            return envHome
+        }
+        return NSHomeDirectory()
+    }
+
+    /// Rewrites `modeFilePath` to `effectiveMode` using fail-closed persistence.
+    /// If writing fails (for example, an unwritable stale file left by a crashed
+    /// app), fails closed to `.ask` with an empty mode file path so shims fall
+    /// back to `CORTLAND_APPROVAL_MODE=ask`.
+    func syncWindowlessApprovalModeFile(
+        effectiveMode: ApprovalMode,
+        modeFilePath: String
+    ) -> (mode: ApprovalMode, modeFilePath: String) {
+        guard !modeFilePath.isEmpty else { return (effectiveMode, "") }
+        do {
+            try PaneLaunch.persistApprovalMode(effectiveMode, to: URL(fileURLWithPath: modeFilePath))
+            return (effectiveMode, modeFilePath)
+        } catch {
+            DaemonLog.write("failed to persist approval mode to \(modeFilePath): \(error); failing closed to ask")
+            return (.ask, "")
+        }
+    }
+
+    func handleHumanInput(_ bytes: Data, for session: Session) {
+        let slice = ArraySlice(bytes)
+        if TypedInput.isTerminalGeneratedReport(slice) { return }
+        session.typedInput.handle(slice)
+        session.lastUserInputAt = now()
+        if session.mailHeldNoticeShown && !session.hasUnsentInput {
+            session.mailHeldNoticeShown = false
+            pushStateEvent([
+                "kind": .string("mail_held"),
+                "paneId": .string(session.paneId),
+                "held": .bool(false),
+            ])
+            if mailOutbox[session.paneId] != nil && mailCooldownUntil[session.paneId] == nil {
+                flushOutbox(session.paneId)
+            }
+        }
+    }
+
+    func canQueueMail(to paneId: String, envelope: String) -> Bool {
+        let existing = mailOutbox[paneId] ?? []
+        if existing.count >= Self.maxMailOutboxPerPane { return false }
+        let existingBytes = existing.reduce(0) { $0 + $1.utf8.count }
+        return existingBytes + envelope.utf8.count <= Self.maxMailOutboxBytesPerPane
+    }
+
+    func deliverMail(to paneId: String, envelope: String) {
+        mailOutbox[paneId, default: []].append(envelope)
+        flushOutbox(paneId)
+    }
+
+    func flushOutbox(_ paneId: String) {
+        guard mailCooldownUntil[paneId] == nil else { return }
+        guard let session = findSession(paneId: paneId), session.exit == nil, session.master >= 0 else {
+            mailOutbox.removeValue(forKey: paneId)
+            return
+        }
+        // Deliver only to a pane running an agent; otherwise keep queued until one runs there.
+        guard session.runsAgent else {
+            if mailOutbox[paneId]?.isEmpty == true {
+                mailOutbox.removeValue(forKey: paneId)
+            }
+            return
+        }
+        guard var queue = mailOutbox[paneId], !queue.isEmpty else {
+            mailOutbox.removeValue(forKey: paneId)
+            if session.mailHeldNoticeShown {
+                session.mailHeldNoticeShown = false
+                pushStateEvent([
+                    "kind": .string("mail_held"),
+                    "paneId": .string(paneId),
+                    "held": .bool(false),
+                ])
+            }
+            return
+        }
+
+        if session.hasUnsentInput {
+            if !session.mailHeldNoticeShown {
+                session.mailHeldNoticeShown = true
+                pushStateEvent([
+                    "kind": .string("mail_held"),
+                    "paneId": .string(paneId),
+                    "held": .bool(true),
+                ])
+            }
+        } else if session.mailHeldNoticeShown {
+            session.mailHeldNoticeShown = false
+            pushStateEvent([
+                "kind": .string("mail_held"),
+                "paneId": .string(paneId),
+                "held": .bool(false),
+            ])
+        }
+
+        let typing = session.isBeingTypedIn(nowMs: now())
+        if !typing {
+            let msg = queue.removeFirst()
+            let bytes = Data(msg.utf8)
+            handleSessionInput(bytes, for: session)
+            writeInput(bytes, to: session)
+            pendingMailEnters.append(PendingMailEnter(
+                sessionId: session.id,
+                paneId: paneId,
+                sendEnterAt: now() + Self.mailEnterDelayMs
+            ))
+            mailOutbox[paneId] = queue.isEmpty ? nil : queue
+        }
+        // Cooldown holds even when queue is now empty, so a message arriving right
+        // after waits until this one's Enter has landed and settled.
+        mailCooldownUntil[paneId] = now() + (typing ? Self.mailCooldownTypingMs : Self.mailCooldownSentMs)
+    }
+
+    // MARK: - Worker events, state changes, exit, close
+
+    func onSessionAgentStateChanged(_ session: Session, newState: AgentState, emitWorkerEvent: Bool = true) {
+        if newState == .idle {
+            pendingMailEnters.removeAll { $0.sessionId == session.id }
+        } else if session.runsAgent {
+            flushOutbox(session.paneId)
+        }
+        if emitWorkerEvent, parentOf[session.paneId] != nil, session.exit == nil,
+           newState == .done || newState == .ready {
+            workerEvent(child: session.paneId, type: "agent_state", state: newState.rawValue)
+        }
+    }
+
+    func workerEvent(child: String, type: String, exitCode: Int? = nil, state: String? = nil) {
+        guard let lead = parentOf[child], !lead.isEmpty else { return }
+        var ev: [String: JSONValue] = [
+            "type": .string(type),
+            "pane_id": .string(child),
+            "name": .string(senderLabel(paneId: child)),
+            "at": .string(isoTimestamp(ms: currentEpochMs())),
+        ]
+        if let exitCode { ev["exit_code"] = .number(Double(exitCode)) }
+        if let state { ev["state"] = .string(state) }
+        if let ref = taskOfWorker(paneId: child), let worker = tasks[ref.id]?.workers[ref.index] {
+            ev["task"] = .string(ref.id)
+            ev["worker"] = .string(worker.id)
+        }
+
+        var liveWaiters: [ControlClient] = []
+        for idx in childWaiters.indices.reversed() {
+            guard childWaiters[idx].leadPane == lead else { continue }
+            let waiter = childWaiters.remove(at: idx)
+            if let client = controlClients[waiter.clientFd], !client.closed, !isPeerHungUp(client.fd) {
+                liveWaiters.append(client)
+            }
+        }
+        if liveWaiters.isEmpty {
+            var pending = childEvents[lead, default: []]
+            pending.append(ev)
+            if pending.count > Self.maxChildEventsPerLead {
+                pending.removeFirst(pending.count - Self.maxChildEventsPerLead)
+            }
+            childEvents[lead] = pending
+            return
+        }
+        for client in liveWaiters {
+            replyControl(client, ipcOk(["matched": .bool(true), "events": .array([.object(ev)])]))
+        }
+    }
+
+    func onWorkerSessionExited(_ session: Session, exitCode: Int) {
+        let paneId = session.paneId
+        pendingMailEnters.removeAll { $0.sessionId == session.id || $0.paneId == paneId }
+        mailOutbox.removeValue(forKey: paneId)
+        mailCooldownUntil.removeValue(forKey: paneId)
+        guard let lead = parentOf[paneId], !lead.isEmpty else { return }
+
+        let workerRef = taskOfWorker(paneId: paneId)
+        let worker = workerRef.flatMap { tasks[$0.id]?.workers[$0.index] }
+        let target = worker?.id ?? (session.name.isEmpty ? paneId : session.name)
+        let raw = String(decoding: session.replay.replay(), as: UTF8.self)
+        let recent = TerminalTranscript.transcript(raw, limit: 40)
+        let codeOrNil: Int? = exitCode < 0 ? nil : exitCode
+        let report = AgentMail.exitReport(exitCode: codeOrNil, screen: recent, readTarget: target)
+
+        if let leadSess = findSession(paneId: lead), leadSess.exit == nil {
+            let envelope = AgentMail.wrap(
+                from: senderLabel(paneId: paneId),
+                report,
+                attributes: [("task", workerRef?.id ?? ""), ("kind", "exit")]
+            )
+            deliverMail(to: lead, envelope: envelope)
+        }
+        if let (taskId, index) = workerRef, var task = tasks[taskId] {
+            if !task.workers[index].status.hasPrefix("accepted") {
+                task.workers[index].status = codeOrNil.map { "exited \($0)" } ?? "ended"
+            }
+            tasks[taskId] = task
+            logToTask(taskId, from: task.workers[index].label, to: "lead", kind: "exit", text: report)
+        }
+        workerEvent(child: paneId, type: "exit", exitCode: exitCode)
+    }
+
+    func onWorkerSessionClosed(paneId: String) {
+        guard !paneId.isEmpty, findSession(paneId: paneId) == nil else { return }
+        pendingMailEnters.removeAll { $0.paneId == paneId }
+        mailOutbox.removeValue(forKey: paneId)
+        mailCooldownUntil.removeValue(forKey: paneId)
+
+        if let pane = UUID(uuidString: paneId) { closeWaitingWorkers { $0.pane == pane } }
+        if parentOf[paneId] != nil {
+            workerEvent(child: paneId, type: "closed")
+        }
+        var changed = parentOf.removeValue(forKey: paneId) != nil
+        let children = parentOf.filter { $0.value == paneId }.map(\.key)
+        for child in children {
+            parentOf.removeValue(forKey: child)
+            changed = true
+        }
+        childEvents.removeValue(forKey: paneId)
+
+        for idx in childWaiters.indices.reversed() {
+            guard childWaiters[idx].leadPane == paneId else { continue }
+            let waiter = childWaiters.remove(at: idx)
+            if let client = controlClients[waiter.clientFd], !client.closed {
+                replyControl(client, ipcFail("Pane closed while waiting"))
+            }
+        }
+
+        if let (taskId, index) = taskOfWorker(paneId: paneId), var task = tasks[taskId] {
+            if !task.workers[index].status.hasSuffix("closed") {
+                task.workers[index].status = task.workers[index].status == "accepted" ? "accepted, closed" : "closed"
+                tasks[taskId] = task
+                saveTask(task)
+            } else if task.done {
+                evictTaskIfFinished(taskId)
+            }
+            changed = false
+        }
+        for task in Array(tasks.values) where task.done {
+            if let uuid = UUID(uuidString: paneId), task.workerIndex(pane: uuid) != nil {
+                evictTaskIfFinished(task.id)
+            }
+        }
+        if changed {
+            pushTaskChange(changed: nil)
+        }
+    }
+
+    // MARK: - Task status & close blockers
+
+    func taskStatusJSON(_ task: TaskBoard.Task) -> [String: JSONValue] {
+        let workers: [JSONValue] = task.workers.map { w in
+            let pid = w.paneID?.uuidString.lowercased() ?? ""
+            var row: [String: JSONValue] = [
+                "id": .string(w.id),
+                "role": .string(w.role),
+                "part": .string(w.part),
+                "status": .string(w.status),
+                "pane_id": .string(pid),
+            ]
+            if !w.doneWhen.isEmpty { row["done_when"] = .string(w.doneWhen) }
+            if !pid.isEmpty, let s = findSession(paneId: pid) {
+                row["agent_status"] = .string(s.agentState.rawValue)
+                row["running"] = .bool(s.exit == nil && s.master >= 0)
+            }
+            return .object(row)
+        }
+        return [
+            "task": .string(task.id),
+            "title": .string(task.title),
+            "file": .string(task.file),
+            "done": .bool(task.done),
+            "lead": .string(task.leadPane.uuidString.lowercased()),
+            "workers": .array(workers),
+        ]
+    }
+
+    private func closeBlocker(_ worker: TaskBoard.Worker) -> String? {
+        guard let pid = worker.paneID?.uuidString.lowercased(),
+              let s = findSession(paneId: pid), s.exit == nil, s.master >= 0 else { return nil }
+        if s.agentState == .working { return "still working" }
+        if worker.status == "waiting on lead" { return "waiting for an answer to its question" }
+        return nil
+    }
+
+    // MARK: - task_* commands
+
+    func handleTask(
+        client: ControlClient,
+        action: String,
+        req: [String: JSONValue],
+        paneId: String,
+        callerPane: String?
+    ) {
+        func invalid() { replyControl(client, ipcFail("Invalid arguments for command: \(action)")) }
+        let caller = callerPane ?? ""
+        let callerUUID = UUID(uuidString: caller)
+        let text = req["text"]?.stringValue ?? ""
+        if text.count > 100_000 { invalid(); return }
+        let isBlank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let taskId = (req["task"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let callerTask = caller.isEmpty ? nil : taskOfWorker(paneId: caller)
+
+        func mayManage(_ task: TaskBoard.Task) -> Bool {
+            callerUUID == task.leadPane || callerTask == nil
+        }
+        func who(_ task: TaskBoard.Task) -> String {
+            callerUUID == task.leadPane ? "lead" : "you"
+        }
+
+        switch action {
+        case "task_new":
+            guard !isBlank else { invalid(); return }
+            if caller.isEmpty, windowClient != nil {
+                // Caller may be an in-process (LocalPty) pane owned by the window.
+                forwardToWindow(client, request: req, callerPane: callerPane)
+                return
+            }
+            guard !caller.isEmpty, let leadUUID = callerUUID,
+                  let lead = findSession(paneId: caller), lead.exit == nil else {
+                replyControl(client, ipcFail("task new must run inside a Cortland pane; that pane becomes the task's lead"))
+                return
+            }
+            if callerTask != nil {
+                replyControl(client, ipcFail("A worker can't start a task of its own"))
+                return
+            }
+            let rawCwd = lead.currentCwd
+            let cwd = (rawCwd.isEmpty || rawCwd == "~") ? NSHomeDirectory() : rawCwd
+            let title = String((req["name"]?.stringValue ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80))
+            let clientFd = client.fd
+
+            let createTask: (String?) -> Void = { [weak self] repoRoot in
+                guard let self, let c = self.controlClients[clientFd], !c.closed else { return }
+                let dir = TaskBoard.tasksDirectory(repositoryRoot: repoRoot, directory: cwd)
+                var lastError: String?
+                for _ in 0..<5 {
+                    guard let id = TaskBoard.newID(taken: { id in
+                        self.tasks[id] != nil
+                            || FileManager.default.fileExists(atPath: dir.appendingPathComponent(id + ".md").path)
+                    }) else { break }
+                    let fileURL = dir.appendingPathComponent(id + ".md")
+                    let task = TaskBoard.Task(id: id, title: title, request: text, leadPane: leadUUID, file: fileURL.path, created: Date())
+                    switch TaskBoard.createNew(at: fileURL, contents: TaskBoard.render(task)) {
+                    case .success:
+                        self.tasks[id] = task
+                        self.pushTaskChange(changed: task)
+                        self.replyControl(c, ipcOk(["task": .string(id), "file": .string(fileURL.path)]))
+                        return
+                    case .failure(let err):
+                        lastError = err.message
+                    }
+                }
+                self.replyControl(c, ipcFail(lastError ?? "Couldn't choose a task id"))
+            }
+
+            if !lead.repoRoot.isEmpty {
+                createTask(lead.repoRoot)
+            } else {
+                findRepositoryRootAsync(from: cwd, then: createTask)
+            }
+
+        case "task_spawn":
+            guard var task = tasks[taskId] else {
+                if let e = evictedTask(matching: taskId) { replyEvictedTask(client: client, action: action, record: e); return }
+                if windowClient != nil {
+                    forwardToWindow(client, request: req, callerPane: callerPane)
+                    return
+                }
+                replyControl(client, ipcFail("No task \(taskId)"))
+                return
+            }
+            if task.done {
+                replyControl(client, ipcFail("Task \(task.id) is done"))
+                return
+            }
+            guard callerUUID == task.leadPane else {
+                replyControl(client, ipcFail("Only the task's lead can start its workers"))
+                return
+            }
+            guard let rawCmd = req["command"]?.arrayValue else { invalid(); return }
+            var argv = rawCmd.compactMap(\.stringValue)
+            guard argv.count == rawCmd.count, !argv.isEmpty, !argv[0].isEmpty else { invalid(); return }
+
+            let part = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let doneWhen = (req["done_when"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if part.count > 8000 || doneWhen.count > 4000 {
+                replyControl(client, ipcFail("Keep the part under 8000 characters and done-when under 4000; put longer detail in the task file with task note"))
+                return
+            }
+            let role = String((req["role"]?.stringValue ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(40))
+            var worker = TaskBoard.Worker(
+                id: "\(task.id).\(task.nextWorker)",
+                paneID: nil,
+                role: role,
+                part: part,
+                doneWhen: doneWhen,
+                command: argv.joined(separator: " "),
+                status: "starting"
+            )
+            let program = URL(fileURLWithPath: argv[0]).lastPathComponent
+            let shouldBrief = req["brief"]?.boolValue ?? TaskBoard.briefedAgents.contains(program)
+            if shouldBrief {
+                if part.isEmpty {
+                    replyControl(client, ipcFail("An agent worker needs its part (--part); Cortland writes its prompt from it"))
+                    return
+                }
+                argv.append(TaskBoard.brief(task: task, worker: worker))
+            }
+            if worker.part.isEmpty { worker.part = worker.command }
+
+            var splitReq: [String: JSONValue] = [
+                "action": .string("pane_split"),
+                "pane_id": .string(task.leadPane.uuidString.lowercased()),
+                "direction": .string(req["direction"]?.stringValue ?? "right"),
+                "focus": .bool(false),
+                "report": .bool(true),
+                "command": .array(argv.map { .string($0) }),
+            ]
+            if let explicitName = req["name"] {
+                splitReq["name"] = explicitName
+            } else if !role.isEmpty,
+                      case .success(let normalized) = PaneNames.normalized(role),
+                      !normalized.isEmpty,
+                      PaneNames.holder(of: normalized, in: paneDirectory()) == nil,
+                      !paneShortIDCollides(normalized) {
+                splitReq["name"] = .string(normalized)
+            }
+            if let cwdVal = req["cwd"] { splitReq["cwd"] = cwdVal }
+            if let wtVal = req["worktree"] { splitReq["worktree"] = wtVal }
+
+            task.nextWorker += 1
+            task.workers.append(worker)
+            tasks[taskId] = task
+            saveTask(task)
+
+            handleSplitOrSpawn(
+                client: client,
+                req: splitReq,
+                paneId: task.leadPane.uuidString.lowercased(),
+                workerKey: (taskId: task.id, workerId: worker.id),
+                callerPane: callerPane
+            )
+
+        case "task_ask", "task_report":
+            guard !caller.isEmpty, let (id, index) = callerTask, var task = tasks[id] else {
+                if windowClient != nil {
+                    forwardToWindow(client, request: req, callerPane: callerPane)
+                    return
+                }
+                replyControl(client, ipcFail("ask and report work only from a task's worker pane"))
+                return
+            }
+            guard !isBlank else { invalid(); return }
+            let asking = action == "task_ask"
+            let kind = asking ? "question" : "report"
+            let label = task.workers[index].label
+            let leadId = task.leadPane.uuidString.lowercased()
+            let leadSess = findSession(paneId: leadId)
+            let delivered = leadSess?.runsAgent == true
+            let queued = (leadSess != nil && leadSess!.exit == nil && !delivered)
+            let envelope = AgentMail.wrap(from: label, text, attributes: [("task", id), ("kind", kind)])
+            if (delivered || queued), !canQueueMail(to: leadId, envelope: envelope) {
+                replyControl(client, ipcFail("Target pane's mail queue is full"))
+                return
+            }
+            task.workers[index].status = asking ? "waiting on lead" : "reported"
+            tasks[id] = task
+            if delivered || queued {
+                deliverMail(to: leadId, envelope: envelope)
+            }
+            logToTask(id, from: label, to: "lead", kind: kind, text: text)
+            workerEvent(child: caller, type: kind)
+            var result: [String: JSONValue] = [
+                "task": .string(id),
+                "delivered": .bool(delivered),
+            ]
+            if queued {
+                result["queued"] = .bool(true)
+                result["note"] = .string("No agent is running in the lead's pane: the message is queued until one is")
+            }
+            replyControl(client, ipcOk(result))
+
+        case "task_note":
+            let id = tasks[taskId] != nil ? taskId : callerTask?.id
+            guard let id, let task = tasks[id] else {
+                if let e = evictedTask(matching: taskId) { replyEvictedTask(client: client, action: action, record: e); return }
+                if windowClient != nil {
+                    forwardToWindow(client, request: req, callerPane: callerPane)
+                    return
+                }
+                replyControl(client, ipcFail(taskId.isEmpty ? "Name the task" : "No task \(taskId)"))
+                return
+            }
+            guard TaskBoard.mayNote(task, caller: callerUUID, callerTask: callerTask?.id) else {
+                replyControl(client, ipcFail("Only the task's lead, its workers, or you can add notes to it"))
+                return
+            }
+            guard !isBlank else { invalid(); return }
+            let from = callerTask.flatMap { tasks[$0.id]?.workers[$0.index].label } ?? who(task)
+            logToTask(id, from: from, to: "", kind: "note", text: text)
+            replyControl(client, ipcOk(["task": .string(id)]))
+
+        case "task_status":
+            var id = tasks[taskId] != nil ? taskId : callerTask?.id
+            if id == nil, taskId.isEmpty, let callerUUID {
+                let leading = tasks.values.filter { $0.leadPane == callerUUID && !$0.done }
+                if leading.count > 1 {
+                    replyControl(client, ipcFail("This pane leads several tasks; name one"))
+                    return
+                }
+                id = leading.first?.id
+            }
+            guard let id, let task = tasks[id] else {
+                if let e = evictedTask(matching: taskId) { replyEvictedTask(client: client, action: action, record: e); return }
+                if windowClient != nil {
+                    forwardToWindow(client, request: req, callerPane: callerPane)
+                    return
+                }
+                replyControl(client, ipcFail(taskId.isEmpty ? "Name the task" : "No task \(taskId)"))
+                return
+            }
+            replyControl(client, ipcOk(taskStatusJSON(task)))
+
+        case "task_accept", "task_close":
+            let workerMatch = taskOfWorker(paneId: paneId) ?? findWorkerById(paneId)
+            guard !paneId.isEmpty, let (id, index) = workerMatch, var task = tasks[id] else {
+                if let e = evictedTask(matching: paneId) { replyEvictedTask(client: client, action: action, record: e); return }
+                if windowClient != nil {
+                    forwardToWindow(client, request: req, callerPane: callerPane)
+                    return
+                }
+                replyControl(client, ipcFail("That pane isn't a task's worker"))
+                return
+            }
+            guard mayManage(task) else {
+                replyControl(client, ipcFail("Only the task's lead, or you, can do that"))
+                return
+            }
+            if action == "task_accept" {
+                task.workers[index].status = "accepted"
+                tasks[id] = task
+                logToTask(id, from: who(task), to: task.workers[index].label, kind: "accepted",
+                          text: text.isEmpty ? "Accepted." : text)
+                replyControl(client, ipcOk(taskStatusJSON(tasks[id] ?? task)))
+                return
+            }
+            let force = req["force"]?.boolValue ?? false
+            if !force, let why = closeBlocker(task.workers[index]) {
+                replyControl(client, ipcFail("\(task.workers[index].id) is \(why); pass --force to close it anyway"))
+                return
+            }
+            if let wp = task.workers[index].paneID?.uuidString.lowercased() {
+                let s = findSession(paneId: wp)
+                if windowClient != nil, (s == nil || s?.client != nil) {
+                    let closeReq: [String: JSONValue] = [
+                        "action": .string("pane_close"),
+                        "pane_id": .string(wp),
+                    ]
+                    let clientFd = client.fd
+                    forwardToWindow(client, request: closeReq, callerPane: callerPane) { [weak self] resp in
+                        guard let self else { return }
+                        if resp["no_window"]?.boolValue == true, let stillAlive = self.findSession(paneId: wp) {
+                            self.destroy(stillAlive)
+                        }
+                        guard let c = self.controlClients[clientFd], !c.closed else { return }
+                        self.replyControl(c, ipcOk())
+                    }
+                    return
+                }
+                if let s {
+                    destroy(s)
+                }
+            } else {
+                let workerId = task.workers[index].id
+                closeWaitingWorkers { $0.taskId == id && $0.workerId == workerId }
+            }
+            replyControl(client, ipcOk())
+
+        case "task_done":
+            guard var task = tasks[taskId] else {
+                if let e = evictedTask(matching: taskId) { replyEvictedTask(client: client, action: action, record: e); return }
+                if windowClient != nil {
+                    forwardToWindow(client, request: req, callerPane: callerPane)
+                    return
+                }
+                replyControl(client, ipcFail("No task \(taskId)"))
+                return
+            }
+            guard mayManage(task) else {
+                replyControl(client, ipcFail("Only the task's lead, or you, can finish it"))
+                return
+            }
+            let force = req["force"]?.boolValue ?? false
+            if !force {
+                let blockers = task.workers.compactMap { w in closeBlocker(w).map { "\(w.id) is \($0)" } }
+                if !blockers.isEmpty {
+                    replyControl(client, ipcFail("Not done: \(blockers.joined(separator: "; ")). Pass --force to finish anyway."))
+                    return
+                }
+            }
+            let id = task.id
+            let file = task.file
+            task.summary = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            task.done = true
+            tasks[id] = task
+            logToTask(id, from: who(task), to: "", kind: "done", text: "Task finished; its workers' panes are closed.")
+            for w in task.workers {
+                guard let wp = w.paneID?.uuidString.lowercased() else { continue }
+                let s = findSession(paneId: wp)
+                if windowClient != nil, (s == nil || s?.client != nil) {
+                    pushStateEvent([
+                        "kind": .string("close_pane"),
+                        "paneId": .string(wp),
+                    ])
+                } else if let s {
+                    destroy(s)
+                }
+            }
+            evictTaskIfFinished(id)
+            replyControl(client, ipcOk(["task": .string(id), "file": .string(file)]))
+
+        default:
+            invalid()
+        }
+    }
+
+    // MARK: - pane_message and wait_children
+
+    func handlePaneMessage(
+        client: ControlClient,
+        req: [String: JSONValue],
+        paneId: String,
+        callerPane: String?
+    ) {
+        let sender = callerPane ?? ""
+        let fromWorker = sender.isEmpty ? nil : taskOfWorker(paneId: sender)
+        guard let text = req["text"]?.stringValue,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              text.count <= 100_000 else {
+            replyControl(client, ipcFail("Invalid arguments for command: pane_message"))
+            return
+        }
+        guard UUID(uuidString: paneId) != nil,
+              let target = findSession(paneId: paneId), target.exit == nil else {
+            if windowClient != nil {
+                // Target may be a LocalPty pane in the window; still enforce daemon worker isolation first!
+                if let fromWorker, let fromTask = tasks[fromWorker.id] {
+                    replyControl(client, ipcFail("A worker can message only its lead and the other workers on task \(fromTask.id)"))
+                    return
+                }
+                forwardToWindow(client, request: req, callerPane: callerPane)
+                return
+            }
+            if UUID(uuidString: paneId) == nil {
+                replyControl(client, ipcFail("Invalid arguments for command: pane_message"))
+            } else {
+                replyControl(client, ipcFail("Pane not found"))
+            }
+            return
+        }
+        if !sender.isEmpty, sender == paneId {
+            replyControl(client, ipcFail("A pane can't send a message to itself"))
+            return
+        }
+        let toWorker = taskOfWorker(paneId: paneId)
+        if let fromWorker, let fromTask = tasks[fromWorker.id],
+           paneId != fromTask.leadPane.uuidString.lowercased(), toWorker?.id != fromWorker.id {
+            replyControl(client, ipcFail("A worker can message only its lead and the other workers on task \(fromTask.id)"))
+            return
+        }
+        let taskId = fromWorker?.id ?? toWorker?.id
+        var label = (!sender.isEmpty && findSession(paneId: sender) != nil) ? senderLabel(paneId: sender) : "outside Cortland"
+        if let taskId, !sender.isEmpty, sender == tasks[taskId]?.leadPane.uuidString.lowercased() {
+            label = "\(taskId) lead"
+        }
+        let queued = !target.runsAgent
+        let envelope = AgentMail.wrap(from: label, text, attributes: [("task", taskId ?? "")])
+        if !canQueueMail(to: paneId, envelope: envelope) {
+            replyControl(client, ipcFail("Target pane's mail queue is full"))
+            return
+        }
+        deliverMail(to: paneId, envelope: envelope)
+        if let taskId, var task = tasks[taskId] {
+            let to: String
+            if let toWorker, toWorker.id == taskId {
+                to = task.workers[toWorker.index].label
+                if sender == task.leadPane.uuidString.lowercased(),
+                   ["waiting on lead", "reported"].contains(task.workers[toWorker.index].status) {
+                    task.workers[toWorker.index].status = "working"
+                    tasks[taskId] = task
+                }
+            } else {
+                to = paneId == task.leadPane.uuidString.lowercased() ? "lead" : senderLabel(paneId: paneId)
+            }
+            let who = fromWorker.flatMap { tasks[$0.id]?.workers[$0.index].label }
+                ?? (sender == task.leadPane.uuidString.lowercased() ? "lead" : label)
+            logToTask(taskId, from: who, to: to, kind: "message", text: text)
+        }
+        if !sender.isEmpty, parentOf[sender] == paneId {
+            workerEvent(child: sender, type: "message")
+        }
+        var result: [String: JSONValue] = ["from": .string(label)]
+        if queued {
+            result["queued"] = .bool(true)
+            result["note"] = .string("No agent is running in that pane: the message is queued until one is")
+        } else if mailOutbox[paneId] != nil && target.isBeingTypedIn(nowMs: now()) {
+            result["held"] = .bool(true)
+        }
+        replyControl(client, ipcOk(result))
+    }
+
+    func handleWaitChildren(
+        client: ControlClient,
+        req: [String: JSONValue],
+        paneId: String,
+        callerPane: String?
+    ) {
+        let timeoutMs: Int
+        if let raw = req["timeout_ms"] {
+            guard let v = raw.intValue, (1...3_600_000).contains(v) else {
+                replyControl(client, ipcFail("Invalid arguments for command: wait_children"))
+                return
+            }
+            timeoutMs = v
+        } else {
+            timeoutMs = 30_000
+        }
+        let lead = req["pane_id"] != nil ? paneId : (callerPane ?? "")
+        guard UUID(uuidString: lead) != nil,
+              let leadSess = findSession(paneId: lead), leadSess.exit == nil else {
+            if windowClient != nil {
+                forwardToWindow(client, request: req, callerPane: callerPane)
+                return
+            }
+            replyControl(client, ipcFail("wait_children needs a pane: run it inside one, or name one"))
+            return
+        }
+        if let pending = childEvents.removeValue(forKey: lead), !pending.isEmpty {
+            replyControl(client, ipcOk([
+                "matched": .bool(true),
+                "events": .array(pending.map { .object($0) }),
+            ]))
+            return
+        }
+        guard parentOf.values.contains(lead) else {
+            replyControl(client, ipcFail("No workers report to that pane; start them with report (cortland-ctl run)"))
+            return
+        }
+        childWaiters.append(ChildWaiter(clientFd: client.fd, leadPane: lead, deadlineAt: now() + timeoutMs))
+    }
+
+    // MARK: - pane_split & headless spawn
+
+    private func paneShortIDCollides(_ name: String) -> Bool {
+        let allIds = orderedSessions().filter { $0.exit == nil }.map(\.paneId)
+        return allIds.contains {
+            PaneNames.shortID($0, allIDs: allIds).caseInsensitiveCompare(name) == .orderedSame
+        }
+    }
+
+    func handleSplitOrSpawn(
+        client: ControlClient,
+        req: [String: JSONValue],
+        paneId: String,
+        workerKey: (taskId: String, workerId: String)?,
+        callerPane: String?
+    ) {
+        let clientFd = client.fd
+        let rollbackWorker: () -> Void = { [weak self] in
+            guard let self, let workerKey, var task = self.tasks[workerKey.taskId] else { return }
+            task.workers.removeAll { $0.id == workerKey.workerId }
+            self.tasks[workerKey.taskId] = task
+            self.saveTask(task)
+        }
+        func failAndRollback(_ msg: String) {
+            rollbackWorker()
+            if let c = controlClients[clientFd], !c.closed {
+                replyControl(c, ipcFail(msg))
+            }
+        }
+
+        let dir = req["direction"]?.stringValue ?? ""
+        let validDirs: Set<String> = ["right", "horizontal", "down", "vertical"]
+        guard validDirs.contains(dir) else {
+            failAndRollback("Invalid arguments for command: pane_split")
+            return
+        }
+
+        // If a window is attached and the target pane is an editor or in-process
+        // pane unknown to cortlandd (and not a task_spawn), forward directly.
+        let source = UUID(uuidString: paneId) != nil ? findSession(paneId: paneId) : nil
+        if source == nil, windowClient != nil, workerKey == nil {
+            forwardToWindow(client, request: req, callerPane: callerPane)
+            return
+        }
+
+        guard UUID(uuidString: paneId) != nil else {
+            failAndRollback("Invalid arguments for command: pane_split")
+            return
+        }
+
+        var cwd = ""
+        if let rawCwd = req["cwd"] {
+            guard let s = rawCwd.stringValue, let valid = validatedDirectory(s) else {
+                failAndRollback("Invalid arguments for command: pane_split")
+                return
+            }
+            cwd = valid
+        }
+
+        var argv: [String]? = nil
+        if let rawCmd = req["command"] {
+            guard let arr = rawCmd.arrayValue, !arr.isEmpty, arr.count <= 256 else {
+                failAndRollback("Invalid arguments for command: pane_split")
+                return
+            }
+            var parsed: [String] = []
+            for item in arr {
+                guard let s = item.stringValue, s.count <= 32768 else {
+                    failAndRollback("Invalid arguments for command: pane_split")
+                    return
+                }
+                parsed.append(s)
+            }
+            argv = parsed
+        }
+
+        let branch = req["worktree"]?.stringValue
+        if req["worktree"] != nil {
+            guard let branch, WorktreeCore.isValidBranchName(branch) else {
+                failAndRollback("Invalid arguments for command: pane_split")
+                return
+            }
+        }
+
+        guard let source, source.exit == nil else {
+            failAndRollback("Pane not found")
+            return
+        }
+
+        var name = ""
+        if let rawNameVal = req["name"] {
+            guard let rawName = rawNameVal.stringValue else {
+                failAndRollback("Invalid arguments for command: pane_split")
+                return
+            }
+            switch PaneNames.normalized(rawName) {
+            case .success(let normalized):
+                name = normalized
+            case .failure(let err):
+                failAndRollback(err.message)
+                return
+            }
+            if !name.isEmpty {
+                if PaneNames.holder(of: name, in: paneDirectory()) != nil {
+                    failAndRollback("Another pane is already named \"\(name)\"")
+                    return
+                }
+                if paneShortIDCollides(name) {
+                    failAndRollback("\"\(name)\" is pane #\(name)'s short id; pick another name")
+                    return
+                }
+            }
+        }
+
+        var parent = ""
+        if req["report"]?.boolValue == true {
+            guard let callerPane, !callerPane.isEmpty else {
+                failAndRollback("report needs the request to come from inside a Cortland pane")
+                return
+            }
+            parent = callerPane
+        }
+
+        // With a window attached AND the source pane attached to it, forward the
+        // visual split to the window so AppKit builds the split layout. Intercept
+        // the response to bind worker + parentOf in cortlandd (and roll back on error
+        // or window disconnect!).
+        if windowClient != nil, source.client != nil {
+            var fwd = req
+            fwd["action"] = .string("pane_split")
+            fwd["pane_id"] = .string(paneId)
+            // Strip report so the window doesn't duplicate daemon-owned parentOf.
+            fwd.removeValue(forKey: "report")
+            forwardToWindow(client, request: fwd, callerPane: callerPane) { [weak self] resp in
+                guard let self else { return }
+                guard resp["ok"]?.boolValue == true else {
+                    rollbackWorker()
+                    if let c = self.controlClients[clientFd], !c.closed {
+                        self.replyControl(c, resp)
+                    }
+                    return
+                }
+                var out = resp
+                var res = out["result"]?.objectValue ?? [:]
+                var paneObj = res["pane"]?.objectValue ?? [:]
+                let newPaneId = (paneObj["pane_id"]?.stringValue ?? "").lowercased()
+                if !parent.isEmpty && !newPaneId.isEmpty {
+                    self.parentOf[newPaneId] = parent
+                    paneObj["parent"] = .string(parent)
+                }
+                if let workerKey {
+                    if var task = self.tasks[workerKey.taskId],
+                       let idx = task.workerIndex(id: workerKey.workerId),
+                       let newUUID = UUID(uuidString: newPaneId) {
+                        task.workers[idx].paneID = newUUID
+                        task.workers[idx].status = "working"
+                        self.tasks[workerKey.taskId] = task
+                        self.saveTask(task)
+                        let w = task.workers[idx]
+                        paneObj["task"] = .string(task.id)
+                        paneObj["worker"] = .string(w.id)
+                        if !w.role.isEmpty { paneObj["role"] = .string(w.role) }
+                        paneObj["task_status"] = .string(w.status)
+                        res["pane"] = .object(paneObj)
+                        out["result"] = .object(res)
+                    } else {
+                        rollbackWorker()
+                    }
+                } else if !parent.isEmpty {
+                    res["pane"] = .object(paneObj)
+                    out["result"] = .object(res)
+                    self.pushTaskChange(changed: nil)
+                }
+                if let c = self.controlClients[clientFd], !c.closed {
+                    self.replyControl(c, out)
+                }
+            }
+            return
+        }
+
+        // Headless spawn (no window attached, or source session is headless):
+        let sourceDir = source.currentCwd
+        let cleanSourceDir = (!sourceDir.isEmpty && sourceDir != "~") ? sourceDir : ""
+
+        let finishHeadless: (String) -> Void = { [weak self] finalCwd in
+            guard let self else { return }
+            guard let c = self.controlClients[clientFd], !c.closed else {
+                rollbackWorker()
+                return
+            }
+            let taken = self.orderedSessions().map(\.paneId)
+            let newPaneId = PaneNames.newPaneID(taken: taken).uuidString.lowercased()
+            let spawnResult = self.spawnHeadlessSession(
+                paneId: newPaneId,
+                cwd: finalCwd,
+                command: argv,
+                name: name,
+                worktreeBranch: branch
+            )
+            switch spawnResult {
+            case .failure(let err):
+                rollbackWorker()
+                self.replyControl(c, ipcFail(err.description))
+            case .success(let created):
+                if !parent.isEmpty {
+                    self.parentOf[newPaneId] = parent
+                }
+                if let workerKey,
+                   var task = self.tasks[workerKey.taskId],
+                   let idx = task.workerIndex(id: workerKey.workerId),
+                   let newUUID = UUID(uuidString: newPaneId) {
+                    task.workers[idx].paneID = newUUID
+                    task.workers[idx].status = "working"
+                    self.tasks[workerKey.taskId] = task
+                    self.saveTask(task)
+                } else if !parent.isEmpty {
+                    self.pushTaskChange(changed: nil)
+                }
+                let allIds = self.orderedSessions().filter { $0.exit == nil }.map(\.paneId)
+                self.replyControl(c, ipcOk(["pane": .object(self.sessionPaneInfo(created, allIds: allIds))]))
+            }
+        }
+
+        if let branch {
+            let repoDir = !cleanSourceDir.isEmpty ? cleanSourceDir : cwd
+            guard !repoDir.isEmpty else {
+                failAndRollback(WorktreeCore.errorMessage(WorktreeError.notAGitRepository))
+                return
+            }
+            ensureWorktreeAsync(forBranch: branch, directory: repoDir) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let wtPath):
+                    finishHeadless(wtPath)
+                case .failure(let err):
+                    rollbackWorker()
+                    if let c = self.controlClients[clientFd], !c.closed {
+                        self.replyControl(c, ipcFail(WorktreeCore.errorMessage(err)))
+                    }
+                }
+            }
+            return
+        }
+
+        finishHeadless(cwd.isEmpty ? cleanSourceDir : cwd)
+    }
+
+    func spawnHeadlessSession(
+        paneId: String,
+        cwd: String,
+        command: [String]?,
+        name: String,
+        worktreeBranch: String?
+    ) -> Result<Session, DaemonError> {
+        let baseEnv: [String]
+        if !windowEnv.isEmpty {
+            baseEnv = windowEnv
+        } else {
+            baseEnv = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
+        }
+        let home = daemonHomeDirectory()
+        var effectiveMode = PaneLaunch.effectiveApprovalMode(
+            configMode: approvalConfig.mode,
+            sessionAutoApprove: sessionAutoApprove
+        )
+        var modeFilePath = windowApprovalModeFilePath ?? PaneLaunch.defaultApprovalModeFilePath(home: home)
+        if windowClient == nil {
+            let synced = syncWindowlessApprovalModeFile(effectiveMode: effectiveMode, modeFilePath: modeFilePath)
+            effectiveMode = synced.mode
+            modeFilePath = synced.modeFilePath
+        }
+        let plan = PaneLaunch.build(PaneLaunch.Request(
+            paneID: paneId,
+            startDirectory: cwd.isEmpty ? home : cwd,
+            homeDirectory: home,
+            command: command,
+            baseEnvironment: baseEnv,
+            socketPath: config.controlSocketPath ?? "",
+            termProgramVersion: windowTermProgramVersion,
+            approvalMode: effectiveMode,
+            approvalModeFilePath: modeFilePath,
+            shimDirectoryPath: windowShimDirectoryPath ?? PaneLaunch.defaultShimDirectoryPath(home: home)
+        ))
+
+        var meta: [String: JSONValue] = [
+            "paneId": .string(paneId),
+            "cwd": .string(plan.workingDirectory),
+        ]
+        if !name.isEmpty { meta["name"] = .string(name) }
+        if let command, !command.isEmpty {
+            meta["argv"] = .array(command.map { .string($0) })
+            meta["command"] = .string(command.joined(separator: " "))
+        }
+        if let worktreeBranch, !worktreeBranch.isEmpty {
+            meta["worktreeBranch"] = .string(worktreeBranch)
+        }
+
+        let spawnReq = SpawnRequest(
+            sessionId: paneId,
+            program: plan.executable,
+            args: plan.args,
+            cwd: plan.workingDirectory,
+            env: plan.environment,
+            replaceEnv: true,
+            cols: 80,
+            rows: 24,
+            meta: meta,
+            argv0: plan.execName
+        )
+
+        let child: PtySpawn.Child
+        do {
+            child = try PtySpawn.start(spawnReq)
+        } catch {
+            return .failure(DaemonError(description: "failed to start PTY: \(describe(error.code))"))
+        }
+
+        let sessionId = sessions[paneId] == nil ? paneId : UUID().uuidString.lowercased()
+        let session = registerSpawnedSession(id: sessionId, child: child, request: spawnReq)
+        pushStateEvent([
+            "kind": .string("session_opened"),
+            "sessionId": .string(session.id),
+            "paneId": .string(session.paneId),
+            "meta": .object(session.meta),
+        ])
+
+        // Find repoRoot asynchronously and record it on session.meta.
+        let dir = plan.workingDirectory
+        findRepositoryRootAsync(from: dir) { [weak self] repo in
+            guard let self, let repo, !repo.isEmpty, let s = self.sessions[sessionId] else { return }
+            s.meta["repoRoot"] = .string(repo)
+        }
+        return .success(session)
+    }
+
+    // MARK: - worktree_* commands (async via kqueue)
+
+    func handleWorktree(client: ControlClient, action: String, req: [String: JSONValue], callerPane: String?) {
+        func invalid() { replyControl(client, ipcFail("Invalid arguments for command: \(action)")) }
+        let directory: String
+        if let rawCwd = req["cwd"] {
+            guard let s = rawCwd.stringValue, let valid = validatedDirectory(s) else { invalid(); return }
+            directory = valid
+        } else if let callerPane, !callerPane.isEmpty,
+                  let s = findSession(paneId: callerPane), s.exit == nil, !s.currentCwd.isEmpty {
+            directory = s.currentCwd
+        } else if !focusedPaneId.isEmpty,
+                  let s = findSession(paneId: focusedPaneId), s.exit == nil, !s.currentCwd.isEmpty {
+            directory = s.currentCwd
+        } else {
+            replyControl(client, ipcFail(WorktreeCore.errorMessage(WorktreeError.notAGitRepository)))
+            return
+        }
+
+        let clientFd = client.fd
+        switch action {
+        case "worktree_list":
+            listWorktreesAsync(directory: directory) { [weak self] result in
+                guard let self, let c = self.controlClients[clientFd], !c.closed else { return }
+                switch result {
+                case .success(let list):
+                    let items: [JSONValue] = list.map { wt in
+                        var o: [String: JSONValue] = [
+                            "path": .string(wt.path),
+                            "detached": .bool(wt.isDetached),
+                            "locked": .bool(wt.isLocked),
+                            "bare": .bool(wt.isBare),
+                        ]
+                        if let branch = wt.branch { o["branch"] = .string(branch) }
+                        if let head = wt.head { o["head"] = .string(head) }
+                        return .object(o)
+                    }
+                    self.replyControl(c, ipcOk(["worktrees": .array(items)]))
+                case .failure(let err):
+                    self.replyControl(c, ipcFail(WorktreeCore.errorMessage(err)))
+                }
+            }
+
+        case "worktree_remove":
+            guard let branch = req["worktree"]?.stringValue,
+                  WorktreeCore.isValidBranchName(branch) else { invalid(); return }
+            let force = req["force"]?.boolValue ?? false
+            removeWorktreeAsync(forBranch: branch, directory: directory, force: force) { [weak self] result in
+                guard let self, let c = self.controlClients[clientFd], !c.closed else { return }
+                switch result {
+                case .success:
+                    self.replyControl(c, ipcOk())
+                case .failure(let err):
+                    self.replyControl(c, ipcFail(WorktreeCore.errorMessage(err)))
+                }
+            }
+
+        case "worktree_prune":
+            pruneWorktreesAsync(directory: directory) { [weak self] result in
+                guard let self, let c = self.controlClients[clientFd], !c.closed else { return }
+                switch result {
+                case .success(let output):
+                    self.replyControl(c, ipcOk(["text": .string(output)]))
+                case .failure(let err):
+                    self.replyControl(c, ipcFail(WorktreeCore.errorMessage(err)))
+                }
+            }
+
+        default:
+            invalid()
+        }
+    }
+}
+
+private func validatedDirectory(_ raw: String) -> String? {
+    guard raw.hasPrefix("/") else { return nil }
+    let resolved = URL(fileURLWithPath: raw).resolvingSymlinksInPath().standardizedFileURL.path
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir), isDir.boolValue else {
+        return nil
+    }
+    return resolved
+}

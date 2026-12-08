@@ -92,6 +92,60 @@ final class Session {
     var reportedAgent: String?
     var parkedApprovalCount = 0
 
+    // Step 2b: human typing state for mail delivery safety.
+    var typedInput = TypedInput()
+    var windowHasUnsentInput: Bool? = nil
+    var lastUserInputAt: Int = 0
+    /// Brief hold window (ms) after a non-report `.input` frame arrives while a
+    /// window is attached so an in-flight `typing_state` on the control channel
+    /// can land before mail is delivered. Does not count as unsent input.
+    var recentInputHoldUntil: Int = 0
+    var mailHeldNoticeShown = false
+
+    var hasForegroundProgram: Bool {
+        guard master >= 0, pid > 0 else { return false }
+        let group = tcgetpgrp(master)
+        return group > 0 && group != pid
+    }
+
+    /// Matches today's kernel check (`WorkerDesk.acceptsMessages`): a command pane
+    /// whose program is alive, or a foreground process group that is not the shell.
+    var acceptsProgramMessages: Bool {
+        guard exit == nil, master >= 0, pid > 0 else { return false }
+        if isCommandPane { return true }
+        if hasForegroundProgram { return true }
+        return ProcessQueries.isRunningNonShellCommand(pid)
+    }
+
+    var runsAgent: Bool {
+        agentState != .idle && acceptsProgramMessages
+    }
+
+    var hasUnsentInput: Bool {
+        windowHasUnsentInput ?? !typedInput.isEmpty
+    }
+
+    func isBeingTypedIn(nowMs: Int) -> Bool {
+        hasUnsentInput
+            || (lastUserInputAt > 0 && nowMs - lastUserInputAt < 1500)
+            || nowMs < recentInputHoldUntil
+    }
+
+    var repoRoot: String {
+        if case .string(let s)? = meta["repoRoot"], !s.isEmpty { return s }
+        return ""
+    }
+
+    var currentCwd: String {
+        let group = master >= 0 ? tcgetpgrp(master) : -1
+        let foreground: pid_t? = group > 0 ? group : nil
+        if let live = ProcessQueries.workingDirectory(foreground ?? pid), !live.isEmpty {
+            return live
+        }
+        if case .string(let s)? = meta["cwd"], !s.isEmpty { return s }
+        return spawnCwd
+    }
+
     var paneId: String {
         if case .string(let s)? = meta["paneId"], !s.isEmpty {
             return UUID(uuidString: s)?.uuidString.lowercased() ?? s
@@ -132,7 +186,8 @@ final class Session {
             tabTitle: tabTitle.isEmpty ? nil : tabTitle,
             telemetry: telemetry,
             logPath: logPath,
-            agent: reportedAgent
+            agent: reportedAgent,
+            hasUnsentInput: hasUnsentInput ? true : nil
         )
     }
 
@@ -205,6 +260,27 @@ final class DaemonServer {
     var telemetryRates: [String: TelemetryRate] = TelemetryRates.defaults
     var loadedConfigPath: String?
     var lastHangupCheckAt = 0
+
+    // Step 2b: single-threaded async git jobs, tasks, agent mail, child waits.
+    var asyncGitJobs: [Int: AsyncGitJob] = [:]
+    var nextAsyncGitJobId = 1
+    var tasks: [String: TaskBoard.Task] = [:]
+    var parentOf: [String: String] = [:]
+    var evictedTasks: [EvictedTask] = []
+    var reloadedTaskDirs: Set<String> = []
+    var waitingTasks: [WaitingTask] = []
+    var waitingWorkers: [WaitingWorker] = []
+    var dirtyTasks: Set<String> = []
+    var dirtyTaskFlushAt: Int? = nil
+    var mailOutbox: [String: [String]] = [:]
+    var mailCooldownUntil: [String: Int] = [:]
+    var pendingMailEnters: [PendingMailEnter] = []
+    var childWaiters: [ChildWaiter] = []
+    var childEvents: [String: [[String: JSONValue]]] = [:]
+    var windowEnv: [String] = []
+    var windowTermProgramVersion: String?
+    var windowApprovalModeFilePath: String?
+    var windowShimDirectoryPath: String?
 
     /// Children whose NOTE_EXIT arrived before waitpid could reap them.
     private var unreaped: Set<pid_t> = []
@@ -333,10 +409,14 @@ final class DaemonServer {
             DaemonLog.write("stopping on signal \(event.ident)")
             stopping = true
         case EVFILT_PROC:
-            childExited(pid_t(event.ident))
+            let pid = pid_t(event.ident)
+            if !handleGitChildExited(pid) {
+                childExited(pid)
+            }
         case EVFILT_READ:
             let fd = Int32(event.ident)
-            if fd == listenFd { acceptClients() }
+            if handleGitPipeReadable(fd) { break }
+            else if fd == listenFd { acceptClients() }
             else if fd == controlListenFd { acceptControlClients() }
             else if let client = clients[fd] { read(client) }
             else if let control = controlClients[fd] { readControl(control) }
@@ -360,6 +440,8 @@ final class DaemonServer {
         reapDying()
         pruneExited()
         handleControlTimers()
+        handleTaskTimers()
+        handleGitTimers()
 
         // Idle exit rule: control-socket connections do NOT keep cortlandd alive,
         // while sessions, PTY/WindowAttach clients, dying children, and parked approvals DO.
@@ -386,17 +468,22 @@ final class DaemonServer {
             waits.append(min(oldest + config.exitedTTL - now(), 60_000))
         }
         if let controlWait = nextControlTimeout() { waits.append(controlWait) }
+        if let taskWait = nextTaskTimeout() { waits.append(taskWait) }
+        if let gitWait = nextGitTimeout() { waits.append(gitWait) }
         if let idleSince, config.idleTimeout > 0 { waits.append(idleSince + config.idleTimeout - now()) }
         return waits.min().map { max($0, 0) }
     }
 
     private func shutDown() {
+        flushDirtyTasks()
         stopControlSocket()
+        cancelAllGitJobs()
         // Unlinked while the lock is still held, so this can't be a successor's socket.
         unlink(config.socketPath)
         close(listenFd)
         for client in Array(clients.values) { closeNow(client) }
-        for session in Array(sessions.values) { destroy(session) }
+        // Their panes can come back with the next cortlandd, so no worker is recorded as closed.
+        for session in Array(sessions.values) { destroy(session, paneStillOpen: true) }
         let deadline = now() + Self.killGraceMs + 500
         while !dying.isEmpty, now() < deadline {
             usleep(10_000)
@@ -538,6 +625,11 @@ final class DaemonServer {
         case .attach(let request): handleAttach(request, from: client)
         case .input(let bytes):
             if let session = attachedSession(client) {
+                if windowClient == nil {
+                    handleHumanInput(bytes, for: session)
+                } else if !TypedInput.isTerminalGeneratedReport(ArraySlice(bytes)) {
+                    session.recentInputHoldUntil = now() + 300
+                }
                 handleSessionInput(bytes, for: session)
                 writeInput(bytes, to: session)
             }
@@ -549,7 +641,7 @@ final class DaemonServer {
             send(.ack(AckReply(ok: true, killed: session == nil ? 0 : 1)), to: client)
         case .killAll:
             let all = Array(sessions.values)
-            all.forEach(destroy)
+            for s in all { destroy(s) }
             send(.ack(AckReply(ok: true, killed: all.count)), to: client)
         case .list:
             let ordered = sessions.values.sorted { $0.order < $1.order }
@@ -583,6 +675,18 @@ final class DaemonServer {
         send(.helloAck(HelloAck(serverVersion: version, ok: true, text: Self.buildId)), to: client)
     }
 
+    func registerSpawnedSession(id: String, child: PtySpawn.Child, request: SpawnRequest) -> Session {
+        let session = Session(id: id, order: nextOrder, child: child, request: request,
+                              replayCapacity: request.replayCapacity ?? config.replayBytes)
+        nextOrder += 1
+        sessions[id] = session
+        watch(child.master, EVFILT_READ)
+        if change(UInt(child.pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, UInt32(NOTE_EXIT)) != 0 {
+            unreaped.insert(child.pid)
+        }
+        return session
+    }
+
     private func handleSpawn(_ request: SpawnRequest, from client: Client) {
         var id = (request.sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if id.isEmpty || sessions[id] != nil { id = UUID().uuidString.lowercased() }
@@ -596,14 +700,10 @@ final class DaemonServer {
             send(.spawned(SpawnedReply(ok: false, error: reason)), to: client)
             return
         }
-        let session = Session(id: id, order: nextOrder, child: child, request: request,
-                              replayCapacity: request.replayCapacity ?? config.replayBytes)
-        nextOrder += 1
-        sessions[id] = session
+        let session = registerSpawnedSession(id: id, child: child, request: request)
         detach(client)
         session.client = client
         client.sessionId = id
-        watch(child.master, EVFILT_READ)
         send(.spawned(SpawnedReply(ok: true, sessionId: id, pid: Int(child.pid))), to: client)
         pushStateEvent([
             "kind": .string("session_opened"),
@@ -611,9 +711,7 @@ final class DaemonServer {
             "paneId": .string(session.paneId),
             "meta": .object(session.meta),
         ])
-
-        // Fails if the child has exited already.
-        if change(UInt(child.pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, UInt32(NOTE_EXIT)) != 0 { unreaped.insert(child.pid) }
+        reloadOpenTasksFromSessions()
     }
 
     private func handleAttach(_ request: AttachRequest, from client: Client) {
@@ -644,7 +742,7 @@ final class DaemonServer {
         if let exit = session.exit {
             send(.exited(code: exit.code), to: client)
             // A client lost during the replay leaves the session for the next attach.
-            if !client.closed, !client.gone { destroy(session) }
+            if !client.closed, !client.gone { destroy(session, paneStillOpen: windowClient != nil) }
             return
         }
         updateFlow(session)
@@ -717,8 +815,18 @@ final class DaemonServer {
         guard !output.isEmpty else { return false }
         session.replay.append(output)
         let text = String(decoding: output, as: UTF8.self)
-        for token in session.oscParser.consumeAgentStatuses(from: text) {
-            applyHookStatusToken(token, to: session, fromOutput: true)
+        for event in session.oscParser.consumeEvents(from: text) {
+            switch event {
+            case .agentStatus(let token):
+                applyHookStatusToken(token, to: session, fromOutput: true)
+            case .commandMark(let mark) where mark.kind == "D":
+                session.gated = false
+                session.staleHelper = false
+                clearDraft(for: session)
+                transitionAgentState(session, to: .idle, hookAuthoritative: false)
+            default:
+                break
+            }
         }
         if let client = session.client {
             send(.output(output), to: client)
@@ -792,12 +900,14 @@ final class DaemonServer {
         while reads < 8, readOutput(session) { reads += 1 }
         session.pid = 0
         closeMaster(session)
+        clearDraft(for: session)
 
         if session.isCommandPane {
-            transitionAgentState(session, to: .done, hookAuthoritative: session.hookAuthoritative)
+            transitionAgentState(session, to: .done, hookAuthoritative: session.hookAuthoritative, emitWorkerEvent: false)
         } else {
-            transitionAgentState(session, to: .idle, hookAuthoritative: false)
+            transitionAgentState(session, to: .idle, hookAuthoritative: false, emitWorkerEvent: false)
         }
+        onWorkerSessionExited(session, exitCode: Int(code))
         pushStateEvent([
             "kind": .string("session_exited"),
             "sessionId": .string(session.id),
@@ -810,7 +920,10 @@ final class DaemonServer {
         }
         // Still attached after that send, so the client has been told.
         if session.client != nil || config.exitedTTL == 0 {
-            destroy(session)
+            // When a window is attached, the pane remains on screen until the
+            // window explicitly sends `pane_closed`; don't emit "closed" yet.
+            let paneStillOpen = (session.client != nil && windowClient != nil)
+            destroy(session, paneStillOpen: paneStillOpen)
             return
         }
         session.exit = (code, now())
@@ -826,7 +939,7 @@ final class DaemonServer {
     }
 
     /// Forgets the session, hanging up its child if it is still running.
-    func destroy(_ session: Session) {
+    func destroy(_ session: Session, paneStillOpen: Bool = false) {
         let wasPresent = sessions.removeValue(forKey: session.id) != nil
         forget(session.id)
         session.client = nil
@@ -843,6 +956,9 @@ final class DaemonServer {
         closeMaster(session)
         if wasPresent {
             resolveStatusWaiters(sessionId: session.id, newState: nil, closed: true)
+            if !paneStillOpen {
+                onWorkerSessionClosed(paneId: session.paneId)
+            }
             lastAgentEventByPane.removeValue(forKey: session.paneId)
             pushStateEvent([
                 "kind": .string("session_closed"),
@@ -914,6 +1030,10 @@ final class DaemonServer {
 
     func watch(_ fd: Int32, _ filter: Int32) {
         _ = change(UInt(fd), filter, EV_ADD)
+    }
+
+    func watchProcessExit(_ pid: pid_t) -> Bool {
+        change(UInt(pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, UInt32(NOTE_EXIT)) == 0
     }
 
     func unwatch(_ fd: Int32, _ filter: Int32) {

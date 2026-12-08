@@ -5,25 +5,16 @@ import SwiftTerm
 /// stripping and the amortized bounded-append used by every rolling output
 /// buffer (automation output, the agent-detection window, command records).
 nonisolated enum TerminalText {
-    static let ansiEscapeRegex: NSRegularExpression? =
-        try? NSRegularExpression(pattern: "\u{001B}\\[[0-9;?]*[ -/]*[@-~]")
+    static var ansiEscapeRegex: NSRegularExpression? { TerminalTranscript.ansiEscapeRegex }
 
-    /// OSC sequences (ESC ] … BEL/ST) — cwd reports, title sets, and Cortland's
-    /// own 7/133/666 marks. Stripped from command records so the captured output
-    /// is the command's actual text, not control chatter.
-    static let oscEscapeRegex: NSRegularExpression? =
-        try? NSRegularExpression(pattern: "\u{001B}\\][^\u{0007}\u{001B}]*(?:\u{0007}|\u{001B}\\\\)")
+    static var oscEscapeRegex: NSRegularExpression? { TerminalTranscript.oscEscapeRegex }
 
     static func stripANSIEscapes(_ output: String) -> String {
-        guard let regex = ansiEscapeRegex else { return output }
-        let range = NSRange(output.startIndex..<output.endIndex, in: output)
-        return regex.stringByReplacingMatches(in: output, range: range, withTemplate: "")
+        TerminalTranscript.stripANSIEscapes(output)
     }
 
     static func stripOSCSequences(_ output: String) -> String {
-        guard let regex = oscEscapeRegex else { return output }
-        let range = NSRange(output.startIndex..<output.endIndex, in: output)
-        return regex.stringByReplacingMatches(in: output, range: range, withTemplate: "")
+        TerminalTranscript.stripOSCSequences(output)
     }
 
     /// ANSI-stripped, lowercased output for the case-insensitive heuristics.
@@ -31,67 +22,16 @@ nonisolated enum TerminalText {
         stripANSIEscapes(output).lowercased()
     }
 
-    /// Keeps the last `lineLimit` newline-delimited lines of `text` (all of it
-    /// when `lineLimit` is nil or non-positive). Shared by the pane readers so
-    /// line-capping stays identical across visible/recent/delta reads.
-    ///
-    /// Only ever run this on text a terminal has already interpreted (a screen
-    /// scrape, or `transcript`'s output). On a raw byte stream a spinner's
-    /// hundreds of `\r` redraw frames are one "line", so the cap trims nothing.
     static func lastLines(of text: String, limit lineLimit: Int?) -> String {
-        guard let lineLimit, lineLimit > 0 else { return text }
-        return text.split(separator: "\n", omittingEmptySubsequences: false)
-            .suffix(lineLimit)
-            .joined(separator: "\n")
+        TerminalTranscript.lastLines(of: text, limit: lineLimit)
     }
 
-    /// Collapses each carriage-return overwrite run to the frame a screen would
-    /// still be showing: the last non-empty segment written after a `\r`. A TUI
-    /// redraws its spinner or progress bar by rewriting the same line hundreds of
-    /// times, which costs a real terminal nothing but turns a raw byte log into a
-    /// wall of near-identical frames.
-    ///
-    /// Iterates unicode scalars, not characters, because Swift graphemes cluster
-    /// `\r\n` into a single Character — a line-splitter that matches on "\n"
-    /// silently skips every CRLF-terminated line.
     static func collapseCarriageReturns(_ text: String) -> String {
-        guard text.unicodeScalars.contains("\r") else { return text }
-        var result = ""
-        result.reserveCapacity(text.unicodeScalars.count)
-        // `frame` is what has been written since the last `\r`; `lastDrawn` the
-        // last frame that had content, so a run ending in a bare `\r` (a CRLF, or
-        // an erase-line whose CSI was already stripped) keeps the frame before it
-        // rather than blanking the line.
-        var frame = ""
-        var lastDrawn = ""
-        func endLine() {
-            result += frame.isEmpty ? lastDrawn : frame
-            frame = ""
-            lastDrawn = ""
-        }
-        for scalar in text.unicodeScalars {
-            switch scalar {
-            case "\n":
-                endLine()
-                result.unicodeScalars.append(scalar)
-            case "\r":
-                if !frame.isEmpty { lastDrawn = frame }
-                frame = ""
-            default:
-                frame.unicodeScalars.append(scalar)
-            }
-        }
-        endLine()
-        return result
+        TerminalTranscript.collapseCarriageReturns(text)
     }
 
-    /// Normalizes a raw terminal byte stream into a readable transcript: strips
-    /// CSI *and* OSC control sequences, collapses `\r` redraw runs, and only then
-    /// applies the line cap — cap last, so a noisy TUI can't spend the whole
-    /// budget on redraw frames and control chatter.
     static func transcript(_ raw: String, limit lineLimit: Int?) -> String {
-        let stripped = stripOSCSequences(stripANSIEscapes(raw))
-        return lastLines(of: collapseCarriageReturns(stripped), limit: lineLimit)
+        TerminalTranscript.transcript(raw, limit: lineLimit)
     }
 
     /// Caps a dump of the terminal's interpreted line buffer (scrollback +

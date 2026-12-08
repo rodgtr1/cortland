@@ -26,6 +26,12 @@ protocol TabHost: AnyObject {
     /// Confirm a mouse-driven close of `panes` (a pane's X) before they're torn
     /// down; false vetoes it. Sessions don't prompt here, unsaved editors do.
     func confirmMouseClose(target: String, panes: [PaneModel]) -> Bool
+    /// Called after `reopenLostSessions` opens tabs for unattached daemon sessions.
+    func didReopenDaemonSessions()
+}
+
+extension TabHost {
+    func didReopenDaemonSessions() {}
 }
 
 /// Owns the tab collection and its lifecycle — create / install / switch /
@@ -375,7 +381,10 @@ final class TabController: NSObject {
             for session in lost.prefix(room).reversed() {
                 reopen(session, saved: saved.first { $0.session?.id == session.sessionId })
             }
-            if !lost.isEmpty { saveSession() }
+            if !lost.isEmpty {
+                saveSession()
+                host?.didReopenDaemonSessions()
+            }
         }
     }
 

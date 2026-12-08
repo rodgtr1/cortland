@@ -1,0 +1,365 @@
+import Darwin
+import Foundation
+
+/// Shared launch-spec builder for both windowed panes (`TerminalViewController`)
+/// and windowless panes (`cortlandd`). Both paths call `PaneLaunch.build(_:)`
+/// so environment, shims, approval mode, and agent flags cannot drift.
+public enum PaneLaunch {
+    public static let termProgram = "Cortland"
+
+    public static let workerLaunchScript =
+        #"[ -n "$CORTLAND_SHIM_DIR" ] && PATH="$CORTLAND_SHIM_DIR:$PATH"; exec "$@""#
+
+    public static let activeApprovalReviewerEnvVar = "CORTLAND_APPROVAL_REVIEWER"
+    public static let userReviewer = "user"
+    public static let autoReviewReviewer = "auto_review"
+
+    private static let claudeAutoApproveMode = "acceptEdits"
+    private static let claudeAutoPermissionMode = "auto"
+    private static let claudeBypassMode = "bypassPermissions"
+
+    public struct Request: Sendable {
+        public var paneID: String
+        public var shell: String
+        public var startDirectory: String?
+        public var homeDirectory: String
+        public var command: [String]?
+        public var baseEnvironment: [String]
+        public var extraEnvironment: [String]
+        public var socketPath: String
+        public var termProgramVersion: String?
+        public var approvalMode: ApprovalMode
+        public var approvalModeFilePath: String
+        public var shimDirectoryPath: String
+
+        public init(
+            paneID: String,
+            shell: String = PaneLaunch.defaultLoginShell(),
+            startDirectory: String? = nil,
+            homeDirectory: String = NSHomeDirectory(),
+            command: [String]? = nil,
+            baseEnvironment: [String] = [],
+            extraEnvironment: [String] = [],
+            socketPath: String,
+            termProgramVersion: String? = nil,
+            approvalMode: ApprovalMode = .ask,
+            approvalModeFilePath: String = PaneLaunch.defaultApprovalModeFilePath(),
+            shimDirectoryPath: String = PaneLaunch.defaultShimDirectoryPath()
+        ) {
+            self.paneID = paneID
+            self.shell = shell
+            self.startDirectory = startDirectory
+            self.homeDirectory = homeDirectory
+            self.command = command
+            self.baseEnvironment = baseEnvironment
+            self.extraEnvironment = extraEnvironment
+            self.socketPath = socketPath
+            self.termProgramVersion = termProgramVersion
+            self.approvalMode = approvalMode
+            self.approvalModeFilePath = approvalModeFilePath
+            self.shimDirectoryPath = shimDirectoryPath
+        }
+    }
+
+    public struct Plan: Equatable, Sendable {
+        public let executable: String
+        public let args: [String]
+        public let execName: String
+        public let environment: [String]
+        public let workingDirectory: String
+        public let injectedCommand: [String]?
+    }
+
+    public static func defaultLoginShell() -> String {
+        let bufsize = sysconf(_SC_GETPW_R_SIZE_MAX)
+        let size = bufsize > 0 ? bufsize : 1024
+        var pwd = passwd()
+        var buffer = [CChar](repeating: 0, count: size)
+        var result: UnsafeMutablePointer<passwd>?
+        if getpwuid_r(getuid(), &pwd, &buffer, size, &result) == 0,
+           result != nil,
+           let shell = pwd.pw_shell {
+            let path = String(cString: shell)
+            if !path.isEmpty { return path }
+        }
+        if let envShell = ProcessInfo.processInfo.environment["SHELL"], !envShell.isEmpty {
+            return envShell
+        }
+        return "/bin/zsh"
+    }
+
+    public static func defaultApprovalModeFilePath(home: String = NSHomeDirectory()) -> String {
+        (home as NSString).appendingPathComponent(".config/cortland/approval-mode")
+    }
+
+    public static func defaultShimDirectoryPath(home: String = NSHomeDirectory()) -> String {
+        (home as NSString).appendingPathComponent(".config/cortland/shims")
+    }
+
+    /// Writes `mode` atomically to `url` with fail-closed semantics: removes a
+    /// symlink or downgrades an existing file to `ask` before atomic replacement
+    /// so a failed write can never leave a stale permissive mode behind.
+    public static func persistApprovalMode(_ mode: ApprovalMode, to url: URL) throws {
+        let fileManager = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        if fileManager.fileExists(atPath: url.path) {
+            let isSymlink = (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+            if isSymlink {
+                try fileManager.removeItem(at: url)
+            } else {
+                let askData = Data((ApprovalMode.ask.rawValue + "\n").utf8)
+                do {
+                    try askData.write(to: url)
+                    try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                } catch {
+                    try fileManager.removeItem(at: url)
+                }
+            }
+        }
+
+        let data = Data((mode.rawValue + "\n").utf8)
+        let temp = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).new")
+        do {
+            try data.write(to: temp, options: .atomic)
+            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.path)
+            guard rename(temp.path, url.path) == 0 else {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(errno),
+                    userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(errno))]
+                )
+            }
+        } catch {
+            try? fileManager.removeItem(at: temp)
+            throw error
+        }
+    }
+
+    /// Effective Cortland approval level (ask/auto/review/bypass):
+    /// the persistent `[approval]` mode, with the per-session toggle forcing at
+    /// least "auto" and never downgrading "review" or "bypass".
+    public static func effectiveApprovalMode(configMode: String, sessionAutoApprove: Bool) -> ApprovalMode {
+        let parsed = ApprovalMode(configValue: configMode)
+        if parsed == .bypass || parsed == .review { return parsed }
+        if sessionAutoApprove { return .auto }
+        return parsed
+    }
+
+    // MARK: - Per-agent approval flags
+
+    public static func claudeMode(forApprovalMode mode: String) -> String? {
+        switch ApprovalMode(configValue: mode) {
+        case .ask: return nil
+        case .auto: return claudeAutoApproveMode
+        case .review: return claudeAutoPermissionMode
+        case .bypass: return claudeBypassMode
+        }
+    }
+
+    public static func claudePermissionMode(forApprovalMode mode: String) -> String? {
+        guard let target = claudeMode(forApprovalMode: mode) else { return nil }
+        if target == claudeBypassMode, managedClaudeBypassDisabled() {
+            return claudeAutoApproveMode
+        }
+        return target
+    }
+
+    private static func managedClaudeBypassDisabled() -> Bool {
+        let url = URL(fileURLWithPath: "/Library/Application Support/ClaudeCode/managed-settings.json")
+        guard let data = try? Data(contentsOf: url), !data.isEmpty,
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let permissions = parsed["permissions"] as? [String: Any] else {
+            return false
+        }
+        return (permissions["disableBypassPermissionsMode"] as? String) == "disable"
+    }
+
+    public static func codexApprovalFlags(forApprovalMode mode: String) -> [String] {
+        switch ApprovalMode(configValue: mode) {
+        case .ask:
+            return ["--sandbox", "read-only", "--ask-for-approval", "on-request", "-c", "approvals_reviewer=user"]
+        case .auto:
+            return ["--sandbox", "workspace-write", "--ask-for-approval", "on-request", "-c", "approvals_reviewer=user"]
+        case .review:
+            return ["--sandbox", "workspace-write", "--ask-for-approval", "on-request", "-c", "approvals_reviewer=auto_review"]
+        case .bypass:
+            return ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]
+        }
+    }
+
+    public static let codexApprovalFlagNames: Set<String> = [
+        "--sandbox", "-s", "--ask-for-approval", "-a",
+        "--full-auto", "--yolo", "--dangerously-bypass-approvals-and-sandbox",
+    ]
+
+    public static func isCodexApprovalOverride(_ argument: String) -> Bool {
+        codexApprovalFlagNames.contains(argument)
+            || argument.hasPrefix("--sandbox=")
+            || argument.hasPrefix("--ask-for-approval=")
+            || argument.hasPrefix("-s=")
+            || argument.hasPrefix("-a=")
+    }
+
+    public static func commandContainsCodexReviewerOverride(_ command: [String]) -> Bool {
+        var previous: String?
+        for argument in command {
+            if argument.hasPrefix("-c=approvals_reviewer=")
+                || argument.hasPrefix("--config=approvals_reviewer=") {
+                return true
+            }
+            if (previous == "-c" || previous == "--config")
+                && argument.hasPrefix("approvals_reviewer=") {
+                return true
+            }
+            previous = argument
+        }
+        return false
+    }
+
+    public static func codexApprovalReviewer(command: [String], flags: [String]) -> String? {
+        guard !flags.isEmpty,
+              let program = command.first,
+              URL(fileURLWithPath: program).lastPathComponent == "codex",
+              !command.contains(where: isCodexApprovalOverride),
+              !commandContainsCodexReviewerOverride(command)
+        else { return nil }
+        let autoReview = "approvals_reviewer=\(autoReviewReviewer)"
+        return flags.contains(autoReview) ? autoReviewReviewer : userReviewer
+    }
+
+    public static func agyApprovalFlags(forApprovalMode mode: String) -> [String] {
+        switch ApprovalMode(configValue: mode) {
+        case .ask: return ["--settings", #"{"agentMode":""}"#]
+        case .auto: return ["--mode", "accept-edits"]
+        case .review: return ["--mode", "auto"]
+        case .bypass: return ["--dangerously-skip-permissions"]
+        }
+    }
+
+    public static func isAgyApprovalOverride(_ argument: String) -> Bool {
+        argument == "--mode" || argument.hasPrefix("--mode=")
+            || argument == "--settings" || argument.hasPrefix("--settings=")
+            || argument == "--dangerously-skip-permissions"
+    }
+
+    public static func applyingAgyApprovalFlags(_ command: [String], flags: [String]) -> [String] {
+        guard !flags.isEmpty,
+              let program = command.first,
+              URL(fileURLWithPath: program).lastPathComponent == "agy",
+              !command.contains(where: isAgyApprovalOverride)
+        else { return command }
+        return [program] + flags + command.dropFirst()
+    }
+
+    public static func applyingClaudePermissionMode(_ command: [String], mode: String?) -> [String] {
+        guard let mode,
+              let program = command.first,
+              URL(fileURLWithPath: program).lastPathComponent == "claude",
+              !command.contains(where: { $0 == "--permission-mode" || $0.hasPrefix("--permission-mode=") })
+        else { return command }
+        return [program, "--permission-mode", mode] + command.dropFirst()
+    }
+
+    public static func applyingCodexApprovalFlags(_ command: [String], flags: [String]) -> [String] {
+        guard codexApprovalReviewer(command: command, flags: flags) != nil,
+              let program = command.first else { return command }
+        return [program] + flags + command.dropFirst()
+    }
+
+    /// Builds the complete launch plan for a terminal or worker pane.
+    public static func build(_ request: Request) -> Plan {
+        let shell = request.shell.isEmpty ? defaultLoginShell() : request.shell
+        let shellIdiom = "-" + (shell as NSString).lastPathComponent
+
+        let requestedDirectory = request.startDirectory ?? request.homeDirectory
+        var isDirectory: ObjCBool = false
+        let workingDirectory: String
+        if FileManager.default.fileExists(atPath: requestedDirectory, isDirectory: &isDirectory),
+           isDirectory.boolValue {
+            workingDirectory = requestedDirectory
+        } else {
+            workingDirectory = request.homeDirectory
+        }
+
+        let managedKeys: Set<String> = [
+            "TERM_PROGRAM",
+            "TERM_PROGRAM_VERSION",
+            "CORTLAND_ENV",
+            "CORTLAND_PANE_ID",
+            "CORTLAND_SOCKET_PATH",
+            "CORTLAND_APPROVAL_MODE",
+            "CORTLAND_APPROVAL_MODE_FILE",
+            "CORTLAND_SHIM_DIR",
+            activeApprovalReviewerEnvVar,
+        ]
+
+        var environment = request.baseEnvironment.filter { entry in
+            guard let eq = entry.firstIndex(of: "=") else { return false }
+            let key = String(entry[..<eq])
+            return !managedKeys.contains(key)
+        }
+        if !environment.contains(where: { $0.hasPrefix("TERM=") }) {
+            environment.append("TERM=xterm-256color")
+        }
+        if !environment.contains(where: { $0.hasPrefix("COLORTERM=") }) {
+            environment.append("COLORTERM=truecolor")
+        }
+
+        for extra in request.extraEnvironment {
+            guard let eq = extra.firstIndex(of: "=") else { continue }
+            let key = String(extra[..<eq])
+            environment.removeAll { $0.hasPrefix(key + "=") }
+            environment.append(extra)
+        }
+
+        environment.append("TERM_PROGRAM=\(termProgram)")
+        environment.append("CORTLAND_ENV=1")
+        environment.append("CORTLAND_PANE_ID=\(request.paneID.lowercased())")
+        environment.append("CORTLAND_SOCKET_PATH=\(request.socketPath)")
+        if let version = request.termProgramVersion, !version.isEmpty {
+            environment.append("TERM_PROGRAM_VERSION=\(version)")
+        }
+        // Fail closed if the live mode file is missing or unreadable.
+        environment.append("CORTLAND_APPROVAL_MODE=ask")
+        environment.append("CORTLAND_APPROVAL_MODE_FILE=\(request.approvalModeFilePath)")
+        environment.append("CORTLAND_SHIM_DIR=\(request.shimDirectoryPath)")
+
+        let modeStr = request.approvalMode.rawValue
+        let claudeMode = claudePermissionMode(forApprovalMode: modeStr)
+        let codexFlags = codexApprovalFlags(forApprovalMode: modeStr)
+        let agyFlags = agyApprovalFlags(forApprovalMode: modeStr)
+
+        if let reviewer = codexApprovalReviewer(command: request.command ?? [], flags: codexFlags) {
+            environment.append("\(activeApprovalReviewerEnvVar)=\(reviewer)")
+        }
+
+        if let command = request.command, !command.isEmpty {
+            let injected = applyingAgyApprovalFlags(
+                applyingCodexApprovalFlags(
+                    applyingClaudePermissionMode(command, mode: claudeMode),
+                    flags: codexFlags
+                ),
+                flags: agyFlags
+            )
+            return Plan(
+                executable: shell,
+                args: ["-i", "-c", workerLaunchScript, shellIdiom] + injected,
+                execName: shellIdiom,
+                environment: environment,
+                workingDirectory: workingDirectory,
+                injectedCommand: injected
+            )
+        } else {
+            return Plan(
+                executable: shell,
+                args: [],
+                execName: shellIdiom,
+                environment: environment,
+                workingDirectory: workingDirectory,
+                injectedCommand: nil
+            )
+        }
+    }
+}

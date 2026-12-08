@@ -327,6 +327,14 @@ class MainWindowController: NSWindowController {
         return configMode.rawValue
     }
 
+    /// Restores the on-disk approval-mode file back to the config's own mode on
+    /// app quit so a per-session auto-approve toggle does not leak to windowless
+    /// workers or shells after the app exits.
+    func resetSessionApprovalModeForQuit(modeFileURL: URL = AgentApprovalState.modeFileURL) {
+        sessionAutoApproveEdits = false
+        AgentApprovalState.restoreConfigMode(config.approval?.mode ?? "ask", to: modeFileURL)
+    }
+
     private func setupConfigWatcher() {
         configWatcher.onChange = { [weak self] in
             guard let self = self else { return }
@@ -440,6 +448,11 @@ class MainWindowController: NSWindowController {
     /// stay prompt-free here by design — a click on the X isn't a stray
     /// keystroke — but an unsaved editor buffer still prompts, on this path like
     /// every other.
+    func didReopenDaemonSessions() {
+        automationCoordinator?.refreshTaskViews()
+        automationCoordinator?.syncWindowStateToDaemon()
+    }
+
     func confirmMouseClose(target: String, panes: [PaneModel]) -> Bool {
         confirmClose(target: target, panes: panes, confirmSessionClose: false)
     }
@@ -1811,11 +1824,16 @@ extension MainWindowController: SidebarContainerDelegate {
 
         if let launcher = DaemonPty.launcher {
             let client = DaemonControlClient()
+            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
             if client.attach(
                 launcher: launcher,
                 controlSocketPath: launcher.controlSocketPath,
                 configPath: launcher.configPath,
                 sessionAutoApprove: sessionAutoApproveEdits,
+                windowEnv: TerminalViewController.defaultBaseEnvironment(),
+                termProgramVersion: version,
+                approvalModeFilePath: AgentApprovalState.modeFileURL.path,
+                shimDirectoryPath: ShellIntegration.shimDirectoryURL.path,
                 timeout: 2.0
             ) {
                 automationCoordinator.attachDaemonControlClient(client) {

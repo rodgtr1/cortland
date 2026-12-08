@@ -47,6 +47,7 @@ struct PendingPaneRun {
 
 struct PendingForward {
     let clientFd: Int32
+    var onResponse: (([String: JSONValue]) -> Void)? = nil
 }
 
 struct ParkedApproval {
@@ -501,20 +502,65 @@ extension DaemonServer {
         if let autoApprove = request.sessionAutoApprove {
             sessionAutoApprove = autoApprove
         }
+        if let env = request.windowEnv, !env.isEmpty {
+            windowEnv = env
+        }
+        if let ver = request.termProgramVersion, !ver.isEmpty {
+            windowTermProgramVersion = ver
+        }
+        if let modeFile = request.approvalModeFilePath, !modeFile.isEmpty {
+            windowApprovalModeFilePath = modeFile
+        }
+        if let shimDir = request.shimDirectoryPath, !shimDir.isEmpty {
+            windowShimDirectoryPath = shimDir
+        }
+        adoptInitialTasks(request.initialTasks, parentOf: request.initialParentOf)
+        reloadOpenTasksFromSessions()
 
         let ack = WindowAttachAck(
             ok: true,
             ownsControlSocket: ownsControlSocket,
+            ownsTasks: true,
             controlSocketPath: config.controlSocketPath,
             snapshot: buildStateSnapshot()
         )
         send(.windowAttachAck(ack), to: client)
         client.windowAcked = true
+
+        // Re-push any currently held mail notices so the reattached window shows them.
+        for session in sessions.values where session.mailHeldNoticeShown {
+            pushStateEvent([
+                "kind": .string("mail_held"),
+                "paneId": .string(session.paneId),
+                "held": .bool(true),
+            ])
+        }
     }
 
     func onWindowClientDisconnected(_ client: Client) {
         guard windowClient === client else { return }
         windowClient = nil
+        // Per-session auto-approve belongs to the window's session; reset it so
+        // windowless workers fall back to the config file's approval mode, and
+        // rewrite the approval-mode file in case the app crashed with it on.
+        sessionAutoApprove = false
+        let effectiveMode = PaneLaunch.effectiveApprovalMode(
+            configMode: approvalConfig.mode,
+            sessionAutoApprove: false
+        )
+        let modeFilePath = windowApprovalModeFilePath ?? PaneLaunch.defaultApprovalModeFilePath(home: daemonHomeDirectory())
+        _ = syncWindowlessApprovalModeFile(effectiveMode: effectiveMode, modeFilePath: modeFilePath)
+        // Preserve any draft the window reported so quitting or crashing never
+        // lets mail land on top of unsent text.
+        for session in sessions.values {
+            if session.windowHasUnsentInput == true {
+                session.typedInput.markUnknown()
+            } else if session.windowHasUnsentInput == false {
+                session.typedInput.clear()
+            }
+            session.windowHasUnsentInput = nil
+            session.recentInputHoldUntil = 0
+        }
         // Fail any in-flight ForwardRequests immediately with no_window: true.
         // Parked approvals and sessions stay intact!
         failPendingForwards(error: "No window attached", noWindow: true)
@@ -562,6 +608,7 @@ extension DaemonServer {
             // hookAuthoritative and resets to idle so an exited agent never stays stuck.
             session.gated = false
             session.staleHelper = false
+            clearDraft(for: session)
             transitionAgentState(session, to: .idle, hookAuthoritative: false)
         case "gated_escalation":
             // Only a gated session's escalation watch may move a hook-authoritative
@@ -591,6 +638,43 @@ extension DaemonServer {
             }
         case "config_reload":
             loadConfig(from: nil)
+        case "adopt_tasks":
+            let initialParentOf = update["parentOf"]?.objectValue?.compactMapValues(\.stringValue)
+            adoptInitialTasks(update["tasks"]?.arrayValue, parentOf: initialParentOf)
+            if !tasks.isEmpty || !parentOf.isEmpty {
+                pushTasksState()
+            }
+        case "pane_closed":
+            let pid = (update["paneId"]?.stringValue ?? "").lowercased()
+            if !pid.isEmpty {
+                onWorkerSessionClosed(paneId: pid)
+            }
+        case "typing_state":
+            let pid = (update["paneId"]?.stringValue ?? "").lowercased()
+            guard !pid.isEmpty, let session = findSession(paneId: pid) else { return }
+            let unsent = update["hasUnsentInput"]?.boolValue ?? false
+            let typed = update["typed"]?.boolValue ?? false
+            session.windowHasUnsentInput = unsent
+            if unsent {
+                session.typedInput.markUnknown()
+            } else {
+                session.typedInput.clear()
+                session.recentInputHoldUntil = 0
+            }
+            if typed {
+                session.lastUserInputAt = now()
+            }
+            if session.mailHeldNoticeShown && !session.hasUnsentInput {
+                session.mailHeldNoticeShown = false
+                pushStateEvent([
+                    "kind": .string("mail_held"),
+                    "paneId": .string(session.paneId),
+                    "held": .bool(false),
+                ])
+                if mailOutbox[session.paneId] != nil && mailCooldownUntil[session.paneId] == nil {
+                    flushOutbox(session.paneId)
+                }
+            }
         default:
             break
         }
@@ -599,19 +683,33 @@ extension DaemonServer {
     func handleForwardResponse(_ msg: ForwardResponseMessage, from client: Client) {
         guard client === windowClient else { return }
         guard let pending = pendingForwards.removeValue(forKey: msg.reqId) else { return }
-        guard let control = controlClients[pending.clientFd], !control.closed else { return }
         let response = msg.response.isEmpty ? ipcFail("Invalid forwarded response") : msg.response
+        if let onResponse = pending.onResponse {
+            onResponse(response)
+            return
+        }
+        guard let control = controlClients[pending.clientFd], !control.closed else { return }
         replyControl(control, response)
     }
 
-    func forwardToWindow(_ client: ControlClient, request: [String: JSONValue], callerPane: String?) {
+    func forwardToWindow(
+        _ client: ControlClient,
+        request: [String: JSONValue],
+        callerPane: String?,
+        onResponse: (([String: JSONValue]) -> Void)? = nil
+    ) {
         guard let win = windowClient, !win.closed else {
-            replyControl(client, ipcFail("No window attached", noWindow: true))
+            let resp = ipcFail("No window attached", noWindow: true)
+            if let onResponse {
+                onResponse(resp)
+            } else {
+                replyControl(client, resp)
+            }
             return
         }
         let reqId = nextForwardReqId
         nextForwardReqId += 1
-        pendingForwards[reqId] = PendingForward(clientFd: client.fd)
+        pendingForwards[reqId] = PendingForward(clientFd: client.fd, onResponse: onResponse)
         let msg = ForwardRequestMessage(
             reqId: reqId,
             restricted: false,
@@ -627,7 +725,9 @@ extension DaemonServer {
         pendingForwards.removeAll()
         let resp = ipcFail(error, noWindow: noWindow)
         for (_, pf) in pending {
-            if let control = controlClients[pf.clientFd], !control.closed {
+            if let onResponse = pf.onResponse {
+                onResponse(resp)
+            } else if let control = controlClients[pf.clientFd], !control.closed {
                 replyControl(control, resp)
             }
         }
@@ -652,16 +752,25 @@ extension DaemonServer {
             var entry = agentStateJSON(for: session)
             entry["sessionId"] = .string(session.id)
             entry["paneId"] = .string(session.paneId)
+            if session.hasUnsentInput {
+                entry["hasUnsentInput"] = .bool(true)
+            }
+            if session.mailHeldNoticeShown {
+                entry["mailHeld"] = .bool(true)
+            }
             if let exit = session.exit {
                 entry["exited"] = .bool(true)
                 entry["exitCode"] = .number(Double(exit.code))
             }
             sessionsObj[session.id] = .object(entry)
         }
+        let taskSnap = boundedTasksSnapshotJSON()
         return [
             "sessions": .object(sessionsObj),
             "approvals": .array(boundedApprovalsSnapshotJSON()),
             "sessionAutoApprove": .bool(sessionAutoApprove),
+            "tasks": taskSnap["tasks"] ?? .array([]),
+            "parentOf": taskSnap["parentOf"] ?? .object([:]),
         ]
     }
 
@@ -709,6 +818,9 @@ extension DaemonServer {
             lastAgentEventByPane[pid] = ev
             broadcastIpcEvent(ev)
             resolveStatusWaiters(sessionId: session.id, newState: state, closed: false)
+            onSessionAgentStateChanged(session, newState: state, emitWorkerEvent: true)
+        } else if session.runsAgent, mailOutbox[session.paneId] != nil {
+            flushOutbox(session.paneId)
         }
         // Push every socket hook report (even repeated states or "gated") with its
         // raw token and stale-helper metadata so the window's AgentStateDetector
@@ -741,7 +853,13 @@ extension DaemonServer {
         }
     }
 
-    func transitionAgentState(_ session: Session, to newState: AgentState, hookAuthoritative: Bool, atMs: Int64? = nil) {
+    func transitionAgentState(
+        _ session: Session,
+        to newState: AgentState,
+        hookAuthoritative: Bool,
+        atMs: Int64? = nil,
+        emitWorkerEvent: Bool = true
+    ) {
         session.hookAuthoritative = hookAuthoritative
         guard session.agentState != newState else { return }
         session.gated = false
@@ -759,6 +877,7 @@ extension DaemonServer {
         lastAgentEventByPane[pid] = ev
         broadcastIpcEvent(ev)
         resolveStatusWaiters(sessionId: session.id, newState: newState, closed: false)
+        onSessionAgentStateChanged(session, newState: newState, emitWorkerEvent: emitWorkerEvent)
 
         pushStateEvent([
             "kind": .string("agent_state"),
@@ -971,6 +1090,7 @@ extension DaemonServer {
         let namedTargetActions: Set<String> = [
             "pane_current", "pane_close", "pane_send_text", "pane_run", "pane_send_key",
             "pane_rename", "events", "wait_agent_status", "approval_list",
+            "pane_message", "wait_children", "task_accept", "task_close", "pane_split",
         ]
         if namedTargetActions.contains(action), let rawPane = req["pane_id"]?.stringValue, !rawPane.isEmpty {
             if let uuid = UUID(uuidString: rawPane) {
@@ -982,8 +1102,18 @@ extension DaemonServer {
                     paneId = resolved
                     req["pane_id"] = .string(paneId)
                 case .failure(let err):
-                    replyControl(client, ipcFail(err.message))
-                    return
+                    // For task_accept/task_close on an exited or evicted worker id, let handleTask resolve it.
+                    if (action == "task_accept" || action == "task_close"),
+                       (findWorkerById(rawPane) != nil || evictedTask(matching: rawPane) != nil) {
+                        paneId = rawPane
+                    } else if windowClient != nil,
+                              ["pane_split", "pane_message", "wait_children", "task_accept", "task_close"].contains(action) {
+                        // A window may own an editor, in-process (LocalPty) pane, or local worker unknown to cortlandd.
+                        paneId = rawPane
+                    } else {
+                        replyControl(client, ipcFail(err.message))
+                        return
+                    }
                 }
             }
         } else if let uuid = UUID(uuidString: paneId) {
@@ -1312,15 +1442,25 @@ extension DaemonServer {
             destroy(session)
             replyControl(client, ipcOk())
 
-        case "new_tab", "pane_split", "pane_focus", "pane_read", "wait_output",
-             "worktree_list", "worktree_remove", "worktree_prune",
-             "pane_message", "wait_children",
+        case "pane_split":
+            handleSplitOrSpawn(client: client, req: req, paneId: paneId, workerKey: nil, callerPane: callerPaneId)
+
+        case "pane_message":
+            handlePaneMessage(client: client, req: req, paneId: paneId, callerPane: callerPaneId)
+
+        case "wait_children":
+            handleWaitChildren(client: client, req: req, paneId: paneId, callerPane: callerPaneId)
+
+        case "worktree_list", "worktree_remove", "worktree_prune":
+            handleWorktree(client: client, action: action, req: req, callerPane: callerPaneId)
+
+        case let a where a.hasPrefix("task_"):
+            handleTask(client: client, action: a, req: req, paneId: paneId, callerPane: callerPaneId)
+
+        case "new_tab", "pane_focus", "pane_read", "wait_output",
              "agent_ready", "agent_busy", "agent_done", "agent_idle",
              "extension_validate", "extension_install", "extension_update",
              "verify_run", "focus_attention":
-            forwardToWindow(client, request: root, callerPane: callerPaneId)
-
-        case let a where a.hasPrefix("task_"):
             forwardToWindow(client, request: root, callerPane: callerPaneId)
 
         default:
@@ -1341,22 +1481,22 @@ extension DaemonServer {
         return sessions.values.first { $0.paneId == lower || $0.id.lowercased() == lower }
     }
 
-    private func paneDirectory() -> [PaneNames.Pane] {
+    func paneDirectory() -> [PaneNames.Pane] {
         orderedSessions().filter { $0.exit == nil }.map { s in
-            PaneNames.Pane(
+            let alias = taskOfWorker(paneId: s.paneId).flatMap { tasks[$0.id]?.workers[$0.index].id }
+                ?? s.meta["worker"]?.stringValue ?? ""
+            return PaneNames.Pane(
                 id: s.paneId,
                 name: s.name,
                 tabID: s.tabId,
                 tabTitle: s.tabTitle,
-                alias: s.meta["worker"]?.stringValue ?? ""
+                alias: alias
             )
         }
     }
 
-    private func sessionPaneInfo(_ s: Session, allIds: [String]) -> [String: JSONValue] {
-        let group = s.master >= 0 ? tcgetpgrp(s.master) : -1
-        let foreground: pid_t? = group > 0 ? group : nil
-        let cwd = ProcessQueries.workingDirectory(foreground ?? s.pid) ?? s.meta["cwd"]?.stringValue ?? s.spawnCwd
+    func sessionPaneInfo(_ s: Session, allIds: [String]) -> [String: JSONValue] {
+        let cwd = s.currentCwd
         var info: [String: JSONValue] = [
             "pane_id": .string(s.paneId),
             "short_id": .string(PaneNames.shortID(s.paneId, allIDs: allIds)),
@@ -1371,6 +1511,16 @@ extension DaemonServer {
         if !s.name.isEmpty { info["name"] = .string(s.name) }
         let tab = tabTitles[s.tabId] ?? s.tabTitle
         if !tab.isEmpty { info["tab"] = .string(tab) }
+        if let parent = parentOf[s.paneId], !parent.isEmpty { info["parent"] = .string(parent) }
+        if let workerRef = taskOfWorker(paneId: s.paneId), let worker = tasks[workerRef.id]?.workers[workerRef.index] {
+            info["task"] = .string(workerRef.id)
+            info["worker"] = .string(worker.id)
+            if !worker.role.isEmpty { info["role"] = .string(worker.role) }
+            info["task_status"] = .string(worker.status)
+        }
+        if let leadTask = tasks.values.first(where: { $0.leadPane.uuidString.lowercased() == s.paneId && !$0.done }) {
+            info["leads"] = .string(leadTask.id)
+        }
         if s.exit != nil { info["exited"] = .bool(true) }
         return info
     }
@@ -1420,29 +1570,29 @@ extension DaemonServer {
 
 // MARK: - Free helpers
 
-private func ipcOk(_ result: [String: JSONValue]? = nil) -> [String: JSONValue] {
+func ipcOk(_ result: [String: JSONValue]? = nil) -> [String: JSONValue] {
     var r: [String: JSONValue] = ["ok": .bool(true)]
     if let result, !result.isEmpty { r["result"] = .object(result) }
     return r
 }
 
-private func ipcFail(_ error: String, noWindow: Bool = false) -> [String: JSONValue] {
+func ipcFail(_ error: String, noWindow: Bool = false) -> [String: JSONValue] {
     var r: [String: JSONValue] = ["ok": .bool(false), "error": .string(error)]
     if noWindow { r["no_window"] = .bool(true) }
     return r
 }
 
-private func encodeCompactJSON(_ object: [String: JSONValue]) -> Data? {
+func encodeCompactJSON(_ object: [String: JSONValue]) -> Data? {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
     return try? encoder.encode(object)
 }
 
-private func currentEpochMs() -> Int64 {
+func currentEpochMs() -> Int64 {
     Int64(Date().timeIntervalSince1970 * 1000)
 }
 
-private func isoTimestamp(ms: Int64) -> String {
+func isoTimestamp(ms: Int64) -> String {
     let date = Date(timeIntervalSince1970: Double(ms) / 1000.0)
     return date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
 }
@@ -1454,7 +1604,7 @@ private func shortenHome(_ path: String) -> String {
     return path
 }
 
-private func isPeerHungUp(_ fd: Int32) -> Bool {
+func isPeerHungUp(_ fd: Int32) -> Bool {
     var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
     guard poll(&pfd, 1, 0) > 0 else { return false }
     return (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0
