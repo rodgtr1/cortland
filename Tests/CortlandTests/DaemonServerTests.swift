@@ -651,8 +651,11 @@ final class DaemonServerTests: XCTestCase {
 
     func testAtMost64ExitedSessionsAreKeptOldestFirstOut() throws {
         try startDaemon()
+        let observer = try client()
+        // One at a time, so that these two are the oldest. The rest can exit in any order.
+        for i in 0..<2 { try exitDetached(id: "s\(i)", code: 0, observer: observer) }
         let owner = try client()
-        for i in 0..<66 {
+        for i in 2..<66 {
             // Spawning the next one detaches the previous, which then exits detached.
             XCTAssertTrue(try spawn(owner, "/bin/sh", ["-c", "sleep 0.5"], id: "s\(i)").ok)
             usleep(20_000)
