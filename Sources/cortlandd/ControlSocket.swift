@@ -1444,7 +1444,7 @@ private func currentEpochMs() -> Int64 {
 
 private func isoTimestamp(ms: Int64) -> String {
     let date = Date(timeIntervalSince1970: Double(ms) / 1000.0)
-    return date.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: true))
+    return date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
 }
 
 private func shortenHome(_ path: String) -> String {

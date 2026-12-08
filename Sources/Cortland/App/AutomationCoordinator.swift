@@ -670,7 +670,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             let nsPath = entry.path as NSString
             let dirRaw = nsPath.deletingLastPathComponent
             let dir = dirRaw == home ? "~" : (dirRaw.hasPrefix(home + "/") ? "~" + dirRaw.dropFirst(home.count) : dirRaw)
-            let requestedAt = entry.requestedAt.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: true))
+            let requestedAt = entry.requestedAt.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
             return IPCApprovalCard(
                 id: numericID,
                 paneID: entry.paneID?.uuidString.lowercased(),

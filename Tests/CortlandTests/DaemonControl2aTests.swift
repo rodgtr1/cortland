@@ -292,6 +292,8 @@ final class DaemonControl2aTests: XCTestCase {
         let helloLine = try XCTUnwrap(readLine(from: evFd))
         let helloObj = try XCTUnwrap(JSONSerialization.jsonObject(with: helloLine) as? [String: Any])
         XCTAssertEqual(helloObj["type"] as? String, "hello")
+        // Times say they're UTC.
+        XCTAssertTrue(try XCTUnwrap(helloObj["at"] as? String).hasSuffix("Z"))
         let backlogLine = try XCTUnwrap(readLine(from: evFd))
         let backlogObj = try XCTUnwrap(JSONSerialization.jsonObject(with: backlogLine) as? [String: Any])
         XCTAssertEqual(backlogObj["type"] as? String, "agent_state")
