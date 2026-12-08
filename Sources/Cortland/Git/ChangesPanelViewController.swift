@@ -131,6 +131,9 @@ private final class SectionHeaderView: NSView {
 
         self.title = title
         self.isOpen = open
+        // Property observers don't run for what init sets.
+        titleLabel.stringValue = title
+        arrowLabel.stringValue = open ? "\u{25BE}" : "\u{25B8}"
         applyTheme()
     }
 
@@ -274,6 +277,9 @@ final class ChangesPanelViewController: NSViewController {
     private var pushButton: NSButton!
     private var moreButton: NSButton!
     private var gitErrorLabel: NSTextField!
+    /// The branch bar ends below the error when there is one, else below its buttons.
+    private var branchBarBottomBelowError: NSLayoutConstraint!
+    private var branchBarBottomBelowButtons: NSLayoutConstraint!
 
     // (4) One scrolling list
     private var bodyScrollView: NSScrollView!
@@ -803,9 +809,11 @@ final class ChangesPanelViewController: NSViewController {
 
             gitErrorLabel.topAnchor.constraint(equalTo: buttonRow.bottomAnchor, constant: 4),
             gitErrorLabel.leadingAnchor.constraint(equalTo: branchBar.leadingAnchor, constant: 12),
-            gitErrorLabel.trailingAnchor.constraint(equalTo: branchBar.trailingAnchor, constant: -12),
-            gitErrorLabel.bottomAnchor.constraint(equalTo: branchBar.bottomAnchor, constant: -6)
+            gitErrorLabel.trailingAnchor.constraint(equalTo: branchBar.trailingAnchor, constant: -12)
         ])
+        branchBarBottomBelowError = gitErrorLabel.bottomAnchor.constraint(equalTo: branchBar.bottomAnchor, constant: -6)
+        branchBarBottomBelowButtons = buttonRow.bottomAnchor.constraint(equalTo: branchBar.bottomAnchor, constant: -6)
+        branchBarBottomBelowButtons.isActive = true
     }
 
     private func setupBodyScrollView() {
@@ -923,9 +931,15 @@ final class ChangesPanelViewController: NSViewController {
         checksBodyStack.orientation = .vertical
         checksBodyStack.alignment = .leading
         checksBodyStack.spacing = 4
-        checksBodyStack.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 10, right: 12)
+        checksBodyStack.edgeInsets = NSEdgeInsets(top: 2, left: 10, bottom: 8, right: 10)
         checksSectionContainer.addArrangedSubview(checksBodyStack)
         bodyStack.addArrangedSubview(checksSectionContainer)
+        // `.width` alignment alone lets the section shrink to its content.
+        NSLayoutConstraint.activate([
+            checksSectionContainer.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
+            checksHeader.widthAnchor.constraint(equalTo: checksSectionContainer.widthAnchor),
+            checksBodyStack.widthAnchor.constraint(equalTo: checksSectionContainer.widthAnchor)
+        ])
 
         // Section 3: Pull Request
         prSectionContainer = NSStackView()
@@ -1353,6 +1367,9 @@ final class ChangesPanelViewController: NSViewController {
 
         let err = gitStatusModel.error ?? ""
         gitErrorLabel.isHidden = err.isEmpty
+        // Off before on: both at once conflict.
+        (err.isEmpty ? branchBarBottomBelowError : branchBarBottomBelowButtons).isActive = false
+        (err.isEmpty ? branchBarBottomBelowButtons : branchBarBottomBelowError).isActive = true
         gitErrorLabel.stringValue = err
         gitErrorLabel.toolTip = err.isEmpty ? nil : err
 
@@ -1622,9 +1639,9 @@ final class ChangesPanelViewController: NSViewController {
         checksBodyStack.isHidden = !open
         guard open else { return }
 
+        // The pills and buttons, side by side while they fit.
+        var rowViews: [NSView] = []
         if s.hasResults {
-            let flow = FlowView()
-            flow.translatesAutoresizingMaskIntoConstraints = false
             let pills: [NSView] = s.checks.map { check in
                 let pill = CheckPillView(
                     check: check,
@@ -1634,9 +1651,7 @@ final class ChangesPanelViewController: NSViewController {
                 pill.alphaValue = s.stale ? 0.7 : 1
                 return pill
             }
-            flow.setViews(pills)
-            checksBodyStack.addArrangedSubview(flow)
-            flow.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -24).isActive = true
+            rowViews += pills
         } else {
             let statusText: String
             switch s.status {
@@ -1651,7 +1666,7 @@ final class ChangesPanelViewController: NSViewController {
                 lbl.font = NSFont.systemFont(ofSize: 11)
                 lbl.textColor = s.status == .error ? AppTheme.error : AppTheme.mutedText
                 checksBodyStack.addArrangedSubview(lbl)
-                lbl.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -24).isActive = true
+                lbl.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -20).isActive = true
             }
         }
 
@@ -1660,7 +1675,7 @@ final class ChangesPanelViewController: NSViewController {
             note.font = NSFont.systemFont(ofSize: 11)
             note.textColor = AppTheme.mutedText
             checksBodyStack.addArrangedSubview(note)
-            note.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -24).isActive = true
+            note.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -20).isActive = true
         }
 
         // What Run checks runs (before results name them)
@@ -1669,13 +1684,13 @@ final class ChangesPanelViewController: NSViewController {
             runsLabel.font = NSFont.systemFont(ofSize: 11)
             runsLabel.textColor = AppTheme.mutedText
             checksBodyStack.addArrangedSubview(runsLabel)
-            runsLabel.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -24).isActive = true
+            runsLabel.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -20).isActive = true
         }
 
         if s.status == .done && s.failed > 0 {
             let sendBtn = makeSmallButton(title: "Send Failures to Agent", action: #selector(sendCheckFailuresClicked))
             sendBtn.bezelColor = AppTheme.accent
-            checksBodyStack.addArrangedSubview(sendBtn)
+            rowViews.append(sendBtn)
         }
 
         if s.status == .untrusted || s.status == .declined {
@@ -1683,14 +1698,14 @@ final class ChangesPanelViewController: NSViewController {
                 title: s.status == .declined ? "Change\u{2026}" : "Review\u{2026}",
                 action: #selector(reviewChecksClicked)
             )
-            checksBodyStack.addArrangedSubview(reviewBtn)
+            rowViews.append(reviewBtn)
         } else if s.status == .idle || s.status == .done || s.status == .running {
             let runBtn = makeSmallButton(
                 title: s.status == .running ? "Running\u{2026}" : "Run checks",
                 action: #selector(runChecksClicked)
             )
             runBtn.isEnabled = s.status != .running
-            checksBodyStack.addArrangedSubview(runBtn)
+            rowViews.append(runBtn)
         }
 
         // Clickable link to where checks are defined (0a3474f)
@@ -1706,7 +1721,16 @@ final class ChangesPanelViewController: NSViewController {
             link.font = NSFont.systemFont(ofSize: 11)
             link.contentTintColor = AppTheme.mutedText
             link.toolTip = "Open \(s.definedIn)"
-            checksBodyStack.addArrangedSubview(link)
+            rowViews.append(link)
+        }
+
+        if !rowViews.isEmpty {
+            let flow = FlowView()
+            flow.spacing = 4
+            flow.translatesAutoresizingMaskIntoConstraints = false
+            flow.setViews(rowViews)
+            checksBodyStack.insertArrangedSubview(flow, at: s.hasResults ? 0 : checksBodyStack.arrangedSubviews.count)
+            flow.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -20).isActive = true
         }
     }
 
@@ -2577,27 +2601,42 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
             label.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
             label.textColor = file.displayStatus.color
             label.alignment = .center
-            return label
+            return centeredInRow(label)
         case "File":
             let label = makeFileLabel(filename: file.filename, directory: file.directory)
             var tip = "\(file.displayStatus.displayName): \(file.path)"
             if let orig = file.originalPath { tip += "\nfrom \(orig)" }
             label.toolTip = tip
-            return label
+            return centeredInRow(label)
         case "Action":
             let btn = NSButton(
                 title: file.isStaged ? "\u{2713}" : "+",
                 target: self,
                 action: #selector(rowStageToggleClicked(_:))
             )
-            btn.bezelStyle = .rounded
-            btn.controlSize = .mini
+            btn.isBordered = false
+            btn.font = NSFont.systemFont(ofSize: 13)
+            btn.contentTintColor = AppTheme.secondaryText
             btn.tag = row
             btn.toolTip = file.isStaged ? "Unstage" : "Stage"
-            return btn
+            return centeredInRow(btn)
         default:
             return nil
         }
+    }
+
+    /// A table cell's own view fills the row, which leaves text at its top.
+    private func centeredInRow(_ content: NSView) -> NSView {
+        let cell = NSView()
+        cell.toolTip = content.toolTip
+        content.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: cell.trailingAnchor),
+            content.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+        ])
+        return cell
     }
 
     /// One line: filename, then the directory dimmed, truncated at the tail.
