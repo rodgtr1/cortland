@@ -11,6 +11,10 @@
 - **Session Recall previews the selected session** beside the list: its last four exchanges. The panel is bigger to fit it; make it narrow and the list has it to itself.
 - **The session transcript (⌘↩) follows the selection** beside the list, opens at the end, and leaves the keyboard in the list. ⌘↩ again closes it.
 
+### License
+
+- **Cortland is now licensed under Apache 2.0.** Releases up to 0.13.0 stay MIT.
+
 ### Fixes
 
 - **A task worker's checks wait until it reports**, instead of running after each of its turns and holding up its own builds. Workers are told to build and test with `cortland-ctl verify --wait`.

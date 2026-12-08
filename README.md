@@ -618,4 +618,4 @@ Drop custom theme palettes (same JSON schema as the built-ins) into
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+Copyright 2026 Travis Rodgers. [Apache License 2.0](LICENSE).
