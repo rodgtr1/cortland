@@ -107,8 +107,8 @@ final class CloseConfirmationTests: XCTestCase {
     }
 
     func testStopAllSessionsSaysHowMany() {
-        XCTAssertEqual(CloseConfirmation.stopAllSessions(count: 1).messageText, "Stop 1 session?")
-        XCTAssertEqual(CloseConfirmation.stopAllSessions(count: 4).messageText, "Stop all 4 sessions?")
+        XCTAssertEqual(CloseConfirmation.stopAllSessions(count: 1).messageText, "End 1 session?")
+        XCTAssertEqual(CloseConfirmation.stopAllSessions(count: 4).messageText, "End all 4 sessions?")
     }
 
     // MARK: - Pane / tab close

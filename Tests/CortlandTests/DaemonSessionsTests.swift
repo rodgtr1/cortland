@@ -439,7 +439,7 @@ extension DaemonReattachTests {
         XCTAssertEqual(window.tabs.tabs.count, 1)
     }
 
-    // MARK: - Stop All Sessions
+    // MARK: - End All Sessions
 
     func testStopAllSessions() throws {
         try startDaemon()
@@ -578,7 +578,7 @@ extension DaemonReattachTests {
     func testStopAllSessionsIsInThePaletteOnlyWhenSwitchedOn() {
         let host = PaletteHost()
         let registry = PaletteCommandRegistry(host: host)
-        func action() -> PaletteAction? { registry.paletteActions().first { $0.title == "Stop All Sessions" } }
+        func action() -> PaletteAction? { registry.paletteActions().first { $0.title == "End All Sessions" } }
         action()?.handler()
         XCTAssertEqual(host.stopped, 1)
         DaemonPty.launcher = nil
