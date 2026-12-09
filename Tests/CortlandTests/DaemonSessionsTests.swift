@@ -55,6 +55,8 @@ extension DaemonReattachTests {
                                             env: ["PATH=/usr/bin:/bin", "PS1=ready> ", "HISTFILE="], replaceEnv: true,
                                             cols: 100, rows: 30, meta: meta)))
         _ = try client.next { if case .spawned(let reply) = $0 { return reply } else { return nil } }
+        // /bin/sh execs another shell as it starts, and counts as busy while it does.
+        try client.output(containing: "ready> ")
         client.close()
         waitUntil("it is at its prompt, detached") {
             self.session(id).map { !$0.attached && $0.busy == false } == true
