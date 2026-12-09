@@ -222,6 +222,8 @@ extension DaemonServer {
         approvalConfig = ApprovalConfig(mode: "ask")
         telemetryRates = TelemetryRates.defaults
         headlessWorkers = false
+        verifyConfig = nil
+        defer { headlessChecksModel?.reloadAll() }
 
         guard let text = try? String(contentsOfFile: path, encoding: .utf8),
               let table = try? TOMLTable(string: text) else {
@@ -243,6 +245,9 @@ extension DaemonServer {
         }
         if let headless = table["tasks"]?.table?["headless_workers"]?.bool {
             headlessWorkers = headless
+        }
+        if let verify = table["verify"]?.table {
+            verifyConfig = try? TOMLDecoder().decode(VerifyConfig.self, from: verify)
         }
         if let telemetryTable = table["telemetry"]?.table,
            let ratesTable = telemetryTable["rates"]?.table {
@@ -524,6 +529,8 @@ extension DaemonServer {
         if let shimDir = request.shimDirectoryPath, !shimDir.isEmpty {
             windowShimDirectoryPath = shimDir
         }
+        // Leaves headless sessions' checks here, even one it shows.
+        windowHeadlessChecks = request.headlessChecks == true
         adoptInitialTasks(request.initialTasks, parentOf: request.initialParentOf)
         reloadOpenTasksFromSessions()
 
@@ -532,7 +539,8 @@ extension DaemonServer {
             ownsControlSocket: ownsControlSocket,
             ownsTasks: true,
             controlSocketPath: config.controlSocketPath,
-            snapshot: buildStateSnapshot()
+            snapshot: buildStateSnapshot(),
+            capabilities: ["headless_checks"]
         )
         send(.windowAttachAck(ack), to: client)
         client.windowAcked = true
@@ -648,6 +656,9 @@ extension DaemonServer {
             }
         case "config_reload":
             loadConfig(from: nil)
+        case "verify_answered":
+            // A window saved an answer about a fetched verify.toml.
+            headlessChecksModel?.recheckAnswers()
         case "adopt_tasks":
             let initialParentOf = update["parentOf"]?.objectValue?.compactMapValues(\.stringValue)
             adoptInitialTasks(update["tasks"]?.arrayValue, parentOf: initialParentOf)
@@ -776,6 +787,7 @@ extension DaemonServer {
             if session.meta["headless"]?.boolValue == true {
                 entry["headless"] = .bool(true)
                 entry["meta"] = .object(session.meta)
+                if let checks = checksShown[session.paneId] { entry["checks"] = .object(Self.checksJSON(checks)) }
             }
             sessionsObj[session.id] = .object(entry)
         }
@@ -815,6 +827,7 @@ extension DaemonServer {
         isStaleHelper: Bool = false
     ) {
         guard let state = AgentStatusTokens.state(fromStatus: raw) else { return }
+        let previous = session.agentState
         let changed = session.agentState != state
         session.hookAuthoritative = true
         let isGatedToken = AgentStatusTokens.isGated(raw)
@@ -834,6 +847,7 @@ extension DaemonServer {
             broadcastIpcEvent(ev)
             resolveStatusWaiters(sessionId: session.id, newState: state, closed: false)
             onSessionAgentStateChanged(session, newState: state, emitWorkerEvent: true)
+            checksSawState(session, from: previous, to: state)
         } else if session.runsAgent, mailOutbox[session.paneId] != nil {
             flushOutbox(session.paneId)
         }
@@ -877,6 +891,7 @@ extension DaemonServer {
     ) {
         session.hookAuthoritative = hookAuthoritative
         guard session.agentState != newState else { return }
+        let previous = session.agentState
         session.gated = false
         session.agentState = newState
         session.agentStateChangedAtMs = atMs ?? currentEpochMs()
@@ -893,6 +908,7 @@ extension DaemonServer {
         broadcastIpcEvent(ev)
         resolveStatusWaiters(sessionId: session.id, newState: newState, closed: false)
         onSessionAgentStateChanged(session, newState: newState, emitWorkerEvent: emitWorkerEvent)
+        checksSawState(session, from: previous, to: newState)
 
         pushStateEvent([
             "kind": .string("agent_state"),
@@ -1492,10 +1508,23 @@ extension DaemonServer {
                 handleDaemonWaitOutput(client: client, req: req, session: session)
             }
 
+        case "verify_run":
+            // The window runs checks for what it shows; cortlandd for a session it has no pane for.
+            let raw = root["pane_id"]?.stringValue ?? callerPaneId ?? ""
+            var target = UUID(uuidString: raw).map { $0.uuidString.lowercased() } ?? ""
+            if target.isEmpty, !raw.isEmpty, case .success(let resolved) = PaneNames.resolve(raw, in: paneDirectory()) {
+                target = resolved
+            }
+            if let s = findSession(paneId: target), ownsChecks(s) {
+                runChecksFor(client, session: s, wait: root["wait"]?.boolValue ?? false)
+                return
+            }
+            forwardToWindow(client, request: root, callerPane: callerPaneId)
+
         case "new_tab", "pane_focus",
              "agent_ready", "agent_busy", "agent_done", "agent_idle",
              "extension_validate", "extension_install", "extension_update",
-             "verify_run", "focus_attention":
+             "focus_attention":
             forwardToWindow(client, request: root, callerPane: callerPaneId)
 
         default:

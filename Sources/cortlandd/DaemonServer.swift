@@ -108,6 +108,11 @@ final class Session {
     var recentInputHoldUntil: Int = 0
     var mailHeldNoticeShown = false
 
+    /// Started by cortlandd with no pane, and no window has opened it in a
+    /// tab since (meta.headless says so only when it was asked for):
+    /// cortlandd runs its checks (`ownsChecks`).
+    var paneless = false
+
     var hasForegroundProgram: Bool {
         guard master >= 0, pid > 0 else { return false }
         let group = tcgetpgrp(master)
@@ -292,6 +297,21 @@ final class DaemonServer {
     var windowApprovalModeFilePath: String?
     var windowShimDirectoryPath: String?
 
+    // Checks for sessions with no pane (DaemonChecks.swift).
+    var headlessChecksModel: HeadlessChecks?
+    /// Each pane's checks as windows were last told, by pane.
+    var checksShown: [String: HeadlessChecks.PaneStatus] = [:]
+    /// Turns under way in sessions cortlandd checks, by pane.
+    var turnWatches: [String: TurnWatch] = [:]
+    var nextTurnWatch = 1
+    /// Work the checks put off until what's running now is done.
+    var checksLater: [() -> Void] = []
+    /// config.toml's [verify] table.
+    var verifyConfig: VerifyConfig?
+    /// The attached window leaves headless sessions' checks to cortlandd, even
+    /// one it shows (WindowAttach `headlessChecks`).
+    var windowHeadlessChecks = false
+
     /// Children whose NOTE_EXIT arrived before waitpid could reap them.
     private var unreaped: Set<pid_t> = []
     /// Killed sessions: hung up, then SIGKILLed at `killAt` if still alive. `reaped`
@@ -452,10 +472,12 @@ final class DaemonServer {
         handleControlTimers()
         handleTaskTimers()
         handleGitTimers()
+        runChecksLater()
 
         // Idle exit rule: control-socket connections do NOT keep cortlandd alive,
-        // while sessions, PTY/WindowAttach clients, dying children, and parked approvals DO.
-        guard sessions.isEmpty, clients.isEmpty, dying.isEmpty, parkedApprovals.isEmpty else {
+        // while sessions, PTY/WindowAttach clients, dying children, parked
+        // approvals and checks under way DO.
+        guard sessions.isEmpty, clients.isEmpty, dying.isEmpty, parkedApprovals.isEmpty, checksIdle else {
             idleSince = nil
             return
         }
@@ -480,11 +502,13 @@ final class DaemonServer {
         if let controlWait = nextControlTimeout() { waits.append(controlWait) }
         if let taskWait = nextTaskTimeout() { waits.append(taskWait) }
         if let gitWait = nextGitTimeout() { waits.append(gitWait) }
+        if !checksLater.isEmpty { waits.append(0) }
         if let idleSince, config.idleTimeout > 0 { waits.append(idleSince + config.idleTimeout - now()) }
         return waits.min().map { max($0, 0) }
     }
 
     private func shutDown() {
+        headlessChecksModel?.stopAll("cortlandd shutting down")
         flushDirtyTasks()
         stopControlSocket()
         cancelAllGitJobs()
@@ -737,6 +761,7 @@ final class DaemonServer {
         session.client = client
         client.sessionId = id
         if request.keepHeadless != true { session.meta["headless"] = nil }
+        checksSessionAttached(session, keepHeadless: request.keepHeadless == true)
         // The window shows it now, and answers reads of it.
         session.screen = nil
 
@@ -912,6 +937,8 @@ final class DaemonServer {
         // background job still has the PTY open and keeps writing.
         var reads = 0
         while reads < 8, readOutput(session) { reads += 1 }
+        // Nobody is left to fix anything.
+        dropChecks(session, ended: true)
         session.pid = 0
         closeMaster(session)
         clearDraft(for: session)
@@ -970,6 +997,8 @@ final class DaemonServer {
         }
         closeMaster(session)
         if wasPresent {
+            dropChecks(session, ended: true)
+            checksShown[session.paneId] = nil
             resolveStatusWaiters(sessionId: session.id, newState: nil, closed: true)
             resolveOutputWaitersOnClose(sessionId: session.id)
             if !paneStillOpen {

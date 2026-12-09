@@ -46,7 +46,8 @@ let package = Package(
         .target(
             name: "CortlandCore",
             // GhostText reads SwiftTerm's cells, for the window's pane reads and cortlandd's.
-            dependencies: ["SwiftTerm"],
+            // Verify reads verify.toml, for the window's checks and cortlandd's.
+            dependencies: ["SwiftTerm", "TOMLKit"],
             path: "Sources/CortlandCore",
             swiftSettings: [
                 .unsafeFlags(["-swift-version", "6"])

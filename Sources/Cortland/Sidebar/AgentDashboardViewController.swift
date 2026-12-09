@@ -98,6 +98,11 @@ final class AgentDashboardViewController: NSViewController {
         var groupLast = false
         /// cortlandd runs it with no pane: a hollow dot.
         var headless = false
+        /// A headless worker's checks, which cortlandd runs: their result, or
+        /// what keeps them from running.
+        var headlessChecks: HeadlessChecksState? = nil
+        /// What its status says when its checks moved it up: still done.
+        var statusBucket: AgentInbox.Bucket? = nil
     }
 
     /// A worker cortlandd runs with no pane, as the inbox lists it.
@@ -128,6 +133,17 @@ final class AgentDashboardViewController: NSViewController {
     /// Identifier of a row's "N files changed" line, so a click can tell it
     /// landed there.
     private static let filesLineIdentifier = "turnFiles"
+    private static let checksLineIdentifier = "headlessChecks"
+
+    /// Red when they failed or can't run, amber while running, sent back or
+    /// waiting for approval, else muted.
+    static func checksColor(_ checks: HeadlessChecksState) -> NSColor {
+        switch checks.state {
+        case "failed", "error": return AppTheme.error
+        case "running", "fixing", "approval": return AppTheme.warning
+        default: return AppTheme.mutedText
+        }
+    }
 
     override func loadView() {
         view = NSView()
@@ -494,11 +510,14 @@ final class AgentDashboardViewController: NSViewController {
             }
         }
         let listed = Set(rows.map(\.paneID))
+        let beingFixed = AgentInbox.checkoutsBeingFixed(headless.map(\.worker))
         for entry in headless where !listed.contains(entry.worker.paneID) {
             let worker = entry.worker
             let assigned = workerOf[worker.paneID]
             let approval = held.contains(worker.paneID)
-            let bucket = AgentInbox.bucket(state: worker.state, approvalWaiting: approval, commandFailed: false)
+            // A finished worker whose checks need someone moves up; its status still says done.
+            let stateBucket = AgentInbox.bucket(state: worker.state, approvalWaiting: approval, commandFailed: false)
+            let bucket = AgentInbox.withChecks(stateBucket, checks: worker.checks, beingFixed: beingFixed)
             let repo = worker.cwd.isEmpty ? "" : URL(fileURLWithPath: worker.cwd).lastPathComponent
             let lastReply = assigned?.worker.lastReply ?? ""
             rows.append(Row(
@@ -518,7 +537,9 @@ final class AgentDashboardViewController: NSViewController {
                 startedAt: worker.startedAt,
                 checks: checks[worker.paneID],
                 isActive: entry.viewing,
-                headless: true
+                headless: true,
+                headlessChecks: worker.checks,
+                statusBucket: bucket == stateBucket ? nil : stateBucket
             ))
         }
         return rows
@@ -713,8 +734,15 @@ final class AgentDashboardViewController: NSViewController {
         let row = tableView.clickedRow
         guard row >= 0 && row < rows.count else { return }
         let files = rows[row].files
-        if clickedFilesLine(row: row), let paneID = files.paneID, let root = files.repositoryRoot {
+        if clickedLine(row: row, identifier: Self.filesLineIdentifier), let paneID = files.paneID,
+           let root = files.repositoryRoot {
             delegate?.agentDashboard(self, didRequestTurnChangesIn: root, followingPane: paneID, focusedFilePath: nil)
+            return
+        }
+        // Asks about the verify.toml; cortlandd runs the checks once it's allowed.
+        if let checks = rows[row].headlessChecks, checks.state == "approval", !checks.root.isEmpty,
+           clickedLine(row: row, identifier: Self.checksLineIdentifier) {
+            VerifyModel.shared?.review(checks.root, answerOnly: true)
             return
         }
         open(rows[row], keep: false)
@@ -736,11 +764,12 @@ final class AgentDashboardViewController: NSViewController {
         }
     }
 
-    /// Whether the click in `row` landed on its "N files changed" line.
-    private func clickedFilesLine(row: Int) -> Bool {
+    /// Whether the click in `row` landed on its line with `identifier` ("N
+    /// files changed", or a headless worker's checks).
+    private func clickedLine(row: Int, identifier: String) -> Bool {
         guard let event = NSApp.currentEvent,
               let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false),
-              let line = Self.descendant(of: cell, identifier: Self.filesLineIdentifier) else { return false }
+              let line = Self.descendant(of: cell, identifier: identifier) else { return false }
         return line.bounds.contains(line.convert(event.locationInWindow, from: nil))
     }
 
@@ -759,7 +788,7 @@ final class AgentDashboardViewController: NSViewController {
     static func statusText(_ row: Row, now: Date = Date()) -> String {
         let clock = elapsedString(since: row.since, now: now)
         var status: String
-        switch row.bucket {
+        switch row.statusBucket ?? row.bucket {
         case .asking: status = "Needs input · \(clock)"
         case .approval: status = "Edit waiting for review"
         case .failed: status = "Command failed · \(clock)"
@@ -849,7 +878,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
     }
 
     /// The lines a row shows below its title, in order.
-    private enum Line { case status, placeAndUsage, reply, files, contextBar }
+    private enum Line { case status, placeAndUsage, reply, files, headlessChecks, contextBar }
 
     private static func lines(for row: Row) -> [Line] {
         let nested = row.depth > 0
@@ -857,6 +886,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         if !placeAndUsageText(row).isEmpty { lines.append(.placeAndUsage) }
         if row.lastReply != nil { lines.append(.reply) }
         if !nested && row.files.count > 0 { lines.append(.files) }
+        if row.headlessChecks != nil { lines.append(.headlessChecks) }
         if row.usage?.contextFraction() != nil { lines.append(.contextBar) }
         return lines
     }
@@ -875,7 +905,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
             switch line {
             case .status, .placeAndUsage: height += spacing + lineHeight(fonts.line)
             case .reply: height += spacing + lineHeight(fonts.reply)
-            case .files: height += spacing + lineHeight(NSFont.systemFont(ofSize: 11))
+            case .files, .headlessChecks: height += spacing + lineHeight(NSFont.systemFont(ofSize: 11))
             case .contextBar: height += contextBarGap(nested: nested) + contextBarHeight(nested: nested)
             }
         }
@@ -1015,6 +1045,14 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 files.identifier = NSUserInterfaceItemIdentifier(Self.filesLineIdentifier)
                 files.toolTip = "Open this turn's changes"
                 view = files
+            case .headlessChecks:
+                guard let checks = rowData.headlessChecks else { continue }
+                let line = label(checks.text, font: NSFont.systemFont(ofSize: 11), color: Self.checksColor(checks))
+                line.toolTip = checks.state == "approval"
+                    ? "Answer the question about this repository's .cortland/verify.toml"
+                    : checks.reason.isEmpty ? nil : checks.reason
+                line.identifier = NSUserInterfaceItemIdentifier(Self.checksLineIdentifier)
+                view = line
             case .contextBar:
                 guard let usage = rowData.usage, let fraction = usage.contextFraction() else { continue }
                 let bar = Self.makeContextBar(fraction: fraction, height: Self.contextBarHeight(nested: nested))

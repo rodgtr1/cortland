@@ -119,6 +119,9 @@ final class VerifyModel {
         let hash: String
         let declined: Bool
         let note: String
+        /// For checks that run elsewhere (a headless worker's, in cortlandd):
+        /// an answer is saved and nothing runs here, so there's no Allow once.
+        var answerOnly = false
     }
 
     /// One pane's checks, for its Agents panel row.
@@ -192,6 +195,8 @@ final class VerifyModel {
         var pendingControl: [() -> Void] = []
         /// Shown in the dialog (the file changed).
         var promptNote = ""
+        /// The question is for checks that run elsewhere (`review(answerOnly:)`).
+        var answerOnly = false
         var checks: [Verify.CheckResult] = []
         var checksTimeout = Verify.defaultTimeoutSeconds
         var pane: UUID?
@@ -215,6 +220,9 @@ final class VerifyModel {
     var environment = Environment()
     /// An answer couldn't be saved to the trust file: (root, message).
     var onTrustSaveFailed: ((String, String) -> Void)?
+    /// An answer about a verify.toml is in the trust file: cortlandd may have
+    /// checks waiting for it.
+    var onTrustAnswered: (() -> Void)?
 
     private let trust: Verify.TrustStore
     private var roots: [String: Root] = [:]
@@ -404,7 +412,8 @@ final class VerifyModel {
                 remote: r.remote,
                 hash: r.fileHash,
                 declined: r.status == .declined,
-                note: r.promptNote
+                note: r.promptNote,
+                answerOnly: r.answerOnly
             )
         }
         return nil
@@ -457,6 +466,7 @@ final class VerifyModel {
 
     /// What a finished turn does once the root's settings are known.
     private func afterTurn(_ r: Root, pane: UUID?) {
+        r.answerOnly = false
         switch r.status {
         case .idle, .done: start(r, pane: pane, trigger: .turn)
         case .untrusted: if r.dismissedHash != r.fileHash { ask(r) }
@@ -521,6 +531,7 @@ final class VerifyModel {
         let root = Verify.cleanPath(rootIn)
         if let existing = roots[root], existing.run != nil { cancel(existing) }
         let r = load(root)
+        r.answerOnly = false
         var started = false
         switch r.status {
         case .idle, .done: started = start(r, pane: r.pane, trigger: .manual)
@@ -560,6 +571,10 @@ final class VerifyModel {
 
     func allowOnce(_ root: String, hash: String) {
         guard let r = answering(root, hash: hash) else { return }
+        if r.answerOnly {  // nothing here to run once
+            r.answerOnly = false
+            return bump()
+        }
         r.onceHash = hash
         r.dismissedHash = ""
         load(r.root)
@@ -572,8 +587,20 @@ final class VerifyModel {
 
     func allowAlways(_ root: String, hash: String) {
         guard let r = answering(root, hash: hash) else { return }
+        if r.answerOnly {
+            r.answerOnly = false
+            do {
+                try trust.allow(repository: r.repository, hash: hash)
+                onTrustAnswered?()
+            } catch {
+                onTrustSaveFailed?(r.root, "Couldn't save \u{201C}Always allow\u{201D} (\(error)), so the checks still wait.")
+            }
+            load(r.root)
+            return bump()
+        }
         do {
             try trust.allow(repository: r.repository, hash: hash)
+            onTrustAnswered?()
         } catch {
             // Runs now anyway, as Allow once, and says so where it's seen.
             r.onceHash = hash
@@ -591,8 +618,10 @@ final class VerifyModel {
     func deny(_ root: String, hash: String) {
         guard let r = answering(root, hash: hash) else { return }
         r.onceHash = ""
+        r.answerOnly = false
         do {
             try trust.deny(repository: r.repository, hash: hash)
+            onTrustAnswered?()
         } catch {
             r.dismissedHash = hash
             r.note = "Couldn't save \u{201C}Don't run\u{201D} (\(error)): nothing runs, but Cortland will ask again after the next turn."
@@ -612,8 +641,10 @@ final class VerifyModel {
         bump()
     }
 
-    /// Shows the question again (Review… / Change…).
-    func review(_ rootIn: String) {
+    /// Shows the question again (Review… / Change…). `answerOnly`: for
+    /// checks that run elsewhere (a headless worker's, in cortlandd), so an
+    /// answer is saved and nothing runs here.
+    func review(_ rootIn: String, answerOnly: Bool = false) {
         guard !rootIn.isEmpty else { return }
         let root = Verify.cleanPath(rootIn)
         if roots[root]?.run != nil { return }
@@ -622,8 +653,25 @@ final class VerifyModel {
             ask(r)
         } else if r.status == .checking {
             r.pendingReview = true
+        } else if answerOnly {
+            onTrustAnswered?()  // it has its answer
         }
+        r.answerOnly = answerOnly
         bump()
+    }
+
+    /// A headless worker was kept as a tab: what cortlandd knew about its
+    /// checks (`checks_released`) is this window's now, and a run that was
+    /// due happens here. Nothing changes if this window already knows of a
+    /// newer turn's checks there.
+    func restorePane(_ pane: UUID, root rootIn: String, due: Bool, held isHeld: Bool, passed: Bool?, rounds: Int) {
+        guard paneChecks[pane] == nil, held[pane] == nil else { return }
+        if rounds > 0 { autoRounds[pane] = rounds }
+        if let passed { paneResults[pane] = PaneChecks(state: passed ? .passed : .failed, failed: passed ? 0 : 1) }
+        bump()
+        guard due, !rootIn.isEmpty else { return }
+        // Held until it reports and the turn it does that in ends.
+        if isHeld { turnHeld(pane: pane, root: rootIn) } else { turnFinished(pane: pane, root: rootIn) }
     }
 
     func clearNote(_ rootIn: String) {

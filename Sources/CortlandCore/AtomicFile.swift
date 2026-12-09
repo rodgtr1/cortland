@@ -6,7 +6,7 @@ import Foundation
 /// Used by the launch-time self-heal paths (`InstalledHelperRefresher`,
 /// `InstalledSkillRefresher`), which rewrite files that a hook or an agent can
 /// pick up at any instant.
-nonisolated enum AtomicFile {
+public enum AtomicFile {
     /// Replaces `destination` with `data` in one step.
     ///
     /// The new bytes land in a temp file *in the same directory* (same
@@ -15,7 +15,7 @@ nonisolated enum AtomicFile {
     /// take the name via `rename(2)`. A reader that opens the path during the
     /// swap sees either the whole old file or the whole new one; a half-written
     /// file is never reachable under the real name.
-    static func replace(
+    public static func replace(
         _ destination: URL,
         with data: Data,
         permissions: Int,

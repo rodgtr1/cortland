@@ -5,6 +5,7 @@ import SwiftTerm
 // capturing UNUserNotificationCenter in the authorization completion handler).
 @preconcurrency import UserNotifications
 import CortlandTelemetryCore
+import CortlandDaemonProtocol
 
 @_silgen_name("CGSDefaultConnectionForThread")
 private func CGSDefaultConnectionForThread() -> UnsafeMutableRawPointer?
@@ -1032,6 +1033,7 @@ class MainWindowController: NSWindowController {
     func refreshAgentsBadge() {
         let pending = ApprovalQueue.shared.pending
         let waiting = AgentInbox.needsYou(panes: tabs.flatMap(\.panes), held: Set(pending.compactMap(\.paneID)))
+            + AgentInbox.headlessNeedsYou(automationCoordinator?.headless.all ?? [])
         activityBarView.updateAgentsBadge(count: waiting + pending.count)
     }
 
@@ -1497,6 +1499,18 @@ extension MainWindowController: SidebarContainerDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let hold = self.automationCoordinator?.desk.holdsChecks(pane: paneID) ?? false
+                // The agent view shows a headless worker, whose checks cortlandd runs.
+                let checksElsewhere = self.tabController.agentViewPane == paneID
+                    && self.automationCoordinator?.daemonRunsHeadlessChecks == true
+                guard !checksElsewhere else {
+                    if snapshot != nil {
+                        self.sidebarContainerView.refreshWorktreesIfVisible()
+                        if (self.config.changes ?? ChangesConfig()).showOnAgentDoneSetting != .off {
+                            self.showFinishedTurn(agentPaneID: paneID, repositoryPath: root)
+                        }
+                    }
+                    return
+                }
                 guard snapshot != nil else {
                     if !hold { self.verifyModel.startHeld(pane: paneID) }
                     return
@@ -1528,6 +1542,8 @@ extension MainWindowController: SidebarContainerDelegate {
             },
             openFile: { [weak self] path in self?.openFileInEditor(URL(fileURLWithPath: path)) }
         )
+        // cortlandd may have a headless worker's checks waiting for the answer.
+        verifyModel.onTrustAnswered = { [weak self] in self?.automationCoordinator?.notifyDaemonVerifyAnswered() }
         // An answer that couldn't be saved: said where it can't be missed.
         verifyModel.onTrustSaveFailed = { [weak self] _, message in
             guard let window = self?.window else { return }
@@ -2286,6 +2302,19 @@ extension MainWindowController: AutomationHost {
 
     func automationOpenFile(_ url: URL) {
         openFileInEditor(url)
+    }
+
+    func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {
+        // Kept as a tab: the pane is in a tab here already, attaching.
+        guard tabs.contains(where: { !$0.isAgentView && $0.panes.contains { $0.id == paneID } }) else { return }
+        verifyModel.restorePane(
+            paneID,
+            root: checks["root"]?.stringValue ?? "",
+            due: checks["due"]?.boolValue == true,
+            held: checks["held"]?.boolValue == true,
+            passed: checks["passed"]?.boolValue,
+            rounds: checks["rounds"]?.intValue ?? 0
+        )
     }
 
     func automationSetActiveTabAgentState(_ state: AgentState) {

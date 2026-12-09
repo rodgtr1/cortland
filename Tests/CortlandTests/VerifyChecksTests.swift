@@ -429,6 +429,33 @@ final class VerifyChecksTests: XCTestCase {
         XCTAssertTrue(rig.model.state(for: repo.path).stale)
     }
 
+    /// Keep as tab: a headless worker's checks, as cortlandd knew them,
+    /// become the window's, and what was due runs here once.
+    func testChecksReleasedByCortlanddCarryOnHere() throws {
+        let repo = try makeRepo("released")
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust.json").path, repo: repo)
+        rig.global = VerifyConfig(commands: [.command("true")])
+        rig.model.restorePane(rig.pane, root: repo.path, due: true, held: true, passed: false, rounds: 1)
+        XCTAssertEqual(rig.model.autoRounds(pane: rig.pane), 1)
+        XCTAssertEqual(rig.model.paneChecks[rig.pane]?.state, .failed, "its last result")
+        XCTAssertFalse(rig.model.isRunning(repo.path), "held until it reports")
+        // Told twice (a newer turn's checks are known here): nothing more.
+        rig.model.restorePane(rig.pane, root: repo.path, due: true, held: false, passed: true, rounds: 0)
+        XCTAssertFalse(rig.model.isRunning(repo.path))
+        rig.model.startHeld(pane: rig.pane)
+        XCTAssertTrue(rig.model.isRunning(repo.path))
+        settle(rig.model, repo.path)
+        XCTAssertEqual(rig.model.paneChecks[rig.pane]?.state, .passed)
+        rig.model.startHeld(pane: rig.pane)
+        XCTAssertFalse(rig.model.isRunning(repo.path), "once")
+
+        // Nothing due: only the result comes over.
+        let other = UUID()
+        rig.model.restorePane(other, root: repo.path, due: false, held: false, passed: true, rounds: 0)
+        XCTAssertEqual(rig.model.paneChecks[other]?.state, .passed)
+        XCTAssertFalse(rig.model.isRunning(repo.path))
+    }
+
     func testFetchedFileAsksAndRemembersTheAnswer() throws {
         let origin = try makeRepo("origin")
         try writeVerifyFile("commands = [\"echo from-remote\"]\n", in: origin)

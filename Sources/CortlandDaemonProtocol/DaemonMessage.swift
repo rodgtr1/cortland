@@ -443,7 +443,9 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
 
 /// WindowAttach (0x20): `{controlSocketPath?, configPath?, sessionAutoApprove?,
 /// windowEnv?, termProgramVersion?, approvalModeFilePath?, shimDirectoryPath?,
-/// initialTasks?, initialParentOf?}`.
+/// initialTasks?, initialParentOf?, headlessChecks?}`. `headlessChecks`: the
+/// window leaves headless sessions' checks to cortlandd, even one it shows in
+/// the agent view.
 public struct WindowAttachRequest: Codable, Equatable, Sendable {
     public var controlSocketPath: String?
     public var configPath: String?
@@ -454,6 +456,7 @@ public struct WindowAttachRequest: Codable, Equatable, Sendable {
     public var shimDirectoryPath: String?
     public var initialTasks: [JSONValue]?
     public var initialParentOf: [String: String]?
+    public var headlessChecks: Bool?
 
     public init(
         controlSocketPath: String? = nil,
@@ -464,7 +467,8 @@ public struct WindowAttachRequest: Codable, Equatable, Sendable {
         approvalModeFilePath: String? = nil,
         shimDirectoryPath: String? = nil,
         initialTasks: [JSONValue]? = nil,
-        initialParentOf: [String: String]? = nil
+        initialParentOf: [String: String]? = nil,
+        headlessChecks: Bool? = nil
     ) {
         self.controlSocketPath = controlSocketPath
         self.configPath = configPath
@@ -475,10 +479,13 @@ public struct WindowAttachRequest: Codable, Equatable, Sendable {
         self.shimDirectoryPath = shimDirectoryPath
         self.initialTasks = initialTasks
         self.initialParentOf = initialParentOf
+        self.headlessChecks = headlessChecks
     }
 }
 
-/// WindowAttachAck (0x21): `{ok, ownsControlSocket, ownsTasks?, controlSocketPath?, snapshot?, error?}`.
+/// WindowAttachAck (0x21): `{ok, ownsControlSocket, ownsTasks?, controlSocketPath?, snapshot?, error?,
+/// capabilities?}`. `capabilities` has `headless_checks` when cortlandd runs
+/// headless sessions' checks.
 public struct WindowAttachAck: Codable, Equatable, Sendable {
     public var ok: Bool
     public var ownsControlSocket: Bool
@@ -486,6 +493,7 @@ public struct WindowAttachAck: Codable, Equatable, Sendable {
     public var controlSocketPath: String?
     public var snapshot: [String: JSONValue]?
     public var error: String?
+    public var capabilities: [String]?
 
     public init(
         ok: Bool,
@@ -493,7 +501,8 @@ public struct WindowAttachAck: Codable, Equatable, Sendable {
         ownsTasks: Bool? = nil,
         controlSocketPath: String? = nil,
         snapshot: [String: JSONValue]? = nil,
-        error: String? = nil
+        error: String? = nil,
+        capabilities: [String]? = nil
     ) {
         self.ok = ok
         self.ownsControlSocket = ownsControlSocket
@@ -501,6 +510,7 @@ public struct WindowAttachAck: Codable, Equatable, Sendable {
         self.controlSocketPath = controlSocketPath
         self.snapshot = snapshot
         self.error = error
+        self.capabilities = capabilities
     }
 
     public init(from decoder: Decoder) throws {
@@ -511,6 +521,7 @@ public struct WindowAttachAck: Codable, Equatable, Sendable {
         controlSocketPath = try c.decodeIfPresent(String.self, forKey: .controlSocketPath)
         snapshot = try c.decodeIfPresent([String: JSONValue].self, forKey: .snapshot)
         error = try c.decodeIfPresent(String.self, forKey: .error)
+        capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities)
     }
 }
 

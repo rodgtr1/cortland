@@ -16,6 +16,54 @@ nonisolated struct HeadlessWorker: Equatable {
     var state: AgentState = .idle
     var stateChangedAt = Date()
     var startedAt = Date()
+    /// Its checks, which cortlandd runs; nil for nothing to show.
+    var checks: HeadlessChecksState?
+}
+
+/// A headless worker's checks as cortlandd tells them (the `checks` of a
+/// snapshot entry, or a `headless_checks` event): `{state, tries, root,
+/// trigger, reason}`.
+nonisolated struct HeadlessChecksState: Equatable {
+    /// running, passed, fixing (failed and sent back), failed (nothing more
+    /// is sent), approval, error (they can't run: `reason`), stopped.
+    var state: String
+    var tries = 0
+    var root = ""
+    var reason = ""
+
+    init(state: String, tries: Int = 0, root: String = "", reason: String = "") {
+        self.state = state
+        self.tries = tries
+        self.root = root
+        self.reason = reason
+    }
+
+    /// Nil for an empty object (nothing to show) or an unknown state.
+    init?(_ object: [String: JSONValue]?) {
+        guard let object, let state = object["state"]?.stringValue, !Self.text(state: state, tries: 0).isEmpty else {
+            return nil
+        }
+        self.state = state
+        tries = object["tries"]?.intValue ?? 0
+        root = object["root"]?.stringValue ?? ""
+        reason = object["reason"]?.stringValue ?? ""
+    }
+
+    /// The row's line.
+    var text: String { Self.text(state: state, tries: tries) }
+
+    static func text(state: String, tries: Int) -> String {
+        switch state {
+        case "running": return "checks running"
+        case "passed": return "checks passed"
+        case "fixing": return "checks failed, sent back"
+        case "failed": return tries > 1 ? "still failing after \(tries) tries" : "checks failed"
+        case "approval": return "checks need approval"
+        case "error": return "checks can't run"
+        case "stopped": return "checks stopped"
+        default: return ""
+        }
+    }
 }
 
 /// The window's list of headless workers, kept from cortlandd's attach
@@ -38,6 +86,7 @@ nonisolated struct HeadlessWorkers: Equatable {
                                            meta: entry["meta"]?.objectValue ?? [:]),
                   !here.contains(worker.paneID) else { return nil }
             Self.applyState(entry, to: &worker)
+            worker.checks = HeadlessChecksState(entry["checks"]?.objectValue)
             return worker
         }
         .sorted { $0.sessionID < $1.sessionID }
@@ -45,7 +94,8 @@ nonisolated struct HeadlessWorkers: Equatable {
 
     /// A state event from cortlandd: `session_opened` with `meta.headless`
     /// adds one, `session_exited` and `session_closed` take it away, and
-    /// `agent_state` and `pane_renamed` update it. True when the list changed.
+    /// `agent_state`, `pane_renamed` and `headless_checks` update it. True
+    /// when the list changed.
     mutating func apply(_ event: [String: JSONValue], here: Set<UUID> = []) -> Bool {
         let before = all
         switch event["kind"]?.stringValue {
@@ -68,6 +118,9 @@ nonisolated struct HeadlessWorkers: Equatable {
         case "pane_renamed":
             guard let at = index(event) else { return false }
             all[at].name = event["name"]?.stringValue ?? ""
+        case "headless_checks":
+            guard let at = index(event) else { return false }
+            all[at].checks = HeadlessChecksState(event["checks"]?.objectValue)
         default:
             return false
         }

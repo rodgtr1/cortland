@@ -1060,6 +1060,7 @@ extension DaemonServer {
             }
             logToTask(id, from: label, to: "lead", kind: kind, text: text)
             workerEvent(child: caller, type: kind)
+            if !asking { checksWorkerReported(pane: caller) }
             var result: [String: JSONValue] = [
                 "task": .string(id),
                 "delivered": .bool(delivered),
@@ -1670,6 +1671,8 @@ extension DaemonServer {
 
         let sessionId = sessions[paneId] == nil ? paneId : UUID().uuidString.lowercased()
         let session = registerSpawnedSession(id: sessionId, child: child, request: spawnReq)
+        // No window has a pane for it: its checks run here.
+        session.paneless = true
         pushStateEvent([
             "kind": .string("session_opened"),
             "sessionId": .string(session.id),

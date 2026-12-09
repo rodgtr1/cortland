@@ -27,10 +27,14 @@ protocol AutomationHost: DiffApprovalHost {
     /// `verify_run`: runs the checks for the pane's repository; `done` gets
     /// the run's start, its results (`wait`), or why it can't run.
     func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void)
+    /// A headless worker was kept as a tab: its checks, as cortlandd knew
+    /// them (`checks_released`), are this window's now.
+    func automationChecksReleased(paneID: UUID, checks: [String: JSONValue])
 }
 
 extension AutomationHost {
     func automationClosePane(_ pane: PaneModel) {}
+    func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {}
 
     func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void) {
         done(.failed("Checks aren't available in this window"))
@@ -877,6 +881,18 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         ])
     }
 
+    /// cortlandd runs headless sessions' checks, the agent view's included.
+    var daemonRunsHeadlessChecks: Bool {
+        daemonControlClient?.isAttached == true && daemonControlClient?.runsHeadlessChecks == true
+    }
+
+    /// An answer about a fetched verify.toml was saved: cortlandd may have
+    /// checks waiting for it. It reads the trust file itself.
+    func notifyDaemonVerifyAnswered() {
+        guard let client = daemonControlClient, client.isAttached else { return }
+        client.sendWindowUpdate(["kind": .string("verify_answered")])
+    }
+
     func notifyDaemonConfigReload() {
         guard let client = daemonControlClient, client.isAttached else { return }
         client.sendWindowUpdate(["kind": .string("config_reload")])
@@ -1037,6 +1053,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             let tab = automationPane(id: paneID)?.tab
             tab.map(updateTabTelemetry)
             NotificationCenter.default.post(name: .paneTelemetryChanged, object: tab)
+
+        case "checks_released":
+            guard let paneID = event["paneId"]?.stringValue.flatMap(UUID.init(uuidString:)),
+                  let checks = event["checks"]?.objectValue else { return }
+            host?.automationChecksReleased(paneID: paneID, checks: checks)
 
         case "approvals":
             if let approvals = event["approvals"]?.arrayValue {
