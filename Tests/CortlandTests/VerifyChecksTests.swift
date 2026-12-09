@@ -429,6 +429,175 @@ final class VerifyChecksTests: XCTestCase {
         XCTAssertTrue(rig.model.state(for: repo.path).stale)
     }
 
+    // MARK: - Reusing a pass
+
+    func testTreeFingerprintFollowsTheFilesAndLeavesTheIndexAlone() throws {
+        let repo = try makeRepo("fingerprint")
+        let index = repo.appendingPathComponent(".git/index")
+        let before = try Data(contentsOf: index)
+        let first = try XCTUnwrap(Verify.treeFingerprint(repo.path))
+        XCTAssertEqual(Verify.treeFingerprint(repo.path), first)
+        try "b\n".write(to: repo.appendingPathComponent("new.txt"), atomically: true, encoding: .utf8)
+        let untracked = try XCTUnwrap(Verify.treeFingerprint(repo.path))
+        XCTAssertNotEqual(untracked, first, "an untracked file counts")
+        try "ignored.txt\n".write(to: repo.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        let ignoring = try XCTUnwrap(Verify.treeFingerprint(repo.path))
+        try "x\n".write(to: repo.appendingPathComponent("ignored.txt"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(Verify.treeFingerprint(repo.path), ignoring, "an ignored one doesn't")
+        XCTAssertEqual(try Data(contentsOf: index), before, "the real index is untouched")
+        XCTAssertNil(Verify.treeFingerprint(temp.path), "not a repository")
+    }
+
+    func testPassedRunCoversOnlyTheSameTreeAndCommands() {
+        let commands = [Verify.Command(name: "t", command: "make test")]
+        let passed = [Verify.CheckResult(name: "t", command: "make test", state: .passed, exitCode: 0)]
+        let failed = [Verify.CheckResult(name: "t", command: "make test", state: .failed, exitCode: 1)]
+        XCTAssertNil(Verify.PassedRun(tree: "abc", commands: commands, checks: failed))
+        XCTAssertNil(Verify.PassedRun(tree: nil, commands: commands, checks: passed))
+        XCTAssertNil(Verify.PassedRun(tree: "abc", commands: commands, checks: []))
+        let last = Verify.PassedRun(tree: "abc", commands: commands, checks: passed)
+        XCTAssertEqual(last?.covers(commands: commands, tree: "abc"), true)
+        XCTAssertEqual(last?.covers(commands: commands, tree: "abd"), false)
+        XCTAssertEqual(last?.covers(commands: commands, tree: nil), false)
+        XCTAssertEqual(last?.covers(commands: [Verify.Command(name: "t", command: "make check")], tree: "abc"), false)
+    }
+
+    /// Runs cortland-ctl verify's way, waiting for the reply.
+    private func verify(_ rig: Rig, _ repo: URL, wait: Bool = true) -> VerifyModel.ControlReply? {
+        var reply: VerifyModel.ControlReply?
+        rig.model.runForPane(rig.pane, root: repo.path, wait: wait) { reply = $0 }
+        let deadline = Date().addingTimeInterval(10)
+        while reply == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        return reply
+    }
+
+    private func finished(_ reply: VerifyModel.ControlReply?, line: UInt = #line) -> VerifyModel.RootState? {
+        guard case .finished(let s)? = reply else {
+            XCTFail("not finished: \(String(describing: reply))", line: line)
+            return nil
+        }
+        return s
+    }
+
+    func testVerifyReusesAPassOnAnUnchangedTree() throws {
+        let repo = try makeRepo("reuse")
+        let count = temp.appendingPathComponent("count").path
+        let fail = temp.appendingPathComponent("fail").path
+        var runs: Int { ((try? String(contentsOfFile: count, encoding: .utf8)) ?? "").split(separator: "\n").count }
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust.json").path, repo: repo)
+        // Counts its runs outside the repository; fails while `fail` exists.
+        rig.global = VerifyConfig(commands: [.named(name: "t", run: "echo run >> '\(count)'; test ! -f '\(fail)'")])
+
+        let first = finished(verify(rig, repo))
+        XCTAssertEqual(first?.passed, 1)
+        XCTAssertEqual(first?.reused, false)
+        XCTAssertEqual(runs, 1)
+
+        // Nothing changed: the pass is the answer, with or without --wait.
+        let again = finished(verify(rig, repo))
+        XCTAssertEqual(again?.reused, true)
+        XCTAssertEqual(again?.checks.map(\.state), [.passed])
+        XCTAssertEqual(again?.checks.first?.exitCode, 0)
+        let started = finished(verify(rig, repo, wait: false))
+        XCTAssertEqual(started?.reused, true)
+        XCTAssertEqual(runs, 1)
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            AutomationCoordinator.verifyResponse(.finished(try XCTUnwrap(again))))) as? [String: Any]
+        XCTAssertEqual((json?["result"] as? [String: Any])?["reused"] as? Bool, true)
+
+        // A held turn that changed nothing since is covered by it too.
+        rig.model.turnHeld(pane: rig.pane, root: repo.path)
+        rig.model.startHeld(pane: rig.pane)
+        settle(rig.model, repo.path)
+        XCTAssertEqual(rig.model.state(for: repo.path).reused, true)
+        XCTAssertEqual(rig.model.paneChecks[rig.pane]?.state, .passed)
+        XCTAssertEqual(runs, 1)
+
+        // Run Checks is asked for by the person: it runs.
+        rig.model.run(repo.path)
+        settle(rig.model, repo.path)
+        XCTAssertEqual(runs, 2)
+        XCTAssertEqual(rig.model.state(for: repo.path).reused, false)
+
+        // A changed file: it runs.
+        try "changed\n".write(to: repo.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(finished(verify(rig, repo))?.reused, false)
+        XCTAssertEqual(runs, 3)
+        XCTAssertEqual(finished(verify(rig, repo))?.reused, true)
+        XCTAssertEqual(runs, 3)
+
+        // Changed commands: they run.
+        rig.global = VerifyConfig(commands: [.named(name: "t", run: "echo run >> '\(count)'; true; test ! -f '\(fail)'")])
+        XCTAssertEqual(finished(verify(rig, repo))?.reused, false)
+        XCTAssertEqual(runs, 4)
+
+        // A failure isn't reused: the same files run again.
+        FileManager.default.createFile(atPath: fail, contents: Data())
+        try "again\n".write(to: repo.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(finished(verify(rig, repo))?.failed, 1)
+        try FileManager.default.removeItem(atPath: fail)
+        let rerun = finished(verify(rig, repo))
+        XCTAssertEqual(rerun?.reused, false)
+        XCTAssertEqual(rerun?.passed, 1)
+        XCTAssertEqual(runs, 6)
+    }
+
+    func testAStoppedRunIsntReusedAndARunInProgressIsJoined() throws {
+        let repo = try makeRepo("join")
+        let count = temp.appendingPathComponent("count").path
+        var runs: Int { ((try? String(contentsOfFile: count, encoding: .utf8)) ?? "").split(separator: "\n").count }
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust.json").path, repo: repo)
+        rig.global = VerifyConfig(commands: [.named(name: "t", run: "echo run >> '\(count)'; sleep 0.5")])
+
+        // Without --wait it answers once the commands start; --wait joins them.
+        guard case .started? = verify(rig, repo, wait: false) else { return XCTFail("started") }
+        XCTAssertTrue(rig.model.isRunning(repo.path))
+        let joined = finished(verify(rig, repo))
+        XCTAssertEqual(joined?.passed, 1)
+        XCTAssertEqual(joined?.reused, false)
+        XCTAssertEqual(runs, 1)
+
+        // A pass, then a run stopped part way: the next one runs.
+        XCTAssertEqual(finished(verify(rig, repo))?.reused, true)
+        rig.model.run(repo.path)
+        settle(rig.model, repo.path, timeout: 5) { runs == 2 }
+        rig.model.run(repo.path)
+        let deadline = Date().addingTimeInterval(5)
+        while runs < 3 && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertEqual(runs, 3, "its command started")
+        rig.model.stopAll()
+        let after = finished(verify(rig, repo))
+        XCTAssertEqual(after?.reused, false)
+        XCTAssertEqual(after?.passed, 1)
+    }
+
+    /// Keep as tab: a headless worker's checks, as cortlandd knew them,
+    /// become the window's, and what was due runs here once.
+    func testChecksReleasedByCortlanddCarryOnHere() throws {
+        let repo = try makeRepo("released")
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust.json").path, repo: repo)
+        rig.global = VerifyConfig(commands: [.command("true")])
+        rig.model.restorePane(rig.pane, root: repo.path, due: true, held: true, passed: false, rounds: 1)
+        XCTAssertEqual(rig.model.autoRounds(pane: rig.pane), 1)
+        XCTAssertEqual(rig.model.paneChecks[rig.pane]?.state, .failed, "its last result")
+        XCTAssertFalse(rig.model.isRunning(repo.path), "held until it reports")
+        // Told twice (a newer turn's checks are known here): nothing more.
+        rig.model.restorePane(rig.pane, root: repo.path, due: true, held: false, passed: true, rounds: 0)
+        XCTAssertFalse(rig.model.isRunning(repo.path))
+        rig.model.startHeld(pane: rig.pane)
+        XCTAssertTrue(rig.model.isRunning(repo.path))
+        settle(rig.model, repo.path)
+        XCTAssertEqual(rig.model.paneChecks[rig.pane]?.state, .passed)
+        rig.model.startHeld(pane: rig.pane)
+        XCTAssertFalse(rig.model.isRunning(repo.path), "once")
+
+        // Nothing due: only the result comes over.
+        let other = UUID()
+        rig.model.restorePane(other, root: repo.path, due: false, held: false, passed: true, rounds: 0)
+        XCTAssertEqual(rig.model.paneChecks[other]?.state, .passed)
+        XCTAssertFalse(rig.model.isRunning(repo.path))
+    }
+
     func testFetchedFileAsksAndRemembersTheAnswer() throws {
         let origin = try makeRepo("origin")
         try writeVerifyFile("commands = [\"echo from-remote\"]\n", in: origin)

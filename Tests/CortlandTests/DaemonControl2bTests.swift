@@ -1478,6 +1478,200 @@ while not stop_flag.is_set():
         XCTAssertEqual(st["ok"] as? Bool, true, "Valid open task file should reload: \(st)")
         XCTAssertEqual((st["result"] as? [String: Any])?["title"] as? String, "Reloaded")
     }
+    // MARK: - Headless workers
+
+    /// A fake window: attaches on the daemon socket and reads what cortlandd sends it.
+    private func attachFakeWindow() throws -> (fd: Int32, ack: WindowAttachAck) {
+        let fd = try DaemonSocket.connect(socketPath)
+        openFds.append(fd)
+        var dec = DaemonFrameDecoder()
+        try sendDaemonMessage(.hello(version: DaemonProtocol.protocolVersion), to: fd)
+        _ = try readDaemonMessage(from: fd, decoder: &dec)
+        try sendDaemonMessage(.windowAttach(WindowAttachRequest(controlSocketPath: controlSocketPath, configPath: configPath)), to: fd)
+        guard case .windowAttachAck(let ack)? = try readDaemonMessage(from: fd, decoder: &dec), ack.ok else {
+            throw NSError(domain: "DaemonControl2bTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "No WindowAttachAck"])
+        }
+        windowDecoders[fd] = dec
+        return (fd, ack)
+    }
+
+    private var windowDecoders: [Int32: DaemonFrameDecoder] = [:]
+
+    /// Every message the fake window gets for `seconds`, or until `until` says stop.
+    private func windowMessages(_ fd: Int32, for seconds: TimeInterval,
+                                until: (DaemonMessage) -> Bool = { _ in false }) throws -> [DaemonMessage] {
+        var dec = windowDecoders[fd] ?? DaemonFrameDecoder()
+        defer { windowDecoders[fd] = dec }
+        var got: [DaemonMessage] = []
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            guard let message = try readDaemonMessage(from: fd, decoder: &dec,
+                                                      timeout: max(0.05, deadline.timeIntervalSinceNow)) else { continue }
+            got.append(message)
+            if until(message) { break }
+        }
+        return got
+    }
+
+    private func isForwardedSplit(_ message: DaemonMessage) -> Bool {
+        if case .forwardRequest(let req) = message { return req.request["action"]?.stringValue == "pane_split" }
+        return false
+    }
+
+    private func pane(of reply: [String: Any]) -> [String: Any] {
+        (reply["result"] as? [String: Any])?["pane"] as? [String: Any] ?? [:]
+    }
+
+    func testHeadlessWorkersStartWithNoPaneWithAndWithoutAWindow() throws {
+        try "[approval]\nmode = \"ask\"\n[tasks]\nheadless_workers = true\n"
+            .write(toFile: configPath, atomically: true, encoding: .utf8)
+        try startDaemon()
+        let repo = try makeTempGitRepo(name: "headless")
+        // Attached, so a split from it would go to the window.
+        let lead = try spawnStandin(cwd: repo, name: "hl-lead", keepAttached: true)
+        let newResp = try runFromStandin(cmdDir: lead.cmdDir, request: ["action": "task_new", "text": "Headless"])
+        let taskId = try XCTUnwrap((newResp["result"] as? [String: Any])?["task"] as? String)
+        func spawn(_ extra: [String: Any]) throws -> [String: Any] {
+            try runFromStandin(cmdDir: lead.cmdDir, request: [
+                "action": "task_spawn", "task": taskId, "role": "impl", "text": "Part",
+                "brief": false, "command": ["/bin/sleep", "20"],
+            ].merging(extra) { $1 })
+        }
+
+        // No window: --headless.
+        let windowless = try spawn(["headless": true])
+        XCTAssertEqual(windowless["ok"] as? Bool, true, "\(windowless)")
+        XCTAssertEqual(pane(of: windowless)["headless"] as? Bool, true)
+        XCTAssertEqual(pane(of: windowless)["worker"] as? String, "\(taskId).1")
+
+        // A window: [tasks] headless_workers starts it here, and the window only hears of it.
+        let window = try attachFakeWindow()
+        let byConfig = try spawn([:])
+        XCTAssertEqual(byConfig["ok"] as? Bool, true, "\(byConfig)")
+        let configPane = pane(of: byConfig)
+        XCTAssertEqual(configPane["headless"] as? Bool, true)
+        let configSession = try XCTUnwrap(configPane["session_id"] as? String)
+        let heard = try windowMessages(window.fd, for: 1.0)
+        XCTAssertFalse(heard.contains(where: isForwardedSplit), "A headless worker needs no split: \(heard)")
+        XCTAssertTrue(heard.contains {
+            guard case .stateEvent(let ev) = $0, ev["kind"]?.stringValue == "session_opened" else { return false }
+            return ev["sessionId"]?.stringValue == configSession
+                && ev["meta"]?.objectValue?["headless"]?.boolValue == true
+        }, "Expected session_opened with meta.headless: \(heard)")
+
+        // --pane: the window is asked for a pane.
+        let paneDone = DispatchSemaphore(value: 0)
+        var paneReply: [String: Any] = [:]
+        DispatchQueue.global().async {
+            paneReply = (try? spawn(["headless": false])) ?? [:]
+            paneDone.signal()
+        }
+        let forwarded = try windowMessages(window.fd, for: 5, until: isForwardedSplit)
+        guard case .forwardRequest(let split)? = forwarded.last(where: isForwardedSplit) else {
+            return XCTFail("--pane should ask the window for a split: \(forwarded)")
+        }
+        XCTAssertNotEqual(split.request["headless"]?.boolValue, true)
+        try sendDaemonMessage(.forwardResponse(ForwardResponseMessage(
+            reqId: split.reqId, response: ["ok": .bool(false), "error": .string("no room")])), to: window.fd)
+        XCTAssertEqual(paneDone.wait(timeout: .now() + 8), .success)
+        XCTAssertEqual(paneReply["error"] as? String, "no room")
+
+        // pane_split with headless, a window attached.
+        let split2 = try sendControl([
+            "action": "pane_split", "pane_id": lead.paneId, "direction": "right",
+            "headless": true, "command": ["/bin/sleep", "20"],
+        ])
+        XCTAssertEqual(split2["ok"] as? Bool, true, "\(split2)")
+        XCTAssertEqual(pane(of: split2)["headless"] as? Bool, true)
+        XCTAssertFalse(try windowMessages(window.fd, for: 0.5).contains(where: isForwardedSplit))
+
+        // The next window to attach finds the headless sessions in its snapshot.
+        Darwin.close(window.fd)
+        openFds.removeAll { $0 == window.fd }
+        let next = try attachFakeWindow()
+        let sessions = next.ack.snapshot?["sessions"]?.objectValue ?? [:]
+        let entry = try XCTUnwrap(sessions[configSession]?.objectValue, "\(sessions.keys)")
+        XCTAssertEqual(entry["headless"]?.boolValue, true)
+        XCTAssertEqual(entry["meta"]?.objectValue?["headless"]?.boolValue, true)
+        XCTAssertNil(sessions[lead.sessionId]?.objectValue?["headless"])
+    }
+
+    func testPaneReadAndWaitOutputOnAHeadlessWorker() throws {
+        try startDaemon()
+        let lead = try spawnStandin(cwd: root, name: "rd-lead", keepAttached: true)
+        _ = try attachFakeWindow()
+        let script = #"printf 'first-line\n'; printf '\033]133;C;bWFrZQ==\007make-out\n\033]133;D;2\007'; read x; echo "got-$x"; read y"#
+        let split = try sendControl([
+            "action": "pane_split", "pane_id": lead.paneId, "direction": "right", "name": "reader",
+            "headless": true, "command": ["/bin/sh", "-c", script],
+        ])
+        XCTAssertEqual(split["ok"] as? Bool, true, "\(split)")
+        let worker = try XCTUnwrap(pane(of: split)["pane_id"] as? String)
+
+        func read(_ extra: [String: Any]) throws -> [String: Any] {
+            let reply = try sendControl(["action": "pane_read", "pane_id": worker].merging(extra) { $1 })
+            XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+            return reply["result"] as? [String: Any] ?? [:]
+        }
+
+        // Visible: the screen cortlandd draws, by name too, with a window attached.
+        try waitUntil("the worker prints") {
+            (try read(["pane_id": "reader"])["text"] as? String ?? "").contains("make-out")
+        }
+        XCTAssertTrue((try read([:])["text"] as? String ?? "").contains("first-line"))
+
+        // Recent, in full: a cursor and no truncation.
+        let full = try read(["source": "recent"])
+        XCTAssertTrue((full["text"] as? String ?? "").contains("first-line"))
+        let cursor = try XCTUnwrap(full["cursor"] as? String)
+        XCTAssertNil(full["truncated"])
+
+        // --json: the commands between OSC 133 C and D.
+        let commands = try XCTUnwrap(try read(["format": "json"])["commands"] as? [[String: Any]])
+        XCTAssertEqual(commands.count, 1)
+        XCTAssertEqual(commands.first?["command"] as? String, "make")
+        XCTAssertEqual(commands.first?["exit_code"] as? Int, 2)
+        XCTAssertEqual(commands.first?["output"] as? String, "make-out")
+
+        // wait_output: registered, then matched by new output sent with pane_send_text.
+        let waitFd = try DaemonSocket.connect(controlSocketPath)
+        openFds.append(waitFd)
+        var waitReq = try JSONSerialization.data(withJSONObject: [
+            "action": "wait_output", "pane_id": "\(worker)", "match": "got-abc", "timeout_ms": 8000,
+        ])
+        waitReq.append(UInt8(ascii: "\n"))
+        writeAll(waitReq, to: waitFd)
+        shutdown(waitFd, SHUT_WR)
+        usleep(300_000)
+        XCTAssertNil(readLine(from: waitFd, timeout: 0.1), "It waits for output that isn't there yet")
+        let sent = try sendControl(["action": "pane_send_text", "pane_id": worker, "text": "abc\n"])
+        XCTAssertEqual(sent["ok"] as? Bool, true, "\(sent)")
+        let waited = try XCTUnwrap(readLine(from: waitFd, timeout: 8))
+        let waitedObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: waited) as? [String: Any])
+        XCTAssertEqual((waitedObj["result"] as? [String: Any])?["matched"] as? Bool, true, "\(waitedObj)")
+
+        // Recent since the cursor: only what came after it.
+        let delta = try read(["source": "recent", "since": cursor])
+        let deltaText = delta["text"] as? String ?? ""
+        XCTAssertTrue(deltaText.contains("got-abc"), deltaText)
+        XCTAssertFalse(deltaText.contains("first-line"), deltaText)
+        XCTAssertNil(delta["truncated"])
+        let newer = try XCTUnwrap(delta["cursor"] as? String)
+        XCTAssertNotEqual(newer, cursor)
+        XCTAssertEqual(try read(["source": "recent", "since": newer])["text"] as? String, "")
+
+        // A cursor from another session re-reads in full.
+        let stale = try read(["source": "recent", "since": "1:0"])
+        XCTAssertEqual(stale["truncated"] as? Bool, true)
+        XCTAssertTrue((stale["text"] as? String ?? "").contains("first-line"))
+
+        // Already there: at once. Never there: not matched at the deadline.
+        let now = try sendControl(["action": "wait_output", "pane_id": worker, "match": "first-line", "timeout_ms": 5000])
+        XCTAssertEqual((now["result"] as? [String: Any])?["matched"] as? Bool, true, "\(now)")
+        let never = try sendControl(["action": "wait_output", "pane_id": worker, "match": "never-printed", "timeout_ms": 300])
+        XCTAssertEqual((never["result"] as? [String: Any])?["matched"] as? Bool, false, "\(never)")
+    }
+
     private static func writeAllStatic(_ data: Data, to fd: Int32) {
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }

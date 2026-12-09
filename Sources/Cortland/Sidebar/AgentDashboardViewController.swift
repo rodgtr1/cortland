@@ -14,6 +14,20 @@ protocol AgentDashboardDelegate: AnyObject {
         followingPane paneID: UUID,
         focusedFilePath: String?
     )
+    /// Workers cortlandd runs with no pane.
+    func agentDashboardHeadless(_ dashboard: AgentDashboardViewController) -> [AgentDashboardViewController.HeadlessEntry]
+    /// A headless worker's row was clicked, or Enter pressed on it: show it in
+    /// the agent view, titled `title`; with `keep` (Cmd+Return), keep it in a
+    /// tab of its own.
+    func agentDashboard(_ dashboard: AgentDashboardViewController, didOpenHeadless paneID: UUID, title: String, keep: Bool)
+    /// Esc in the inbox: close the agent view. False when none is open.
+    func agentDashboardCloseAgentView(_ dashboard: AgentDashboardViewController) -> Bool
+}
+
+extension AgentDashboardDelegate {
+    func agentDashboardHeadless(_ dashboard: AgentDashboardViewController) -> [AgentDashboardViewController.HeadlessEntry] { [] }
+    func agentDashboard(_ dashboard: AgentDashboardViewController, didOpenHeadless paneID: UUID, title: String, keep: Bool) {}
+    func agentDashboardCloseAgentView(_ dashboard: AgentDashboardViewController) -> Bool { false }
 }
 
 /// The Agents panel: edits waiting for review on top, then the inbox, one row
@@ -24,8 +38,10 @@ protocol AgentDashboardDelegate: AnyObject {
 /// the task, on the lead), repo and branch with cost and turns, what it last
 /// said, the files its turn changed (a link to them) and a context bar; a
 /// worker row keeps only its branch, cost and a thin bar. A click or Enter
-/// focuses the agent's pane. Rows are updated in place by pane id, never
-/// reloaded wholesale.
+/// focuses the agent's pane. A worker cortlandd runs with no pane has a row
+/// with a hollow dot: a click or Enter shows it in the agent view (a tab of its
+/// own, until you leave it), Cmd+Return keeps it in a tab, and Esc closes the
+/// view. Rows are updated in place by pane id, never reloaded wholesale.
 final class AgentDashboardViewController: NSViewController {
     weak var delegate: AgentDashboardDelegate?
 
@@ -80,6 +96,21 @@ final class AgentDashboardViewController: NSViewController {
         var depth = 0
         var children = 0
         var groupLast = false
+        /// cortlandd runs it with no pane: a hollow dot.
+        var headless = false
+        /// A headless worker's checks, which cortlandd runs: their result, or
+        /// what keeps them from running.
+        var headlessChecks: HeadlessChecksState? = nil
+        /// What its status says when its checks moved it up: still done.
+        var statusBucket: AgentInbox.Bucket? = nil
+    }
+
+    /// A worker cortlandd runs with no pane, as the inbox lists it.
+    struct HeadlessEntry {
+        let worker: HeadlessWorker
+        var telemetry: PaneTelemetry? = nil
+        /// The agent view shows it, and is the tab shown.
+        var viewing = false
     }
 
     private var rows: [Row] = []
@@ -102,6 +133,17 @@ final class AgentDashboardViewController: NSViewController {
     /// Identifier of a row's "N files changed" line, so a click can tell it
     /// landed there.
     private static let filesLineIdentifier = "turnFiles"
+    private static let checksLineIdentifier = "headlessChecks"
+
+    /// Red when they failed or can't run, amber while running, sent back or
+    /// waiting for approval, else muted.
+    static func checksColor(_ checks: HeadlessChecksState) -> NSColor {
+        switch checks.state {
+        case "failed", "error": return AppTheme.error
+        case "running", "fixing", "approval": return AppTheme.warning
+        default: return AppTheme.mutedText
+        }
+    }
 
     override func loadView() {
         view = NSView()
@@ -162,6 +204,12 @@ final class AgentDashboardViewController: NSViewController {
             self,
             selector: #selector(agentStateChanged),
             name: .verifyChecksChanged,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(agentStateChanged),
+            name: .headlessWorkersChanged,
             object: nil
         )
     }
@@ -242,7 +290,11 @@ final class AgentDashboardViewController: NSViewController {
         tableView.delegate = self
         tableView.target = self
         tableView.action = #selector(rowClicked)
-        tableView.onEnter = { [weak self] in self?.openSelectedRow() }
+        tableView.onEnter = { [weak self] keep in self?.openSelectedRow(keep: keep) }
+        tableView.onEscape = { [weak self] in
+            guard let self else { return false }
+            return delegate?.agentDashboardCloseAgentView(self) ?? false
+        }
         tableView.usesAlternatingRowBackgroundColors = false
         // No gap between rows, so a group's tree line runs unbroken.
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
@@ -357,7 +409,7 @@ final class AgentDashboardViewController: NSViewController {
         let paneID = pane.id
         let turnStartedAt = pane.terminalViewController?.turnSnapshotRequestedAt
         let finishedAt = pane.agentStateChangedAt
-        TurnSnapshotService.queue.async {
+        TurnSnapshotService.queue.async { [weak self] in
             let result = TurnChangedFilesStore.compute(
                 paneID: paneID,
                 workingDirectory: cwd,
@@ -388,19 +440,22 @@ final class AgentDashboardViewController: NSViewController {
             tabs: tabs,
             held: Set(ApprovalQueue.shared.pending.compactMap(\.paneID)),
             files: turnFiles,
-            checks: VerifyModel.shared?.paneChecks ?? [:]
+            checks: VerifyModel.shared?.paneChecks ?? [:],
+            headless: delegate?.agentDashboardHeadless(self) ?? []
         )))
     }
 
     /// One row per agent pane, unsorted. A pane is listed once an agent has
     /// shown up in it (a state or billed usage), when it's a task's worker or
     /// lead, or when a command failed or an edit waits there. Internal for
-    /// unit tests.
+    /// unit tests. A worker cortlandd runs with no pane (`headless`) is
+    /// always listed, unless a tab here has its pane.
     static func rows(
         tabs: [TabModel],
         held: Set<UUID>,
         files: TurnChangedFilesStore,
-        checks: [UUID: VerifyModel.PaneChecks] = [:]
+        checks: [UUID: VerifyModel.PaneChecks] = [:],
+        headless: [HeadlessEntry] = []
     ) -> [Row] {
         var ledBy: [UUID: TabTaskSummary] = [:]
         var workerOf: [UUID: (task: TabTaskSummary, worker: TabTaskSummary.Worker)] = [:]
@@ -453,6 +508,39 @@ final class AgentDashboardViewController: NSViewController {
                     isActive: tab.isActive && tab.activePane?.id == pane.id
                 ))
             }
+        }
+        let listed = Set(rows.map(\.paneID))
+        let beingFixed = AgentInbox.checkoutsBeingFixed(headless.map(\.worker))
+        for entry in headless where !listed.contains(entry.worker.paneID) {
+            let worker = entry.worker
+            let assigned = workerOf[worker.paneID]
+            let approval = held.contains(worker.paneID)
+            // A finished worker whose checks need someone moves up; its status still says done.
+            let stateBucket = AgentInbox.bucket(state: worker.state, approvalWaiting: approval, commandFailed: false)
+            let bucket = AgentInbox.withChecks(stateBucket, checks: worker.checks, beingFixed: beingFixed)
+            let repo = worker.cwd.isEmpty ? "" : URL(fileURLWithPath: worker.cwd).lastPathComponent
+            let lastReply = assigned?.worker.lastReply ?? ""
+            rows.append(Row(
+                paneID: worker.paneID,
+                parentPane: assigned?.task.leadPane,
+                bucket: bucket,
+                since: worker.stateChangedAt,
+                title: rowTitle(name: worker.name, workerID: assigned?.worker.id, workerRole: assigned?.worker.role,
+                                sessionTitle: nil, paneTitle: repo),
+                workerNote: assigned.flatMap { workerNote(status: $0.worker.status) },
+                task: assigned.map { $0.task.title.isEmpty ? $0.task.id : "\($0.task.id) · \($0.task.title)" },
+                repo: repo,
+                branch: worker.branch,
+                lastReply: lastReply.isEmpty ? nil : lastReply,
+                usage: entry.telemetry?.usage,
+                cost: entry.telemetry?.costUSD,
+                startedAt: worker.startedAt,
+                checks: checks[worker.paneID],
+                isActive: entry.viewing,
+                headless: true,
+                headlessChecks: worker.checks,
+                statusBucket: bucket == stateBucket ? nil : stateBucket
+            ))
         }
         return rows
     }
@@ -646,25 +734,42 @@ final class AgentDashboardViewController: NSViewController {
         let row = tableView.clickedRow
         guard row >= 0 && row < rows.count else { return }
         let files = rows[row].files
-        if clickedFilesLine(row: row), let paneID = files.paneID, let root = files.repositoryRoot {
+        if clickedLine(row: row, identifier: Self.filesLineIdentifier), let paneID = files.paneID,
+           let root = files.repositoryRoot {
             delegate?.agentDashboard(self, didRequestTurnChangesIn: root, followingPane: paneID, focusedFilePath: nil)
             return
         }
-        delegate?.agentDashboard(self, didSelectPane: rows[row].paneID)
+        // Asks about the verify.toml; cortlandd runs the checks once it's allowed.
+        if let checks = rows[row].headlessChecks, checks.state == "approval", !checks.root.isEmpty,
+           clickedLine(row: row, identifier: Self.checksLineIdentifier) {
+            VerifyModel.shared?.review(checks.root, answerOnly: true)
+            return
+        }
+        open(rows[row], keep: false)
     }
 
-    /// Enter on the selected row focuses its pane.
-    private func openSelectedRow() {
+    /// Enter on the selected row focuses its pane, or shows a headless
+    /// worker in the agent view; Cmd+Return keeps a headless one in a tab.
+    private func openSelectedRow(keep: Bool) {
         let row = tableView.selectedRow
         guard row >= 0 && row < rows.count else { return }
-        delegate?.agentDashboard(self, didSelectPane: rows[row].paneID)
+        open(rows[row], keep: keep)
     }
 
-    /// Whether the click in `row` landed on its "N files changed" line.
-    private func clickedFilesLine(row: Int) -> Bool {
+    private func open(_ row: Row, keep: Bool) {
+        if row.headless {
+            delegate?.agentDashboard(self, didOpenHeadless: row.paneID, title: row.title, keep: keep)
+        } else {
+            delegate?.agentDashboard(self, didSelectPane: row.paneID)
+        }
+    }
+
+    /// Whether the click in `row` landed on its line with `identifier` ("N
+    /// files changed", or a headless worker's checks).
+    private func clickedLine(row: Int, identifier: String) -> Bool {
         guard let event = NSApp.currentEvent,
               let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false),
-              let line = Self.descendant(of: cell, identifier: Self.filesLineIdentifier) else { return false }
+              let line = Self.descendant(of: cell, identifier: identifier) else { return false }
         return line.bounds.contains(line.convert(event.locationInWindow, from: nil))
     }
 
@@ -683,7 +788,7 @@ final class AgentDashboardViewController: NSViewController {
     static func statusText(_ row: Row, now: Date = Date()) -> String {
         let clock = elapsedString(since: row.since, now: now)
         var status: String
-        switch row.bucket {
+        switch row.statusBucket ?? row.bucket {
         case .asking: status = "Needs input · \(clock)"
         case .approval: status = "Edit waiting for review"
         case .failed: status = "Command failed · \(clock)"
@@ -718,6 +823,9 @@ final class AgentDashboardViewController: NSViewController {
     private static func runningText(_ row: Row) -> String {
         row.startedAt.map { elapsedString(since: $0) } ?? ""
     }
+
+    /// "○" for a worker with no pane, else "●". Internal for unit tests.
+    static func dotText(_ row: Row) -> String { row.headless ? "○" : "●" }
 
     static func bucketColor(_ bucket: AgentInbox.Bucket) -> NSColor {
         switch bucket {
@@ -770,7 +878,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
     }
 
     /// The lines a row shows below its title, in order.
-    private enum Line { case status, placeAndUsage, reply, files, contextBar }
+    private enum Line { case status, placeAndUsage, reply, files, headlessChecks, contextBar }
 
     private static func lines(for row: Row) -> [Line] {
         let nested = row.depth > 0
@@ -778,6 +886,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         if !placeAndUsageText(row).isEmpty { lines.append(.placeAndUsage) }
         if row.lastReply != nil { lines.append(.reply) }
         if !nested && row.files.count > 0 { lines.append(.files) }
+        if row.headlessChecks != nil { lines.append(.headlessChecks) }
         if row.usage?.contextFraction() != nil { lines.append(.contextBar) }
         return lines
     }
@@ -796,7 +905,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
             switch line {
             case .status, .placeAndUsage: height += spacing + lineHeight(fonts.line)
             case .reply: height += spacing + lineHeight(fonts.reply)
-            case .files: height += spacing + lineHeight(NSFont.systemFont(ofSize: 11))
+            case .files, .headlessChecks: height += spacing + lineHeight(NSFont.systemFont(ofSize: 11))
             case .contextBar: height += contextBarGap(nested: nested) + contextBarHeight(nested: nested)
             }
         }
@@ -842,7 +951,8 @@ extension AgentDashboardViewController: NSTableViewDelegate {
             ])
         }
 
-        let dot = NSTextField(labelWithString: "●")
+        // A hollow dot: a worker with no pane.
+        let dot = NSTextField(labelWithString: Self.dotText(rowData))
         dot.font = NSFont.systemFont(ofSize: nested ? 9 : 10)
         dot.textColor = tone
         dot.translatesAutoresizingMaskIntoConstraints = false
@@ -935,6 +1045,14 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 files.identifier = NSUserInterfaceItemIdentifier(Self.filesLineIdentifier)
                 files.toolTip = "Open this turn's changes"
                 view = files
+            case .headlessChecks:
+                guard let checks = rowData.headlessChecks else { continue }
+                let line = label(checks.text, font: NSFont.systemFont(ofSize: 11), color: Self.checksColor(checks))
+                line.toolTip = checks.state == "approval"
+                    ? "Answer the question about this repository's .cortland/verify.toml"
+                    : checks.reason.isEmpty ? nil : checks.reason
+                line.identifier = NSUserInterfaceItemIdentifier(Self.checksLineIdentifier)
+                view = line
             case .contextBar:
                 guard let usage = rowData.usage, let fraction = usage.contextFraction() else { continue }
                 let bar = Self.makeContextBar(fraction: fraction, height: Self.contextBarHeight(nested: nested))
@@ -1035,18 +1153,34 @@ extension AgentDashboardViewController: NSTableViewDelegate {
     }
 }
 
-/// The inbox's table: Enter opens the selected row.
+/// The inbox's table: Enter opens the selected row, Cmd+Return keeps a
+/// headless worker in a tab, Esc closes the agent view.
 private final class InboxTableView: NSTableView {
-    var onEnter: (() -> Void)?
+    /// With `keep` for Cmd+Return.
+    var onEnter: ((_ keep: Bool) -> Void)?
+    /// True when it closed something.
+    var onEscape: (() -> Bool)?
 
     override func keyDown(with event: NSEvent) {
-        // Return and keypad Enter, with no modifiers.
-        if (event.keyCode == 36 || event.keyCode == 76),
-           event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty {
-            onEnter?()
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        // Return and keypad Enter, with no modifiers or Cmd.
+        if event.keyCode == 36 || event.keyCode == 76, modifiers.isEmpty || modifiers == .command {
+            onEnter?(modifiers == .command)
             return
         }
+        if event.keyCode == 53, modifiers.isEmpty, onEscape?() == true { return }
         super.keyDown(with: event)
+    }
+
+    /// Cmd+Return reaches the menus first, as a key equivalent.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        if window?.firstResponder === self, event.type == .keyDown,
+           event.keyCode == 36 || event.keyCode == 76, modifiers == .command {
+            onEnter?(true)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }
 

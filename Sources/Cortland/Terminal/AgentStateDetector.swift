@@ -261,37 +261,14 @@ final class AgentStateDetector {
 
     // MARK: - Prompt/working heuristics
 
-    // Claude Code — specific dialog/prompt phrases only.
-    // "esc to cancel" alone is intentionally excluded: it appears in the
-    // normal running-spinner footer ("Running... (esc to cancel)") and
-    // causes constant Working↔NeedsInput flicker when the poller reads it.
-    // "tab to add additional instructions" is also excluded: it is the
-    // normal input footer Claude renders after Stop, not a request that is
-    // blocking an active run.
-    nonisolated private static let promptMarkers = [
-        "do you want to proceed?",
-        "do you want to continue?",
-        "don't ask again",
-        // Codex
-        "allow command?",
-        "press enter to confirm or esc to cancel",
-        "enter to submit answer",
-        "enter to submit all"
-    ]
+    nonisolated private static var promptMarkers: [String] { AgentPromptMarkers.markers }
 
-    nonisolated private static let interactivePermissionPromptMarker = "interactive permission prompt"
+    nonisolated private static var interactivePermissionPromptMarker: String {
+        AgentPromptMarkers.interactivePermissionPrompt
+    }
 
     nonisolated static func agentPromptMarkers(in output: String) -> Set<String> {
-        var matched = Set(promptMarkers.filter { output.contains($0) })
-        // Modern Claude Code inline permission prompt: "Do you want to <verb>…?"
-        // above a numbered menu ("1. Yes  2. …  3. No"). Require BOTH halves so
-        // the broad "do you want to" stem can't trip on ordinary prose. (Hooked
-        // sessions get this authoritatively via PermissionRequest; this is the
-        // fallback for un-integrated ones.)
-        if output.contains("do you want to") && output.contains("1. yes") {
-            matched.insert(interactivePermissionPromptMarker)
-        }
-        return matched
+        AgentPromptMarkers.matching(in: output)
     }
 
     /// The same markers, but each must START a line of `output` once the chrome

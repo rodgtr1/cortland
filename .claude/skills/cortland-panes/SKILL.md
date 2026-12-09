@@ -1,6 +1,6 @@
 ---
 name: cortland-panes
-description: Control Cortland terminal panes and orchestrate visible worker agents. Use when running inside Cortland and asked to split work into panes, launch separate Claude/Codex processes, run servers or tests beside the current agent, inspect pane output, or wait for another pane or agent to finish. Also use when the user refers to a Cortland tab or pane by number or name, such as "see 779", "look at #482", or "the tab beside this one".
+description: Control Cortland terminal panes and orchestrate visible worker agents. Use when running inside Cortland and asked to split work into panes, launch separate Claude/Codex processes, run servers or tests beside the current agent, inspect pane output, or wait for another pane or agent to finish. Also use when the user refers to a Cortland tab or pane by number or name, such as "see 779", "look at #482", or "the tab beside this one". Also use before building or running tests inside Cortland in a repository with `.cortland/verify.toml`.
 ---
 
 # Cortland Panes
@@ -46,6 +46,16 @@ cortland-ctl pane run api "npm test"
 ```
 
 A name or short id that matches nothing, a tab with several panes, or a value that is one pane's short id and another's name fails with an error listing the choices; never guess between them. Name the workers you launch (`--name`, below) so you and the user can both refer to them, and name an existing pane with `cortland-ctl pane rename <pane> <name>` (no name clears it). Names are unique across the window and can't look like a short id; pick another if a split reports the name is taken.
+
+## Builds and tests: let Cortland's checks run them
+
+If the repository has `.cortland/verify.toml` (or `[verify] commands` in Cortland's config.toml), those are its checks, and Cortland already runs them after an agent turn that changed files. Before you build or test, read the file. For anything it covers, run
+
+```sh
+cortland-ctl verify --wait
+```
+
+and never the same commands yourself. It joins a run already in progress, and when the last run passed and no file or check command has changed since, it returns that result at once (`"reused": true`) without running anything. Either way it prints the results as JSON (exit 1 if any check failed), so the checks never run twice for the same files. Run your own command only for what the checks don't cover, such as a single test while you fix it.
 
 ## Launch a worker
 
@@ -205,7 +215,7 @@ Only split work that is independent: separate parts, a test run, a second opinio
    # {"worker":"tk3f9.3","name":"reviewer","pane_id":"…","short_id":"709"}
    ```
 
-   Each worker gets an id (`tk3f9.1`, `tk3f9.2`, …) that every command accepts in place of a pane. For an agent (claude, codex, pi, opencode, …) **don't put a prompt in the command**: Cortland writes its prompt, holding the request verbatim, its part, "done when", the task file, and how to ask and report. Pick the model per worker: by default the same as your own (Opus leads get Opus workers), Sonnet for mechanical, fully specified parts when the user agrees, and a different family for a reviewer: Gemini 4 Neon (`-- agy --model gemini-4-neon-medium -i`; `-i` last, since Cortland appends the prompt) or `-- codex`. Workers that edit the same files at once need `--worktree <branch>`.
+   Each worker gets an id (`tk3f9.1`, `tk3f9.2`, …) that every command accepts in place of a pane. For an agent (claude, codex, pi, opencode, …) **don't put a prompt in the command**: Cortland writes its prompt, holding the request verbatim, its part, "done when", the task file, and how to ask and report. Pick the model per worker: by default the same as your own (Opus leads get Opus workers), Sonnet for mechanical, fully specified parts when the user agrees, and a different family for a reviewer: Gemini 4 Neon (`-- agy --model gemini-4-neon-medium -i`; `-i` last, since Cortland appends the prompt) or `-- codex`. Workers that edit the same files at once need `--worktree <branch>`. For more than a few workers, add `--headless`: the worker runs with no pane (the person sees it in the Agents inbox and can open it), and `send`, `pane read`, `wait` and ask/report work the same by worker id. There is no limit on how many workers a task starts.
 
 3. **Wait, answer, review.** `cortland-ctl wait children --timeout 600000` returns as workers exit, ask (`kind="question"`), report (`kind="report"`), or message you. Their words arrive in your input as `<cortland from="tk3f9.3 reviewer" task="tk3f9" kind="…">`. Answer a question with `cortland-ctl send tk3f9.3 "<answer>"`. A report is a claim: check the actual diff and run the checks yourself, send specific feedback with `send`, and wait again until it holds up. Then `cortland-ctl task accept tk3f9.3`.
 

@@ -621,7 +621,7 @@ final class UncommittedChangesViewController: NSViewController {
     ) {
         isRewinding = true
         updateRewindButtons()
-        TurnSnapshotService.queue.async { [repositoryPath] in
+        TurnSnapshotService.queue.async { [weak self, repositoryPath] in
             let outcome: Swift.Result<Result, Error>
             do {
                 outcome = .success(try operation(TurnSnapshotService.shared, repositoryPath))
@@ -831,7 +831,7 @@ final class UncommittedChangesViewController: NSViewController {
         let tabPanes = paneIDsInOwnTab?() ?? []
         let workingPanes = tabPanes.filter { agentStateForPane?($0) == .working }
 
-        DispatchQueue.global(qos: .userInitiated).async { [repositoryPath, gitService, shownSource, scope, source, followedPaneID] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, repositoryPath, gitService, shownSource, scope, source, followedPaneID] in
             // A nil list means the scope has no snapshot to compare against.
             let result: Result<[ChangeSection]?, Error>
             var rewindTarget: TurnSnapshot?
@@ -2004,7 +2004,7 @@ final class UncommittedChangesViewController: NSViewController {
 
     @objc private func stageResolvedClicked(_ sender: ConflictResolveButton) {
         let relativePath = sender.filePath
-        DispatchQueue.global(qos: .userInitiated).async { [repositoryPath, gitService] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, repositoryPath, gitService] in
             _ = try? gitService.stage(path: relativePath, repositoryRoot: repositoryPath)
             DispatchQueue.main.async { [weak self] in
                 self?.loadChanges()
@@ -2098,7 +2098,7 @@ final class UncommittedChangesViewController: NSViewController {
             changeState(of: path) { $0.toggleCollapsed(path) }
         case .stage:
             guard let action = ChangesReview.stageAction(for: section, source: shownSource) else { return }
-            DispatchQueue.global(qos: .userInitiated).async { [repositoryPath, gitService] in
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, repositoryPath, gitService] in
                 let succeeded: Bool
                 switch action {
                 case .stage: succeeded = (try? gitService.stage(path: path, repositoryRoot: repositoryPath)) ?? false

@@ -22,6 +22,8 @@ public struct ProcessResult: Sendable {
     public let terminationStatus: Int32
     public let stdout: String
     public let stderr: String
+    /// It ran past its time and was killed (cortlandd's async jobs say so).
+    public var timedOut = false
 
     public init(terminationStatus: Int32, stdout: String, stderr: String) {
         self.terminationStatus = terminationStatus

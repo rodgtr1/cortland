@@ -659,6 +659,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     func terminateProcess() {
         pty?.terminate()
     }
+
+    /// Lets go of the pane's cortlandd session and leaves it running: the
+    /// agent view's worker goes on headless.
+    func detachProcess() {
+        (pty as? DaemonPty)?.detach()
+    }
     private var initialDirectory: String?
     private let paneID: UUID
     private let initialCommand: [String]?
@@ -680,6 +686,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     private(set) var daemonSessionID: String?
     /// The pane's name when it started.
     private let initialName: String?
+    /// Reopening the session leaves its headless worker headless (`DaemonPty.keepHeadless`).
+    private let keepHeadless: Bool
+    /// Reopening it takes it from the client that has it (`DaemonPty.takesOver`).
+    private let takeOver: Bool
     private var lastOutputAt = Date()
     /// Where OSC 52 copies go.
     static var clipboard = NSPasteboard.general
@@ -743,9 +753,13 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         paneID: UUID = UUID(),
         command: [String]? = nil,
         session: SavedSession? = nil,
-        name: String? = nil
+        name: String? = nil,
+        keepHeadless: Bool = false,
+        takeOver: Bool = false
     ) {
         initialName = name
+        self.keepHeadless = keepHeadless
+        self.takeOver = takeOver
         sessionToReopen = DaemonPty.launcher == nil ? nil : session
         self.config = config
         self.initialDirectory = initialDirectory
@@ -1254,6 +1268,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                 daemonSessionID = id
                 NotificationCenter.default.post(name: .terminalSessionStarted, object: self)
             }
+            pty.keepHeadless = keepHeadless
+            pty.takesOver = takeOver
             view.pty = pty
             if let session = sessionToReopen {
                 reopen(session, in: pty, view: view, otherwise: program)

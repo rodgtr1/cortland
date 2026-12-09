@@ -55,6 +55,10 @@ class TabModel: Identifiable {
     /// panel. Set by the worker desk; nil when the tab leads no open task.
     var task: TabTaskSummary?
 
+    /// The Agents inbox's agent view: a headless worker shown in this tab for
+    /// now, until you leave it (`TabController.showAgentView`).
+    var isAgentView = false
+
     // Backward compatibility
     var isAgentReady: Bool {
         return agentState == .ready

@@ -300,7 +300,8 @@ final class DaemonReattachTests: XCTestCase {
             postQuit()  // Spawned is being held, so its id was never saved
             relay.release()
             pause()
-            XCTAssertEqual(try sessions().map(\.sessionId), [kept])
+            // Ending them ends every session, the one kept before too.
+            XCTAssertEqual(try sessions().map(\.sessionId), keep ? [kept] : [])
         }
     }
 

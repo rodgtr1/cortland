@@ -20,6 +20,14 @@ final class AsyncGitJob {
     let deadlineAt: Int
     var sigtermSentAt: Int? = nil
     var timedOut = false
+    /// In a process group of its own, signalled as a whole (a check command
+    /// and whatever it started).
+    var ownGroup = false
+    /// Output past the limit drops its oldest bytes rather than the newest.
+    var keepTail = false
+    var maxOutputBytes = 0
+    /// Cancelled: killed, and its completion never called.
+    var cancelled = false
     let completion: (ProcessResult) -> Void
 
     init(
@@ -50,23 +58,36 @@ extension DaemonServer {
 
     /// Spawns `executable` asynchronously on the kqueue loop without creating
     /// any threads. `completion` is always invoked on the kqueue loop.
+    /// `directory`: where it runs (cortlandd's own by default). `environment`:
+    /// "KEY=VALUE" entries, cortlandd's own when nil. `ownGroup`: a process
+    /// group of its own, killed as a whole on timeout or cancel, and anything
+    /// left in it once it exits. `mergeOutput`: stderr into stdout, in order.
+    /// `keepTail`: the last `maxOutputBytes` of output rather than the first.
+    /// Returns the job's id, for `cancelProcessAsync`; 0 when it never started.
+    @discardableResult
     func runProcessAsync(
         executable: String,
         arguments: [String],
         isMutatingWorktree: Bool = false,
         timeoutMs: Int = defaultGitTimeoutMs,
+        directory: String? = nil,
+        environment: [String]? = nil,
+        ownGroup: Bool = false,
+        mergeOutput: Bool = false,
+        keepTail: Bool = false,
+        maxOutputBytes: Int = maxGitOutputBytes,
         completion: @escaping (ProcessResult) -> Void
-    ) {
+    ) -> Int {
         var outPipe: [Int32] = [-1, -1]
         var errPipe: [Int32] = [-1, -1]
         guard pipe(&outPipe) == 0 else {
             completion(ProcessResult(terminationStatus: -1, stdout: "", stderr: "pipe() failed: \(describe(errno))"))
-            return
+            return 0
         }
         guard pipe(&errPipe) == 0 else {
             close(outPipe[0]); close(outPipe[1])
             completion(ProcessResult(terminationStatus: -1, stdout: "", stderr: "pipe() failed: \(describe(errno))"))
-            return
+            return 0
         }
 
         setNonBlockingCloseOnExec(outPipe[0])
@@ -77,11 +98,12 @@ extension DaemonServer {
         defer { posix_spawn_file_actions_destroy(&fileActions) }
         posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
         posix_spawn_file_actions_adddup2(&fileActions, outPipe[1], STDOUT_FILENO)
-        posix_spawn_file_actions_adddup2(&fileActions, errPipe[1], STDERR_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, mergeOutput ? outPipe[1] : errPipe[1], STDERR_FILENO)
         posix_spawn_file_actions_addclose(&fileActions, outPipe[0])
         posix_spawn_file_actions_addclose(&fileActions, outPipe[1])
         posix_spawn_file_actions_addclose(&fileActions, errPipe[0])
         posix_spawn_file_actions_addclose(&fileActions, errPipe[1])
+        if let directory, !directory.isEmpty { posix_spawn_file_actions_addchdir_np(&fileActions, directory) }
 
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
@@ -94,7 +116,7 @@ extension DaemonServer {
         sigaddset(&sigDefault, SIGINT)
         posix_spawnattr_setsigdefault(&attr, &sigDefault)
         var spawnFlags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF)
-        if isMutatingWorktree {
+        if isMutatingWorktree || ownGroup {
             posix_spawnattr_setpgroup(&attr, 0)
             spawnFlags |= Int16(POSIX_SPAWN_SETPGROUP)
         }
@@ -114,7 +136,17 @@ extension DaemonServer {
         }
 
         var pid: pid_t = 0
-        let rc = posix_spawn(&pid, executable, &fileActions, &attr, cArgv, environ)
+        var rc: Int32
+        if let environment {
+            let cEnv = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: environment.count + 1)
+            for (idx, entry) in environment.enumerated() { (cEnv + idx).initialize(to: strdup(entry)) }
+            (cEnv + environment.count).initialize(to: nil)
+            rc = posix_spawn(&pid, executable, &fileActions, &attr, cArgv, cEnv)
+            for idx in 0..<environment.count { if let ptr = (cEnv + idx).pointee { free(ptr) } }
+            cEnv.deallocate()
+        } else {
+            rc = posix_spawn(&pid, executable, &fileActions, &attr, cArgv, environ)
+        }
         close(outPipe[1])
         close(errPipe[1])
 
@@ -122,7 +154,7 @@ extension DaemonServer {
             close(outPipe[0])
             close(errPipe[0])
             completion(ProcessResult(terminationStatus: -1, stdout: "", stderr: "posix_spawn failed: \(describe(rc))"))
-            return
+            return 0
         }
 
         let jobId = nextAsyncGitJobId
@@ -136,6 +168,9 @@ extension DaemonServer {
             deadlineAt: now() + max(timeoutMs, 100),
             completion: completion
         )
+        job.ownGroup = ownGroup
+        job.keepTail = keepTail
+        job.maxOutputBytes = maxOutputBytes
         asyncGitJobs[jobId] = job
         watch(outPipe[0], EVFILT_READ)
         watch(errPipe[0], EVFILT_READ)
@@ -143,7 +178,20 @@ extension DaemonServer {
             reapGitJob(job)
             finishGitJobIfReady(job)
         }
+        return jobId
     }
+
+    /// Kills a job started by `runProcessAsync` (its whole group, if it has
+    /// one); its completion is never called.
+    func cancelProcessAsync(_ id: Int) {
+        guard let job = asyncGitJobs[id], !job.cancelled else { return }
+        job.cancelled = true
+        if !job.exited { kill(job.ownGroup ? -job.pid : job.pid, SIGKILL) }
+        finishGitJobIfReady(job)
+    }
+
+    /// Jobs whose completion is still to come.
+    var liveProcessJobs: Int { asyncGitJobs.values.filter { !$0.cancelled }.count }
 
     func runGitAsync(
         arguments: [String],
@@ -181,7 +229,11 @@ extension DaemonServer {
         while true {
             let n = Darwin.read(fd, &readBuffer, readBuffer.count)
             if n > 0 {
-                if isStdout {
+                if job.keepTail {
+                    // The newest output counts: a failing test prints its error last.
+                    job.stdout.append(contentsOf: readBuffer[..<n])
+                    if job.stdout.count > job.maxOutputBytes { job.stdout = Data(job.stdout.suffix(job.maxOutputBytes)) }
+                } else if isStdout {
                     if job.stdout.count < Self.maxGitOutputBytes {
                         let take = min(n, Self.maxGitOutputBytes - job.stdout.count)
                         job.stdout.append(contentsOf: readBuffer[..<take])
@@ -229,13 +281,13 @@ extension DaemonServer {
             if !job.exited {
                 if let termAt = job.sigtermSentAt {
                     if t >= termAt + Self.sigtermGraceMs {
-                        kill(job.pid, SIGKILL)
+                        kill(job.ownGroup ? -job.pid : job.pid, SIGKILL)
                         reapGitJob(job)
                     }
                 } else if t >= job.deadlineAt {
                     job.timedOut = true
                     job.sigtermSentAt = t
-                    kill(job.pid, SIGTERM)
+                    kill(job.ownGroup ? -job.pid : job.pid, SIGTERM)
                 }
             }
             // Once the child has exited, drain after a short grace so a hook
@@ -315,6 +367,8 @@ extension DaemonServer {
         guard reaped == job.pid || (reaped < 0 && errno == ECHILD) else { return }
         job.exited = true
         job.exitedAt = now()
+        // What it left running in its group would hold the pipe open.
+        if job.ownGroup { killpg(job.pid, SIGKILL) }
         if reaped == job.pid && (status & 0x7F) == 0 {
             job.exitCode = (status >> 8) & 0xFF
         } else {
@@ -326,13 +380,15 @@ extension DaemonServer {
 
     private func finishGitJobIfReady(_ job: AsyncGitJob) {
         guard job.exited, job.stdoutFd < 0, job.stderrFd < 0 else { return }
-        guard asyncGitJobs.removeValue(forKey: job.id) != nil else { return }
+        guard asyncGitJobs.removeValue(forKey: job.id) != nil, !job.cancelled else { return }
         let stdout = String(decoding: job.stdout, as: UTF8.self)
         let stderr = job.timedOut
             ? "git timed out"
             : String(decoding: job.stderr, as: UTF8.self)
         let code = job.timedOut ? -1 : job.exitCode
-        job.completion(ProcessResult(terminationStatus: code, stdout: stdout, stderr: stderr))
+        var result = ProcessResult(terminationStatus: code, stdout: stdout, stderr: stderr)
+        result.timedOut = job.timedOut
+        job.completion(result)
     }
 
     // MARK: - Async worktree workflows (single-threaded, non-blocking)

@@ -85,6 +85,7 @@ struct CortlandCtl {
                 var out: [String: Any] = ["pane_id": pane["pane_id"] ?? "", "short_id": pane["short_id"] ?? ""]
                 if args.first == "run" { out["state"] = "running" } else { out["worker"] = pane["worker"] ?? "" }
                 if let name = pane["name"] { out["name"] = name }
+                if pane["headless"] as? Bool == true { out["headless"] = true }
                 printCompactJSON(out)
             } else if args.first == "task", ["new", "status", "accept", "done"].contains(args.dropFirst().first ?? "") {
                 printJSON(response["result"] ?? [:])
@@ -118,9 +119,9 @@ struct CortlandCtl {
                 }
                 printJSON(update)
             } else if args.first == "ask" || args.first == "report" {
-                if (response["result"] as? [String: Any])?["delivered"] as? Bool == false {
-                    warn("warning: the lead's pane isn't taking messages; the \(args[0] == "ask" ? "question" : "report") is only in the task file")
-                }
+                let reply = TaskMessageReply.lines(command: args[0], result: response["result"] as? [String: Any])
+                if let out = reply.out { print(out) }
+                if let err = reply.err { warn(err) }
             } else if args.first == "send" {
                 if (response["result"] as? [String: Any])?["held"] as? Bool == true {
                     print("held: there's unsent typing in that pane; the message is delivered once it's sent or cleared")
@@ -531,6 +532,11 @@ struct CortlandCtl {
                     index += 1
                     continue
                 }
+                if option == "--headless" || option == "--pane" {
+                    request["headless"] = option == "--headless"
+                    index += 1
+                    continue
+                }
                 index += 1
                 guard index < args.count else { throw CLIError("\(option) requires a value") }
                 switch option {
@@ -730,8 +736,10 @@ struct CortlandCtl {
           task new <request | -> [--title t]               start a task with the person's request, verbatim;
                               this pane becomes its lead. Prints the task id and its file.
           task spawn <task> [--role r] [--part text] [--done-when text] [--name n] [--direction d]
-                    [--cwd dir] [--worktree branch] [--brief | --no-brief] -- command...
-                              start the task's next worker; an agent CLI gets Cortland's brief
+                    [--cwd dir] [--worktree branch] [--brief | --no-brief] [--headless | --pane] -- command...
+                              start the task's next worker; an agent CLI gets Cortland's brief.
+                              --headless starts it with no pane (read, send, ask, report and
+                              wait work the same); --pane overrides [tasks] headless_workers
           task status [task] | note <task> <text | -> | accept <worker> [message]
           task close <worker> [--force] | done <task> [--summary text] [--force]
           ask <text | -> | report <text | ->               from a task's worker, to its lead
@@ -745,7 +753,10 @@ struct CortlandCtl {
           worktree prune [--cwd dir]                       drop stale worktree entries
           verify [--pane pane] [--wait]                    run this repository's checks ([verify] commands, or its
                               allowed .cortland/verify.toml) as after an agent's turn;
-                              --wait prints the results as JSON and exits 1 if any failed
+                              --wait prints the results as JSON and exits 1 if any failed.
+                              A run in progress is joined; if the last run passed and no
+                              file or command changed since it began, that result comes
+                              back at once with "reused": true and nothing runs
           events [--follow] [--pane pane] [--type agent_state|command|diff]
                               stream events as JSONL; replays current pane state on connect
           extension validate <folder>                      check an extension folder (need not be installed);

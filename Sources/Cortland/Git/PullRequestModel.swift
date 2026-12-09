@@ -254,9 +254,9 @@ final class PullRequestModel: NSObject {
         let knownRepo = repoRoot == root ? repo : nil
         let client = client
         changed()
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let s = client.fetch(root: root, known: known, knownRepo: knownRepo)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }
                     self.inFlight = false
@@ -335,9 +335,9 @@ final class PullRequestModel: NSObject {
         let targetRoot = root
         setOperation(.prepare, for: targetRoot)
         let (base, branch, client) = (defaultBranch, branch, client)
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let d = client.draftFor(root: targetRoot, base: base, branch: branch)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }
                     self.setOperation(nil, for: targetRoot)
@@ -379,9 +379,9 @@ final class PullRequestModel: NSObject {
         }
         setOperation(.create, for: targetRoot)
         let client = client
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let r = client.createPullRequest(root: targetRoot, base: targetBase, title: t, body: body, draft: draft)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }
                     self.setOperation(nil, for: targetRoot)
@@ -430,9 +430,9 @@ final class PullRequestModel: NSObject {
         let targetRoot = root
         setOperation(.failures, for: targetRoot)
         let client = client
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let prompt = client.fetchFailurePrompt(root: targetRoot, pr: pr)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }
                     self.setOperation(nil, for: targetRoot)
@@ -447,9 +447,9 @@ final class PullRequestModel: NSObject {
         let targetRoot = root
         setOperation(.reviews, for: targetRoot)
         let client = client
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let r = client.fetchReviewPrompt(root: targetRoot, pr: pr)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }
                     self.setOperation(nil, for: targetRoot)

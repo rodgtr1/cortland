@@ -82,4 +82,8 @@ nonisolated extension Notification.Name {
     /// A task's state changed: a worker's status, a new worker, a task done.
     /// Pane headers and the Agents panel redraw from it.
     static let workerDeskChanged = Notification.Name("WorkerDeskChanged")
+
+    /// cortlandd's list of workers with no pane changed, or the agent view
+    /// opened or closed. The Agents panel redraws from it.
+    static let headlessWorkersChanged = Notification.Name("HeadlessWorkersChanged")
 }

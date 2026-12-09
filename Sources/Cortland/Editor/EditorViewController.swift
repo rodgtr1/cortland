@@ -749,7 +749,7 @@ class EditorViewController: NSViewController {
         let original = textView.string
         let searchPath = _formatterSearchPath
         isFormatting = true
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let path = searchPath ?? DocumentFormatter.shellSearchPath
             let outcome = DocumentFormatter.format(original, fileURL: url, searchPath: path)
             var configMissing = false
@@ -845,7 +845,7 @@ class EditorViewController: NSViewController {
         let quoted = EditorSelectionPrompt.lines(in: text, range: lines)
         let isDirty = isModified
         let directory = url.deletingLastPathComponent().path
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let root = GitService().repositoryRoot(from: directory)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.currentURL == url, self.canSendSelectionToAgent else { return }

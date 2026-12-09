@@ -22,6 +22,8 @@ class PaneSplitController: NSViewController {
     private var panes: [PaneModel] = []
     private var activePaneIndex: Int = 0
     private let config: Config
+    /// The agent view's tab: one worker shown, nothing beside it.
+    var takesNoSplits = false
 
     // Track which container view wraps each pane
     private var paneContainers: [PaneModel: NSView] = [:]
@@ -268,7 +270,7 @@ class PaneSplitController: NSViewController {
         focus: Bool = true,
         pane prebuiltPane: PaneModel? = nil
     ) -> PaneModel? {
-        guard panes.count < Limits.maxPanesPerTab else { return nil }
+        guard !takesNoSplits, panes.count < Limits.maxPanesPerTab else { return nil }
         let targetIndex: Int
         if let targetPaneID {
             guard let index = panes.firstIndex(where: { $0.id == targetPaneID }) else { return nil }

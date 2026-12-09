@@ -761,8 +761,9 @@ extension DaemonServer {
         let workerRef = taskOfWorker(paneId: paneId)
         let worker = workerRef.flatMap { tasks[$0.id]?.workers[$0.index] }
         let target = worker?.id ?? (session.name.isEmpty ? paneId : session.name)
-        let raw = String(decoding: session.replay.replay(), as: UTF8.self)
-        let recent = TerminalTranscript.transcript(raw, limit: 40)
+        // The recent read, as the window's exit report: a short command's output
+        // sits at the top of the screen, and an agent's last frame on the alternate one.
+        let recent = recentRead(of: session, since: nil, lineLimit: 40).text
         let codeOrNil: Int? = exitCode < 0 ? nil : exitCode
         let report = AgentMail.exitReport(exitCode: codeOrNil, screen: recent, readTarget: target)
 
@@ -1012,6 +1013,10 @@ extension DaemonServer {
             }
             if let cwdVal = req["cwd"] { splitReq["cwd"] = cwdVal }
             if let wtVal = req["worktree"] { splitReq["worktree"] = wtVal }
+            // No pane: as asked (--headless, --pane), else [tasks] headless_workers.
+            if req["headless"]?.boolValue ?? headlessWorkers {
+                splitReq["headless"] = .bool(true)
+            }
 
             task.nextWorker += 1
             task.workers.append(worker)
@@ -1055,6 +1060,7 @@ extension DaemonServer {
             }
             logToTask(id, from: label, to: "lead", kind: kind, text: text)
             workerEvent(child: caller, type: kind)
+            if !asking { checksWorkerReported(pane: caller) }
             var result: [String: JSONValue] = [
                 "task": .string(id),
                 "delivered": .bool(delivered),
@@ -1194,7 +1200,10 @@ extension DaemonServer {
             for w in task.workers {
                 guard let wp = w.paneID?.uuidString.lowercased() else { continue }
                 let s = findSession(paneId: wp)
-                if windowClient != nil, (s == nil || s?.client != nil) {
+                // A headless worker has no pane to close, even when the agent view shows it.
+                if let s, s.paneless {
+                    destroy(s)
+                } else if windowClient != nil, (s == nil || s?.client != nil) {
                     pushStateEvent([
                         "kind": .string("close_pane"),
                         "paneId": .string(wp),
@@ -1459,11 +1468,15 @@ extension DaemonServer {
             parent = callerPane
         }
 
+        // `headless`: no pane even with a window attached. The worker runs here,
+        // and the window lists it rather than opening it in a tab.
+        let headless = req["headless"]?.boolValue ?? false
+
         // With a window attached AND the source pane attached to it, forward the
         // visual split to the window so AppKit builds the split layout. Intercept
         // the response to bind worker + parentOf in cortlandd (and roll back on error
         // or window disconnect!).
-        if windowClient != nil, source.client != nil {
+        if !headless, windowClient != nil, source.client != nil {
             var fwd = req
             fwd["action"] = .string("pane_split")
             fwd["pane_id"] = .string(paneId)
@@ -1533,7 +1546,8 @@ extension DaemonServer {
                 cwd: finalCwd,
                 command: argv,
                 name: name,
-                worktreeBranch: branch
+                worktreeBranch: branch,
+                headless: headless
             )
             switch spawnResult {
             case .failure(let err):
@@ -1555,7 +1569,9 @@ extension DaemonServer {
                     self.pushTaskChange(changed: nil)
                 }
                 let allIds = self.orderedSessions().filter { $0.exit == nil }.map(\.paneId)
-                self.replyControl(c, ipcOk(["pane": .object(self.sessionPaneInfo(created, allIds: allIds))]))
+                var info = self.sessionPaneInfo(created, allIds: allIds)
+                if headless { info["headless"] = .bool(true) }
+                self.replyControl(c, ipcOk(["pane": .object(info)]))
             }
         }
 
@@ -1588,7 +1604,8 @@ extension DaemonServer {
         cwd: String,
         command: [String]?,
         name: String,
-        worktreeBranch: String?
+        worktreeBranch: String?,
+        headless: Bool = false
     ) -> Result<Session, DaemonError> {
         let baseEnv: [String]
         if !windowEnv.isEmpty {
@@ -1632,6 +1649,8 @@ extension DaemonServer {
         if let worktreeBranch, !worktreeBranch.isEmpty {
             meta["worktreeBranch"] = .string(worktreeBranch)
         }
+        // Windows list it (session_opened, the attach snapshot) instead of reopening it in a tab.
+        if headless { meta["headless"] = .bool(true) }
 
         let spawnReq = SpawnRequest(
             sessionId: paneId,
@@ -1655,6 +1674,8 @@ extension DaemonServer {
 
         let sessionId = sessions[paneId] == nil ? paneId : UUID().uuidString.lowercased()
         let session = registerSpawnedSession(id: sessionId, child: child, request: spawnReq)
+        // No window has a pane for it: its checks run here.
+        session.paneless = true
         pushStateEvent([
             "kind": .string("session_opened"),
             "sessionId": .string(session.id),

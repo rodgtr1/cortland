@@ -45,6 +45,9 @@ let package = Package(
     targets: [
         .target(
             name: "CortlandCore",
+            // GhostText reads SwiftTerm's cells, for the window's pane reads and cortlandd's.
+            // Verify reads verify.toml, for the window's checks and cortlandd's.
+            dependencies: ["SwiftTerm", "TOMLKit"],
             path: "Sources/CortlandCore",
             swiftSettings: [
                 .unsafeFlags(["-swift-version", "6"])
@@ -182,6 +185,8 @@ let package = Package(
                 "CortlandDaemonProtocol",
                 "CortlandIPCCore",
                 "CortlandTelemetryCore",
+                // Draws the screen of a pane no window shows, for pane_read and wait_output.
+                "SwiftTerm",
                 "TOMLKit",
             ],
             path: "Sources/cortlandd",

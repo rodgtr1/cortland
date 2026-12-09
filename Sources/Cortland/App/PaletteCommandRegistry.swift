@@ -197,7 +197,7 @@ final class PaletteCommandRegistry {
 
         if DaemonPty.launcher != nil {
             actions.append(
-                PaletteAction(title: "Stop All Sessions", subtitle: "End every agent and command in cortlandd", symbolName: "stop.circle") { [weak self] in
+                PaletteAction(title: "End All Sessions", subtitle: "End every agent and command in cortlandd", symbolName: "stop.circle") { [weak self] in
                     self?.host?.stopAllSessions()
                 }
             )

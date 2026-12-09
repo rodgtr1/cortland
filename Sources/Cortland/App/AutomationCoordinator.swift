@@ -27,10 +27,14 @@ protocol AutomationHost: DiffApprovalHost {
     /// `verify_run`: runs the checks for the pane's repository; `done` gets
     /// the run's start, its results (`wait`), or why it can't run.
     func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void)
+    /// A headless worker was kept as a tab: its checks, as cortlandd knew
+    /// them (`checks_released`), are this window's now.
+    func automationChecksReleased(paneID: UUID, checks: [String: JSONValue])
 }
 
 extension AutomationHost {
     func automationClosePane(_ pane: PaneModel) {}
+    func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {}
 
     func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void) {
         done(.failed("Checks aren't available in this window"))
@@ -88,6 +92,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// `cortland-telemetry` hook helper. Written on the main thread (the IPC
     /// delegate hops there); read by the agents-panel dashboard (P3).
     private(set) var paneTelemetry: [UUID: TranscriptUsage] = [:]
+
+    /// Workers cortlandd runs with no pane, from its attach snapshot and
+    /// state events. The Agents inbox lists them.
+    private(set) var headless = HeadlessWorkers()
 
     /// The CLI each pane's telemetry hook says it is (claude/codex/agy).
     /// More reliable than the foreground program name (agy may run under
@@ -311,7 +319,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// can report telemetry mid-churn before it's attached to a tab.
     private func pruneStaleTelemetry(keeping keepID: UUID) {
         guard let host else { return }
-        var live = Set(host.automationTabs.flatMap { $0.panes.map(\.id) })
+        var live = Set(host.automationTabs.flatMap { $0.panes.map(\.id) }).union(headless.paneIDs)
         live.insert(keepID)
         paneTelemetry = paneTelemetry.filter { live.contains($0.key) }
         paneReportedAgent = paneReportedAgent.filter { live.contains($0.key) }
@@ -761,6 +769,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     func detachDaemonControlClient() {
         let mirroredIds = daemonTaskIDs
+        if !headless.all.isEmpty {
+            headless = HeadlessWorkers()
+            headlessWorkersChanged()
+        }
         daemonControlClient?.detach()
         daemonControlClient = nil
         daemonTaskIDs.removeAll()
@@ -869,12 +881,25 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         ])
     }
 
+    /// cortlandd runs headless sessions' checks, the agent view's included.
+    var daemonRunsHeadlessChecks: Bool {
+        daemonControlClient?.isAttached == true && daemonControlClient?.runsHeadlessChecks == true
+    }
+
+    /// An answer about a fetched verify.toml was saved: cortlandd may have
+    /// checks waiting for it. It reads the trust file itself.
+    func notifyDaemonVerifyAnswered() {
+        guard let client = daemonControlClient, client.isAttached else { return }
+        client.sendWindowUpdate(["kind": .string("verify_answered")])
+    }
+
     func notifyDaemonConfigReload() {
         guard let client = daemonControlClient, client.isAttached else { return }
         client.sendWindowUpdate(["kind": .string("config_reload")])
     }
 
-    private func hydrateFromDaemonSnapshot(_ snapshot: [String: JSONValue]) {
+    /// Internal for unit tests.
+    func hydrateFromDaemonSnapshot(_ snapshot: [String: JSONValue]) {
         if let approvals = snapshot["approvals"]?.arrayValue {
             hydrateDaemonApprovals(approvals)
         }
@@ -900,6 +925,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             }
         }
         if let sessions = snapshot["sessions"]?.objectValue {
+            headless.load(sessions: sessions, here: panesHere)
+            headlessWorkersChanged()
             for (_, val) in sessions {
                 guard let entry = val.objectValue,
                       let paneStr = entry["paneId"]?.stringValue,
@@ -934,6 +961,24 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         }
     }
 
+    /// The panes in this window's tabs (the agent view's isn't one).
+    private var panesHere: Set<UUID> {
+        Set(host?.automationTabs.flatMap { $0.panes.map(\.id) } ?? [])
+    }
+
+    /// A headless worker was kept in a tab: it has a pane now.
+    func headlessWorkerKept(_ paneID: UUID) {
+        headless.remove(paneID: paneID)
+        headlessWorkersChanged()
+        syncWindowStateToDaemon()
+    }
+
+    /// The inbox redraws its rows, and leads' headers their counts.
+    private func headlessWorkersChanged() {
+        NotificationCenter.default.post(name: .headlessWorkersChanged, object: nil)
+        refreshTaskViews()
+    }
+
     private func hydrateDaemonApprovals(_ items: [JSONValue]) {
         let entries: [PendingApproval] = items.compactMap { val in
             guard let obj = val.objectValue,
@@ -961,8 +1006,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         ApprovalQueue.shared.syncFromDaemon(entries)
     }
 
-    private func handleDaemonStateEvent(_ event: [String: JSONValue]) {
+    /// Internal for unit tests.
+    func handleDaemonStateEvent(_ event: [String: JSONValue]) {
         guard let kind = event["kind"]?.stringValue else { return }
+        if headless.apply(event, here: panesHere) { headlessWorkersChanged() }
         switch kind {
         case "agent_state":
             // OSC 666 sequences in PTY output are already parsed locally
@@ -1006,6 +1053,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             let tab = automationPane(id: paneID)?.tab
             tab.map(updateTabTelemetry)
             NotificationCenter.default.post(name: .paneTelemetryChanged, object: tab)
+
+        case "checks_released":
+            guard let paneID = event["paneId"]?.stringValue.flatMap(UUID.init(uuidString:)),
+                  let checks = event["checks"]?.objectValue else { return }
+            host?.automationChecksReleased(paneID: paneID, checks: checks)
 
         case "approvals":
             if let approvals = event["approvals"]?.arrayValue {
@@ -1163,6 +1215,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             result.status = state.status.rawValue
             result.passed = state.passed
             result.failed = state.failed
+            if state.reused { result.reused = true }
             result.checks = state.checks.map {
                 IPCVerifyCheck(
                     name: $0.name,

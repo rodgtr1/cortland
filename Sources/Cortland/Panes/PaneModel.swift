@@ -139,7 +139,9 @@ class PaneModel: Identifiable, Hashable {
         config: Config,
         initialDirectory: String? = nil,
         command: [String]? = nil,
-        session: SavedSession? = nil
+        session: SavedSession? = nil,
+        keepHeadless: Bool = false,
+        takeOver: Bool = false
     ) {
         let terminalVC = TerminalViewController(
             config: config,
@@ -147,7 +149,9 @@ class PaneModel: Identifiable, Hashable {
             paneID: id,
             command: command,
             session: session,
-            name: name
+            name: name,
+            keepHeadless: keepHeadless,
+            takeOver: takeOver
         )
         terminalVC.delegate = self
         self.terminalViewController = terminalVC
@@ -299,6 +303,15 @@ class PaneModel: Identifiable, Hashable {
     func shutdown() {
         terminalViewController?.terminateProcess()
         NotificationCenter.default.post(name: .paneDidClose, object: self)
+    }
+
+    /// End-of-life teardown that leaves the pane's cortlandd session running:
+    /// the agent view's, whose worker goes on headless. No `paneDidClose`, as
+    /// the worker is still open. Its id is free again at once, for the tab
+    /// that keeps the worker.
+    func detach() {
+        terminalViewController?.detachProcess()
+        Self.livePanes.remove(self)
     }
 
     func focus() {

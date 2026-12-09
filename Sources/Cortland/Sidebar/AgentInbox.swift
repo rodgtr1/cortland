@@ -113,6 +113,39 @@ nonisolated enum AgentInbox {
     /// most urgent row.
     private struct SortGroup { let root: Int; var members: [Int]; var best: Int }
 
+    /// A finished headless worker's bucket once its checks count: it needs
+    /// the person when they failed or can't run (failed), or wait for an
+    /// answer about a fetched verify.toml (approval). Not while it's working
+    /// or asking, and a failure not while its checkout `beingFixed`.
+    static func withChecks(_ b: Bucket, checks: HeadlessChecksState?, beingFixed: Set<String>) -> Bucket {
+        guard b == .done || b == .quiet, let checks else { return b }
+        switch checks.state {
+        case "approval": return .approval
+        case "error": return .failed
+        case "failed": return beingFixed.contains(checks.root) ? b : .failed
+        default: return b
+        }
+    }
+
+    /// Checkouts whose failing checks a worker was sent, or that are being
+    /// checked again: the others there don't need anyone yet.
+    static func checkoutsBeingFixed(_ workers: [HeadlessWorker]) -> Set<String> {
+        Set(workers.compactMap { w in
+            guard let checks = w.checks, checks.state == "fixing" || checks.state == "running" else { return nil }
+            return checks.root
+        })
+    }
+
+    /// How many headless workers need the person for their checks.
+    static func headlessNeedsYou(_ workers: [HeadlessWorker]) -> Int {
+        let fixing = checkoutsBeingFixed(workers)
+        return workers.filter { w in
+            let b = withChecks(bucket(state: w.state, approvalWaiting: false, commandFailed: false),
+                               checks: w.checks, beingFixed: fixing)
+            return b == .failed || b == .approval
+        }.count
+    }
+
     /// How many panes need the person: asking, or a command failed. A pane
     /// held by an edit waiting for review counts through that edit instead.
     @MainActor static func needsYou(panes: [PaneModel], held: Set<UUID>) -> Int {

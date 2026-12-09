@@ -12,6 +12,9 @@ final class DaemonControlClient {
     private(set) var ownsTasks = false
     private(set) var lastError: String?
     private(set) var snapshot: [String: JSONValue] = [:]
+    /// cortlandd runs headless sessions' checks (its ack's `headless_checks`),
+    /// even for one the agent view shows.
+    private(set) var runsHeadlessChecks = false
 
     var onStateEvent: (([String: JSONValue]) -> Void)?
     var onForwardRequest: ((ForwardRequestMessage) -> Void)?
@@ -63,6 +66,7 @@ final class DaemonControlClient {
             ownsControlSocket = true
             ownsTasks = attached.ownsTasks
             snapshot = attached.snapshot
+            runsHeadlessChecks = attached.capabilities.contains("headless_checks")
             let conn = attached.connection
             connection = conn
             conn.startAsyncIO(
@@ -133,6 +137,7 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
         let connection: DaemonControlConnection
         let snapshot: [String: JSONValue]
         let ownsTasks: Bool
+        let capabilities: [String]
     }
 
     private let readQueue = DispatchQueue(label: "app.cortland.daemon.control.read", qos: .userInitiated)
@@ -206,7 +211,9 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
             approvalModeFilePath: approvalModeFilePath,
             shimDirectoryPath: shimDirectoryPath,
             initialTasks: initialTasks,
-            initialParentOf: initialParentOf
+            initialParentOf: initialParentOf,
+            // Leaves a headless session's checks to cortlandd, even while showing it.
+            headlessChecks: true
         )
         guard writeMessage(.windowAttach(attachReq), to: fd, deadline: deadline) else {
             return fail("failed to send WindowAttach")
@@ -231,7 +238,8 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
         let snap = ack.snapshot ?? [:]
         let daemonOwnsTasks = ack.ownsTasks == true || (snap["tasks"] != nil && snap["parentOf"] != nil)
         let conn = DaemonControlConnection(fd: fd, decoder: decoder)
-        return .success(Attached(connection: conn, snapshot: snap, ownsTasks: daemonOwnsTasks))
+        return .success(Attached(connection: conn, snapshot: snap, ownsTasks: daemonOwnsTasks,
+                                 capabilities: ack.capabilities ?? []))
     }
 
     func startAsyncIO(

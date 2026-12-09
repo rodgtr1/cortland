@@ -74,6 +74,12 @@ final class Session {
     var size: TerminalSize
     var meta: [String: JSONValue]
     var replay: ReplayRing
+    /// Every byte of output the session has written, for `pane_read` cursors.
+    var totalOutputBytes = 0
+    /// Its first pid: a cursor from another session never resolves here.
+    let generation: Int
+    /// Drawn on the first read of a pane no window shows; until a client attaches.
+    var screen: ScreenReader?
     var inputQueue = ByteQueue()
     weak var client: Client?
     /// Set when the child exits with no client attached.
@@ -102,6 +108,15 @@ final class Session {
     var recentInputHoldUntil: Int = 0
     var mailHeldNoticeShown = false
 
+    /// Started by cortlandd with no pane, and no window has opened it in a
+    /// tab since (meta.headless says so only when it was asked for):
+    /// cortlandd runs its checks (`ownsChecks`).
+    var paneless = false
+
+    /// The end of a paneless session's output while no hook has reported,
+    /// read for a question it asks first (`noticePromptBeforeHooks`).
+    var promptTail = Data()
+
     var hasForegroundProgram: Bool {
         guard master >= 0, pid > 0 else { return false }
         let group = tcgetpgrp(master)
@@ -118,7 +133,10 @@ final class Session {
     }
 
     var runsAgent: Bool {
-        agentState != .idle && acceptsProgramMessages
+        // Ready with no hook to say so is a question on screen (a heuristic,
+        // or Claude's trust prompt before its hooks start): typing mail in
+        // would answer it, so it waits.
+        agentState != .idle && (hookAuthoritative || agentState != .ready) && acceptsProgramMessages
     }
 
     var hasUnsentInput: Bool {
@@ -196,6 +214,7 @@ final class Session {
         self.order = order
         spawnCwd = request.cwd
         pid = child.pid
+        generation = Int(child.pid)
         master = child.master
         size = TerminalSize(cols: request.cols, rows: request.rows,
                             pixelWidth: request.pixelWidth, pixelHeight: request.pixelHeight)
@@ -249,10 +268,13 @@ final class DaemonServer {
     var tabTitles: [String: String] = [:]
     var lastAgentEventByPane: [String: [String: JSONValue]] = [:]
     var statusWaiters: [StatusWaiter] = []
+    var outputWaiters: [OutputWaiter] = []
     var pendingPaneRuns: [PendingPaneRun] = []
     var pendingForwards: [Int: PendingForward] = [:]
     var nextForwardReqId = 1
     var approvalConfig = ApprovalConfig()
+    /// `[tasks] headless_workers`: task workers start with no pane unless asked for one.
+    var headlessWorkers = false
     var sessionAutoApprove = false
     var sessionApprovals: [String: SessionApprovals] = [:]
     var parkedApprovals: [ParkedApproval] = []
@@ -281,6 +303,21 @@ final class DaemonServer {
     var windowTermProgramVersion: String?
     var windowApprovalModeFilePath: String?
     var windowShimDirectoryPath: String?
+
+    // Checks for sessions with no pane (DaemonChecks.swift).
+    var headlessChecksModel: HeadlessChecks?
+    /// Each pane's checks as windows were last told, by pane.
+    var checksShown: [String: HeadlessChecks.PaneStatus] = [:]
+    /// Turns under way in sessions cortlandd checks, by pane.
+    var turnWatches: [String: TurnWatch] = [:]
+    var nextTurnWatch = 1
+    /// Work the checks put off until what's running now is done.
+    var checksLater: [() -> Void] = []
+    /// config.toml's [verify] table.
+    var verifyConfig: VerifyConfig?
+    /// The attached window leaves headless sessions' checks to cortlandd, even
+    /// one it shows (WindowAttach `headlessChecks`).
+    var windowHeadlessChecks = false
 
     /// Children whose NOTE_EXIT arrived before waitpid could reap them.
     private var unreaped: Set<pid_t> = []
@@ -442,10 +479,12 @@ final class DaemonServer {
         handleControlTimers()
         handleTaskTimers()
         handleGitTimers()
+        runChecksLater()
 
         // Idle exit rule: control-socket connections do NOT keep cortlandd alive,
-        // while sessions, PTY/WindowAttach clients, dying children, and parked approvals DO.
-        guard sessions.isEmpty, clients.isEmpty, dying.isEmpty, parkedApprovals.isEmpty else {
+        // while sessions, PTY/WindowAttach clients, dying children, parked
+        // approvals and checks under way DO.
+        guard sessions.isEmpty, clients.isEmpty, dying.isEmpty, parkedApprovals.isEmpty, checksIdle else {
             idleSince = nil
             return
         }
@@ -470,11 +509,13 @@ final class DaemonServer {
         if let controlWait = nextControlTimeout() { waits.append(controlWait) }
         if let taskWait = nextTaskTimeout() { waits.append(taskWait) }
         if let gitWait = nextGitTimeout() { waits.append(gitWait) }
+        if !checksLater.isEmpty { waits.append(0) }
         if let idleSince, config.idleTimeout > 0 { waits.append(idleSince + config.idleTimeout - now()) }
         return waits.min().map { max($0, 0) }
     }
 
     private func shutDown() {
+        headlessChecksModel?.stopAll("cortlandd shutting down")
         flushDirtyTasks()
         stopControlSocket()
         cancelAllGitJobs()
@@ -727,6 +768,9 @@ final class DaemonServer {
         session.client = client
         client.sessionId = id
         if request.keepHeadless != true { session.meta["headless"] = nil }
+        checksSessionAttached(session, keepHeadless: request.keepHeadless == true)
+        // The window shows it now, and answers reads of it.
+        session.screen = nil
 
         let replay = request.replay == false ? Data() : session.replay.replay()
         send(.attached(AttachedReply(ok: true, sessionId: id, pid: Int(session.pid), exited: session.exit != nil,
@@ -814,6 +858,8 @@ final class DaemonServer {
         }
         guard !output.isEmpty else { return false }
         session.replay.append(output)
+        screenAndWaitersSaw(output, from: session)
+        noticePromptBeforeHooks(output, from: session)
         let text = String(decoding: output, as: UTF8.self)
         for event in session.oscParser.consumeEvents(from: text) {
             switch event {
@@ -821,6 +867,7 @@ final class DaemonServer {
                 applyHookStatusToken(token, to: session, fromOutput: true)
             case .commandMark(let mark) where mark.kind == "D":
                 session.gated = false
+                session.promptTail = Data()
                 session.staleHelper = false
                 clearDraft(for: session)
                 transitionAgentState(session, to: .idle, hookAuthoritative: false)
@@ -872,6 +919,7 @@ final class DaemonServer {
     private func resize(_ session: Session, to size: TerminalSize) {
         guard session.master >= 0 else { return }
         session.size = size
+        session.screen?.resize(size)
         var ws = PtySpawn.winsize(size)
         _ = ioctl(session.master, TIOCSWINSZ, &ws)
     }
@@ -898,6 +946,8 @@ final class DaemonServer {
         // background job still has the PTY open and keeps writing.
         var reads = 0
         while reads < 8, readOutput(session) { reads += 1 }
+        // Nobody is left to fix anything.
+        dropChecks(session, ended: true)
         session.pid = 0
         closeMaster(session)
         clearDraft(for: session)
@@ -908,6 +958,7 @@ final class DaemonServer {
             transitionAgentState(session, to: .idle, hookAuthoritative: false, emitWorkerEvent: false)
         }
         onWorkerSessionExited(session, exitCode: Int(code))
+        resolveOutputWaitersOnClose(sessionId: session.id)
         pushStateEvent([
             "kind": .string("session_exited"),
             "sessionId": .string(session.id),
@@ -955,7 +1006,10 @@ final class DaemonServer {
         }
         closeMaster(session)
         if wasPresent {
+            dropChecks(session, ended: true)
+            checksShown[session.paneId] = nil
             resolveStatusWaiters(sessionId: session.id, newState: nil, closed: true)
+            resolveOutputWaitersOnClose(sessionId: session.id)
             if !paneStillOpen {
                 onWorkerSessionClosed(paneId: session.paneId)
             }

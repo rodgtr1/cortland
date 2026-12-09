@@ -445,7 +445,8 @@ extension AutomationCoordinator {
                         tag = PaneTaskTag(title: worker.id, role: worker.role, status: badge.status, tone: badge.tone)
                     } else if task.leadPane == pane.id, !task.done {
                         let waiting = task.workers.filter { $0.status == "waiting on lead" || $0.status == "reported" }.count
-                        let open = task.workers.filter { $0.paneID.map { self.pane($0) != nil } ?? false }.count
+                        // Its workers with a pane, and those with none (headless).
+                        let open = task.workers.filter { $0.paneID.map(isOpenWorker) ?? false }.count
                         tag = PaneTaskTag(
                             title: task.id,
                             role: task.title.isEmpty ? "lead" : "lead · \(task.title)",
@@ -462,13 +463,18 @@ extension AutomationCoordinator {
             if summary == nil {
                 let paneIDs = Set(tab.panes.map(\.id))
                 summary = desk.tasks.values
-                    .filter { paneIDs.contains($0.leadPane) && $0.workers.contains { $0.paneID.map { self.pane($0) != nil } ?? false } }
+                    .filter { paneIDs.contains($0.leadPane) && $0.workers.contains { $0.paneID.map(isOpenWorker) ?? false } }
                     .max { $0.created < $1.created }
                     .map(taskSummary)
             }
             tab.task = summary
         }
         NotificationCenter.default.post(name: .workerDeskChanged, object: nil)
+    }
+
+    /// A worker's pane is open here, or cortlandd runs it with none.
+    private func isOpenWorker(_ paneID: UUID) -> Bool {
+        pane(paneID) != nil || headless[paneID] != nil
     }
 
     /// `task` and its workers for the Agents panel.
@@ -585,6 +591,8 @@ extension AutomationCoordinator {
             guard var task = desk.tasks[taskID] else { return fail("No task \(taskID)") }
             if task.done { return fail("Task \(task.id) is done") }
             guard caller == task.leadPane else { return fail("Only the task's lead can start its workers") }
+            // Without cortlandd every worker needs a pane to run in.
+            if command.headless { return fail("A worker with no pane needs cortlandd") }
             guard var argv = command.command else { return invalid() }
             let part = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let doneWhen = (command.doneWhen ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

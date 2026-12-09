@@ -36,10 +36,8 @@ final class DaemonPty: PtyBackend {
 
     /// What quitting does with the sessions.
     struct QuitPlan {
-        /// Busy ones run on. Otherwise all end.
+        /// Busy ones run on. Otherwise every session in cortlandd ends.
         var keepRunning = false
-        /// Panes' sessions whose connection was lost.
-        var lost: Set<String> = []
     }
 
     /// Asked on quitting.
@@ -59,6 +57,12 @@ final class DaemonPty: PtyBackend {
     var onReplayDone: () -> Void = {}
     /// The session to attach to is gone, or another client has it.
     var onUnavailable: (String) -> Void = { _ in }
+    /// Attaching leaves a headless worker headless (the Agents inbox's agent
+    /// view), where an attach otherwise makes it a pane's.
+    var keepHeadless = false
+    /// Attaching takes the session from the client that has it, rather than
+    /// leaving it alone: the agent view's, as its worker is kept in a tab.
+    var takesOver = false
 
     private let launcher: DaemonLauncher
     private let onOutput: (ArraySlice<UInt8>) -> Void
@@ -129,7 +133,15 @@ final class DaemonPty: PtyBackend {
         guard state == .idle else { return }
         _ = Self.closeSessionsOnQuit
         state = .connecting
-        connection.open(launcher, .attach(session)) { [weak self] in self?.handle($0) }
+        connection.open(launcher, .attach(session, keepHeadless: keepHeadless, takeOver: takesOver)) { [weak self] in
+            self?.handle($0)
+        }
+    }
+
+    /// Lets go of the session and leaves it running. Nothing follows.
+    func detach() {
+        state = .ended
+        connection.detach()
     }
 
     func send(_ data: ArraySlice<UInt8>) {
@@ -207,23 +219,22 @@ final class DaemonPty: PtyBackend {
 
     private static func closeSessions(_ plan: QuitPlan, timeout: TimeInterval) {
         let deadline = Date() + timeout
-        // Two answers to wait for, so at most half the time.
+        // One answer to wait for, in at most half the time.
         func ask(_ message: DaemonMessage) -> DaemonMessage? {
             launcher.flatMap { try? DaemonConnection.ask(message, at: $0.socketPath, timeout: timeout / 4) }
         }
-        var sessions: [SessionInfo] = []
-        if plan.keepRunning ? DaemonConnection.anyOpen : !plan.lost.isEmpty, case .sessionList(let list)? = ask(.list) {
-            sessions = list.sessions
-        }
         if plan.keepRunning {
+            var sessions: [SessionInfo] = []
+            if DaemonConnection.anyOpen, case .sessionList(let list)? = ask(.list) { sessions = list.sessions }
             // Only what is known to be a shell at its prompt ends.
             let idle = sessions.filter { $0.busy == false && !$0.exited }
             DaemonConnection.closeAll(ending: Set(idle.map(\.sessionId)), timeout: max(0, deadline.timeIntervalSinceNow))
         } else {
-            DaemonConnection.closeAll(ending: nil, timeout: max(0, deadline.timeIntervalSinceNow))
-            for session in sessions where plan.lost.contains(session.sessionId) && !session.attached && Date() < deadline {
-                _ = ask(.kill(sessionId: session.sessionId))
-            }
+            // Every session in cortlandd ends, as with End All Sessions: headless
+            // workers, lost ones and those no pane shows too. Half the time is
+            // kept for KillAll's answer.
+            DaemonConnection.closeAll(ending: nil, timeout: max(0, deadline.timeIntervalSinceNow - timeout / 2))
+            _ = ask(.killAll)
         }
     }
 }
@@ -240,7 +251,7 @@ private extension TerminalSize {
 nonisolated final class DaemonConnection: @unchecked Sendable {
     enum Request: Sendable {
         case spawn(SpawnRequest)
-        case attach(String)
+        case attach(String, keepHeadless: Bool = false, takeOver: Bool = false)
     }
 
     enum Event: Sendable {
@@ -325,7 +336,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     func open(_ launcher: DaemonLauncher, _ request: Request, onEvent: @escaping @MainActor @Sendable (Event) -> Void) {
         lock.withLock {
             self.onEvent = onEvent
-            if case .attach(let id) = request { sessionID = id }
+            if case .attach(let id, _, _) = request { sessionID = id }
         }
         Self.register(self)
         readQueue.async { self.connect(launcher, request) }
@@ -363,13 +374,13 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                     sessionID = id
                 }
                 started = .spawned(id)
-            case .attach(let id):
+            case .attach(let id, let keepHeadless, let takeOver):
                 try write(.list, to: fd)
                 guard case .sessionList(let list) = try receive(fd) else { throw Failure("unexpected answer to List") }
                 guard let session = list.sessions.first(where: { $0.sessionId == id }) else {
                     throw Unavailable(reason: "session \(id) is gone")
                 }
-                guard !session.attached else { throw Unavailable(reason: "session \(id) is open elsewhere") }
+                guard !session.attached || takeOver else { throw Unavailable(reason: "session \(id) is open elsewhere") }
                 if let ending = lock.withLock({ ending }) {
                     if ending == .killed {
                         try write(.kill(sessionId: id), to: fd)
@@ -378,7 +389,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                     throw Failure("the pane was closed")
                 }
                 // No size: the pane may not have one yet, and the session keeps its own.
-                try write(.attach(AttachRequest(sessionId: id, cols: nil, rows: nil, pixelWidth: nil, pixelHeight: nil)), to: fd)
+                try write(.attach(AttachRequest(sessionId: id, cols: nil, rows: nil, pixelWidth: nil, pixelHeight: nil,
+                                                keepHeadless: keepHeadless ? true : nil)), to: fd)
                 didSendRequest(on: fd)
                 guard case .attached(let reply) = try receive(fd) else { throw Failure("unexpected answer to Attach") }
                 guard reply.ok else { throw Unavailable(reason: reply.error ?? "Attach refused") }

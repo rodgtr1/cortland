@@ -354,8 +354,8 @@ final class SessionsPanel: FilterableListPanel {
         // MainActor isolation, so this closure is @MainActor and executing it on
         // a global queue trips the runtime's isolation assertion (SIGTRAP). The
         // hop off-main happens through the @Sendable `async` overload instead.
-        let work = DispatchWorkItem {
-            DispatchQueue.global(qos: .userInitiated).async {
+        let work = DispatchWorkItem { [weak self] in
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let ordered = SessionQuery.run(records, agent: agent)
                 let results = SessionDeepSearch.search(query, in: ordered, index: index, limit: matchLimit)
                 DispatchQueue.main.async { [weak self] in

@@ -8,7 +8,8 @@ import TOMLKit
 // where failures can go back to the agent.
 //
 // Where the commands come from:
-//   - config.toml `[verify]`: commands, timeout_seconds, auto_send,
+//   - config.toml `[verify]`: commands, timeout_seconds, auto_send (panes),
+//     headless_auto_send (headless workers, whose checks cortlandd runs),
 //     max_auto_rounds. These are the person's own and run without asking.
 //   - `.cortland/verify.toml` in the repository, with the same keys at the
 //     top level or under `[verify]`. Its `commands` replace the global list
@@ -30,7 +31,7 @@ import TOMLKit
 /// verify.toml. A key left out is nil, so a repository's file overrides only
 /// what it sets. Decoding never fails over a wrong type: that key reads as
 /// unset, so a typo here can't make the whole config.toml unreadable.
-nonisolated public struct VerifyConfig: Codable, Sendable, Equatable {
+public struct VerifyConfig: Codable, Sendable, Equatable {
     /// One `commands` entry: a shell string, or `{ name, run }`.
     public enum Entry: Codable, Sendable, Equatable {
         case command(String)
@@ -73,19 +74,23 @@ nonisolated public struct VerifyConfig: Codable, Sendable, Equatable {
     public var commands: [Entry]?
     public var timeoutSeconds: Int?
     public var autoSend: Bool?
+    public var headlessAutoSend: Bool?
     public var maxAutoRounds: Int?
 
     enum CodingKeys: String, CodingKey {
         case commands
         case timeoutSeconds = "timeout_seconds"
         case autoSend = "auto_send"
+        case headlessAutoSend = "headless_auto_send"
         case maxAutoRounds = "max_auto_rounds"
     }
 
-    public init(commands: [Entry]? = nil, timeoutSeconds: Int? = nil, autoSend: Bool? = nil, maxAutoRounds: Int? = nil) {
+    public init(commands: [Entry]? = nil, timeoutSeconds: Int? = nil, autoSend: Bool? = nil,
+                headlessAutoSend: Bool? = nil, maxAutoRounds: Int? = nil) {
         self.commands = commands
         self.timeoutSeconds = timeoutSeconds
         self.autoSend = autoSend
+        self.headlessAutoSend = headlessAutoSend
         self.maxAutoRounds = maxAutoRounds
     }
 
@@ -97,6 +102,7 @@ nonisolated public struct VerifyConfig: Codable, Sendable, Equatable {
         }
         timeoutSeconds = (try? container.decodeIfPresent(Int.self, forKey: .timeoutSeconds)) ?? nil
         autoSend = (try? container.decodeIfPresent(Bool.self, forKey: .autoSend)) ?? nil
+        headlessAutoSend = (try? container.decodeIfPresent(Bool.self, forKey: .headlessAutoSend)) ?? nil
         maxAutoRounds = (try? container.decodeIfPresent(Int.self, forKey: .maxAutoRounds)) ?? nil
     }
 
@@ -105,36 +111,48 @@ nonisolated public struct VerifyConfig: Codable, Sendable, Equatable {
         try container.encodeIfPresent(commands?.filter { $0 != .invalid }, forKey: .commands)
         try container.encodeIfPresent(timeoutSeconds, forKey: .timeoutSeconds)
         try container.encodeIfPresent(autoSend, forKey: .autoSend)
+        try container.encodeIfPresent(headlessAutoSend, forKey: .headlessAutoSend)
         try container.encodeIfPresent(maxAutoRounds, forKey: .maxAutoRounds)
     }
 }
 
-nonisolated enum Verify {
-    struct Command: Equatable, Sendable {
-        var name: String
-        var command: String
+public enum Verify {
+    public struct Command: Equatable, Sendable {
+        public var name: String
+        public var command: String
+
+        public init(name: String, command: String) {
+            self.name = name
+            self.command = command
+        }
     }
 
-    struct Settings: Equatable, Sendable {
-        var commands: [Command] = []
-        var timeoutSeconds = Verify.defaultTimeoutSeconds
-        var autoSend = false
-        var maxAutoRounds = 2
+    public struct Settings: Equatable, Sendable {
+        public var commands: [Command] = []
+        public var timeoutSeconds = Verify.defaultTimeoutSeconds
+        /// Panes: hand failures to the agent without asking.
+        public var autoSend = false
+        /// Headless workers, whose checks cortlandd runs (`auto_send` doesn't
+        /// apply to them).
+        public var headlessAutoSend = true
+        public var maxAutoRounds = 2
         /// The source set `commands` (possibly empty).
-        var hasCommands = false
+        public var hasCommands = false
+
+        public init() {}
     }
 
-    static let defaultTimeoutSeconds = 600
-    static let tailLines = 200
-    static let promptLines = 150
+    public static let defaultTimeoutSeconds = 600
+    public static let tailLines = 200
+    public static let promptLines = 150
     /// Output kept per command while it runs (the tail is cut from this).
-    static let maxOutputBytes = 512 * 1024
+    public static let maxOutputBytes = 512 * 1024
 
     // MARK: - Settings
 
     /// The commands list: strings and {name, run} tables; duplicate names get
     /// " 2", " 3". Entries that are neither, or are empty, are skipped.
-    static func parseCommands(_ entries: [VerifyConfig.Entry]) -> [Command] {
+    public static func parseCommands(_ entries: [VerifyConfig.Entry]) -> [Command] {
         var out: [Command] = []
         var seen: [String: Int] = [:]
         for entry in entries {
@@ -166,7 +184,7 @@ nonisolated enum Verify {
     }
 
     /// Settings from a `[verify]` table (or a verify.toml's top level).
-    static func settings(from table: VerifyConfig) -> Settings {
+    public static func settings(from table: VerifyConfig) -> Settings {
         var s = Settings()
         if let commands = table.commands {
             s.hasCommands = true
@@ -174,13 +192,14 @@ nonisolated enum Verify {
         }
         if let t = table.timeoutSeconds, t > 0 { s.timeoutSeconds = min(t, 24 * 3600) }
         if let a = table.autoSend { s.autoSend = a }
+        if let a = table.headlessAutoSend { s.headlessAutoSend = a }
         if let r = table.maxAutoRounds, r >= 0 { s.maxAutoRounds = min(r, 20) }
         return s
     }
 
     /// The repository's verify settings beat the global ones key by key; its
     /// commands replace the global list.
-    static func merge(global: Settings, repo: Settings, repoTable: VerifyConfig) -> Settings {
+    public static func merge(global: Settings, repo: Settings, repoTable: VerifyConfig) -> Settings {
         var s = global
         if repo.hasCommands {
             s.commands = repo.commands
@@ -188,6 +207,7 @@ nonisolated enum Verify {
         }
         if repoTable.timeoutSeconds != nil { s.timeoutSeconds = repo.timeoutSeconds }
         if repoTable.autoSend != nil { s.autoSend = repo.autoSend }
+        if repoTable.headlessAutoSend != nil { s.headlessAutoSend = repo.headlessAutoSend }
         if repoTable.maxAutoRounds != nil { s.maxAutoRounds = repo.maxAutoRounds }
         return s
     }
@@ -195,30 +215,32 @@ nonisolated enum Verify {
     // MARK: - The repository's file
 
     /// `.cortland/verify.toml` under a root.
-    struct RepoFile: Sendable {
-        var exists = false
-        var content = Data()
+    public struct RepoFile: Sendable {
+        public var exists = false
+        public var content = Data()
         /// sha256 of content, hex.
-        var hash = ""
+        public var hash = ""
         /// A parse error; nothing from the file is used then.
-        var error = ""
+        public var error = ""
         /// The [verify] table, or the top level.
-        var table = VerifyConfig()
-        var settings = Settings()
+        public var table = VerifyConfig()
+        public var settings = Settings()
+
+        public init() {}
     }
 
     /// config.toml, whose [verify] table holds the person's own checks.
-    static let globalConfigPath = NSString(string: "~/.config/cortland/config.toml").expandingTildeInPath
+    public static let globalConfigPath = NSString(string: "~/.config/cortland/config.toml").expandingTildeInPath
 
-    static func repoFilePath(_ root: String) -> String {
+    public static func repoFilePath(_ root: String) -> String {
         (root as NSString).appendingPathComponent(".cortland/verify.toml")
     }
 
-    static func sha256(_ data: Data) -> String {
+    public static func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func parseRepoFile(_ content: Data) -> RepoFile {
+    public static func parseRepoFile(_ content: Data) -> RepoFile {
         var f = RepoFile()
         f.exists = true
         f.content = content
@@ -243,7 +265,7 @@ nonisolated enum Verify {
         return f
     }
 
-    static func readRepoFile(_ root: String) -> RepoFile {
+    public static func readRepoFile(_ root: String) -> RepoFile {
         guard !root.isEmpty, let handle = FileHandle(forReadingAtPath: repoFilePath(root)) else { return RepoFile() }
         defer { try? handle.close() }
         // A verify.toml is a few lines; anything huge isn't one.
@@ -251,7 +273,7 @@ nonisolated enum Verify {
         return parseRepoFile(data)
     }
 
-    static func cleanPath(_ path: String) -> String {
+    public static func cleanPath(_ path: String) -> String {
         guard !path.isEmpty else { return path }
         var p = (path as NSString).standardizingPath
         while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
@@ -260,7 +282,7 @@ nonisolated enum Verify {
 
     /// The main repository a worktree belongs to (its .git file's gitdir, up
     /// to the `.git` directory's parent); the root itself otherwise.
-    static func mainRepository(_ root: String) -> String {
+    public static func mainRepository(_ root: String) -> String {
         let clean = cleanPath(root)
         let dotGit = (root as NSString).appendingPathComponent(".git")
         var isDirectory: ObjCBool = false
@@ -280,7 +302,7 @@ nonisolated enum Verify {
     /// main checkout's (`repository`) for a worktree without one (an ignored
     /// `.cortland` isn't checked out into a new worktree). A dangling symlink
     /// still counts as the worktree's own.
-    static func repoFileRoot(_ root: String, repository: String) -> String {
+    public static func repoFileRoot(_ root: String, repository: String) -> String {
         let ownPath = repoFilePath(root)
         let ownExists = FileManager.default.fileExists(atPath: ownPath)
         // attributesOfItem does not follow symlinks, so a dangling symlink succeeds here.
@@ -302,18 +324,24 @@ nonisolated enum Verify {
     /// no remote-tracking ref (made here, not fetched). Asked: its latest
     /// commit is on a remote ref, so it came with a clone, pull or fetch.
     /// Commit authors aren't consulted (anyone can write any name in one).
-    struct Provenance: Equatable, Sendable {
+    public struct Provenance: Equatable, Sendable {
         /// Came from a remote: ask.
-        var fetched = false
+        public var fetched = false
         /// Where from, for the dialog ("github.com/o/r"); may be empty.
-        var remote = ""
+        public var remote = ""
         /// "no git", "untracked", "modified", "local commit", "remote commit", "unknown"
-        var why = ""
+        public var why = ""
+
+        public init(fetched: Bool = false, remote: String = "", why: String = "") {
+            self.fetched = fetched
+            self.remote = remote
+            self.why = why
+        }
     }
 
     /// A remote URL as host/owner/repo (scp-like, ssh:// and https:// forms);
     /// a local path as itself.
-    static func describeRemote(_ urlIn: String) -> String {
+    public static func describeRemote(_ urlIn: String) -> String {
         let url = urlIn.trimmingCharacters(in: .whitespacesAndNewlines)
         if url.isEmpty { return "" }
         var host = ""
@@ -341,94 +369,97 @@ nonisolated enum Verify {
         return path.isEmpty ? host : host + "/" + path
     }
 
-    static func provenance(_ root: String, runner: ProcessRunning = ProcessRunner.shared) -> Provenance {
-        var p = Provenance()
-        let rel = ".cortland/verify.toml"
-        func git(_ args: [String]) -> ProcessResult? {
-            try? runner.run(
+    public static func provenance(_ root: String, runner: ProcessRunning = ProcessRunner.shared) -> Provenance {
+        var out = Provenance()
+        // Each step's git runs at once here, so `done` has been called on return.
+        provenance(root, git: { args, next in
+            next(try? runner.run(
                 executableURL: URL(fileURLWithPath: "/usr/bin/git"),
                 arguments: ["-C", root] + args,
                 currentDirectoryURL: URL(fileURLWithPath: root),
                 environment: ["GIT_OPTIONAL_LOCKS": "0"],
                 timeout: 5
-            )
-        }
-        // When git can't tell, ask: never trust by accident.
-        func unsure() -> Provenance {
-            p.fetched = true
-            p.why = "unknown"
-            return p
-        }
+            ))
+        }, done: { out = $0 })
+        return out
+    }
 
-        guard let inside = git(["rev-parse", "--is-inside-work-tree"]) else { return unsure() }
-        if inside.terminationStatus == 128 {
-            p.why = "no git"  // not a repository: nothing was fetched
-            return p
-        }
-        guard inside.succeeded else { return unsure() }
-        // Not tracked (untracked or ignored): made on this machine.
-        guard let tracked = git(["ls-files", "--error-unmatch", "--", rel]) else { return unsure() }
-        if tracked.terminationStatus == 1 {
-            p.why = "untracked"
-            return p
-        }
-        guard tracked.succeeded else { return unsure() }
-        // Tracked with edits not committed (in the index or the working tree):
-        // what's there now was written here.
-        guard let diff = git(["diff", "--quiet", "HEAD", "--", rel]) else { return unsure() }
-        if diff.terminationStatus == 1 {
-            p.why = "modified"
-            return p
-        }
-        if diff.terminationStatus != 0 {
-            // No HEAD yet: staged in a new repository.
-            if let head = git(["rev-parse", "--verify", "--quiet", "HEAD"]), head.terminationStatus == 1 {
-                p.why = "modified"
-                return p
+    /// Runs one git command (`git -C root <args>`, GIT_OPTIONAL_LOCKS=0, a
+    /// few seconds at most) and calls back with its result, nil when it
+    /// couldn't run.
+    public typealias GitStep = (_ args: [String], _ next: @escaping (ProcessResult?) -> Void) -> Void
+
+    /// `provenance`, one git command at a time: cortlandd runs them on its
+    /// event loop, the window on a background queue. `done` gets the answer.
+    public static func provenance(_ root: String, git: @escaping GitStep, done: @escaping (Provenance) -> Void) {
+        let rel = ".cortland/verify.toml"
+        // When git can't tell, ask: never trust by accident.
+        let unsure = { done(Provenance(fetched: true, why: "unknown")) }
+        git(["rev-parse", "--is-inside-work-tree"]) { inside in
+            guard let inside else { return unsure() }
+            // Not a repository: nothing was fetched.
+            if inside.terminationStatus == 128 { return done(Provenance(why: "no git")) }
+            guard inside.succeeded else { return unsure() }
+            // Not tracked (untracked or ignored): made on this machine.
+            git(["ls-files", "--error-unmatch", "--", rel]) { tracked in
+                guard let tracked else { return unsure() }
+                if tracked.terminationStatus == 1 { return done(Provenance(why: "untracked")) }
+                guard tracked.succeeded else { return unsure() }
+                // Tracked with edits not committed (in the index or the working
+                // tree): what's there now was written here.
+                git(["diff", "--quiet", "HEAD", "--", rel]) { diff in
+                    guard let diff else { return unsure() }
+                    if diff.terminationStatus == 1 { return done(Provenance(why: "modified")) }
+                    if diff.terminationStatus != 0 {
+                        // No HEAD yet: staged in a new repository.
+                        return git(["rev-parse", "--verify", "--quiet", "HEAD"]) { head in
+                            if let head, head.terminationStatus == 1 { return done(Provenance(why: "modified")) }
+                            unsure()
+                        }
+                    }
+                    git(["log", "-1", "--format=%H", "--", rel]) { log in
+                        guard let log, log.succeeded else { return unsure() }
+                        let commit = log.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if commit.isEmpty { return unsure() }
+                        // On a remote-tracking ref: it came with a clone, pull or fetch.
+                        git(["for-each-ref", "--contains", commit, "--format=%(refname)", "refs/remotes"]) { refs in
+                            guard let refs, refs.succeeded else { return unsure() }
+                            let names = refs.stdout.split(whereSeparator: \.isNewline).map(String.init)
+                            if names.isEmpty { return done(Provenance(why: "local commit")) }
+                            // refs/remotes/<remote>/<branch>: the remote's URL, preferring origin.
+                            func remoteName(_ ref: String) -> String {
+                                let parts = ref.split(separator: "/", omittingEmptySubsequences: false)
+                                return parts.count > 2 ? String(parts[2]) : ""
+                            }
+                            var remote = remoteName(names[0])
+                            if names.contains(where: { remoteName($0) == "origin" }) { remote = "origin" }
+                            git(["remote", "get-url", remote]) { url in
+                                var p = Provenance(fetched: true, why: "remote commit")
+                                if let url, url.succeeded { p.remote = describeRemote(url.stdout) }
+                                done(p)
+                            }
+                        }
+                    }
+                }
             }
-            return unsure()
         }
-        guard let log = git(["log", "-1", "--format=%H", "--", rel]), log.succeeded else { return unsure() }
-        let commit = log.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        if commit.isEmpty { return unsure() }
-        // On a remote-tracking ref: it came with a clone, pull or fetch.
-        guard let refs = git(["for-each-ref", "--contains", commit, "--format=%(refname)", "refs/remotes"]),
-              refs.succeeded else { return unsure() }
-        let names = refs.stdout.split(whereSeparator: \.isNewline).map(String.init)
-        if names.isEmpty {
-            p.why = "local commit"
-            return p
-        }
-        p.fetched = true
-        p.why = "remote commit"
-        // refs/remotes/<remote>/<branch>: the remote's URL, preferring origin.
-        func remoteName(_ ref: String) -> String {
-            let parts = ref.split(separator: "/", omittingEmptySubsequences: false)
-            return parts.count > 2 ? String(parts[2]) : ""
-        }
-        var remote = remoteName(names[0])
-        if names.contains(where: { remoteName($0) == "origin" }) { remote = "origin" }
-        if let url = git(["remote", "get-url", remote]), url.succeeded {
-            p.remote = describeRemote(url.stdout)
-        }
-        return p
     }
 
     // MARK: - Trust
 
     /// The answers about verify.toml content, by main repository: one per
     /// repository (a new answer replaces the old one), for that content's hash.
-    struct TrustStore: Sendable {
-        enum Answer: Equatable, Sendable { case none, allowed, denied }
+    public struct TrustStore: Sendable {
+        public enum Answer: Equatable, Sendable { case none, allowed, denied }
 
-        let path: String
+        public let path: String
 
         /// Empty: ~/.config/cortland/verify-trust.json.
-        init(path: String = "") {
+        public init(path: String = "") {
             self.path = path.isEmpty ? Self.defaultPath : path
         }
 
-        static var defaultPath: String {
+        public static var defaultPath: String {
             (NSHomeDirectory() as NSString).appendingPathComponent(".config/cortland/verify-trust.json")
         }
 
@@ -448,7 +479,7 @@ nonisolated enum Verify {
             return out
         }
 
-        func answer(repository: String, hash: String) -> Answer {
+        public func answer(repository: String, hash: String) -> Answer {
             guard !repository.isEmpty, !hash.isEmpty else { return .none }
             let m = load()[Verify.cleanPath(repository)] ?? [:]
             if m["allowed"] == hash { return .allowed }
@@ -456,15 +487,15 @@ nonisolated enum Verify {
             return .none
         }
 
-        func isAllowed(repository: String, hash: String) -> Bool {
+        public func isAllowed(repository: String, hash: String) -> Bool {
             answer(repository: repository, hash: hash) == .allowed
         }
 
         /// Records the answer; the error says why it couldn't be written.
-        func allow(repository: String, hash: String) throws { try record(repository, hash, key: "allowed") }
-        func deny(repository: String, hash: String) throws { try record(repository, hash, key: "denied") }
+        public func allow(repository: String, hash: String) throws { try record(repository, hash, key: "allowed") }
+        public func deny(repository: String, hash: String) throws { try record(repository, hash, key: "denied") }
 
-        struct SaveError: Error, CustomStringConvertible { let description: String }
+        public struct SaveError: Error, CustomStringConvertible { public let description: String }
 
         private func record(_ repository: String, _ hash: String, key: String) throws {
             guard !repository.isEmpty, !hash.isEmpty else { throw SaveError(description: "nothing to record") }
@@ -489,7 +520,7 @@ nonisolated enum Verify {
 
     /// Terminal output made readable: ANSI/OSC escapes and control
     /// characters other than tab and newline removed.
-    static func stripAnsi(_ text: String) -> String {
+    public static func stripAnsi(_ text: String) -> String {
         // CSI (colours, cursor moves), OSC (titles, hyperlinks) ended by BEL
         // or ST, charset selection, other two-character escapes, then any
         // control character left but tab and newline.
@@ -509,7 +540,7 @@ nonisolated enum Verify {
 
     /// UTF-8, escapes removed, a line rewritten with \r keeps its last
     /// version, the last `maxLines` lines with blank lines at either end dropped.
-    static func tidyOutput(_ raw: Data, maxLines: Int = Verify.tailLines) -> String {
+    public static func tidyOutput(_ raw: Data, maxLines: Int = Verify.tailLines) -> String {
         let text = String(decoding: raw, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
         var out: [String] = []
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -531,28 +562,38 @@ nonisolated enum Verify {
 
     // MARK: - Results
 
-    enum State: String, Sendable {
+    public enum State: String, Sendable {
         case queued, running, passed, failed
         case timedOut
         case cancelled
 
-        var isFailure: Bool { self == .failed || self == .timedOut }
-        var isSettled: Bool { self != .queued && self != .running }
+        public var isFailure: Bool { self == .failed || self == .timedOut }
+        public var isSettled: Bool { self != .queued && self != .running }
     }
 
-    struct CheckResult: Equatable, Sendable {
-        var name: String
-        var command: String
-        var state: State = .queued
-        var exitCode = -1
-        var durationMs = 0
-        var outputTail = ""
+    public struct CheckResult: Equatable, Sendable {
+        public var name: String
+        public var command: String
+        public var state: State = .queued
+        public var exitCode = -1
+        public var durationMs = 0
+        public var outputTail = ""
+
+        public init(name: String, command: String, state: State = .queued, exitCode: Int = -1, durationMs: Int = 0,
+                    outputTail: String = "") {
+            self.name = name
+            self.command = command
+            self.state = state
+            self.exitCode = exitCode
+            self.durationMs = durationMs
+            self.outputTail = outputTail
+        }
     }
 
     /// The prompt that hands failures to an agent: each failed or timed-out
     /// command with its exit code and the tail of its output, at most
     /// `maxLines` lines of output across all of them. Empty when none failed.
-    static func failurePrompt(_ checks: [CheckResult], timeoutSeconds: Int, maxLines: Int = Verify.promptLines) -> String {
+    public static func failurePrompt(_ checks: [CheckResult], timeoutSeconds: Int, maxLines: Int = Verify.promptLines) -> String {
         let failed = checks.filter { $0.state.isFailure }
         if failed.isEmpty { return "" }
         let each = max(1, maxLines / failed.count)
@@ -584,7 +625,89 @@ nonisolated enum Verify {
 
     /// Whether a run whose checks failed is handed to the agent on its own,
     /// given how many consecutive automatic rounds that agent has had.
-    static func shouldAutoSend(_ s: Settings, roundsSoFar: Int) -> Bool {
+    public static func shouldAutoSend(_ s: Settings, roundsSoFar: Int) -> Bool {
         s.autoSend && roundsSoFar < s.maxAutoRounds
+    }
+
+    // MARK: - Reusing a passing run
+
+    /// The last run in a checkout, when all of its checks passed: the
+    /// commands it ran, the working tree as it began (`treeFingerprint`),
+    /// and its results. A run of the same commands on the same tree would
+    /// test the same files, so it isn't run again: this is its answer.
+    public struct PassedRun: Equatable, Sendable {
+        public var tree: String
+        public var commands: [Command]
+        public var checks: [CheckResult]
+
+        /// The record of a finished run, nil unless every check passed and
+        /// its tree is known.
+        public init?(tree: String?, commands: [Command], checks: [CheckResult]) {
+            guard let tree, !tree.isEmpty, !checks.isEmpty, checks.allSatisfy({ $0.state == .passed }) else {
+                return nil
+            }
+            self.tree = tree
+            self.commands = commands
+            self.checks = checks
+        }
+
+        /// Whether a run of `commands` on `tree` would test what this one did.
+        public func covers(commands other: [Command], tree now: String?) -> Bool {
+            guard let now, !now.isEmpty else { return false }
+            return now == tree && other == commands
+        }
+    }
+
+    /// Runs `git -C root <args>` with `environment` added to git's own (and
+    /// GIT_OPTIONAL_LOCKS=0), and calls back with its result, nil when it
+    /// couldn't run.
+    public typealias GitEnvStep = (_ args: [String], _ environment: [String: String],
+                                   _ next: @escaping (ProcessResult?) -> Void) -> Void
+
+    /// The working tree of `root` as a tree id: every file but ignored ones,
+    /// staged into a copy of the index (so the real one is never touched or
+    /// locked) and written. Two trees differ only if files differ. nil when
+    /// git can't tell (not a repository, or it failed). One git command at a
+    /// time: cortlandd runs them on its event loop, the window on a
+    /// background queue.
+    public static func treeFingerprint(_ root: String, git: @escaping GitEnvStep, done: @escaping (String?) -> Void) {
+        git(["rev-parse", "--git-path", "index"], [:]) { located in
+            guard let located, located.succeeded else { return done(nil) }
+            var index = located.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !index.hasPrefix("/") { index = (root as NSString).appendingPathComponent(index) }
+            let copy = (NSTemporaryDirectory() as NSString)
+                .appendingPathComponent("cortland-tree-\(UUID().uuidString.prefix(12)).index")
+            // A new repository has none yet: git starts an empty one.
+            try? FileManager.default.copyItem(atPath: index, toPath: copy)
+            let env = ["GIT_INDEX_FILE": copy]
+            let finish = { (tree: String?) in
+                try? FileManager.default.removeItem(atPath: copy)
+                done(tree)
+            }
+            git(["add", "-A", "--", "."], env) { added in
+                guard let added, added.succeeded else { return finish(nil) }
+                git(["write-tree"], env) { written in
+                    let tree = written?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    finish(written?.succeeded == true && !tree.isEmpty ? tree : nil)
+                }
+            }
+        }
+    }
+
+    /// `treeFingerprint`, each git command run in turn here; blocks, so
+    /// never on the main thread.
+    public static func treeFingerprint(_ root: String, runner: ProcessRunning = ProcessRunner.shared) -> String? {
+        var out: String?
+        // Each step's git runs at once here, so `done` has been called on return.
+        treeFingerprint(root, git: { args, env, next in
+            next(try? runner.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/git"),
+                arguments: ["-C", root] + args,
+                currentDirectoryURL: URL(fileURLWithPath: root),
+                environment: env.merging(["GIT_OPTIONAL_LOCKS": "0"]) { a, _ in a },
+                timeout: 60
+            ))
+        }, done: { out = $0 })
+        return out
     }
 }

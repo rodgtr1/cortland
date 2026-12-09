@@ -785,7 +785,9 @@ final class VerifyTrustDialog {
         alert.informativeText = "\u{201C}\(prompt.repoName)\u{201D} has a .cortland/verify.toml file. It lists commands Cortland runs after each agent turn that changes files, to test the agent's work:"
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Always Allow for This Repo")
-        alert.addButton(withTitle: "Allow Once")
+        // For a headless worker's checks, which cortlandd runs: nothing runs
+        // here, so there's nothing to allow once.
+        if !prompt.answerOnly { alert.addButton(withTitle: "Allow Once") }
         alert.addButton(withTitle: "Don't Run")
         let notNow = alert.addButton(withTitle: "Not Now")
         notNow.keyEquivalent = "\u{1b}"
@@ -795,8 +797,8 @@ final class VerifyTrustDialog {
             if self.openFileChosen { return answered(.openFile) }
             switch response {
             case .alertFirstButtonReturn: answered(.allowAlways)
-            case .alertSecondButtonReturn: answered(.allowOnce)
-            case .alertThirdButtonReturn: answered(.deny)
+            case .alertSecondButtonReturn: answered(self.prompt.answerOnly ? .deny : .allowOnce)
+            case .alertThirdButtonReturn: answered(self.prompt.answerOnly ? .notNow : .deny)
             default: answered(.notNow)
             }
         }

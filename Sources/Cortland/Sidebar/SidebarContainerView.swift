@@ -23,6 +23,19 @@ protocol SidebarContainerDelegate: AnyObject {
     func sidebarContainer(_ container: SidebarContainerView, didRequestOpenWorktree path: String, command: [String]?)
     /// Retarget the active tab's open changes pane to `repositoryPath`.
     func sidebarContainer(_ container: SidebarContainerView, didRequestRetargetChanges repositoryPath: String)
+    /// Workers cortlandd runs with no pane, for the Agents inbox.
+    func sidebarContainerHeadless(_ container: SidebarContainerView) -> [AgentDashboardViewController.HeadlessEntry]
+    /// Show a headless worker in the agent view, titled `title`, or with
+    /// `keep` keep it in a tab of its own.
+    func sidebarContainer(_ container: SidebarContainerView, didOpenHeadless paneID: UUID, title: String, keep: Bool)
+    /// Close the agent view; false when none is open.
+    func sidebarContainerCloseAgentView(_ container: SidebarContainerView) -> Bool
+}
+
+extension SidebarContainerDelegate {
+    func sidebarContainerHeadless(_ container: SidebarContainerView) -> [AgentDashboardViewController.HeadlessEntry] { [] }
+    func sidebarContainer(_ container: SidebarContainerView, didOpenHeadless paneID: UUID, title: String, keep: Bool) {}
+    func sidebarContainerCloseAgentView(_ container: SidebarContainerView) -> Bool { false }
 }
 
 class SidebarContainerView: NSView {
@@ -509,6 +522,18 @@ extension SidebarContainerView: AgentDashboardDelegate {
 
     func agentDashboard(_ dashboard: AgentDashboardViewController, didSelectPane paneID: UUID) {
         delegate?.sidebarContainer(self, didRequestFocusPane: paneID)
+    }
+
+    func agentDashboardHeadless(_ dashboard: AgentDashboardViewController) -> [AgentDashboardViewController.HeadlessEntry] {
+        delegate?.sidebarContainerHeadless(self) ?? []
+    }
+
+    func agentDashboard(_ dashboard: AgentDashboardViewController, didOpenHeadless paneID: UUID, title: String, keep: Bool) {
+        delegate?.sidebarContainer(self, didOpenHeadless: paneID, title: title, keep: keep)
+    }
+
+    func agentDashboardCloseAgentView(_ dashboard: AgentDashboardViewController) -> Bool {
+        delegate?.sidebarContainerCloseAgentView(self) ?? false
     }
 
     func agentDashboard(

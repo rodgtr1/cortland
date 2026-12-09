@@ -5,6 +5,7 @@ import SwiftTerm
 // capturing UNUserNotificationCenter in the authorization completion handler).
 @preconcurrency import UserNotifications
 import CortlandTelemetryCore
+import CortlandDaemonProtocol
 
 @_silgen_name("CGSDefaultConnectionForThread")
 private func CGSDefaultConnectionForThread() -> UnsafeMutableRawPointer?
@@ -372,8 +373,15 @@ class MainWindowController: NSWindowController {
 
     /// Panes whose agent is actively running or waiting on the user — the
     /// states whose work is lost by quitting. Drives the close confirmation.
+    /// The panes quitting or closing the window would end: not the agent
+    /// view's, whose worker runs on headless.
+    private var closingPanes: [PaneModel] { tabs.filter { !$0.isAgentView }.flatMap(\.panes) }
+
+    /// The workers cortlandd runs with no pane, the agent view's included.
+    private var headlessWorkers: [HeadlessWorker] { automationCoordinator?.headless.all ?? [] }
+
     private var busyAgentPaneCount: Int {
-        tabs.reduce(0) { count, tab in
+        tabs.filter { !$0.isAgentView }.reduce(0) { count, tab in
             count + tab.panes.filter { $0.agentState == .working || $0.agentState == .ready }.count
         }
     }
@@ -406,14 +414,14 @@ class MainWindowController: NSWindowController {
         guard let confirmation = CloseConfirmation.quit(
             busyPaneCount: busyAgentPaneCount,
             modifiedFileNames: editors.map(\.fileName),
-            runningOn: CloseConfirmation.RunningOn(panes: tabs.flatMap(\.panes), config: config)
+            runningOn: CloseConfirmation.RunningOn(panes: closingPanes, headless: headlessWorkers, config: config)
         ) else { return true }
 
         return runConfirmation(confirmation, dirtyEditors: editors)
     }
 
     private func keepOrEndConfirmation() -> CloseConfirmation? {
-        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: tabs.flatMap(\.panes)),
+        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: closingPanes, headless: headlessWorkers),
                              confirmSessionClose: config.behavior.confirmClose)
     }
 
@@ -1028,6 +1036,7 @@ class MainWindowController: NSWindowController {
     func refreshAgentsBadge() {
         let pending = ApprovalQueue.shared.pending
         let waiting = AgentInbox.needsYou(panes: tabs.flatMap(\.panes), held: Set(pending.compactMap(\.paneID)))
+            + AgentInbox.headlessNeedsYou(automationCoordinator?.headless.all ?? [])
         activityBarView.updateAgentsBadge(count: waiting + pending.count)
     }
 
@@ -1130,6 +1139,10 @@ extension MainWindowController: TabBarDelegate {
     func tabBar(_ tabBar: TabBarView, didCloseTab index: Int) {
         // Mirror TabController.closeTab's last-tab guard so no confirmation
         // shows for a close that would be refused anyway.
+        if tabs[safe: index]?.isAgentView == true {
+            tabController.closeAgentView()
+            return
+        }
         guard tabs.count > 1, let tab = tabs[safe: index] else { return }
         guard confirmMouseClose(target: "tab", panes: tab.panes) else { return }
         closeTab(index: index)
@@ -1200,8 +1213,38 @@ extension MainWindowController: ActivityBarDelegate {
 }
 
 extension MainWindowController: SidebarContainerDelegate {
+    /// Not the agent view's: its worker is listed as headless.
     func sidebarContainerTabs(_ container: SidebarContainerView) -> [TabModel] {
-        tabs
+        tabs.filter { !$0.isAgentView }
+    }
+
+    func sidebarContainerHeadless(_ container: SidebarContainerView) -> [AgentDashboardViewController.HeadlessEntry] {
+        guard let coordinator = automationCoordinator else { return [] }
+        let viewing = tabs[safe: activeTabIndex]?.isAgentView == true ? tabController.agentViewPane : nil
+        return coordinator.headless.all.map { worker in
+            AgentDashboardViewController.HeadlessEntry(
+                worker: worker,
+                telemetry: coordinator.paneTelemetry[worker.paneID].map {
+                    PaneTelemetry(paneID: worker.paneID, usage: $0, costUSD: $0.estimatedCostUSD(rates: telemetryRates))
+                },
+                viewing: worker.paneID == viewing
+            )
+        }
+    }
+
+    func sidebarContainer(_ container: SidebarContainerView, didOpenHeadless paneID: UUID, title: String, keep: Bool) {
+        guard let worker = automationCoordinator?.headless[paneID] else { return }
+        if keep {
+            tabController.keepAsTab(worker, title: title)
+        } else {
+            tabController.showAgentView(worker, title: title)
+        }
+    }
+
+    func sidebarContainerCloseAgentView(_ container: SidebarContainerView) -> Bool {
+        guard tabController.agentView != nil else { return false }
+        tabController.closeAgentView(keepFocus: true)
+        return true
     }
 
     func sidebarContainer(_ container: SidebarContainerView, didRequestSwitchToTab index: Int) {
@@ -1346,6 +1389,11 @@ extension MainWindowController: SidebarContainerDelegate {
                 self?.sendReviewComments(text, toPane: paneID) ?? false
             }
         )
+        // The agent view takes no splits: the file opens in a tab of its own.
+        if currentTab.isAgentView {
+            openSinglePaneTab(pane: editorPane)
+            return
+        }
         currentTab.addPane(editorPane)
         // Add into the existing split tree rather than rebuilding it flat, so a
         // nested layout (e.g. a 2×2 grid) survives opening the editor. addPane
@@ -1441,7 +1489,7 @@ extension MainWindowController: SidebarContainerDelegate {
         guard next == .done, let cwd = pane.resolvedWorkingDirectory() else { return }
         let paneID = pane.id
         let turnStartedAt = pane.terminalViewController?.turnSnapshotRequestedAt
-        TurnSnapshotService.queue.async {
+        TurnSnapshotService.queue.async { [weak self] in
             let service = TurnSnapshotService.shared
             guard let root = GitService().repositoryRoot(from: cwd) else { return }
             let snapshot = try? TurnSnapshotService.finishedTurnToShow(
@@ -1454,6 +1502,18 @@ extension MainWindowController: SidebarContainerDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let hold = self.automationCoordinator?.desk.holdsChecks(pane: paneID) ?? false
+                // The agent view shows a headless worker, whose checks cortlandd runs.
+                let checksElsewhere = self.tabController.agentViewPane == paneID
+                    && self.automationCoordinator?.daemonRunsHeadlessChecks == true
+                guard !checksElsewhere else {
+                    if snapshot != nil {
+                        self.sidebarContainerView.refreshWorktreesIfVisible()
+                        if (self.config.changes ?? ChangesConfig()).showOnAgentDoneSetting != .off {
+                            self.showFinishedTurn(agentPaneID: paneID, repositoryPath: root)
+                        }
+                    }
+                    return
+                }
                 guard snapshot != nil else {
                     if !hold { self.verifyModel.startHeld(pane: paneID) }
                     return
@@ -1485,6 +1545,8 @@ extension MainWindowController: SidebarContainerDelegate {
             },
             openFile: { [weak self] path in self?.openFileInEditor(URL(fileURLWithPath: path)) }
         )
+        // cortlandd may have a headless worker's checks waiting for the answer.
+        verifyModel.onTrustAnswered = { [weak self] in self?.automationCoordinator?.notifyDaemonVerifyAnswered() }
         // An answer that couldn't be saved: said where it can't be missed.
         verifyModel.onTrustSaveFailed = { [weak self] _, message in
             guard let window = self?.window else { return }
@@ -2010,6 +2072,11 @@ extension MainWindowController {
 
     func closeCurrentPane() {
         guard let tab = tabs[safe: activeTabIndex] else { return }
+        // The agent view detaches; its worker runs on, headless.
+        if tab.isAgentView {
+            tabController.closeAgentView()
+            return
+        }
 
         if tab.panes.count > 1 {
             guard let pane = currentPaneSplitController?.activePane,
@@ -2019,7 +2086,7 @@ extension MainWindowController {
             // ⇧⌘W on a tab's only pane falls through to closing the whole
             // window. One alert covers everything the window holds; close()
             // skips windowShouldClose so the busy-agent veto can't ask twice.
-            guard confirmKeyboardClose(target: "window", panes: tabs.flatMap(\.panes)) else { return }
+            guard confirmKeyboardClose(target: "window", panes: closingPanes) else { return }
             window?.close()
         } else {
             window?.performClose(nil)
@@ -2150,13 +2217,22 @@ extension MainWindowController: TabHost {
     func updateSidebarDirectory(_ path: String) {
         sidebarContainerView.updateFileTree(path: path)
     }
+
+    func didKeepHeadlessWorker(_ paneID: UUID) {
+        automationCoordinator?.headlessWorkerKept(paneID)
+    }
+
+    func agentViewDidChange() {
+        NotificationCenter.default.post(name: .headlessWorkersChanged, object: nil)
+    }
     // syncSidebarToActiveTab() and refreshAgentsBadge() are defined on the
     // class above and satisfy the rest of TabHost.
 }
 
 // MARK: - AutomationHost
 extension MainWindowController: AutomationHost {
-    var automationTabs: [TabModel] { tabs }
+    /// Not the agent view's: its pane only shows a headless worker for now.
+    var automationTabs: [TabModel] { tabs.filter { !$0.isAgentView } }
     var activeAutomationTabID: UUID? { tabs[safe: activeTabIndex]?.id }
     var automationWindow: NSWindow? { window }
 
@@ -2218,7 +2294,7 @@ extension MainWindowController: AutomationHost {
         }
         // Called back on the main thread only.
         nonisolated(unsafe) let done = done
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let root = GitService().repositoryRoot(from: cwd)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return done(.failed("Checks aren't available in this window")) }
@@ -2229,6 +2305,19 @@ extension MainWindowController: AutomationHost {
 
     func automationOpenFile(_ url: URL) {
         openFileInEditor(url)
+    }
+
+    func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {
+        // Kept as a tab: the pane is in a tab here already, attaching.
+        guard tabs.contains(where: { !$0.isAgentView && $0.panes.contains { $0.id == paneID } }) else { return }
+        verifyModel.restorePane(
+            paneID,
+            root: checks["root"]?.stringValue ?? "",
+            due: checks["due"]?.boolValue == true,
+            held: checks["held"]?.boolValue == true,
+            passed: checks["passed"]?.boolValue,
+            rounds: checks["rounds"]?.intValue ?? 0
+        )
     }
 
     func automationSetActiveTabAgentState(_ state: AgentState) {
@@ -2278,6 +2367,11 @@ extension MainWindowController: PaletteCommandHost {
     }
 
     func closeActiveTab() {
+        // The agent view detaches; its worker runs on, headless.
+        if tabs[safe: activeTabIndex]?.isAgentView == true {
+            tabController.closeAgentView()
+            return
+        }
         // Mirror TabController.closeTab's last-tab guard so no confirmation
         // shows for a close that would be refused anyway.
         guard tabs.count > 1, let tab = tabs[safe: activeTabIndex] else { return }

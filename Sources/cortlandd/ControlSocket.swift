@@ -221,6 +221,9 @@ extension DaemonServer {
         // unparseable config file can never leave cortlandd more permissive than Ask.
         approvalConfig = ApprovalConfig(mode: "ask")
         telemetryRates = TelemetryRates.defaults
+        headlessWorkers = false
+        verifyConfig = nil
+        defer { headlessChecksModel?.reloadAll() }
 
         guard let text = try? String(contentsOfFile: path, encoding: .utf8),
               let table = try? TOMLTable(string: text) else {
@@ -239,6 +242,12 @@ extension DaemonServer {
             if let wt = approvalTable["worktree_auto_approve"]?.bool {
                 approvalConfig.worktreeAutoApprove = wt
             }
+        }
+        if let headless = table["tasks"]?.table?["headless_workers"]?.bool {
+            headlessWorkers = headless
+        }
+        if let verify = table["verify"]?.table {
+            verifyConfig = try? TOMLDecoder().decode(VerifyConfig.self, from: verify)
         }
         if let telemetryTable = table["telemetry"]?.table,
            let ratesTable = telemetryTable["rates"]?.table {
@@ -439,7 +448,10 @@ extension DaemonServer {
             }
         }
 
-        // 4. Parked approval client hangup checks.
+        // 4. wait_output deadlines on panes no window shows.
+        expireOutputWaiters(at: t)
+
+        // 5. Parked approval client hangup checks.
         if !parkedApprovals.isEmpty, t - lastHangupCheckAt >= Self.hangupCheckIntervalMs {
             lastHangupCheckAt = t
             for entry in parkedApprovals {
@@ -465,6 +477,9 @@ extension DaemonServer {
         }
         for run in pendingPaneRuns {
             waits.append(run.sendEnterAt - t)
+        }
+        for waiter in outputWaiters {
+            waits.append(waiter.deadlineAt - t)
         }
         for waiter in statusWaiters {
             waits.append(waiter.deadlineAt - t)
@@ -514,6 +529,8 @@ extension DaemonServer {
         if let shimDir = request.shimDirectoryPath, !shimDir.isEmpty {
             windowShimDirectoryPath = shimDir
         }
+        // Leaves headless sessions' checks here, even one it shows.
+        windowHeadlessChecks = request.headlessChecks == true
         adoptInitialTasks(request.initialTasks, parentOf: request.initialParentOf)
         reloadOpenTasksFromSessions()
 
@@ -522,7 +539,8 @@ extension DaemonServer {
             ownsControlSocket: ownsControlSocket,
             ownsTasks: true,
             controlSocketPath: config.controlSocketPath,
-            snapshot: buildStateSnapshot()
+            snapshot: buildStateSnapshot(),
+            capabilities: ["headless_checks"]
         )
         send(.windowAttachAck(ack), to: client)
         client.windowAcked = true
@@ -608,6 +626,7 @@ extension DaemonServer {
             // hookAuthoritative and resets to idle so an exited agent never stays stuck.
             session.gated = false
             session.staleHelper = false
+            session.promptTail = Data()
             clearDraft(for: session)
             transitionAgentState(session, to: .idle, hookAuthoritative: false)
         case "gated_escalation":
@@ -638,6 +657,9 @@ extension DaemonServer {
             }
         case "config_reload":
             loadConfig(from: nil)
+        case "verify_answered":
+            // A window saved an answer about a fetched verify.toml.
+            headlessChecksModel?.recheckAnswers()
         case "adopt_tasks":
             let initialParentOf = update["parentOf"]?.objectValue?.compactMapValues(\.stringValue)
             adoptInitialTasks(update["tasks"]?.arrayValue, parentOf: initialParentOf)
@@ -762,6 +784,12 @@ extension DaemonServer {
                 entry["exited"] = .bool(true)
                 entry["exitCode"] = .number(Double(exit.code))
             }
+            // A worker started with no pane: the window lists it rather than reopening it.
+            if session.meta["headless"]?.boolValue == true {
+                entry["headless"] = .bool(true)
+                entry["meta"] = .object(session.meta)
+                if let checks = checksShown[session.paneId] { entry["checks"] = .object(Self.checksJSON(checks)) }
+            }
             sessionsObj[session.id] = .object(entry)
         }
         let taskSnap = boundedTasksSnapshotJSON()
@@ -800,8 +828,10 @@ extension DaemonServer {
         isStaleHelper: Bool = false
     ) {
         guard let state = AgentStatusTokens.state(fromStatus: raw) else { return }
+        let previous = session.agentState
         let changed = session.agentState != state
         session.hookAuthoritative = true
+        session.promptTail = Data()
         let isGatedToken = AgentStatusTokens.isGated(raw)
         session.gated = isGatedToken || (session.gated && !changed)
         if changed {
@@ -819,6 +849,7 @@ extension DaemonServer {
             broadcastIpcEvent(ev)
             resolveStatusWaiters(sessionId: session.id, newState: state, closed: false)
             onSessionAgentStateChanged(session, newState: state, emitWorkerEvent: true)
+            checksSawState(session, from: previous, to: state)
         } else if session.runsAgent, mailOutbox[session.paneId] != nil {
             flushOutbox(session.paneId)
         }
@@ -846,7 +877,37 @@ extension DaemonServer {
         }
     }
 
+    /// An agent can ask something before its hooks start, such as Claude's
+    /// folder trust prompt, and then nothing reports it. A window reads its
+    /// panes' output for such prompts; for a session cortlandd started with no
+    /// pane nothing did, so a headless worker sat at idle with nobody told.
+    /// Until a hook reports, read the end of its output for the prompts the
+    /// window looks for: it needs you, and mail waits (`runsAgent`).
+    func noticePromptBeforeHooks(_ output: Data, from session: Session) {
+        guard session.paneless, !session.hookAuthoritative, session.agentState != .ready else { return }
+        session.promptTail.append(output)
+        if session.promptTail.count > Self.promptTailBytes {
+            session.promptTail = Data(session.promptTail.suffix(Self.promptTailBytes))
+        }
+        let text = TerminalTranscript.stripANSIEscapes(String(decoding: session.promptTail, as: UTF8.self))
+        guard !AgentPromptMarkers.matching(in: text.lowercased()).isEmpty else { return }
+        transitionAgentState(session, to: .ready, hookAuthoritative: false)
+    }
+
+    /// How much output `noticePromptBeforeHooks` reads: a dialog's worth.
+    static let promptTailBytes = 4_096
+
     func handleSessionInput(_ bytes: Data, for session: Session) {
+        if session.paneless, !session.hookAuthoritative, session.agentState == .ready,
+           AgentStatusTokens.isPromptAnswerKey(ArraySlice(bytes)) {
+            // Answered: back to what was known before it asked, until its
+            // hooks report (mail waits for that too, as it did before the
+            // question), and the answered prompt left in the tail doesn't
+            // count again.
+            session.promptTail = Data()
+            transitionAgentState(session, to: .idle, hookAuthoritative: false)
+            return
+        }
         guard session.hookAuthoritative else { return }
         if session.agentState == .ready, AgentStatusTokens.isPromptAnswerKey(ArraySlice(bytes)) {
             transitionAgentState(session, to: .working, hookAuthoritative: true)
@@ -862,6 +923,7 @@ extension DaemonServer {
     ) {
         session.hookAuthoritative = hookAuthoritative
         guard session.agentState != newState else { return }
+        let previous = session.agentState
         session.gated = false
         session.agentState = newState
         session.agentStateChangedAtMs = atMs ?? currentEpochMs()
@@ -878,6 +940,7 @@ extension DaemonServer {
         broadcastIpcEvent(ev)
         resolveStatusWaiters(sessionId: session.id, newState: newState, closed: false)
         onSessionAgentStateChanged(session, newState: newState, emitWorkerEvent: emitWorkerEvent)
+        checksSawState(session, from: previous, to: newState)
 
         pushStateEvent([
             "kind": .string("agent_state"),
@@ -1080,7 +1143,9 @@ extension DaemonServer {
             "pane_list", "agent_list", "pane_current", "pane_rename",
             "pane_send_text", "pane_run", "pane_send_key", "wait_agent_status",
         ]
-        if windowClient != nil, windowPreferredActions.contains(action) {
+        // Except for a pane no window shows (a headless worker): cortlandd answers for it.
+        if windowClient != nil, windowPreferredActions.contains(action),
+           sessionNoWindowShows(root["pane_id"]?.stringValue ?? "") == nil {
             forwardToWindow(client, request: root, callerPane: callerPaneId)
             return
         }
@@ -1091,6 +1156,7 @@ extension DaemonServer {
             "pane_current", "pane_close", "pane_send_text", "pane_run", "pane_send_key",
             "pane_rename", "events", "wait_agent_status", "approval_list",
             "pane_message", "wait_children", "task_accept", "task_close", "pane_split",
+            "pane_read", "wait_output",
         ]
         if namedTargetActions.contains(action), let rawPane = req["pane_id"]?.stringValue, !rawPane.isEmpty {
             if let uuid = UUID(uuidString: rawPane) {
@@ -1107,7 +1173,8 @@ extension DaemonServer {
                        (findWorkerById(rawPane) != nil || evictedTask(matching: rawPane) != nil) {
                         paneId = rawPane
                     } else if windowClient != nil,
-                              ["pane_split", "pane_message", "wait_children", "task_accept", "task_close"].contains(action) {
+                              ["pane_split", "pane_message", "wait_children", "task_accept", "task_close",
+                               "pane_read", "wait_output"].contains(action) {
                         // A window may own an editor, in-process (LocalPty) pane, or local worker unknown to cortlandd.
                         paneId = rawPane
                     } else {
@@ -1431,7 +1498,7 @@ extension DaemonServer {
 
         case "pane_close":
             guard UUID(uuidString: paneId) != nil else { invalid(); return }
-            if windowClient != nil {
+            if windowClient != nil, sessionNoWindowShows(paneId) == nil {
                 forwardToWindow(client, request: req, callerPane: callerPaneId)
                 return
             }
@@ -1457,10 +1524,39 @@ extension DaemonServer {
         case let a where a.hasPrefix("task_"):
             handleTask(client: client, action: a, req: req, paneId: paneId, callerPane: callerPaneId)
 
-        case "new_tab", "pane_focus", "pane_read", "wait_output",
+        case "pane_read", "wait_output":
+            // A pane a window shows is read there, from what it draws.
+            if windowClient != nil, sessionNoWindowShows(paneId) == nil {
+                forwardToWindow(client, request: root, callerPane: callerPaneId)
+                return
+            }
+            guard UUID(uuidString: paneId) != nil, let session = findSession(paneId: paneId) else {
+                replyControl(client, ipcFail(req["pane_id"] == nil ? "Invalid arguments for command: \(action)" : "Terminal pane not found"))
+                return
+            }
+            if action == "pane_read" {
+                handleDaemonPaneRead(client: client, req: req, session: session)
+            } else {
+                handleDaemonWaitOutput(client: client, req: req, session: session)
+            }
+
+        case "verify_run":
+            // The window runs checks for what it shows; cortlandd for a session it has no pane for.
+            let raw = root["pane_id"]?.stringValue ?? callerPaneId ?? ""
+            var target = UUID(uuidString: raw).map { $0.uuidString.lowercased() } ?? ""
+            if target.isEmpty, !raw.isEmpty, case .success(let resolved) = PaneNames.resolve(raw, in: paneDirectory()) {
+                target = resolved
+            }
+            if let s = findSession(paneId: target), ownsChecks(s) {
+                runChecksFor(client, session: s, wait: root["wait"]?.boolValue ?? false)
+                return
+            }
+            forwardToWindow(client, request: root, callerPane: callerPaneId)
+
+        case "new_tab", "pane_focus",
              "agent_ready", "agent_busy", "agent_done", "agent_idle",
              "extension_validate", "extension_install", "extension_update",
-             "verify_run", "focus_attention":
+             "focus_attention":
             forwardToWindow(client, request: root, callerPane: callerPaneId)
 
         default:
