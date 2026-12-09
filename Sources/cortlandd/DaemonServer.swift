@@ -74,6 +74,12 @@ final class Session {
     var size: TerminalSize
     var meta: [String: JSONValue]
     var replay: ReplayRing
+    /// Every byte of output the session has written, for `pane_read` cursors.
+    var totalOutputBytes = 0
+    /// Its first pid: a cursor from another session never resolves here.
+    let generation: Int
+    /// Drawn on the first read of a pane no window shows; until a client attaches.
+    var screen: ScreenReader?
     var inputQueue = ByteQueue()
     weak var client: Client?
     /// Set when the child exits with no client attached.
@@ -196,6 +202,7 @@ final class Session {
         self.order = order
         spawnCwd = request.cwd
         pid = child.pid
+        generation = Int(child.pid)
         master = child.master
         size = TerminalSize(cols: request.cols, rows: request.rows,
                             pixelWidth: request.pixelWidth, pixelHeight: request.pixelHeight)
@@ -249,10 +256,13 @@ final class DaemonServer {
     var tabTitles: [String: String] = [:]
     var lastAgentEventByPane: [String: [String: JSONValue]] = [:]
     var statusWaiters: [StatusWaiter] = []
+    var outputWaiters: [OutputWaiter] = []
     var pendingPaneRuns: [PendingPaneRun] = []
     var pendingForwards: [Int: PendingForward] = [:]
     var nextForwardReqId = 1
     var approvalConfig = ApprovalConfig()
+    /// `[tasks] headless_workers`: task workers start with no pane unless asked for one.
+    var headlessWorkers = false
     var sessionAutoApprove = false
     var sessionApprovals: [String: SessionApprovals] = [:]
     var parkedApprovals: [ParkedApproval] = []
@@ -727,6 +737,8 @@ final class DaemonServer {
         session.client = client
         client.sessionId = id
         if request.keepHeadless != true { session.meta["headless"] = nil }
+        // The window shows it now, and answers reads of it.
+        session.screen = nil
 
         let replay = request.replay == false ? Data() : session.replay.replay()
         send(.attached(AttachedReply(ok: true, sessionId: id, pid: Int(session.pid), exited: session.exit != nil,
@@ -814,6 +826,7 @@ final class DaemonServer {
         }
         guard !output.isEmpty else { return false }
         session.replay.append(output)
+        screenAndWaitersSaw(output, from: session)
         let text = String(decoding: output, as: UTF8.self)
         for event in session.oscParser.consumeEvents(from: text) {
             switch event {
@@ -872,6 +885,7 @@ final class DaemonServer {
     private func resize(_ session: Session, to size: TerminalSize) {
         guard session.master >= 0 else { return }
         session.size = size
+        session.screen?.resize(size)
         var ws = PtySpawn.winsize(size)
         _ = ioctl(session.master, TIOCSWINSZ, &ws)
     }
@@ -908,6 +922,7 @@ final class DaemonServer {
             transitionAgentState(session, to: .idle, hookAuthoritative: false, emitWorkerEvent: false)
         }
         onWorkerSessionExited(session, exitCode: Int(code))
+        resolveOutputWaitersOnClose(sessionId: session.id)
         pushStateEvent([
             "kind": .string("session_exited"),
             "sessionId": .string(session.id),
@@ -956,6 +971,7 @@ final class DaemonServer {
         closeMaster(session)
         if wasPresent {
             resolveStatusWaiters(sessionId: session.id, newState: nil, closed: true)
+            resolveOutputWaitersOnClose(sessionId: session.id)
             if !paneStillOpen {
                 onWorkerSessionClosed(paneId: session.paneId)
             }

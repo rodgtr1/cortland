@@ -371,7 +371,10 @@ final class TabController: NSObject {
         DaemonConnection.ask(.list, at: launcher.socketPath) { [weak self] answer in
             guard let self, case .sessionList(let list)? = answer else { return }
             let claimed = claimedBefore.union(claimedSessions)
-            let lost = list.sessions.filter { !$0.attached && !claimed.contains($0.sessionId) }
+            // A worker started with no pane stays without one until asked for.
+            let lost = list.sessions.filter {
+                !$0.attached && !claimed.contains($0.sessionId) && $0.meta?["headless"]?.boolValue != true
+            }
             // A tab over the limit would be closed, and its session ended.
             let room = max(0, Limits.maxTabs - tabs.count)
             if lost.count > room {

@@ -375,6 +375,12 @@ ollama_model = ""
 # On by default; false removes the copies Cortland installed.
 delegate = true
 
+[tasks]
+# headless_workers: start `cortland-ctl task spawn` workers with no pane. They
+#   run in cortlandd, and send, pane read, wait, ask and report work the same
+#   by worker id. --headless and --pane on task spawn override this per worker.
+headless_workers = false
+
 [sessions]
 # keep_running_on_quit: true | false. Only matters for terminals that run in
 #   cortlandd. true: quitting leaves agents and commands running, to reopen at

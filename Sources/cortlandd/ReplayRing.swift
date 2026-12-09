@@ -39,9 +39,15 @@ struct ReplayRing {
     /// starts with CAN (0x18, which returns a VT parser to ground) and skips
     /// leading continuation bytes (cleanReplayStart in daemonprotocol.h).
     func replay() -> Data {
-        var out = Data(bytes[head...])
-        out.append(contentsOf: bytes[..<head])
+        let out = contents()
         guard dropped, !out.isEmpty else { return out }
         return Data([0x18]) + out.drop(while: { $0 & 0xC0 == 0x80 })
+    }
+
+    /// The bytes held, oldest first, as the program wrote them.
+    func contents() -> Data {
+        var out = Data(bytes[head...])
+        out.append(contentsOf: bytes[..<head])
+        return out
     }
 }

@@ -63,11 +63,13 @@ nonisolated struct IPCCommand: Codable, Sendable {
     let role: String?
     let doneWhen: String?
     let brief: Bool?
+    /// `task_spawn`: start the worker with no pane (only cortlandd can).
+    var headless: Bool? = nil
     /// `verify_run`: answer when the checks finish rather than when they start.
     var wait: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief, wait, accepted, remember
+        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief, headless, wait, accepted, remember
         case doneWhen = "done_when"
         case paneID = "pane_id"
         case timeoutMS = "timeout_ms"
@@ -125,6 +127,7 @@ nonisolated struct IPCCommand: Codable, Sendable {
         role = try c.decodeIfPresent(String.self, forKey: .role)
         doneWhen = try c.decodeIfPresent(String.self, forKey: .doneWhen)
         brief = try c.decodeIfPresent(Bool.self, forKey: .brief)
+        headless = try c.decodeIfPresent(Bool.self, forKey: .headless)
         wait = try c.decodeIfPresent(Bool.self, forKey: .wait)
     }
 }
@@ -436,6 +439,7 @@ nonisolated struct TaskCommand: Sendable {
     var role: String? = nil
     var doneWhen: String? = nil
     var brief: Bool? = nil
+    var headless = false
     var command: [String]? = nil
     var direction: SplitDirection = .horizontal
     var cwd: String? = nil
@@ -712,6 +716,7 @@ nonisolated enum IPCCommandType {
         task.role = command.role
         task.doneWhen = command.doneWhen
         task.brief = command.brief
+        task.headless = command.headless ?? false
         task.force = command.force ?? false
         switch action {
         case .spawn:

@@ -85,6 +85,7 @@ struct CortlandCtl {
                 var out: [String: Any] = ["pane_id": pane["pane_id"] ?? "", "short_id": pane["short_id"] ?? ""]
                 if args.first == "run" { out["state"] = "running" } else { out["worker"] = pane["worker"] ?? "" }
                 if let name = pane["name"] { out["name"] = name }
+                if pane["headless"] as? Bool == true { out["headless"] = true }
                 printCompactJSON(out)
             } else if args.first == "task", ["new", "status", "accept", "done"].contains(args.dropFirst().first ?? "") {
                 printJSON(response["result"] ?? [:])
@@ -531,6 +532,11 @@ struct CortlandCtl {
                     index += 1
                     continue
                 }
+                if option == "--headless" || option == "--pane" {
+                    request["headless"] = option == "--headless"
+                    index += 1
+                    continue
+                }
                 index += 1
                 guard index < args.count else { throw CLIError("\(option) requires a value") }
                 switch option {
@@ -730,8 +736,10 @@ struct CortlandCtl {
           task new <request | -> [--title t]               start a task with the person's request, verbatim;
                               this pane becomes its lead. Prints the task id and its file.
           task spawn <task> [--role r] [--part text] [--done-when text] [--name n] [--direction d]
-                    [--cwd dir] [--worktree branch] [--brief | --no-brief] -- command...
-                              start the task's next worker; an agent CLI gets Cortland's brief
+                    [--cwd dir] [--worktree branch] [--brief | --no-brief] [--headless | --pane] -- command...
+                              start the task's next worker; an agent CLI gets Cortland's brief.
+                              --headless starts it with no pane (read, send, ask, report and
+                              wait work the same); --pane overrides [tasks] headless_workers
           task status [task] | note <task> <text | -> | accept <worker> [message]
           task close <worker> [--force] | done <task> [--summary text] [--force]
           ask <text | -> | report <text | ->               from a task's worker, to its lead

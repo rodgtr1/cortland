@@ -221,6 +221,7 @@ extension DaemonServer {
         // unparseable config file can never leave cortlandd more permissive than Ask.
         approvalConfig = ApprovalConfig(mode: "ask")
         telemetryRates = TelemetryRates.defaults
+        headlessWorkers = false
 
         guard let text = try? String(contentsOfFile: path, encoding: .utf8),
               let table = try? TOMLTable(string: text) else {
@@ -239,6 +240,9 @@ extension DaemonServer {
             if let wt = approvalTable["worktree_auto_approve"]?.bool {
                 approvalConfig.worktreeAutoApprove = wt
             }
+        }
+        if let headless = table["tasks"]?.table?["headless_workers"]?.bool {
+            headlessWorkers = headless
         }
         if let telemetryTable = table["telemetry"]?.table,
            let ratesTable = telemetryTable["rates"]?.table {
@@ -439,7 +443,10 @@ extension DaemonServer {
             }
         }
 
-        // 4. Parked approval client hangup checks.
+        // 4. wait_output deadlines on panes no window shows.
+        expireOutputWaiters(at: t)
+
+        // 5. Parked approval client hangup checks.
         if !parkedApprovals.isEmpty, t - lastHangupCheckAt >= Self.hangupCheckIntervalMs {
             lastHangupCheckAt = t
             for entry in parkedApprovals {
@@ -465,6 +472,9 @@ extension DaemonServer {
         }
         for run in pendingPaneRuns {
             waits.append(run.sendEnterAt - t)
+        }
+        for waiter in outputWaiters {
+            waits.append(waiter.deadlineAt - t)
         }
         for waiter in statusWaiters {
             waits.append(waiter.deadlineAt - t)
@@ -761,6 +771,11 @@ extension DaemonServer {
             if let exit = session.exit {
                 entry["exited"] = .bool(true)
                 entry["exitCode"] = .number(Double(exit.code))
+            }
+            // A worker started with no pane: the window lists it rather than reopening it.
+            if session.meta["headless"]?.boolValue == true {
+                entry["headless"] = .bool(true)
+                entry["meta"] = .object(session.meta)
             }
             sessionsObj[session.id] = .object(entry)
         }
@@ -1080,7 +1095,9 @@ extension DaemonServer {
             "pane_list", "agent_list", "pane_current", "pane_rename",
             "pane_send_text", "pane_run", "pane_send_key", "wait_agent_status",
         ]
-        if windowClient != nil, windowPreferredActions.contains(action) {
+        // Except for a pane no window shows (a headless worker): cortlandd answers for it.
+        if windowClient != nil, windowPreferredActions.contains(action),
+           sessionNoWindowShows(root["pane_id"]?.stringValue ?? "") == nil {
             forwardToWindow(client, request: root, callerPane: callerPaneId)
             return
         }
@@ -1091,6 +1108,7 @@ extension DaemonServer {
             "pane_current", "pane_close", "pane_send_text", "pane_run", "pane_send_key",
             "pane_rename", "events", "wait_agent_status", "approval_list",
             "pane_message", "wait_children", "task_accept", "task_close", "pane_split",
+            "pane_read", "wait_output",
         ]
         if namedTargetActions.contains(action), let rawPane = req["pane_id"]?.stringValue, !rawPane.isEmpty {
             if let uuid = UUID(uuidString: rawPane) {
@@ -1107,7 +1125,8 @@ extension DaemonServer {
                        (findWorkerById(rawPane) != nil || evictedTask(matching: rawPane) != nil) {
                         paneId = rawPane
                     } else if windowClient != nil,
-                              ["pane_split", "pane_message", "wait_children", "task_accept", "task_close"].contains(action) {
+                              ["pane_split", "pane_message", "wait_children", "task_accept", "task_close",
+                               "pane_read", "wait_output"].contains(action) {
                         // A window may own an editor, in-process (LocalPty) pane, or local worker unknown to cortlandd.
                         paneId = rawPane
                     } else {
@@ -1431,7 +1450,7 @@ extension DaemonServer {
 
         case "pane_close":
             guard UUID(uuidString: paneId) != nil else { invalid(); return }
-            if windowClient != nil {
+            if windowClient != nil, sessionNoWindowShows(paneId) == nil {
                 forwardToWindow(client, request: req, callerPane: callerPaneId)
                 return
             }
@@ -1457,7 +1476,23 @@ extension DaemonServer {
         case let a where a.hasPrefix("task_"):
             handleTask(client: client, action: a, req: req, paneId: paneId, callerPane: callerPaneId)
 
-        case "new_tab", "pane_focus", "pane_read", "wait_output",
+        case "pane_read", "wait_output":
+            // A pane a window shows is read there, from what it draws.
+            if windowClient != nil, sessionNoWindowShows(paneId) == nil {
+                forwardToWindow(client, request: root, callerPane: callerPaneId)
+                return
+            }
+            guard UUID(uuidString: paneId) != nil, let session = findSession(paneId: paneId) else {
+                replyControl(client, ipcFail(req["pane_id"] == nil ? "Invalid arguments for command: \(action)" : "Terminal pane not found"))
+                return
+            }
+            if action == "pane_read" {
+                handleDaemonPaneRead(client: client, req: req, session: session)
+            } else {
+                handleDaemonWaitOutput(client: client, req: req, session: session)
+            }
+
+        case "new_tab", "pane_focus",
              "agent_ready", "agent_busy", "agent_done", "agent_idle",
              "extension_validate", "extension_install", "extension_update",
              "verify_run", "focus_attention":

@@ -326,6 +326,19 @@ extension DaemonReattachTests {
         XCTAssertNotEqual(window.panes[1].id, other.id)
     }
 
+    /// A worker started with no pane stays without one; the session beside it reopens.
+    func testAHeadlessSessionIsNotReopenedAsATab() throws {
+        try startDaemon()
+        try spawnShell("headless", meta: ["headless": .bool(true)])
+        try spawnShell("s")
+        let window = launchInTheApp()
+        window.tabs.reopenLostSessions()
+        waitUntil("the other reopens") { window.panes.count == 2 && self.sessionID(window.panes[1]) == "s" }
+        pause(0.8)
+        XCTAssertEqual(window.tabs.tabs.count, 2)
+        XCTAssertEqual(session("headless")?.attached, false)
+    }
+
     func testALostSessionThatExitedShowsItsOutput() throws {
         try startDaemon()
         try spawn("s", "while [ ! -e go ]; do sleep 0.02; done; echo final-''words; exit 3")

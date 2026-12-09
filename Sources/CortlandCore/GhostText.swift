@@ -9,14 +9,14 @@ import SwiftTerm
 /// text from input the user actually typed. Marking it at read time keeps the
 /// screen text honest: the suggestion is visible (an agent may still choose to
 /// accept it with right-arrow) but can't be mistaken for typed input.
-nonisolated enum GhostText {
-    static let markerPrefix = "⟦suggested, not typed: "
-    static let markerSuffix = "⟧"
+public enum GhostText {
+    public static let markerPrefix = "⟦suggested, not typed: "
+    public static let markerSuffix = "⟧"
 
     /// How a cell participates in a ghost run. Only written cells count:
     /// erased/never-written cells (code 0) end the run because their fill
     /// attribute says nothing about what a program drew there.
-    enum CellKind {
+    public enum CellKind: Sendable {
         /// Written, ghost-styled, and visible content (not a space).
         case ghost
         /// Written space carrying the ghost style — joins two ghost words but
@@ -29,7 +29,7 @@ nonisolated enum GhostText {
     /// Ghost styling is dim, or a mid-gray foreground, on the default
     /// background. Inverse or explicitly colored backgrounds are status bars
     /// and selections, never suggestions.
-    static func isGhostStyled(fg: Attribute.Color, bg: Attribute.Color, style: CharacterStyle) -> Bool {
+    public static func isGhostStyled(fg: Attribute.Color, bg: Attribute.Color, style: CharacterStyle) -> Bool {
         if style.contains(.inverse) || style.contains(.invisible) { return false }
         switch bg {
         case .defaultColor, .defaultInvertedColor: break
@@ -59,7 +59,7 @@ nonisolated enum GhostText {
     /// NUL through `getCharacter()`. Box/block-drawing characters are `other`
     /// even when ghost-styled: TUI frames (Claude Code's input-box border) are
     /// drawn dim too, and a suggestion never contains them.
-    static func kind(character: Character, ghostStyled: Bool) -> CellKind {
+    public static func kind(character: Character, ghostStyled: Bool) -> CellKind {
         guard character != "\0", ghostStyled else { return .other }
         if character == " " { return .ghostSpace }
         if let scalar = character.unicodeScalars.first,
@@ -72,7 +72,7 @@ nonisolated enum GhostText {
     /// spaces. Nil when the run holds no visible character — a suggestion
     /// always begins at the cursor, so dim content elsewhere on the row is
     /// left alone.
-    static func ghostRun(kinds: [CellKind], cursorCol: Int) -> Range<Int>? {
+    public static func ghostRun(kinds: [CellKind], cursorCol: Int) -> Range<Int>? {
         guard cursorCol >= 0, cursorCol < kinds.count else { return nil }
         var lastVisible: Int?
         var col = cursorCol
@@ -90,7 +90,7 @@ nonisolated enum GhostText {
 
     /// Renders the cursor row with any ghost run wrapped in the marker, or nil
     /// when the row has no ghost run (caller falls back to the plain read).
-    static func markedLine(_ line: BufferLine, cursorCol: Int) -> String? {
+    public static func markedLine(_ line: BufferLine, cursorCol: Int) -> String? {
         let cells = line.getData()
         let kinds = cells.map { cell in
             let attr = cell.attribute

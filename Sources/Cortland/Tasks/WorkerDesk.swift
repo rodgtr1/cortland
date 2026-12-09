@@ -585,6 +585,8 @@ extension AutomationCoordinator {
             guard var task = desk.tasks[taskID] else { return fail("No task \(taskID)") }
             if task.done { return fail("Task \(task.id) is done") }
             guard caller == task.leadPane else { return fail("Only the task's lead can start its workers") }
+            // Without cortlandd every worker needs a pane to run in.
+            if command.headless { return fail("A worker with no pane needs cortlandd") }
             guard var argv = command.command else { return invalid() }
             let part = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let doneWhen = (command.doneWhen ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
