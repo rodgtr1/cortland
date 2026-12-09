@@ -448,6 +448,24 @@ final class VerifyChecksTests: XCTestCase {
         XCTAssertNil(Verify.treeFingerprint(temp.path), "not a repository")
     }
 
+    func testTreeFingerprintSeesEditsToSkipWorktreeAndAssumeUnchangedFiles() throws {
+        let repo = try makeRepo("flagged")
+        try "b\n".write(to: repo.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        try Self.git(["add", "b.txt"], in: repo)
+        try Self.git(["commit", "-qm", "b"], in: repo)
+        try Self.git(["update-index", "--skip-worktree", "a.txt"], in: repo)
+        try Self.git(["update-index", "--assume-unchanged", "b.txt"], in: repo)
+        let index = repo.appendingPathComponent(".git/index")
+        let before = try Data(contentsOf: index)
+        let first = try XCTUnwrap(Verify.treeFingerprint(repo.path))
+        try "a edited\n".write(to: repo.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        let skipped = try XCTUnwrap(Verify.treeFingerprint(repo.path))
+        XCTAssertNotEqual(skipped, first, "an edit to a skip-worktree file counts")
+        try "b edited\n".write(to: repo.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
+        XCTAssertNotEqual(Verify.treeFingerprint(repo.path), skipped, "an edit to an assume-unchanged file counts")
+        XCTAssertEqual(try Data(contentsOf: index), before, "the real index keeps its bits")
+    }
+
     func testPassedRunCoversOnlyTheSameTreeAndCommands() {
         let commands = [Verify.Command(name: "t", command: "make test")]
         let passed = [Verify.CheckResult(name: "t", command: "make test", state: .passed, exitCode: 0)]

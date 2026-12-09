@@ -158,14 +158,38 @@ final class AgentStateDetector {
             return
         }
 
+        if state == .ready {
+            // Moving a selection with an arrow, or typing feedback, answers
+            // nothing: the prompt is still open, and held mail must not land
+            // in it. An answer goes back to idle, as cortlandd does, until
+            // output or a hook says what follows; the answered prompt still in
+            // the recent output doesn't count again.
+            guard let bytes, Self.isPromptAnswerKey(bytes) else { return }
+            let answered = Self.agentPromptMarkers(in: TerminalText.normalize(recentOutput))
+            recentOutput = ""
+            agentDoneTimer?.invalidate()
+            agentDoneTimer = nil
+            notifyStateChange(.idle)
+            suppressedPromptMarkers = answered
+            return
+        }
+
         recentOutput = ""
         agentDoneTimer?.invalidate()
         agentDoneTimer = nil
 
-        if state == .ready || state == .done {
+        if state == .done {
             notifyStateChange(.working)
             scheduleDoneAfterQuietPeriod()
         }
+    }
+
+    /// A question is on screen with no hook to say so: a heuristic prompt,
+    /// or Claude's folder trust prompt before its hooks start. Text typed in
+    /// with Enter would answer it (the trust prompt's default is "No, exit"),
+    /// so mail and check failures wait, as cortlandd's `runsAgent` has them.
+    var isAskingWithoutHook: Bool {
+        state == .ready && !hasExplicitStatus
     }
 
     /// Whether an input chunk plausibly ANSWERS an interactive agent prompt:
@@ -249,7 +273,9 @@ final class AgentStateDetector {
         // requests are answered without a hook ever reporting .ready, so an
         // escalation to the human is visible on screen and nowhere else.
         if state == .working && (!hasExplicitStatus || escalationWatch) {
-            startBlockedPolling(suppressingVisiblePrompt: previousState == .ready)
+            // From ready, or from idle after an answer (`handleUserInput`), the
+            // answered dialog may still be on screen.
+            startBlockedPolling(suppressingVisiblePrompt: previousState == .ready || !suppressedPromptMarkers.isEmpty)
         } else {
             stopBlockedPolling()
         }

@@ -2066,6 +2066,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         hasUnsentInput || lastKeyAt.map { Date().timeIntervalSince($0) < 1.5 } ?? false
     }
 
+    /// A question is on screen with no hook to say so; mail and check
+    /// failures wait (`AgentStateDetector.isAskingWithoutHook`).
+    var isAskingWithoutHook: Bool { agentStateDetector.isAskingWithoutHook }
+
     /// The pane's program is still running (a worker's command, or the shell).
     var isProcessRunning: Bool {
         pty?.isRunning == true

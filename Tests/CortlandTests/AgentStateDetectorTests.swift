@@ -93,11 +93,46 @@ final class AgentStateDetectorTests: XCTestCase {
         XCTAssertEqual(detector.state, .done)
     }
 
-    func testUserInputFlipsReadyBackToWorking() {
-        let detector = AgentStateDetector()
-        detector.processHeuristics(chunk: "Do you want to proceed?")
+    /// With no hook, moving a selection or typing feedback answers nothing:
+    /// the prompt stays open, so held mail stays out of it. Enter or a digit
+    /// answers it, and the pane goes back to idle, as cortlandd has it.
+    func testOnlyAnAnswerKeyMovesAnUnhookedPromptOnAndItGoesToIdle() {
+        let detector = AgentStateDetector(doneQuietPeriod: 60, blockedPollInterval: 60)
+        detector.processHeuristics(chunk: "Do you trust the files in this folder?")
         XCTAssertEqual(detector.state, .ready)
+        XCTAssertTrue(detector.isAskingWithoutHook)
+        detector.handleUserInput(bytes: [UInt8]("\u{1B}[B".utf8)[...]) // arrow down
+        detector.handleUserInput(bytes: [UInt8]("y".utf8)[...])
+        detector.handleUserInput(bytes: [0x1B][...])
         detector.handleUserInput()
+        XCTAssertEqual(detector.state, .ready)
+        XCTAssertTrue(detector.isAskingWithoutHook)
+
+        detector.handleUserInput(bytes: [0x0D][...])
+        XCTAssertEqual(detector.state, .idle)
+        XCTAssertFalse(detector.isAskingWithoutHook)
+        // The answered prompt's text, redrawn, doesn't ask again.
+        detector.processHeuristics(chunk: "Do you trust the files in this folder?")
+        XCTAssertEqual(detector.state, .idle)
+
+        let digit = AgentStateDetector(doneQuietPeriod: 60, blockedPollInterval: 60)
+        digit.processHeuristics(chunk: "Do you want to proceed?")
+        digit.handleUserInput(bytes: [UInt8]("1".utf8)[...])
+        XCTAssertEqual(digit.state, .idle)
+    }
+
+    func testAHookedReadyIsNotAskingWithoutHook() {
+        let detector = AgentStateDetector()
+        detector.handleStatusToken("ready")
+        XCTAssertFalse(detector.isAskingWithoutHook)
+    }
+
+    func testAnyKeyStillMovesAnUnhookedDoneToWorking() {
+        let detector = AgentStateDetector(doneQuietPeriod: 0.05, blockedPollInterval: 60)
+        detector.processHeuristics(chunk: "Thinking…")
+        spinMainRunLoop(until: { detector.state == .done })
+        XCTAssertEqual(detector.state, .done)
+        detector.handleUserInput(bytes: [UInt8]("y".utf8)[...])
         XCTAssertEqual(detector.state, .working)
     }
 
@@ -510,10 +545,13 @@ final class AgentStateDetectorTests: XCTestCase {
         var screen = "Do you want to proceed?"
         detector.readVisibleScreen = { screen }
 
-        // Prompt visible → ready; the user answers it (keystroke) → working.
+        // Prompt visible → ready; the user answers it → idle, and the agent
+        // goes back to work.
         detector.processHeuristics(chunk: "Do you want to proceed?")
         XCTAssertEqual(detector.state, .ready)
-        detector.handleUserInput()
+        detector.handleUserInput(bytes: [0x0D][...])
+        XCTAssertEqual(detector.state, .idle)
+        detector.processHeuristics(chunk: "Running… (esc to interrupt)")
         XCTAssertEqual(detector.state, .working)
 
         // The answered dialog's text lingers on screen for a few redraws — it

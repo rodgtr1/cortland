@@ -47,11 +47,15 @@ final class PromptBeforeHooksTests: XCTestCase {
         let asked = TaskMessageReply.lines(command: "ask", result: ["task": "t1", "delivered": true])
         XCTAssertEqual(asked.out, "Sent to the lead. The answer arrives in your input.")
         XCTAssertNil(asked.err)
-        // Queued for a lead with no agent running: still only the warning.
+        // Queued for a lead with no agent taking messages yet: it arrives later.
         let queued = TaskMessageReply.lines(command: "report", result: ["delivered": false, "queued": true])
-        XCTAssertNil(queued.out)
-        XCTAssertEqual(queued.err, "warning: the lead's pane isn't taking messages; the report is only in the task file")
-        XCTAssertEqual(TaskMessageReply.lines(command: "ask", result: ["delivered": false]).err,
-                       "warning: the lead's pane isn't taking messages; the question is only in the task file")
+        XCTAssertEqual(queued.out, "Queued for the lead: it arrives once an agent there can take it.")
+        XCTAssertNil(queued.err)
+        XCTAssertEqual(TaskMessageReply.lines(command: "ask", result: ["delivered": false, "queued": true]).out,
+                       "Queued for the lead: it arrives once an agent there can take it. The answer arrives in your input.")
+        // The lead's pane is gone: saved, with a warning.
+        let gone = TaskMessageReply.lines(command: "ask", result: ["delivered": false])
+        XCTAssertEqual(gone.out, "Saved in the task file.")
+        XCTAssertEqual(gone.err, "warning: the lead's pane isn't taking messages; the question is only in the task file")
     }
 }

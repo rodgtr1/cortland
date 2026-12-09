@@ -606,6 +606,26 @@ final class WorkerDeskTests: XCTestCase {
         waitUntil("it is delivered") { self.coordinator.desk.outbox[pane.id] == nil }
     }
 
+    /// Typed in with Enter, mail would answer a question no hook reports
+    /// (Claude's trust prompt defaults to "No, exit"), so it waits; an arrow
+    /// key answers nothing, and Enter does.
+    func testMailWaitsWhileAPromptWithNoHookIsOnScreen() throws {
+        let terminal = try runningCat(["/bin/sh", "-c", "printf 'Do you trust the files in this folder?\\n'; exec cat"])
+        defer { terminal.terminateProcess() }
+        let pane = try XCTUnwrap(tab.panes.first { $0.terminalViewController === terminal })
+        waitUntil("the prompt is seen") { terminal.isAskingWithoutHook }
+        coordinator.deliver("the message", to: pane.id)
+        XCTAssertEqual(coordinator.desk.outbox[pane.id], ["the message"], "held while the prompt is open")
+        let view = try terminalView(of: terminal)
+        type(view, "\u{1B}[B")
+        XCTAssertTrue(terminal.isAskingWithoutHook, "an arrow answers nothing")
+        RunLoop.main.run(until: Date() + 2)
+        XCTAssertEqual(coordinator.desk.outbox[pane.id], ["the message"], "still held")
+        type(view, "\r")
+        XCTAssertFalse(terminal.isAskingWithoutHook)
+        waitUntil("delivered once it's answered") { self.coordinator.desk.outbox[pane.id] == nil }
+    }
+
     func testSendSaysWhenItsMessageIsHeld() throws {
         let terminal = try runningCat()
         defer { terminal.terminateProcess() }
