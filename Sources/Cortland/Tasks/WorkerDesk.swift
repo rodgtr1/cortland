@@ -126,7 +126,8 @@ extension AutomationCoordinator {
 
     /// Types the pane's next message, unless the person is typing there: a
     /// message never lands in the middle of their sentence, or gets glued onto
-    /// text they haven't sent. One at a time, at least 800 ms apart.
+    /// text they haven't sent. Nor while a question is on screen with no hook
+    /// to say so: it would answer it. One at a time, at least 800 ms apart.
     private func flushOutbox(_ paneID: UUID) {
         guard !desk.flushing.contains(paneID) else { return }
         let terminal = pane(paneID)?.terminalViewController
@@ -139,7 +140,7 @@ extension AutomationCoordinator {
             desk.outbox[paneID] = nil
             return
         }
-        let typing = terminal.isBeingTypedIn
+        let typing = terminal.isBeingTypedIn || terminal.isAskingWithoutHook
         if terminal.hasUnsentInput {
             terminal.setNotice(WorkerDesk.heldNotice)
         } else if terminal.noticeText == WorkerDesk.heldNotice {

@@ -1606,7 +1606,7 @@ extension MainWindowController: SidebarContainerDelegate {
                 return VerifyModel.PaneInfo(
                     id: pane.id,
                     directory: dir,
-                    runsAgent: pane.agentState != .idle && pane.terminalViewController != nil,
+                    runsAgent: pane.agentState != .idle && pane.terminalViewController.map { !$0.isAskingWithoutHook } == true,
                     label: "\(name) · \(place)",
                     worktree: WorkspaceResolver.linkedWorktreeRoot(from: dir)
                 )
@@ -1706,7 +1706,8 @@ extension MainWindowController: SidebarContainerDelegate {
                     id: pane.id,
                     label: "\(name) · \(place)",
                     directory: dir,
-                    runsAgent: pane.paneType == .terminal && pane.agentState != .idle && pane.terminalViewController != nil,
+                    runsAgent: pane.paneType == .terminal && pane.agentState != .idle
+                        && pane.terminalViewController.map { !$0.isAskingWithoutHook } == true,
                     worktree: dir.flatMap { WorkspaceResolver.linkedWorktreeRoot(from: $0) }
                 )
             }

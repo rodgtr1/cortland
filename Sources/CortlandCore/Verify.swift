@@ -684,13 +684,48 @@ public enum Verify {
                 try? FileManager.default.removeItem(atPath: copy)
                 done(tree)
             }
-            git(["add", "-A", "--", "."], env) { added in
-                guard let added, added.succeeded else { return finish(nil) }
-                git(["write-tree"], env) { written in
-                    let tree = written?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    finish(written?.succeeded == true && !tree.isEmpty ? tree : nil)
+            // The copy keeps skip-worktree and assume-unchanged bits, and
+            // `add -A` skips those entries, so an edit to one wouldn't change
+            // the tree. Clear them in the copy only.
+            git(["ls-files", "-v", "-z"], env) { listed in
+                guard let listed, listed.succeeded else { return finish(nil) }
+                let flagged = skipOrAssumeUnchangedPaths(listed.stdout)
+                // update-index applies only the first of these flags per call,
+                // so each runs on its own; a path without that bit is left as it is.
+                var clears: [[String]] = []
+                for flag in ["--no-skip-worktree", "--no-assume-unchanged"] {
+                    for start in stride(from: 0, to: flagged.count, by: 300) {
+                        clears.append(["update-index", flag, "--"] + flagged[start..<min(start + 300, flagged.count)])
+                    }
                 }
+                func clear(_ remaining: ArraySlice<[String]>) {
+                    guard let args = remaining.first else {
+                        git(["add", "-A", "--", "."], env) { added in
+                            guard let added, added.succeeded else { return finish(nil) }
+                            git(["write-tree"], env) { written in
+                                let tree = written?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                finish(written?.succeeded == true && !tree.isEmpty ? tree : nil)
+                            }
+                        }
+                        return
+                    }
+                    git(args, env) { done in
+                        guard let done, done.succeeded else { return finish(nil) }
+                        clear(remaining.dropFirst())
+                    }
+                }
+                clear(clears[...])
             }
+        }
+    }
+
+    /// Paths from `git ls-files -v -z` output marked skip-worktree (`S`/`s`)
+    /// or assume-unchanged (a lowercase tag).
+    static func skipOrAssumeUnchangedPaths(_ lsFilesOutput: String) -> [String] {
+        lsFilesOutput.split(separator: "\0").compactMap { entry in
+            guard entry.count > 2, let tag = entry.first else { return nil }
+            guard tag.isLowercase || tag == "S" else { return nil }
+            return String(entry.dropFirst(2))
         }
     }
 
