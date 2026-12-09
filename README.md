@@ -2,7 +2,7 @@
 
 ![Cortland's Agents panel showing live agent status and per-agent context-usage bars](screenshot-agents-panel.png)
 
-Cortland is a native macOS terminal built for AI agents. (Formerly Sidekick:
+Cortland is a native macOS terminal made for AI agents. (Formerly Sidekick:
 same app, new name. Upgrading carries your `~/.config/sidekick` settings over
 to `~/.config/cortland` and rewires the agent hooks on first launch.)
 
@@ -490,7 +490,7 @@ Closing a pane or tab still ends what runs in it.
   close its tab.
 - **To make ending everything the default**, set `keep_running_on_quit = false`
   under `[sessions]` in `config.toml`.
-- **Stop All Sessions**, in the command palette, ends every agent and command
+- **End All Sessions**, in the command palette, ends every agent and command
   in `cortlandd`, after asking.
 - **While Cortland is quit**, agents can still finish tasks together, and
   `cortland-ctl` works except for commands that need the window, such as
