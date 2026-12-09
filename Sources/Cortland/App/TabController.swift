@@ -440,7 +440,7 @@ final class TabController: NSObject {
     }
 
     /// Closes panes without asking. If that leaves no tab, opens one.
-    private func closePanes(_ panes: [PaneModel]) {
+    func closePanes(_ panes: [PaneModel]) {
         let shown = activeTab?.id
         for tab in tabs {
             let closing = tab.panes.filter(panes.contains)

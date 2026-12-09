@@ -1140,15 +1140,17 @@ extension DaemonServer {
                     let closeReq: [String: JSONValue] = [
                         "action": .string("pane_close"),
                         "pane_id": .string(wp),
+                        "force": .bool(true),  // even alone in its tab
                     ]
                     let clientFd = client.fd
                     forwardToWindow(client, request: closeReq, callerPane: callerPane) { [weak self] resp in
                         guard let self else { return }
-                        if resp["no_window"]?.boolValue == true, let stillAlive = self.findSession(paneId: wp) {
+                        let noWindow = resp["no_window"]?.boolValue == true
+                        if noWindow, let stillAlive = self.findSession(paneId: wp) {
                             self.destroy(stillAlive)
                         }
                         guard let c = self.controlClients[clientFd], !c.closed else { return }
-                        self.replyControl(c, ipcOk())
+                        self.replyControl(c, noWindow || resp["ok"]?.boolValue == true ? ipcOk() : resp)
                     }
                     return
                 }

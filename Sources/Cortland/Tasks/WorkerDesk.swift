@@ -515,10 +515,20 @@ extension AutomationCoordinator {
         return nil
     }
 
-    /// Closes a worker's pane, unless it's alone in its tab.
-    func closeWorkerPane(_ id: UUID) {
-        guard let context = automationPane(id: id), context.tab.panes.count > 1 else { return }
-        context.controller.closePane(id: id)
+    /// Closes a worker's pane, and its tab if it's alone there. Returns why
+    /// it's still open, or nil.
+    @discardableResult
+    func closeWorkerPane(_ id: UUID) -> String? {
+        func openTab() -> TabModel? {
+            host?.automationTabs.first { $0.panes.contains { $0.id == id } }
+        }
+        guard let tab = openTab(), let pane = tab.panes.first(where: { $0.id == id }) else { return nil }
+        if tab.panes.count > 1 {
+            host?.automationSplitController(forTab: tab.id)?.closePane(id: id)
+        } else {
+            host?.automationClosePane(pane)
+        }
+        return openTab() == nil ? nil : "Cortland couldn't close the worker's pane"
     }
 
     func handleTask(
@@ -696,7 +706,7 @@ extension AutomationCoordinator {
             if !command.force, let why = closeBlocker(task.workers[index]) {
                 return fail("\(task.workers[index].id) is \(why); pass --force to close it anyway")
             }
-            closeWorkerPane(workerPane)
+            if let error = closeWorkerPane(workerPane) { return fail(error) }
             completion(IPCResponse())
 
         case .done:

@@ -20,6 +20,8 @@ protocol AutomationHost: DiffApprovalHost {
     func automationSplitController(forTab tabID: UUID) -> PaneSplitController?
     /// Returns false when the tab cap refused the tab.
     func automationCreateNewTab(workingDirectory: String?) -> Bool
+    /// Closes the pane without asking, and its tab if it's alone there.
+    func automationClosePane(_ pane: PaneModel)
     func automationOpenFile(_ url: URL)
     func automationSetActiveTabAgentState(_ state: AgentState)
     /// `verify_run`: runs the checks for the pane's repository; `done` gets
@@ -28,6 +30,8 @@ protocol AutomationHost: DiffApprovalHost {
 }
 
 extension AutomationHost {
+    func automationClosePane(_ pane: PaneModel) {}
+
     func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void) {
         done(.failed("Checks aren't available in this window"))
     }
@@ -611,9 +615,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .paneFocus(let ref):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneFocus(paneID: paneID, completion: completion)
-        case .paneClose(let ref):
+        case .paneClose(let ref, let force):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
-            handlePaneClose(paneID: paneID, completion: completion)
+            handlePaneClose(paneID: paneID, force: force, completion: completion)
         case .paneSendText(let ref, let text):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneSendText(paneID: paneID, text: text, completion: completion)
@@ -1408,11 +1412,16 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         )))
     }
 
-    private func handlePaneClose(paneID: UUID, completion: @escaping @Sendable (IPCResponse) -> Void) {
+    private func handlePaneClose(paneID: UUID, force: Bool, completion: @escaping @Sendable (IPCResponse) -> Void) {
         // closePane(id:) skips the unsaved-edits prompt the mouse and keyboard
         // paths show, so refuse rather than silently drop a dirty buffer.
         if automationPane(id: paneID)?.pane.editorViewController?.isModified == true {
             completion(IPCResponse(ok: false, error: "Pane has unsaved changes; save or close it in Cortland first"))
+            return
+        }
+        if force {
+            let error = closeWorkerPane(paneID)
+            completion(IPCResponse(ok: error == nil, error: error))
             return
         }
         guard let context = automationPane(id: paneID), context.controller.closePane(id: paneID) else {

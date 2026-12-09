@@ -463,7 +463,8 @@ nonisolated enum IPCCommandType {
     case task(TaskCommand)
     case paneRename(paneID: PaneRef, name: String)
     case paneFocus(paneID: PaneRef)
-    case paneClose(paneID: PaneRef)
+    /// `force` is cortlandd closing a task's worker, which may be alone in its tab.
+    case paneClose(paneID: PaneRef, force: Bool = false)
     case paneSendText(paneID: PaneRef, text: String)
     case paneRun(paneID: PaneRef, text: String)
     case paneSendKey(paneID: PaneRef, key: String)
@@ -598,7 +599,7 @@ nonisolated enum IPCCommandType {
             return .command(.paneFocus(paneID: paneID))
         case "pane_close":
             guard let paneID = PaneRef(command.paneID) else { return .invalidArguments }
-            return .command(.paneClose(paneID: paneID))
+            return .command(.paneClose(paneID: paneID, force: command.force ?? false))
         case "pane_message":
             guard let paneID = PaneRef(command.paneID), let text = command.text,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

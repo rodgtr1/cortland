@@ -2207,6 +2207,10 @@ extension MainWindowController: AutomationHost {
         createNewTab(workingDirectory: workingDirectory)
     }
 
+    func automationClosePane(_ pane: PaneModel) {
+        tabController.closePanes([pane])
+    }
+
     func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void) {
         guard let cwd = tabs.lazy.flatMap(\.panes).first(where: { $0.id == paneID })?.resolvedWorkingDirectory() else {
             done(.failed("That pane isn't in a git repository"))
