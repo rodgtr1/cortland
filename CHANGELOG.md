@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 (2026-12-08)
 
 ### New features
 
+- **Tasks keep going when Cortland quits.** Tasks, messages between agents, and worktree commands now run in `cortlandd`, so a lead and its workers can finish a task with the app closed. Workers stay linked to their lead when it reopens, and open tasks come back if `cortlandd` restarts.
+- **`cortland-ctl` works while Cortland is closed**, except for commands that need the window, such as reading a pane. Agent status and edit approvals carry on too, with the new `cortland-ctl approval list`, `accept`, and `reject`.
 - **One Changes panel (⇧⌘G)** replaces Git and Worktrees. Pick a worktree to see its files, commits, checks, and pull request, and to commit, merge, or remove it. It follows the focused pane until you pick one.
 - **A worktree without its own `.cortland/verify.toml`** uses the main checkout's.
 - **Session Recall shows the last thing you asked** on each row, searches it, and lists the sessions you used most recently first.
@@ -17,6 +19,11 @@
 
 ### Fixes
 
+- **A message from another agent waits for a prompt you haven't sent**, even if you quit and reopen Cortland.
+- **The Pull button works when both sides have new commits.** It merges unless your git config says otherwise.
+- **Clicking a file in the Changes panel** shows that file, instead of leaving the changes pane on This turn.
+- **Committing with nothing staged** says so, instead of reporting a failed commit.
+- **The Changes panel** no longer wastes space on checks and buttons.
 - **A task worker's checks wait until it reports**, instead of running after each of its turns and holding up its own builds. Workers are told to build and test with `cortland-ctl verify --wait`.
 - **Open PR never pushes to the base branch.** A branch made from `origin/main` could push its commits to `main`.
 - **An agent in a worktree inside its repository's folder** no longer counts as the main checkout's.

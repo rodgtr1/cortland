@@ -490,8 +490,9 @@ Closing a pane or tab still ends what runs in it.
   under `[sessions]` in `config.toml`.
 - **Stop All Sessions**, in the command palette, ends every agent and command
   in `cortlandd`, after asking.
-- **While Cortland is quit**, `cortland-ctl` and the MCP server don't work, and
-  agents ask for edit approvals in their own terminal.
+- **While Cortland is quit**, agents can still finish tasks together, and
+  `cortland-ctl` works except for commands that need the window, such as
+  reading a pane.
 
 To turn it off and run terminals inside the app, start Cortland with
 `CORTLAND_DAEMON_PANES=0` in its environment (`launchctl setenv
