@@ -1,0 +1,56 @@
+name: Bug report
+description: Something in Cortland for Mac doesn't work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For a security problem, don't open an issue: see the security policy instead. On Linux? Report it at https://github.com/rodgtr1/cortland-linux/issues.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a tab in a git repository
+        2. Run claude
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: cortland-version
+    attributes:
+      label: Cortland version
+      description: Cortland > About Cortland.
+      placeholder: "0.14.0"
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      placeholder: "macOS 15.2"
+    validations:
+      required: true
+  - type: input
+    id: install
+    attributes:
+      label: How you installed it
+      placeholder: Homebrew, the DMG, or the install script
+  - type: input
+    id: agents
+    attributes:
+      label: Agent CLI and version, if one was involved
+      placeholder: "Claude Code 2.1.0"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Anything relevant from ~/Library/Logs/Cortland/ (Cortland.log, cortlandd.log). Check it for anything private before pasting.
+      render: text
