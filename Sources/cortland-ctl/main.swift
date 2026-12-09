@@ -753,7 +753,10 @@ struct CortlandCtl {
           worktree prune [--cwd dir]                       drop stale worktree entries
           verify [--pane pane] [--wait]                    run this repository's checks ([verify] commands, or its
                               allowed .cortland/verify.toml) as after an agent's turn;
-                              --wait prints the results as JSON and exits 1 if any failed
+                              --wait prints the results as JSON and exits 1 if any failed.
+                              A run in progress is joined; if the last run passed and no
+                              file or command changed since it began, that result comes
+                              back at once with "reused": true and nothing runs
           events [--follow] [--pane pane] [--type agent_state|command|diff]
                               stream events as JSONL; replays current pane state on connect
           extension validate <folder>                      check an extension folder (need not be installed);

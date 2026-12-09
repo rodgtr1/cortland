@@ -63,6 +63,10 @@ extension DaemonServer {
             return !task.done && ["starting", "working", "waiting on lead"].contains(task.workers[ref.index].status)
         }
         env.later = { [weak self] work in self?.checksLater.append(work) }
+        env.fingerprint = { [weak self] root, done in
+            guard let self else { return done(nil) }
+            self.treeFingerprint(root, done: done)
+        }
         model.environment = env
         model.onChange = { [weak self] in self?.updateChecks() }
         headlessChecksModel = model
@@ -183,30 +187,11 @@ extension DaemonServer {
     /// staged into a copy of the index (so the real one is never touched or
     /// locked) and written. Two turns' trees differ only if files changed.
     func treeFingerprint(_ root: String, done: @escaping (String?) -> Void) {
-        runGitAsync(arguments: ["rev-parse", "--git-path", "index"], currentDirectory: root, timeoutMs: 10_000) {
-            [weak self] located in
-            guard let self, located.succeeded else { return done(nil) }
-            var index = located.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !index.hasPrefix("/") { index = (root as NSString).appendingPathComponent(index) }
-            let copy = (NSTemporaryDirectory() as NSString)
-                .appendingPathComponent("cortlandd-turn-\(UUID().uuidString.prefix(12)).index")
-            // A new repository has none yet: git starts an empty one.
-            try? FileManager.default.copyItem(atPath: index, toPath: copy)
-            let env = Self.gitEnvironment(["GIT_INDEX_FILE=\(copy)"])
-            let finish = { (tree: String?) in
-                try? FileManager.default.removeItem(atPath: copy)
-                done(tree)
-            }
-            self.runProcessAsync(executable: "/usr/bin/git", arguments: ["-C", root, "add", "-A", "--", "."],
-                                 timeoutMs: 60_000, environment: env) { [weak self] added in
-                guard let self, added.succeeded else { return finish(nil) }
-                self.runProcessAsync(executable: "/usr/bin/git", arguments: ["-C", root, "write-tree"],
-                                     timeoutMs: 30_000, environment: env) { written in
-                    let tree = written.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                    finish(written.succeeded && !tree.isEmpty ? tree : nil)
-                }
-            }
-        }
+        Verify.treeFingerprint(root, git: { [weak self] args, env, next in
+            guard let self else { return next(nil) }
+            self.runProcessAsync(executable: "/usr/bin/git", arguments: ["-C", root] + args, timeoutMs: 60_000,
+                                 environment: Self.gitEnvironment(env.map { "\($0.key)=\($0.value)" })) { next($0) }
+        }, done: done)
     }
 
     /// The worker reported: if its turn already ended (it reported from a
@@ -339,8 +324,8 @@ extension DaemonServer {
                     self.replyControl(c, ipcFail(error))
                 case .started(let root):
                     self.replyControl(c, ipcOk(["root": .string(root), "status": .string("running")]))
-                case .finished(let root, let status, let checks):
-                    self.replyControl(c, ipcOk([
+                case .finished(let root, let status, let checks, let reused):
+                    var result: [String: JSONValue] = [
                         "root": .string(root),
                         "status": .string(status),
                         "passed": .number(Double(checks.filter { $0.state == .passed }.count)),
@@ -355,7 +340,10 @@ extension DaemonServer {
                                 "output_tail": .string(c.outputTail),
                             ])
                         }),
-                    ]))
+                    ]
+                    // Nothing ran: the last run passed on these same files.
+                    if reused { result["reused"] = .bool(true) }
+                    self.replyControl(c, ipcOk(result))
                 }
             }
         }

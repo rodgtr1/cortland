@@ -267,6 +267,9 @@ nonisolated struct IPCResult: Codable, Sendable {
     var passed: Int? = nil
     var failed: Int? = nil
     var checks: [IPCVerifyCheck]? = nil
+    /// `verify_run`: true when nothing ran, the last run having passed on
+    /// the same files with the same commands. Absent otherwise.
+    var reused: Bool? = nil
     /// `approval_list`: currently parked approval cards.
     var approvals: [IPCApprovalCard]? = nil
 

@@ -628,4 +628,86 @@ public enum Verify {
     public static func shouldAutoSend(_ s: Settings, roundsSoFar: Int) -> Bool {
         s.autoSend && roundsSoFar < s.maxAutoRounds
     }
+
+    // MARK: - Reusing a passing run
+
+    /// The last run in a checkout, when all of its checks passed: the
+    /// commands it ran, the working tree as it began (`treeFingerprint`),
+    /// and its results. A run of the same commands on the same tree would
+    /// test the same files, so it isn't run again: this is its answer.
+    public struct PassedRun: Equatable, Sendable {
+        public var tree: String
+        public var commands: [Command]
+        public var checks: [CheckResult]
+
+        /// The record of a finished run, nil unless every check passed and
+        /// its tree is known.
+        public init?(tree: String?, commands: [Command], checks: [CheckResult]) {
+            guard let tree, !tree.isEmpty, !checks.isEmpty, checks.allSatisfy({ $0.state == .passed }) else {
+                return nil
+            }
+            self.tree = tree
+            self.commands = commands
+            self.checks = checks
+        }
+
+        /// Whether a run of `commands` on `tree` would test what this one did.
+        public func covers(commands other: [Command], tree now: String?) -> Bool {
+            guard let now, !now.isEmpty else { return false }
+            return now == tree && other == commands
+        }
+    }
+
+    /// Runs `git -C root <args>` with `environment` added to git's own (and
+    /// GIT_OPTIONAL_LOCKS=0), and calls back with its result, nil when it
+    /// couldn't run.
+    public typealias GitEnvStep = (_ args: [String], _ environment: [String: String],
+                                   _ next: @escaping (ProcessResult?) -> Void) -> Void
+
+    /// The working tree of `root` as a tree id: every file but ignored ones,
+    /// staged into a copy of the index (so the real one is never touched or
+    /// locked) and written. Two trees differ only if files differ. nil when
+    /// git can't tell (not a repository, or it failed). One git command at a
+    /// time: cortlandd runs them on its event loop, the window on a
+    /// background queue.
+    public static func treeFingerprint(_ root: String, git: @escaping GitEnvStep, done: @escaping (String?) -> Void) {
+        git(["rev-parse", "--git-path", "index"], [:]) { located in
+            guard let located, located.succeeded else { return done(nil) }
+            var index = located.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !index.hasPrefix("/") { index = (root as NSString).appendingPathComponent(index) }
+            let copy = (NSTemporaryDirectory() as NSString)
+                .appendingPathComponent("cortland-tree-\(UUID().uuidString.prefix(12)).index")
+            // A new repository has none yet: git starts an empty one.
+            try? FileManager.default.copyItem(atPath: index, toPath: copy)
+            let env = ["GIT_INDEX_FILE": copy]
+            let finish = { (tree: String?) in
+                try? FileManager.default.removeItem(atPath: copy)
+                done(tree)
+            }
+            git(["add", "-A", "--", "."], env) { added in
+                guard let added, added.succeeded else { return finish(nil) }
+                git(["write-tree"], env) { written in
+                    let tree = written?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    finish(written?.succeeded == true && !tree.isEmpty ? tree : nil)
+                }
+            }
+        }
+    }
+
+    /// `treeFingerprint`, each git command run in turn here; blocks, so
+    /// never on the main thread.
+    public static func treeFingerprint(_ root: String, runner: ProcessRunning = ProcessRunner.shared) -> String? {
+        var out: String?
+        // Each step's git runs at once here, so `done` has been called on return.
+        treeFingerprint(root, git: { args, env, next in
+            next(try? runner.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/git"),
+                arguments: ["-C", root] + args,
+                currentDirectoryURL: URL(fileURLWithPath: root),
+                environment: env.merging(["GIT_OPTIONAL_LOCKS": "0"]) { a, _ in a },
+                timeout: 60
+            ))
+        }, done: { out = $0 })
+        return out
+    }
 }

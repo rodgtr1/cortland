@@ -1215,6 +1215,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             result.status = state.status.rawValue
             result.passed = state.passed
             result.failed = state.failed
+            if state.reused { result.reused = true }
             result.checks = state.checks.map {
                 IPCVerifyCheck(
                     name: $0.name,

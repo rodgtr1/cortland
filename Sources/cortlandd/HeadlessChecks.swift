@@ -39,6 +39,9 @@ final class HeadlessChecks {
         var holds: (_ pane: String) -> Bool = { _ in false }
         /// Runs `work` on the loop after what's running now.
         var later: (@escaping () -> Void) -> Void = { $0() }
+        /// The working tree of a root as a tree id (`Verify.treeFingerprint`),
+        /// calling back on the loop; nil when git can't tell.
+        var fingerprint: (_ root: String, _ done: @escaping (String?) -> Void) -> Void = { _, done in done(nil) }
     }
 
     enum Status: String { case off, checking, untrusted, declined, error, idle, done }
@@ -47,7 +50,9 @@ final class HeadlessChecks {
     /// What cortland-ctl verify gets, as the window's `VerifyModel.ControlReply`.
     enum Reply {
         case started(root: String)
-        case finished(root: String, status: String, checks: [Verify.CheckResult])
+        /// `reused`: nothing ran; these are the results of the last run,
+        /// which passed on the same files with the same commands.
+        case finished(root: String, status: String, checks: [Verify.CheckResult], reused: Bool)
         case failed(String)
     }
 
@@ -74,6 +79,13 @@ final class HeadlessChecks {
         var running = false
         var startedAt = Date()
         var cancelled = false
+        /// The working tree is being fingerprinted: no command has started.
+        var fingerprinting = true
+        /// The working tree as the run began; nil when git couldn't tell.
+        var tree: String?
+        /// cortland-ctl verify without --wait, answered once it's known
+        /// whether this run's commands start or a passing run is reused.
+        var startWaiters: [(Reply) -> Void] = []
 
         init(commands: [Verify.Command], seq: Int) {
             self.commands = commands
@@ -107,6 +119,10 @@ final class HeadlessChecks {
         var ranSeq = -1
         var run: Run?
         var waiters: [(Reply) -> Void] = []
+        /// The last run, when all its checks passed (`Verify.PassedRun`).
+        var lastPass: Verify.PassedRun?
+        /// The checks shown are the last pass's, reused: nothing ran.
+        var reused = false
 
         init(root: String) {
             self.root = root
@@ -348,10 +364,38 @@ final class HeadlessChecks {
         if let pane { r.pane = pane }
         r.checksTimeout = r.settings.timeoutSeconds
         r.checks = run.commands.map { Verify.CheckResult(name: $0.name, command: $0.command) }
+        r.reused = false
         r.run = run
         let root = r.root
-        environment.later { [weak self] in self?.startNext(root) }
+        // The tree first, before any command can read a file: a pass is
+        // only ever recorded for files as they were when it began.
+        environment.later { [weak self, weak run] in
+            guard let self, let run, !run.cancelled else { return }
+            self.environment.fingerprint(root) { [weak self, weak run] tree in
+                guard let self, let run else { return }
+                self.environment.later { [weak self] in self?.began(root, run: run, tree: tree) }
+            }
+        }
         return true
+    }
+
+    /// The run's tree is known: the last pass is its answer if it ran the
+    /// same commands on the same tree; otherwise its commands start.
+    private func began(_ root: String, run: Run, tree: String?) {
+        guard let r = roots[root], r.run === run, !run.cancelled, run.fingerprinting else { return }
+        run.fingerprinting = false
+        let starters = run.startWaiters
+        run.startWaiters = []
+        if let last = r.lastPass, last.covers(commands: run.commands, tree: tree) {
+            r.checks = last.checks
+            r.reused = true
+            r.waiters += starters
+            return complete(r)
+        }
+        run.tree = tree
+        r.lastPass = nil
+        for s in starters { s(.started(root: root)) }
+        startNext(root)
     }
 
     private func cancel(_ r: Root) {
@@ -359,12 +403,17 @@ final class HeadlessChecks {
         run.cancelled = true
         if run.job != 0 { environment.cancel(run.job) }
         r.run = nil
+        // A stopped run proves nothing about these files.
+        if !run.fingerprinting { r.lastPass = nil }
         for i in r.checks.indices where !r.checks[i].state.isSettled { r.checks[i].state = .cancelled }
         r.status = r.checks.isEmpty ? .idle : .done
+        let starters = run.startWaiters
+        run.startWaiters = []
+        for s in starters { s(.started(root: r.root)) }
     }
 
     private func startNext(_ root: String) {
-        guard let r = roots[root], let run = r.run, !run.running, !run.cancelled else { return }
+        guard let r = roots[root], let run = r.run, !run.running, !run.cancelled, !run.fingerprinting else { return }
         let index = run.index + 1
         if index >= run.commands.count { return complete(r) }
         run.index = index
@@ -387,6 +436,9 @@ final class HeadlessChecks {
 
     private func complete(_ r: Root) {
         let seq = r.run?.seq ?? r.changeSeq
+        if !r.reused, let run = r.run {
+            r.lastPass = Verify.PassedRun(tree: run.tree, commands: run.commands, checks: r.checks)
+        }
         r.run = nil
         r.ranSeq = seq
         r.status = .done
@@ -394,7 +446,7 @@ final class HeadlessChecks {
         completeHeadless(r, failed: failed)
         let waiters = r.waiters
         r.waiters = []
-        for w in waiters { w(.finished(root: r.root, status: r.status.rawValue, checks: r.checks)) }
+        for w in waiters { w(.finished(root: r.root, status: r.status.rawValue, checks: r.checks, reused: r.reused)) }
         changed()
     }
 
@@ -474,8 +526,11 @@ final class HeadlessChecks {
 
     // MARK: - cortland-ctl verify
 
-    /// Runs the checks for a pane's root. A run in progress is joined. `done`
-    /// gets `.started` at once without `wait`, or `.finished` when the run ends.
+    /// Runs the checks for a pane's root. A run in progress is joined. When
+    /// the last run passed and neither the working tree nor the commands
+    /// changed since it began, its result is the answer and nothing runs
+    /// (`began`). `done` gets `.started` without `wait` once the commands
+    /// start, or `.finished` when the run ends or a pass is reused.
     func runForPane(_ pane: String, root rootIn: String, wait: Bool, done: @escaping (Reply) -> Void) {
         guard !rootIn.isEmpty else { return done(.failed("That pane isn't in a git repository")) }
         let root = Verify.cleanPath(rootIn)
@@ -503,8 +558,13 @@ final class HeadlessChecks {
             }
         }
         guard let r = roots[root] else { return done(.failed("The checks couldn't start")) }
-        if !wait { return done(.started(root: root)) }
-        r.waiters.append(done)
+        guard let run = r.run else {
+            // Answered already: a pass reused at once.
+            return done(.finished(root: root, status: r.status.rawValue, checks: r.checks, reused: r.reused))
+        }
+        if wait { return r.waiters.append(done) }
+        if run.fingerprinting { return run.startWaiters.append(done) }
+        done(.started(root: root))
     }
 
     // MARK: - Status

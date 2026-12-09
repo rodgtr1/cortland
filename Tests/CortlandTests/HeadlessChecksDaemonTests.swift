@@ -677,6 +677,60 @@ while True:
         XCTAssertEqual(runs, 2, "the second joined the run under way")
     }
 
+    func testVerifyOnAHeadlessWorkerReusesAPassOnAnUnchangedTree() throws {
+        try startDaemon(config: verifyTable())
+        let repo = try makeRepo()
+        let (lead, task) = try startLead(in: repo)
+        let worker = try startWorker(lead: lead, task: task)
+        try "".write(to: root.appendingPathComponent("pass"), atomically: true, encoding: .utf8)
+
+        let first = try XCTUnwrap(try run(worker, ["action": "verify_run", "wait": true])["result"] as? [String: Any])
+        XCTAssertEqual(first["passed"] as? Int, 1, "\(first)")
+        XCTAssertNil(first["reused"])
+        XCTAssertEqual(runs, 1)
+
+        // Nothing changed: the pass is the answer, with or without --wait.
+        let again = try XCTUnwrap(try run(worker, ["action": "verify_run", "wait": true])["result"] as? [String: Any])
+        XCTAssertEqual(again["reused"] as? Bool, true, "\(again)")
+        XCTAssertEqual(again["status"] as? String, "done")
+        XCTAssertEqual(again["passed"] as? Int, 1)
+        XCTAssertEqual((again["checks"] as? [[String: Any]])?.first?["state"] as? String, "passed")
+        let noWait = try XCTUnwrap(try run(worker, ["action": "verify_run"])["result"] as? [String: Any])
+        XCTAssertEqual(noWait["reused"] as? Bool, true, "\(noWait)")
+        XCTAssertEqual(runs, 1)
+
+        // The worker edits, checks its work, ends its turn and reports: the
+        // checks for that turn are the ones it just ran.
+        try status(worker, "busy")
+        usleep(700_000)
+        try "edit\n".write(to: repo.appendingPathComponent("work.txt"), atomically: true, encoding: .utf8)
+        let checked = try XCTUnwrap(try run(worker, ["action": "verify_run", "wait": true])["result"] as? [String: Any])
+        XCTAssertNil(checked["reused"], "\(checked)")
+        XCTAssertEqual(runs, 2)
+        try status(worker, "done")
+        try report(worker)
+        usleep(1_500_000)
+        XCTAssertEqual(runs, 2, "the report's checks reused the pass")
+        XCTAssertEqual(mailCount(worker), 0)
+
+        // A changed file runs them.
+        try "more\n".write(to: repo.appendingPathComponent("work.txt"), atomically: true, encoding: .utf8)
+        let changed = try XCTUnwrap(try run(worker, ["action": "verify_run", "wait": true])["result"] as? [String: Any])
+        XCTAssertNil(changed["reused"], "\(changed)")
+        XCTAssertEqual(runs, 3)
+
+        // A failure isn't reused: the same files run again.
+        try FileManager.default.removeItem(at: root.appendingPathComponent("pass"))
+        try "fail\n".write(to: repo.appendingPathComponent("work.txt"), atomically: true, encoding: .utf8)
+        let failed = try XCTUnwrap(try run(worker, ["action": "verify_run", "wait": true])["result"] as? [String: Any])
+        XCTAssertEqual(failed["failed"] as? Int, 1, "\(failed)")
+        try "".write(to: root.appendingPathComponent("pass"), atomically: true, encoding: .utf8)
+        let rerun = try XCTUnwrap(try run(worker, ["action": "verify_run", "wait": true])["result"] as? [String: Any])
+        XCTAssertNil(rerun["reused"], "\(rerun)")
+        XCTAssertEqual(rerun["passed"] as? Int, 1)
+        XCTAssertEqual(runs, 5)
+    }
+
     func testChecksKeepCortlanddUpAndStopWhenTheSessionEnds() throws {
         try startDaemon(config: "[verify]\ncommands = [{ name = \"slow\", run = \"echo $$ > \(root.path)/check.pid; exec sleep 30\" }]\n",
                         idleTimeoutMs: 300, extraArgs: ["--exited-ttl", "0"])
