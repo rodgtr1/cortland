@@ -445,7 +445,8 @@ extension AutomationCoordinator {
                         tag = PaneTaskTag(title: worker.id, role: worker.role, status: badge.status, tone: badge.tone)
                     } else if task.leadPane == pane.id, !task.done {
                         let waiting = task.workers.filter { $0.status == "waiting on lead" || $0.status == "reported" }.count
-                        let open = task.workers.filter { $0.paneID.map { self.pane($0) != nil } ?? false }.count
+                        // Its workers with a pane, and those with none (headless).
+                        let open = task.workers.filter { $0.paneID.map(isOpenWorker) ?? false }.count
                         tag = PaneTaskTag(
                             title: task.id,
                             role: task.title.isEmpty ? "lead" : "lead · \(task.title)",
@@ -462,13 +463,18 @@ extension AutomationCoordinator {
             if summary == nil {
                 let paneIDs = Set(tab.panes.map(\.id))
                 summary = desk.tasks.values
-                    .filter { paneIDs.contains($0.leadPane) && $0.workers.contains { $0.paneID.map { self.pane($0) != nil } ?? false } }
+                    .filter { paneIDs.contains($0.leadPane) && $0.workers.contains { $0.paneID.map(isOpenWorker) ?? false } }
                     .max { $0.created < $1.created }
                     .map(taskSummary)
             }
             tab.task = summary
         }
         NotificationCenter.default.post(name: .workerDeskChanged, object: nil)
+    }
+
+    /// A worker's pane is open here, or cortlandd runs it with none.
+    private func isOpenWorker(_ paneID: UUID) -> Bool {
+        pane(paneID) != nil || headless[paneID] != nil
     }
 
     /// `task` and its workers for the Agents panel.

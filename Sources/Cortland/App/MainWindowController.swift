@@ -372,8 +372,12 @@ class MainWindowController: NSWindowController {
 
     /// Panes whose agent is actively running or waiting on the user — the
     /// states whose work is lost by quitting. Drives the close confirmation.
+    /// The panes quitting or closing the window would end: not the agent
+    /// view's, whose worker runs on headless.
+    private var closingPanes: [PaneModel] { tabs.filter { !$0.isAgentView }.flatMap(\.panes) }
+
     private var busyAgentPaneCount: Int {
-        tabs.reduce(0) { count, tab in
+        tabs.filter { !$0.isAgentView }.reduce(0) { count, tab in
             count + tab.panes.filter { $0.agentState == .working || $0.agentState == .ready }.count
         }
     }
@@ -406,14 +410,14 @@ class MainWindowController: NSWindowController {
         guard let confirmation = CloseConfirmation.quit(
             busyPaneCount: busyAgentPaneCount,
             modifiedFileNames: editors.map(\.fileName),
-            runningOn: CloseConfirmation.RunningOn(panes: tabs.flatMap(\.panes), config: config)
+            runningOn: CloseConfirmation.RunningOn(panes: closingPanes, config: config)
         ) else { return true }
 
         return runConfirmation(confirmation, dirtyEditors: editors)
     }
 
     private func keepOrEndConfirmation() -> CloseConfirmation? {
-        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: tabs.flatMap(\.panes)),
+        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: closingPanes),
                              confirmSessionClose: config.behavior.confirmClose)
     }
 
@@ -1130,6 +1134,10 @@ extension MainWindowController: TabBarDelegate {
     func tabBar(_ tabBar: TabBarView, didCloseTab index: Int) {
         // Mirror TabController.closeTab's last-tab guard so no confirmation
         // shows for a close that would be refused anyway.
+        if tabs[safe: index]?.isAgentView == true {
+            tabController.closeAgentView()
+            return
+        }
         guard tabs.count > 1, let tab = tabs[safe: index] else { return }
         guard confirmMouseClose(target: "tab", panes: tab.panes) else { return }
         closeTab(index: index)
@@ -1200,8 +1208,38 @@ extension MainWindowController: ActivityBarDelegate {
 }
 
 extension MainWindowController: SidebarContainerDelegate {
+    /// Not the agent view's: its worker is listed as headless.
     func sidebarContainerTabs(_ container: SidebarContainerView) -> [TabModel] {
-        tabs
+        tabs.filter { !$0.isAgentView }
+    }
+
+    func sidebarContainerHeadless(_ container: SidebarContainerView) -> [AgentDashboardViewController.HeadlessEntry] {
+        guard let coordinator = automationCoordinator else { return [] }
+        let viewing = tabs[safe: activeTabIndex]?.isAgentView == true ? tabController.agentViewPane : nil
+        return coordinator.headless.all.map { worker in
+            AgentDashboardViewController.HeadlessEntry(
+                worker: worker,
+                telemetry: coordinator.paneTelemetry[worker.paneID].map {
+                    PaneTelemetry(paneID: worker.paneID, usage: $0, costUSD: $0.estimatedCostUSD(rates: telemetryRates))
+                },
+                viewing: worker.paneID == viewing
+            )
+        }
+    }
+
+    func sidebarContainer(_ container: SidebarContainerView, didOpenHeadless paneID: UUID, title: String, keep: Bool) {
+        guard let worker = automationCoordinator?.headless[paneID] else { return }
+        if keep {
+            tabController.keepAsTab(worker, title: title)
+        } else {
+            tabController.showAgentView(worker, title: title)
+        }
+    }
+
+    func sidebarContainerCloseAgentView(_ container: SidebarContainerView) -> Bool {
+        guard tabController.agentView != nil else { return false }
+        tabController.closeAgentView(keepFocus: true)
+        return true
     }
 
     func sidebarContainer(_ container: SidebarContainerView, didRequestSwitchToTab index: Int) {
@@ -1346,6 +1384,11 @@ extension MainWindowController: SidebarContainerDelegate {
                 self?.sendReviewComments(text, toPane: paneID) ?? false
             }
         )
+        // The agent view takes no splits: the file opens in a tab of its own.
+        if currentTab.isAgentView {
+            openSinglePaneTab(pane: editorPane)
+            return
+        }
         currentTab.addPane(editorPane)
         // Add into the existing split tree rather than rebuilding it flat, so a
         // nested layout (e.g. a 2×2 grid) survives opening the editor. addPane
@@ -2010,6 +2053,11 @@ extension MainWindowController {
 
     func closeCurrentPane() {
         guard let tab = tabs[safe: activeTabIndex] else { return }
+        // The agent view detaches; its worker runs on, headless.
+        if tab.isAgentView {
+            tabController.closeAgentView()
+            return
+        }
 
         if tab.panes.count > 1 {
             guard let pane = currentPaneSplitController?.activePane,
@@ -2019,7 +2067,7 @@ extension MainWindowController {
             // ⇧⌘W on a tab's only pane falls through to closing the whole
             // window. One alert covers everything the window holds; close()
             // skips windowShouldClose so the busy-agent veto can't ask twice.
-            guard confirmKeyboardClose(target: "window", panes: tabs.flatMap(\.panes)) else { return }
+            guard confirmKeyboardClose(target: "window", panes: closingPanes) else { return }
             window?.close()
         } else {
             window?.performClose(nil)
@@ -2150,13 +2198,22 @@ extension MainWindowController: TabHost {
     func updateSidebarDirectory(_ path: String) {
         sidebarContainerView.updateFileTree(path: path)
     }
+
+    func didKeepHeadlessWorker(_ paneID: UUID) {
+        automationCoordinator?.headlessWorkerKept(paneID)
+    }
+
+    func agentViewDidChange() {
+        NotificationCenter.default.post(name: .headlessWorkersChanged, object: nil)
+    }
     // syncSidebarToActiveTab() and refreshAgentsBadge() are defined on the
     // class above and satisfy the rest of TabHost.
 }
 
 // MARK: - AutomationHost
 extension MainWindowController: AutomationHost {
-    var automationTabs: [TabModel] { tabs }
+    /// Not the agent view's: its pane only shows a headless worker for now.
+    var automationTabs: [TabModel] { tabs.filter { !$0.isAgentView } }
     var activeAutomationTabID: UUID? { tabs[safe: activeTabIndex]?.id }
     var automationWindow: NSWindow? { window }
 
@@ -2278,6 +2335,11 @@ extension MainWindowController: PaletteCommandHost {
     }
 
     func closeActiveTab() {
+        // The agent view detaches; its worker runs on, headless.
+        if tabs[safe: activeTabIndex]?.isAgentView == true {
+            tabController.closeAgentView()
+            return
+        }
         // Mirror TabController.closeTab's last-tab guard so no confirmation
         // shows for a close that would be refused anyway.
         guard tabs.count > 1, let tab = tabs[safe: activeTabIndex] else { return }

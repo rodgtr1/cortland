@@ -1,3 +1,4 @@
+import CortlandDaemonProtocol
 import XCTest
 import AppKit
 import Darwin
@@ -310,6 +311,58 @@ final class WorkerDeskTests: XCTestCase {
         XCTAssertEqual(lead.taskTag, PaneTaskTag(title: "tk3f9", role: "lead · Rename", status: "1 waiting on lead", tone: .waiting))
         XCTAssertEqual(tab.task?.id, "tk3f9")
         XCTAssertEqual(tab.task?.workers.first?.paneID, workerPane.id)
+    }
+
+    /// A worker cortlandd runs with no pane: the lead's header counts it,
+    /// the Agents panel lists it under its lead, from session_opened and the
+    /// attach snapshot until session_exited.
+    func testHeadlessWorkersAreCountedOnTheLeadAndListedUnderIt() throws {
+        seedTask()
+        XCTAssertEqual(lead.taskTag?.status, "1 worker")
+        let headlessPane = UUID()
+        let paneID = JSONValue.string(headlessPane.uuidString.lowercased())
+        coordinator.desk.tasks["tk3f9"]?.workers.append(TaskBoard.Worker(
+            id: "tk3f9.2", paneID: headlessPane, role: "impl", part: "build", doneWhen: "",
+            command: "claude", status: "working"
+        ))
+        coordinator.handleDaemonStateEvent([
+            "kind": .string("session_opened"), "sessionId": .string("h1"), "paneId": paneID,
+            "meta": .object(["paneId": paneID, "headless": .bool(true), "cwd": .string("/tmp/proj")]),
+        ])
+        XCTAssertEqual(coordinator.headless[headlessPane]?.sessionID, "h1")
+        XCTAssertEqual(lead.taskTag?.status, "2 workers")
+
+        func rows() -> [AgentDashboardViewController.Row] {
+            AgentInbox.sort(AgentDashboardViewController.rows(
+                tabs: [tab], held: [], files: TurnChangedFilesStore(),
+                headless: coordinator.headless.all.map { AgentDashboardViewController.HeadlessEntry(worker: $0) }
+            ))
+        }
+        let listed = rows()
+        XCTAssertEqual(listed.first?.paneID, lead.id)
+        let row = try XCTUnwrap(listed.first { $0.paneID == headlessPane })
+        XCTAssertTrue(row.headless)
+        XCTAssertEqual(row.parentPane, lead.id)
+        XCTAssertEqual(row.title, "impl")
+
+        coordinator.handleDaemonStateEvent([
+            "kind": .string("session_exited"), "sessionId": .string("h1"), "paneId": paneID, "exitCode": .number(0),
+        ])
+        XCTAssertNil(coordinator.headless[headlessPane])
+        XCTAssertEqual(lead.taskTag?.status, "1 worker")
+        XCTAssertFalse(rows().contains { $0.paneID == headlessPane })
+
+        // A window that attaches later finds it in the snapshot.
+        coordinator.hydrateFromDaemonSnapshot(["sessions": .object([
+            "h1": .object(["paneId": paneID, "state": .string("working"), "headless": .bool(true),
+                           "meta": .object(["paneId": paneID, "headless": .bool(true)])]),
+        ])])
+        XCTAssertEqual(lead.taskTag?.status, "2 workers")
+        XCTAssertTrue(rows().contains { $0.paneID == headlessPane && $0.headless })
+
+        // Kept in a tab, it has a pane: no longer headless.
+        coordinator.headlessWorkerKept(headlessPane)
+        XCTAssertNil(coordinator.headless[headlessPane])
     }
 
     func testStatusAcceptNoteAndDone() throws {

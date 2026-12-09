@@ -89,6 +89,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// delegate hops there); read by the agents-panel dashboard (P3).
     private(set) var paneTelemetry: [UUID: TranscriptUsage] = [:]
 
+    /// Workers cortlandd runs with no pane, from its attach snapshot and
+    /// state events. The Agents inbox lists them.
+    private(set) var headless = HeadlessWorkers()
+
     /// The CLI each pane's telemetry hook says it is (claude/codex/agy).
     /// More reliable than the foreground program name (agy may run under
     /// node or bun) or the model id (agy can run Claude and GPT models).
@@ -311,7 +315,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// can report telemetry mid-churn before it's attached to a tab.
     private func pruneStaleTelemetry(keeping keepID: UUID) {
         guard let host else { return }
-        var live = Set(host.automationTabs.flatMap { $0.panes.map(\.id) })
+        var live = Set(host.automationTabs.flatMap { $0.panes.map(\.id) }).union(headless.paneIDs)
         live.insert(keepID)
         paneTelemetry = paneTelemetry.filter { live.contains($0.key) }
         paneReportedAgent = paneReportedAgent.filter { live.contains($0.key) }
@@ -761,6 +765,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     func detachDaemonControlClient() {
         let mirroredIds = daemonTaskIDs
+        if !headless.all.isEmpty {
+            headless = HeadlessWorkers()
+            headlessWorkersChanged()
+        }
         daemonControlClient?.detach()
         daemonControlClient = nil
         daemonTaskIDs.removeAll()
@@ -874,7 +882,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         client.sendWindowUpdate(["kind": .string("config_reload")])
     }
 
-    private func hydrateFromDaemonSnapshot(_ snapshot: [String: JSONValue]) {
+    /// Internal for unit tests.
+    func hydrateFromDaemonSnapshot(_ snapshot: [String: JSONValue]) {
         if let approvals = snapshot["approvals"]?.arrayValue {
             hydrateDaemonApprovals(approvals)
         }
@@ -900,6 +909,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             }
         }
         if let sessions = snapshot["sessions"]?.objectValue {
+            headless.load(sessions: sessions, here: panesHere)
+            headlessWorkersChanged()
             for (_, val) in sessions {
                 guard let entry = val.objectValue,
                       let paneStr = entry["paneId"]?.stringValue,
@@ -934,6 +945,24 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         }
     }
 
+    /// The panes in this window's tabs (the agent view's isn't one).
+    private var panesHere: Set<UUID> {
+        Set(host?.automationTabs.flatMap { $0.panes.map(\.id) } ?? [])
+    }
+
+    /// A headless worker was kept in a tab: it has a pane now.
+    func headlessWorkerKept(_ paneID: UUID) {
+        headless.remove(paneID: paneID)
+        headlessWorkersChanged()
+        syncWindowStateToDaemon()
+    }
+
+    /// The inbox redraws its rows, and leads' headers their counts.
+    private func headlessWorkersChanged() {
+        NotificationCenter.default.post(name: .headlessWorkersChanged, object: nil)
+        refreshTaskViews()
+    }
+
     private func hydrateDaemonApprovals(_ items: [JSONValue]) {
         let entries: [PendingApproval] = items.compactMap { val in
             guard let obj = val.objectValue,
@@ -961,8 +990,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         ApprovalQueue.shared.syncFromDaemon(entries)
     }
 
-    private func handleDaemonStateEvent(_ event: [String: JSONValue]) {
+    /// Internal for unit tests.
+    func handleDaemonStateEvent(_ event: [String: JSONValue]) {
         guard let kind = event["kind"]?.stringValue else { return }
+        if headless.apply(event, here: panesHere) { headlessWorkersChanged() }
         switch kind {
         case "agent_state":
             // OSC 666 sequences in PTY output are already parsed locally

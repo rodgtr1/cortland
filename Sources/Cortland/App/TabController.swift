@@ -28,10 +28,16 @@ protocol TabHost: AnyObject {
     func confirmMouseClose(target: String, panes: [PaneModel]) -> Bool
     /// Called after `reopenLostSessions` opens tabs for unattached daemon sessions.
     func didReopenDaemonSessions()
+    /// A headless worker was kept in a tab: it has a pane now.
+    func didKeepHeadlessWorker(_ paneID: UUID)
+    /// The agent view opened or closed.
+    func agentViewDidChange()
 }
 
 extension TabHost {
     func didReopenDaemonSessions() {}
+    func didKeepHeadlessWorker(_ paneID: UUID) {}
+    func agentViewDidChange() {}
 }
 
 /// Owns the tab collection and its lifecycle — create / install / switch /
@@ -59,6 +65,13 @@ final class TabController: NSObject {
     var keepsSessionsOnQuit: Bool?
 
     private let sessionFile: URL
+
+    /// What the agent view shows, and the tab to go back to when it closes
+    /// while showing.
+    private var agentViewWorker: (worker: HeadlessWorker, title: String)?
+    private var agentViewReturnTab: UUID?
+    /// The agent view's bar, above its pane while it shows.
+    private var agentViewBar: AgentViewBar?
 
     init(host: TabHost, sessionFile: URL = SessionStore.defaultFileURL) {
         self.host = host
@@ -140,6 +153,7 @@ final class TabController: NSObject {
             tab.isActive = false
             tabs.insert(tab, at: insertIndex)
             let paneSplitController = PaneSplitController(config: config)
+            paneSplitController.takesNoSplits = tab.isAgentView
             paneSplitController.delegate = self
             tabSplitControllers[tab.id] = paneSplitController
             _ = paneSplitController.view  // load it
@@ -162,6 +176,7 @@ final class TabController: NSObject {
         activeTabIndex = insertIndex
 
         let paneSplitController = PaneSplitController(config: config)
+        paneSplitController.takesNoSplits = tab.isAgentView
         paneSplitController.delegate = self
         currentSplitController = paneSplitController
         tabSplitControllers[tab.id] = paneSplitController
@@ -170,6 +185,7 @@ final class TabController: NSObject {
         paneSplitController.rebuildSplitView(for: tab)
 
         host?.reloadTabBar()
+        leaveAgentViewIfHidden()
         return true
     }
 
@@ -219,6 +235,7 @@ final class TabController: NSObject {
 
         host?.reloadTabBar()
         host?.syncSidebarToActiveTab()
+        leaveAgentViewIfHidden()
     }
 
     func closeCurrentTab() {
@@ -226,6 +243,11 @@ final class TabController: NSObject {
     }
 
     func closeTab(index: Int) {
+        // The agent view's tab detaches; its worker runs on, headless.
+        if tabs[safe: index]?.isAgentView == true {
+            closeAgentView()
+            return
+        }
         guard index >= 0 && index < tabs.count && tabs.count > 1 else { return }
 
         let tabToClose = tabs[index]
@@ -306,8 +328,20 @@ final class TabController: NSObject {
         guard controller.view.superview !== contentView else { return }
         controller.view.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(controller.view)
+        // The agent view's bar sits above its pane.
+        var top = contentView.topAnchor
+        if let bar = agentViewBar, controller.takesNoSplits {
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            contentView.addSubview(bar)
+            NSLayoutConstraint.activate([
+                bar.topAnchor.constraint(equalTo: contentView.topAnchor),
+                bar.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                bar.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
+            ])
+            top = bar.bottomAnchor
+        }
         NSLayoutConstraint.activate([
-            controller.view.topAnchor.constraint(equalTo: contentView.topAnchor),
+            controller.view.topAnchor.constraint(equalTo: top),
             controller.view.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             controller.view.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             controller.view.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
@@ -319,6 +353,7 @@ final class TabController: NSObject {
     /// `tabSplitControllers` for re-attachment on the next switch.
     private func detachController(_ controller: PaneSplitController) {
         controller.view.removeFromSuperview()
+        if controller.takesNoSplits { agentViewBar?.removeFromSuperview() }
     }
 
     /// Restores first responder to the shown tab's active pane after a switch,
@@ -351,7 +386,11 @@ final class TabController: NSObject {
     private func prepareToQuit() -> DaemonPty.QuitPlan {
         lastSavedSession = nil
         saveSession()
-        let lost = tabs.flatMap(\.panes).compactMap(\.terminalViewController).filter { !$0.isProcessRunning }
+        // The agent view's worker runs on headless, whatever quitting does to
+        // the other sessions.
+        for tab in tabs where tab.isAgentView { tab.panes.forEach { $0.detach() } }
+        let lost = tabs.filter { !$0.isAgentView }.flatMap(\.panes).compactMap(\.terminalViewController)
+            .filter { !$0.isProcessRunning }
         return DaemonPty.QuitPlan(keepRunning: keepsSessionsOnQuit ?? config.sessions?.keepRunningOnQuit ?? true,
                                   lost: Set(lost.compactMap(\.daemonSessionID)))
     }
@@ -418,6 +457,140 @@ final class TabController: NSObject {
         installTab(tab, activate: false)
     }
 
+    // MARK: - The agent view
+
+    /// The agent view's tab, while it's open.
+    var agentView: TabModel? { tabs.first { $0.isAgentView } }
+
+    /// The worker the agent view shows.
+    var agentViewPane: UUID? { agentViewWorker?.worker.paneID }
+
+    /// A tab holding a pane attached to `worker`'s session, titled `title`.
+    private func headlessWorkerTab(_ worker: HeadlessWorker, title: String, keepHeadless: Bool, takeOver: Bool) -> TabModel {
+        let pane = PaneModel(id: worker.paneID)
+        pane.createTerminalViewController(
+            config: config,
+            initialDirectory: Self.validatedRestoredDirectory(worker.cwd),
+            session: SavedSession(id: worker.sessionID, command: worker.isCommand ? true : nil),
+            keepHeadless: keepHeadless,
+            takeOver: takeOver
+        )
+        let tab = TabModel(createInitialPane: false)
+        tab.panes = [pane]
+        tab.customTitle = title.isEmpty ? nil : title
+        return tab
+    }
+
+    /// The agent view: a headless worker shown at full size in a tab of its
+    /// own, a real terminal attached to its session (keepHeadless), until you
+    /// leave it (another tab or inbox row, Close, or Esc in the inbox). Then
+    /// it detaches and the worker goes on with no pane, still in the inbox and
+    /// not reopened at launch. One at a time; it is never saved, takes no
+    /// splits and doesn't count at quit. `title` is its inbox row's.
+    func showAgentView(_ worker: HeadlessWorker, title: String) {
+        if let view = agentView, agentViewPane == worker.paneID,
+           let index = tabs.firstIndex(where: { $0 === view }) {
+            switchToTab(index: index)
+            restoreFocus(for: view)
+            return
+        }
+        let back = agentView != nil ? agentViewReturnTab : activeTab?.id
+        closeAgentView(keepFocus: true)
+        let tab = headlessWorkerTab(worker, title: title, keepHeadless: true, takeOver: false)
+        tab.isAgentView = true
+        // Gone, or another window has it: the view closes again.
+        tab.panes.first?.terminalViewController?.onReopenFailed = { [weak self, weak tab] in
+            if let tab, tab.isAgentView { self?.closeAgentView() }
+        }
+        agentViewWorker = (worker, title)
+        agentViewReturnTab = back
+        let bar = AgentViewBar(title: title)
+        bar.onKeep = { [weak self] in self?.keepAgentViewAsTab() }
+        bar.onClose = { [weak self] in self?.closeAgentView() }
+        agentViewBar = bar
+        guard installTab(tab) else {
+            agentViewWorker = nil
+            agentViewReturnTab = nil
+            agentViewBar = nil
+            return
+        }
+        restoreFocus(for: tab)
+        host?.agentViewDidChange()
+    }
+
+    /// Closes the agent view: its pane detaches and its worker goes on
+    /// headless. Shown, it gives way to the tab it was opened from;
+    /// `keepFocus` leaves the keys where they are (Esc in the inbox).
+    func closeAgentView(keepFocus: Bool = false) {
+        guard let index = tabs.firstIndex(where: \.isAgentView) else { return }
+        let tab = tabs[index]
+        let showing = index == activeTabIndex
+        let back = showing ? agentViewReturnTab : activeTab?.id
+        agentViewWorker = nil
+        agentViewReturnTab = nil
+        tab.panes.forEach { $0.detach() }
+        tab.isAgentView = false
+        if let controller = tabSplitControllers.removeValue(forKey: tab.id) {
+            controller.view.removeFromSuperview()
+            if currentSplitController === controller { currentSplitController = nil }
+        }
+        agentViewBar?.removeFromSuperview()
+        agentViewBar = nil
+        tabs.remove(at: index)
+
+        if tabs.isEmpty {
+            activeTabIndex = 0
+            createNewTab()
+        } else if showing {
+            let target = back.flatMap { id in tabs.firstIndex { $0.id == id } } ?? min(index, tabs.count - 1)
+            activeTabIndex = target
+            let shown = tabs[target]
+            shown.isActive = true
+            shown.activePane?.setFailedCommandAttention(false)
+            if let controller = tabSplitControllers[shown.id] {
+                currentSplitController = controller
+                attachController(controller)
+                refreshEditorsOnShow(for: shown)
+                if !keepFocus { restoreFocus(for: shown) }
+            }
+        } else if activeTabIndex > index {
+            activeTabIndex -= 1
+        }
+        host?.reloadTabBar()
+        host?.syncSidebarToActiveTab()
+        host?.refreshAgentsBadge()
+        host?.agentViewDidChange()
+    }
+
+    /// Showing another tab closes the agent view.
+    private func leaveAgentViewIfHidden() {
+        guard let view = agentView, activeTab !== view else { return }
+        closeAgentView()
+    }
+
+    /// Keeps the agent view's worker in an ordinary tab.
+    func keepAgentViewAsTab() {
+        guard let shown = agentViewWorker else { return }
+        keepAsTab(shown.worker, title: shown.title)
+    }
+
+    /// Keeps a headless worker in a tab of its own, an ordinary pane from
+    /// then on: attached without keepHeadless, so cortlandd no longer counts
+    /// it headless. From the agent view, that view gives way to the tab.
+    func keepAsTab(_ worker: HeadlessWorker, title: String) {
+        let fromView = agentViewPane == worker.paneID
+        if fromView { closeAgentView(keepFocus: true) }
+        // The view's connection may not have let go yet.
+        let tab = headlessWorkerTab(worker, title: title, keepHeadless: false, takeOver: fromView)
+        tab.panes.first?.terminalViewController?.onReopenFailed = { [weak self, weak tab] in
+            if let tab { self?.closePanes(tab.panes) }
+        }
+        guard installTab(tab) else { return }
+        restoreFocus(for: tab)
+        saveSession()
+        host?.didKeepHeadlessWorker(worker.paneID)
+    }
+
     /// Ends every session in cortlandd and closes the panes that had them.
     /// `confirm` is asked first, with how many there are; `report` is told why
     /// nothing was stopped.
@@ -460,9 +633,14 @@ final class TabController: NSObject {
     }
 
     func saveSession() {
-        guard !tabs.isEmpty else { return }
+        // The agent view's session isn't a tab's: it stays headless.
+        let saved = tabs.filter { !$0.isAgentView }
+        guard !saved.isEmpty else { return }
+        let active = activeTab.flatMap { tab in saved.firstIndex { $0 === tab } }
+            ?? agentViewReturnTab.flatMap { id in saved.firstIndex { $0.id == id } }
+            ?? 0
 
-        let tabStates: [SessionTabState] = tabs.map { tab in
+        let tabStates: [SessionTabState] = saved.map { tab in
             let kept = tab.panes.map { $0.paneType == .terminal }
             let panes: [SessionPaneState] = tab.panes.compactMap { pane in
                 switch pane.paneType {
@@ -487,7 +665,7 @@ final class TabController: NSObject {
             )
         }
 
-        let state = SessionState(tabs: tabStates, activeTabIndex: activeTabIndex)
+        let state = SessionState(tabs: tabStates, activeTabIndex: active)
         guard state != lastSavedSession else { return }
         lastSavedSession = state
         SessionStore.save(state, to: sessionFile)
@@ -529,7 +707,7 @@ final class TabController: NSObject {
     /// telemetry this session. Called at app termination; a no-op when nothing
     /// billed.
     func recordSessionCosts() {
-        let entries = tabs.flatMap(Self.tabCosts(for:))
+        let entries = tabs.filter { !$0.isAgentView }.flatMap(Self.tabCosts(for:))
         guard !entries.isEmpty else { return }
         SessionCostStore.append(SessionCostRecord(timestamp: Date(), tabs: entries))
     }
@@ -653,6 +831,11 @@ extension TabController: PaneSplitControllerDelegate {
 
     func paneSplitController(_ controller: PaneSplitController, didClosePane pane: PaneModel, at index: Int) {
         guard let tab = tabs.first(where: { tabSplitControllers[$0.id] === controller }) else { return }
+        // The agent view's pane detaches; its worker runs on, headless.
+        if tab.isAgentView {
+            closeAgentView()
+            return
+        }
 
         pane.shutdown()
 
