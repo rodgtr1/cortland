@@ -308,7 +308,7 @@ final class VerifyModel {
                             r.checkingHash = file.hash
                             let hash = file.hash
                             let provenanceRoot = r.fileRoot
-                            DispatchQueue.global(qos: .userInitiated).async {
+                            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                                 let p = Verify.provenance(provenanceRoot)
                                 DispatchQueue.main.async { [weak self] in
                                     self?.checked(root: key, hash: hash, provenance: p)
@@ -724,7 +724,7 @@ final class VerifyModel {
         run.startedAt = Date()
         let command = run.commands[index].command
         let timeout = TimeInterval(r.settings.timeoutSeconds)
-        spawnQueue.async {
+        spawnQueue.async { [weak self] in
             var env = ProcessInfo.processInfo.environment
             // A Finder-launched app has a bare PATH; the checks get the shell's.
             env["PATH"] = DocumentFormatter.shellSearchPath
@@ -763,7 +763,7 @@ final class VerifyModel {
                     process.kill()
                 }
             }
-            process.start { exitCode, output in
+            process.start { [weak self] exitCode, output in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.roots[root]?.run === run, run.process === process else { return }
                     let state: Verify.State = run.timedOut ? .timedOut : exitCode == 0 ? .passed : .failed

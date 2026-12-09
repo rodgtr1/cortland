@@ -83,7 +83,7 @@ class GitIgnoreChecker {
         // result is folded back in on the main actor, so this MainActor class
         // never mutates from two threads.
         let root = rootPath
-        queue.async {
+        queue.async { [weak self] in
             let loaded = Self.loadIgnoredFiles(rootPath: root)
             Task { @MainActor [weak self] in
                 guard let self = self else { return }

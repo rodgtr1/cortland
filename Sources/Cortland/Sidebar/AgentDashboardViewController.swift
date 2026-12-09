@@ -409,7 +409,7 @@ final class AgentDashboardViewController: NSViewController {
         let paneID = pane.id
         let turnStartedAt = pane.terminalViewController?.turnSnapshotRequestedAt
         let finishedAt = pane.agentStateChangedAt
-        TurnSnapshotService.queue.async {
+        TurnSnapshotService.queue.async { [weak self] in
             let result = TurnChangedFilesStore.compute(
                 paneID: paneID,
                 workingDirectory: cwd,

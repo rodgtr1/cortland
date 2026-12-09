@@ -1486,7 +1486,7 @@ extension MainWindowController: SidebarContainerDelegate {
         guard next == .done, let cwd = pane.resolvedWorkingDirectory() else { return }
         let paneID = pane.id
         let turnStartedAt = pane.terminalViewController?.turnSnapshotRequestedAt
-        TurnSnapshotService.queue.async {
+        TurnSnapshotService.queue.async { [weak self] in
             let service = TurnSnapshotService.shared
             guard let root = GitService().repositoryRoot(from: cwd) else { return }
             let snapshot = try? TurnSnapshotService.finishedTurnToShow(
@@ -2291,7 +2291,7 @@ extension MainWindowController: AutomationHost {
         }
         // Called back on the main thread only.
         nonisolated(unsafe) let done = done
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let root = GitService().repositoryRoot(from: cwd)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return done(.failed("Checks aren't available in this window")) }
