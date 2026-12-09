@@ -36,10 +36,8 @@ final class DaemonPty: PtyBackend {
 
     /// What quitting does with the sessions.
     struct QuitPlan {
-        /// Busy ones run on. Otherwise all end.
+        /// Busy ones run on. Otherwise every session in cortlandd ends.
         var keepRunning = false
-        /// Panes' sessions whose connection was lost.
-        var lost: Set<String> = []
     }
 
     /// Asked on quitting.
@@ -221,23 +219,22 @@ final class DaemonPty: PtyBackend {
 
     private static func closeSessions(_ plan: QuitPlan, timeout: TimeInterval) {
         let deadline = Date() + timeout
-        // Two answers to wait for, so at most half the time.
+        // One answer to wait for, in at most half the time.
         func ask(_ message: DaemonMessage) -> DaemonMessage? {
             launcher.flatMap { try? DaemonConnection.ask(message, at: $0.socketPath, timeout: timeout / 4) }
         }
-        var sessions: [SessionInfo] = []
-        if plan.keepRunning ? DaemonConnection.anyOpen : !plan.lost.isEmpty, case .sessionList(let list)? = ask(.list) {
-            sessions = list.sessions
-        }
         if plan.keepRunning {
+            var sessions: [SessionInfo] = []
+            if DaemonConnection.anyOpen, case .sessionList(let list)? = ask(.list) { sessions = list.sessions }
             // Only what is known to be a shell at its prompt ends.
             let idle = sessions.filter { $0.busy == false && !$0.exited }
             DaemonConnection.closeAll(ending: Set(idle.map(\.sessionId)), timeout: max(0, deadline.timeIntervalSinceNow))
         } else {
-            DaemonConnection.closeAll(ending: nil, timeout: max(0, deadline.timeIntervalSinceNow))
-            for session in sessions where plan.lost.contains(session.sessionId) && !session.attached && Date() < deadline {
-                _ = ask(.kill(sessionId: session.sessionId))
-            }
+            // Every session in cortlandd ends, as with End All Sessions: headless
+            // workers, lost ones and those no pane shows too. Half the time is
+            // kept for KillAll's answer.
+            DaemonConnection.closeAll(ending: nil, timeout: max(0, deadline.timeIntervalSinceNow - timeout / 2))
+            _ = ask(.killAll)
         }
     }
 }

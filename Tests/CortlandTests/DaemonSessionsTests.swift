@@ -128,13 +128,30 @@ extension DaemonReattachTests {
         try startDaemon()
         try spawn("busy", Self.echo, until: "run-ning")
         try spawnShell("idle")
+        // A headless worker, and a session another client holds: no pane here has either.
+        try spawnShell("headless", meta: ["headless": .bool(true)])
+        let other = try spawn("other", Self.echo, until: "run-ning", keep: true)
         save([SavedSession(id: "busy", command: true), SavedSession(id: "idle")])
         let window = launch(config: config(restore: true))
         window.panes.forEach { waitForReplay($0) }
         XCTAssertEqual(CloseConfirmation.RunningOn(panes: window.panes, config: config())?.sessionCount, 1)
+        let headless = [HeadlessWorker(paneID: UUID(), sessionID: "headless")]
+        XCTAssertEqual(CloseConfirmation.RunningOn(panes: window.panes, headless: headless, config: config()),
+                       .init(busyPaneCount: 0, inAppPaneCount: 0, sessionCount: 2, headlessCount: 1))
         window.tabs.keepsSessionsOnQuit = false
+        let start = Date()
         postQuit()
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.5)
         waitUntilNoSessions()
+        other.close()
+    }
+
+    func testHeadlessWorkersAloneAskToKeepOrEnd() {
+        let headless = [HeadlessWorker(paneID: UUID(), sessionID: "h", state: .working)]
+        let window = launchInTheApp()
+        XCTAssertNil(CloseConfirmation.RunningOn(panes: window.panes))
+        XCTAssertEqual(CloseConfirmation.RunningOn(panes: window.panes, headless: headless),
+                       .init(busyPaneCount: 1, inAppPaneCount: 1, sessionCount: 1, headlessCount: 1))
     }
 
     func testChoosingToKeepThemOverridesTheSetting() throws {
@@ -166,9 +183,9 @@ extension DaemonReattachTests {
             window.panes.forEach { waitForReplay($0) }
             window.host.tabConfig.behavior.restoreSession = restore
             postQuit()
-            XCTAssertEqual(try sessions().map(\.sessionId), ["other"], "which no pane here has")
-            try other.send(.kill(sessionId: nil))
+            // Every session in cortlandd ends, even one no pane here has.
             waitUntilNoSessions()
+            other.close()
         }
     }
 

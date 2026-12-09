@@ -377,6 +377,9 @@ class MainWindowController: NSWindowController {
     /// view's, whose worker runs on headless.
     private var closingPanes: [PaneModel] { tabs.filter { !$0.isAgentView }.flatMap(\.panes) }
 
+    /// The workers cortlandd runs with no pane, the agent view's included.
+    private var headlessWorkers: [HeadlessWorker] { automationCoordinator?.headless.all ?? [] }
+
     private var busyAgentPaneCount: Int {
         tabs.filter { !$0.isAgentView }.reduce(0) { count, tab in
             count + tab.panes.filter { $0.agentState == .working || $0.agentState == .ready }.count
@@ -411,14 +414,14 @@ class MainWindowController: NSWindowController {
         guard let confirmation = CloseConfirmation.quit(
             busyPaneCount: busyAgentPaneCount,
             modifiedFileNames: editors.map(\.fileName),
-            runningOn: CloseConfirmation.RunningOn(panes: closingPanes, config: config)
+            runningOn: CloseConfirmation.RunningOn(panes: closingPanes, headless: headlessWorkers, config: config)
         ) else { return true }
 
         return runConfirmation(confirmation, dirtyEditors: editors)
     }
 
     private func keepOrEndConfirmation() -> CloseConfirmation? {
-        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: closingPanes),
+        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: closingPanes, headless: headlessWorkers),
                              confirmSessionClose: config.behavior.confirmClose)
     }
 

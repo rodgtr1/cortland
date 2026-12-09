@@ -485,7 +485,9 @@ Closing a pane or tab still ends what runs in it.
 - **Idle shells end on quit.** A shell at its prompt ends, along with any
   background jobs it started (`npm run dev &`). Run what should keep going in
   the foreground.
-- **Quitting asks** whether to keep or end what's running.
+- **Quitting asks** whether to keep or end what's running. Ending ends every
+  session in `cortlandd`, workers with no pane included; to end just one,
+  close its tab.
 - **To make ending everything the default**, set `keep_running_on_quit = false`
   under `[sessions]` in `config.toml`.
 - **Stop All Sessions**, in the command palette, ends every agent and command

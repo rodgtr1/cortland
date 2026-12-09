@@ -650,6 +650,37 @@ while True:
         XCTAssertEqual(mailCount(worker), 1)
     }
 
+    /// The ids of the sessions cortlandd runs.
+    private func sessionIDs() throws -> [String] {
+        let fd = try connect()
+        write(try DaemonMessage.list.encoded(), to: fd)
+        while let m = try message(fd, timeout: 5) {
+            if case .sessionList(let list) = m { return list.sessions.map(\.sessionId) }
+        }
+        return []
+    }
+
+    func testTaskDoneEndsAHeadlessWorkerTheAgentViewShows() throws {
+        try startDaemon(config: "")
+        let repo = try makeRepo()
+        _ = try attachWindow()
+        let (lead, task) = try startLead(in: repo)
+        let worker = try startWorker(lead: lead, task: task)
+
+        // The agent view shows it: a window is attached, but no pane holds it.
+        let view = try connect()
+        write(try DaemonMessage.attach(AttachRequest(sessionId: worker.session, cols: 80, rows: 24,
+                                                     keepHeadless: true)).encoded(), to: view)
+        usleep(300_000)
+        XCTAssertTrue(try sessionIDs().contains(worker.session))
+
+        let accepted = try run(lead, ["action": "task_accept", "pane_id": worker.pane, "text": "Thanks"])
+        XCTAssertEqual(accepted["ok"] as? Bool, true, "\(accepted)")
+        let done = try run(lead, ["action": "task_done", "task": task, "force": false])
+        XCTAssertEqual(done["ok"] as? Bool, true, "\(done)")
+        try waitUntil("task done ends the headless worker") { try !self.sessionIDs().contains(worker.session) }
+    }
+
     func testVerifyOnAHeadlessWorkerWithNoWindow() throws {
         try startDaemon(config: verifyTable(sleep: 1))
         let repo = try makeRepo()

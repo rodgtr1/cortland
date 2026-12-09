@@ -386,13 +386,9 @@ final class TabController: NSObject {
     private func prepareToQuit() -> DaemonPty.QuitPlan {
         lastSavedSession = nil
         saveSession()
-        // The agent view's worker runs on headless, whatever quitting does to
-        // the other sessions.
+        // Kept, the agent view's worker runs on headless; ended, KillAll ends it.
         for tab in tabs where tab.isAgentView { tab.panes.forEach { $0.detach() } }
-        let lost = tabs.filter { !$0.isAgentView }.flatMap(\.panes).compactMap(\.terminalViewController)
-            .filter { !$0.isProcessRunning }
-        return DaemonPty.QuitPlan(keepRunning: keepsSessionsOnQuit ?? config.sessions?.keepRunningOnQuit ?? true,
-                                  lost: Set(lost.compactMap(\.daemonSessionID)))
+        return DaemonPty.QuitPlan(keepRunning: keepsSessionsOnQuit ?? config.sessions?.keepRunningOnQuit ?? true)
     }
 
     // MARK: - Sessions in cortlandd

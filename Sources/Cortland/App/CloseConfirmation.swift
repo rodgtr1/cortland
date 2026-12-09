@@ -26,8 +26,11 @@ struct CloseConfirmation: Equatable {
         let busyPaneCount: Int
         /// Terminals that don't, because they run in the app.
         let inAppPaneCount: Int
-        /// How many panes do: agents, busy or not, and commands.
+        /// How many sessions do: panes' agents, busy or not, and commands,
+        /// and the headless workers.
         var sessionCount = 0
+        /// Of those, how many are headless workers, with no pane.
+        var headlessCount = 0
     }
 
     /// Confirmation for quitting with sessions that can run on: keep them or
@@ -43,13 +46,23 @@ struct CloseConfirmation: Equatable {
                 ? "An agent is still working."
                 : "\(runningOn.busyPaneCount) agents are still working.", at: 0)
         }
+        let headless = runningOn.headlessCount
+        if headless > 0 {
+            sentences.insert(headless == runningOn.sessionCount
+                ? (one ? "It runs in the background, with no pane." : "They run in the background, with no pane.")
+                : (headless == 1 ? "1 runs in the background, with no pane."
+                    : "\(headless) run in the background, with no pane."),
+                at: sentences.count - 1)
+        }
         if runningOn.inAppPaneCount > 0 { sentences.append("Terminals that run in the app end either way.") }
+        // Plural even for one: ending ends every session in cortlandd. To end
+        // just one, close its tab.
         return CloseConfirmation(
             messageText: one ? "1 session is still running" : "\(runningOn.sessionCount) sessions are still running",
             informativeText: sentences.joined(separator: " "),
-            proceedButtonTitle: one ? "Quit and Keep Session" : "Quit and Keep Sessions",
+            proceedButtonTitle: "Quit and Keep Sessions",
             offersSave: false,
-            endButtonTitle: one ? "Quit and End Session" : "Quit and End Sessions"
+            endButtonTitle: "Quit and End Sessions"
         )
     }
 
@@ -194,18 +207,21 @@ struct CloseConfirmation: Equatable {
 
 extension CloseConfirmation.RunningOn {
     /// Nil when quitting ends everything in `panes`.
-    init?(panes: [PaneModel], config: Config) {
+    init?(panes: [PaneModel], headless: [HeadlessWorker] = [], config: Config) {
         guard config.sessions?.keepRunningOnQuit ?? true else { return nil }
-        self.init(panes: panes)
+        self.init(panes: panes, headless: headless)
     }
 
-    /// What in `panes` can run on. Nil when nothing there runs in cortlandd.
-    init?(panes: [PaneModel]) {
+    /// What in `panes`, and of the `headless` workers, can run on. Nil when
+    /// nothing there runs in cortlandd.
+    init?(panes: [PaneModel], headless: [HeadlessWorker] = []) {
         let terminals = panes.compactMap(\.terminalViewController)
-        guard terminals.contains(where: \.runsInDaemon) else { return nil }
+        guard terminals.contains(where: \.runsInDaemon) || !headless.isEmpty else { return nil }
         busyPaneCount = panes.filter { ($0.agentState == .working || $0.agentState == .ready)
                 && $0.terminalViewController?.canRunOnAfterQuit == true }.count
-        sessionCount = terminals.filter(\.canRunOnAfterQuit).count
+            + headless.filter { $0.state == .working || $0.state == .ready }.count
+        headlessCount = headless.count
+        sessionCount = terminals.filter(\.canRunOnAfterQuit).count + headlessCount
         inAppPaneCount = terminals.filter { $0.isProcessRunning && !$0.runsInDaemon }.count
     }
 }

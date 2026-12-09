@@ -153,8 +153,8 @@ extension DaemonReattachTests {
         XCTAssertEqual(saved.activeTabIndex, 0)
         XCTAssertFalse(saved.tabs.flatMap(\.panes).contains { $0.session?.id == "w" })
 
-        // Quitting, even ending the sessions, leaves its worker running headless.
-        window.tabs.keepsSessionsOnQuit = false
+        // Quitting and keeping the sessions leaves its worker running headless.
+        window.tabs.keepsSessionsOnQuit = true
         postQuit()
         waitUntil("it detaches") { self.session("w")?.attached == false }
         XCTAssertTrue(isHeadless("w"))
@@ -167,5 +167,16 @@ extension DaemonReattachTests {
         XCTAssertFalse(next.panes.contains { $0.terminalViewController?.daemonSessionID == "w" })
         XCTAssertNil(next.tabs.agentView)
         XCTAssertEqual(session("w")?.attached, false)
+    }
+
+    func testEndingTheSessionsOnQuitEndsTheAgentViewsWorker() throws {
+        try startDaemon()
+        let worker = try spawnHeadlessWorker("w", paneID: UUID())
+        let window = launchWithAppTab()
+        window.tabs.showAgentView(worker, title: "w")
+        waitUntil("it attaches") { self.session("w")?.attached == true }
+        window.tabs.keepsSessionsOnQuit = false
+        postQuit()
+        waitUntilNoSessions()
     }
 }

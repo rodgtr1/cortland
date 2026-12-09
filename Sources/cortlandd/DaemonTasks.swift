@@ -1200,7 +1200,10 @@ extension DaemonServer {
             for w in task.workers {
                 guard let wp = w.paneID?.uuidString.lowercased() else { continue }
                 let s = findSession(paneId: wp)
-                if windowClient != nil, (s == nil || s?.client != nil) {
+                // A headless worker has no pane to close, even when the agent view shows it.
+                if let s, s.paneless {
+                    destroy(s)
+                } else if windowClient != nil, (s == nil || s?.client != nil) {
                     pushStateEvent([
                         "kind": .string("close_pane"),
                         "paneId": .string(wp),
