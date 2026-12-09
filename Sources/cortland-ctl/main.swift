@@ -119,9 +119,9 @@ struct CortlandCtl {
                 }
                 printJSON(update)
             } else if args.first == "ask" || args.first == "report" {
-                if (response["result"] as? [String: Any])?["delivered"] as? Bool == false {
-                    warn("warning: the lead's pane isn't taking messages; the \(args[0] == "ask" ? "question" : "report") is only in the task file")
-                }
+                let reply = TaskMessageReply.lines(command: args[0], result: response["result"] as? [String: Any])
+                if let out = reply.out { print(out) }
+                if let err = reply.err { warn(err) }
             } else if args.first == "send" {
                 if (response["result"] as? [String: Any])?["held"] as? Bool == true {
                     print("held: there's unsent typing in that pane; the message is delivered once it's sent or cleared")

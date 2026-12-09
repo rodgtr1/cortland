@@ -626,6 +626,7 @@ extension DaemonServer {
             // hookAuthoritative and resets to idle so an exited agent never stays stuck.
             session.gated = false
             session.staleHelper = false
+            session.promptTail = Data()
             clearDraft(for: session)
             transitionAgentState(session, to: .idle, hookAuthoritative: false)
         case "gated_escalation":
@@ -830,6 +831,7 @@ extension DaemonServer {
         let previous = session.agentState
         let changed = session.agentState != state
         session.hookAuthoritative = true
+        session.promptTail = Data()
         let isGatedToken = AgentStatusTokens.isGated(raw)
         session.gated = isGatedToken || (session.gated && !changed)
         if changed {
@@ -875,7 +877,37 @@ extension DaemonServer {
         }
     }
 
+    /// An agent can ask something before its hooks start, such as Claude's
+    /// folder trust prompt, and then nothing reports it. A window reads its
+    /// panes' output for such prompts; for a session cortlandd started with no
+    /// pane nothing did, so a headless worker sat at idle with nobody told.
+    /// Until a hook reports, read the end of its output for the prompts the
+    /// window looks for: it needs you, and mail waits (`runsAgent`).
+    func noticePromptBeforeHooks(_ output: Data, from session: Session) {
+        guard session.paneless, !session.hookAuthoritative, session.agentState != .ready else { return }
+        session.promptTail.append(output)
+        if session.promptTail.count > Self.promptTailBytes {
+            session.promptTail = Data(session.promptTail.suffix(Self.promptTailBytes))
+        }
+        let text = TerminalTranscript.stripANSIEscapes(String(decoding: session.promptTail, as: UTF8.self))
+        guard !AgentPromptMarkers.matching(in: text.lowercased()).isEmpty else { return }
+        transitionAgentState(session, to: .ready, hookAuthoritative: false)
+    }
+
+    /// How much output `noticePromptBeforeHooks` reads: a dialog's worth.
+    static let promptTailBytes = 4_096
+
     func handleSessionInput(_ bytes: Data, for session: Session) {
+        if session.paneless, !session.hookAuthoritative, session.agentState == .ready,
+           AgentStatusTokens.isPromptAnswerKey(ArraySlice(bytes)) {
+            // Answered: back to what was known before it asked, until its
+            // hooks report (mail waits for that too, as it did before the
+            // question), and the answered prompt left in the tail doesn't
+            // count again.
+            session.promptTail = Data()
+            transitionAgentState(session, to: .idle, hookAuthoritative: false)
+            return
+        }
         guard session.hookAuthoritative else { return }
         if session.agentState == .ready, AgentStatusTokens.isPromptAnswerKey(ArraySlice(bytes)) {
             transitionAgentState(session, to: .working, hookAuthoritative: true)

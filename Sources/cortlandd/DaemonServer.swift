@@ -113,6 +113,10 @@ final class Session {
     /// cortlandd runs its checks (`ownsChecks`).
     var paneless = false
 
+    /// The end of a paneless session's output while no hook has reported,
+    /// read for a question it asks first (`noticePromptBeforeHooks`).
+    var promptTail = Data()
+
     var hasForegroundProgram: Bool {
         guard master >= 0, pid > 0 else { return false }
         let group = tcgetpgrp(master)
@@ -129,7 +133,10 @@ final class Session {
     }
 
     var runsAgent: Bool {
-        agentState != .idle && acceptsProgramMessages
+        // Ready with no hook to say so is a question on screen (a heuristic,
+        // or Claude's trust prompt before its hooks start): typing mail in
+        // would answer it, so it waits.
+        agentState != .idle && (hookAuthoritative || agentState != .ready) && acceptsProgramMessages
     }
 
     var hasUnsentInput: Bool {
@@ -852,6 +859,7 @@ final class DaemonServer {
         guard !output.isEmpty else { return false }
         session.replay.append(output)
         screenAndWaitersSaw(output, from: session)
+        noticePromptBeforeHooks(output, from: session)
         let text = String(decoding: output, as: UTF8.self)
         for event in session.oscParser.consumeEvents(from: text) {
             switch event {
@@ -859,6 +867,7 @@ final class DaemonServer {
                 applyHookStatusToken(token, to: session, fromOutput: true)
             case .commandMark(let mark) where mark.kind == "D":
                 session.gated = false
+                session.promptTail = Data()
                 session.staleHelper = false
                 clearDraft(for: session)
                 transitionAgentState(session, to: .idle, hookAuthoritative: false)

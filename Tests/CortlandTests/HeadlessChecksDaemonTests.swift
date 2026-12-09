@@ -7,7 +7,8 @@ import XCTest
 
 /// cortlandd runs the project's checks for the task workers it runs with no
 /// pane (docs/cortlandd.md, "Checks for Headless Workers"): the real binary,
-/// with stand-in agents whose turns the test drives.
+/// with stand-in agents whose turns the test drives. Also a headless worker
+/// that asks something before its hooks start.
 final class HeadlessChecksDaemonTests: XCTestCase {
     private var root: URL!
     private var socketPath: String!
@@ -370,7 +371,77 @@ while True:
         return text.components(separatedBy: "kind=\"checks\"").count - 1
     }
 
+    /// A task's worker with no pane that shows Claude's folder trust prompt
+    /// and then waits there, as Claude does before any of its hooks run. It
+    /// logs what it's typed.
+    private func startAskingWorker(lead: Agent, task: String) throws -> Agent {
+        let tag = UUID().uuidString.prefix(6)
+        let dir = root.appendingPathComponent("asker-\(tag)")
+        let log = root.appendingPathComponent("asker-\(tag).log")
+        let prompt = root.appendingPathComponent("trust-prompt.txt")
+        let script = root.appendingPathComponent("asker.py")
+        try ClaudeTrustPrompt.output.write(to: prompt, atomically: true, encoding: .utf8)
+        try """
+        import os, sys, tty
+        tty.setraw(0)
+        sys.stdout.write(open(sys.argv[1]).read())
+        sys.stdout.flush()
+        while True:
+            b = os.read(0, 4096)
+            if not b:
+                break
+            with open(sys.argv[2], "ab") as f:
+                f.write(b)
+        """.write(to: script, atomically: true, encoding: .utf8)
+        let reply = try run(lead, [
+            "action": "task_spawn", "task": task, "role": "impl", "text": "Part", "brief": false, "headless": true,
+            "command": ["/usr/bin/python3", script.path, prompt.path, log.path],
+        ])
+        let pane = try XCTUnwrap((reply["result"] as? [String: Any])?["pane"] as? [String: Any], "\(reply)")
+        return Agent(pane: try XCTUnwrap(pane["pane_id"] as? String), session: try XCTUnwrap(pane["session_id"] as? String),
+                     dir: dir, log: log)
+    }
+
+    private func agentStatus(_ worker: Agent, task: String) throws -> String {
+        let reply = try sendControl(["action": "task_status", "task": task])
+        let workers = (reply["result"] as? [String: Any])?["workers"] as? [[String: Any]] ?? []
+        return workers.first { $0["pane_id"] as? String == worker.pane }?["agent_status"] as? String ?? ""
+    }
+
+    private func typed(_ agent: Agent) -> String {
+        (try? String(contentsOf: agent.log, encoding: .utf8)) ?? ""
+    }
+
     // MARK: - Tests
+
+    func testAHeadlessWorkerAtClaudesTrustPromptNeedsYouAndMailWaitsForTheAnswer() throws {
+        try startDaemon(config: "")
+        let repo = try makeRepo()
+        let (lead, task) = try startLead(in: repo)
+        let worker = try startAskingWorker(lead: lead, task: task)
+
+        // No hook has reported, but the screen asks: it needs you.
+        try waitUntil("the worker needs you") { try agentStatus(worker, task: task) == "ready" }
+
+        // A message from the lead waits: typing it in would answer the prompt.
+        let sent = try run(lead, ["action": "pane_message", "pane_id": worker.pane, "text": "hello from the lead"])
+        XCTAssertEqual(sent["ok"] as? Bool, true, "\(sent)")
+        usleep(1_000_000)
+        XCTAssertFalse(typed(worker).contains("hello"), typed(worker))
+
+        // Answered: back to idle until its hooks report, and the message still waits.
+        let key = try sendControl(["action": "pane_send_key", "pane_id": worker.pane, "key": "enter"])
+        XCTAssertEqual(key["ok"] as? Bool, true, "\(key)")
+        try waitUntil("the answer is typed") { typed(worker) == "\r" }
+        XCTAssertEqual(try agentStatus(worker, task: task), "idle")
+        usleep(500_000)
+        XCTAssertFalse(typed(worker).contains("hello"), typed(worker))
+
+        // Its hooks start: the message goes in.
+        try status(worker, "busy")
+        try waitUntil("the message is delivered") { typed(worker).contains("hello from the lead") }
+        XCTAssertEqual(try agentStatus(worker, task: task), "working")
+    }
 
     func testChecksRunWhenAHeadlessWorkerReportsWithNoWindow() throws {
         try startDaemon(config: verifyTable())
