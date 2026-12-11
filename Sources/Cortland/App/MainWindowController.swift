@@ -1978,6 +1978,11 @@ extension MainWindowController {
             return false
         }
 
+        // With no edit waiting, the keystroke goes on to the pane.
+        if case .resolveOldestEdit = command, ApprovalQueue.shared.pending.isEmpty {
+            return false
+        }
+
         // Cmd+V only intercepts when the pasteboard holds an image (pasted
         // as a temp PNG path); otherwise fall through to normal paste.
         if command == .pasteIntoTerminal {

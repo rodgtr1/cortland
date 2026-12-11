@@ -63,6 +63,17 @@ final class KeyboardCommandRouterZoomTests: XCTestCase {
         return router.command(for: event, tabCount: 3)
     }
 
+    /// Linux's Ctrl+Shift+Enter / Ctrl+Shift+Backspace, the Mac way.
+    func testCmdShiftReturnAndDeleteResolveTheOldestEdit() {
+        XCTAssertEqual(route(36, [.command, .shift]), .resolveOldestEdit(accept: true))
+        XCTAssertEqual(route(76, [.command, .shift]), .resolveOldestEdit(accept: true))
+        XCTAssertEqual(route(51, [.command, .shift]), .resolveOldestEdit(accept: false))
+        XCTAssertNil(route(36, [.command]))
+        XCTAssertNil(route(51, [.command]))
+        XCTAssertEqual(KeyboardCommand.resolveOldestEdit(accept: true).displayShortcut, "⇧⌘↩")
+        XCTAssertEqual(KeyboardCommand.resolveOldestEdit(accept: false).displayShortcut, "⇧⌘⌫")
+    }
+
     func testCmdEqualsZoomsIn() {
         XCTAssertEqual(route(24, [.command]), .zoomIn)
     }

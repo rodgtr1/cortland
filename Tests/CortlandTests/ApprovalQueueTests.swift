@@ -31,6 +31,20 @@ final class ApprovalQueueTests: XCTestCase {
         XCTAssertEqual(outcomes.count, 1)
     }
 
+    func testResolveOldestTakesTheEditWaitingLongest() {
+        let queue = ApprovalQueue()
+        var results: [String: Bool] = [:]
+        XCTAssertFalse(queue.resolveOldest(accepted: true))
+        queue.enqueue(paneID: nil, path: "/tmp/first.txt", old: "", new: "x") { results["first"] = $0.accepted }
+        queue.enqueue(paneID: nil, path: "/tmp/second.txt", old: "", new: "x") { results["second"] = $0.accepted }
+
+        XCTAssertTrue(queue.resolveOldest(accepted: false))
+        XCTAssertEqual(results, ["first": false])
+        XCTAssertTrue(queue.resolveOldest(accepted: true))
+        XCTAssertEqual(results, ["first": false, "second": true])
+        XCTAssertTrue(queue.pending.isEmpty)
+    }
+
     func testDrainAllDecidesPerEntryAndEmptiesQueue() {
         let queue = ApprovalQueue()
         var results: [String: Bool] = [:]

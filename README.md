@@ -272,6 +272,7 @@ via `⌘K` ("Keyboard Shortcuts").
 | `⇧⌘E` / `⇧⌘G` / `⇧⌘F` | Files / Changes / Search panel |
 | `⌘P` / `⇧⌘P` | Quick open / command palette |
 | `⇧⌘J` | Jump to the next agent that needs attention |
+| `⇧⌘↩` / `⇧⌘⌫` | Accept / reject the oldest edit waiting for review |
 | `⇧⌘M` | Markdown: switch an editor pane between reader and editor |
 | `⇧⌥F` | Format the document in an editor pane with the project's formatter |
 | `⌃⇧S` | Session Recall: find, preview, and resume past agent sessions |

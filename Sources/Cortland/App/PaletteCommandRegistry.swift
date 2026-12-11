@@ -301,6 +301,8 @@ final class PaletteCommandRegistry {
             host.formatCurrentDocument()
         case .sendSelectionToAgent:
             host.sendEditorSelectionToAgent()
+        case .resolveOldestEdit(let accept):
+            ApprovalQueue.shared.resolveOldest(accepted: accept)
         }
     }
 }
