@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 import TOMLKit
 @testable import Cortland
@@ -55,6 +56,58 @@ final class EditorLiveReloadTests: XCTestCase {
         )
         XCTAssertFalse(off.liveReload)
         XCTAssertTrue(off.markdownReadMode)
+    }
+
+    // MARK: - Images
+
+    private func writeImage(width: Int, height: Int, gray: CGFloat, as type: NSBitmapImageRep.FileType, to url: URL) throws {
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8, samplesPerPixel: 3,
+            hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        rep.setColor(NSColor(deviceRed: gray, green: gray, blue: gray, alpha: 1), atX: 0, y: 0)
+        try XCTUnwrap(rep.representation(using: type, properties: [:])).write(to: url)
+    }
+
+    /// Linux's anImageOpensAsAPicture: the picture with the Changes caption,
+    /// past the text size limit, never saved, and refreshed when rewritten.
+    func testAnImageOpensAsAPicture() throws {
+        let png = tempDir.appendingPathComponent("shot.png")
+        try writeImage(width: 40, height: 20, gray: 1, as: .png, to: png)
+        let before = try Data(contentsOf: png)
+        // A file that won't decode would put up a modal alert instead.
+        XCTAssertNotNil(ImagePreview.load(path: png.path))
+        let editor = makeEditor()
+        editor.openFile(png)
+        XCTAssertTrue(editor.isShowingImage)
+        let caption = try XCTUnwrap(editor._imageCaption)
+        XCTAssertTrue(caption.hasPrefix("PNG · 40×20 · "), caption)
+        XCTAssertEqual(editor._textView?.string, "")
+        XCTAssertEqual(editor.filePath, png.path)
+        XCTAssertFalse(editor.saveFile())
+        XCTAssertEqual(try Data(contentsOf: png), before)
+
+        // Rewritten on disk: the new picture.
+        try writeImage(width: 60, height: 30, gray: 0, as: .png, to: png)
+        XCTAssertTrue(waitUntil { editor._imageCaption?.hasPrefix("PNG · 60×30 · ") == true },
+                      editor._imageCaption ?? "no caption")
+
+        // Past the editor's size limit for text.
+        let big = tempDir.appendingPathComponent("big.bmp")
+        try writeImage(width: 1500, height: 1000, gray: 0.5, as: .bmp, to: big)
+        XCTAssertTrue(Limits.isFileTooLarge(path: big.path))
+        _ = try XCTUnwrap(ImagePreview.load(path: big.path), "the BMP doesn't decode")
+        editor.openFile(big)
+        XCTAssertTrue(editor.isShowingImage)
+        XCTAssertTrue(editor._imageCaption?.hasPrefix("BMP · 1500×1000 · ") == true, editor._imageCaption ?? "")
+
+        // SVG stays text to edit.
+        let svg = tempDir.appendingPathComponent("icon.svg")
+        try "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>\n".write(to: svg, atomically: true, encoding: .utf8)
+        editor.openFile(svg)
+        XCTAssertFalse(editor.isShowingImage)
+        XCTAssertNil(editor._imageCaption)
+        XCTAssertTrue(editor._textView?.string.hasPrefix("<svg") == true)
     }
 
     // MARK: - Live reload

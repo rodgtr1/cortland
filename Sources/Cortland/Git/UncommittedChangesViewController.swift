@@ -1692,27 +1692,14 @@ final class UncommittedChangesViewController: NSViewController {
         return header
     }
 
-    /// Extensions AppKit's image loaders (ImageIO) decode from disk. SVG is
-    /// included, but NSImage rasterizes it inconsistently, so the decode guard
-    /// below falls back to the readable XML text diff whenever the draw fails.
-    nonisolated static let previewableImageExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "gif", "heic", "heif", "webp",
-        "tiff", "tif", "bmp", "ico", "icns", "svg"
-    ]
-
     /// Renders the working-tree image for `section` when the file is one AppKit
     /// can decode, capped to a sensible height. Returns nil for non-images or a
     /// file that won't load, so the caller falls back to the text diff. The
     /// working copy is shown (the new or modified bytes), which is the version
     /// worth eyeballing before a commit.
     private func makeImagePreview(for section: ChangeSection) -> (view: NSView, height: CGFloat)? {
-        let ext = (section.relativePath as NSString).pathExtension.lowercased()
-        guard Self.previewableImageExtensions.contains(ext) else { return nil }
-
         let path = section.absolutePath(repositoryPath: repositoryPath)
-        guard FileManager.default.fileExists(atPath: path),
-              let image = NSImage(contentsOfFile: path),
-              image.size.width > 0, image.size.height > 0 else { return nil }
+        guard let image = ImagePreview.load(path: path) else { return nil }
 
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
@@ -1723,7 +1710,7 @@ final class UncommittedChangesViewController: NSViewController {
         imageView.imageAlignment = .alignCenter
         imageView.translatesAutoresizingMaskIntoConstraints = false
 
-        let caption = NSTextField(labelWithString: imageCaption(path: path, image: image, ext: ext))
+        let caption = NSTextField(labelWithString: ImagePreview.caption(path: path, image: image))
         caption.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         caption.textColor = DiffColors.context
         caption.translatesAutoresizingMaskIntoConstraints = false
@@ -1750,25 +1737,6 @@ final class UncommittedChangesViewController: NSViewController {
         // header content inset (10 top) + image + caption gap/line + bottom pad.
         let totalHeight = 10 + imageHeight + 8 + 16 + 10
         return (container, totalHeight)
-    }
-
-    /// A one-line summary under the picture: type, pixel size, on-disk bytes.
-    private func imageCaption(path: String, image: NSImage, ext: String) -> String {
-        var parts = [ext.uppercased()]
-
-        let pixels = image.representations
-            .map { (width: $0.pixelsWide, height: $0.pixelsHigh) }
-            .first { $0.width > 0 && $0.height > 0 }
-        if let pixels {
-            parts.append("\(pixels.width)×\(pixels.height)")
-        } else {
-            parts.append("\(Int(image.size.width))×\(Int(image.size.height))")
-        }
-
-        if let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int {
-            parts.append(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
-        }
-        return parts.joined(separator: " · ")
     }
 
     private func makeDiffColumn(text: NSAttributedString) -> NSTextView {
@@ -3359,7 +3327,7 @@ nonisolated struct ChangeSection: Equatable, Sendable {
     ) {
         let ext = (relativePath as NSString).pathExtension.lowercased()
         var stamp: FileStamp?
-        if isConflicted || UncommittedChangesViewController.previewableImageExtensions.contains(ext) {
+        if isConflicted || ImagePreview.extensions.contains(ext) {
             let path = URL(fileURLWithPath: repositoryPath).appendingPathComponent(relativePath).path
             let attributes = try? FileManager.default.attributesOfItem(atPath: path)
             stamp = FileStamp(

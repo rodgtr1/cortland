@@ -41,6 +41,13 @@ class EditorViewController: NSViewController {
     private var editorFontSize: CGFloat = 13
     private(set) var isReadMode = false
 
+    // An image file shows as the picture, fitted to the pane, with the
+    // Changes pane's caption, in place of the text. Nothing is ever saved.
+    private var imagePane: NSView!
+    private var imageView: NSImageView!
+    private var imageCaptionLabel: NSTextField!
+    private(set) var isShowingImage = false
+
     // Format Document: the corner control, and a guard so a second request
     // while the formatter is still running does nothing.
     private var formatButton: NSButton!
@@ -183,6 +190,9 @@ class EditorViewController: NSViewController {
         readerView.onOpenFile = { [weak self] url in self?.followLink(to: url) }
         view.addSubview(readerView)
 
+        imagePane = makeImagePane()
+        view.addSubview(imagePane)
+
         formatButton = NSButton(title: "Format", target: self, action: #selector(formatTapped))
         formatButton.bezelStyle = .inline
         formatButton.isBordered = false
@@ -214,6 +224,10 @@ class EditorViewController: NSViewController {
             readerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             readerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             readerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            imagePane.topAnchor.constraint(equalTo: changeBar.bottomAnchor),
+            imagePane.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            imagePane.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            imagePane.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             formatButton.topAnchor.constraint(equalTo: changeBar.bottomAnchor, constant: 8),
             // Clear of the pane's close button, which sits in this corner.
             formatButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -38),
@@ -284,6 +298,7 @@ class EditorViewController: NSViewController {
         syntaxHighlighter.highlightSyntax()
 
         readerView.applyTheme()
+        styleImagePane()
         styleChangeBar()
         styleFormatButton()
         if isReadMode {
@@ -357,6 +372,12 @@ class EditorViewController: NSViewController {
 
     func openFile(_ url: URL) {
         Log.debug("📝 EditorViewController openFile() called with: \(url.path)", category: "editor")
+        // An image shows as the picture, at any size. SVG is text to edit.
+        if url.pathExtension.lowercased() != "svg", let image = ImagePreview.load(path: url.path) {
+            showImage(image, at: url)
+            return
+        }
+
         // Check file size limit
         if Limits.isFileTooLarge(path: url.path) {
             showError("File is too large to open (max \(Limits.maxFileSize / 1024 / 1024)MB)")
@@ -383,6 +404,8 @@ class EditorViewController: NSViewController {
             hideChangeBar()
             isModified = false
             updateTitle()
+            isShowingImage = false
+            imagePane.isHidden = true
 
             // Pick the line-comment style for ⌘/ based on the file type.
             textView.commentPrefix = CodeTextView.commentPrefix(forExtension: url.pathExtension.lowercased())
@@ -406,6 +429,7 @@ class EditorViewController: NSViewController {
 
     @discardableResult
     func saveFile() -> Bool {
+        guard !isShowingImage else { return false }
         guard let url = currentURL else {
             return saveAsFile()
         }
@@ -419,6 +443,7 @@ class EditorViewController: NSViewController {
 
     @discardableResult
     func saveAsFile() -> Bool {
+        guard !isShowingImage else { return false }
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [.plainText]
         savePanel.canCreateDirectories = true
@@ -930,6 +955,74 @@ class EditorViewController: NSViewController {
 
     // MARK: - Live reload
 
+    private func makeImagePane() -> NSView {
+        let pane = NSView()
+        pane.translatesAutoresizingMaskIntoConstraints = false
+        pane.wantsLayer = true
+        pane.isHidden = true
+
+        imageView = NSImageView()
+        imageView.imageScaling = .scaleProportionallyDown
+        imageView.imageAlignment = .alignCenter
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        imageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        pane.addSubview(imageView)
+
+        imageCaptionLabel = NSTextField(labelWithString: "")
+        imageCaptionLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        imageCaptionLabel.translatesAutoresizingMaskIntoConstraints = false
+        pane.addSubview(imageCaptionLabel)
+
+        NSLayoutConstraint.activate([
+            imageView.topAnchor.constraint(equalTo: pane.topAnchor, constant: 16),
+            imageView.leadingAnchor.constraint(equalTo: pane.leadingAnchor, constant: 16),
+            imageView.trailingAnchor.constraint(equalTo: pane.trailingAnchor, constant: -16),
+            imageCaptionLabel.topAnchor.constraint(equalTo: imageView.bottomAnchor, constant: 8),
+            imageCaptionLabel.centerXAnchor.constraint(equalTo: pane.centerXAnchor),
+            imageCaptionLabel.bottomAnchor.constraint(equalTo: pane.bottomAnchor, constant: -12)
+        ])
+        styleImagePane(pane)
+        return pane
+    }
+
+    private func styleImagePane(_ pane: NSView? = nil) {
+        (pane ?? imagePane)?.layer?.backgroundColor = AppTheme.windowBackground.cgColor
+        imageCaptionLabel?.textColor = AppTheme.mutedText
+    }
+
+    /// Shows `image` (the file at `url`) in place of the text: centered,
+    /// shrunk to fit, captioned. The buffer is emptied and never saved; the
+    /// watcher refreshes the picture when the file is rewritten.
+    private func showImage(_ image: NSImage, at url: URL) {
+        isProgrammaticLoad = true
+        textView.string = ""
+        isProgrammaticLoad = false
+        textView.undoManager?.removeAllActions()
+        pendingHighlightRange = nil
+        currentURL = url
+        lastKnownModificationDate = Self.modificationDate(of: url)
+        dismissedExternalDate = nil
+        hideChangeBar()
+        isModified = false
+        updateTitle()
+        syntaxHighlighter?.fileExtension = url.pathExtension.lowercased()
+
+        isShowingImage = true
+        imageView.image = image
+        imageCaptionLabel.stringValue = ImagePreview.caption(path: url.path, image: image)
+        setReadMode(false, preserveScroll: false)
+        scrollView.isHidden = true
+        lineNumberRuler.isHidden = true
+        formatButton.isHidden = true
+        imagePane.isHidden = false
+        startWatching(url)
+    }
+
+    /// Test hooks: the picture shown and its caption, nil when showing text.
+    var _imageCaption: String? { isShowingImage ? imageCaptionLabel.stringValue : nil }
+    var _image: NSImage? { isShowingImage ? imageView.image : nil }
+
     private func startWatching(_ url: URL) {
         stopWatching()
         guard liveReloadEnabled else { return }
@@ -970,6 +1063,11 @@ class EditorViewController: NSViewController {
     /// callers are the clean-buffer path and the explicit Reload button.
     func reloadFromDisk() {
         guard let url = currentURL else { return }
+        if isShowingImage {
+            // Rewritten on disk: the new picture. One that no longer decodes keeps the last.
+            if let image = ImagePreview.load(path: url.path) { showImage(image, at: url) }
+            return
+        }
         do {
             let (content, encoding) = try Self.read(contentsOf: url)
             let selection = textView.selectedRange()

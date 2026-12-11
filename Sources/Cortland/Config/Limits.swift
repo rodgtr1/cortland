@@ -23,7 +23,7 @@ public enum Limits {
     public static let binaryFileExtensions: Set<String> = [
         "exe", "dll", "so", "dylib", "a", "o", "obj",
         "zip", "tar", "gz", "bz2", "xz", "7z", "rar",
-        "jpg", "jpeg", "png", "gif", "bmp", "ico", "webp", "svg",
+        "jpg", "jpeg", "png", "gif", "bmp", "ico", "webp",
         "mp3", "mp4", "avi", "mov", "mkv", "webm", "flv",
         "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
         "ttf", "otf", "woff", "woff2", "eot",
