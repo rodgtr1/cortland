@@ -210,12 +210,10 @@ final class ChangesPanelViewController: NSViewController {
 
     private var worktreeRows: [WorktreeRow] = []
     private var lastDirectory = ""
-    private var commitMessageConfig = CommitMessageConfig()
 
     // Per-worktree commit message drafts
     private var drafts: [String: String] = [:]
     private var draftRoot = ""
-    private var draftBeforeGenerate: [String: String] = [:]
     private var draftBeforeCommit: [String: String] = [:]
     private var selectedUncommittedPath: String?
 
@@ -236,7 +234,6 @@ final class ChangesPanelViewController: NSViewController {
     private var handoffNoteText = ""
     nonisolated(unsafe) private var pendingWorktreeReload: DispatchWorkItem?
     private var mergeSheet: MergeSheet?
-    private var draftRequestID = 0
 
     // Captured context for menus
     private var contextMenuFile: GitFileItem?
@@ -313,7 +310,6 @@ final class ChangesPanelViewController: NSViewController {
     private var commitScrollView: NSScrollView!
     private var commitMessageTextView: CommitMessageTextView!
     private var stagedCountLabel: NSTextField!
-    private var generateButton: NSButton!
     private var commitButton: NSButton!
     private var finishButton: NSButton!
 
@@ -410,12 +406,6 @@ final class ChangesPanelViewController: NSViewController {
         if formOpen {
             view.window?.makeFirstResponder(branchInput)
         }
-    }
-
-    func applyCommitMessageConfig(_ config: CommitMessageConfig) {
-        commitMessageConfig = config
-        updateCommitControls()
-        mergeSheet?.syncGenerateButton(isGenerating: worktreeModel.isGeneratingMessage)
     }
 
     /// Refreshes the worktree list (and its file counts) when the panel is
@@ -1089,10 +1079,6 @@ final class ChangesPanelViewController: NSViewController {
         stagedCountLabel.translatesAutoresizingMaskIntoConstraints = false
         commitContainer.addSubview(stagedCountLabel)
 
-        generateButton = makeSmallButton(title: "Generate", action: #selector(generateCommitMessageClicked))
-        generateButton.toolTip = "Draft a commit message from the current diff"
-        commitContainer.addSubview(generateButton)
-
         commitButton = NSButton(title: "Commit", target: self, action: #selector(commitClicked))
         commitButton.bezelStyle = .rounded
         commitButton.controlSize = .small
@@ -1125,12 +1111,9 @@ final class ChangesPanelViewController: NSViewController {
             commitScrollView.heightAnchor.constraint(equalToConstant: 64),
 
             stagedCountLabel.leadingAnchor.constraint(equalTo: commitScrollView.leadingAnchor),
-            stagedCountLabel.centerYAnchor.constraint(equalTo: generateButton.centerYAnchor),
+            stagedCountLabel.topAnchor.constraint(equalTo: commitScrollView.bottomAnchor, constant: 6),
 
-            generateButton.topAnchor.constraint(equalTo: commitScrollView.bottomAnchor, constant: 6),
-            generateButton.trailingAnchor.constraint(equalTo: commitScrollView.trailingAnchor),
-
-            actionButtons.topAnchor.constraint(equalTo: generateButton.bottomAnchor, constant: 6),
+            actionButtons.topAnchor.constraint(equalTo: stagedCountLabel.bottomAnchor, constant: 6),
             actionButtons.leadingAnchor.constraint(equalTo: commitScrollView.leadingAnchor),
             actionButtons.trailingAnchor.constraint(equalTo: commitScrollView.trailingAnchor),
             actionButtons.bottomAnchor.constraint(equalTo: commitContainer.bottomAnchor, constant: -10)
@@ -1180,21 +1163,6 @@ final class ChangesPanelViewController: NSViewController {
             if success && title == "Commit" { return }
             self.presentResultSheet(title: title, success: success, output: output, root: root)
         }
-        gitStatusModel.onCommitMessageGenerated = { [weak self] message, error, root in
-            guard let self else { return }
-            let clean = Verify.cleanPath(root)
-            let before = self.draftBeforeGenerate.removeValue(forKey: clean) ?? ""
-            if !message.isEmpty {
-                guard Self.draftMayFill(typedBefore: before, typedNow: self.currentDraft(for: clean)) else { return }
-                self.setDraft(message, for: clean)
-                if clean == Verify.cleanPath(self.currentRoot) && self.isPanelVisible && self.view.window?.isKeyWindow == true {
-                    self.view.window?.makeFirstResponder(self.commitMessageTextView)
-                }
-            } else if let error, !error.isEmpty {
-                self.presentResultSheet(title: "Generate commit message", success: false, output: error, root: root)
-            }
-        }
-
         worktreeModel.onChange = { [weak self] in
             guard let self else { return }
             self.selection.handleWorktreesChanged()
@@ -1436,13 +1404,8 @@ final class ChangesPanelViewController: NSViewController {
     private func updateCommitControls() {
         guard isViewLoaded else { return }
         let op = gitStatusModel.operation
-        let providerOff = commitMessageConfig.providerSetting == .off
 
         stagedCountLabel.stringValue = "\(gitStatusModel.stagedCount) staged"
-
-        generateButton.isHidden = providerOff
-        generateButton.title = op == .generate ? "Drafting\u{2026}" : "Generate"
-        generateButton.isEnabled = !providerOff && hasRepository && !gitStatusModel.isClean && op == nil
 
         let trimmed = commitMessageTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         commitButton.title = op == .commit ? "Committing\u{2026}" : "Commit"
@@ -2042,13 +2005,6 @@ final class ChangesPanelViewController: NSViewController {
         updateCommitControls()
     }
 
-    @objc private func generateCommitMessageClicked() {
-        guard hasRepository, !gitStatusModel.isClean, commitMessageConfig.providerSetting != .off else { return }
-        let clean = Verify.cleanPath(currentRoot)
-        draftBeforeGenerate[clean] = currentDraft(for: clean)
-        gitStatusModel.generateCommitMessage(config: commitMessageConfig)
-    }
-
     @objc private func commitClicked() {
         let raw = commitMessageTextView.string
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2326,19 +2282,11 @@ final class ChangesPanelViewController: NSViewController {
         guard !primary.isEmpty else { return }
         worktreeModel.checkMerge(path: path, branch: branch, target: target) { [weak self] check in
             guard let self, let window = self.view.window, self.mergeSheet == nil else { return }
-            let sheet = MergeSheet(
-                path: path, branch: branch, target: target, check: check,
-                showGenerate: self.commitMessageConfig.providerSetting != .off
-            )
-            sheet.onGenerate = { [weak self, weak sheet] in
-                guard let self, let sheet else { return }
-                self.generateMergeDraft(for: sheet)
-            }
+            let sheet = MergeSheet(path: path, branch: branch, target: target, check: check)
             self.mergeSheet = sheet
             sheet.alert.beginSheetModal(for: window) { [weak self] response in
                 guard let self else { return }
                 self.mergeSheet = nil
-                self.draftRequestID += 1
                 if response == .alertThirdButtonReturn && check.uncommitted > 0 {
                     self.selection.select(root: path)
                     self.uncommittedOpen = true
@@ -2356,26 +2304,6 @@ final class ChangesPanelViewController: NSViewController {
                 }
             }
             sheet.syncPrimaryButton()
-            sheet.syncGenerateButton(isGenerating: self.worktreeModel.isGeneratingMessage)
-        }
-    }
-
-    private func generateMergeDraft(for sheet: MergeSheet) {
-        guard !worktreeModel.isGeneratingMessage, commitMessageConfig.providerSetting != .off else { return }
-        let path = sheet.path
-        draftRequestID += 1
-        let reqID = draftRequestID
-        sheet.showError(nil)
-        sheet.syncGenerateButton(isGenerating: true)
-        worktreeModel.generateCommitMessage(for: path, config: commitMessageConfig) { [weak self] draftedPath, result in
-            guard let self, self.draftRequestID == reqID else { return }
-            self.mergeSheet?.syncGenerateButton(isGenerating: false)
-            guard let open = self.mergeSheet,
-                  WorktreeMergeFeedback.draftApplies(draftedFor: draftedPath, openDialogPath: open.path) else { return }
-            switch result {
-            case .success(let message): open.fillCommitMessage(message)
-            case .failure(let error): open.showError(error.message)
-            }
         }
     }
 
@@ -2697,12 +2625,8 @@ private final class MergeSheet: NSObject, NSTextFieldDelegate {
     let path: String
     let check: WorktreeMergeCheck
     let alert = NSAlert()
-    private let showGenerate: Bool
     private var commitField: NSTextField?
-    private var generateButton: NSButton?
-    private var errorLabel: NSTextField?
     private var mergeButton: NSButton!
-    var onGenerate: (() -> Void)?
 
     var commitMessage: String {
         commitField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2711,10 +2635,9 @@ private final class MergeSheet: NSObject, NSTextFieldDelegate {
         check.uncommitted > 0 && !commitMessage.isEmpty
     }
 
-    init(path: String, branch: String, target: String, check: WorktreeMergeCheck, showGenerate: Bool) {
+    init(path: String, branch: String, target: String, check: WorktreeMergeCheck) {
         self.path = path
         self.check = check
-        self.showGenerate = showGenerate
         super.init()
 
         alert.messageText = "Merge '\(branch)' into '\(target)'?"
@@ -2761,28 +2684,8 @@ private final class MergeSheet: NSObject, NSTextFieldDelegate {
         field.translatesAutoresizingMaskIntoConstraints = false
         commitField = field
 
-        let row = NSStackView(views: [field])
-        row.orientation = .horizontal
-        row.spacing = 6
-        row.translatesAutoresizingMaskIntoConstraints = false
-        row.widthAnchor.constraint(equalToConstant: width).isActive = true
-
-        if showGenerate {
-            let gen = NSButton(title: "Generate", target: self, action: #selector(generateClicked))
-            gen.bezelStyle = .rounded
-            gen.controlSize = .small
-            generateButton = gen
-            row.addArrangedSubview(gen)
-        }
-        container.addArrangedSubview(row)
-
-        let err = NSTextField(wrappingLabelWithString: "")
-        err.font = NSFont.systemFont(ofSize: 11)
-        err.textColor = .systemRed
-        err.isHidden = true
-        err.preferredMaxLayoutWidth = width
-        errorLabel = err
-        container.addArrangedSubview(err)
+        field.widthAnchor.constraint(equalToConstant: width).isActive = true
+        container.addArrangedSubview(field)
 
         container.layoutSubtreeIfNeeded()
         container.setFrameSize(container.fittingSize)
@@ -2794,26 +2697,7 @@ private final class MergeSheet: NSObject, NSTextFieldDelegate {
         mergeButton.isEnabled = check.canMerge || willCommitAndMerge
     }
 
-    func syncGenerateButton(isGenerating: Bool) {
-        generateButton?.title = isGenerating ? "Drafting\u{2026}" : "Generate"
-        generateButton?.isEnabled = !isGenerating
-    }
-
-    func fillCommitMessage(_ message: String) {
-        commitField?.stringValue = message
-        syncPrimaryButton()
-    }
-
-    func showError(_ text: String?) {
-        errorLabel?.stringValue = text ?? ""
-        errorLabel?.isHidden = text == nil || text?.isEmpty == true
-    }
-
     func controlTextDidChange(_ obj: Notification) {
         syncPrimaryButton()
-    }
-
-    @objc private func generateClicked() {
-        onGenerate?()
     }
 }

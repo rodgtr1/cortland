@@ -60,7 +60,6 @@ class PreferencesWindowController: NSWindowController {
     private var autoAllowField: NSTextField!
     private var alwaysAskField: NSTextField!
     private var worktreeAutoApproveCheckbox: NSButton!
-    private var commitMessageProviderPopup: NSPopUpButton!
 
     // Extras Tab
     private var arcadeEnabledCheckbox: NSButton!
@@ -503,18 +502,6 @@ class PreferencesWindowController: NSWindowController {
             preferredWidth: 420
         )
 
-        commitMessageProviderPopup = NSPopUpButton()
-        commitMessageProviderPopup.addItems(withTitles: Self.commitMessageProviderOptions.map(\.title))
-        commitMessageProviderPopup.target = self
-        commitMessageProviderPopup.action = #selector(commitMessageProviderChanged(_:))
-
-        let commitMessageHelp = Self.wrappingLabel(
-            "The Generate button in the Changes panel. Every choice except Ollama sends the diff (up to 10,000 characters) to that provider. Claude runs with its tools turned off; Codex runs in its read-only sandbox, which blocks writes but still lets it read files. Pick an Ollama model with ollama_model under [commit_message] in config.toml.",
-            fontSize: 11,
-            maxLines: 5,
-            preferredWidth: 420
-        )
-
         form.fieldLabel("Agent Permissions:", gapAbove: 30)
         form.leadingControl(approvalModePopup, gapAbove: 10, width: 240)
         form.fullWidth(modeHelp, gapAbove: 6)
@@ -526,9 +513,6 @@ class PreferencesWindowController: NSWindowController {
         form.fullWidth(alwaysAskHelp, gapAbove: 6)
         form.checkbox(worktreeAutoApproveCheckbox, gapAbove: 22)
         form.fullWidth(worktreeAutoApproveHelp, gapAbove: 6)
-        form.fieldLabel("Generated Commit Messages:", gapAbove: 24)
-        form.leadingControl(commitMessageProviderPopup, gapAbove: 10, width: 320)
-        form.fullWidth(commitMessageHelp, gapAbove: 6)
         form.finish()
 
         addTab(approvalsView, identifier: "approvals", label: "Approvals", symbol: "checkmark.shield")
@@ -837,9 +821,6 @@ class PreferencesWindowController: NSWindowController {
         // Load changes-pane settings (defaults when the section is absent).
         showChangesOnAgentDonePopup.selectItem(at: Self.showChangesOnAgentDoneIndex(config.changes?.showOnAgentDone))
 
-        // Load commit-message settings (defaults when the section is absent).
-        commitMessageProviderPopup.selectItem(at: Self.commitMessageProviderIndex(config.commitMessage?.provider))
-
         // Load notification settings (defaults when the section is absent).
         let notifications = config.notifications ?? NotificationsConfig()
         notificationsEnabledCheckbox.state = notifications.enabled ? .on : .off
@@ -1093,36 +1074,6 @@ class PreferencesWindowController: NSWindowController {
     @objc private func worktreeAutoApproveChanged(_ sender: NSButton) {
         let enabled = sender.state == .on
         mutateConfig { Self.ensuringApproval(&$0); $0.approval?.worktreeAutoApprove = enabled }
-        mainWindowController?.applyRuntimeConfig(config)
-    }
-
-    /// `[commit_message] provider` choices in popup order.
-    static let commitMessageProviderOptions: [(title: String, value: CommitMessageProvider)] = [
-        ("Automatic (Ollama first, then agent CLIs)", .auto),
-        ("Ollama only (stays on this computer)", .ollama),
-        ("Claude CLI", .claude),
-        ("Codex CLI", .codex),
-        ("Off", .off)
-    ]
-
-    /// The popup item for a stored value. Unknown or missing values select
-    /// the default, `auto`, matching `CommitMessageProvider(configValue:)`.
-    static func commitMessageProviderIndex(_ configValue: String?) -> Int {
-        let setting = CommitMessageProvider(configValue: configValue)
-        return commitMessageProviderOptions.firstIndex { $0.value == setting } ?? 0
-    }
-
-    /// Writes the choice into `config`, adding a `[commit_message]` section if absent.
-    static func settingCommitMessageProvider(_ value: CommitMessageProvider, in config: inout Config) {
-        if config.commitMessage == nil {
-            config.commitMessage = CommitMessageConfig()
-        }
-        config.commitMessage?.provider = value.rawValue
-    }
-
-    @objc private func commitMessageProviderChanged(_ sender: NSPopUpButton) {
-        let value = Self.commitMessageProviderOptions[safe: sender.indexOfSelectedItem]?.value ?? .auto
-        mutateConfig { Self.settingCommitMessageProvider(value, in: &$0) }
         mainWindowController?.applyRuntimeConfig(config)
     }
 

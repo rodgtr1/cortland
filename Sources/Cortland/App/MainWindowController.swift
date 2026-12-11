@@ -712,7 +712,6 @@ class MainWindowController: NSWindowController {
         configureWindowBackgroundEffect()
         activityBarView?.topInset = CGFloat(newConfig.window.padding)
         sidebarContainerView?.setShowHiddenFiles(newConfig.editor?.showHiddenFiles ?? false)
-        sidebarContainerView?.setCommitMessageConfig(newConfig.commitMessage ?? CommitMessageConfig())
         automationCoordinator?.setSessionTitles(newConfig.sessionTitles ?? SessionTitlesConfig())
 
         for tab in tabs {

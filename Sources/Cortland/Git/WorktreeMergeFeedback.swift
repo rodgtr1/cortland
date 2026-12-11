@@ -88,12 +88,4 @@ nonisolated enum WorktreeMergeFeedback {
         let lines = output.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         return (Array(lines.prefix(limit)), lines.count)
     }
-
-    /// A drafted message fills the dialog only when it was drafted for the
-    /// worktree the open dialog is about, never one opened since.
-    static func draftApplies(draftedFor path: String, openDialogPath: String?) -> Bool {
-        guard let openDialogPath else { return false }
-        return URL(fileURLWithPath: path).standardizedFileURL.path
-            == URL(fileURLWithPath: openDialogPath).standardizedFileURL.path
-    }
 }

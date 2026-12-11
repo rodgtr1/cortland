@@ -116,7 +116,7 @@ nonisolated struct GitBranchDiffItem: Sendable, Equatable {
 
 class GitStatusModel {
     enum Operation: String, Equatable {
-        case commit, pull, push, fetch, generate
+        case commit, pull, push, fetch
     }
 
     /// Fired on the main actor after a batch of state changes settles.
@@ -128,8 +128,6 @@ class GitStatusModel {
     var onOperationFinished: ((String, Bool, String, String) -> Void)?
     /// Fired when a commit succeeds in `root`, so the panel clears that worktree's draft.
     var onCommitted: ((String) -> Void)?
-    /// Fired when commit message generation finishes: `(message, error, root)`.
-    var onCommitMessageGenerated: ((String, String?, String) -> Void)?
 
     var files: [GitFileItem] = []
     /// Files committed on this branch vs the default branch (three-dot diff),
@@ -679,34 +677,6 @@ class GitStatusModel {
                     : Self.displayOutput(errorOutput?.isEmpty == false ? errorOutput! : (output ?? "Failed to commit changes"))
                 self.onOperationFinished?("Commit", false, err, root)
                 completion?(false, err)
-            }
-        }
-    }
-
-    /// Generates a commit message for the currently shown worktree, tracking
-    /// busy state per root and reporting `root` when done so a late result
-    /// fills the right worktree's draft.
-    func generateCommitMessage(
-        config: CommitMessageConfig,
-        generator: CommitMessageGenerator = CommitMessageGenerator()
-    ) {
-        let root = _repositoryPath
-        guard !root.isEmpty, operations[root] == nil else { return }
-        let stagedOnly = hasStagedChanges
-        setOperation(.generate, for: root)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = generator.generate(in: root, stagedOnly: stagedOnly, config: config)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.setOperation(nil, for: root)
-                    switch result {
-                    case .success(let message):
-                        self.onCommitMessageGenerated?(message, nil, root)
-                    case .failure(let error):
-                        self.onCommitMessageGenerated?("", error.message, root)
-                    }
-                }
             }
         }
     }
