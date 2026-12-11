@@ -288,9 +288,15 @@ final class ChangesPanelViewController: NSViewController {
     private var uncommittedTableHeight: NSLayoutConstraint!
     private var cleanLabel: NSTextField!
 
+    // Committed vs base: pinned above the commit box, outside the list.
+    // Open, its files take up to half the room and scroll on their own.
+    private var committedArea: NSStackView!
     private var committedHeader: SectionHeaderView!
+    private var committedScrollView: NSScrollView!
     private var committedTableView: NSTableView!
-    private var committedTableHeight: NSLayoutConstraint!
+    private var committedScrollHeight: NSLayoutConstraint!
+    /// The worktree the committed list was last scrolled in; another one starts at the top.
+    private var committedRoot = ""
 
     private var checksSectionContainer: NSStackView!
     private var checksHeader: SectionHeaderView!
@@ -344,6 +350,7 @@ final class ChangesPanelViewController: NSViewController {
     override func viewDidLayout() {
         super.viewDidLayout()
         updateWorktreesHeight()
+        updateCommittedHeight()
         if let commitScrollView, let textView = commitMessageTextView {
             let content = commitScrollView.contentSize
             let floor = NSSize(width: 0, height: content.height)
@@ -561,6 +568,7 @@ final class ChangesPanelViewController: NSViewController {
         setupTopSection()
         setupBranchBar()
         setupBodyScrollView()
+        setupCommittedArea()
         setupCommitArea()
 
         NSLayoutConstraint.activate([
@@ -584,7 +592,11 @@ final class ChangesPanelViewController: NSViewController {
             bodyScrollView.topAnchor.constraint(equalTo: branchBar.bottomAnchor),
             bodyScrollView.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor),
             bodyScrollView.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor),
-            bodyScrollView.bottomAnchor.constraint(equalTo: commitContainer.topAnchor),
+            bodyScrollView.bottomAnchor.constraint(equalTo: committedArea.topAnchor),
+
+            committedArea.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor),
+            committedArea.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor),
+            committedArea.bottomAnchor.constraint(equalTo: commitContainer.topAnchor),
 
             commitContainer.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor),
             commitContainer.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor),
@@ -832,8 +844,7 @@ final class ChangesPanelViewController: NSViewController {
 
         NSLayoutConstraint.activate([
             document.widthAnchor.constraint(equalTo: bodyScrollView.contentView.widthAnchor),
-            // At least as tall as the visible area, so the spacer below can
-            // push "Committed vs base" down onto the commit box.
+            // At least as tall as the visible area; the spacer below takes the slack.
             document.heightAnchor.constraint(greaterThanOrEqualTo: bodyScrollView.contentView.heightAnchor),
             bodyStack.topAnchor.constraint(equalTo: document.topAnchor),
             bodyStack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
@@ -972,15 +983,27 @@ final class ChangesPanelViewController: NSViewController {
         handoffContainer.isHidden = true
         bodyStack.addArrangedSubview(handoffContainer)
 
-        // Spacer takes up any slack so the next section sits on the commit box.
+        // Spacer takes up any slack at the bottom.
         let bottomSpacer = NSView()
         bottomSpacer.translatesAutoresizingMaskIntoConstraints = false
         bottomSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .vertical)
         bottomSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .vertical)
         bottomSpacer.heightAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
         bodyStack.addArrangedSubview(bottomSpacer)
+    }
 
-        // Committed vs base: pinned to the bottom, just above the commit box
+    /// Committed vs base, pinned between the scrolling list and the commit
+    /// box so a long file list never pushes it out of view. It starts closed.
+    private func setupCommittedArea() {
+        committedArea = NSStackView()
+        committedArea.orientation = .vertical
+        committedArea.alignment = .width
+        committedArea.spacing = 0
+        committedArea.translatesAutoresizingMaskIntoConstraints = false
+        committedArea.wantsLayer = true
+        committedArea.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+        mainContainer.addSubview(committedArea)
+
         committedHeader = SectionHeaderView(title: "Committed", open: committedOpen)
         committedHeader.onToggle = { [weak self] in
             guard let self else { return }
@@ -989,7 +1012,7 @@ final class ChangesPanelViewController: NSViewController {
             self.updateCommittedSection()
         }
         committedHeader.isHidden = true
-        bodyStack.addArrangedSubview(committedHeader)
+        committedArea.addArrangedSubview(committedHeader)
 
         committedTableView = NSTableView()
         committedTableView.headerView = nil
@@ -1003,11 +1026,20 @@ final class ChangesPanelViewController: NSViewController {
         committedTableView.target = self
         committedTableView.action = #selector(committedTableClicked)
         addFileColumns(to: committedTableView, includeAction: false)
-        committedTableView.translatesAutoresizingMaskIntoConstraints = false
-        committedTableHeight = committedTableView.heightAnchor.constraint(equalToConstant: 0)
-        committedTableHeight.isActive = true
-        committedTableView.isHidden = true
-        bodyStack.addArrangedSubview(committedTableView)
+
+        committedScrollView = NSScrollView()
+        committedScrollView.translatesAutoresizingMaskIntoConstraints = false
+        committedScrollView.hasVerticalScroller = true
+        committedScrollView.hasHorizontalScroller = false
+        committedScrollView.autohidesScrollers = true
+        committedScrollView.borderType = .noBorder
+        committedScrollView.drawsBackground = true
+        committedScrollView.backgroundColor = AppTheme.sidebarBackground
+        committedScrollView.documentView = committedTableView
+        committedScrollHeight = committedScrollView.heightAnchor.constraint(equalToConstant: 0)
+        committedScrollHeight.isActive = true
+        committedScrollView.isHidden = true
+        committedArea.addArrangedSubview(committedScrollView)
     }
 
     private func addFileColumns(to table: NSTableView, includeAction: Bool) {
@@ -1235,6 +1267,8 @@ final class ChangesPanelViewController: NSViewController {
         bodyScrollView?.contentView.backgroundColor = AppTheme.sidebarBackground
         uncommittedTableView?.backgroundColor = AppTheme.sidebarBackground
         committedTableView?.backgroundColor = AppTheme.sidebarBackground
+        committedScrollView?.backgroundColor = AppTheme.sidebarBackground
+        committedArea?.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
         uncommittedHeader?.applyTheme()
         committedHeader?.applyTheme()
         checksHeader?.applyTheme()
@@ -1396,9 +1430,49 @@ final class ChangesPanelViewController: NSViewController {
         committedHeader.isOpen = committedOpen
 
         let showTable = hasCommitted && committedOpen
-        committedTableView.isHidden = !showTable
-        committedTableHeight.constant = showTable ? CGFloat(files.count) * fileRowHeight : 0
+        committedScrollView.isHidden = !showTable
+        // A refresh keeps the scroll position; another worktree starts at the top.
+        let root = Verify.cleanPath(currentRoot)
+        let origin = committedScrollView.contentView.bounds.origin
         committedTableView.reloadData()
+        updateCommittedHeight()
+        if root != committedRoot {
+            committedRoot = root
+            committedTableView.scroll(.zero)
+        } else {
+            committedTableView.scroll(origin)
+        }
+    }
+
+    /// Test hooks for the pinned committed area.
+    var _committedIsPinned: Bool {
+        !committedHeader.isHidden && !committedHeader.isDescendant(of: bodyScrollView)
+            && committedArea.frame.minY >= commitContainer.frame.maxY - 0.5
+    }
+    var _committedOpen: Bool { committedOpen }
+    func _toggleCommitted() { committedHeader.onToggle?() }
+    var _committedListHeight: CGFloat { committedScrollView.isHidden ? 0 : committedScrollView.frame.height }
+    var _committedRoom: CGFloat { branchBar.frame.minY - commitContainer.frame.maxY }
+    var _committedScrollY: CGFloat {
+        get { committedScrollView.contentView.bounds.origin.y }
+        set { committedTableView.scroll(NSPoint(x: 0, y: newValue)) }
+    }
+    func _refreshCommitted() { updateCommittedSection() }
+
+    /// The open committed list's height: all its rows, up to half the room
+    /// between the branch bar and the commit box (its header included).
+    private func updateCommittedHeight() {
+        guard let committedScrollHeight, let branchBar, let commitContainer else { return }
+        guard !committedScrollView.isHidden else {
+            if committedScrollHeight.constant != 0 { committedScrollHeight.constant = 0 }
+            return
+        }
+        let room = mainContainer.isFlipped
+            ? commitContainer.frame.minY - branchBar.frame.maxY
+            : branchBar.frame.minY - commitContainer.frame.maxY
+        let rows = CGFloat(gitStatusModel.branchDiffFiles.count) * fileRowHeight
+        let height = max(0, min(rows, room / 2 - committedHeader.fittingSize.height)).rounded()
+        if committedScrollHeight.constant != height { committedScrollHeight.constant = height }
     }
 
     private func updateCommitControls() {

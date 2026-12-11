@@ -715,6 +715,43 @@ final class ChangesPanelTests: XCTestCase {
         XCTAssertEqual(delegate.uncommitted, [rig.root + "/src/a.txt"])
     }
 
+    func testCommittedVsMainIsPinnedAboveTheCommitBox() throws {
+        let rig = try makeWorktreeRig(branches: ["feat"], prefix: "pinned")
+        let wt = rig.at("feat")
+        for i in 0..<60 { try write("\(i)\n", to: wt + "/f\(i).txt") }
+        try git(["add", "."], in: wt)
+        try git(["commit", "-qm", "many"], in: wt)
+
+        let panel = ChangesPanelViewController()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 700),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.contentViewController = panel
+        window.setContentSize(NSSize(width: 320, height: 700))
+        panel.gitStatusModel.showRepository(wt)
+        XCTAssertTrue(waitUntil { panel.gitStatusModel.branchDiffFiles.count == 60 })
+        panel.view.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(panel._committedOpen, "it starts closed")
+        XCTAssertTrue(panel._committedIsPinned)
+        XCTAssertEqual(panel._committedListHeight, 0)
+
+        panel._toggleCommitted()
+        panel.view.layoutSubtreeIfNeeded()
+        let height = panel._committedListHeight
+        XCTAssertGreaterThan(height, 0)
+        XCTAssertLessThanOrEqual(height, panel._committedRoom / 2)
+        XCTAssertTrue(panel._committedIsPinned)
+
+        // Its own scrolling, kept across a refresh.
+        panel._committedScrollY = 200
+        XCTAssertEqual(panel._committedScrollY, 200, accuracy: 1)
+        panel._refreshCommitted()
+        panel.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(panel._committedScrollY, 200, accuracy: 1)
+    }
+
     // MARK: - Review round 1 regression tests
 
     func testSlowPushDoesNotBlockStagingInAnotherWorktree() throws {
