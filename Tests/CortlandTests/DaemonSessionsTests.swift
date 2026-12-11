@@ -343,6 +343,41 @@ extension DaemonReattachTests {
         XCTAssertNotEqual(window.panes[1].id, other.id)
     }
 
+    /// Sessions that shared a tab reopen in one tab, split as before, with
+    /// restore_session off (Linux 401139d).
+    func testLostSessionsThatSharedATabReopenTogether() throws {
+        try startDaemon()
+        let tab = UUID().uuidString.lowercased()
+        try spawnShell("a", meta: ["tabId": .string(tab)])
+        try spawnShell("b", meta: ["tabId": .string(tab)])
+        try spawnShell("c")
+        let window = launchInTheApp()
+        window.tabs.reopenLostSessions(saved: [SessionTabState(
+            panes: [SessionPaneState(type: "terminal", cwd: nil, url: nil, session: SavedSession(id: "b")),
+                    SessionPaneState(type: "terminal", cwd: nil, url: nil, session: SavedSession(id: "a"))],
+            activePaneIndex: 1, customTitle: "Pair"
+        )])
+        waitUntil("they reopen") { window.panes.count == 4 }
+        pause(0.5)
+        XCTAssertEqual(window.tabs.tabs.count, 3)
+        let pair = try XCTUnwrap(window.tabs.tabs.first { $0.panes.count == 2 })
+        XCTAssertEqual(pair.panes.compactMap(sessionID), ["b", "a"])
+        XCTAssertEqual(pair.activePaneIndex, 1)
+        XCTAssertEqual(pair.customTitle, "Pair")
+        XCTAssertEqual(window.tabs.tabs.filter { $0.panes.compactMap(sessionID) == ["c"] }.count, 1)
+    }
+
+    func testReopenedTabsGroupByTabID() {
+        func info(_ id: String, tab: String? = nil) -> SessionInfo {
+            SessionInfo(sessionId: id, pid: 1, attached: false, exited: false, exitCode: -1, replayBytes: 0,
+                        meta: tab.map { ["tabId": .string($0)] })
+        }
+        let tabs = TabController.reopenedTabs([info("a", tab: "t"), info("x"), info("b", tab: "t")], saved: [])
+        XCTAssertEqual(tabs.map { $0.sessions.map(\.sessionId) }, [["a", "b"], ["x"]])
+        XCTAssertEqual(tabs.map(\.activeIndex), [0, 0])
+        XCTAssertNil(tabs[0].customTitle)
+    }
+
     /// A worker started with no pane stays without one; the session beside it reopens.
     func testAHeadlessSessionIsNotReopenedAsATab() throws {
         try startDaemon()
