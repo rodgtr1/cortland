@@ -410,6 +410,28 @@ final class DaemonServerTests: XCTestCase {
         XCTAssertEqual(try ack(client), AckReply(ok: true, killed: 0))
     }
 
+    /// A window closing a pane sends Kill and hangs up, often before the Ack
+    /// comes back, so both can reach cortlandd in one read. The Kill still
+    /// counts (Linux's killThenHangUpInOneReadStillKills).
+    func testKillThenHangUpInOneReadStillKills() throws {
+        try startDaemon()
+        let owner = try client()
+        let pid = pid_t(try XCTUnwrap(try spawn(owner, "/bin/sh", ["-c", "exec sleep 60"], id: "s").pid))
+        let closer = try client()
+        // Stopped, cortlandd reads nothing until the Kill and the hang-up are both in.
+        let daemonPID = try XCTUnwrap(daemon).processIdentifier
+        XCTAssertEqual(kill(daemonPID, SIGSTOP), 0)
+        var resumed = false
+        defer { if !resumed { kill(daemonPID, SIGCONT) } }
+        try closer.send(.kill(sessionId: "s"))
+        closer.close()
+        XCTAssertEqual(kill(daemonPID, SIGCONT), 0)
+        resumed = true
+
+        try waitUntil("the session is gone") { try self.list(owner).isEmpty }
+        try waitUntil("its process is gone") { kill(pid, 0) != 0 }
+    }
+
     func testKillByIdEndsAProcessThatIgnoresHangup() throws {
         try startDaemon()
         let owner = try client()
