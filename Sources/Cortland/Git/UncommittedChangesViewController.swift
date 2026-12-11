@@ -1017,6 +1017,9 @@ final class UncommittedChangesViewController: NSViewController {
 
     static let goneMessage = "This folder was removed, so there are no changes to show."
 
+    /// Review comments written here and not yet sent.
+    var hasUnsentComments: Bool { !comments.isEmpty }
+
     /// Tests: whether the pane last found its folder removed.
     var _isGone: Bool { isGone }
 
