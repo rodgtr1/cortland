@@ -638,6 +638,36 @@ final class ChangesPanelTests: XCTestCase {
         XCTAssertTrue(waitUntil { vc._displayedSectionCount == 2 })
     }
 
+    func testARemovedFolderSaysSoAndComesBack() throws {
+        let rig = try makeWorktreeRig(branches: ["gone"], prefix: "gone")
+        try write("changed\n", to: rig.at("gone") + "/src/a.txt")
+        let vc = UncommittedChangesViewController(repositoryPath: rig.at("gone"))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = vc
+        _ = vc.view
+        XCTAssertTrue(waitUntil { vc._displayedSectionCount == 1 })
+
+        // The worktree goes: no git error, the binding to its pane drops.
+        vc.showTurn(following: UUID())
+        try FileManager.default.removeItem(atPath: rig.at("gone"))
+        vc.reload(focusedFilePath: nil)
+        XCTAssertTrue(waitUntil { vc._isGone })
+        XCTAssertNil(vc.followedPaneID)
+        XCTAssertEqual(vc._displayedSectionCount, 0)
+
+        // Recreated at the same path: it loads again.
+        try FileManager.default.createDirectory(atPath: rig.at("gone") + "/src", withIntermediateDirectories: true)
+        _ = try git(["init", "-q"], in: rig.at("gone"))
+        try write("back\n", to: rig.at("gone") + "/src/a.txt")
+        vc.reload(focusedFilePath: nil)
+        XCTAssertTrue(waitUntil { !vc._isGone && vc._displayedSectionCount >= 1 })
+    }
+
     func testShowingAFileLeavesThisTurn() throws {
         let rig = try makeWorktreeRig(branches: [], prefix: "scope")
         try write("changed\n", to: rig.root + "/src/a.txt")

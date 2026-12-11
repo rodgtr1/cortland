@@ -108,6 +108,8 @@ final class UncommittedChangesViewController: NSViewController {
     /// What the stack currently shows, keyed by relative path for the
     /// reconcile. nil until a load has displayed something.
     private var displayedSections: [ChangeSection]?
+    /// The folder was removed; set until a load finds it again.
+    private var isGone = false
     private var sectionViews: [String: ChangeSectionView] = [:]
     /// The file list above the first section, and its rows keyed by relative
     /// path. nil while there are fewer than two files.
@@ -288,6 +290,7 @@ final class UncommittedChangesViewController: NSViewController {
         hasRewindUndo = false
         lastRewind = nil
         isStale = false
+        isGone = false
         // Invalidate any load of the old worktree still running.
         _ = requests.begin()
 
@@ -832,6 +835,12 @@ final class UncommittedChangesViewController: NSViewController {
         let workingPanes = tabPanes.filter { agentStateForPane?($0) == .working }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self, repositoryPath, gitService, shownSource, scope, source, followedPaneID] in
+            // A folder that's gone (a worktree removed under it) isn't asked
+            // of git: its error would name a folder nobody can do anything about.
+            guard Self.isDirectory(repositoryPath) else {
+                DispatchQueue.main.async { [weak self] in self?.finishGone(request: request) }
+                return
+            }
             // A nil list means the scope has no snapshot to compare against.
             let result: Result<[ChangeSection]?, Error>
             var rewindTarget: TurnSnapshot?
@@ -879,6 +888,11 @@ final class UncommittedChangesViewController: NSViewController {
                     })
                 }
             } catch {
+                // Removed while git ran: gone too, not git's error about it.
+                guard Self.isDirectory(repositoryPath) else {
+                    DispatchQueue.main.async { [weak self] in self?.finishGone(request: request) }
+                    return
+                }
                 result = .failure(error)
             }
             // Only a pane with a scope bar has an Undo Rewind button to show.
@@ -945,6 +959,11 @@ final class UncommittedChangesViewController: NSViewController {
     ) {
         // Watcher bursts and sidebar clicks overlap; only the newest wins.
         guard requests.isCurrent(request) else { return }
+        // The folder is back (recreated at the same path): watch it again.
+        if isGone {
+            isGone = false
+            startWatching()
+        }
 
         if case .success(let sections) = result {
             rewindOffer = rewindTarget.map { snapshot in
@@ -975,6 +994,31 @@ final class UncommittedChangesViewController: NSViewController {
             display(sections)
         }
     }
+
+    nonisolated static func isDirectory(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    /// The folder was removed (a worker's worktree, say): the binding goes,
+    /// with nothing of the folder to show or act on and no pane's turn to
+    /// follow, and watching stops until a load finds the folder again.
+    private func finishGone(request: Int) {
+        guard requests.isCurrent(request) else { return }
+        isGone = true
+        followedPaneID = nil
+        rewindOffer = nil
+        hasRewindUndo = false
+        lastRewind = nil
+        updateRewindButtons()
+        watcher.stop()
+        showMessage(Self.goneMessage)
+    }
+
+    static let goneMessage = "This folder was removed, so there are no changes to show."
+
+    /// Tests: whether the pane last found its folder removed.
+    var _isGone: Bool { isGone }
 
     private func showMessage(_ message: String) {
         clearStack()
