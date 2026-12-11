@@ -73,9 +73,11 @@ final class CloseConfirmationTests: XCTestCase {
     }
 
     func testQuittingOffersToKeepOrEndSessions() {
-        func ask(sessions: Int, busy: Int = 0, inApp: Int = 0, headless: Int = 0, confirm: Bool = true) -> CloseConfirmation? {
+        func ask(sessions: Int, busy: Int = 0, inApp: Int = 0, headless: Int = 0, confirm: Bool = true,
+                 working: Int? = nil, needsYou: Int = 0, idle: Int = 0) -> CloseConfirmation? {
             .quitKeepingOrEnding(runningOn: .init(busyPaneCount: busy, inAppPaneCount: inApp, sessionCount: sessions,
-                                                  headlessCount: headless),
+                                                  headlessCount: headless, workingCount: working ?? busy,
+                                                  needsYouCount: needsYou, idleCount: idle),
                                  confirmSessionClose: confirm)
         }
         XCTAssertNil(CloseConfirmation.quitKeepingOrEnding(runningOn: nil, confirmSessionClose: true))
@@ -93,7 +95,7 @@ final class CloseConfirmationTests: XCTestCase {
         XCTAssertEqual(many?.messageText, "3 sessions are still running")
         XCTAssertEqual(many?.proceedButtonTitle, "Quit and Keep Sessions")
         XCTAssertEqual(many?.endButtonTitle, "Quit and End Sessions")
-        XCTAssertEqual(many?.informativeText, "2 agents are still working. They can keep running in the background "
+        XCTAssertEqual(many?.informativeText, "2 agents are working. They can keep running in the background "
             + "until you open Cortland again. Terminals that run in the app end either way.")
 
         // Headless workers are sessions too.
@@ -104,10 +106,29 @@ final class CloseConfirmationTests: XCTestCase {
             + "It can keep running in the background until you open Cortland again.")
         XCTAssertEqual(ask(sessions: 2, headless: 2)?.informativeText, "They run in the background, with no pane. "
             + "They can keep running in the background until you open Cortland again.")
-        XCTAssertEqual(ask(sessions: 3, busy: 1, headless: 1)?.informativeText, "An agent is still working. "
+        XCTAssertEqual(ask(sessions: 3, busy: 1, headless: 1)?.informativeText, "1 agent is working. "
             + "1 runs in the background, with no pane. They can keep running in the background until you open Cortland again.")
         XCTAssertEqual(ask(sessions: 4, headless: 2)?.informativeText, "2 run in the background, with no pane. "
             + "They can keep running in the background until you open Cortland again.")
+
+        // Which agents are working, idle, or need you (Linux b7b3c77, 6955795).
+        XCTAssertEqual(ask(sessions: 4, busy: 3, working: 2, needsYou: 1, idle: 1)?.informativeText,
+                       "1 agent needs you, 2 are working, and 1 is idle. "
+                       + "They can keep running in the background until you open Cortland again.")
+        XCTAssertEqual(ask(sessions: 2, working: 0, idle: 2)?.informativeText,
+                       "2 agents are idle. They can keep running in the background until you open Cortland again.")
+    }
+
+    func testAgentStatesSentence() {
+        func text(_ w: Int, _ n: Int, _ i: Int) -> String {
+            CloseConfirmation.agentStatesSentence(working: w, needsYou: n, idle: i)
+        }
+        XCTAssertEqual(text(0, 0, 0), "")
+        XCTAssertEqual(text(1, 0, 0), "1 agent is working.")
+        XCTAssertEqual(text(0, 0, 3), "3 agents are idle.")
+        XCTAssertEqual(text(2, 0, 1), "2 agents are working, and 1 is idle.")
+        XCTAssertEqual(text(0, 1, 0), "1 agent needs you.")
+        XCTAssertEqual(text(1, 2, 0), "2 agents need you, and 1 is working.")
     }
 
     func testClosingTheWindowSaysWhatRunsOn() {

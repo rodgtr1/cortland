@@ -137,7 +137,7 @@ extension DaemonReattachTests {
         XCTAssertEqual(CloseConfirmation.RunningOn(panes: window.panes, config: config())?.sessionCount, 1)
         let headless = [HeadlessWorker(paneID: UUID(), sessionID: "headless")]
         XCTAssertEqual(CloseConfirmation.RunningOn(panes: window.panes, headless: headless, config: config()),
-                       .init(busyPaneCount: 0, inAppPaneCount: 0, sessionCount: 2, headlessCount: 1))
+                       .init(busyPaneCount: 0, inAppPaneCount: 0, sessionCount: 2, headlessCount: 1, idleCount: 1))
         window.tabs.keepsSessionsOnQuit = false
         let start = Date()
         postQuit()
@@ -151,7 +151,7 @@ extension DaemonReattachTests {
         let window = launchInTheApp()
         XCTAssertNil(CloseConfirmation.RunningOn(panes: window.panes))
         XCTAssertEqual(CloseConfirmation.RunningOn(panes: window.panes, headless: headless),
-                       .init(busyPaneCount: 1, inAppPaneCount: 1, sessionCount: 1, headlessCount: 1))
+                       .init(busyPaneCount: 1, inAppPaneCount: 1, sessionCount: 1, headlessCount: 1, workingCount: 1))
     }
 
     func testChoosingToKeepThemOverridesTheSetting() throws {
@@ -259,9 +259,9 @@ extension DaemonReattachTests {
         local.agentState = .working
         XCTAssertEqual(runningOn(), .init(busyPaneCount: 0, inAppPaneCount: 1, sessionCount: 1))
         command.agentState = .ready
-        XCTAssertEqual(runningOn(), .init(busyPaneCount: 1, inAppPaneCount: 1, sessionCount: 1))
+        XCTAssertEqual(runningOn(), .init(busyPaneCount: 1, inAppPaneCount: 1, sessionCount: 1, needsYouCount: 1))
         idle.agentState = .ready  // left over from what ran there
-        XCTAssertEqual(runningOn(), .init(busyPaneCount: 1, inAppPaneCount: 1, sessionCount: 1))
+        XCTAssertEqual(runningOn(), .init(busyPaneCount: 1, inAppPaneCount: 1, sessionCount: 1, needsYouCount: 1))
         XCTAssertNil(runningOn(keep: false))
     }
 
