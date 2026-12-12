@@ -1924,6 +1924,23 @@ extension MainWindowController: QuickOpenPanelDelegate {
 // MARK: - SessionsPanelDelegate
 extension MainWindowController: SessionsPanelDelegate {
     func sessionsPanel(_ panel: SessionsPanel, didSelect record: SessionRecord) {
+        // Still running here or headless: go to it rather than start a second copy.
+        switch automationCoordinator?.runningSession(forLog: record.logPath) {
+        case .pane(let paneID)?:
+            if let index = tabs.firstIndex(where: { $0.panes.contains { $0.id == paneID } }) {
+                let tabID = tabs[index].id
+                switchToTab(index: index)
+                automationSplitController(forTab: tabID)?.focusPane(id: paneID)
+                return
+            }
+        case .headless(let paneID)?:
+            if let worker = automationCoordinator?.headless[paneID] {
+                tabController.showAgentView(worker, title: worker.name.isEmpty ? record.displayTitle : worker.name)
+                return
+            }
+        case nil:
+            break
+        }
         // Resume in a NEW tab: the cwd goes via workingDirectory (not a `cd`),
         // and the resume ARGV via command: so the app's existing claude/codex
         // approval-flag injection applies. A nil cwd falls back to the active

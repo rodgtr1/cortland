@@ -483,6 +483,29 @@ extension DaemonReattachTests {
         XCTAssertEqual(window.panes.dropFirst().compactMap(sessionID), (0..<19).map { "s\($0)" })
     }
 
+    func testReopenedNoticeText() {
+        XCTAssertNil(TabController.reopenedNoticeText(0))
+        XCTAssertEqual(TabController.reopenedNoticeText(1), "1 session was reopened")
+        XCTAssertEqual(TabController.reopenedNoticeText(3), "3 sessions were reopened")
+    }
+
+    /// The pane in front says how many came back; none, and it says nothing.
+    func testReopeningLostSessionsShowsANotice() throws {
+        try startDaemon()
+        try spawnShell("a")
+        try spawnShell("b")
+        let window = launchInTheApp()
+        let front = try XCTUnwrap(window.tabs.activeTab?.activePane?.terminalViewController)
+        window.tabs.reopenLostSessions()
+        waitUntil("they reopen") { window.tabs.tabs.count == 3 }
+        waitUntil("the notice shows") { front.noticeText != nil }
+        XCTAssertEqual(front.noticeText, "2 sessions were reopened")
+        front.setNotice(nil)
+        window.tabs.reopenLostSessions()
+        pause(0.8)
+        XCTAssertNil(front.noticeText)
+    }
+
     func testLookingForLostSessionsStartsNoDaemon() throws {
         let window = launchInTheApp()
         window.tabs.reopenLostSessions()

@@ -398,9 +398,9 @@ claude mcp add --scope user cortland /Applications/Cortland.app/Contents/MacOS/c
 
 Tools: `pane_list` / `pane_current` / `pane_split` / `pane_focus` /
 `pane_close`, `pane_send_text` / `pane_run` / `pane_send_key`, `pane_read`
-(incl. `--json` command records), `wait_agent_status` / `wait_output`, and
-`new_tab`. Honors `CORTLAND_SOCKET_PATH` (default
-`~/.config/cortland/cortland.sock`).
+(incl. `--json` command records), `wait_agent_status` / `wait_output`,
+`verify_run` (the checks `cortland-ctl verify` runs), and `new_tab`.
+Honors `CORTLAND_SOCKET_PATH` (default `~/.config/cortland/cortland.sock`).
 
 ## Pane Automation (`cortland-ctl`)
 

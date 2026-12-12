@@ -424,11 +424,20 @@ final class TabController: NSObject {
             for group in groups.prefix(room).reversed() {
                 reopen(group, saved: saved.flatMap(\.panes))
             }
+            if let notice = Self.reopenedNoticeText(groups.prefix(room).reduce(0) { $0 + $1.sessions.count }) {
+                activeTab?.activePane?.terminalViewController?.setNotice(notice)
+            }
             if !lost.isEmpty {
                 saveSession()
                 host?.didReopenDaemonSessions()
             }
         }
+    }
+
+    /// The notice for the pane in front when lost sessions reopen, nil for none.
+    static func reopenedNoticeText(_ count: Int) -> String? {
+        if count <= 0 { return nil }
+        return count == 1 ? "1 session was reopened" : "\(count) sessions were reopened"
     }
 
     /// A tab of lost sessions to reopen: in pane order, with the index of
