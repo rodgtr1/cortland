@@ -523,19 +523,33 @@ extension AutomationCoordinator {
     }
 
     /// Closes a worker's pane, and its tab if it's alone there. Returns why
-    /// it's still open, or nil.
+    /// it's still open, or nil. The changes panes following its turns go
+    /// too, unless they hold unsent review comments: this is Cortland's own
+    /// close (task close, task done), not the person's, and their worktree
+    /// may be about to go. Changes panes that follow no one stay.
     @discardableResult
     func closeWorkerPane(_ id: UUID) -> String? {
-        func openTab() -> TabModel? {
+        func openTab(_ id: UUID) -> TabModel? {
             host?.automationTabs.first { $0.panes.contains { $0.id == id } }
         }
-        guard let tab = openTab(), let pane = tab.panes.first(where: { $0.id == id }) else { return nil }
-        if tab.panes.count > 1 {
-            host?.automationSplitController(forTab: tab.id)?.closePane(id: id)
-        } else {
-            host?.automationClosePane(pane)
+        func close(_ id: UUID) {
+            guard let tab = openTab(id), let pane = tab.panes.first(where: { $0.id == id }) else { return }
+            if tab.panes.count > 1 {
+                host?.automationSplitController(forTab: tab.id)?.closePane(id: id)
+            } else {
+                host?.automationClosePane(pane)
+            }
         }
-        return openTab() == nil ? nil : "Cortland couldn't close the worker's pane"
+        guard openTab(id) != nil else { return nil }
+        let companions = (host?.automationTabs ?? []).flatMap(\.panes).compactMap { pane -> UUID? in
+            guard let changes = pane.uncommittedChangesViewController,
+                  changes.followedPaneID == id, !changes.hasUnsentComments else { return nil }
+            return pane.id
+        }
+        close(id)
+        if openTab(id) != nil { return "Cortland couldn't close the worker's pane" }
+        companions.forEach(close)
+        return nil
     }
 
     func handleTask(

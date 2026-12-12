@@ -242,6 +242,37 @@ final class CloseLoneWorkerTests: XCTestCase {
         try checkLoneWorkerCloses(inDaemon: false, doneRequest)
     }
 
+    /// A changes pane in its own tab, following `paneID`'s turns, or no one's.
+    private func openChangesTab(following paneID: UUID?) -> PaneModel {
+        let pane = PaneFactory.uncommittedChangesPane(repositoryPath: root.path)
+        if let paneID { pane.uncommittedChangesViewController?.showTurn(following: paneID) }
+        let tab = TabModel()
+        tab.panes = [pane]
+        tab.activePaneIndex = 0
+        XCTAssertTrue(tabs.installTab(tab, activate: false))
+        return pane
+    }
+
+    func testTaskCloseTakesTheChangesFollowingTheWorker() throws {
+        let worker = try openTab()
+        let lead = try openTab()
+        let following = openChangesTab(following: worker.id)
+        let withComments = openChangesTab(following: worker.id)
+        withComments.uncommittedChangesViewController?._setTestComments([ChangesComments.Comment(
+            id: UUID(), path: "a.txt", text: "hm", lines: [], location: nil, anchor: .pending
+        )])
+        let unbound = openChangesTab(following: nil)
+        let other = openChangesTab(following: lead.id)
+        try startTask(lead: lead.id, worker: worker.id)
+
+        assertOK(try close())
+        waitUntil("the worker's tab closes") { !self.isOpen(worker) }
+        waitUntil("the changes following it close") { !self.isOpen(following) }
+        XCTAssertTrue(isOpen(withComments), "unsent comments keep it")
+        XCTAssertTrue(isOpen(unbound), "the person's own changes pane stays")
+        XCTAssertTrue(isOpen(other), "another pane's stays")
+    }
+
     func testTaskCloseWhenTheWorkersTabIsTheOnlyOne() throws {
         try checkOnlyTabCloses(closeRequest)
     }

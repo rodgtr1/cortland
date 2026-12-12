@@ -132,6 +132,15 @@ final class ApprovalQueue {
         notifyChanged()
     }
 
+    /// Accepts or rejects the edit that has waited longest, as its card's
+    /// Approve (remembering nothing) or Reject would. False when none waits.
+    @discardableResult
+    func resolveOldest(accepted: Bool) -> Bool {
+        guard let oldest = pending.min(by: { $0.requestedAt < $1.requestedAt }) else { return false }
+        resolve(id: oldest.id, outcome: accepted ? ApprovalOutcome(accepted: true, remember: .none) : .rejected)
+        return true
+    }
+
     /// Resolves a local entry by its numeric `localID` (in-process `approval_resolve`).
     @discardableResult
     func resolve(localID: Int, outcome: ApprovalOutcome) -> Bool {

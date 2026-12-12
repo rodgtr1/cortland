@@ -210,12 +210,10 @@ final class ChangesPanelViewController: NSViewController {
 
     private var worktreeRows: [WorktreeRow] = []
     private var lastDirectory = ""
-    private var commitMessageConfig = CommitMessageConfig()
 
     // Per-worktree commit message drafts
     private var drafts: [String: String] = [:]
     private var draftRoot = ""
-    private var draftBeforeGenerate: [String: String] = [:]
     private var draftBeforeCommit: [String: String] = [:]
     private var selectedUncommittedPath: String?
 
@@ -236,7 +234,6 @@ final class ChangesPanelViewController: NSViewController {
     private var handoffNoteText = ""
     nonisolated(unsafe) private var pendingWorktreeReload: DispatchWorkItem?
     private var mergeSheet: MergeSheet?
-    private var draftRequestID = 0
 
     // Captured context for menus
     private var contextMenuFile: GitFileItem?
@@ -291,9 +288,15 @@ final class ChangesPanelViewController: NSViewController {
     private var uncommittedTableHeight: NSLayoutConstraint!
     private var cleanLabel: NSTextField!
 
+    // Committed vs base: pinned above the commit box, outside the list.
+    // Open, its files take up to half the room and scroll on their own.
+    private var committedArea: NSStackView!
     private var committedHeader: SectionHeaderView!
+    private var committedScrollView: NSScrollView!
     private var committedTableView: NSTableView!
-    private var committedTableHeight: NSLayoutConstraint!
+    private var committedScrollHeight: NSLayoutConstraint!
+    /// The worktree the committed list was last scrolled in; another one starts at the top.
+    private var committedRoot = ""
 
     private var checksSectionContainer: NSStackView!
     private var checksHeader: SectionHeaderView!
@@ -313,7 +316,6 @@ final class ChangesPanelViewController: NSViewController {
     private var commitScrollView: NSScrollView!
     private var commitMessageTextView: CommitMessageTextView!
     private var stagedCountLabel: NSTextField!
-    private var generateButton: NSButton!
     private var commitButton: NSButton!
     private var finishButton: NSButton!
 
@@ -348,6 +350,7 @@ final class ChangesPanelViewController: NSViewController {
     override func viewDidLayout() {
         super.viewDidLayout()
         updateWorktreesHeight()
+        updateCommittedHeight()
         if let commitScrollView, let textView = commitMessageTextView {
             let content = commitScrollView.contentSize
             let floor = NSSize(width: 0, height: content.height)
@@ -410,12 +413,6 @@ final class ChangesPanelViewController: NSViewController {
         if formOpen {
             view.window?.makeFirstResponder(branchInput)
         }
-    }
-
-    func applyCommitMessageConfig(_ config: CommitMessageConfig) {
-        commitMessageConfig = config
-        updateCommitControls()
-        mergeSheet?.syncGenerateButton(isGenerating: worktreeModel.isGeneratingMessage)
     }
 
     /// Refreshes the worktree list (and its file counts) when the panel is
@@ -571,6 +568,7 @@ final class ChangesPanelViewController: NSViewController {
         setupTopSection()
         setupBranchBar()
         setupBodyScrollView()
+        setupCommittedArea()
         setupCommitArea()
 
         NSLayoutConstraint.activate([
@@ -594,7 +592,11 @@ final class ChangesPanelViewController: NSViewController {
             bodyScrollView.topAnchor.constraint(equalTo: branchBar.bottomAnchor),
             bodyScrollView.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor),
             bodyScrollView.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor),
-            bodyScrollView.bottomAnchor.constraint(equalTo: commitContainer.topAnchor),
+            bodyScrollView.bottomAnchor.constraint(equalTo: committedArea.topAnchor),
+
+            committedArea.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor),
+            committedArea.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor),
+            committedArea.bottomAnchor.constraint(equalTo: commitContainer.topAnchor),
 
             commitContainer.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor),
             commitContainer.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor),
@@ -842,8 +844,7 @@ final class ChangesPanelViewController: NSViewController {
 
         NSLayoutConstraint.activate([
             document.widthAnchor.constraint(equalTo: bodyScrollView.contentView.widthAnchor),
-            // At least as tall as the visible area, so the spacer below can
-            // push "Committed vs base" down onto the commit box.
+            // At least as tall as the visible area; the spacer below takes the slack.
             document.heightAnchor.constraint(greaterThanOrEqualTo: bodyScrollView.contentView.heightAnchor),
             bodyStack.topAnchor.constraint(equalTo: document.topAnchor),
             bodyStack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
@@ -982,15 +983,27 @@ final class ChangesPanelViewController: NSViewController {
         handoffContainer.isHidden = true
         bodyStack.addArrangedSubview(handoffContainer)
 
-        // Spacer takes up any slack so the next section sits on the commit box.
+        // Spacer takes up any slack at the bottom.
         let bottomSpacer = NSView()
         bottomSpacer.translatesAutoresizingMaskIntoConstraints = false
         bottomSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .vertical)
         bottomSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .vertical)
         bottomSpacer.heightAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
         bodyStack.addArrangedSubview(bottomSpacer)
+    }
 
-        // Committed vs base: pinned to the bottom, just above the commit box
+    /// Committed vs base, pinned between the scrolling list and the commit
+    /// box so a long file list never pushes it out of view. It starts closed.
+    private func setupCommittedArea() {
+        committedArea = NSStackView()
+        committedArea.orientation = .vertical
+        committedArea.alignment = .width
+        committedArea.spacing = 0
+        committedArea.translatesAutoresizingMaskIntoConstraints = false
+        committedArea.wantsLayer = true
+        committedArea.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+        mainContainer.addSubview(committedArea)
+
         committedHeader = SectionHeaderView(title: "Committed", open: committedOpen)
         committedHeader.onToggle = { [weak self] in
             guard let self else { return }
@@ -999,7 +1012,7 @@ final class ChangesPanelViewController: NSViewController {
             self.updateCommittedSection()
         }
         committedHeader.isHidden = true
-        bodyStack.addArrangedSubview(committedHeader)
+        committedArea.addArrangedSubview(committedHeader)
 
         committedTableView = NSTableView()
         committedTableView.headerView = nil
@@ -1013,11 +1026,20 @@ final class ChangesPanelViewController: NSViewController {
         committedTableView.target = self
         committedTableView.action = #selector(committedTableClicked)
         addFileColumns(to: committedTableView, includeAction: false)
-        committedTableView.translatesAutoresizingMaskIntoConstraints = false
-        committedTableHeight = committedTableView.heightAnchor.constraint(equalToConstant: 0)
-        committedTableHeight.isActive = true
-        committedTableView.isHidden = true
-        bodyStack.addArrangedSubview(committedTableView)
+
+        committedScrollView = NSScrollView()
+        committedScrollView.translatesAutoresizingMaskIntoConstraints = false
+        committedScrollView.hasVerticalScroller = true
+        committedScrollView.hasHorizontalScroller = false
+        committedScrollView.autohidesScrollers = true
+        committedScrollView.borderType = .noBorder
+        committedScrollView.drawsBackground = true
+        committedScrollView.backgroundColor = AppTheme.sidebarBackground
+        committedScrollView.documentView = committedTableView
+        committedScrollHeight = committedScrollView.heightAnchor.constraint(equalToConstant: 0)
+        committedScrollHeight.isActive = true
+        committedScrollView.isHidden = true
+        committedArea.addArrangedSubview(committedScrollView)
     }
 
     private func addFileColumns(to table: NSTableView, includeAction: Bool) {
@@ -1089,10 +1111,6 @@ final class ChangesPanelViewController: NSViewController {
         stagedCountLabel.translatesAutoresizingMaskIntoConstraints = false
         commitContainer.addSubview(stagedCountLabel)
 
-        generateButton = makeSmallButton(title: "Generate", action: #selector(generateCommitMessageClicked))
-        generateButton.toolTip = "Draft a commit message from the current diff"
-        commitContainer.addSubview(generateButton)
-
         commitButton = NSButton(title: "Commit", target: self, action: #selector(commitClicked))
         commitButton.bezelStyle = .rounded
         commitButton.controlSize = .small
@@ -1125,12 +1143,9 @@ final class ChangesPanelViewController: NSViewController {
             commitScrollView.heightAnchor.constraint(equalToConstant: 64),
 
             stagedCountLabel.leadingAnchor.constraint(equalTo: commitScrollView.leadingAnchor),
-            stagedCountLabel.centerYAnchor.constraint(equalTo: generateButton.centerYAnchor),
+            stagedCountLabel.topAnchor.constraint(equalTo: commitScrollView.bottomAnchor, constant: 6),
 
-            generateButton.topAnchor.constraint(equalTo: commitScrollView.bottomAnchor, constant: 6),
-            generateButton.trailingAnchor.constraint(equalTo: commitScrollView.trailingAnchor),
-
-            actionButtons.topAnchor.constraint(equalTo: generateButton.bottomAnchor, constant: 6),
+            actionButtons.topAnchor.constraint(equalTo: stagedCountLabel.bottomAnchor, constant: 6),
             actionButtons.leadingAnchor.constraint(equalTo: commitScrollView.leadingAnchor),
             actionButtons.trailingAnchor.constraint(equalTo: commitScrollView.trailingAnchor),
             actionButtons.bottomAnchor.constraint(equalTo: commitContainer.bottomAnchor, constant: -10)
@@ -1180,21 +1195,6 @@ final class ChangesPanelViewController: NSViewController {
             if success && title == "Commit" { return }
             self.presentResultSheet(title: title, success: success, output: output, root: root)
         }
-        gitStatusModel.onCommitMessageGenerated = { [weak self] message, error, root in
-            guard let self else { return }
-            let clean = Verify.cleanPath(root)
-            let before = self.draftBeforeGenerate.removeValue(forKey: clean) ?? ""
-            if !message.isEmpty {
-                guard Self.draftMayFill(typedBefore: before, typedNow: self.currentDraft(for: clean)) else { return }
-                self.setDraft(message, for: clean)
-                if clean == Verify.cleanPath(self.currentRoot) && self.isPanelVisible && self.view.window?.isKeyWindow == true {
-                    self.view.window?.makeFirstResponder(self.commitMessageTextView)
-                }
-            } else if let error, !error.isEmpty {
-                self.presentResultSheet(title: "Generate commit message", success: false, output: error, root: root)
-            }
-        }
-
         worktreeModel.onChange = { [weak self] in
             guard let self else { return }
             self.selection.handleWorktreesChanged()
@@ -1267,6 +1267,8 @@ final class ChangesPanelViewController: NSViewController {
         bodyScrollView?.contentView.backgroundColor = AppTheme.sidebarBackground
         uncommittedTableView?.backgroundColor = AppTheme.sidebarBackground
         committedTableView?.backgroundColor = AppTheme.sidebarBackground
+        committedScrollView?.backgroundColor = AppTheme.sidebarBackground
+        committedArea?.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
         uncommittedHeader?.applyTheme()
         committedHeader?.applyTheme()
         checksHeader?.applyTheme()
@@ -1428,21 +1430,56 @@ final class ChangesPanelViewController: NSViewController {
         committedHeader.isOpen = committedOpen
 
         let showTable = hasCommitted && committedOpen
-        committedTableView.isHidden = !showTable
-        committedTableHeight.constant = showTable ? CGFloat(files.count) * fileRowHeight : 0
+        committedScrollView.isHidden = !showTable
+        // A refresh keeps the scroll position; another worktree starts at the top.
+        let root = Verify.cleanPath(currentRoot)
+        let origin = committedScrollView.contentView.bounds.origin
         committedTableView.reloadData()
+        updateCommittedHeight()
+        if root != committedRoot {
+            committedRoot = root
+            committedTableView.scroll(.zero)
+        } else {
+            committedTableView.scroll(origin)
+        }
+    }
+
+    /// Test hooks for the pinned committed area.
+    var _committedIsPinned: Bool {
+        !committedHeader.isHidden && !committedHeader.isDescendant(of: bodyScrollView)
+            && committedArea.frame.minY >= commitContainer.frame.maxY - 0.5
+    }
+    var _committedOpen: Bool { committedOpen }
+    func _toggleCommitted() { committedHeader.onToggle?() }
+    var _committedListHeight: CGFloat { committedScrollView.isHidden ? 0 : committedScrollView.frame.height }
+    var _committedRoom: CGFloat { branchBar.frame.minY - commitContainer.frame.maxY }
+    var _committedScrollY: CGFloat {
+        get { committedScrollView.contentView.bounds.origin.y }
+        set { committedTableView.scroll(NSPoint(x: 0, y: newValue)) }
+    }
+    func _refreshCommitted() { updateCommittedSection() }
+
+    /// The open committed list's height: all its rows, up to half the room
+    /// between the branch bar and the commit box (its header included).
+    private func updateCommittedHeight() {
+        guard let committedScrollHeight, let branchBar, let commitContainer else { return }
+        guard !committedScrollView.isHidden else {
+            if committedScrollHeight.constant != 0 { committedScrollHeight.constant = 0 }
+            return
+        }
+        let room = mainContainer.isFlipped
+            ? commitContainer.frame.minY - branchBar.frame.maxY
+            : branchBar.frame.minY - commitContainer.frame.maxY
+        let rows = CGFloat(gitStatusModel.branchDiffFiles.count) * fileRowHeight
+        let height = max(0, min(rows, room / 2 - committedHeader.fittingSize.height)).rounded()
+        if committedScrollHeight.constant != height { committedScrollHeight.constant = height }
     }
 
     private func updateCommitControls() {
         guard isViewLoaded else { return }
         let op = gitStatusModel.operation
-        let providerOff = commitMessageConfig.providerSetting == .off
 
         stagedCountLabel.stringValue = "\(gitStatusModel.stagedCount) staged"
-
-        generateButton.isHidden = providerOff
-        generateButton.title = op == .generate ? "Drafting\u{2026}" : "Generate"
-        generateButton.isEnabled = !providerOff && hasRepository && !gitStatusModel.isClean && op == nil
 
         let trimmed = commitMessageTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         commitButton.title = op == .commit ? "Committing\u{2026}" : "Commit"
@@ -2042,13 +2079,6 @@ final class ChangesPanelViewController: NSViewController {
         updateCommitControls()
     }
 
-    @objc private func generateCommitMessageClicked() {
-        guard hasRepository, !gitStatusModel.isClean, commitMessageConfig.providerSetting != .off else { return }
-        let clean = Verify.cleanPath(currentRoot)
-        draftBeforeGenerate[clean] = currentDraft(for: clean)
-        gitStatusModel.generateCommitMessage(config: commitMessageConfig)
-    }
-
     @objc private func commitClicked() {
         let raw = commitMessageTextView.string
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2326,19 +2356,11 @@ final class ChangesPanelViewController: NSViewController {
         guard !primary.isEmpty else { return }
         worktreeModel.checkMerge(path: path, branch: branch, target: target) { [weak self] check in
             guard let self, let window = self.view.window, self.mergeSheet == nil else { return }
-            let sheet = MergeSheet(
-                path: path, branch: branch, target: target, check: check,
-                showGenerate: self.commitMessageConfig.providerSetting != .off
-            )
-            sheet.onGenerate = { [weak self, weak sheet] in
-                guard let self, let sheet else { return }
-                self.generateMergeDraft(for: sheet)
-            }
+            let sheet = MergeSheet(path: path, branch: branch, target: target, check: check)
             self.mergeSheet = sheet
             sheet.alert.beginSheetModal(for: window) { [weak self] response in
                 guard let self else { return }
                 self.mergeSheet = nil
-                self.draftRequestID += 1
                 if response == .alertThirdButtonReturn && check.uncommitted > 0 {
                     self.selection.select(root: path)
                     self.uncommittedOpen = true
@@ -2356,26 +2378,6 @@ final class ChangesPanelViewController: NSViewController {
                 }
             }
             sheet.syncPrimaryButton()
-            sheet.syncGenerateButton(isGenerating: self.worktreeModel.isGeneratingMessage)
-        }
-    }
-
-    private func generateMergeDraft(for sheet: MergeSheet) {
-        guard !worktreeModel.isGeneratingMessage, commitMessageConfig.providerSetting != .off else { return }
-        let path = sheet.path
-        draftRequestID += 1
-        let reqID = draftRequestID
-        sheet.showError(nil)
-        sheet.syncGenerateButton(isGenerating: true)
-        worktreeModel.generateCommitMessage(for: path, config: commitMessageConfig) { [weak self] draftedPath, result in
-            guard let self, self.draftRequestID == reqID else { return }
-            self.mergeSheet?.syncGenerateButton(isGenerating: false)
-            guard let open = self.mergeSheet,
-                  WorktreeMergeFeedback.draftApplies(draftedFor: draftedPath, openDialogPath: open.path) else { return }
-            switch result {
-            case .success(let message): open.fillCommitMessage(message)
-            case .failure(let error): open.showError(error.message)
-            }
         }
     }
 
@@ -2697,12 +2699,8 @@ private final class MergeSheet: NSObject, NSTextFieldDelegate {
     let path: String
     let check: WorktreeMergeCheck
     let alert = NSAlert()
-    private let showGenerate: Bool
     private var commitField: NSTextField?
-    private var generateButton: NSButton?
-    private var errorLabel: NSTextField?
     private var mergeButton: NSButton!
-    var onGenerate: (() -> Void)?
 
     var commitMessage: String {
         commitField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2711,10 +2709,9 @@ private final class MergeSheet: NSObject, NSTextFieldDelegate {
         check.uncommitted > 0 && !commitMessage.isEmpty
     }
 
-    init(path: String, branch: String, target: String, check: WorktreeMergeCheck, showGenerate: Bool) {
+    init(path: String, branch: String, target: String, check: WorktreeMergeCheck) {
         self.path = path
         self.check = check
-        self.showGenerate = showGenerate
         super.init()
 
         alert.messageText = "Merge '\(branch)' into '\(target)'?"
@@ -2761,28 +2758,8 @@ private final class MergeSheet: NSObject, NSTextFieldDelegate {
         field.translatesAutoresizingMaskIntoConstraints = false
         commitField = field
 
-        let row = NSStackView(views: [field])
-        row.orientation = .horizontal
-        row.spacing = 6
-        row.translatesAutoresizingMaskIntoConstraints = false
-        row.widthAnchor.constraint(equalToConstant: width).isActive = true
-
-        if showGenerate {
-            let gen = NSButton(title: "Generate", target: self, action: #selector(generateClicked))
-            gen.bezelStyle = .rounded
-            gen.controlSize = .small
-            generateButton = gen
-            row.addArrangedSubview(gen)
-        }
-        container.addArrangedSubview(row)
-
-        let err = NSTextField(wrappingLabelWithString: "")
-        err.font = NSFont.systemFont(ofSize: 11)
-        err.textColor = .systemRed
-        err.isHidden = true
-        err.preferredMaxLayoutWidth = width
-        errorLabel = err
-        container.addArrangedSubview(err)
+        field.widthAnchor.constraint(equalToConstant: width).isActive = true
+        container.addArrangedSubview(field)
 
         container.layoutSubtreeIfNeeded()
         container.setFrameSize(container.fittingSize)
@@ -2794,26 +2771,7 @@ private final class MergeSheet: NSObject, NSTextFieldDelegate {
         mergeButton.isEnabled = check.canMerge || willCommitAndMerge
     }
 
-    func syncGenerateButton(isGenerating: Bool) {
-        generateButton?.title = isGenerating ? "Drafting\u{2026}" : "Generate"
-        generateButton?.isEnabled = !isGenerating
-    }
-
-    func fillCommitMessage(_ message: String) {
-        commitField?.stringValue = message
-        syncPrimaryButton()
-    }
-
-    func showError(_ text: String?) {
-        errorLabel?.stringValue = text ?? ""
-        errorLabel?.isHidden = text == nil || text?.isEmpty == true
-    }
-
     func controlTextDidChange(_ obj: Notification) {
         syncPrimaryButton()
-    }
-
-    @objc private func generateClicked() {
-        onGenerate?()
     }
 }

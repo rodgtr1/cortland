@@ -27,6 +27,24 @@ final class ConfigLoadFailureTests: XCTestCase {
         XCTAssertEqual(config.font.size, 20)
     }
 
+    /// The commit message generator is gone; a file that still has its
+    /// section loads as before.
+    func testAnOldCommitMessageSectionStillLoads() throws {
+        let dir = try makeTempDir()
+        defer { try? fm.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("config.toml").path
+        var saved = Config()
+        saved.font.size = 18
+        saved.save(to: path)
+        let old = try String(contentsOfFile: path, encoding: .utf8)
+            + "\n[commit_message]\nprovider = \"claude\"\nollama_model = \"\"\n"
+        try old.write(toFile: path, atomically: true, encoding: .utf8)
+
+        let config = Config.load(from: path)
+        XCTAssertFalse(config.loadDidFail)
+        XCTAssertEqual(config.font.size, 18)
+    }
+
     func testUnparseableConfigFlagsFailureAndWritesBackup() throws {
         let dir = try makeTempDir()
         defer { try? fm.removeItem(at: dir) }

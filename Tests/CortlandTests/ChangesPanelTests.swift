@@ -638,6 +638,36 @@ final class ChangesPanelTests: XCTestCase {
         XCTAssertTrue(waitUntil { vc._displayedSectionCount == 2 })
     }
 
+    func testARemovedFolderSaysSoAndComesBack() throws {
+        let rig = try makeWorktreeRig(branches: ["gone"], prefix: "gone")
+        try write("changed\n", to: rig.at("gone") + "/src/a.txt")
+        let vc = UncommittedChangesViewController(repositoryPath: rig.at("gone"))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = vc
+        _ = vc.view
+        XCTAssertTrue(waitUntil { vc._displayedSectionCount == 1 })
+
+        // The worktree goes: no git error, the binding to its pane drops.
+        vc.showTurn(following: UUID())
+        try FileManager.default.removeItem(atPath: rig.at("gone"))
+        vc.reload(focusedFilePath: nil)
+        XCTAssertTrue(waitUntil { vc._isGone })
+        XCTAssertNil(vc.followedPaneID)
+        XCTAssertEqual(vc._displayedSectionCount, 0)
+
+        // Recreated at the same path: it loads again.
+        try FileManager.default.createDirectory(atPath: rig.at("gone") + "/src", withIntermediateDirectories: true)
+        _ = try git(["init", "-q"], in: rig.at("gone"))
+        try write("back\n", to: rig.at("gone") + "/src/a.txt")
+        vc.reload(focusedFilePath: nil)
+        XCTAssertTrue(waitUntil { !vc._isGone && vc._displayedSectionCount >= 1 })
+    }
+
     func testShowingAFileLeavesThisTurn() throws {
         let rig = try makeWorktreeRig(branches: [], prefix: "scope")
         try write("changed\n", to: rig.root + "/src/a.txt")
@@ -683,6 +713,43 @@ final class ChangesPanelTests: XCTestCase {
         ))
         table.keyDown(with: returnKey)
         XCTAssertEqual(delegate.uncommitted, [rig.root + "/src/a.txt"])
+    }
+
+    func testCommittedVsMainIsPinnedAboveTheCommitBox() throws {
+        let rig = try makeWorktreeRig(branches: ["feat"], prefix: "pinned")
+        let wt = rig.at("feat")
+        for i in 0..<60 { try write("\(i)\n", to: wt + "/f\(i).txt") }
+        try git(["add", "."], in: wt)
+        try git(["commit", "-qm", "many"], in: wt)
+
+        let panel = ChangesPanelViewController()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 700),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.contentViewController = panel
+        window.setContentSize(NSSize(width: 320, height: 700))
+        panel.gitStatusModel.showRepository(wt)
+        XCTAssertTrue(waitUntil { panel.gitStatusModel.branchDiffFiles.count == 60 })
+        panel.view.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(panel._committedOpen, "it starts closed")
+        XCTAssertTrue(panel._committedIsPinned)
+        XCTAssertEqual(panel._committedListHeight, 0)
+
+        panel._toggleCommitted()
+        panel.view.layoutSubtreeIfNeeded()
+        let height = panel._committedListHeight
+        XCTAssertGreaterThan(height, 0)
+        XCTAssertLessThanOrEqual(height, panel._committedRoom / 2)
+        XCTAssertTrue(panel._committedIsPinned)
+
+        // Its own scrolling, kept across a refresh.
+        panel._committedScrollY = 200
+        XCTAssertEqual(panel._committedScrollY, 200, accuracy: 1)
+        panel._refreshCommitted()
+        panel.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(panel._committedScrollY, 200, accuracy: 1)
     }
 
     // MARK: - Review round 1 regression tests

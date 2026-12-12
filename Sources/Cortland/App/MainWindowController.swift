@@ -712,7 +712,6 @@ class MainWindowController: NSWindowController {
         configureWindowBackgroundEffect()
         activityBarView?.topInset = CGFloat(newConfig.window.padding)
         sidebarContainerView?.setShowHiddenFiles(newConfig.editor?.showHiddenFiles ?? false)
-        sidebarContainerView?.setCommitMessageConfig(newConfig.commitMessage ?? CommitMessageConfig())
         automationCoordinator?.setSessionTitles(newConfig.sessionTitles ?? SessionTitlesConfig())
 
         for tab in tabs {
@@ -1976,6 +1975,11 @@ extension MainWindowController {
 
         // ⌘L likewise: only while the file editor (in edit mode) has focus.
         if command == .sendSelectionToAgent && !(window?.firstResponder is CodeTextView) {
+            return false
+        }
+
+        // With no edit waiting, the keystroke goes on to the pane.
+        if case .resolveOldestEdit = command, ApprovalQueue.shared.pending.isEmpty {
             return false
         }
 

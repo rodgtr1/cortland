@@ -107,7 +107,7 @@ final class TabController: NSObject {
         } else {
             createNewTab()
         }
-        reopenLostSessions(saved: session?.tabs.flatMap(\.panes) ?? [])
+        reopenLostSessions(saved: session?.tabs ?? [])
     }
 
     @discardableResult
@@ -398,9 +398,12 @@ final class TabController: NSObject {
         Set(tabs.flatMap(\.panes).compactMap { $0.terminalViewController?.savedSession?.id })
     }
 
-    /// Opens a tab for each session that no pane and no client has. `saved`
-    /// remembers more about some than cortlandd does.
-    func reopenLostSessions(saved: [SessionPaneState] = []) {
+    /// Opens the sessions that no pane and no client has. Those that shared a
+    /// tab (cortlandd keeps each one's tab id) come back in one tab, split as
+    /// before; every other one gets a tab of its own. `saved` remembers more
+    /// about some than cortlandd does: their tab's pane order, active pane
+    /// and title.
+    func reopenLostSessions(saved: [SessionTabState] = []) {
         guard let launcher = DaemonPty.launcher else { return }
         let claimedBefore = claimedSessions
         DaemonConnection.ask(.list, at: launcher.socketPath) { [weak self] answer in
@@ -410,14 +413,16 @@ final class TabController: NSObject {
             let lost = list.sessions.filter {
                 !$0.attached && !claimed.contains($0.sessionId) && $0.meta?["headless"]?.boolValue != true
             }
-            // A tab over the limit would be closed, and its session ended.
+            let groups = Self.reopenedTabs(lost, saved: saved)
+            // A tab over the limit would be closed, and its sessions ended.
             let room = max(0, Limits.maxTabs - tabs.count)
-            if lost.count > room {
-                Log.error("\(lost.count - room) running sessions not reopened: too many tabs", category: "app")
+            if groups.count > room {
+                let left = groups.dropFirst(room).reduce(0) { $0 + $1.sessions.count }
+                Log.error("\(left) running sessions not reopened: too many tabs", category: "app")
             }
             // Each goes right after the active tab, so the last goes first.
-            for session in lost.prefix(room).reversed() {
-                reopen(session, saved: saved.first { $0.session?.id == session.sessionId })
+            for group in groups.prefix(room).reversed() {
+                reopen(group, saved: saved.flatMap(\.panes))
             }
             if !lost.isEmpty {
                 saveSession()
@@ -426,7 +431,64 @@ final class TabController: NSObject {
         }
     }
 
-    private func reopen(_ session: SessionInfo, saved: SessionPaneState?) {
+    /// A tab of lost sessions to reopen: in pane order, with the index of
+    /// its active pane and its custom title.
+    struct ReopenedTab: Equatable {
+        var sessions: [SessionInfo]
+        var activeIndex = 0
+        var customTitle: String?
+    }
+
+    /// `lost` grouped into tabs: those with the same tab id in cortlandd
+    /// share one, in the order `saved` had them (others after, as listed),
+    /// with its active pane and title; the rest one to a tab. Tabs keep the
+    /// order their first session is listed in.
+    static func reopenedTabs(_ lost: [SessionInfo], saved: [SessionTabState]) -> [ReopenedTab] {
+        func tabID(_ session: SessionInfo) -> String? {
+            guard case .string(let id)? = session.meta?["tabId"], !id.isEmpty else { return nil }
+            return id
+        }
+        var keys: [String] = []
+        var grouped: [String: [SessionInfo]] = [:]
+        for session in lost {
+            let key = tabID(session).map { "tab:" + $0 } ?? "session:" + session.sessionId
+            if grouped[key] == nil { keys.append(key) }
+            grouped[key, default: []].append(session)
+        }
+        return keys.flatMap { key -> [ReopenedTab] in
+            var sessions = grouped[key] ?? []
+            let ids = Set(sessions.map(\.sessionId))
+            let savedTab = saved.first { $0.panes.contains { $0.session.map { ids.contains($0.id) } == true } }
+            let order = savedTab?.panes.compactMap(\.session?.id) ?? []
+            sessions = sessions.enumerated().sorted { a, b in
+                let ia = order.firstIndex(of: a.element.sessionId) ?? order.count + a.offset
+                let ib = order.firstIndex(of: b.element.sessionId) ?? order.count + b.offset
+                return ia < ib
+            }.map(\.element)
+            let active = savedTab.flatMap { $0.panes[safe: $0.activePaneIndex]?.session?.id }
+            // A tab holds so many panes; the rest get tabs of their own.
+            let kept = Array(sessions.prefix(Limits.maxPanesPerTab))
+            let first = ReopenedTab(
+                sessions: kept,
+                activeIndex: active.flatMap { id in kept.firstIndex { $0.sessionId == id } } ?? 0,
+                customTitle: savedTab?.customTitle
+            )
+            return [first] + sessions.dropFirst(Limits.maxPanesPerTab).map { ReopenedTab(sessions: [$0]) }
+        }
+    }
+
+    private func reopen(_ group: ReopenedTab, saved: [SessionPaneState]) {
+        let tab = TabModel(createInitialPane: false)
+        for session in group.sessions {
+            tab.panes.append(reopenedPane(session, saved: saved.first { $0.session?.id == session.sessionId }, in: tab))
+        }
+        tab.activePaneIndex = min(max(0, group.activeIndex), tab.panes.count - 1)
+        tab.customTitle = group.customTitle
+        tab.updateTitleFromActivePane()
+        installTab(tab, activate: false)
+    }
+
+    private func reopenedPane(_ session: SessionInfo, saved: SessionPaneState?, in tab: TabModel) -> PaneModel {
         func text(_ key: String) -> String? {
             guard case .string(let text)? = session.meta?[key], !text.isEmpty else { return nil }
             return text
@@ -436,7 +498,7 @@ final class TabController: NSObject {
 
         // Its agent's hooks use the pane id it was started with.
         let pane = PaneModel(id: UUID(uuidString: text("paneId") ?? session.sessionId))
-        pane.name = restoredPaneName(saved?.name ?? text("name"), among: [])
+        pane.name = restoredPaneName(saved?.name ?? text("name"), among: tab.panes)
         pane.createTerminalViewController(
             config: config,
             initialDirectory: Self.validatedRestoredDirectory(session.cwd),
@@ -447,10 +509,7 @@ final class TabController: NSObject {
         pane.terminalViewController?.onReopenFailed = { [weak self, weak pane] in
             if let pane { self?.closePanes([pane]) }
         }
-        let tab = TabModel(createInitialPane: false)
-        tab.panes = [pane]
-        tab.updateTitleFromActivePane()
-        installTab(tab, activate: false)
+        return pane
     }
 
     // MARK: - The agent view

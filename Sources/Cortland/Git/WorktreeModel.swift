@@ -42,7 +42,6 @@ final class WorktreeModel {
     private(set) var message = ""
     private(set) var messageDetail = ""
     private(set) var messageKind: MessageKind?
-    private(set) var isGeneratingMessage = false
 
     var busy: Bool { busyCount > 0 }
 
@@ -54,7 +53,6 @@ final class WorktreeModel {
 
     private let gitService: GitService
     private let worktreeService: WorktreeService
-    private let commitMessageGenerator = CommitMessageGenerator()
     private var directory = ""
     private var busyCount = 0
     private var refreshGeneration = 0
@@ -354,25 +352,6 @@ final class WorktreeModel {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     completion(check)
-                }
-            }
-        }
-    }
-
-    func generateCommitMessage(
-        for path: String,
-        config: CommitMessageConfig,
-        completion: @escaping @MainActor (String, Result<String, CommitMessageError>) -> Void
-    ) {
-        guard !isGeneratingMessage, !path.isEmpty else { return }
-        isGeneratingMessage = true
-        let generator = commitMessageGenerator
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = generator.generate(in: path, stagedOnly: false, config: config)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self?.isGeneratingMessage = false
-                    completion(path, result)
                 }
             }
         }

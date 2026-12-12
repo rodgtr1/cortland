@@ -17,7 +17,6 @@ public struct Config: Codable {
     public var arcade: ArcadeConfig?  // Make optional for backwards compatibility
     public var handoff: HandoffConfig?  // Make optional for backwards compatibility
     public var changes: ChangesConfig?  // Make optional for backwards compatibility
-    public var commitMessage: CommitMessageConfig?  // Make optional for backwards compatibility
     public var sessionTitles: SessionTitlesConfig?  // Make optional for backwards compatibility
     public var skills: SkillsConfig?  // Make optional for backwards compatibility
     public var sessions: SessionsConfig?  // Make optional for backwards compatibility
@@ -36,7 +35,6 @@ public struct Config: Codable {
     // and its default keeps synthesized Codable happy without persisting it.
     enum CodingKeys: String, CodingKey {
         case theme, font, cursor, window, behavior, shell, diff, editor, approval, telemetry, notifications, arcade, handoff, changes
-        case commitMessage = "commit_message"
         case sessionTitles = "session_titles"
         case skills
         case sessions
@@ -58,7 +56,6 @@ public struct Config: Codable {
         self.arcade = ArcadeConfig()
         self.handoff = HandoffConfig()
         self.changes = ChangesConfig()
-        self.commitMessage = CommitMessageConfig()
         self.sessionTitles = SessionTitlesConfig()
         self.skills = SkillsConfig()
         self.sessions = SessionsConfig()
@@ -348,18 +345,6 @@ timeout_seconds = 600
 # most max_auto_rounds times in a row (reset when the checks pass).
 auto_send = false
 max_auto_rounds = 2
-
-[commit_message]
-# The Generate button in the Changes panel.
-# provider: "auto" (Ollama first if it has a model, then Claude and Codex CLIs)
-#   | "ollama" | "claude" | "codex" | "off". Unrecognized values fall back to
-#   "auto". Every choice except Ollama sends the diff (up to 10,000 characters)
-#   to that provider. Claude runs with its tools disabled; Codex runs in its
-#   read-only sandbox (no writes, but it can still read files).
-provider = "auto"
-# ollama_model: the Ollama model to use; "" picks the first installed model
-#   that isn't an embedding model.
-ollama_model = ""
 
 [session_titles]
 # The Agents panel titles each agent session in a few words: the agent's own
@@ -823,60 +808,6 @@ nonisolated public struct ChangesConfig: Codable, Sendable {
 
     var showOnAgentDoneSetting: ChangesShowOnAgentDone {
         ChangesShowOnAgentDone(configValue: showOnAgentDone)
-    }
-}
-
-// MARK: - Commit Message Configuration
-
-/// Provider selection for AI-drafted commit messages in the Changes panel.
-/// Unrecognized values (including providers not supported on macOS) fall back
-/// to `.auto` while preserving the raw string in `CommitMessageConfig`.
-nonisolated public enum CommitMessageProvider: String, CaseIterable, Equatable, Sendable {
-    case auto
-    case ollama
-    case claude
-    case codex
-    case off
-
-    public init(configValue: String?) {
-        switch configValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "ollama": self = .ollama
-        case "claude": self = .claude
-        case "codex": self = .codex
-        case "off": self = .off
-        default: self = .auto
-        }
-    }
-}
-
-/// Settings for `[commit_message]` in `config.toml`. Optional in `Config` so
-/// files written before this section existed still parse.
-nonisolated public struct CommitMessageConfig: Codable, Equatable, Sendable {
-    /// `auto`, `ollama`, `claude`, `codex`, or `off`. Kept as the raw string
-    /// so an unknown value still parses and survives saving other settings.
-    public var provider: String
-    /// Specific Ollama model name; empty picks the first installed non-embedding model.
-    public var ollamaModel: String
-
-    enum CodingKeys: String, CodingKey {
-        case provider
-        case ollamaModel = "ollama_model"
-    }
-
-    public init(provider: String = CommitMessageProvider.auto.rawValue, ollamaModel: String = "") {
-        self.provider = provider
-        self.ollamaModel = ollamaModel
-    }
-
-    public init(from decoder: Decoder) throws {
-        self.init()
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        provider = try container.decodeIfPresent(String.self, forKey: .provider) ?? provider
-        ollamaModel = try container.decodeIfPresent(String.self, forKey: .ollamaModel) ?? ollamaModel
-    }
-
-    public var providerSetting: CommitMessageProvider {
-        CommitMessageProvider(configValue: provider)
     }
 }
 

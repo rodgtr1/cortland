@@ -31,6 +31,26 @@ struct CloseConfirmation: Equatable {
         var sessionCount = 0
         /// Of those, how many are headless workers, with no pane.
         var headlessCount = 0
+        /// The agents among the sessions: working, stopped for an approval
+        /// or an answer, and idle.
+        var workingCount = 0
+        var needsYouCount = 0
+        var idleCount = 0
+    }
+
+    /// "1 agent needs you, 2 are working, and 1 is idle." Empty with no agents.
+    static func agentStatesSentence(working: Int, needsYou: Int, idle: Int) -> String {
+        var agents: [String] = []
+        func add(_ n: Int, _ firstOne: String, _ firstMany: String, _ one: String, _ many: String) {
+            guard n > 0 else { return }
+            let phrase = agents.isEmpty ? (n == 1 ? firstOne : firstMany) : (n == 1 ? one : many)
+            agents.append(phrase.replacingOccurrences(of: "%d", with: "\(n)"))
+        }
+        add(needsYou, "1 agent needs you", "%d agents need you", "1 needs you", "%d need you")
+        add(working, "1 agent is working", "%d agents are working", "1 is working", "%d are working")
+        add(idle, "1 agent is idle", "%d agents are idle", "1 is idle", "%d are idle")
+        if agents.count > 1 { agents[agents.count - 1] = "and " + agents[agents.count - 1] }
+        return agents.isEmpty ? "" : agents.joined(separator: ", ") + "."
     }
 
     /// Confirmation for quitting with sessions that can run on: keep them or
@@ -41,11 +61,10 @@ struct CloseConfirmation: Equatable {
               confirmSessionClose || runningOn.busyPaneCount > 0 else { return nil }
         let one = runningOn.sessionCount == 1
         var sentences = ["\(one ? "It" : "They") can keep running in the background until you open Cortland again."]
-        if runningOn.busyPaneCount > 0 {
-            sentences.insert(runningOn.busyPaneCount == 1
-                ? "An agent is still working."
-                : "\(runningOn.busyPaneCount) agents are still working.", at: 0)
-        }
+        let agents = agentStatesSentence(
+            working: runningOn.workingCount, needsYou: runningOn.needsYouCount, idle: runningOn.idleCount
+        )
+        if !agents.isEmpty { sentences.insert(agents, at: 0) }
         let headless = runningOn.headlessCount
         if headless > 0 {
             sentences.insert(headless == runningOn.sessionCount
@@ -221,6 +240,11 @@ extension CloseConfirmation.RunningOn {
                 && $0.terminalViewController?.canRunOnAfterQuit == true }.count
             + headless.filter { $0.state == .working || $0.state == .ready }.count
         headlessCount = headless.count
+        let agentStates = panes.filter { $0.agentStartedAt != nil && $0.terminalViewController?.canRunOnAfterQuit == true }
+            .map(\.agentState) + headless.map(\.state)
+        workingCount = agentStates.filter { $0 == .working }.count
+        needsYouCount = agentStates.filter { $0 == .ready }.count
+        idleCount = agentStates.count - workingCount - needsYouCount
         sessionCount = terminals.filter(\.canRunOnAfterQuit).count + headlessCount
         inAppPaneCount = terminals.filter { $0.isProcessRunning && !$0.runsInDaemon }.count
     }

@@ -72,7 +72,6 @@ class SidebarContainerView: NSView {
     private var currentPath: String?
     private var currentPaneID: String = ""
     private var showHiddenFiles: Bool = false
-    private var commitMessageConfig: CommitMessageConfig = CommitMessageConfig()
 
     private let headerHeight: CGFloat = 32
     private var headerView: NSView!
@@ -104,7 +103,6 @@ class SidebarContainerView: NSView {
         // isn't invoked at startup.
         let initialConfig = Config.load()
         showHiddenFiles = initialConfig.editor?.showHiddenFiles ?? false
-        commitMessageConfig = initialConfig.commitMessage ?? CommitMessageConfig()
 
         setupHeader()
         setupContent()
@@ -262,7 +260,6 @@ class SidebarContainerView: NSView {
         case .changes:
             let changesVC = ChangesPanelViewController()
             changesVC.delegate = self
-            changesVC.applyCommitMessageConfig(commitMessageConfig)
             if let currentPath {
                 changesVC.follow(paneID: currentPaneID, directory: currentPath)
             }
@@ -489,11 +486,6 @@ class SidebarContainerView: NSView {
         if let fileTreeVC = panelControllers[.files] as? FileTreeViewController {
             fileTreeVC.setShowHidden(show)
         }
-    }
-
-    func setCommitMessageConfig(_ config: CommitMessageConfig) {
-        commitMessageConfig = config
-        (panelControllers[.changes] as? ChangesPanelViewController)?.applyCommitMessageConfig(config)
     }
 
     func refreshFileTree() {

@@ -87,13 +87,6 @@ final class WorktreeMergeFeedbackTests: XCTestCase {
 
     // MARK: - Drafted message
 
-    func testDraftAppliesOnlyToTheWorktreeItWasDraftedFor() {
-        XCTAssertTrue(WorktreeMergeFeedback.draftApplies(draftedFor: "/r.worktrees/a", openDialogPath: "/r.worktrees/a"))
-        XCTAssertTrue(WorktreeMergeFeedback.draftApplies(draftedFor: "/r.worktrees/a", openDialogPath: "/r.worktrees/a/"))
-        XCTAssertFalse(WorktreeMergeFeedback.draftApplies(draftedFor: "/r.worktrees/a", openDialogPath: "/r.worktrees/b"))
-        XCTAssertFalse(WorktreeMergeFeedback.draftApplies(draftedFor: "/r.worktrees/a", openDialogPath: nil))
-    }
-
     func testADraftNeverOverwritesWhatThePersonTypedMeanwhile() {
         XCTAssertTrue(ChangesPanelViewController.draftMayFill(typedBefore: "", typedNow: ""))
         XCTAssertTrue(ChangesPanelViewController.draftMayFill(typedBefore: "wip", typedNow: "wip"))

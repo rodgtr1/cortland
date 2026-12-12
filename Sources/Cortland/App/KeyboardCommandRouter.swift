@@ -29,6 +29,8 @@ enum KeyboardCommand: Equatable {
     case toggleMarkdownReadMode
     case formatDocument
     case sendSelectionToAgent
+    /// Accepts or rejects the edit waiting longest for review.
+    case resolveOldestEdit(accept: Bool)
 }
 
 extension KeyboardCommand {
@@ -67,6 +69,7 @@ extension KeyboardCommand {
         case .toggleMarkdownReadMode: return "⇧⌘M"
         case .formatDocument: return "⇧⌥F"
         case .sendSelectionToAgent: return "⌘L"
+        case .resolveOldestEdit(let accept): return accept ? "⇧⌘↩" : "⇧⌘⌫"
         default: return nil
         }
     }
@@ -131,6 +134,8 @@ struct KeyboardCommandRouter {
             case 24: return .zoomIn // Cmd+Shift+= is Cmd+"+"
             case 38: return .focusAgentAttention // Cmd+Shift+J
             case 46: return .toggleMarkdownReadMode // Cmd+Shift+M
+            case 36, 76: return .resolveOldestEdit(accept: true) // Cmd+Shift+Return, as Linux's Ctrl+Shift+Enter
+            case 51: return .resolveOldestEdit(accept: false) // Cmd+Shift+Delete, as Linux's Ctrl+Shift+Backspace
             default: break
             }
         }

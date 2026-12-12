@@ -108,6 +108,8 @@ final class UncommittedChangesViewController: NSViewController {
     /// What the stack currently shows, keyed by relative path for the
     /// reconcile. nil until a load has displayed something.
     private var displayedSections: [ChangeSection]?
+    /// The folder was removed; set until a load finds it again.
+    private var isGone = false
     private var sectionViews: [String: ChangeSectionView] = [:]
     /// The file list above the first section, and its rows keyed by relative
     /// path. nil while there are fewer than two files.
@@ -288,6 +290,7 @@ final class UncommittedChangesViewController: NSViewController {
         hasRewindUndo = false
         lastRewind = nil
         isStale = false
+        isGone = false
         // Invalidate any load of the old worktree still running.
         _ = requests.begin()
 
@@ -832,6 +835,12 @@ final class UncommittedChangesViewController: NSViewController {
         let workingPanes = tabPanes.filter { agentStateForPane?($0) == .working }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self, repositoryPath, gitService, shownSource, scope, source, followedPaneID] in
+            // A folder that's gone (a worktree removed under it) isn't asked
+            // of git: its error would name a folder nobody can do anything about.
+            guard Self.isDirectory(repositoryPath) else {
+                DispatchQueue.main.async { [weak self] in self?.finishGone(request: request) }
+                return
+            }
             // A nil list means the scope has no snapshot to compare against.
             let result: Result<[ChangeSection]?, Error>
             var rewindTarget: TurnSnapshot?
@@ -879,6 +888,11 @@ final class UncommittedChangesViewController: NSViewController {
                     })
                 }
             } catch {
+                // Removed while git ran: gone too, not git's error about it.
+                guard Self.isDirectory(repositoryPath) else {
+                    DispatchQueue.main.async { [weak self] in self?.finishGone(request: request) }
+                    return
+                }
                 result = .failure(error)
             }
             // Only a pane with a scope bar has an Undo Rewind button to show.
@@ -945,6 +959,11 @@ final class UncommittedChangesViewController: NSViewController {
     ) {
         // Watcher bursts and sidebar clicks overlap; only the newest wins.
         guard requests.isCurrent(request) else { return }
+        // The folder is back (recreated at the same path): watch it again.
+        if isGone {
+            isGone = false
+            startWatching()
+        }
 
         if case .success(let sections) = result {
             rewindOffer = rewindTarget.map { snapshot in
@@ -975,6 +994,34 @@ final class UncommittedChangesViewController: NSViewController {
             display(sections)
         }
     }
+
+    nonisolated static func isDirectory(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    /// The folder was removed (a worker's worktree, say): the binding goes,
+    /// with nothing of the folder to show or act on and no pane's turn to
+    /// follow, and watching stops until a load finds the folder again.
+    private func finishGone(request: Int) {
+        guard requests.isCurrent(request) else { return }
+        isGone = true
+        followedPaneID = nil
+        rewindOffer = nil
+        hasRewindUndo = false
+        lastRewind = nil
+        updateRewindButtons()
+        watcher.stop()
+        showMessage(Self.goneMessage)
+    }
+
+    static let goneMessage = "This folder was removed, so there are no changes to show."
+
+    /// Review comments written here and not yet sent.
+    var hasUnsentComments: Bool { !comments.isEmpty }
+
+    /// Tests: whether the pane last found its folder removed.
+    var _isGone: Bool { isGone }
 
     private func showMessage(_ message: String) {
         clearStack()
@@ -1645,27 +1692,14 @@ final class UncommittedChangesViewController: NSViewController {
         return header
     }
 
-    /// Extensions AppKit's image loaders (ImageIO) decode from disk. SVG is
-    /// included, but NSImage rasterizes it inconsistently, so the decode guard
-    /// below falls back to the readable XML text diff whenever the draw fails.
-    nonisolated static let previewableImageExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "gif", "heic", "heif", "webp",
-        "tiff", "tif", "bmp", "ico", "icns", "svg"
-    ]
-
     /// Renders the working-tree image for `section` when the file is one AppKit
     /// can decode, capped to a sensible height. Returns nil for non-images or a
     /// file that won't load, so the caller falls back to the text diff. The
     /// working copy is shown (the new or modified bytes), which is the version
     /// worth eyeballing before a commit.
     private func makeImagePreview(for section: ChangeSection) -> (view: NSView, height: CGFloat)? {
-        let ext = (section.relativePath as NSString).pathExtension.lowercased()
-        guard Self.previewableImageExtensions.contains(ext) else { return nil }
-
         let path = section.absolutePath(repositoryPath: repositoryPath)
-        guard FileManager.default.fileExists(atPath: path),
-              let image = NSImage(contentsOfFile: path),
-              image.size.width > 0, image.size.height > 0 else { return nil }
+        guard let image = ImagePreview.load(path: path) else { return nil }
 
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
@@ -1676,7 +1710,7 @@ final class UncommittedChangesViewController: NSViewController {
         imageView.imageAlignment = .alignCenter
         imageView.translatesAutoresizingMaskIntoConstraints = false
 
-        let caption = NSTextField(labelWithString: imageCaption(path: path, image: image, ext: ext))
+        let caption = NSTextField(labelWithString: ImagePreview.caption(path: path, image: image))
         caption.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         caption.textColor = DiffColors.context
         caption.translatesAutoresizingMaskIntoConstraints = false
@@ -1703,25 +1737,6 @@ final class UncommittedChangesViewController: NSViewController {
         // header content inset (10 top) + image + caption gap/line + bottom pad.
         let totalHeight = 10 + imageHeight + 8 + 16 + 10
         return (container, totalHeight)
-    }
-
-    /// A one-line summary under the picture: type, pixel size, on-disk bytes.
-    private func imageCaption(path: String, image: NSImage, ext: String) -> String {
-        var parts = [ext.uppercased()]
-
-        let pixels = image.representations
-            .map { (width: $0.pixelsWide, height: $0.pixelsHigh) }
-            .first { $0.width > 0 && $0.height > 0 }
-        if let pixels {
-            parts.append("\(pixels.width)×\(pixels.height)")
-        } else {
-            parts.append("\(Int(image.size.width))×\(Int(image.size.height))")
-        }
-
-        if let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int {
-            parts.append(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
-        }
-        return parts.joined(separator: " · ")
     }
 
     private func makeDiffColumn(text: NSAttributedString) -> NSTextView {
@@ -3312,7 +3327,7 @@ nonisolated struct ChangeSection: Equatable, Sendable {
     ) {
         let ext = (relativePath as NSString).pathExtension.lowercased()
         var stamp: FileStamp?
-        if isConflicted || UncommittedChangesViewController.previewableImageExtensions.contains(ext) {
+        if isConflicted || ImagePreview.extensions.contains(ext) {
             let path = URL(fileURLWithPath: repositoryPath).appendingPathComponent(relativePath).path
             let attributes = try? FileManager.default.attributesOfItem(atPath: path)
             stamp = FileStamp(
