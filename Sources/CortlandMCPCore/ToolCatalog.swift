@@ -282,6 +282,25 @@ public func makeTools(ipc: CortlandIPCClient) -> [Tool] {
         }
     ),
     Tool(
+        name: "cortland_verify_run",
+        description: "Run this repository's checks ([verify] commands, or its allowed .cortland/verify.toml) for a pane, as after an agent's turn. The same action as cortland-ctl verify. Without wait it starts the checks and returns; with wait it blocks until they finish and returns the results, which can take minutes.",
+        inputSchema: object([
+            "pane_id": paneIDProperty,
+            "wait": ["type": "boolean", "description": "Wait for the checks to finish and return their results. Defaults to false."]
+        ]),
+        buildRequest: { args in
+            var request: [String: Any] = ["action": "verify_run", "wait": (args["wait"] as? Bool) ?? false]
+            // Like cortland-ctl verify: the pane this server runs in, unless one is named.
+            if let paneID = args["pane_id"] as? String, !paneID.isEmpty {
+                request["pane_id"] = paneID
+            } else if let paneID = ProcessInfo.processInfo.environment["CORTLAND_PANE_ID"], !paneID.isEmpty {
+                request["pane_id"] = paneID
+            }
+            return request
+        },
+        render: { result in prettyJSON(result ?? [:]) }
+    ),
+    Tool(
         name: "cortland_worktree_list",
         description: "List the git worktrees for the repository containing the given (or active pane's) directory. Returns each worktree's branch, path, and head as JSON.",
         inputSchema: object(["cwd": ["type": "string", "description": "Absolute directory inside the target repo. Defaults to the active pane's directory."]]),

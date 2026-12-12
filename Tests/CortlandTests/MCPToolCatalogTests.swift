@@ -43,6 +43,7 @@ final class MCPToolCatalogTests: XCTestCase {
         "cortland_worktree_list": "worktree_list",
         "cortland_worktree_remove": "worktree_remove",
         "cortland_worktree_prune": "worktree_prune",
+        "cortland_verify_run": "verify_run",
     ]
 
     /// Minimal valid arguments per tool that the server's decoder will accept.
@@ -71,6 +72,8 @@ final class MCPToolCatalogTests: XCTestCase {
             return [:]
         case "cortland_worktree_remove":
             return ["branch": "feature/x"]
+        case "cortland_verify_run":
+            return ["pane_id": paneID]
         default:
             return [:]
         }
@@ -296,5 +299,34 @@ final class MCPToolCatalogTests: XCTestCase {
         XCTAssertNotNil(waitEvent.execute, "wait_event must have an execute closure")
         XCTAssertThrowsError(try waitEvent.buildRequest([:]),
                              "wait_event's buildRequest is a guard rail and must throw")
+    }
+
+    // MARK: - verify_run
+
+    func testVerifyRunSendsPaneAndWaitLikeCortlandCtl() throws {
+        let paneID = UUID().uuidString
+        let request = try tool("cortland_verify_run").buildRequest(["pane_id": paneID, "wait": true])
+        XCTAssertEqual(request["action"] as? String, "verify_run")
+        XCTAssertEqual(request["pane_id"] as? String, paneID)
+        XCTAssertEqual(request["wait"] as? Bool, true)
+        let command = try decodeCommand(request)
+        guard case .verifyRun(let ref, let wait)? = IPCCommandType.from(command) else {
+            return XCTFail("verify_run did not decode to .verifyRun")
+        }
+        XCTAssertNotNil(ref)
+        XCTAssertTrue(wait)
+    }
+
+    func testVerifyRunDoesNotWaitByDefault() throws {
+        let request = try tool("cortland_verify_run").buildRequest([:])
+        XCTAssertEqual(request["wait"] as? Bool, false)
+        XCTAssertEqual(request["pane_id"] as? String, ProcessInfo.processInfo.environment["CORTLAND_PANE_ID"],
+                       "without pane_id it names the pane the server runs in, as cortland-ctl verify does")
+    }
+
+    func testVerifyRunRendersTheResultJSON() {
+        let rendered = tool("cortland_verify_run").render(["passed": 2, "failed": 1])
+        XCTAssertTrue(rendered.contains("\"failed\" : 1"), rendered)
+        XCTAssertTrue(rendered.contains("\"passed\" : 2"), rendered)
     }
 }
