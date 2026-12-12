@@ -1759,7 +1759,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// still ends the old session.
     private func noteSession(paneID: UUID, logPath: String?, agent: String?, isReset: Bool) {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let live = Set(host?.automationTabs.flatMap { $0.panes.map(\.id) } ?? [])
+        let live = Set(host?.automationTabs.flatMap { $0.panes.map(\.id) } ?? []).union(headless.paneIDs)
         paneSessionLog = paneSessionLog.filter { $0.key == paneID || live.contains($0.key) }
         if let reported = logPath, let known = LiveSessionTitles.agent(named: agent),
            let logPath = LiveSessionTitles.canonicalAgentLog(reported, agent: known, home: home) {
@@ -1771,6 +1771,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         } else if isReset {
             endSession(paneID: paneID)
         }
+    }
+
+    /// Where the session logged at `logPath` is still running, if in exactly one place.
+    func runningSession(forLog logPath: String) -> RunningSession? {
+        let panes = Set(host?.automationTabs.flatMap { $0.panes.map(\.id) } ?? [])
+        return RunningSession.find(log: logPath, sessionLogs: paneSessionLog, panes: panes, headless: headless.paneIDs)
     }
 
     func endSession(paneID: UUID) {
