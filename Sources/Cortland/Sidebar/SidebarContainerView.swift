@@ -183,7 +183,7 @@ class SidebarContainerView: NSView {
         headerView.addSubview(changesHeaderButtons)
 
         expandQueueButton = makeHeaderButton(
-            symbol: "arrow.up.left.and.arrow.down.right",
+            symbol: "arrow.down.left.and.arrow.up.right",
             tooltip: "Open Queue in tab",
             action: #selector(expandQueueClicked)
         )
