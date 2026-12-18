@@ -2,6 +2,7 @@ import CortlandCore
 import CortlandDaemonProtocol
 import Foundation
 import XCTest
+@testable import Cortland
 
 /// Publishing's decisions (mac-parity.md section 7, phase 6), as the Linux
 /// tests have them (tests/queue_tests.cpp): what proves accepted work landed
@@ -295,10 +296,10 @@ final class QueuePublishTests: XCTestCase {
         let pr: JSONValue = .object(["url": .string("https://github.com/o/r/pull/7"), "number": .number(7),
                                      "branch": .string("queue/qa-x"), "state": .string("OPEN"), "base": .string("main")])
 
-        // An open PR without the late fix: Push to PR, pinned to what it showed.
+        // An open PR without the late fix: Update PR, pinned to what it showed.
         var n = QueueNext.nextStep(view("outstanding", "push_to_pr", ["pr": pr]))
         XCTAssertEqual(n["action"]?.stringValue, "push_to_pr")
-        XCTAssertEqual(n["label"]?.stringValue, "Push to PR")
+        XCTAssertEqual(n["label"]?.stringValue, "Update PR")
         XCTAssertEqual(n["enabled"]?.boolValue, true)
         XCTAssertEqual(n["headline"]?.stringValue, "PR #7 is missing 1 accepted item")
         XCTAssertEqual(n["expect_commit"]?.stringValue, "fffffff1")
@@ -346,6 +347,14 @@ final class QueuePublishTests: XCTestCase {
         XCTAssertEqual(n["action"]?.stringValue, "view_pr")
         XCTAssertEqual(n["view_url"]?.stringValue, "https://github.com/o/r/pull/7")
         XCTAssertEqual(n["tone"]?.stringValue, "done")
+        // CI under way on the accepted commit: active work, not muted text.
+        var ciPr = pr.objectValue ?? [:]
+        ciPr["head"] = .string("fffffff1")
+        ciPr["ci"] = .object(["state": .string("pending")])
+        n = QueueNext.nextStep(view("published", "none", ["pr": .object(ciPr), "outstanding": .array([])]))
+        XCTAssertEqual(n["headline"]?.stringValue, "CI running")
+        XCTAssertEqual(n["tone"]?.stringValue, "run")
+        XCTAssertEqual(n["action"]?.stringValue, "view_pr")
         n = QueueNext.nextStep(view("merged", "none", ["pr": pr, "outstanding": .array([])]))
         XCTAssertEqual(n["headline"]?.stringValue, "Merged")
 
@@ -360,10 +369,23 @@ final class QueuePublishTests: XCTestCase {
         XCTAssertTrue(text.contains("  Origin:    queue/qa-x is at aaaaaaa\n"), text)
         XCTAssertTrue(text.contains("  Remains:   qf · Cover it (fix): not on the PR\n"), text)
         XCTAssertTrue(text.contains("  Why:       the reason\n"), text)
-        XCTAssertTrue(text.contains("  Next:      Push to PR, from its card in the Queue panel"), text)
+        XCTAssertTrue(text.contains("  Next:      Update PR, from its card in the Queue panel"), text)
         XCTAssertTrue(text.contains("  Evidence:  fresh, checked 4 s ago\n"), text)
         XCTAssertTrue(QueueNext.integrationText(view("unknown", "refresh", ["pr": pr]))
             .contains("  Next:      Refresh: cortland-ctl queue integration sabcd --refresh\n"))
+    }
+
+    /// Clicking a Ready for PR or held card opens its latest phase (held
+    /// cards keep theirs under "held"), or a loose item itself.
+    @MainActor
+    func testReadyAndHeldCardsOpenTheirLatestPhase() {
+        let vc = QueuePanelViewController(model: QueuePanelModel(send: { _, _ in }, observeEvents: false))
+        let phases: JSONValue = .object(["phases": .array([.object(["id": .string("q1")]), .object(["id": .string("q2")])])])
+        for (role, key) in [("stack_ready", "ready"), ("stack_held", "held")] {
+            XCTAssertEqual(vc.needsCardTargetId(["id": .string("s1"), "role": .string(role), key: phases]), "q2", role)
+            XCTAssertEqual(vc.needsCardTargetId(["id": .string("q5"), "role": .string(role), "loose": .bool(true)]), "q5", role)
+        }
+        XCTAssertEqual(vc.needsCardTargetId(["id": .string("q7"), "role": .string("review")]), "q7")
     }
 
     // MARK: - Landed work

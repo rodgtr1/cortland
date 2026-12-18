@@ -278,7 +278,7 @@ final class DaemonServer {
     let background = BackgroundInbox()
     /// What origin and GitHub last said, per repository (DaemonIntegration.swift).
     let integration = IntegrationCache()
-    /// Open PR and Push to PR: one at a time per repository and branch, by "root\nbranch" (DaemonPublish.swift).
+    /// Open PR and Update PR: one at a time per repository and branch, by "root\nbranch" (DaemonPublish.swift).
     var refLines: [String: [RefWaiter]] = [:]
     /// When the next round of watching open PRs is due (ms; 0: none).
     var prClockAt: Int64 = 0

@@ -128,7 +128,7 @@ final class QueueRunner {
     var reviewNudged: Set<String> = []
 
     // Publishing (DaemonPublish.swift, DaemonIntegration.swift).
-    /// Open PR / Push to PR under way, or failed with nobody left to tell, by unit.
+    /// Open PR / Update PR under way, or failed with nobody left to tell, by unit.
     var publishes: [String: QueuePublishRun] = [:]
     /// The round of watching its open PRs: under way, again after it, when next due.
     var prWorking = false
@@ -274,7 +274,7 @@ extension DaemonServer {
         if !run.paused.isEmpty { o["paused_why"] = .string(run.paused) }
         // Open PR on a Stack ready card needs the GitHub CLI.
         o["gh"] = .bool(!BGProcess.ghPath(checkEnvironment()).isEmpty)
-        // Open PR and Push to PR: who has a branch, who waits for it.
+        // Open PR and Update PR: who has a branch, who waits for it.
         let refs = refStatus(root)
         if !refs.isEmpty { o["integrating"] = .array(refs) }
         return o

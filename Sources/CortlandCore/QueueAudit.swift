@@ -402,7 +402,7 @@ extension Queue {
                 set("absent", p.look.state == "OPEN" ? "not on \(p.label), which is open"
                     : "\(p.label) was closed without merging, and without it")
                 if p.look.state == "OPEN" {
-                    step("Push to PR for \(rows[ri].unit) (on its card in the Queue panel), then merge \(p.label)", "", p.url)
+                    step("Update PR for \(rows[ri].unit) (on its card in the Queue panel), then merge \(p.label)", "", p.url)
                 } else {
                     step(newPr)
                 }

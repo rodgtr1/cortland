@@ -874,11 +874,11 @@ final class QueuePanelViewController: NSViewController {
     // MARK: - Needs you
 
     /// Target item id when clicking a Needs-you card (for stack_ready / stack_held,
-    /// opens the latest phase in `ready.phases` or the card's own id for a loose item).
+    /// the latest phase in `ready.phases` / `held.phases`, or the card's own id for a loose item).
     func needsCardTargetId(_ c: Object) -> String {
         let role = c["role"]?.stringValue ?? ""
         if role == "stack_ready" || role == "stack_held" {
-            if let phases = c["ready"]?.objectValue?["phases"]?.arrayValue,
+            if let phases = c[role == "stack_ready" ? "ready" : "held"]?.objectValue?["phases"]?.arrayValue,
                let last = phases.last?.objectValue?["id"]?.stringValue, !last.isEmpty {
                 return last
             }
@@ -919,11 +919,19 @@ final class QueuePanelViewController: NSViewController {
         titleButton.font = NSFont.systemFont(ofSize: wide ? 14 : 13, weight: .semibold)
         views.append(titleButton)
 
-        let meta = c["meta"]?.stringValue ?? ""
-        let nextTone = c["next"]?.objectValue?["tone"]?.stringValue ?? ""
-        if !meta.isEmpty {
-            let metaColor: NSColor = nextTone == "run" ? AppTheme.accent : AppTheme.secondaryText
-            views.append(QueueUI.label(meta, size: 11.5, color: metaColor))
+        var meta = c["meta"]?.stringValue ?? ""
+        let next = c["next"]?.objectValue ?? [:]
+        let headline = next["headline"]?.stringValue ?? ""
+        let running = next["tone"]?.stringValue == "run" && !headline.isEmpty
+        // Work under way (CI running) gets its own row, after the rest of the meta line.
+        if running && meta.hasSuffix(" · \(headline)") { meta.removeLast(headline.count + 3) }
+        if !meta.isEmpty { views.append(QueueUI.label(meta, size: 11.5, color: AppTheme.secondaryText)) }
+        if running {
+            let color = QueueDotView.color(role: "running")
+            views.append(QueueUI.hstack([
+                QueueDotView(dot: "filled", role: "running", size: 8, pulses: true),
+                QueueUI.label(headline, size: 11.5, weight: .medium, color: color, wraps: false),
+            ], spacing: 5))
         }
         if let s = c["signoff"]?.stringValue, !s.isEmpty {
             let verdict = c["verdict"]?.stringValue ?? ""
@@ -1290,11 +1298,12 @@ final class QueuePanelViewController: NSViewController {
         let it = drawerItem ?? [:]
         let id = drawerId ?? ""
 
-        // Pinned non-scrolling top bar: id · state, Edit spec (for Draft/Ready), and Back / Close.
+        // Pinned non-scrolling top bar: id · where, Edit spec (for Draft/Ready), and Back / Close.
         for sub in drawerTopBar.subviews { sub.removeFromSuperview() }
         let backBtn = QueueActionButton("\u{2190} Back") { [weak self] in self?.closeDrawer() }
         backBtn.identifier = NSUserInterfaceItemIdentifier("queueDrawerClose")
-        let idLabel = QueueUI.label(id, size: 11.5, weight: .semibold, color: AppTheme.secondaryText, wraps: false)
+        let place = drawerStation(id)?["where"]?.stringValue ?? ""
+        let idLabel = QueueUI.label(place.isEmpty ? id : "\(id) · \(place)", size: 11.5, weight: .semibold, color: AppTheme.secondaryText, wraps: false)
         var rightBtns: [NSView] = []
         let st = it["state"]?.stringValue ?? ""
         if !drawerReadOnly, (st == "draft" || st == "ready"), let file = it["file"]?.stringValue, !file.isEmpty {
@@ -1377,6 +1386,15 @@ final class QueuePanelViewController: NSViewController {
         return out
     }
 
+    /// The item's station in the list (a track's, a past run's, a loose item's, or a fix under any).
+    private func drawerStation(_ id: String) -> Object? {
+        let runs = (model.view["tracks"]?.arrayValue ?? []) + (model.view["past"]?.arrayValue ?? [])
+        let rows = runs.flatMap { $0.objectValue?["stations"]?.arrayValue ?? [] }
+            + (model.view["loose"]?.arrayValue ?? [])
+        let stations = rows.compactMap(\.objectValue).flatMap { [$0] + ($0["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) }
+        return stations.first { $0["id"]?.stringValue == id }
+    }
+
     private func drawerBodyViews(_ it: Object, id: String) -> [NSView] {
         var views: [NSView] = []
         if !notice.isEmpty { views.append(QueueUI.label(notice, color: AppTheme.secondaryText)) }
@@ -1387,11 +1405,7 @@ final class QueuePanelViewController: NSViewController {
         }
         field("Id", id)
         field("Stack", it["stack"]?.stringValue ?? "")
-        let rows = (model.view["tracks"]?.arrayValue ?? []).flatMap { $0.objectValue?["stations"]?.arrayValue ?? [] }
-            + (model.view["loose"]?.arrayValue ?? [])
-        let stations = rows.compactMap(\.objectValue).flatMap { [$0] + ($0["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) }
-        let station = stations.first { $0["id"]?.stringValue == id }
-        field("Status", station?["status"]?.stringValue ?? it["state"]?.stringValue ?? "")
+        field("Status", drawerStation(id)?["status"]?.stringValue ?? it["state"]?.stringValue ?? "")
         let workerText = it["worker"]?.stringValue ?? ""
         field("Worker", workerText.isEmpty ? model.defaultWorker : workerText)
         let reviewerText = it["review_by"]?.stringValue ?? it["reviewer"]?.stringValue ?? ""

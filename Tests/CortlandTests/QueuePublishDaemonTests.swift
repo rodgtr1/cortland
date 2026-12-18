@@ -6,7 +6,7 @@ import XCTest
 
 /// Publishing through the real cortlandd and cortland-ctl (mac-parity.md
 /// section 7, phase 6), with origin a bare repository on disk and a fake gh
-/// on cortlandd's PATH (no network): Open PR and Push to PR from a Ready for
+/// on cortlandd's PATH (no network): Open PR and Update PR from a Ready for
 /// PR card (never a merge), an open fix holding it, the conflict check before
 /// a push with Fix conflicts, queue check-merge, following the PR until it
 /// merges (a squash merge releasing an after_mode: merged item), Repair PR
@@ -333,7 +333,7 @@ sys.exit(1)
         return String(out.split(separator: "\t").first ?? "")
     }
 
-    // MARK: - Open PR and Push to PR
+    // MARK: - Open PR and Update PR
 
     func testOpenPrPushesTheAcceptedCommitCreatesItsPrAndPushToPrOnlyGoesForward() throws {
         try startDaemon()
@@ -394,7 +394,7 @@ sys.exit(1)
         XCTAssertEqual((again["result"] as? [String: Any])?["url"] as? String, url)
         XCTAssertEqual(ghCalls().filter { $0.prefix(2) == ["pr", "create"] }.count, 1)
 
-        // A fix accepted on top: Push to PR fast-forwards the PR's branch.
+        // A fix accepted on top: Update PR fast-forwards the PR's branch.
         let fixed = try commit(repo, on: a.branch, file: "greet.txt", text: "hello\n", subject: "Fix")
         let added = try ctlJSON(["queue", "add", "--fix-of", a.id, "Say hello."], in: repo) as? [String: Any]
         var fix = item(repo, try XCTUnwrap(added?["id"] as? String))
@@ -412,7 +412,7 @@ sys.exit(1)
         XCTAssertEqual(try originHead(a.branch), fixed)
         XCTAssertEqual(item(repo, a.id).publishedCommit, fixed)
 
-        // Someone else pushed to the PR's branch: Push to PR won't build on it.
+        // Someone else pushed to the PR's branch: Update PR won't build on it.
         let elsewhere = root.appendingPathComponent("elsewhere")
         try git(root, ["clone", "-q", "-b", a.branch, origin.path, elsewhere.path])
         for args in [["config", "user.email", "o@example.com"], ["config", "user.name", "O"]] { try git(elsewhere, args) }

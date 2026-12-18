@@ -716,7 +716,7 @@ extension Queue {
             return set("diverged", "origin's \(u.prBranch) (\(sha7(remoteHead))) has commits the accepted \(sha7(acceptedCommit)) "
                 + "doesn't: pushed from elsewhere", "resolve")
         }
-        var reason = "\(prName) has \(sha7(remoteHead)); \(missing.joined(separator: ", ")) accepted since isn't on it: Push to PR "
+        var reason = "\(prName) has \(sha7(remoteHead)); \(missing.joined(separator: ", ")) accepted since isn't on it: Update PR "
             + "moves it to \(sha7(acceptedCommit))"
         if external {
             reason += ". origin's \(u.prBranch) is at \(sha7(remoteHead)), not \(sha7(u.publishedCommit)) where Cortland published "

@@ -4,12 +4,12 @@ import Foundation
 
 // Publishing (docs/queue.md, "Stack ready" and what follows it), as the Linux
 // cortlandd has it (tools/daemon/daemonqueue_rpc.cpp): a Stack ready or
-// Ready for PR card's Dismiss, Open diff and Open PR / Push to PR; Fix
+// Ready for PR card's Dismiss, Open diff and Open PR / Update PR; Fix
 // conflicts and Repair PR, which add a fix item; and the landed-work audit.
 // Open PR pushes only the accepted commit, only forward, leased on what
 // origin had, and creates the PR unless one is open. Cortland never merges.
 
-/// Open PR / Push to PR on a unit: under way, or a failure nobody was left
+/// Open PR / Update PR on a unit: under way, or a failure nobody was left
 /// to hear (the card says it).
 struct QueuePublishRun {
     var working = false
@@ -214,7 +214,7 @@ extension QI {
         return out
     }
 
-    /// Push to PR: the PR Open PR opened before (`url`, on its head branch
+    /// Update PR: the PR Open PR opened before (`url`, on its head branch
     /// `head`) gets the accepted `commit`, only forward, leased on what origin
     /// had. Anything else answers why and leaves origin as it was.
     static func updatePr(_ root: String, branch: String, commit: String, onto: String, url: String, head: String,
@@ -309,7 +309,7 @@ extension QI {
     }
 
     /// Open PR's background part: push the accepted commit and create (or
-    /// find) its PR; or, for a recorded PR, Push to PR.
+    /// find) its PR; or, for a recorded PR, Update PR.
     struct PublishPlan {
         var root = "", qdir = "", sid = "", branch = "", base = "", def = ""
         var owner = QueueBaseOwner()
@@ -635,7 +635,7 @@ extension QI {
 extension DaemonServer {
     // MARK: - One operation per branch
 
-    /// Waits for `branch`'s turn in `root` (one Open PR or Push to PR at a
+    /// Waits for `branch`'s turn in `root` (one Open PR or Update PR at a
     /// time on a branch), then `go` with the hold, given back when it's let go.
     func refEnter(_ root: String, branch: String, label: String, alive: @escaping () -> Bool,
                   go: @escaping (RefHold?, String) -> Void) {
@@ -914,7 +914,7 @@ extension DaemonServer {
             let rd = f.unit.rd
             f.unit.error = QI.pinnedHolds(root, branch: rd.branch, commit: rd.commit, of: rd.commitOf, accepted: rd.accepted)
             if !f.unit.error.isEmpty { return f }
-            // Where Open PR or Push to PR would put it.
+            // Where Open PR or Update PR would put it.
             let qdir = Queue.queueDir(root)
             let owner = Queue.baseOwner(rd.base, items: Queue.loadItems(qdir), stack: { QI.stackOf(qdir, $0) })
             var asked = ""
@@ -1016,7 +1016,7 @@ extension DaemonServer {
             let head = heads.heads[f.unit.prBranch] ?? ""
             if head != rd.commit {
                 if !head.isEmpty && QI.git(root, ["merge-base", "--is-ancestor", head, rd.commit]).ok {
-                    return no("\(name) doesn't have everything accepted yet. Push to PR first, and GitHub checks that")
+                    return no("\(name) doesn't have everything accepted yet. Update PR first, and GitHub checks that")
                 }
                 return no("origin's \(f.unit.prBranch) is at \(QI.shortSha(head)), not at the accepted \(QI.shortSha(rd.commit)): "
                     + "someone else pushed to it. Look at \(name) yourself")

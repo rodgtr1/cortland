@@ -269,19 +269,35 @@ final class QueueDivider: NSView {
 final class QueueDotView: NSView {
     let dot: String
     let role: String
+    /// Fades in and out while shown (work under way); still under Reduce Motion.
+    let pulses: Bool
     var onClick: (() -> Void)?
 
-    init(dot: String, role: String, size: CGFloat = 12) {
+    init(dot: String, role: String, size: CGFloat = 12, pulses: Bool = false) {
         self.dot = dot
         self.role = role
+        self.pulses = pulses
         super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
         translatesAutoresizingMaskIntoConstraints = false
         widthAnchor.constraint(equalToConstant: size).isActive = true
         heightAnchor.constraint(equalToConstant: size).isActive = true
         setAccessibilityRole(.button)
+        if pulses { wantsLayer = true }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard pulses, window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 1
+        pulse.toValue = 0.35
+        pulse.duration = 0.9
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        layer?.add(pulse, forKey: "pulse")
+    }
 
     static func color(role: String) -> NSColor {
         switch role {

@@ -109,7 +109,7 @@ public enum QueueNext {
         case "push_to_pr":
             let foreign = v["external_push"]?.boolValue ?? false
             action = foreign ? "preview_push" : "push_to_pr"
-            label = foreign ? "Preview update" : "Push to PR"
+            label = foreign ? "Preview update" : "Update PR"
             enabled = gh
             if foreign { note = "Someone else pushed to \(prLabel)'s branch: preview what's there before updating it" }
         case "refresh":
@@ -126,7 +126,7 @@ public enum QueueNext {
             action = "wait"
         case "open_new_pr":
             action = "open_new_pr"
-            note = "\(prLabel) is merged: Push to PR can't add to it, and Cortland doesn't open a second PR for the same "
+            note = "\(prLabel) is merged: Update PR can't add to it, and Cortland doesn't open a second PR for the same "
                 + "work. Open a new PR for what remains yourself."
         case "retry":
             action = "retry"
@@ -169,7 +169,7 @@ public enum QueueNext {
                 enabled = gh
             } else if ciState == "pending" {
                 headline = "CI running"
-                tone = "sub"
+                tone = "run"
             } else if ciState == "pass" {
                 let why = github == "BLOCKED" ? "GitHub blocks the merge"
                     : github == "BEHIND" ? "Behind \(into)" : github == "DRAFT" ? "Draft" : "Ready to merge"
