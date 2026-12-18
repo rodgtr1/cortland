@@ -167,6 +167,10 @@ public enum QueueNext {
                 action = "repair_pr"
                 label = "Repair PR"
                 enabled = gh
+                if github == "BEHIND" {
+                    note = "\(into) has moved since this run and may have fixed it already: try updating \(prLabel)'s branch "
+                        + "from \(into) first"
+                }
             } else if ciState == "pending" {
                 headline = "CI running"
                 tone = "run"

@@ -528,6 +528,102 @@ sys.exit(1)
         XCTAssertEqual(try originHead(a.branch), "")
     }
 
+    // MARK: - A base that merged on origin only
+
+    /// A loose item accepted on top of `parent`'s branch.
+    private func acceptedOnTop(_ repo: URL, of parent: String) throws -> (id: String, branch: String) {
+        let child = try acceptedLoose(repo, title: "Use it", file: "use.txt", text: "use\n")
+        try git(repo, ["checkout", "-q", child.branch])
+        try git(repo, ["reset", "-q", "--hard", parent])
+        try git(repo, ["checkout", "-q", "main"])
+        var it = item(repo, child.id)
+        it.acceptedCommit = try commit(repo, on: child.branch, file: "use.txt", text: "use\n", subject: "Use it")
+        it.base = parent
+        save(repo, it)
+        return (child.id, child.branch)
+    }
+
+    private func prBase(_ repo: URL, _ id: String) throws -> (onto: String?, waits: String?) {
+        let ready = try XCTUnwrap(try card(repo, id)?["ready"] as? [String: Any], "\(id)'s card")
+        return (ready["pr_base"] as? String, ready["pr_waits"] as? String)
+    }
+
+    func testABaseMergedIntoOriginsMainCountsThoughLocalMainIsBehind() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let main = try git(repo, ["rev-parse", "main"])
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let b = try acceptedOnTop(repo, of: a.branch)
+        XCTAssertNil(try prBase(repo, b.id).onto)
+        XCTAssertEqual(try prBase(repo, b.id).waits, "Waits for Greeting to have a PR: this builds on it")
+
+        // Its commits as they are.
+        try git(repo, ["push", "-q", "origin", "\(a.commit):refs/heads/main"])
+        try fetch(repo)
+        XCTAssertEqual(try prBase(repo, b.id).onto, "main")
+
+        // A copy of them, as a rebase or squash merge leaves.
+        try git(origin, ["update-ref", "refs/heads/main", main])
+        try pushToOriginMain(file: "other.txt", text: "other\n")
+        try git(repo, ["push", "-q", "origin", a.branch])
+        _ = try squashMerge(a.branch)
+        try git(repo, ["push", "-q", "origin", ":" + a.branch])
+        try git(repo, ["fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"])
+        XCTAssertEqual(try prBase(repo, b.id).onto, "main")
+        XCTAssertEqual(try git(repo, ["rev-parse", "main"]), main)
+    }
+
+    func testOpenPrFetchesOriginsMainBeforeSayingItsBaseHasNoPr() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let main = try git(repo, ["rev-parse", "main"])
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let b = try acceptedOnTop(repo, of: a.branch)
+        let preview: [String: Any] = ["action": "queue_stack_pr", "cwd": repo.path, "id": b.id, "preview": true]
+
+        // Not merged anywhere: still refused.
+        let refused = try control(preview)
+        XCTAssertEqual(refused["error"] as? String, "Waits for Greeting to have a PR: this builds on it", "\(refused)")
+
+        // Merged by someone else, its branch gone, and nothing fetched here.
+        let other = root.appendingPathComponent("merged-elsewhere")
+        try git(root, ["clone", "-q", origin.path, other.path])
+        try git(other, ["pull", "-q", "--ff-only", repo.path, a.branch])
+        try git(other, ["push", "-q", "origin", "HEAD:main"])
+        XCTAssertEqual(try git(repo, ["rev-parse", "origin/main"]), main)
+        let ok = try control(preview)
+        XCTAssertEqual(ok["ok"] as? Bool, true, "\(ok)")
+        XCTAssertEqual((ok["result"] as? [String: Any])?["base"] as? String, "main")
+        XCTAssertEqual(try git(repo, ["rev-parse", "origin/main"]), a.commit)
+        XCTAssertEqual(try git(repo, ["rev-parse", "main"]), main, "your own main stays where it was")
+    }
+
+    func testAMergedPrHasItsBaseFetchedSoWhatBuildsOnItGoesOntoMain() throws {
+        try startDaemon(prPace: "0.002")
+        let repo = try makeRepo()
+        let main = try git(repo, ["rev-parse", "main"])
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let opened = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        let b = try acceptedOnTop(repo, of: a.branch)
+        XCTAssertEqual(try prBase(repo, b.id).onto, a.branch)
+
+        // GitHub merges it between two looks: origin's main and the PR change together.
+        let squash = try squashMerge(a.branch)
+        try editPrs { prs in
+            prs[0]["state"] = "MERGED"
+            prs[0]["headRefOid"] = a.commit
+            prs[0]["frozen"] = true
+            prs[0]["mergeCommit"] = ["oid": squash]
+        }
+        try waitUntil("origin/main is fetched", timeout: 30) {
+            _ = try self.list(repo)
+            return try self.git(repo, ["rev-parse", "origin/main"]) == squash
+        }
+        try waitUntil("what builds on it goes onto main") { try self.prBase(repo, b.id).onto == "main" }
+        XCTAssertEqual(try git(repo, ["rev-parse", "main"]), main, "your own main stays where it was")
+    }
+
     // MARK: - Following the PR
 
     func testAPrIsFollowedUntilItsSquashMergeWhichReleasesAnAfterMergedItem() throws {
@@ -612,6 +708,7 @@ sys.exit(1)
         XCTAssertEqual(fix.fixOf, a.id)
         XCTAssertEqual(fix.title, "Repair CI: build")
         XCTAssertTrue(fix.body.contains("expected 2, got 3"), fix.body)
+        XCTAssertTrue(fix.body.contains("`origin/main` already fixed it"), fix.body)
         XCTAssertTrue(ghCalls().contains { $0.prefix(4) == ["run", "view", "--job", "42"] })
         let again = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": a.id])
         XCTAssertEqual((again["result"] as? [String: Any])?["id"] as? String, fid, "\(again)")

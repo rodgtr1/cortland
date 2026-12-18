@@ -186,6 +186,7 @@ enum QI {
     /// What git says about a ready card's base (Queue.prOnto): from `refs`
     /// (git's record of origin, for queue_list), or, without them, origin
     /// itself (git ls-remote, for Open PR); `error` set when origin can't be asked.
+    /// Merged into `def` here, or as git last saw it on origin: yours may be behind.
     static func baseFacts(_ root: String, branch: String, base: String, def: String, owner: QueueBaseOwner,
                           refs: QueueRefs?, error: inout String) -> QueueBaseFacts {
         var f = QueueBaseFacts()
@@ -201,13 +202,16 @@ enum QI {
             return g.ok && !g.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         if refs.map({ $0.local(base) }) ?? branchExists(root, base) {
-            f.inDefault = git(root, ["merge-base", "--is-ancestor", base, def]).ok
+            let targets = [def, "refs/remotes/origin/" + def]
+            f.inDefault = targets.contains { git(root, ["merge-base", "--is-ancestor", base, $0]).ok }
             f.merged = f.inDefault
             if !f.merged {
                 // Rebased or cherry-picked in: every commit has its copy ("-").
-                let c = git(root, ["cherry", def, base])
-                let lines = c.out.split(separator: "\n")
-                f.merged = c.ok && !lines.isEmpty && lines.allSatisfy { $0.hasPrefix("-") }
+                f.merged = targets.contains {
+                    let c = git(root, ["cherry", $0, base])
+                    let lines = c.out.split(separator: "\n")
+                    return c.ok && !lines.isEmpty && lines.allSatisfy { $0.hasPrefix("-") }
+                }
                 if f.merged { f.onBranch = git(root, ["merge-base", "--is-ancestor", base, branch]).ok }
             }
         }
@@ -617,8 +621,8 @@ enum QI {
 
     /// One round of watching a repository's open PRs: those due are asked
     /// about, or every one whose answer is older than `olderThanMs` (from 0
-    /// up), with origin's heads; a target branch that moved is fetched. A PR
-    /// that merged has the others asked about again at once.
+    /// up), with origin's heads; a target branch that moved is fetched, a merged
+    /// PR's too. A PR that merged has the others asked about again at once.
     static func prRound(_ root: String, olderThanMs: Int64, cache: IntegrationCache) -> QueuePrRound {
         var out = QueuePrRound()
         if !hasGh(cache) { return out }
@@ -664,18 +668,22 @@ enum QI {
             }
         }
 
-        var targets: [String: String] = [:]  // each open PR's base → its commit on origin
+        var targets: [String: String] = [:]  // each open or merged PR's base → its commit on origin
         var anyMerged = false
         cache.locked {
             let heads = cache.heads[root] ?? QueueRemoteHeads()
             let now = nowMs(), soonest = now + max(50, Int64(2000 * cache.prPace))
             for w in watched {
                 let p = cache.prs[prKey(root, w.url)] ?? QueueRemotePr()
-                if p.ok && p.state == "MERGED" { anyMerged = true }
+                let onto = heads.ok ? heads.heads[p.baseRefName] ?? "" : ""
+                if p.ok && p.state == "MERGED" {
+                    anyMerged = true
+                    // What builds on it looks for the merge there (baseFacts).
+                    if !onto.isEmpty { targets[p.baseRefName] = onto }
+                }
                 if p.asked && p.ok && !p.isOpen { continue }
                 let next = max(soonest, p.dueAt)
                 if out.nextMs == 0 || next < out.nextMs { out.nextMs = next }
-                let onto = heads.ok ? heads.heads[p.baseRefName] ?? "" : ""
                 if p.isOpen && !onto.isEmpty { targets[p.baseRefName] = onto }
             }
         }

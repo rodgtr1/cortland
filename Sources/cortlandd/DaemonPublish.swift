@@ -330,9 +330,17 @@ extension QI {
         if !pinned.isEmpty { return failWith(pinned) }
         // Where it goes, asking origin itself.
         var asked = ""
-        let onto = Queue.prOnto(p.base, defaultBranch: p.def, owner: p.owner,
-                                facts: baseFacts(root, branch: branch, base: p.base, def: p.def, owner: p.owner, refs: nil,
-                                                 error: &asked))
+        func aim() -> QueuePrOnto {
+            Queue.prOnto(p.base, defaultBranch: p.def, owner: p.owner,
+                         facts: baseFacts(root, branch: branch, base: p.base, def: p.def, owner: p.owner, refs: nil, error: &asked))
+        }
+        var onto = aim()
+        if onto.onto.isEmpty && asked.isEmpty, let sha = originHead(root, p.def).sha, !sha.isEmpty {
+            // Its base may have merged on origin since git last looked there.
+            var moved = false
+            _ = fetchTarget(root, branch: p.def, commit: sha, moved: &moved)
+            onto = aim()
+        }
         if onto.onto.isEmpty { return failWith(asked.isEmpty ? onto.waits : asked) }
         if !p.expectBase.isEmpty && onto.onto != p.expectBase {
             return failWith("Nothing was pushed: the PR would go onto \(onto.onto) now, not \(p.expectBase) as shown. Refresh "
@@ -983,7 +991,7 @@ extension DaemonServer {
         }
         struct Found {
             var unit = QI.FixableUnit()
-            var def = "", checks = ""
+            var def = "", checks = "", target = ""
             var failed: [JSONValue] = []
         }
         let cache = queueBG()
@@ -1023,6 +1031,7 @@ extension DaemonServer {
             }
             if pr.headRefOid != rd.commit { return no("GitHub hasn't caught up with the last push to \(name). Try again in a moment") }
             f.checks = pr.checks
+            f.target = pr.baseRefName.isEmpty ? f.def : pr.baseRefName
             if f.checks == "fail" { f.failed = QI.failedChecks(root, pr, cache: cache) }
             return f
         }) { [weak self] f in
@@ -1055,7 +1064,7 @@ extension DaemonServer {
             let first = f.failed.first?.objectValue?["name"]?.stringValue ?? ""
             var add: [String: JSONValue] = [
                 "text": .string(Queue.repairPrSpec(title: now.title, prUrl: now.prUrl, branch: now.prBranch, commit: commit,
-                                                   failed: f.failed)),
+                                                   target: f.target, failed: f.failed)),
                 "title": .string("Repair CI: \(first)"), "fix_of": .string(now.rd.commitOf), "ready": .bool(true)]
             if !self.queueRepoHasChecks(root) {
                 add["done_when"] = .string("What made \(first) fail on GitHub is fixed, or shown not to be from this work, and "

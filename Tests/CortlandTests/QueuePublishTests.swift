@@ -267,11 +267,19 @@ final class QueuePublishTests: XCTestCase {
         XCTAssertTrue(spec.contains("src/a.swift"), spec)
         XCTAssertTrue(spec.contains("main"), spec)
         let repair = Queue.repairPrSpec(title: "Parser", prUrl: "https://github.com/o/r/pull/7", branch: "queue/qa",
-                                        commit: sha("c"), failed: [.object(["name": .string("build"), "summary": .string("failed"),
+                                        commit: sha("c"), target: "release", failed: [.object(["name": .string("build"), "summary": .string("failed"),
                                                                             "log": .string("error: boom")])])
         XCTAssertTrue(repair.contains("build"), repair)
         XCTAssertTrue(repair.contains("error: boom"), repair)
         XCTAssertTrue(repair.contains("https://github.com/o/r/pull/7"), repair)
+        // Whether the PR's target already fixed it comes before any diagnosis.
+        let first = repair.range(of: "1. First see whether `origin/release` already fixed it")
+        let diagnose = repair.range(of: "2. Find the cause")
+        XCTAssertNotNil(first, repair)
+        XCTAssertNotNil(diagnose, repair)
+        if let first, let diagnose {
+            XCTAssertTrue(repair[first.lowerBound..<diagnose.lowerBound].contains("stop here"), repair)
+        }
         let long = (1...500).map { "line \($0)" }.joined(separator: "\n")
         let excerpt = Queue.failedLogExcerpt(long)
         XCTAssertTrue(excerpt.contains("line 500"))
@@ -355,6 +363,22 @@ final class QueuePublishTests: XCTestCase {
         XCTAssertEqual(n["headline"]?.stringValue, "CI running")
         XCTAssertEqual(n["tone"]?.stringValue, "run")
         XCTAssertEqual(n["action"]?.stringValue, "view_pr")
+        // CI failed: Repair PR, with a note only when the target moved since.
+        ciPr["base"] = .string("release")
+        ciPr["ci"] = .object(["state": .string("fail"), "checks": .array([
+            .object(["name": .string("build"), "state": .string("fail")])])])
+        ciPr["merge_state"] = .string("BLOCKED")
+        n = QueueNext.nextStep(view("published", "none", ["pr": .object(ciPr), "outstanding": .array([])]))
+        XCTAssertEqual(n["action"]?.stringValue, "repair_pr")
+        XCTAssertNil(n["note"])
+        ciPr["merge_state"] = .string("BEHIND")
+        let behind = view("published", "none", ["pr": .object(ciPr), "outstanding": .array([])])
+        n = QueueNext.nextStep(behind)
+        XCTAssertEqual(n["action"]?.stringValue, "repair_pr")
+        XCTAssertEqual(n["enabled"]?.boolValue, true)
+        let note = "release has moved since this run and may have fixed it already: try updating PR #7's branch from release first"
+        XCTAssertEqual(n["note"]?.stringValue, note)
+        XCTAssertTrue(QueueNext.integrationText(behind).contains(note))
         n = QueueNext.nextStep(view("merged", "none", ["pr": pr, "outstanding": .array([])]))
         XCTAssertEqual(n["headline"]?.stringValue, "Merged")
 
