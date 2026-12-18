@@ -15,8 +15,16 @@ final class QueueActionButton: NSButton {
         action = #selector(clicked)
         bezelStyle = .rounded
         controlSize = .small
-        font = NSFont.systemFont(ofSize: 11)
-        if primary { bezelColor = AppTheme.accent }
+        font = NSFont.systemFont(ofSize: 12)
+        if primary {
+            bezelColor = AppTheme.accent
+            // The accent is light in dark themes, so the default white title
+            // washes out; the window background contrasts in every theme.
+            attributedTitle = NSAttributedString(string: title, attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: AppTheme.windowBackground,
+            ])
+        }
         setAccessibilityLabel(title)
     }
 
@@ -97,7 +105,7 @@ final class QueueClickRow: NSStackView {
 }
 
 enum QueueUI {
-    static func label(_ text: String, size: CGFloat = 11, weight: NSFont.Weight = .regular,
+    static func label(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                       color: NSColor = AppTheme.primaryText, wraps: Bool = true) -> NSTextField {
         let l = wraps ? NSTextField(wrappingLabelWithString: text) : NSTextField(labelWithString: text)
         l.font = NSFont.systemFont(ofSize: size, weight: weight)
