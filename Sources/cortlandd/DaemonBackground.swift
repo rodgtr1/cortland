@@ -38,6 +38,16 @@ final class BackgroundInbox: @unchecked Sendable {
     }
 }
 
+private final class BackgroundJob<T>: @unchecked Sendable {
+    let work: () -> T
+    let done: (T) -> Void
+    var result: T?
+    init(_ work: @escaping () -> T, _ done: @escaping (T) -> Void) {
+        self.work = work
+        self.done = done
+    }
+}
+
 extension DaemonServer {
     /// Runs `work` on a thread, then `done` with its result on the loop.
     func inBackground<T>(_ work: @escaping () -> T, _ done: @escaping (T) -> Void) {
@@ -47,9 +57,12 @@ extension DaemonServer {
             _ = change(BackgroundInbox.ident, EVFILT_USER, EV_ADD | EV_CLEAR)
             inbox.registered = true
         }
+        let job = BackgroundJob(work, done)
         inbox.queue.async {
-            let result = work()
-            inbox.deliver { done(result) }
+            job.result = job.work()
+            inbox.deliver {
+                if let result = job.result { job.done(result) }
+            }
         }
     }
 

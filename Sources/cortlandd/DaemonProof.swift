@@ -44,7 +44,7 @@ extension DaemonServer {
         _ = _NSGetExecutablePath(nil, &size)
         var buffer = [CChar](repeating: 0, count: Int(size) + 1)
         if _NSGetExecutablePath(&buffer, &size) == 0 {
-            let path = String(cString: buffer)
+            let path = String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
             return (path as NSString).resolvingSymlinksInPath
         }
         return CommandLine.arguments[0]

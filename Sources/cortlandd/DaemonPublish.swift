@@ -570,14 +570,21 @@ extension QI {
         func ask(_ urls: [String]) {
             let due: [String] = cache.locked { urls.filter { !settled(cache.prs[prKey(root, $0)] ?? QueueRemotePr()) } }
             // Six at a time, and none after 25 seconds: the rest stay unknown.
-            let lock = NSLock()
-            var next = 0
+            final class AtomicIndex: @unchecked Sendable {
+                private let lock = NSLock()
+                private var value = 0
+                func take() -> Int {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    let i = value
+                    value += 1
+                    return i
+                }
+            }
+            let index = AtomicIndex()
             DispatchQueue.concurrentPerform(iterations: min(6, max(due.count, 1))) { _ in
                 while true {
-                    lock.lock()
-                    let i = next
-                    next += 1
-                    lock.unlock()
+                    let i = index.take()
                     if i >= due.count || Date().timeIntervalSince(clock) >= 25 { return }
                     integrationLookUp(root, IntegrationLookups(prUrls: [due[i]]), cache: cache)
                 }
