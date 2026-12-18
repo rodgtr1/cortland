@@ -222,10 +222,10 @@ final class QueuePanelViewController: NSViewController {
         // Main panel body.
         content.removeFromSuperview()
         let views = panelViews(wide: wide)
-        content = QueueUI.vstack(views, spacing: wide ? 18 : 10)
+        content = QueueUI.vstack(views, spacing: wide ? 18 : 14)
         content.edgeInsets = wide
             ? NSEdgeInsets(top: 18, left: 24, bottom: 24, right: 24)
-            : NSEdgeInsets(top: 8, left: 10, bottom: 12, right: 10)
+            : NSEdgeInsets(top: 12, left: 12, bottom: 16, right: 12)
         content.translatesAutoresizingMaskIntoConstraints = false
         mainDocument.addSubview(content)
         NSLayoutConstraint.activate([
@@ -279,7 +279,7 @@ final class QueuePanelViewController: NSViewController {
         if model.unsandboxed {
             let gap = QueueUI.label(Self.sandboxNotice, size: 11, color: AppTheme.warning)
             gap.identifier = NSUserInterfaceItemIdentifier("queueSandboxNotice")
-            out.append(gap)
+            out.append(makeFullWidth(QueueUI.callout(gap, tone: AppTheme.warning)))
         }
         for e in model.errors { out.append(QueueUI.label(e, size: 11, color: AppTheme.error)) }
         if model.isEmpty {
@@ -287,7 +287,8 @@ final class QueuePanelViewController: NSViewController {
             return out
         }
         if !wide {
-            out.append(runnerRow())
+            out.append(makeFullWidth(runnerRow()))
+            out.append(QueueDivider())
         }
         if !model.proposals.isEmpty {
             out.append(QueueUI.heading(model.proposals.count == 1 ? "Proposed plan" : "Proposed plans",
@@ -399,23 +400,35 @@ final class QueuePanelViewController: NSViewController {
         let on = model.runnerOn
         let busy = model.status["busy"]?.intValue ?? 0
         let max = model.status["max_running"]?.intValue ?? 0
-        var line = on ? "Runner on · \(busy) running / \(max)" : "Runner off"
+        var line = on ? "\(busy) running · up to \(max) at once" : "Runner off"
         let startable = model.counts["startable"]?.intValue ?? 0
-        if !on && startable > 0 { line = "Runner paused · \(startable) ready item\(startable == 1 ? "" : "s") wait" }
+        if !on && startable > 0 { line = "Runner paused · \(startable) ready" }
         let why = model.status["why"]?.stringValue ?? model.status["paused_why"]?.stringValue ?? ""
-        var views: [NSView] = [
-            QueueUI.hstack([
-                QueueActionButton(on ? "Stop runner" : "Start runner", primary: !on) { [weak self] in self?.toggleRunner() },
-                QueueActionButton("+ Add") { [weak self] in self?.addItem() },
-            ]),
-            QueueUI.label(line, size: 11, color: AppTheme.secondaryText),
-        ]
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let topBtns = QueueUI.hstack([
+            QueueActionButton(on ? "Pause runner" : "Start runner", primary: !on) { [weak self] in self?.toggleRunner() },
+            spacer,
+            QueueActionButton("+ Add") { [weak self] in self?.addItem() },
+        ], spacing: 6)
+
+        let planBtn = QueueActionButton("Plan work with an agent") { [weak self] in self?.planWithAgent() }
+
+        let statusDot = QueueDotView(dot: "filled", role: on ? "running" : "draft", size: 7)
+        let statusRow = QueueUI.hstack([
+            statusDot,
+            QueueUI.label(line, size: 11, color: AppTheme.secondaryText, wraps: false),
+        ], spacing: 6)
+
+        var views: [NSView] = [topBtns, planBtn, statusRow]
         if !why.isEmpty { views.append(QueueUI.label(why, size: 11, color: AppTheme.secondaryText)) }
         if model.status["has_checks"]?.boolValue == false {
             views.append(QueueUI.label("No checks set up", size: 11, color: AppTheme.mutedText))
         }
-        views.append(QueueActionButton("Plan work with an agent") { [weak self] in self?.planWithAgent() })
-        return QueueUI.vstack(views, spacing: 4)
+        let stack = QueueUI.vstack(views, spacing: 8)
+        topBtns.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return stack
     }
 
     // MARK: - Proposed plans
@@ -1121,14 +1134,18 @@ final class QueuePanelViewController: NSViewController {
         let hasDraft = stations.contains { $0["state"]?.stringValue == "draft" }
         let hasWorkers = !model.stackWorkerPanes(sid).isEmpty
 
-        let toggle = QueueActionButton("\(expanded ? "\u{25BE}" : "\u{25B8}") \(title)") { [weak self] in
+        let titleText = "\(expanded ? "\u{25BE}" : "\u{25B8}") \(title)"
+        let toggle = QueueActionButton(titleText) { [weak self] in
             guard let self else { return }
             if self.expandedTracks.contains(sid) { self.expandedTracks.remove(sid) } else { self.expandedTracks.insert(sid) }
             self.rebuild()
         }
         toggle.isBordered = false
         toggle.alignment = .left
-        toggle.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        toggle.attributedTitle = NSAttributedString(string: titleText, attributes: [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+            .foregroundColor: AppTheme.primaryText,
+        ])
         toggle.lineBreakMode = .byTruncatingTail
         toggle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
