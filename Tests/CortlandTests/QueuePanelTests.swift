@@ -520,14 +520,15 @@ final class QueuePanelTests: XCTestCase {
 
     func testOpenTabGathersTheStacksWorkers() {
         let d = FakeDaemon()
-        let a = UUID(), b = UUID()
+        let a = UUID(), b = UUID(), r = UUID()
         let (vc, spy) = panel(d, items: [
             ["id": "q1", "state": "running", "title": "One", "stack": "s1", "pane": a.uuidString],
-            ["id": "q2", "state": "review", "title": "Two", "stack": "s1", "pane": b.uuidString],
+            ["id": "q2", "state": "review", "title": "Two", "stack": "s1", "pane": b.uuidString, "reviewer_pane": r.uuidString],
         ], stacks: [["id": "s1", "title": "Parser", "items": ["q1", "q2"]]])
         button(vc.view, "Open tab")?.performClick(nil)
         XCTAssertEqual(spy.stackTabs.first?.0, "Queue · Parser")
-        XCTAssertEqual(spy.stackTabs.first?.1, [a, b])
+        XCTAssertEqual(spy.stackTabs.first?.1, [a, b, r])
+        XCTAssertTrue(vc.drawerActions(vc.model.itemsById["q2"] ?? [:]).map(\.title).contains("Go to reviewer"))
         vc.openStackTab("s9", title: "Nothing")
         XCTAssertEqual(vc.notice, "No worker of Nothing is running.")
     }

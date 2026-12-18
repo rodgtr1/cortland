@@ -1374,6 +1374,9 @@ final class QueuePanelViewController: NSViewController {
         if let pane = it["pane"]?.stringValue, let uuid = UUID(uuidString: pane) {
             out.append(("Go to pane", { [weak self] in self?.delegate?.queuePanel(goToPane: uuid) }))
         }
+        if let rpane = it["reviewer_pane"]?.stringValue, let uuid = UUID(uuidString: rpane) {
+            out.append(("Go to reviewer", { [weak self] in self?.delegate?.queuePanel(goToPane: uuid) }))
+        }
         return out
     }
 

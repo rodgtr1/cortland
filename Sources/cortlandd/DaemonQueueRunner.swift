@@ -680,6 +680,13 @@ extension DaemonServer {
         return pane
     }
 
+    func queueReviewerPane(_ it: QueueItem) -> String {
+        guard !it.reviewer.isEmpty, let t = tasks[it.task],
+              let w = t.workers.first(where: { $0.id == it.reviewer }),
+              let pane = w.paneID?.uuidString.lowercased(), let s = findSession(paneId: pane), s.exit == nil else { return "" }
+        return pane
+    }
+
     /// Stops a worker's process; its session (and what it printed) stays.
     func queueStopProcess(_ pane: String) {
         guard let s = findSession(paneId: pane), s.exit == nil, s.pid > 0 else { return }

@@ -253,9 +253,18 @@ final class QueuePanelModel {
         return itemsById.values.filter { $0["stack"]?.stringValue == stack }.compactMap { $0["id"]?.stringValue }
     }
 
-    /// The worker panes open for a stack's items, in its order.
+    /// The worker and reviewer panes open for a stack's items, in its order.
     func stackWorkerPanes(_ stack: String) -> [UUID] {
-        stackItemIds(stack).compactMap { itemsById[$0]?["pane"]?.stringValue.flatMap(UUID.init(uuidString:)) }
+        var seen: Set<UUID> = []
+        var out: [UUID] = []
+        for id in stackItemIds(stack) {
+            for key in ["pane", "reviewer_pane"] {
+                if let u = itemsById[id]?[key]?.stringValue.flatMap(UUID.init(uuidString:)), seen.insert(u).inserted {
+                    out.append(u)
+                }
+            }
+        }
+        return out
     }
 
     static func json(_ any: [String: Any]) -> Object {
