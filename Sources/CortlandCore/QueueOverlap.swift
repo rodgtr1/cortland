@@ -165,64 +165,69 @@ extension Queue {
 
         var out: [String: [String: JSONValue]] = [:]
         for a in open {
-            var with: [JSONValue] = []
-            var unknown: [String] = []
-            var compared = false
-            for b in open {
-                let x = a.item, y = b.item
-                if x.id == y.id || before[x.id, default: []].contains(y.id) || before[y.id, default: []].contains(x.id) {
-                    continue
-                }
-                compared = true
-                if !b.unknown.isEmpty { unknown.append(y.id) }
-                let hits = shared(a, b)
-                if hits.isEmpty { continue }
-                // What both have changed already first, then by name.
-                let names = hits.keys.sorted(by: qtLess)
-                let both = { (p: String) in hits[p]!.a && hits[p]!.b }
-                let order = names.filter(both) + names.filter { !both($0) }
-                var paths: [JSONValue] = []
-                var named: [String] = []
-                func word(_ changed: Bool) -> String { changed ? "changed" : "planned" }
-                for p in order {
-                    let s = hits[p]!
-                    if paths.count < overlapPaths {
-                        paths.append(.object(["path": .string(p), "this": .string(word(s.a)), "other": .string(word(s.b))]))
-                    }
-                    if named.count < overlapTextPaths { named.append(s.a && s.b ? p : p + " (planned)") }
-                }
-                var files = named.joined(separator: ", ")
-                if order.count > named.count { files += " and \(order.count - named.count) more" }
-                var o: [String: JSONValue] = [
-                    "id": .string(y.id),
-                    "title": .string(y.title),
-                    "state": .string(y.state.rawValue),
-                    "paths": .array(paths),
-                    "files": .string(files),
-                    "text": .string("\(y.id) (\(y.title), \(y.state.rawValue)) touches \(files) too"),
-                    "advice": .string(adviceFor(x, y, facts.defaultBranch)),
-                ]
-                if order.count > paths.count { o["more"] = .number(Double(order.count - paths.count)) }
-                with.append(.object(o))
-            }
-            if !compared { continue }
-            var o: [String: JSONValue] = ["with": .array(with)]
-            var says: [String] = []
-            if !a.unknown.isEmpty {
-                o["self_unknown"] = .string(a.unknown)
-                says.append("Can't tell all it touches: \(a.unknown)")
-            } else if with.isEmpty {
-                says.append("None found in what's planned and changed so far")
-            }
-            if !unknown.isEmpty {
-                o["unknown"] = .array(unknown.map { .string($0) })
-                var some = Array(unknown.prefix(5))
-                if unknown.count > some.count { some.append("\(unknown.count - some.count) more") }
-                says.append("Can't tell for \(some.joined(separator: ", ")): not all they touch is known")
-            }
-            if !says.isEmpty { o["summary"] = .string(says.joined(separator: ". ") + ".") }
-            out[a.item.id] = o
+            if let o = overlapEntry(a, open, before, facts) { out[a.item.id] = o }
         }
         return out
+    }
+
+    private static func overlapEntry(_ a: Touched, _ open: [Touched], _ before: [String: Set<String>],
+                                     _ facts: QueueOverlapFacts) -> [String: JSONValue]? {
+        var with: [JSONValue] = []
+        var unknown: [String] = []
+        var compared = false
+        for b in open {
+            let x = a.item, y = b.item
+            if x.id == y.id || before[x.id, default: []].contains(y.id) || before[y.id, default: []].contains(x.id) {
+                continue
+            }
+            compared = true
+            if !b.unknown.isEmpty { unknown.append(y.id) }
+            let hits = shared(a, b)
+            if hits.isEmpty { continue }
+            // What both have changed already first, then by name.
+            let names = hits.keys.sorted(by: qtLess)
+            let both = { (p: String) in hits[p]!.a && hits[p]!.b }
+            let order = names.filter(both) + names.filter { !both($0) }
+            var paths: [JSONValue] = []
+            var named: [String] = []
+            func word(_ changed: Bool) -> String { changed ? "changed" : "planned" }
+            for p in order {
+                let s = hits[p]!
+                if paths.count < overlapPaths {
+                    paths.append(.object(["path": .string(p), "this": .string(word(s.a)), "other": .string(word(s.b))]))
+                }
+                if named.count < overlapTextPaths { named.append(s.a && s.b ? p : p + " (planned)") }
+            }
+            var files = named.joined(separator: ", ")
+            if order.count > named.count { files += " and \(order.count - named.count) more" }
+            var o: [String: JSONValue] = [
+                "id": .string(y.id),
+                "title": .string(y.title),
+                "state": .string(y.state.rawValue),
+                "paths": .array(paths),
+                "files": .string(files),
+                "text": .string("\(y.id) (\(y.title), \(y.state.rawValue)) touches \(files) too"),
+                "advice": .string(adviceFor(x, y, facts.defaultBranch)),
+            ]
+            if order.count > paths.count { o["more"] = .number(Double(order.count - paths.count)) }
+            with.append(.object(o))
+        }
+        if !compared { return nil }
+        var o: [String: JSONValue] = ["with": .array(with)]
+        var says: [String] = []
+        if !a.unknown.isEmpty {
+            o["self_unknown"] = .string(a.unknown)
+            says.append("Can't tell all it touches: \(a.unknown)")
+        } else if with.isEmpty {
+            says.append("None found in what's planned and changed so far")
+        }
+        if !unknown.isEmpty {
+            o["unknown"] = .array(unknown.map { .string($0) })
+            var some = Array(unknown.prefix(5))
+            if unknown.count > some.count { some.append("\(unknown.count - some.count) more") }
+            says.append("Can't tell for \(some.joined(separator: ", ")): not all they touch is known")
+        }
+        if !says.isEmpty { o["summary"] = .string(says.joined(separator: ". ") + ".") }
+        return o
     }
 }
