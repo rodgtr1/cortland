@@ -803,7 +803,10 @@ final class VerifyModel {
             Verify.CheckRunner.Options(commands: run.commands, directory: root, environment: run.environment,
                                        timeoutSeconds: r.settings.timeoutSeconds,
                                        lockWaitSeconds: r.settings.lockWaitSeconds),
-            spawn: environment.spawn, later: { DispatchQueue.main.async(execute: $0) })
+            spawn: environment.spawn, later: { work in
+                nonisolated(unsafe) let run = work
+                DispatchQueue.main.async { run() }
+            })
         runner.onChange = { [weak self, weak run, weak runner] in
             guard let self, let run, let runner, self.roots[root]?.run === run else { return }
             self.roots[root]?.checks = runner.checks
@@ -922,7 +925,10 @@ final class VerifyModel {
     private func startAfterNarrow(_ r: Root) {
         let next = r.afterNarrow
         r.afterNarrow = []
-        for n in next { DispatchQueue.main.async(execute: n) }
+        for n in next {
+            nonisolated(unsafe) let run = n
+            DispatchQueue.main.async { run() }
+        }
     }
 
     @discardableResult
@@ -1112,7 +1118,10 @@ final class VerifyModel {
         let run = Verify.BaselineRun(
             directory: dir, commands: commands, through: through, timeoutSeconds: r.settings.timeoutSeconds,
             lockWaitSeconds: r.settings.lockWaitSeconds, environment: env, spawn: environment.spawn,
-            git: Self.backgroundGit(dir), later: { DispatchQueue.main.async(execute: $0) })
+            git: Self.backgroundGit(dir), later: { work in
+                nonisolated(unsafe) let task = work
+                DispatchQueue.main.async { task() }
+            })
         baselines[dir] = run
         run.start { [weak self, weak run] outcome in
             if let self, let run, self.baselines[dir] === run { self.baselines[dir] = nil }

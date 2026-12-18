@@ -2455,8 +2455,8 @@ extension MainWindowController: AutomationHost {
     func automationVerifyForwarded(_ request: [String: JSONValue], answer reply: @escaping ([String: JSONValue]) -> Void) {
         // Called back on the main thread only.
         nonisolated(unsafe) let answer = reply
-        func fail(_ why: String) { answer(["ok": .bool(false), "error": .string(why)]) }
-        func ok(_ value: some Encodable) {
+        let fail: @Sendable (String) -> Void = { why in answer(["ok": .bool(false), "error": .string(why)]) }
+        let ok: @Sendable (any Encodable) -> Void = { value in
             guard let data = try? JSONEncoder().encode(value),
                   let json = try? JSONDecoder().decode(JSONValue.self, from: data) else { return fail("couldn't encode the result") }
             answer(["ok": .bool(true), "result": json])

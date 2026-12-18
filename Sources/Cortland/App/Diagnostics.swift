@@ -84,8 +84,9 @@ final class Diagnostics {
         onChange()
         var options = self.options
         options.renderer = renderer
+        let runOptions = options
         DispatchQueue.global(qos: .userInitiated).async {
-            let checks = Doctor.run(options)
+            let checks = Doctor.run(runOptions)
             DispatchQueue.main.async { [weak self] in self?.finished(checks) }
         }
     }
