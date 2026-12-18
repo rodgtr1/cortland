@@ -309,8 +309,10 @@ final class QueueDotView: NSView {
             color.setStroke()
             path.stroke()
         case "dashed":
-            color.setStroke()
-            path.setLineDash([2, 2], count: 2, phase: 0)
+            color.withAlphaComponent(0.7).setStroke()
+            path.lineWidth = 1.0
+            path.lineCapStyle = .round
+            path.setLineDash([1.5, 2.2], count: 2, phase: 0)
             path.stroke()
         default:
             color.setStroke()
