@@ -1,9 +1,8 @@
 import XCTest
 @testable import Cortland
 
-/// First-run setup: Welcome, Connect your agents (CLI, settings folder and
-/// hooks shown separately), Start working; when it shows; and `[onboarding]
-/// done` in config.toml.
+/// First-run setup: Welcome, the Setup checklist (find, hooks, ready), Make it
+/// yours / Start working; when it shows; and `[onboarding] done` in config.toml.
 @MainActor
 final class OnboardingTests: XCTestCase {
     typealias Agent = AgentIntegrationInstaller.AgentID
@@ -43,110 +42,117 @@ final class OnboardingTests: XCTestCase {
         )
     }
 
-    // MARK: - Steps
+    // MARK: - Pages
 
-    func testThreeStepsInOrderWithTheirButtons() {
+    func testThreePagesInOrderWithTheirButtons() {
         let m = model()
-        XCTAssertEqual(OnboardingModel.Step.allCases.map(\.title), ["Welcome to Cortland", "Connect your agents", "Start working"])
         XCTAssertEqual(m.step, .welcome)
         XCTAssertEqual(m.stepLabel, "Step 1 of 3")
-        XCTAssertEqual(m.primaryTitle, "Get started")
+        XCTAssertEqual(m.primaryTitle(busy: false), "Get started")
+        XCTAssertTrue(m.showsSkipSetup)
         XCTAssertFalse(m.canGoBack)
 
-        XCTAssertFalse(m.next())
-        XCTAssertEqual(m.step, .connect)
-        XCTAssertEqual(m.primaryTitle, "Next")
-        XCTAssertTrue(m.canGoBack)
-
-        XCTAssertFalse(m.next())
-        XCTAssertEqual(m.step, .start)
-        XCTAssertEqual(m.primaryTitle, "Done")
-        XCTAssertTrue(m.isLastStep)
-        XCTAssertTrue(m.next(), "Done closes the setup")
-
+        XCTAssertTrue(m.goTo(.setup), "the checklist starts on first reaching Setup")
+        XCTAssertEqual(m.setupHeading, "Setting up Cortland")
         m.back()
-        XCTAssertEqual(m.step, .connect)
+        XCTAssertFalse(m.goTo(.setup), "Back and forward doesn't start it again")
+
+        m.goTo(.start)
+        XCTAssertEqual(m.primaryTitle(busy: false), "Done")
+        XCTAssertTrue(m.isLastStep)
+        XCTAssertFalse(m.showsSkipSetup)
     }
 
-    // MARK: - Connect
+    // MARK: - The checklist
 
-    func testConnectShowsTheThreeFactsSeparately() {
-        state[.claude] = .init(agent: .claude, executable: "/x/claude", detected: true, installed: false, missingSkills: [])
-        state[.codex] = .init(agent: .codex, executable: "/x/codex", detected: false, installed: false, missingSkills: [])
-        state[.agy] = .init(agent: .agy, executable: nil, detected: true, installed: true, missingSkills: [])
+    func testFindSpinsThenSaysWhatItFound() {
         let m = model()
-        let claude = OnboardingModel.factLines(m.facts(for: .claude)!)
-        XCTAssertEqual(claude.cli, "claude on PATH")
-        XCTAssertEqual(claude.settings, "Settings in ~/.claude")
-        XCTAssertEqual(claude.hooks, "Hooks not connected")
-        let codex = OnboardingModel.factLines(m.facts(for: .codex)!)
-        XCTAssertEqual(codex.settings, "No ~/.codex yet")
-        let agy = OnboardingModel.factLines(m.facts(for: .agy)!)
-        XCTAssertEqual(agy.cli, "No agy on PATH")
-        XCTAssertEqual(agy.settings, "Settings in ~/.gemini/antigravity-cli")
-        XCTAssertEqual(agy.hooks, "Hooks connected")
-        XCTAssertTrue(m.note(for: .codex).contains("Run codex once"))
-        XCTAssertTrue(m.note(for: .pi).hasSuffix("Skipping it is fine."))
-    }
-
-    func testOpensWithNothingSelectedAndOnlyReadyAgentsSelectable() {
-        state[.claude] = .init(agent: .claude, executable: "/x/claude", detected: true, installed: false, missingSkills: [])
-        state[.codex] = .init(agent: .codex, executable: "/x/codex", detected: true, installed: true, missingSkills: [])
-        state[.pi] = .init(agent: .pi, executable: "/x/pi", detected: false, installed: false, missingSkills: [])
-        let m = model()
-        XCTAssertEqual(m.selected, [])
-        XCTAssertTrue(m.canSelect(.claude))
-        XCTAssertFalse(m.canSelect(.codex), "already connected")
-        XCTAssertFalse(m.canSelect(.pi), "Install needs the settings folder")
-        m.setSelected(.pi, true)
-        m.setSelected(.codex, true)
-        XCTAssertEqual(m.selected, [])
-        XCTAssertEqual(m.note(for: .codex), "Already connected; nothing to do. Preferences → Agents can reinstall it.")
-    }
-
-    func testConnectInstallsOnlyTheSelectedAndRecordsIt() {
-        for agent in [Agent.claude, .codex, .pi] {
-            state[agent] = .init(agent: agent, executable: "/x/\(agent)", detected: true, installed: false, missingSkills: [])
-        }
-        let m = model()
-        m.setSelected(.claude, true)
-        XCTAssertEqual(m.connectTitle, "Connect")
-        m.setSelected(.pi, true)
-        XCTAssertEqual(m.connectTitle, "Connect 2 agents")
-
-        m.connectSelected(now: Date(timeIntervalSince1970: 1_800_000_000))
-        XCTAssertEqual(installed, [.claude, .pi])
-        XCTAssertEqual(m.selected, [])
-        XCTAssertTrue(m.facts(for: .claude)!.installed, "facts are read again")
-        XCTAssertTrue(m.note(for: .claude).hasPrefix("Connected."))
-        XCTAssertFalse(m.note(for: .codex).hasPrefix("Connected."))
-        // Preferences > Agents sees what first run did.
-        XCTAssertEqual(AgentInstallLog(defaults: defaults).record(for: .pi)?.again, false)
-        XCTAssertNil(AgentInstallLog(defaults: defaults).record(for: .codex))
-    }
-
-    func testAFailedConnectSaysWhy() {
-        state[.claude] = .init(agent: .claude, executable: "/x/claude", detected: true, installed: false, missingSkills: [])
-        let m = model(failing: [.claude])
-        m.setSelected(.claude, true)
-        m.connectSelected()
-        XCTAssertEqual(m.note(for: .claude), "Couldn't connect Claude Code: settings.json is not a JSON object.")
-        XCTAssertEqual(AgentInstallLog(defaults: defaults).record(for: .claude)?.error, "settings.json is not a JSON object.")
-    }
-
-    func testCheckAgainReadsTheFactsAgain() {
-        let m = model()
-        XCTAssertTrue(m.noAgentFound)
-        state[.codex] = .init(agent: .codex, executable: "/x/codex", detected: true, installed: false, missingSkills: [])
-        XCTAssertTrue(m.noAgentFound)
-        m.reloadAgents()
-        XCTAssertFalse(m.noAgentFound)
-        XCTAssertTrue(m.canSelect(.codex))
-    }
-
-    func testStartOffersAgentsWhoseCommandIsOnPath() {
         state[.claude] = .init(agent: .claude, executable: "/x/claude", detected: false, installed: false, missingSkills: [])
-        state[.agy] = .init(agent: .agy, executable: "/x/agy", detected: true, installed: true, missingSkills: [])
+        state[.agy] = .init(agent: .agy, executable: nil, detected: true, installed: false, missingSkills: [])
+        m.goTo(.setup)
+        XCTAssertEqual(m.mark(for: .find), .running)
+        XCTAssertEqual(m.stageTitle(.find), "Looking for coding agents\u{2026}")
+        XCTAssertEqual(m.mark(for: .hooks), .pending)
+        XCTAssertEqual(m.primaryTitle(busy: true), "Checking\u{2026}")
+
+        m.finishCheck()
+        XCTAssertEqual(m.mark(for: .find), .active)
+        XCTAssertEqual(m.stageTitle(.find), "Find your coding agents")
+        XCTAssertEqual(m.findSummary.found, "Found Claude Code, Antigravity (Gemini).")
+        XCTAssertEqual(m.findSummary.missing,
+                       "Not installed: Codex, Pi. Install one any time and add its hooks from Preferences \u{2192} Agents.")
+        m.advance()
+        XCTAssertEqual(m.mark(for: .find), .done)
+        XCTAssertEqual(m.mark(for: .hooks), .active, "the person's turn, not a spinner")
+    }
+
+    func testNoAgentsFoundMovesStraightThrough() {
+        let m = model()
+        m.goTo(.setup)
+        m.finishCheck()
+        XCTAssertEqual(m.findSummary.found, "No coding agents found. Cortland works as a plain terminal without one.")
+        m.advance()
+        XCTAssertTrue(m.hooksHandled, "nothing to install is finished")
+    }
+
+    func testHooksRowsInstallSkipAndRetry() {
+        state[.claude] = .init(agent: .claude, executable: "/x/claude", detected: true, installed: false, missingSkills: [])
+        // Never run: no settings folder, but Install is offered.
+        state[.codex] = .init(agent: .codex, executable: "/x/codex", detected: false, installed: false, missingSkills: [])
+        state[.pi] = .init(agent: .pi, executable: "/x/pi", detected: true, installed: true, missingSkills: [])
+        state[.agy] = .init(agent: .agy, executable: "/x/agy", detected: true, installed: false, missingSkills: [])
+        let m = model(failing: [.agy])
+        m.goTo(.setup)
+        m.finishCheck()
+        m.advance()
+
+        XCTAssertEqual(m.rowState(.pi), .done)
+        XCTAssertEqual(m.rowNote(.pi), "Hooks already installed.")
+        XCTAssertEqual(m.rowState(.codex), .ready)
+        XCTAssertEqual(m.rowNote(.codex), OnboardingModel.changes(.codex))
+        XCTAssertEqual(m.connectable, [.claude, .codex, .agy])
+        XCTAssertEqual(m.primaryTitle(busy: false), "Skip the rest")
+
+        m.connect([.claude, .agy], now: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(installed, [.claude])
+        XCTAssertEqual(m.rowState(.claude), .done)
+        XCTAssertEqual(m.rowNote(.claude), "Hooks installed. Sessions started from now on report to Cortland.")
+        XCTAssertEqual(m.rowState(.agy), .error)
+        XCTAssertEqual(m.rowNote(.agy), "settings.json is not a JSON object.")
+        XCTAssertEqual(m.connectable, [.codex], "Install all counts rows still at Install")
+        // Preferences > Agents sees what first run did.
+        XCTAssertEqual(AgentInstallLog(defaults: defaults).record(for: .claude)?.again, false)
+
+        m.skip(.codex)
+        XCTAssertEqual(m.rowNote(.codex), "Skipped. Install its hooks later from Preferences \u{2192} Agents.")
+        XCTAssertFalse(m.hooksHandled, "agy's failure is still open")
+        m.skip(.agy)
+        XCTAssertTrue(m.hooksHandled)
+        XCTAssertEqual(m.primaryTitle(busy: false), "Continue")
+
+        m.advance()
+        XCTAssertTrue(m.setupDone)
+        XCTAssertEqual(m.mark(for: .ready), .done)
+        XCTAssertEqual(m.setupHeading, "Cortland is set up")
+        XCTAssertEqual(m.primaryTitle(busy: false), "Next")
+        XCTAssertFalse(m.showsSkipSetup)
+    }
+
+    func testSkipTheRestSkipsWhatIsOpen() {
+        state[.claude] = .init(agent: .claude, executable: "/x/claude", detected: true, installed: false, missingSkills: [])
+        let m = model()
+        m.goTo(.setup)
+        m.finishCheck()
+        m.advance()
+        m.advance()
+        XCTAssertEqual(m.rowState(.claude), .skipped)
+        XCTAssertTrue(m.setupDone)
+        XCTAssertEqual(installed, [])
+    }
+
+    func testStartOffersAgentsOnPathOrWithSettings() {
+        state[.claude] = .init(agent: .claude, executable: "/x/claude", detected: false, installed: false, missingSkills: [])
+        state[.agy] = .init(agent: .agy, executable: nil, detected: true, installed: true, missingSkills: [])
         XCTAssertEqual(model().startableAgents, [.claude, .agy])
     }
 
@@ -212,7 +218,7 @@ final class OnboardingTests: XCTestCase {
 
     // MARK: - The window
 
-    func testWindowRendersEachStep() throws {
+    func testWindowRendersEachPage() throws {
         state[.claude] = .init(agent: .claude, executable: "/x/claude", detected: true, installed: false, missingSkills: [])
         let m = model()
         let controller = OnboardingWindowController(model: m, mainWindowController: nil)
@@ -231,20 +237,31 @@ final class OnboardingTests: XCTestCase {
         XCTAssertTrue(texts().contains("Welcome to Cortland"))
         XCTAssertTrue(texts().contains("Get started"))
         XCTAssertTrue(texts().contains("Skip setup"))
-        m.next()
+        m.goTo(.setup)
         controller.render()
-        let connect = texts()
-        XCTAssertTrue(connect.contains("Connect your agents"))
-        XCTAssertTrue(connect.contains("    claude on PATH"))
-        XCTAssertTrue(connect.contains("    Settings in ~/.claude"))
-        XCTAssertTrue(connect.contains("    Hooks not connected"))
-        XCTAssertTrue(connect.contains("Check again"))
-        m.next()
+        XCTAssertTrue(texts().contains("Looking for coding agents\u{2026}"))
+        XCTAssertTrue(texts().contains("Checking\u{2026}"))
+        m.finishCheck()
+        m.advance()
         controller.render()
+        let setup = texts()
+        XCTAssertTrue(setup.contains("Claude Code"))
+        XCTAssertTrue(setup.contains("Install"))
+        XCTAssertTrue(setup.contains(OnboardingModel.changes(.claude)))
+        XCTAssertTrue(setup.contains("Skip the rest"))
+        m.goTo(.start)
+        controller.render()
+        XCTAssertTrue(texts().contains("Make it yours"))
         XCTAssertTrue(texts().contains("Start working"))
         XCTAssertTrue(texts().contains("Done"))
         XCTAssertFalse(texts().contains("Skip setup"))
         controller.close()
         XCTAssertEqual(dismissed, false, "closing without Done isn't finishing")
+    }
+
+    func testPrimaryTextReadsOnTheAccent() {
+        XCTAssertEqual(AppTheme.readableText(on: NSColor(srgbRed: 0.54, green: 0.71, blue: 0.98, alpha: 1)), .black,
+                       "a light accent gets black text")
+        XCTAssertEqual(AppTheme.readableText(on: NSColor(srgbRed: 0.12, green: 0.4, blue: 0.96, alpha: 1)), .white)
     }
 }

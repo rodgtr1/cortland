@@ -130,7 +130,7 @@ nonisolated enum AgentConnection {
         let cmd = command(f.agent), dir = configDirectory(f.agent)
         var parts = [
             f.onPath ? "\(cmd) on PATH" : "No \(cmd) on PATH",
-            f.detected ? "\(dir) found" : "No \(dir)",
+            f.detected ? "\(dir) found" : f.onPath ? "\(dir) not created yet (made on first run)" : "No \(dir)",
             f.installed ? "Hooks installed" : "No hooks"
         ]
         if f.installed { parts.append(f.skillsInstalled ? "Skills installed" : "Skills missing") }
@@ -153,7 +153,7 @@ nonisolated enum AgentConnection {
                 + "Install it, run \(cmd) once, then check again."
         case .neverLaunched:
             return "\(name) is installed (\(f.executable ?? cmd)) but hasn't run here yet, so \(dir) doesn't exist. "
-                + "Run \(cmd) once in a terminal (signing in can wait), then check again."
+                + "Install creates its settings file with Cortland's hooks in it."
         case .ready:
             return "Found \(cmd) and its settings in \(dir). Installing adds Cortland's hooks there."
         case .connected:

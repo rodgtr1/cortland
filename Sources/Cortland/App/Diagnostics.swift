@@ -10,10 +10,13 @@ import SwiftTerm
 /// The renderer, which the command line can't see, is read from the window's
 /// terminal views and mapped to a fixed name, so the report stays an allowlist.
 ///
-/// `copy` puts `report` on the pasteboard, exactly the text the preview shows.
+/// `copy` puts `report` on the pasteboard: `cortland doctor`'s plain text,
+/// the same checks the table on About shows.
 /// Nothing is uploaded, installed or written anywhere else.
 final class Diagnostics {
     private(set) var report = ""
+    /// The last run's checks, for the table on About; `report` is their text.
+    private(set) var checks: [Doctor.Check] = []
     private(set) var running = false
     private(set) var failures = 0
     private(set) var warnings = 0
@@ -89,6 +92,7 @@ final class Diagnostics {
 
     /// Fills in a finished run. Internal for tests.
     func finished(_ checks: [Doctor.Check]) {
+        self.checks = checks
         report = Doctor.format(checks)
         failures = checks.filter { $0.status == .fail }.count
         warnings = checks.filter { $0.status == .warn }.count

@@ -73,7 +73,15 @@ final class DaemonReattachTests: XCTestCase {
         }
     }
 
-    func launch(laidOut: Bool = true, config: Config = Config()) -> Window {
+    /// These tests reopen saved panes, so restore_session is on unless a test
+    /// passes its own config (the shipped default is off).
+    static var restoringConfig: Config {
+        var config = Config()
+        config.behavior.restoreSession = true
+        return config
+    }
+
+    func launch(laidOut: Bool = true, config: Config = DaemonReattachTests.restoringConfig) -> Window {
         let window = Window(file: sessionFile, config: config)
         windows.append(window)
         if laidOut { window.layOut() }

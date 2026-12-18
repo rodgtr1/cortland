@@ -1830,8 +1830,7 @@ extension MainWindowController: SidebarContainerDelegate {
             self?.onboardingWindowController = nil
         }
         onboardingWindowController = controller
-        controller.window?.center()
-        controller.showWindow(nil)
+        controller.present()
     }
 
     func showPreferences() {

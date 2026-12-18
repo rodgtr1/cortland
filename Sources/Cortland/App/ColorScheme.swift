@@ -21,6 +21,9 @@ enum AppTheme {
 
     // UI elements
     static var accent: NSColor { p.blue }
+    /// Text on a filled accent: black or white, whichever contrasts more
+    /// (WCAG relative luminance). Never white on a light accent.
+    static var accentForeground: NSColor { readableText(on: accent) }
     static var success: NSColor { p.green }
     static var warning: NSColor { p.yellow }
     static var error: NSColor { p.red }
@@ -35,4 +38,13 @@ enum AppTheme {
     // Borders and dividers
     static var border: NSColor { p.surface2 }
     static var divider: NSColor { p.surface1 }
+
+    /// Black or white, whichever has the higher WCAG contrast ratio on `background`.
+    static func readableText(on background: NSColor) -> NSColor {
+        guard let c = background.usingColorSpace(.sRGB) else { return .black }
+        func linear(_ v: CGFloat) -> CGFloat { v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        let l = 0.2126 * linear(c.redComponent) + 0.7152 * linear(c.greenComponent) + 0.0722 * linear(c.blueComponent)
+        // Contrast with white is 1.05 / (l + 0.05); with black, (l + 0.05) / 0.05.
+        return 1.05 / (l + 0.05) >= (l + 0.05) / 0.05 ? .white : .black
+    }
 }

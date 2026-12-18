@@ -64,7 +64,8 @@ class PreferencesWindowController: NSWindowController {
     private var aboutVersionLabel: NSTextField!
     private var aboutInstallLabel: NSTextField!
     private var aboutRendererLabel: NSTextField!
-    private var aboutReportView: NSTextView!
+    /// The report as a table, one row per check (Linux's About).
+    private var aboutReportRows: NSStackView!
     private var aboutCopyButton: NSButton!
     private var aboutRefreshButton: NSButton!
     private var aboutSummaryLabel: NSTextField!
@@ -323,7 +324,7 @@ class PreferencesWindowController: NSWindowController {
         blurCheckbox.font = NSFont.systemFont(ofSize: 13)
 
         restoreSessionCheckbox = NSButton(
-            checkboxWithTitle: "Reopen previous tabs on launch (off starts with one tab at ~/)",
+            checkboxWithTitle: "Reopen all previous tabs on launch, idle shells too (sessions kept running come back either way)",
             target: self,
             action: #selector(restoreSessionChanged(_:))
         )
@@ -856,24 +857,31 @@ class PreferencesWindowController: NSWindowController {
             fontSize: 11, maxLines: 2, preferredWidth: 480
         )
         let reportHelp = Self.wrappingLabel(
-            "A read-only report of what Cortland can see: versions, what's installed, and whether cortlandd answers. It leaves out paths, user names, keys, settings and pane text, so it's safe to paste into a bug report. Nothing is sent anywhere; Copy diagnostics puts exactly this text on the clipboard.",
+            "A read-only report of what Cortland can see: versions, what's installed, and whether cortlandd answers. It leaves out paths, user names, keys, settings and pane text, so it's safe to paste into a bug report. Nothing is sent anywhere; Copy diagnostics puts the same report, as Cortland doctor's plain text, on the clipboard.",
             fontSize: 11, maxLines: 5, preferredWidth: 480
         )
 
-        let reportScroll = NSTextView.scrollableTextView()
-        reportScroll.hasHorizontalScroller = true
-        reportScroll.borderType = .bezelBorder
-        aboutReportView = reportScroll.documentView as? NSTextView
-        aboutReportView.isEditable = false
-        aboutReportView.isSelectable = true
-        aboutReportView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        // Columns stay lined up; long lines scroll sideways.
-        aboutReportView.isHorizontallyResizable = true
-        aboutReportView.textContainer?.widthTracksTextView = false
-        aboutReportView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
-                                                              height: CGFloat.greatestFiniteMagnitude)
-        aboutReportView.setAccessibilityLabel("Diagnostics report")
-        reportScroll.heightAnchor.constraint(equalToConstant: 230).isActive = true
+        // As tall as it needs; the page scrolls, not the table.
+        let reportBox = NSView()
+        reportBox.wantsLayer = true
+        reportBox.layer?.borderWidth = 1
+        reportBox.layer?.borderColor = AppTheme.buttonBackground.cgColor
+        reportBox.layer?.cornerRadius = 6
+        reportBox.setAccessibilityElement(true)
+        reportBox.setAccessibilityRole(.group)
+        reportBox.setAccessibilityLabel("Diagnostics report")
+        aboutReportRows = NSStackView()
+        aboutReportRows.orientation = .vertical
+        aboutReportRows.alignment = .leading
+        aboutReportRows.spacing = 7
+        aboutReportRows.translatesAutoresizingMaskIntoConstraints = false
+        reportBox.addSubview(aboutReportRows)
+        NSLayoutConstraint.activate([
+            aboutReportRows.topAnchor.constraint(equalTo: reportBox.topAnchor, constant: 12),
+            aboutReportRows.bottomAnchor.constraint(equalTo: reportBox.bottomAnchor, constant: -12),
+            aboutReportRows.leadingAnchor.constraint(equalTo: reportBox.leadingAnchor, constant: 14),
+            aboutReportRows.trailingAnchor.constraint(equalTo: reportBox.trailingAnchor, constant: -14)
+        ])
 
         aboutCopyButton = NSButton(title: "Copy diagnostics", target: self, action: #selector(copyDiagnosticsClicked(_:)))
         aboutCopyButton.bezelStyle = .rounded
@@ -887,14 +895,14 @@ class PreferencesWindowController: NSWindowController {
         buttonRow.spacing = 8
         aboutCopiedLabel = Self.wrappingLabel("", fontSize: 11, maxLines: 2, preferredWidth: 480)
 
-        form.fieldLabel("Build", gapAbove: 24)
+        form.fieldLabel("Build", gapAbove: 30)
         form.fullWidth(aboutVersionLabel, gapAbove: 8)
         form.fullWidth(aboutInstallLabel, gapAbove: 4)
         form.fullWidth(aboutRendererLabel, gapAbove: 4)
         form.fullWidth(cliHelp, gapAbove: 6)
         form.fieldLabel("Diagnostics", gapAbove: 24)
         form.fullWidth(reportHelp, gapAbove: 6)
-        form.fullWidth(reportScroll, gapAbove: 8)
+        form.fullWidth(reportBox, gapAbove: 8)
         form.leadingControl(buttonRow, gapAbove: 8)
         form.fullWidth(aboutCopiedLabel, gapAbove: 4)
         form.finish()
@@ -913,12 +921,79 @@ class PreferencesWindowController: NSWindowController {
 
     private func updateAboutTab() {
         aboutRendererLabel.stringValue = diagnostics.rendererLine
-        aboutReportView.string = diagnostics.running && diagnostics.report.isEmpty ? "Checking…" : diagnostics.report
+        fillReportTable()
         // Not while a run may replace the text shown.
         aboutCopyButton.isEnabled = !diagnostics.report.isEmpty && !diagnostics.running
         aboutRefreshButton.isEnabled = !diagnostics.running
         aboutRefreshButton.title = diagnostics.running ? "Checking…" : "Check again"
         aboutSummaryLabel.stringValue = diagnostics.running || diagnostics.report.isEmpty ? "" : diagnostics.summary
+    }
+
+    /// One row per check: a status pill, the check, its detail, and the
+    /// remedy under it in the status's color.
+    private func fillReportTable() {
+        aboutReportRows.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let width = Self.paneSize.width - 40 - 28
+        guard !diagnostics.checks.isEmpty else {
+            let waiting = Self.wrappingLabel(diagnostics.running ? "Checking…" : "", fontSize: 12, maxLines: 1)
+            waiting.textColor = AppTheme.secondaryText
+            aboutReportRows.addArrangedSubview(waiting)
+            return
+        }
+        let pillWidth: CGFloat = 72, nameWidth: CGFloat = 140, gap: CGFloat = 10
+        let detailWidth = width - pillWidth - nameWidth - 2 * gap
+        for check in diagnostics.checks {
+            let tone: NSColor = switch check.status {
+            case .ok: AppTheme.success
+            case .warn: AppTheme.warning
+            case .fail: AppTheme.error
+            case .unavailable, .unknown, .optional: AppTheme.mutedText
+            }
+            let pillText = NSTextField(labelWithString: check.status == .fail ? "failed" : check.status.rawValue)
+            pillText.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            pillText.textColor = tone
+            pillText.alignment = .center
+            pillText.translatesAutoresizingMaskIntoConstraints = false
+            let pill = NSView()
+            pill.wantsLayer = true
+            pill.layer?.backgroundColor = tone.withAlphaComponent(0.16).cgColor
+            pill.layer?.cornerRadius = 4
+            pill.addSubview(pillText)
+            NSLayoutConstraint.activate([
+                pill.widthAnchor.constraint(equalToConstant: pillWidth),
+                pillText.topAnchor.constraint(equalTo: pill.topAnchor, constant: 2),
+                pillText.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -2),
+                pillText.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 4),
+                pillText.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -4)
+            ])
+
+            let name = Self.wrappingLabel(check.label, fontSize: 12, maxLines: 0, preferredWidth: nameWidth)
+            name.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            name.textColor = AppTheme.primaryText
+            name.widthAnchor.constraint(equalToConstant: nameWidth).isActive = true
+
+            let detail = Self.wrappingLabel(check.detail, fontSize: 12, maxLines: 0, preferredWidth: detailWidth)
+            detail.textColor = AppTheme.primaryText
+            detail.isSelectable = true
+            var lines: [NSView] = [detail]
+            if !check.remedy.isEmpty {
+                let remedy = Self.wrappingLabel("→ " + check.remedy, fontSize: 12, maxLines: 0, preferredWidth: detailWidth)
+                remedy.textColor = tone
+                remedy.isSelectable = true
+                lines.append(remedy)
+            }
+            let detailColumn = NSStackView(views: lines)
+            detailColumn.orientation = .vertical
+            detailColumn.alignment = .leading
+            detailColumn.spacing = 2
+            detailColumn.widthAnchor.constraint(equalToConstant: detailWidth).isActive = true
+
+            let row = NSStackView(views: [pill, name, detailColumn])
+            row.orientation = .horizontal
+            row.alignment = .top
+            row.spacing = gap
+            aboutReportRows.addArrangedSubview(row)
+        }
     }
 
     @objc private func copyDiagnosticsClicked(_ sender: NSButton) {
@@ -1472,7 +1547,9 @@ class PreferencesWindowController: NSWindowController {
 
             let button = agentInstallButtons[agent]
             button?.title = f.installed ? "Reinstall" : "Install"
-            button?.isEnabled = f.detected
+            // Install creates the settings file for an agent that hasn't run yet;
+            // Reinstall stays offered while the hooks are in.
+            button?.isEnabled = f.detected || f.onPath || f.installed
             agentRemoveButtons[agent]?.isHidden = !AgentIntegrationRemoval.plan(agent).removable
         }
     }

@@ -73,7 +73,8 @@ final class AgentConnectionTests: XCTestCase {
         XCTAssertEqual(f.executable, bin.appendingPathComponent("codex").path)
         XCTAssertFalse(f.detected)
         XCTAssertEqual(f.state, .neverLaunched)
-        XCTAssertTrue(AgentConnection.guidance(f).contains("Run codex once in a terminal (signing in can wait)"))
+        XCTAssertTrue(AgentConnection.guidance(f).hasSuffix("Install creates its settings file with Cortland's hooks in it."))
+        XCTAssertEqual(AgentConnection.factsLine(f), "codex on PATH  ·  ~/.codex not created yet (made on first run)  ·  No hooks")
     }
 
     func testANonExecutableOrDirectoryIsNotOnPath() throws {

@@ -186,8 +186,10 @@ clipboard_write = true
 mouse_autohide = true
 # audible_bell: true | false — play a sound on the terminal bell.
 audible_bell = false
-# restore_session: true | false — restore tabs and working dirs on launch.
-restore_session = true
+# restore_session: true | false. Reopens every tab, split, and directory from
+#   last time, including idle shells. Off by default: sessions kept running
+#   when you quit (agents, servers) come back on their own either way.
+restore_session = false
 # confirm_close: true | false — ask before Cmd+W / Shift+Cmd+W closes a tab or pane,
 # and before quitting with idle agents or commands running.
 confirm_close = true
@@ -559,7 +561,7 @@ public struct BehaviorConfig: Codable {
         self.clipboardWrite = true
         self.mouseAutohide = true
         self.audibleBell = false
-        self.restoreSession = true
+        self.restoreSession = false
         self.confirmClose = true
     }
 
