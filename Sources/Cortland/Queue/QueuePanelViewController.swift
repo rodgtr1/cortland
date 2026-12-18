@@ -60,6 +60,8 @@ final class QueuePanelViewController: NSViewController {
     private var drawerWidthConstraint: NSLayoutConstraint?
 
     private(set) var pastOpen = false
+    /// Stack IDs expanded in the narrow sidebar (collapsed by default).
+    private var expandedTracks: Set<String> = []
     /// The item the drawer shows, and whether it's read only (a past run).
     private(set) var drawerId: String?
     private(set) var drawerReadOnly = false
@@ -271,8 +273,6 @@ final class QueuePanelViewController: NSViewController {
 
         if wide {
             out.append(makeFullWidth(wideHeaderBar()))
-        } else if !model.repoName.isEmpty {
-            out.append(QueueUI.label("QUEUE · \(model.repoName)", size: 10, weight: .semibold, color: AppTheme.secondaryText, wraps: false))
         }
 
         // The Mac has no sandbox yet: said wherever the queue is.
@@ -322,6 +322,9 @@ final class QueuePanelViewController: NSViewController {
                     out.append(stationRow(f, depth: f["depth"]?.intValue ?? 1))
                 }
             }
+        }
+        if wide && (!tracks.isEmpty || !loose.isEmpty) {
+            out.append(makeFullWidth(trackLegend()))
         }
         let past = (model.view["past"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !past.isEmpty {
@@ -1034,16 +1037,24 @@ final class QueuePanelViewController: NSViewController {
             QueueUI.label(subParts.joined(separator: " · "), size: 11.5, color: AppTheme.secondaryText, wraps: true),
             progress,
         ]
+        let stations = (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue)
+        let hasDraft = stations.contains { $0["state"]?.stringValue == "draft" }
+        var leftButtons: [NSView] = []
+        if hasDraft {
+            leftButtons.append(QueueActionButton("Mark track ready") { [weak self] in self?.act("queue_ready", sid) })
+        }
         if !model.stackWorkerPanes(sid).isEmpty {
             let openTab = QueueActionButton("Open tab") { [weak self] in self?.openStackTab(sid, title: title) }
             openTab.toolTip = "This stack's workers together in one tab, \u{201C}Queue · \(title)\u{201D}"
-            leftItems.append(openTab)
+            leftButtons.append(openTab)
+        }
+        if !leftButtons.isEmpty {
+            leftItems.append(QueueUI.buttons(leftButtons))
         }
         let leftCol = QueueUI.vstack(leftItems, spacing: 6)
         leftCol.translatesAutoresizingMaskIntoConstraints = false
         progress.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
 
-        let stations = (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue)
         let stationViews: [NSView] = stations.enumerated().map { idx, s in
             let sid2 = s["id"]?.stringValue ?? ""
             let fixTuples = (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue).map { f in
@@ -1095,7 +1106,9 @@ final class QueuePanelViewController: NSViewController {
         return row
     }
 
-    /// Compact narrow-sidebar track view.
+    /// Compact narrow-sidebar track view: collapsed by default (▸ title,
+    /// connected mini-dots, done/total, and Mark ready / Open tab) so the
+    /// sidebar stays scannable, expanding phase rows on click.
     private func trackView(_ t: Object) -> NSView {
         let sid = t["stack"]?.stringValue ?? ""
         let title = t["title"]?.stringValue ?? sid
@@ -1103,37 +1116,84 @@ final class QueuePanelViewController: NSViewController {
         var count = "\(done)/\(total)"
         let fixes = t["fixes_total"]?.intValue ?? 0
         if fixes > 0 { count += " · \(t["fixes_done"]?.intValue ?? 0)/\(fixes) fixes" }
-        let header = QueueUI.hstack([
-            QueueUI.label(title, weight: .semibold, wraps: false),
-            QueueUI.label(count, size: 11, color: AppTheme.secondaryText, wraps: false),
-        ])
-        let progress = QueueProgressBar(progress: t["progress"]?.doubleValue ?? 0)
-        progress.widthAnchor.constraint(equalToConstant: 120).isActive = true
-        var dots: [NSView] = []
+        let expanded = expandedTracks.contains(sid)
+        let stations = (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue)
+        let hasDraft = stations.contains { $0["state"]?.stringValue == "draft" }
+        let hasWorkers = !model.stackWorkerPanes(sid).isEmpty
+
+        let toggle = QueueActionButton("\(expanded ? "\u{25BE}" : "\u{25B8}") \(title)") { [weak self] in
+            guard let self else { return }
+            if self.expandedTracks.contains(sid) { self.expandedTracks.remove(sid) } else { self.expandedTracks.insert(sid) }
+            self.rebuild()
+        }
+        toggle.isBordered = false
+        toggle.alignment = .left
+        toggle.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        toggle.lineBreakMode = .byTruncatingTail
+        toggle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        var dotItems: [NSView] = []
         var rows: [NSView] = []
-        for s in (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue) {
+        for (idx, s) in stations.enumerated() {
             let sid2 = s["id"]?.stringValue ?? ""
-            let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "")
+            let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: 9)
             dot.toolTip = "\(s["label"]?.stringValue ?? "") · \(s["status"]?.stringValue ?? "")"
             dot.setAccessibilityLabel(dot.toolTip)
             dot.onClick = { [weak self] in self?.openDrawer(sid2) }
-            dots.append(dot)
-            rows.append(stationRow(s, depth: 0))
-            for f in (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) {
-                let fdot = QueueDotView(dot: f["dot"]?.stringValue ?? "ring", role: f["role"]?.stringValue ?? "", size: 8)
-                let fid = f["id"]?.stringValue ?? ""
-                fdot.toolTip = "\(f["label"]?.stringValue ?? "") · \(f["status"]?.stringValue ?? "")"
-                fdot.onClick = { [weak self] in self?.openDrawer(fid) }
-                dots.append(fdot)
-                rows.append(stationRow(f, depth: f["depth"]?.intValue ?? 1))
+            dotItems.append(dot)
+            if idx < stations.count - 1 {
+                let seg = NSView()
+                seg.wantsLayer = true
+                seg.layer?.backgroundColor = (s["role"]?.stringValue == "done" ? AppTheme.success.withAlphaComponent(0.65) : AppTheme.border).cgColor
+                seg.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    seg.widthAnchor.constraint(equalToConstant: 8),
+                    seg.heightAnchor.constraint(equalToConstant: 1.5),
+                ])
+                dotItems.append(seg)
+            }
+            if expanded {
+                rows.append(stationRow(s, depth: 0))
+                for f in (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) {
+                    rows.append(stationRow(f, depth: f["depth"]?.intValue ?? 1))
+                }
             }
         }
-        let openTab = QueueActionButton("Open tab") { [weak self] in self?.openStackTab(sid, title: title) }
-        openTab.toolTip = "This stack's workers together in one tab, \u{201C}Queue · \(title)\u{201D}"
-        openTab.isEnabled = !model.stackWorkerPanes(sid).isEmpty
-        let dotRow = QueueUI.hstack(dots, spacing: 5)
+        let dotRow = QueueUI.hstack(dotItems, spacing: 2)
         dotRow.identifier = NSUserInterfaceItemIdentifier("queueTrackDots-\(sid)")
-        return QueueUI.vstack([header, QueueUI.hstack([progress, openTab]), dotRow] + rows, spacing: 4)
+
+        var summaryRight: [NSView] = [QueueUI.label(count, size: 11, color: AppTheme.secondaryText, wraps: false)]
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        summaryRight.append(spacer)
+        if hasDraft {
+            summaryRight.append(QueueActionButton("Mark ready") { [weak self] in self?.act("queue_ready", sid) })
+        }
+        if hasWorkers {
+            let openTab = QueueActionButton("Open tab") { [weak self] in self?.openStackTab(sid, title: title) }
+            openTab.toolTip = "This stack's workers together in one tab, \u{201C}Queue · \(title)\u{201D}"
+            summaryRight.append(openTab)
+        }
+        let metaRow = QueueUI.hstack([dotRow] + summaryRight, spacing: 6)
+        return QueueUI.vstack([toggle, metaRow] + rows, spacing: 4)
+    }
+
+    private func trackLegend() -> NSView {
+        let items: [(String, String, String)] = [
+            ("filled", "done", "done"),
+            ("halo", "review", "review"),
+            ("halo", "blocked", "blocked"),
+            ("filled", "running", "running"),
+            ("ring", "waiting", "ready / waiting"),
+            ("dashed", "draft", "draft"),
+        ]
+        let chips: [NSView] = items.map { dot, role, name in
+            QueueUI.hstack([
+                QueueDotView(dot: dot, role: role, size: 9),
+                QueueUI.label(name, size: 11, color: AppTheme.secondaryText, wraps: false),
+            ], spacing: 5)
+        }
+        return QueueFlowView(views: chips, hSpacing: 14, vSpacing: 6)
     }
 
     private func stationRow(_ s: Object, depth: Int) -> NSView {
