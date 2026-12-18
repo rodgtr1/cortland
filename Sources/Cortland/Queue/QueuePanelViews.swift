@@ -13,23 +13,7 @@ final class QueueActionButton: NSButton {
         self.onClick = onClick
         target = self
         action = #selector(clicked)
-        bezelStyle = .rounded
-        controlSize = .small
-        font = NSFont.systemFont(ofSize: 12, weight: primary ? .medium : .regular)
-        if primary {
-            bezelColor = AppTheme.accent
-            // The accent is light in dark themes, so the default white title
-            // washes out; the window background contrasts in every theme.
-            attributedTitle = NSAttributedString(string: title, attributes: [
-                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: AppTheme.windowBackground,
-            ])
-        } else if danger {
-            attributedTitle = NSAttributedString(string: title, attributes: [
-                .font: NSFont.systemFont(ofSize: 12, weight: .regular),
-                .foregroundColor: AppTheme.error,
-            ])
-        }
+        AppTheme.styleButton(self, primary: primary, danger: danger)
         setAccessibilityLabel(title)
     }
 

@@ -492,15 +492,9 @@ final class ChecksView: NSView {
 
     private func button(_ title: String, action: Selector, primary: Bool = false, tip: String) -> NSButton {
         let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .rounded
-        b.controlSize = .small
-        b.font = NSFont.systemFont(ofSize: fontSize)
+        AppTheme.styleButton(b, primary: primary, fontSize: fontSize)
         b.toolTip = tip
-        b.refusesFirstResponder = true
-        if primary {
-            b.keyEquivalent = ""
-            b.bezelColor = AppTheme.accent
-        }
+        if primary { b.keyEquivalent = "" }
         b.setContentCompressionResistancePriority(.required, for: .horizontal)
         return b
     }

@@ -1404,12 +1404,10 @@ private final class ApprovalCardView: NSView {
         }
 
         let rejectButton = NSButton(title: "Reject", target: self, action: #selector(rejectClicked))
-        rejectButton.bezelStyle = .rounded
-        rejectButton.controlSize = .small
+        AppTheme.styleButton(rejectButton)
 
         let approveButton = NSButton(title: "Approve", target: self, action: #selector(approveClicked))
-        approveButton.bezelStyle = .rounded
-        approveButton.controlSize = .small
+        AppTheme.styleButton(approveButton, primary: true)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)

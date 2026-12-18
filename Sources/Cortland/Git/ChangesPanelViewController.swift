@@ -1154,10 +1154,7 @@ final class ChangesPanelViewController: NSViewController {
 
     private func makeSmallButton(title: String, action: Selector) -> NSButton {
         let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .rounded
-        b.controlSize = .small
-        b.font = NSFont.systemFont(ofSize: 11)
-        b.refusesFirstResponder = true
+        AppTheme.styleButton(b, fontSize: 12)
         b.translatesAutoresizingMaskIntoConstraints = false
         return b
     }

@@ -47,4 +47,35 @@ enum AppTheme {
         // Contrast with white is 1.05 / (l + 0.05); with black, (l + 0.05) / 0.05.
         return 1.05 / (l + 0.05) >= (l + 0.05) / 0.05 ? .white : .black
     }
+
+    /// Uniform Mac-native `.rounded` `NSButton` styling across Queue, Checks,
+    /// Changes, and Agents panels.
+    @MainActor
+    static func styleButton(
+        _ button: NSButton,
+        primary: Bool = false,
+        danger: Bool = false,
+        fontSize: CGFloat = 12
+    ) {
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.refusesFirstResponder = true
+        let weight: NSFont.Weight = primary ? .medium : .regular
+        button.font = NSFont.systemFont(ofSize: fontSize, weight: weight)
+        if primary {
+            button.bezelColor = accent
+            button.attributedTitle = NSAttributedString(string: button.title, attributes: [
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .medium),
+                .foregroundColor: accentForeground,
+            ])
+        } else if danger {
+            button.bezelColor = nil
+            button.attributedTitle = NSAttributedString(string: button.title, attributes: [
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
+                .foregroundColor: error,
+            ])
+        } else {
+            button.bezelColor = nil
+        }
+    }
 }
