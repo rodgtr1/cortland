@@ -1375,7 +1375,11 @@ final class QueuePanelViewController: NSViewController {
         let stations = rows.compactMap(\.objectValue).flatMap { [$0] + ($0["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) }
         let station = stations.first { $0["id"]?.stringValue == id }
         field("Status", station?["status"]?.stringValue ?? it["state"]?.stringValue ?? "")
-        field("Worker", it["worker"]?.stringValue ?? "")
+        let workerText = it["worker"]?.stringValue ?? ""
+        field("Worker", workerText.isEmpty ? model.defaultWorker : workerText)
+        let reviewerText = it["review_by"]?.stringValue ?? it["reviewer"]?.stringValue ?? ""
+        field("Reviewer", reviewerText)
+        field("Review", it["review"]?.stringValue ?? "")
         field("Branch", it["branch"]?.stringValue ?? "")
         field("Base", it["base"]?.stringValue ?? "")
         field("After", (it["after"]?.arrayValue ?? []).compactMap(\.stringValue).joined(separator: ", "))
