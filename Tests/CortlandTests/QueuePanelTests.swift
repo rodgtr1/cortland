@@ -555,7 +555,7 @@ final class QueuePanelTests: XCTestCase {
             XCTAssertTrue(shown.contains { $0 == s || $0.hasPrefix(s) }, "\(s) in \(shown)")
         }
         let actions = vc.drawerActions(vc.drawerItem ?? [:]).map(\.title)
-        XCTAssertEqual(actions, ["Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop", "Set lead\u{2026}",
+        XCTAssertEqual(actions, ["Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop",
                                  "Open spec", "Open diff", "Go to pane"])
         vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Open diff" }?.run()
         XCTAssertEqual(spy.diffs.first?.0, wt)
@@ -566,9 +566,9 @@ final class QueuePanelTests: XCTestCase {
         vc.setLead("q1")
         XCTAssertEqual(d.asked.last as NSDictionary?,
                        ["action": "queue_set_lead", "id": "q1", "pane": "none", "cwd": "/r/repo"] as NSDictionary)
-        XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("draft")]).map(\.title), ["Ready", "Drop", "Set lead\u{2026}"])
+        XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("draft")]).map(\.title), ["Ready", "Drop"])
         XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("ready"), "unready": .bool(true)]).map(\.title),
-                       ["Unready", "Drop", "Set lead\u{2026}"])
+                       ["Unready", "Drop"])
         XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("stale")]).map(\.title), ["Retry", "Drop"])
         vc.closeDrawer()
         XCTAssertNil(vc.drawerId)

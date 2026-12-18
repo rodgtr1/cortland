@@ -1287,9 +1287,6 @@ final class QueuePanelViewController: NSViewController {
         default:
             break
         }
-        if ["running", "blocked", "review", "ready", "draft", "checking"].contains(it["state"]?.stringValue ?? "") {
-            out.append(("Set lead\u{2026}", { [weak self] in self?.setLead(id) }))
-        }
         if let file = it["file"]?.stringValue, !file.isEmpty {
             out.append(("Open spec", { [weak self] in self?.delegate?.queuePanel(openFile: file) }))
         }
@@ -1327,8 +1324,20 @@ final class QueuePanelViewController: NSViewController {
         field("Finished", it["finished"]?.stringValue ?? "")
         field("PR", it["pr_url"]?.stringValue ?? "")
         let actions = drawerActions(it)
-        if !actions.isEmpty {
-            views.append(makeFullWidth(QueueUI.buttons(actions.map { QueueActionButton($0.title, onClick: $0.run) })))
+        let state = it["state"]?.stringValue ?? ""
+        let canChangeLead = !drawerReadOnly && !state.isEmpty && state != "done" && state != "dropped"
+        if !actions.isEmpty || canChangeLead {
+            var btns: [NSView] = actions.map { QueueActionButton($0.title, onClick: $0.run) }
+            if canChangeLead {
+                let more = QueueActionButton("\u{22EF}") {}
+                more.toolTip = "More actions (Change lead\u{2026})"
+                more.onClick = { [weak self, weak more] in
+                    guard let self, let more else { return }
+                    self.showDrawerMoreMenu(for: it, id: id, anchor: more)
+                }
+                btns.append(more)
+            }
+            views.append(makeFullWidth(QueueUI.buttons(btns)))
         }
         if let q = it["question"]?.stringValue, !q.isEmpty {
             views.append(QueueUI.heading("Question"))
@@ -1416,11 +1425,90 @@ final class QueuePanelViewController: NSViewController {
         }
     }
 
+    /// Shows the drawer's `⋯` overflow menu with a native submenu/picker for
+    /// "Change lead…" populated from `queue_lead_panes`, matching Linux.
+    private func showDrawerMoreMenu(for it: Object, id: String, anchor: NSView) {
+        let currentLead = it["lead"]?.stringValue ?? ""
+        let isStack = !(it["stack"]?.stringValue ?? "").isEmpty
+        model.request(["action": "queue_lead_panes", "id": id]) { [weak self, weak anchor] ok, res, error in
+            guard let self, let anchor, anchor.window != nil else { return }
+            guard ok else { return self.say(error, true) }
+            let panes = (res["panes"]?.arrayValue ?? []).compactMap(\.objectValue)
+            let menu = NSMenu(title: "More")
+            let leadMenu = NSMenu(title: "Change lead")
+            let hint = NSMenuItem(
+                title: isStack
+                    ? "Lead of its stack: questions go to it first"
+                    : "Lead: worker's questions go to it first",
+                action: nil,
+                keyEquivalent: ""
+            )
+            hint.isEnabled = false
+            leadMenu.addItem(hint)
+            leadMenu.addItem(.separator())
+
+            if panes.isEmpty {
+                let empty = NSMenuItem(title: "No other agent's pane is open", action: nil, keyEquivalent: "")
+                empty.isEnabled = false
+                leadMenu.addItem(empty)
+            } else {
+                for p in panes {
+                    let paneId = p["pane"]?.stringValue ?? ""
+                    let label = p["label"]?.stringValue ?? paneId
+                    let tab = p["tab"]?.stringValue ?? ""
+                    let title = tab.isEmpty ? label : "\(label) · \(tab)"
+                    let item = NSMenuItem(title: title, action: #selector(self.leadMenuItemPicked(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = [id, paneId, label]
+                    if currentLead == paneId {
+                        item.state = .on
+                        item.isEnabled = false
+                    }
+                    leadMenu.addItem(item)
+                }
+            }
+            leadMenu.addItem(.separator())
+            let noneItem = NSMenuItem(title: "None · its questions come to you", action: #selector(self.leadMenuItemPicked(_:)), keyEquivalent: "")
+            noneItem.target = self
+            noneItem.representedObject = [id, "none", "None"]
+            if currentLead.isEmpty || currentLead == "none" {
+                noneItem.state = .on
+                noneItem.isEnabled = false
+            }
+            leadMenu.addItem(noneItem)
+
+            let changeLead = NSMenuItem(title: "Change lead", action: nil, keyEquivalent: "")
+            changeLead.submenu = leadMenu
+            menu.addItem(changeLead)
+
+            let pt = NSPoint(x: 0, y: anchor.bounds.height + 2)
+            menu.popUp(positioning: nil, at: pt, in: anchor)
+        }
+    }
+
+    @objc private func leadMenuItemPicked(_ sender: NSMenuItem) {
+        guard let parts = sender.representedObject as? [String], parts.count == 3 else { return }
+        assignLead(parts[0], pane: parts[1], label: parts[2])
+    }
+
+    func assignLead(_ id: String, pane: String, label: String = "") {
+        model.request(["action": "queue_set_lead", "id": id, "pane": pane]) { [weak self] ok, res, error in
+            guard let self else { return }
+            guard ok else { return self.say(error, true) }
+            let target = res["stack"]?.stringValue ?? id
+            let asked = (res["asked"]?.arrayValue ?? []).count
+            if pane == "none" {
+                self.say("\(target) has no lead now: its questions come to you.", false)
+            } else {
+                let who = label.isEmpty ? pane : label
+                self.say(asked > 0 ? "\(who) now leads \(target), and has its waiting question." : "\(who) now leads \(target).", false)
+            }
+        }
+    }
+
     func setLead(_ id: String) {
         guard let lead = askText("Set lead of \(id)", "A pane id or name (none for no lead).", ""), !lead.isEmpty else { return }
-        model.request(["action": "queue_set_lead", "id": id, "pane": lead]) { [weak self] ok, _, error in
-            if !ok { self?.say(error, true) }
-        }
+        assignLead(id, pane: lead)
     }
 
     func publish(_ r: [String: Any]) {
