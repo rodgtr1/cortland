@@ -949,7 +949,7 @@ extension DaemonServer {
             self.queueWorkerToReview(root, id, reason: reason)
         }
         guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return lookedAt(false) }
-        runGitAsync(arguments: ["status", "--porcelain"], currentDirectory: path) { res in
+        runGitAsync(arguments: ["status", "--porcelain", "--ignore-submodules=dirty"], currentDirectory: path) { res in
             lookedAt(res.succeeded && !res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }

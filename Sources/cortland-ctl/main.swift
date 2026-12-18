@@ -223,6 +223,27 @@ struct CortlandCtl {
                         let text = views.map { QueueNext.integrationText($0, gh: gh) }.joined(separator: "\n")
                         FileHandle.standardOutput.write(Data(text.utf8))
                     }
+                case "overlap":
+                    let res = jsonValues(result)
+                    let items = res["item"].map { [$0] } ?? res["items"]?.arrayValue ?? []
+                    var out: [JSONValue] = []
+                    var text = ""
+                    func s(_ o: [String: JSONValue], _ k: String) -> String { o[k]?.stringValue ?? "" }
+                    for v in items {
+                        guard let it = v.objectValue, var one = it["overlap"]?.objectValue, !one.isEmpty else { continue }
+                        let o = one
+                        one["id"] = it["id"] ?? .string("")
+                        out.append(.object(one))
+                        text += "\(s(it, "id")) (\(s(it, "title")), \(s(it, "state")))\n"
+                        for w in o["with"]?.arrayValue ?? [] {
+                            let w = w.objectValue ?? [:]
+                            text += "  \(s(w, "text"))\n    \(s(w, "advice"))\n"
+                        }
+                        if o["summary"] != nil { text += "  \(s(o, "summary"))\n" }
+                    }
+                    if args.contains("--json") { printJSONValue(.array(out)) }
+                    else if out.isEmpty { print("No other open item to compare with.") }
+                    else { FileHandle.standardOutput.write(Data(text.utf8)) }
                 case "audit":
                     let res = jsonValues(result)
                     if args.contains("--json") { printJSON(result) }
@@ -838,6 +859,18 @@ struct CortlandCtl {
                     throw CLIError("queue list supports only --state S, --stack s…, --refresh and --json")
                 }
                 index += 1
+            }
+        case "overlap":
+            // What else in the queue touches the same files (docs/queue.md,
+            // "Overlapping work"): every open item's, or one's.
+            request["action"] = "queue_list"
+            for a in args.dropFirst() {
+                if a == "--json" { continue }
+                if a.hasPrefix("--") || request["id"] != nil {
+                    throw CLIError("queue overlap supports only [item id] and --json")
+                }
+                request["action"] = "queue_show"
+                request["id"] = a
             }
         case "show":
             request["action"] = "queue_show"
@@ -1473,6 +1506,9 @@ struct CortlandCtl {
                               both are now, in a checkout of their own; only a pass makes it ready to merge, and
                               only until either moves. Moves no branch, pushes and merges nothing. --wait: until
                               they end; exit 1 unless it's ready. Conflicts: queue integration names the files
+          queue overlap [id] [--json]
+                              which open items plan or make changes to the same files with no order
+                              between them, and what to do about it. Advice: it never holds an item back
           queue why <id> [--json]                          why its checks came to what they did (wait and run
                                                            time, each failure's class, the attempt) and what to
                                                            do next: what the queue panel says

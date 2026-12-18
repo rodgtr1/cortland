@@ -108,6 +108,42 @@ final class TabController: NSObject {
             createNewTab()
         }
         reopenLostSessions(saved: session?.tabs ?? [])
+        noticeUnreplacedDaemon()
+    }
+
+    /// When the running cortlandd is an older build this one couldn't take
+    /// over from, the window says so: its sessions, and every newer command,
+    /// stay on that build until they end.
+    private func noticeUnreplacedDaemon() {
+        guard let launcher = DaemonPty.launcher else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let found = launcher.unreplacedDaemon(), let notice = Self.unreplacedDaemonNoticeText(found) else { return }
+            if case .failed(let why) = found { Log.error("cortlandd takeover failed: \(why)", category: "app") }
+            if case .legacy = found { Log.error("an older cortlandd (protocol v1) is running", category: "app") }
+            DispatchQueue.main.async {
+                guard let window = self?.host?.tabContentView.window else { return }
+                let alert = NSAlert()
+                alert.messageText = "Cortland Isn't Fully Updated Yet"
+                alert.informativeText = notice
+                alert.addButton(withTitle: "OK")
+                alert.beginSheetModal(for: window)
+            }
+        }
+    }
+
+    /// The notice for a running cortlandd this build couldn't replace, nil
+    /// when it was replaced or there was none.
+    nonisolated static func unreplacedDaemonNoticeText(_ found: DaemonLauncher.Upgrade) -> String? {
+        switch found {
+        case .legacy:
+            return "An older cortlandd from a previous install is still running. Quit Cortland and choose "
+                + "Quit and End Sessions to switch (that ends its sessions)."
+        case .failed:
+            return "Your sessions run on an older cortlandd that couldn't hand them over, so newer features "
+                + "won't work. End All Sessions, or Quit and End Sessions, finishes the update (that ends them)."
+        case .notRunning, .current, .upgraded:
+            return nil
+        }
     }
 
     @discardableResult

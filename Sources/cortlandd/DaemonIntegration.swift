@@ -513,6 +513,72 @@ enum QI {
         return out
     }
 
+    /// Each open item's overlap with the rest of the queue (Queue.overlaps),
+    /// from what git says each started one changed: its branch since its
+    /// base, and what's uncommitted in its worktree. `views`: the integration
+    /// views, for where each accepted commit is (their items[].in).
+    static func overlapViews(_ root: String, items: [QueueItem], def: String, refs: QueueRefs,
+                             views: [[String: JSONValue]]) -> [String: [String: JSONValue]] {
+        var whereIs: [String: String] = [:]
+        for v in views {
+            for i in v["items"]?.arrayValue ?? [] {
+                guard let o = i.objectValue else { continue }
+                whereIs[o["id"]?.stringValue ?? ""] = o["in"]?.stringValue ?? ""
+            }
+        }
+        func commitOf(_ branch: String) -> String { refs.commits["refs/heads/" + branch] ?? "" }
+        var f = QueueOverlapFacts()
+        f.defaultBranch = def
+        for it in items {
+            let done = it.state == .done
+            if !done && !Queue.started(it.state) { continue }
+            if done {
+                let at = whereIs[it.id] ?? ""
+                let onPr = at == "on_pr" || at == "published"
+                // Its branch deleted and on no open PR: you're done with it.
+                // Only when git could list the branches at all.
+                let gone = !refs.names.isEmpty && !refs.local(it.branch) && !onPr
+                if at == "merged" || gone || (!it.branch.isEmpty && merged(root, it.branch, def)) {
+                    f.settled.insert(it.id)
+                    continue
+                }
+            }
+            var c = QueueItemChanges()
+            let head = done && !it.acceptedCommit.isEmpty ? it.acceptedCommit : commitOf(it.branch)
+            // Its own changes, as its review shows them: since it left its base
+            // branch, wherever that is now; the commit it started from once
+            // that branch is gone.
+            var base = commitOf(it.base.isEmpty ? def : it.base)
+            if base.isEmpty { base = it.baseCommit }
+            if head.isEmpty || base.isEmpty {
+                c.error = it.branch.isEmpty ? "it has no branch yet" : "no commit of its branch or base"
+            } else {
+                let g = git(root, ["diff", "--name-only", "--no-renames", "-z", base + "..." + head])
+                if g.ok {
+                    c.files = g.out.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
+                    c.read = true
+                } else {
+                    c.error = "git couldn't compare its branch with its base"
+                }
+            }
+            var isDir: ObjCBool = false
+            if !done, !it.worktree.isEmpty, FileManager.default.fileExists(atPath: it.worktree, isDirectory: &isDir),
+               isDir.boolValue {
+                let st = git(it.worktree, ["status", "--porcelain=v1", "-z", "--untracked-files=all",
+                                           "--ignore-submodules=dirty", "--no-renames"])
+                if st.ok {
+                    for (_, p) in Queue.porcelainEntries(st.out) where !c.files.contains(p) { c.files.append(p) }
+                } else if c.read {
+                    c.read = false
+                    let e = st.err.trimmingCharacters(in: .whitespacesAndNewlines)
+                    c.error = (e.isEmpty ? "git status failed" : e).components(separatedBy: "\n").first ?? ""
+                }
+            }
+            f.changes[it.id] = c
+        }
+        return Queue.overlaps(items, facts: f)
+    }
+
     // MARK: - Open PRs
 
     struct Watched {

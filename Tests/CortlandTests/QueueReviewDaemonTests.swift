@@ -419,6 +419,141 @@ while True:
         XCTAssertTrue(refused.err.contains("worktree has uncommitted changes (dirty.txt)"), refused.err)
     }
 
+    /// A worker's worktree holds a nested repository, committed as a gitlink,
+    /// whose own config names an fsmonitor and a clean filter, and a file in
+    /// it git has to look at again. The look at a report for uncommitted
+    /// changes (git status, in the daemon) runs neither: it never goes into
+    /// the nested repository, whose config a sandboxed worker could have written.
+    /// No checks run: their worktree fingerprint (git add -A) still enters a
+    /// nested repository, and a sandboxed run skips it on Linux.
+    func testQueueStatusRunsNothingFromANestedRepo() throws {
+        try startDaemon(verify: "[]", queue: "review = \"off\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        try ".cortland/\n".write(to: repo.appendingPathComponent(".git/info/exclude"), atomically: true, encoding: .utf8)
+        let fsmonitorMark = root.appendingPathComponent("ran-fsmonitor").path
+        let cleanMark = root.appendingPathComponent("ran-clean").path
+        let fsmonitor = root.appendingPathComponent("fsmonitor.sh").path
+        let clean = root.appendingPathComponent("clean.sh").path
+        try "#!/bin/sh\ntouch '\(fsmonitorMark)'\n".write(toFile: fsmonitor, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\ntouch '\(cleanMark)'\ncat\n".write(toFile: clean, atomically: true, encoding: .utf8)
+        chmod(fsmonitor, 0o755)
+        chmod(clean, 0o755)
+        let (id, pane) = try startItem(repo)
+        let wt = URL(fileURLWithPath: item(repo, id).worktree)
+        let nested = wt.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let who = ["-c", "user.email=t@example.com", "-c", "user.name=T"]
+        try git(nested, ["init", "-q"])
+        try "one\n".write(to: nested.appendingPathComponent("f.txt"), atomically: true, encoding: .utf8)
+        try "* filter=evil\n".write(to: nested.appendingPathComponent(".gitattributes"), atomically: true, encoding: .utf8)
+        try git(nested, ["add", "-A"])
+        try git(nested, who + ["commit", "-q", "-m", "nested"])
+        try git(wt, ["add", "nested"])
+        try git(wt, who + ["commit", "-q", "-m", "a nested repository"])
+        // Armed only now, so the git above ran neither.
+        try git(nested, ["config", "core.fsmonitor", fsmonitor])
+        try git(nested, ["config", "filter.evil.clean", clean])
+        // Same size, a new time: git has to read it again, through the filter.
+        try FileManager.default.setAttributes([.modificationDate: Date() + 3600],
+                                              ofItemAtPath: nested.appendingPathComponent("f.txt").path)
+
+        try command(pane, ["do": "report"])
+        try waitForState(repo, id, .review)
+        let it = item(repo, id)
+        XCTAssertEqual(it.commitRounds, 0)
+        XCTAssertTrue(it.uncommitted.isEmpty, "\(it.uncommitted)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fsmonitorMark), "the nested fsmonitor ran")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cleanMark), "the nested clean filter ran")
+
+        // The worktree was armed: a plain git status there runs both.
+        try git(wt, ["status", "--porcelain"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fsmonitorMark))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cleanMark))
+    }
+
+    /// cortland-ctl queue overlap (docs/queue.md, "Overlapping work"), with
+    /// the items of the Linux app's queueOverlapWarnsAndNeverHolds: two
+    /// planning one file, one after one of them, one with no plan. Its text
+    /// is Linux's, line for line; queue_show has what queue_list has; and an
+    /// item in review counts what its branch changed.
+    func testQueueOverlapSaysWhatElseTouchesTheSameFiles() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let qdir = Queue.queueDir(repo.path)
+        try FileManager.default.createDirectory(atPath: qdir, withIntermediateDirectories: true)
+        try ".cortland/\n".write(to: repo.appendingPathComponent(".git/info/exclude"), atomically: true, encoding: .utf8)
+        func put(_ id: String, _ state: QueueState, _ paths: [String], after: [String] = [], branch: String = "") throws {
+            var it = QueueItem(id: id)
+            it.title = "item " + id
+            it.state = state
+            it.paths = paths
+            it.after = after
+            it.branch = branch
+            if case .failure(let e) = Queue.saveItem(qdir, it) { throw DaemonTestError("\(e)") }
+        }
+        try put("qovaa", .ready, ["lib/shared.txt"])
+        try put("qovbb", .ready, ["lib"])
+        try put("qovcc", .ready, ["lib/shared.txt"], after: ["qovbb"])  // the same file, in an order you set
+        try put("qovdd", .draft, [])  // no plan
+
+        func advice(_ other: String) -> String {
+            "    Both can run. To run this after \(other) instead, add after: [\(other)] to it; otherwise merge one, "
+                + "then update the other onto main before merging it.\n"
+        }
+        let b = "qovbb (item qovbb, ready)\n"
+            + "  qovaa (item qovaa, ready) touches lib/shared.txt (planned) too\n" + advice("qovaa")
+            + "  Can't tell for qovdd: not all they touch is known.\n"
+        let all = "qovaa (item qovaa, ready)\n"
+            + "  qovbb (item qovbb, ready) touches lib/shared.txt (planned) too\n" + advice("qovbb")
+            + "  qovcc (item qovcc, ready) touches lib/shared.txt (planned) too\n" + advice("qovcc")
+            + "  Can't tell for qovdd: not all they touch is known.\n"
+            + b
+            + "qovcc (item qovcc, ready)\n"
+            + "  qovaa (item qovaa, ready) touches lib/shared.txt (planned) too\n" + advice("qovaa")
+            + "  Can't tell for qovdd: not all they touch is known.\n"
+            + "qovdd (item qovdd, draft)\n"
+            + "  Can't tell all it touches: no planned paths.\n"
+        var r = try ctl(["queue", "overlap"], in: repo)
+        XCTAssertEqual(r.code, 0, r.err)
+        XCTAssertEqual(r.out, all)
+        r = try ctl(["queue", "overlap", "qovbb"], in: repo)
+        XCTAssertEqual(r.code, 0, r.err)
+        XCTAssertEqual(r.out, b)
+        let json = try ctl(["queue", "overlap", "qovbb", "--json"], in: repo)
+        let rows = try JSONSerialization.jsonObject(with: Data(json.out.utf8)) as? [[String: Any]] ?? []
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows.first?["id"] as? String, "qovbb")
+        XCTAssertEqual(rows.first?["unknown"] as? [String], ["qovdd"])
+        let bad = try ctl(["queue", "overlap", "qovbb", "--all"], in: repo)
+        XCTAssertNotEqual(bad.code, 0)
+        XCTAssertTrue(bad.err.contains("queue overlap supports only [item id] and --json"), bad.err)
+
+        // queue_show says the same as queue_list.
+        let list = try JSONSerialization.jsonObject(with: Data(try ctl(["queue", "list"], in: repo).out.utf8)) as? [[String: Any]] ?? []
+        let shown = try ctlJSON(["queue", "show", "qovbb"], in: repo)
+        let fromList = list.first { $0["id"] as? String == "qovbb" }?["overlap"] as? [String: Any]
+        XCTAssertNotNil(fromList)
+        XCTAssertEqual(NSDictionary(dictionary: fromList ?? [:]), NSDictionary(dictionary: shown["overlap"] as? [String: Any] ?? [:]))
+
+        // In review: what its branch changed since main, whatever it planned.
+        try git(repo, ["checkout", "-q", "-b", "queue/qovee"])
+        try FileManager.default.createDirectory(at: repo.appendingPathComponent("lib"), withIntermediateDirectories: true)
+        try "e\n".write(to: repo.appendingPathComponent("lib/shared.txt"), atomically: true, encoding: .utf8)
+        try git(repo, ["add", "-A", "lib"])
+        try git(repo, ["commit", "-q", "-m", "e"])
+        try git(repo, ["checkout", "-q", "main"])
+        try put("qovee", .review, ["docs"], branch: "queue/qovee")
+        let one = try JSONSerialization.jsonObject(with: Data(try ctl(["queue", "overlap", "qovaa", "--json"], in: repo).out.utf8))
+            as? [[String: Any]] ?? []
+        let withE = (one.first?["with"] as? [[String: Any]] ?? []).first { $0["id"] as? String == "qovee" }
+        XCTAssertEqual(withE?["text"] as? String, "qovee (item qovee, review) touches lib/shared.txt (planned) too")
+        XCTAssertEqual(withE?["paths"] as? [[String: String]], [["path": "lib/shared.txt", "this": "planned", "other": "changed"]])
+        XCTAssertEqual(withE?["advice"] as? String,
+                       "Both can run. To run this after qovee instead, add after: [qovee] to it; otherwise merge one, "
+                           + "then update the other onto main before merging it.")
+    }
+
     func testUpdateOntoTheBaseThenRecheckClearsAFailureTheBaseHadToo() throws {
         try startDaemon(verify: "[\"\(checkScript!)\"]", queue: "review = \"off\"\n")
         try attachWindow(headlessChecks: true)

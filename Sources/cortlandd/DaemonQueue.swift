@@ -632,13 +632,24 @@ extension DaemonServer {
             let cache = queueBG()
             let merging = queueCandidateRuns(root)
             let next = IntegrationLookups()
-            inBackground({ () -> [String: JSONValue]? in
-                guard !unit.isEmpty else { return nil }
-                return QI.integrationViews(root, items: items, def: QI.defaultBranch(root), refs: nil, cache: cache, only: unit,
-                                           refresh: refresh, next: next).first
-            }) { [weak self] view in
+            inBackground({ () -> (view: [String: JSONValue]?, overlap: [String: JSONValue]?) in
+                let def = QI.defaultBranch(root)
+                let view = unit.isEmpty ? nil : QI.integrationViews(root, items: items, def: def, refs: nil, cache: cache,
+                                                                     only: unit, refresh: refresh, next: next).first
+                // What else touches its files, as queue_list has it: after its
+                // own view, so a refresh counts. The others' views are only
+                // read for what's merged; nothing is looked up for them.
+                let refs = QI.loadRefs(root)
+                let views = items.contains { $0.state == .done }
+                    ? QI.integrationViews(root, items: items, def: def, refs: refs, cache: cache, only: "", refresh: false,
+                                          next: nil)
+                    : []
+                return (view, QI.overlapViews(root, items: items, def: def, refs: refs, views: views)[id])
+            }) { [weak self] got in
                 guard let self else { return }
                 var o = o
+                let view = got.view
+                if let ov = got.overlap, !ov.isEmpty { o["overlap"] = .object(ov) }
                 if let view {
                     self.queueAfterViews(root, views: [view], refresh: refresh, merging: merging, next: next)
                     o["integration"] = .object(self.withPublish(root, view))
@@ -761,6 +772,18 @@ extension DaemonServer {
                 var res = res
                 res["stacks"] = .array(stacks)
                 if !views.isEmpty { res["integration"] = .array(views.map { .object($0) }) }
+                // Each item's overlap with the rest of the queue, also when the
+                // list is narrowed (every unit's view is then read for it).
+                let overlap = QI.overlapViews(root, items: items, def: def, refs: refs, views: wantStack.isEmpty ? views
+                    : QI.integrationViews(root, items: items, def: def, refs: refs, cache: cache, only: "", refresh: false,
+                                          next: nil))
+                if !overlap.isEmpty {
+                    res["items"] = .array((res["items"]?.arrayValue ?? []).map { v in
+                        guard var o = v.objectValue, let ov = overlap[o["id"]?.stringValue ?? ""] else { return v }
+                        o["overlap"] = .object(ov)
+                        return .object(o)
+                    })
+                }
                 return res
             }) { [weak self] res in
                 guard let self else { return }
@@ -1039,7 +1062,7 @@ extension DaemonServer {
             guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
                 return finish("already gone")
             }
-            self.runGitAsync(arguments: ["status", "--porcelain"], currentDirectory: path) { [weak self] status in
+            self.runGitAsync(arguments: ["status", "--porcelain", "--ignore-submodules=dirty"], currentDirectory: path) { [weak self] status in
                 guard let self else { return }
                 if !status.succeeded || !status.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return finish(Queue.uncommittedNote)

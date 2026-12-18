@@ -37,7 +37,8 @@ extension DaemonServer {
                     if sym != "refs/heads/" + branch || wtHead != snap.head {
                         snap.files["(HEAD)"] = (sym.isEmpty ? "detached" : sym) + " " + wtHead
                     }
-                    self.runGitAsync(arguments: ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                    self.runGitAsync(arguments: ["status", "--porcelain=v1", "-z", "--untracked-files=all",
+                                                 "--ignore-submodules=dirty"],
                                      currentDirectory: worktree) { st in
                         if st.succeeded {
                             for (xy, path) in Queue.porcelainEntries(st.stdout) {

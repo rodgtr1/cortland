@@ -60,7 +60,7 @@ extension DaemonServer {
         guard !path.isEmpty, FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
             return looked(false, [], "its worktree \(path.isEmpty ? "isn't known" : path + " is gone")")
         }
-        runGitAsync(arguments: ["status", "--porcelain=v1", "-z", "--untracked-files=all"], currentDirectory: path) { res in
+        runGitAsync(arguments: ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"], currentDirectory: path) { res in
             guard res.succeeded else {
                 let e = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 return looked(false, [], e.isEmpty ? "git status failed" : e)
@@ -732,7 +732,7 @@ extension DaemonServer {
                 }
             }
         }
-        git(wt, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]) { [weak self] st in
+        git(wt, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"]) { [weak self] st in
             guard let self else { return }
             guard st.succeeded else {
                 return finish("couldn't look at \(iid)'s worktree: \(st.stderr.trimmingCharacters(in: .whitespacesAndNewlines))",
@@ -797,7 +797,7 @@ extension DaemonServer {
                 self.queueGitFacts(root) { upstream($0.defaultBranch) }
             }
             guard wt else { return afterDirty() }
-            self.runGitAsync(arguments: ["status", "--porcelain=v1", "-z", "--untracked-files=all"], currentDirectory: it.worktree) { st in
+            self.runGitAsync(arguments: ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"], currentDirectory: it.worktree) { st in
                 if st.succeeded { f["dirty"] = .array(Queue.porcelainEntries(st.stdout).map { .string($0.path) }) }
                 afterDirty()
             }

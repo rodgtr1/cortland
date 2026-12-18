@@ -1,3 +1,4 @@
+@testable import Cortland
 import CortlandCore
 import CortlandDaemonProtocol
 import Darwin
@@ -456,6 +457,7 @@ final class DaemonTakeoverTests: XCTestCase {
         XCTAssertEqual(old.terminationStatus, 0)
         XCTAssertEqual(runningBuild(), "new")
         XCTAssertEqual(launcher.upgradeIfStale(), .current, "checked once per process")
+        XCTAssertNil(launcher.unreplacedDaemon(), "replaced: nothing to tell the person")
 
         let connection = try launcher.connect()
         XCTAssertNil(connection.startedPid)
@@ -488,6 +490,36 @@ final class DaemonTakeoverTests: XCTestCase {
         guard case .failed = launcher.upgradeIfStale() else { return XCTFail("expected the takeover to fail") }
         XCTAssertLessThan(Date().timeIntervalSince(start), 5, "it doesn't wait out the timeout")
         XCTAssertEqual(runningBuild(), "ancient", "the old daemon is left serving")
+        // Told, not silently attached to: the launch asks, and says why.
+        guard case .failed(let why)? = launcher.unreplacedDaemon() else { return XCTFail("the failed takeover is kept") }
+        XCTAssertTrue(why.contains("ancient"), why)
+        let notice = try XCTUnwrap(TabController.unreplacedDaemonNoticeText(.failed(why)))
+        XCTAssertTrue(notice.contains("older cortlandd") && notice.contains("End All Sessions"), notice)
+    }
+
+    func testTheLauncherKeepsALegacyDaemonForTheNotice() throws {
+        let directory = (socketPath as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        chmod(directory, 0o700)
+        // A protocol v1 daemon: it refuses this build's hello and can't hand over.
+        let listener = try TestListener(socketPath) { fd in
+            let client = DaemonTestClient(fd: fd)
+            if case .hello? = try? client.next() {
+                try? client.send(.helloAck(HelloAck(serverVersion: 1, ok: false, text: "protocol mismatch")))
+            }
+            client.close()
+        }
+        defer { listener.stop() }
+        let launcher = DaemonLauncher(socketPath: socketPath, binaryPath: Self.binary.path,
+                                      environment: environment(build: "new"), buildId: "new")
+        // Asked before any connect: it makes the check itself.
+        XCTAssertEqual(launcher.unreplacedDaemon(), .legacy)
+        XCTAssertEqual(launcher.upgradeIfStale(), .current, "checked once per process")
+        XCTAssertEqual(launcher.unreplacedDaemon(), .legacy)
+        let notice = try XCTUnwrap(TabController.unreplacedDaemonNoticeText(.legacy))
+        XCTAssertTrue(notice.hasPrefix("An older cortlandd from a previous install is still running."), notice)
+        XCTAssertNil(TabController.unreplacedDaemonNoticeText(.upgraded(from: "old")))
+        XCTAssertNil(TabController.unreplacedDaemonNoticeText(.notRunning))
     }
 
     func testTheLauncherLeavesTheSameBuildAlone() throws {

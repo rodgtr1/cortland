@@ -392,7 +392,8 @@ extension DaemonServer {
         let root = proofRoot(s)
         guard !root.isEmpty else { return }
         _ = runProcessAsync(executable: "/usr/bin/git",
-                            arguments: ["-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                            arguments: ["-c", "core.fsmonitor=false", "-C", root, "status", "--porcelain=v1", "-z",
+                                        "--untracked-files=all", "--ignore-submodules=dirty"],
                             timeoutMs: 10_000, environment: Self.gitEnvironment()) { [weak self] result in
             guard let self, result.terminationStatus == 0,
                   let ref = self.taskOfWorker(paneId: pane), var task = self.tasks[ref.id] else { return }

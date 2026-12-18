@@ -144,6 +144,9 @@ public struct DaemonLauncher: Sendable {
     nonisolated(unsafe) private static var lastFailure: (launcher: DaemonLauncher, error: any Error, at: DispatchTime)?
     /// Under `startLock`: sockets whose daemon's build this process has checked.
     nonisolated(unsafe) private static var checkedBuilds: Set<String> = []
+    /// Under `startLock`: by socket, the running daemon that check couldn't
+    /// replace (`.legacy` or `.failed`).
+    nonisolated(unsafe) private static var unreplaced: [String: Upgrade] = [:]
 
     public func connect(timeout: TimeInterval = 3) throws -> Connection {
         if buildId != nil { _ = upgradeIfStale() }
@@ -171,26 +174,46 @@ public struct DaemonLauncher: Sendable {
         guard let buildId, !buildId.isEmpty else { return .current }
         return Self.startLock.withLock {
             guard Self.checkedBuilds.insert(socketPath).inserted else { return .current }
-            guard let running = runningBuild() else { return .notRunning }
-            guard running.ok, running.version >= 2 else { return .legacy }
-            if running.build == buildId { return .current }
-            let pid: pid_t
-            do {
-                pid = try start(takeover: true)
-            } catch {
-                return .failed("cannot start cortlandd --takeover: \(error)")
+            let found = checkBuild(timeout: timeout)
+            switch found {
+            case .legacy, .failed: Self.unreplaced[socketPath] = found
+            default: break
             }
-            let deadline = DispatchTime.now() + timeout
-            repeat {
-                usleep(50_000)
-                if runningBuild()?.build == buildId { return .upgraded(from: running.build) }
-                // It gave up: a build before takeovers, say, which can't hand over.
-                if kill(pid, 0) != 0, errno == ESRCH {
-                    return .failed("cortlandd --takeover exited; build \(running.build) keeps its sessions")
-                }
-            } while DispatchTime.now() < deadline
-            return .failed("build \(buildId) did not take over from \(running.build) in time")
+            return found
         }
+    }
+
+    /// The running cortlandd this build couldn't replace (`.legacy` or
+    /// `.failed`): its sessions, and every command newer than it, stay on the
+    /// older build. Nil when there's none. Waits for the build check, making
+    /// it if no connect has yet. Blocks.
+    public func unreplacedDaemon() -> Upgrade? {
+        _ = upgradeIfStale()
+        return Self.startLock.withLock { Self.unreplaced[socketPath] }
+    }
+
+    /// `upgradeIfStale`'s check, under `startLock`.
+    private func checkBuild(timeout: TimeInterval) -> Upgrade {
+        guard let buildId else { return .current }
+        guard let running = runningBuild() else { return .notRunning }
+        guard running.ok, running.version >= 2 else { return .legacy }
+        if running.build == buildId { return .current }
+        let pid: pid_t
+        do {
+            pid = try start(takeover: true)
+        } catch {
+            return .failed("cannot start cortlandd --takeover: \(error)")
+        }
+        let deadline = DispatchTime.now() + timeout
+        repeat {
+            usleep(50_000)
+            if runningBuild()?.build == buildId { return .upgraded(from: running.build) }
+            // It gave up: a build before takeovers, say, which can't hand over.
+            if kill(pid, 0) != 0, errno == ESRCH {
+                return .failed("cortlandd --takeover exited; build \(running.build) keeps its sessions")
+            }
+        } while DispatchTime.now() < deadline
+        return .failed("build \(buildId) did not take over from \(running.build) in time")
     }
 
     /// The HelloAck of the daemon on the socket, or nil when none answers.

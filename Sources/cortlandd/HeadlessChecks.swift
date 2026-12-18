@@ -409,6 +409,10 @@ final class HeadlessChecks {
 
     /// The working tree (`fingerprint`) and the commit checked out in `root`.
     private func identify(_ root: String, _ done: @escaping (String?, String) -> Void) {
+        // Once the Mac sandboxes agents, a sandboxed run must skip this, as
+        // Linux does (verify.cpp, "A sandboxed agent's checkout isn't
+        // fingerprinted"): its git add -A goes into a nested repository and
+        // runs that repository's clean filter.
         environment.fingerprint(root) { [weak self] tree in
             guard let self else { return }
             Verify.headRevision(git: { [weak self] args, env, next in

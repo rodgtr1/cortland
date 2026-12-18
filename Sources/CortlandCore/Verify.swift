@@ -912,7 +912,10 @@ public enum Verify {
     /// git can't tell (not a repository, or it failed). One git command at a
     /// time: cortlandd runs them on its event loop, the window on a
     /// background queue.
-    public static func treeFingerprint(_ root: String, git: @escaping GitEnvStep, done: @escaping (String?) -> Void) {
+    public static func treeFingerprint(_ root: String, git gitStep: @escaping GitEnvStep, done: @escaping (String?) -> Void) {
+        // core.fsmonitor names a program git runs: never one a repository's
+        // config chose (as Linux's git::runGit).
+        let git: GitEnvStep = { args, env, next in gitStep(["-c", "core.fsmonitor=false"] + args, env, next) }
         git(["rev-parse", "--git-path", "index"], [:]) { located in
             guard let located, located.succeeded else { return done(nil) }
             var index = located.stdout.trimmingCharacters(in: .whitespacesAndNewlines)

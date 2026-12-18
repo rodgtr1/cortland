@@ -499,7 +499,8 @@ extension Verify {
     /// No changes in the checkout, untracked files included (ignored ones,
     /// such as build output, don't count). False when git can't say.
     public static func cleanCheckout(git: @escaping GitEnvStep, done: @escaping (Bool) -> Void) {
-        git(["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"], [:]) { r in
+        git(["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal",
+             "--ignore-submodules=dirty"], [:]) { r in
             guard let r, r.succeeded else { return done(false) }
             done(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
