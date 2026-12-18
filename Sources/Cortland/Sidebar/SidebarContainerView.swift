@@ -36,6 +36,8 @@ protocol SidebarContainerDelegate: AnyObject {
     func sidebarContainer(_ container: SidebarContainerView, didRequestStackTab title: String, panes: [UUID]) -> Bool
     /// A new tab in `directory` running `argv` (the queue's "Plan work with an agent").
     func sidebarContainer(_ container: SidebarContainerView, didRequestAgentIn directory: String, argv: [String], title: String)
+    /// Opens the full-tab Queue view for `repositoryPath`.
+    func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String)
 }
 
 extension SidebarContainerDelegate {
@@ -45,6 +47,7 @@ extension SidebarContainerDelegate {
     func sidebarContainer(_ container: SidebarContainerView, queueAttentionChanged count: Int) {}
     func sidebarContainer(_ container: SidebarContainerView, didRequestStackTab title: String, panes: [UUID]) -> Bool { false }
     func sidebarContainer(_ container: SidebarContainerView, didRequestAgentIn directory: String, argv: [String], title: String) {}
+    func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String) {}
 }
 
 class SidebarContainerView: NSView {
@@ -102,6 +105,7 @@ class SidebarContainerView: NSView {
     private var changesHeaderButtons: NSStackView!
     private var addWorktreeButton: NSButton!
     private var refreshChangesButton: NSButton!
+    private var expandQueueButton: NSButton!
     private var contentView: NSView!
     private var themeObserver: ThemeObserver?
 
@@ -141,6 +145,7 @@ class SidebarContainerView: NSView {
         repoNameLabel?.textColor = AppTheme.mutedText
         addWorktreeButton?.contentTintColor = AppTheme.mutedText
         refreshChangesButton?.contentTintColor = AppTheme.mutedText
+        expandQueueButton?.contentTintColor = AppTheme.mutedText
     }
 
     private func setupHeader() {
@@ -177,6 +182,14 @@ class SidebarContainerView: NSView {
         changesHeaderButtons.translatesAutoresizingMaskIntoConstraints = false
         headerView.addSubview(changesHeaderButtons)
 
+        expandQueueButton = makeHeaderButton(
+            symbol: "arrow.up.left.and.arrow.down.right",
+            tooltip: "Open Queue in tab",
+            action: #selector(expandQueueClicked)
+        )
+        expandQueueButton.isHidden = true
+        headerView.addSubview(expandQueueButton)
+
         NSLayoutConstraint.activate([
             headerView.topAnchor.constraint(equalTo: topAnchor),
             headerView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -189,9 +202,13 @@ class SidebarContainerView: NSView {
             repoNameLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
             repoNameLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
             repoNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: changesHeaderButtons.leadingAnchor, constant: -6),
+            repoNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: expandQueueButton.leadingAnchor, constant: -6),
 
             changesHeaderButtons.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-            changesHeaderButtons.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -8)
+            changesHeaderButtons.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -8),
+
+            expandQueueButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            expandQueueButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -8)
         ])
     }
 
@@ -220,13 +237,26 @@ class SidebarContainerView: NSView {
         (panelControllers[.changes] as? ChangesPanelViewController)?.refreshAll()
     }
 
+    @objc private func expandQueueClicked() {
+        let path = !queueModel.root.isEmpty ? queueModel.root : (currentPath ?? "")
+        guard !path.isEmpty else { return }
+        delegate?.sidebarContainer(self, didRequestQueueTabFor: path)
+    }
+
     private func updateHeaderChrome() {
         let showingChanges = currentExtensionPanelID == nil && currentPanel == .changes
+        let showingQueue = currentExtensionPanelID == nil && currentPanel == .queue
         changesHeaderButtons?.isHidden = !showingChanges
+        expandQueueButton?.isHidden = !showingQueue
         if showingChanges, let changesVC = panelControllers[.changes] as? ChangesPanelViewController {
             titleLabel.stringValue = "CHANGES"
             let repo = changesVC.headerRepoName
             repoNameLabel?.stringValue = repo
+            repoNameLabel?.isHidden = repo.isEmpty
+        } else if showingQueue {
+            titleLabel.stringValue = "QUEUE"
+            let repo = queueModel.repoName
+            repoNameLabel?.stringValue = repo.isEmpty ? "" : "· \(repo)"
             repoNameLabel?.isHidden = repo.isEmpty
         } else {
             repoNameLabel?.isHidden = true
@@ -299,6 +329,7 @@ class SidebarContainerView: NSView {
             if let currentPath { queueModel.follow(directory: currentPath, paneId: currentPaneID) }
             let queueVC = QueuePanelViewController(model: queueModel)
             queueVC.delegate = self
+            queueVC.onHeaderInfoChanged = { [weak self] in self?.updateHeaderChrome() }
             return queueVC
         }
     }

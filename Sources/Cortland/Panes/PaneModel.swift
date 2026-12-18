@@ -109,6 +109,7 @@ class PaneModel: Identifiable, Hashable {
     var terminalViewController: TerminalViewController?
     var editorViewController: EditorViewController?
     var uncommittedChangesViewController: UncommittedChangesViewController?
+    var queuePanelViewController: QueuePanelViewController?
     var view: NSView?
     var paneType: PaneType = .terminal
     // Set on the main actor; read once in the nonisolated deinit at end-of-life.
@@ -119,6 +120,7 @@ class PaneModel: Identifiable, Hashable {
         case terminal
         case editor
         case uncommittedChanges
+        case queue
     }
 
     /// `id` restores a pane saved in the session; it is ignored when another
@@ -254,6 +256,26 @@ class PaneModel: Identifiable, Hashable {
         self.title = source.tabTitle
     }
 
+    func createQueueViewController(
+        repositoryPath: String,
+        delegate: QueuePanelDelegate?
+    ) {
+        let model = QueuePanelModel()
+        model.follow(directory: repositoryPath, paneId: "")
+        model.active = true
+        let queueVC = QueuePanelViewController(model: model, inTab: true)
+        queueVC.delegate = delegate
+        self.queuePanelViewController = queueVC
+        self.currentDirectory = repositoryPath
+
+        _ = queueVC.view
+
+        self.view = queueVC.view
+        self.paneType = .queue
+        let repoName = URL(fileURLWithPath: repositoryPath).lastPathComponent
+        self.title = repoName.isEmpty ? "Queue" : "Queue · \(repoName)"
+    }
+
     func updateTitleForEditor(fileName: String) {
         title = fileName
     }
@@ -302,6 +324,7 @@ class PaneModel: Identifiable, Hashable {
     /// and can't touch the main-actor view controller.
     func shutdown() {
         terminalViewController?.terminateProcess()
+        queuePanelViewController?.setActive(false)
         NotificationCenter.default.post(name: .paneDidClose, object: self)
     }
 
@@ -324,6 +347,8 @@ class PaneModel: Identifiable, Hashable {
             editorViewController?.focusEditor()
         case .uncommittedChanges:
             uncommittedChangesViewController?.view.window?.makeFirstResponder(uncommittedChangesViewController?.view)
+        case .queue:
+            queuePanelViewController?.view.window?.makeFirstResponder(queuePanelViewController?.view)
         }
     }
 

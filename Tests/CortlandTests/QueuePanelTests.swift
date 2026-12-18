@@ -385,7 +385,7 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertTrue(shown.contains(QueuePanelViewController.sandboxNotice), "\(shown)")
         XCTAssertEqual(QueuePanelViewController.sandboxNotice,
                        "Sandbox gap: Until the Mac has a sandbox, queue workers run unsandboxed in their own worktree.")
-        for s in ["Start runner", "Plan work with an agent", "Proposed plans", "Proposed plan", "Needs you", "Needs review",
+        for s in ["Start runner", "Plan work with an agent", "Proposed plan", "Needs you", "Needs review",
                   "Tracks", "Parser", "Open tab", "Loose items", "Past runs (1)"].map({ $0 }) {
             XCTAssertTrue(shown.contains { $0.caseInsensitiveCompare(s) == .orderedSame || $0.hasSuffix(s) }, "\(s) in \(shown)")
         }
@@ -431,8 +431,13 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(vc.preselectedWorker(p), "codex", "the agent's suggestion, one of Cortland's")
         XCTAssertEqual(vc.proposalWorkerChoices(p).map(\.title),
                        ["[queue]'s default (claude)", "claude --model opus", "codex  ✦ suggested by the agent"])
-        XCTAssertEqual(vc.proposalAddRequest("paaaa") as NSDictionary,
-                       ["action": "queue_proposal_add", "id": "paaaa", "mode": "signoff", "worker": "codex"] as NSDictionary)
+        let req = vc.proposalAddRequest("paaaa")
+        XCTAssertEqual(req["action"] as? String, "queue_proposal_add")
+        XCTAssertEqual(req["id"] as? String, "paaaa")
+        XCTAssertEqual(req["mode"] as? String, "signoff")
+        XCTAssertEqual(req["review"] as? String, "accept")
+        let reqPhases = req["phases"] as? [[String: String]]
+        XCTAssertEqual(reqPhases, [["worker": "codex", "review_by": ""], ["worker": "codex", "review_by": ""]])
         // A suggestion Cortland doesn't list isn't preselected.
         var odd = p
         odd["phases"] = .array([.object(["suggested": .object(["worker": .string("sh -c evil")])])])
@@ -628,6 +633,52 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(container.currentPanel, .agents)
         XCTAssertFalse(container.queueModel.counting)
         XCTAssertFalse(container.queueModel.active)
+    }
+
+    func testQueueTabRendersWideHeaderAndMetroTracksAndPinnedDrawer() {
+        let d = FakeDaemon()
+        d.replies["queue_list"] = listReply(
+            items: [
+                ["id": "q1", "state": "done", "title": "One", "stack": "s1"],
+                ["id": "q2", "state": "draft", "title": "Two", "stack": "s1", "file": "/r/repo/.cortland/queue/q2.md"],
+            ],
+            stacks: [["id": "s1", "title": "Parser", "items": ["q1", "q2"]]],
+            proposals: [[
+                "id": "paaaa", "title": "Full plan", "hands_off": "signoff", "default_worker": "claude",
+                "default_reviewer": "agy --model gemini-4-neon-medium -i", "pane_open": true, "pane_label": "#089",
+                "modes": Queue.handsOffJSON().map { $0.any },
+                "choices": ["claude --model opus", "agy --model gemini-4-neon-medium -i"],
+                "phases": [[
+                    "label": "1 · Phase 1", "body": "Do the work.", "done_when": "verify",
+                    "paths": ["Sources/Cortland/Queue/"],
+                    "suggested": ["worker": "claude --model opus", "review_by": "agy --model gemini-4-neon-medium -i"],
+                ]],
+            ]]
+        )
+        d.replies["queue_status"] = ["ok": true, "result": ["running": false, "sandboxed": false, "max_running": 4]]
+        let m = model(d)
+        let vc = QueuePanelViewController(model: m, inTab: true)
+        vc.view.frame = NSRect(x: 0, y: 0, width: 1000, height: 700)
+        m.follow(directory: "/r/repo", paneId: "")
+        m.refresh()
+        let shown = texts(vc.view)
+        XCTAssertTrue(shown.contains("Queue"), "\(shown)")
+        XCTAssertTrue(shown.contains("Full plan"), "\(shown)")
+        XCTAssertTrue(shown.contains("Do the work."), "\(shown)")
+        XCTAssertTrue(shown.contains("Parser"), "\(shown)")
+        XCTAssertEqual(vc.shortCommand("claude --model opus"), "opus")
+        XCTAssertEqual(vc.shortCommand("agy --model gemini-4-neon-medium -i"), "gemini-4-neon-medium")
+        // Ready-for-PR card targets latest phase.
+        let readyCard: Object = [
+            "id": .string("s1"), "role": .string("stack_ready"),
+            "ready": .object(["phases": .array([.object(["id": .string("q1")]), .object(["id": .string("q2")])])]),
+        ]
+        XCTAssertEqual(vc.needsCardTargetId(readyCard), "q2")
+        // Opening a draft item shows pinned Edit spec + Back controls.
+        vc.openDrawer("q2")
+        let drawerShown = texts(vc.view)
+        XCTAssertTrue(drawerShown.contains("Edit spec"), "\(drawerShown)")
+        XCTAssertTrue(drawerShown.contains("\u{2190} Back"), "\(drawerShown)")
     }
 
     private func pump() {

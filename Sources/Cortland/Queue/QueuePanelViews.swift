@@ -2,20 +2,20 @@ import Cocoa
 import CortlandCore
 import CortlandDaemonProtocol
 
-// Small views the queue panel is built from.
+// Small views the queue panel and full-tab queue view are built from.
 
 /// A button that runs a closure.
 final class QueueActionButton: NSButton {
     var onClick: (() -> Void)?
 
-    convenience init(_ title: String, primary: Bool = false, onClick: @escaping () -> Void) {
+    convenience init(_ title: String, primary: Bool = false, danger: Bool = false, onClick: @escaping () -> Void) {
         self.init(title: title, target: nil, action: nil)
         self.onClick = onClick
         target = self
         action = #selector(clicked)
         bezelStyle = .rounded
         controlSize = .small
-        font = NSFont.systemFont(ofSize: 12)
+        font = NSFont.systemFont(ofSize: 12, weight: primary ? .medium : .regular)
         if primary {
             bezelColor = AppTheme.accent
             // The accent is light in dark themes, so the default white title
@@ -24,11 +24,260 @@ final class QueueActionButton: NSButton {
                 .font: NSFont.systemFont(ofSize: 12, weight: .medium),
                 .foregroundColor: AppTheme.windowBackground,
             ])
+        } else if danger {
+            attributedTitle = NSAttributedString(string: title, attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .regular),
+                .foregroundColor: AppTheme.error,
+            ])
         }
         setAccessibilityLabel(title)
     }
 
     @objc private func clicked() { onClick?() }
+}
+
+/// A rounded pill chip used for one-click choices in Proposed plans
+/// (How hands-off, Review, Sandbox, Worker, Reviewer). Clamps and wraps
+/// cleanly inside narrow sidebars.
+final class QueuePillButton: NSView {
+    let text: String
+    let isSelected: Bool
+    let fromAgent: Bool
+    let unlisted: Bool
+    var onClick: (() -> Void)?
+
+    private let label = NSTextField(wrappingLabelWithString: "")
+    private var hovered = false
+    private var tracking: NSTrackingArea?
+
+    init(
+        _ text: String,
+        selected: Bool = false,
+        fromAgent: Bool = false,
+        unlisted: Bool = false,
+        tip: String? = nil,
+        onClick: @escaping () -> Void
+    ) {
+        self.text = text
+        self.isSelected = selected
+        self.fromAgent = fromAgent
+        self.unlisted = unlisted
+        self.onClick = onClick
+        super.init(frame: .zero)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let attr = NSMutableAttributedString(string: text, attributes: [
+            .font: unlisted
+                ? NSFont.monospacedSystemFont(ofSize: 11.5, weight: selected ? .semibold : .regular)
+                : NSFont.systemFont(ofSize: 12, weight: selected ? .semibold : .regular),
+            .foregroundColor: selected ? AppTheme.primaryText : AppTheme.secondaryText,
+        ])
+        if fromAgent {
+            attr.append(NSAttributedString(string: " \u{2726}", attributes: [
+                .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+                .foregroundColor: AppTheme.accent,
+            ]))
+        }
+        label.attributedStringValue = attr
+        label.isEditable = false
+        label.isSelectable = false
+        label.isBezeled = false
+        label.drawsBackground = false
+        label.lineBreakMode = unlisted ? .byCharWrapping : .byWordWrapping
+        label.maximumNumberOfLines = 0
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+        ])
+
+        if let tip, !tip.isEmpty {
+            toolTip = tip
+        } else if fromAgent {
+            toolTip = "Suggested by the agent"
+        }
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(text)
+        applyStyle()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func applyStyle() {
+        layer?.borderWidth = 1
+        if isSelected {
+            layer?.backgroundColor = AppTheme.accent.withAlphaComponent(0.18).cgColor
+            layer?.borderColor = AppTheme.accent.cgColor
+        } else if hovered {
+            layer?.backgroundColor = AppTheme.buttonBackground.withAlphaComponent(0.85).cgColor
+            layer?.borderColor = AppTheme.border.cgColor
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            layer?.borderColor = AppTheme.border.cgColor
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = min(bounds.height / 2, 13)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        applyStyle()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        applyStyle()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) { onClick?() }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+
+    func fittingSize(maxWidth: CGFloat) -> NSSize {
+        let innerMax = max(20, maxWidth - 20)
+        label.preferredMaxLayoutWidth = innerMax
+        let ls = label.fittingSize
+        let w = min(maxWidth, ceil(ls.width) + 20)
+        let h = max(26, ceil(ls.height) + 8)
+        return NSSize(width: w, height: h)
+    }
+}
+
+/// A horizontal wrapping flow container (like QML's Flow) for chips, buttons,
+/// and responsive card grids.
+final class QueueFlowView: NSView {
+    override var isFlipped: Bool { true }
+
+    private let hSpacing: CGFloat
+    private let vSpacing: CGFloat
+    private let fixedItemWidth: CGFloat?
+    private var lastLayoutWidth: CGFloat = -1
+    private var computedHeight: CGFloat = 0
+
+    init(views: [NSView], hSpacing: CGFloat = 6, vSpacing: CGFloat = 6, fixedItemWidth: CGFloat? = nil) {
+        self.hSpacing = hSpacing
+        self.vSpacing = vSpacing
+        self.fixedItemWidth = fixedItemWidth
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        for v in views {
+            v.translatesAutoresizingMaskIntoConstraints = true
+            addSubview(v)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: max(0, computedHeight))
+    }
+
+    override func layout() {
+        super.layout()
+        let width = bounds.width > 0 ? bounds.width : 240
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for sub in subviews where !sub.isHidden {
+            let size: NSSize
+            if let fixed = fixedItemWidth {
+                let itemW = min(fixed, width)
+                sub.frame = NSRect(x: 0, y: 0, width: itemW, height: 10)
+                sub.layoutSubtreeIfNeeded()
+                let fit = sub.fittingSize
+                size = NSSize(width: itemW, height: max(24, ceil(fit.height)))
+            } else if let pill = sub as? QueuePillButton {
+                size = pill.fittingSize(maxWidth: width)
+            } else {
+                let fit = sub.fittingSize
+                size = NSSize(width: min(width, ceil(fit.width)), height: ceil(fit.height))
+            }
+
+            if x > 0 && x + size.width > width + 0.5 {
+                x = 0
+                y += rowHeight + vSpacing
+                rowHeight = 0
+            }
+            sub.frame = NSRect(x: x, y: y, width: size.width, height: size.height)
+            x += size.width + hSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+
+        let newHeight = subviews.isEmpty ? 0 : y + rowHeight
+        if abs(newHeight - computedHeight) > 0.5 || abs(width - lastLayoutWidth) > 0.5 {
+            lastLayoutWidth = width
+            computedHeight = newHeight
+            invalidateIntrinsicContentSize()
+        }
+    }
+}
+
+/// Sleek thin rounded progress bar matching the Linux tracks view.
+final class QueueProgressBar: NSView {
+    var progress: Double {
+        didSet { needsDisplay = true }
+    }
+    var fillColor: NSColor
+
+    init(progress: Double, fillColor: NSColor = AppTheme.success, height: CGFloat = 3) {
+        self.progress = min(max(progress, 0), 1)
+        self.fillColor = fillColor
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: height).isActive = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let track = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        AppTheme.border.withAlphaComponent(0.6).setFill()
+        track.fill()
+
+        guard progress > 0 else { return }
+        let fillW = max(bounds.height, bounds.width * CGFloat(progress))
+        let fillRect = NSRect(x: 0, y: 0, width: min(bounds.width, fillW), height: bounds.height)
+        let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        fillColor.setFill()
+        fillPath.fill()
+    }
+}
+
+/// 1px hairline divider.
+final class QueueDivider: NSView {
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = AppTheme.border.withAlphaComponent(0.55).cgColor
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 1).isActive = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
 /// A station's dot on a track: filled (done, running), halo (needs you),
@@ -54,7 +303,8 @@ final class QueueDotView: NSView {
         switch role {
         case "done": return AppTheme.success
         case "running": return AppTheme.accent
-        case "review", "blocked", "stale": return AppTheme.warning
+        case "review", "stack_ready", "stack_held": return AppTheme.accent
+        case "blocked", "stale": return AppTheme.warning
         case "dropped": return AppTheme.mutedText
         default: return AppTheme.secondaryText
         }
@@ -104,6 +354,112 @@ final class QueueClickRow: NSStackView {
     }
 }
 
+/// A clickable card/box wrapper.
+final class QueueClickBox: NSView {
+    var onClick: (() -> Void)?
+    override func mouseUp(with event: NSEvent) {
+        if let onClick { onClick() } else { super.mouseUp(with: event) }
+    }
+}
+
+/// Horizontal metro-line station row used in the wide Tracks view and
+/// Proposal Preview track diagram.
+final class QueueMetroStationView: NSView {
+    var onClick: (() -> Void)?
+
+    init(
+        dot: String,
+        role: String,
+        label: String,
+        status: String,
+        showConnector: Bool,
+        connectorDone: Bool,
+        fixes: [(dot: String, role: String, label: String, status: String, onClick: (() -> Void)?)],
+        actionButton: NSView? = nil,
+        onClick: (() -> Void)? = nil
+    ) {
+        self.onClick = onClick
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let dotView = QueueDotView(dot: dot, role: role, size: 11)
+        dotView.onClick = onClick
+
+        let lineView = NSView()
+        lineView.wantsLayer = true
+        lineView.layer?.backgroundColor = (connectorDone ? AppTheme.success.withAlphaComponent(0.7) : AppTheme.border).cgColor
+        lineView.translatesAutoresizingMaskIntoConstraints = false
+        lineView.isHidden = !showConnector
+
+        let rail = NSView()
+        rail.translatesAutoresizingMaskIntoConstraints = false
+        rail.addSubview(dotView)
+        rail.addSubview(lineView)
+        NSLayoutConstraint.activate([
+            rail.heightAnchor.constraint(equalToConstant: 14),
+            dotView.leadingAnchor.constraint(equalTo: rail.leadingAnchor),
+            dotView.centerYAnchor.constraint(equalTo: rail.centerYAnchor),
+            lineView.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 6),
+            lineView.trailingAnchor.constraint(equalTo: rail.trailingAnchor, constant: -4),
+            lineView.centerYAnchor.constraint(equalTo: rail.centerYAnchor),
+            lineView.heightAnchor.constraint(equalToConstant: 1.5),
+        ])
+
+        let titleField = QueueUI.label(label, size: 12.5, weight: .medium, color: AppTheme.primaryText, wraps: true)
+        titleField.isSelectable = false
+        let statusColor: NSColor = {
+            switch role {
+            case "done": return AppTheme.success
+            case "running": return AppTheme.accent
+            case "review": return AppTheme.accent
+            case "blocked", "stale": return AppTheme.warning
+            default: return AppTheme.secondaryText
+            }
+        }()
+        let statusField = QueueUI.label(status, size: 11, color: statusColor, wraps: true)
+        statusField.isSelectable = false
+
+        var stackItems: [NSView] = [rail, titleField, statusField]
+        if let actionButton { stackItems.append(actionButton) }
+
+        for fix in fixes {
+            let fDot = QueueDotView(dot: fix.dot, role: fix.role, size: 8)
+            fDot.onClick = fix.onClick
+            let fTitle = QueueUI.label(fix.label, size: 11.5, weight: .regular, color: AppTheme.primaryText, wraps: true)
+            fTitle.isSelectable = false
+            let fStatus = QueueUI.label(fix.status, size: 10.5, color: QueueDotView.color(role: fix.role), wraps: true)
+            fStatus.isSelectable = false
+            let fText = QueueUI.vstack([fTitle, fStatus], spacing: 1)
+            let fRow = QueueClickRow(views: [fDot, fText])
+            fRow.orientation = .horizontal
+            fRow.alignment = .top
+            fRow.spacing = 6
+            fRow.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 0, right: 0)
+            fRow.onClick = fix.onClick
+            stackItems.append(fRow)
+        }
+
+        let col = QueueUI.vstack(stackItems, spacing: 4)
+        col.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(col)
+        NSLayoutConstraint.activate([
+            col.topAnchor.constraint(equalTo: topAnchor),
+            col.bottomAnchor.constraint(equalTo: bottomAnchor),
+            col.leadingAnchor.constraint(equalTo: leadingAnchor),
+            col.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rail.widthAnchor.constraint(equalTo: col.widthAnchor),
+            titleField.widthAnchor.constraint(equalTo: col.widthAnchor),
+            statusField.widthAnchor.constraint(equalTo: col.widthAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func mouseUp(with event: NSEvent) {
+        if let onClick { onClick() } else { super.mouseUp(with: event) }
+    }
+}
+
 enum QueueUI {
     static func label(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
                       color: NSColor = AppTheme.primaryText, wraps: Bool = true) -> NSTextField {
@@ -111,14 +467,14 @@ enum QueueUI {
         l.font = NSFont.systemFont(ofSize: size, weight: weight)
         l.textColor = color
         l.isSelectable = wraps
-        if wraps { l.preferredMaxLayoutWidth = 220 }
         l.lineBreakMode = wraps ? .byWordWrapping : .byTruncatingTail
+        l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         l.toolTip = text.count > 40 ? text : nil
         return l
     }
 
     static func heading(_ text: String, tip: String = "") -> NSTextField {
-        let l = label(text.uppercased(), size: 10, weight: .semibold, color: AppTheme.secondaryText, wraps: false)
+        let l = label(text.uppercased(), size: 10.5, weight: .semibold, color: AppTheme.secondaryText, wraps: false)
         if !tip.isEmpty { l.toolTip = tip }
         return l
     }
@@ -139,30 +495,51 @@ enum QueueUI {
         return s
     }
 
-    /// A card: a box with a faint background around its content.
-    static func card(_ content: NSView, tone: NSColor? = nil) -> NSView {
+    /// A card: a box with a subtle background and optional accent border around its content.
+    static func card(_ content: NSView, tone: NSColor? = nil, padding: CGFloat = 12, cornerRadius: CGFloat = 10) -> NSView {
         let box = NSView()
         box.wantsLayer = true
-        box.layer?.cornerRadius = 6
-        box.layer?.backgroundColor = AppTheme.buttonBackground.withAlphaComponent(0.6).cgColor
+        box.layer?.cornerRadius = cornerRadius
+        box.layer?.backgroundColor = AppTheme.buttonBackground.withAlphaComponent(0.45).cgColor
         if let tone {
-            box.layer?.borderColor = tone.cgColor
+            box.layer?.borderColor = tone.withAlphaComponent(0.55).cgColor
+            box.layer?.borderWidth = 1
+        } else {
+            box.layer?.borderColor = AppTheme.border.withAlphaComponent(0.6).cgColor
             box.layer?.borderWidth = 1
         }
         content.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(content)
         NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
-            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
-            content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 8),
-            content.trailingAnchor.constraint(lessThanOrEqualTo: box.trailingAnchor, constant: -8),
+            content.topAnchor.constraint(equalTo: box.topAnchor, constant: padding),
+            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -padding),
+            content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: padding),
+            content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -padding),
         ])
         return box
     }
 
-    /// Buttons that wrap onto a second row when the sidebar is narrow.
+    /// A tinted inner callout box (e.g. "Agent approved it" in review cards).
+    static func callout(_ content: NSView, tone: NSColor) -> NSView {
+        let box = NSView()
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 8
+        box.layer?.backgroundColor = tone.withAlphaComponent(0.10).cgColor
+        box.layer?.borderColor = tone.withAlphaComponent(0.45).cgColor
+        box.layer?.borderWidth = 1
+        content.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
+            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
+            content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
+        ])
+        return box
+    }
+
+    /// Wrapping button row.
     static func buttons(_ buttons: [NSView]) -> NSView {
-        guard buttons.count > 3 else { return hstack(buttons, spacing: 4) }
-        return vstack([hstack(Array(buttons.prefix(3)), spacing: 4), hstack(Array(buttons.dropFirst(3)), spacing: 4)])
+        QueueFlowView(views: buttons, hSpacing: 6, vSpacing: 6)
     }
 }

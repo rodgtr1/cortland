@@ -792,7 +792,7 @@ final class TabController: NSObject {
                         name: pane.name,
                         session: pane.terminalViewController?.savedSession
                     )
-                case .editor, .uncommittedChanges:
+                case .editor, .uncommittedChanges, .queue:
                     // Transient views; don't recreate them on relaunch.
                     return nil
                 }

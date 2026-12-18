@@ -306,6 +306,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .terminal: type = "terminal"
         case .editor: type = "editor"
         case .uncommittedChanges: type = "uncommitted_changes"
+        case .queue: type = "queue"
         }
         let pid = pane.terminalViewController?.shellProcessID ?? 0
         let workerRef = desk.task(ofWorker: pane.id)

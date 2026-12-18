@@ -1273,6 +1273,25 @@ extension MainWindowController: SidebarContainerDelegate {
         reloadTabBar()
     }
 
+    func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String) {
+        openQueueInNewTab(repositoryPath: repositoryPath)
+    }
+
+    private func openQueueInNewTab(repositoryPath: String) {
+        let clean = Verify.cleanPath(repositoryPath)
+        for (tabIndex, tab) in tabs.enumerated() {
+            for pane in tab.panes where pane.paneType == .queue {
+                if Verify.cleanPath(pane.currentDirectory) == clean {
+                    switchToTab(index: tabIndex)
+                    automationSplitController(forTab: tab.id)?.focusPane(id: pane.id)
+                    return
+                }
+            }
+        }
+        let pane = PaneFactory.queuePane(repositoryPath: repositoryPath, delegate: sidebarContainerView)
+        openSinglePaneTab(pane: pane)
+    }
+
     func sidebarContainerCloseAgentView(_ container: SidebarContainerView) -> Bool {
         guard tabController.agentView != nil else { return false }
         tabController.closeAgentView(keepFocus: true)
