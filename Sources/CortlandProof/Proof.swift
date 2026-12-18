@@ -1727,6 +1727,8 @@ extension Proof {
         + "a part. Searching the source, git status, or --stat alone doesn't show it works."
 
     /// The mail that asks a worker once for proof.
+    /// Two lines: a program that reads its terminal by the line gets at most
+    /// 1024 bytes of one, and nothing after a longer one.
     public static let askText =
         "You changed files and sent no proof. Run cortland-ctl proof once, with JSON on stdin: "
         + "{\"summary\": \"<one sentence: what you did>\", \"parts\": [{\"asked\": \"<a part of the request, in the "
@@ -1738,7 +1740,7 @@ extension Proof {
         + "{\"shot\": \"Saved\"}] and Cortland starts the site, runs them and checks each expect. Only a part whose "
         + "expected result Cortland checked counts as verified; a note, a command without expect or a screenshot "
         + "without expect is shown, not trusted. List every part of the request, including ones you couldn't "
-        + "prove. " + guidance + " This is the only time Cortland asks."
+        + "prove.\n" + guidance + " This is the only time Cortland asks."
 
     /// The mail that asks a plain pane once a turn, when it changed interface files.
     public static let paneAskText =

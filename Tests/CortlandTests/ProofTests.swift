@@ -377,6 +377,12 @@ final class ProofTests: XCTestCase {
                        "the queue takes no proof")
         XCTAssertTrue(Proof.askText.contains(Proof.guidance))
         XCTAssertTrue(Proof.paneAskText.contains(Proof.guidance))
+        // Typed into a terminal, which takes at most 1024 bytes of a line.
+        for mail in [Proof.askText, Proof.paneAskText] {
+            for line in AgentMail.wrap(from: "", mail, attributes: [("kind", "proof")]).split(separator: "\n") {
+                XCTAssertLessThan(line.utf8.count, 1024)
+            }
+        }
         let skill = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent(".claude/skills/cortland-panes/SKILL.md")
         let text = try String(contentsOf: skill, encoding: .utf8).replacingOccurrences(of: "`", with: "")
