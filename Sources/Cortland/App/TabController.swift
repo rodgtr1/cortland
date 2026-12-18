@@ -66,6 +66,9 @@ final class TabController: NSObject {
 
     private let sessionFile: URL
 
+    /// Whose cards close when the person goes to a tab.
+    var proofCenter = ProofCenter.shared
+
     /// What the agent view shows, and the tab to go back to when it closes
     /// while showing.
     private var agentViewWorker: (worker: HeadlessWorker, title: String)?
@@ -147,7 +150,7 @@ final class TabController: NSObject {
     }
 
     @discardableResult
-    func createNewTab(workingDirectory: String? = nil, command: [String]? = nil) -> Bool {
+    func createNewTab(workingDirectory: String? = nil, command: [String]? = nil, byUser: Bool = false) -> Bool {
         let startDirectory = workingDirectory ?? currentWorkingDirectoryForNewTerminal()
 
         let tab = TabModel()
@@ -155,7 +158,7 @@ final class TabController: NSObject {
             firstPane.createTerminalViewController(config: config, initialDirectory: startDirectory, command: command)
         }
 
-        return installTab(tab)
+        return installTab(tab, byUser: byUser)
     }
 
     /// Shared plumbing for adding a fully-built tab: detaches the current tab,
@@ -169,8 +172,9 @@ final class TabController: NSObject {
     /// the failure (IPC must not report ok on a tab that never opened).
     @discardableResult
     /// `activate: false` adds the tab after the active one without switching
-    /// to it, so focus and the visible tab stay as they are.
-    func installTab(_ tab: TabModel, activate: Bool = true) -> Bool {
+    /// to it, so focus and the visible tab stay as they are. `byUser`: see
+    /// `switchToTab`.
+    func installTab(_ tab: TabModel, activate: Bool = true, byUser: Bool = false) -> Bool {
         // Enforce the tab cap on every live creation path, not just restore.
         // The tab's panes may already have spawned shells, so tear them down
         // rather than leak them (mirrors closeTab's shutdown).
@@ -182,6 +186,8 @@ final class TabController: NSObject {
             }
             return false
         }
+
+        if byUser && activate { proofCenter.closeAllCards() }
 
         let insertIndex = tabs.isEmpty ? 0 : min(activeTabIndex + 1, tabs.count)
         // With no tabs at all there is nothing else to keep showing.
@@ -239,8 +245,12 @@ final class TabController: NSObject {
 
     // MARK: - Switch / close / reorder
 
-    func switchToTab(index: Int) {
+    /// `byUser`: the person asked for this tab, so the proof cards over the
+    /// window close, even when it's the tab already shown. What an agent or
+    /// Cortland does to the tabs leaves them open.
+    func switchToTab(index: Int, byUser: Bool = false) {
         guard index >= 0 && index < tabs.count else { return }
+        if byUser { proofCenter.closeAllCards() }
         guard index != activeTabIndex else { return } // Already on this tab
 
         Log.debug("🔄 Switching from tab \(activeTabIndex) to tab \(index)", category: "app")
@@ -590,7 +600,7 @@ final class TabController: NSObject {
     func showAgentView(_ worker: HeadlessWorker, title: String) {
         if let view = agentView, agentViewPane == worker.paneID,
            let index = tabs.firstIndex(where: { $0 === view }) {
-            switchToTab(index: index)
+            switchToTab(index: index, byUser: true)
             restoreFocus(for: view)
             return
         }
@@ -608,7 +618,7 @@ final class TabController: NSObject {
         bar.onKeep = { [weak self] in self?.keepAgentViewAsTab() }
         bar.onClose = { [weak self] in self?.closeAgentView() }
         agentViewBar = bar
-        guard installTab(tab) else {
+        guard installTab(tab, byUser: true) else {
             agentViewWorker = nil
             agentViewReturnTab = nil
             agentViewBar = nil
@@ -685,7 +695,7 @@ final class TabController: NSObject {
         tab.panes.first?.terminalViewController?.onReopenFailed = { [weak self, weak tab] in
             if let tab { self?.closePanes(tab.panes) }
         }
-        guard installTab(tab) else { return }
+        guard installTab(tab, byUser: true) else { return }
         restoreFocus(for: tab)
         saveSession()
         host?.didKeepHeadlessWorker(worker.paneID)
@@ -701,7 +711,7 @@ final class TabController: NSObject {
         guard !headless.isEmpty else {
             guard let index = tabs.firstIndex(where: { t in !t.isAgentView && t.panes.contains { paneIDs.contains($0.id) } })
             else { return false }
-            switchToTab(index: index)
+            switchToTab(index: index, byUser: true)
             return true
         }
         if headless.contains(where: { $0.paneID == agentViewPane }) { closeAgentView(keepFocus: true) }
@@ -723,7 +733,7 @@ final class TabController: NSObject {
                 if let pane { self?.closePanes([pane]) }
             }
         }
-        guard installTab(tab) else { return false }
+        guard installTab(tab, byUser: true) else { return false }
         restoreFocus(for: tab)
         saveSession()
         for worker in headless { host?.didKeepHeadlessWorker(worker.paneID) }

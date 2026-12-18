@@ -1720,6 +1720,12 @@ extension Proof {
         return results(p)
     }
 
+    /// What good proof is, for every text that asks an agent for it.
+    public static let guidance =
+        "Prove the outcome, not that you did the work. If people use it in a browser, use screenshot steps with an "
+        + "expect. If you changed a value, show the new value and where it came from. Every claim in the summary needs "
+        + "a part. Searching the source, git status, or --stat alone doesn't show it works."
+
     /// The mail that asks a worker once for proof.
     public static let askText =
         "You changed files and sent no proof. Run cortland-ctl proof once, with JSON on stdin: "
@@ -1732,7 +1738,7 @@ extension Proof {
         + "{\"shot\": \"Saved\"}] and Cortland starts the site, runs them and checks each expect. Only a part whose "
         + "expected result Cortland checked counts as verified; a note, a command without expect or a screenshot "
         + "without expect is shown, not trusted. List every part of the request, including ones you couldn't "
-        + "prove. This is the only time Cortland asks."
+        + "prove. " + guidance + " This is the only time Cortland asks."
 
     /// The mail that asks a plain pane once a turn, when it changed interface files.
     public static let paneAskText =

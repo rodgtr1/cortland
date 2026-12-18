@@ -303,7 +303,84 @@ final class ProofTests: XCTestCase {
         XCTAssertTrue(risky.text.hasPrefix("Needs a look."), risky.text)
         XCTAssertEqual(risky.tone, "bad")
         XCTAssertTrue(verdict(passed, cover: known, sent: false, Proof.Submission()).text.contains("no proof sent"))
+        // Unknown coverage is said once, beside the verdict.
+        let unknown = verdict(passed, cover: ProofCard.Coverage())
+        XCTAssertFalse(unknown.text.lowercased().contains("coverage"), unknown.text)
+        XCTAssertEqual(unknown.note, "Coverage unknown: the request has no single checklist.")
+        XCTAssertEqual(works.note, "")
         for v in [works, risky] { XCTAssertFalse(v.text.contains("\u{2014}") || v.text.contains("\u{2013}")) }
+    }
+
+    func testHeldExpectationsFoldOverTheOutput() throws {
+        func item(_ expect: String, output: String) throws -> ProofCard.Item {
+            var p = try parse(#"{"summary": "s", "parts": [{"asked": "a", "kind": "command", "run": "sh check.sh", "expect": \#(expect)}]}"#)
+            _ = Proof.prepareCommands(&p, Proof.Config())
+            Proof.applyRan(&p, [Proof.Ran(state: "passed", exitCode: 0, output: output)])
+            return try XCTUnwrap(ProofCard.checklist(p).first)
+        }
+        let held = ProofCard.shownAssertions(try item(#"{"contains": ["ok"]}"#, output: "ok\n"))
+        XCTAssertTrue(held.shown.isEmpty)
+        XCTAssertEqual(held.folded, 2, "exit 0 and the text")
+
+        let mixed = ProofCard.shownAssertions(try item(#"{"contains": ["ok", "missing"]}"#, output: "ok\n"))
+        XCTAssertEqual(mixed.shown.map(\.state), ["failed"])
+        XCTAssertEqual(mixed.folded, 2)
+
+        // Held, but it proves nothing: still shown, with why.
+        let echo = ProofCard.shownAssertions(try item(#"{"contains": ["check.sh"]}"#, output: "check.sh\n"))
+        XCTAssertEqual(echo.shown.map(\.counts), [false])
+
+        var unchecked = try item(#"{"contains": ["ok"]}"#, output: "ok\n")
+        unchecked.assertions = ["unknown", "notRun", "pending"].map { Proof.Assertion(what: "x", state: $0) }
+        XCTAssertEqual(ProofCard.shownAssertions(unchecked).shown.count, 3)
+
+        // Nothing printed below them: all shown.
+        let silent = ProofCard.shownAssertions(try item(#"{"exit": 0}"#, output: ""))
+        XCTAssertEqual(silent.shown.map(\.state), ["held"])
+        XCTAssertEqual(silent.folded, 0)
+    }
+
+    func testSiteHintWhenTheSiteCantStart() throws {
+        let p = try parse(#"{"summary": "s", "parts": [{"asked": "a"}]}"#)
+        let none = Proof.Config()
+        for f in ["index.html", "a/b.css", "a.js", "a.ts", "a.jsx", "src/App.tsx", "a.vue", "a.svelte", "p/index.astro"] {
+            XCTAssertNotNil(ProofCard.siteHint(changed: ["README.md", f], config: none, p), f)
+        }
+        XCTAssertNil(ProofCard.siteHint(changed: ["lib/feed.py", "README.md"], config: none, p))
+        XCTAssertNil(ProofCard.siteHint(changed: [], config: none, p))
+        let hint = try XCTUnwrap(ProofCard.siteHint(changed: ["a.css"], config: none, p))
+        XCTAssertEqual(hint.title, "No screenshots: Cortland doesn't know how to start this site")
+        for word in [".cortland/verify.toml", "[proof]", "serve", "url"] { XCTAssertTrue(hint.text.contains(word), word) }
+
+        var config = Proof.Config()
+        config.serve = "npm run dev"
+        let urlOnly = try XCTUnwrap(ProofCard.siteHint(changed: ["a.css"], config: config, p))
+        XCTAssertFalse(urlOnly.text.contains("serve to"), urlOnly.text)
+        config.url = "http://localhost:3000"
+        XCTAssertNil(ProofCard.siteHint(changed: ["a.css"], config: config, p), "set up")
+
+        var shot = p
+        shot.parts[0].ran.shots = [Proof.Shot(label: "Home", path: "/tmp/home.png")]
+        XCTAssertNil(ProofCard.siteHint(changed: ["a.css"], config: none, shot), "it has screenshots")
+    }
+
+    func testEveryTextThatAsksForProofSaysWhatGoodProofIs() throws {
+        for line in ["Prove the outcome, not that you did the work.", "screenshot steps with an expect",
+                     "show the new value and where it came from", "Every claim in the summary needs a part.",
+                     "Searching the source, git status, or --stat alone doesn't show it works."] {
+            XCTAssertTrue(Proof.guidance.contains(line), line)
+        }
+        let t = task()
+        XCTAssertTrue(TaskBoard.brief(task: t, worker: t.workers[0]).contains(Proof.guidance))
+        let queued = task(queue: "q7")
+        XCTAssertFalse(TaskBoard.brief(task: queued, worker: queued.workers[0]).contains(Proof.guidance),
+                       "the queue takes no proof")
+        XCTAssertTrue(Proof.askText.contains(Proof.guidance))
+        XCTAssertTrue(Proof.paneAskText.contains(Proof.guidance))
+        let skill = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent(".claude/skills/cortland-panes/SKILL.md")
+        let text = try String(contentsOf: skill, encoding: .utf8).replacingOccurrences(of: "`", with: "")
+        XCTAssertTrue(text.contains(Proof.guidance))
     }
 
     func testChecklistItemsCarryWhatRan() throws {

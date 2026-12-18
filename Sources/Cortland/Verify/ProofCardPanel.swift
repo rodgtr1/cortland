@@ -16,11 +16,11 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
     var onClose: (() -> Void)?
 
     private weak var center: ProofCenter?
-    private let panel: NSPanel
+    let panel: NSPanel
     private let list = NSStackView()
     private let messageLabel = NSTextField(wrappingLabelWithString: "")
-    private let noteField = NSTextField()
-    private let mergeButton = NSButton(title: "Merge it", target: nil, action: nil)
+    let noteField = NSTextField()
+    let mergeButton = NSButton(title: "Merge it", target: nil, action: nil)
     private let tryButton = NSButton(title: "Try it", target: nil, action: nil)
     private let sendBackButton = NSButton(title: "Send it back", target: nil, action: nil)
     private let dismissButton = NSButton(title: "Dismiss", target: nil, action: nil)
@@ -44,6 +44,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         build()
+        noteField.stringValue = center.drafts[paneID] ?? ""
     }
 
     func show(over window: NSWindow?) {
@@ -60,6 +61,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         // Its site stops with it.
         stopTry()
+        center?.keepDraft(paneID, noteField.stringValue)
         panel.parent?.removeChildWindow(panel)
         onClose?()
     }
@@ -210,9 +212,17 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
                                         risk: ProofCard.Risk(count: risk?.total ?? 0, counts: risk?.counts ?? false),
                                         tally: ProofCard.tally(p), coverage: ProofCard.coverage(p), proofSent: row.proofSent)
         add(text(verdict.text, weight: .medium, color: Self.toneColor(verdict.tone)))
+        if !verdict.note.isEmpty { add(text(verdict.note, size: 11, color: .secondaryLabelColor)) }
         if !row.why.isEmpty { add(text("Shown because " + row.why + ".", size: 11, color: .secondaryLabelColor)) }
         if let risk { add(text("Risky changes: " + risk.text + (risk.more > 0 ? " (and \(risk.more) more)" : ""), size: 11,
                                color: risk.counts ? AppTheme.error : AppTheme.warning)) }
+
+        // Read now, not from the center's cache: it may have just been set up.
+        if !row.root.isEmpty, let hint = ProofCard.siteHint(changed: center?.changedFiles(paneID) ?? [],
+                                                            config: Verify.proofConfig(row.root), p) {
+            add(text(hint.title, weight: .medium, color: AppTheme.warning), after: 2)
+            add(text(hint.text, size: 11, color: .secondaryLabelColor))
+        }
 
         let asked = ProofCard.askedList(p)
         if !asked.isEmpty {
@@ -244,7 +254,11 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
                 add(text(ran, size: 12, mono: true))
             }
             for step in item.steps { add(text("  " + step, size: 11, color: .secondaryLabelColor, mono: true)) }
-            for a in item.assertions {
+            let expected = ProofCard.shownAssertions(item)
+            if expected.folded > 0 {
+                add(text("  ✓ \(expected.folded) expected result\(expected.folded == 1 ? "" : "s") held", size: 11, color: AppTheme.success))
+            }
+            for a in expected.shown {
                 let color: NSColor = a.state == "held" ? AppTheme.success : a.state == "failed" ? AppTheme.error : .secondaryLabelColor
                 var line = "  \(a.state == "held" ? "✓" : a.state == "failed" ? "✗" : "·") \(a.what)"
                 if !a.counts && !a.why.isEmpty { line += " (doesn't count: \(a.why))" }
@@ -292,7 +306,8 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
 
     private func updateButtons() {
         let isKept = center?.isKept(paneID) ?? false
-        mergeButton.isEnabled = !stale && !busy && mergeWay != .none
+        mergeButton.isHidden = mergeWay == .none
+        mergeButton.isEnabled = !stale && !busy
         mergeButton.toolTip = ProofCard.mergeHint(mergeWay, worker: worker, branch: branch)
         let site = !(row?.proof.site.isEmpty ?? true)
         tryButton.isEnabled = !stale && !busy && site && tryState != "starting"
@@ -444,7 +459,12 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         if panel.isVisible { updateButtons() }
     }
 
-    @objc private func sendBackClicked() {
+    /// `note` was sent: cleared, unless it was edited since.
+    func noteSent(_ note: String) {
+        if noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == note { noteField.stringValue = "" }
+    }
+
+    @objc func sendBackClicked() {
         guard let row, !stale else { return }
         let note = noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !note.isEmpty else {
@@ -454,14 +474,17 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         let text = ProofCard.sendBackText(note: note, row.proof)
         let pane = paneID.uuidString.lowercased()
         // Given to the agent as review comments are; a worker's task records it.
+        let center = self.center
+        let paneID = self.paneID
         let pasted = center?.environment.sendToAgent(paneID, text) ?? false
         let done: @MainActor @Sendable ([String: Any]?) -> Void = { [weak self] answer in
+            // The card may have closed meanwhile, keeping the note as a draft.
+            if Self.failure(answer) == nil { center?.noteSent(paneID, note) }
             guard let self else { return }
             self.busy = false
             if let why = Self.failure(answer) {
                 self.say(why, error: true)
             } else {
-                self.noteField.stringValue = ""
                 self.say("Sent back.", error: false)
             }
             self.updateButtons()

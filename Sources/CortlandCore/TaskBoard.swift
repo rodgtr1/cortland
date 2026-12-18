@@ -605,7 +605,8 @@ public enum TaskBoard {
                 + "{\"type\": \"Ada\", \"into\": \"#name\"}, {\"click\": \"text=Save\"}, {\"reload\": true}, "
                 + "{\"expect\": \"#name\", \"value\": \"Ada\"}, {\"shot\": \"Saved\"}]: Cortland starts the site, "
                 + "runs them and checks each expect. Only a part whose expected result Cortland checked counts as "
-                + "verified: a note, or a command or screenshots without expect, is shown but not trusted.\n"
+                + "verified: a note, or a command or screenshots without expect, is shown but not trusted. "
+                + Proof.guidance + "\n"
         }
         out += "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the person.\n"
         return out
