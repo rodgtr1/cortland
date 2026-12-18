@@ -494,7 +494,9 @@ final class DaemonTakeoverTests: XCTestCase {
         guard case .failed(let why)? = launcher.unreplacedDaemon() else { return XCTFail("the failed takeover is kept") }
         XCTAssertTrue(why.contains("ancient"), why)
         let notice = try XCTUnwrap(TabController.unreplacedDaemonNoticeText(.failed(why)))
-        XCTAssertTrue(notice.contains("older cortlandd") && notice.contains("End All Sessions"), notice)
+        XCTAssertTrue(notice.contains("older cortlandd")
+                      && notice.contains("Quit Cortland and choose Quit and End Sessions to finish the update"), notice)
+        XCTAssertFalse(notice.contains("End All Sessions"), "ending sessions with a window attached doesn't finish it")
     }
 
     func testTheLauncherKeepsALegacyDaemonForTheNotice() throws {

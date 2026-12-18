@@ -140,7 +140,7 @@ final class TabController: NSObject {
                 + "Quit and End Sessions to switch (that ends its sessions)."
         case .failed:
             return "Your sessions run on an older cortlandd that couldn't hand them over, so newer features "
-                + "won't work. End All Sessions, or Quit and End Sessions, finishes the update (that ends them)."
+                + "won't work. Quit Cortland and choose Quit and End Sessions to finish the update (that ends them)."
         case .notRunning, .current, .upgraded:
             return nil
         }
