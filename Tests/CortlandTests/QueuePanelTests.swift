@@ -682,6 +682,34 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertTrue(drawerShown.contains("\u{2190} Back"), "\(drawerShown)")
     }
 
+    func testRunningClockTicksInMemoryAndShowsRevisionRoundAfterSendBack() {
+        let d = FakeDaemon()
+        let start = ISO8601DateFormatter().date(from: "2026-12-17T09:46:40Z")!
+        d.replies["queue_list"] = listReply(
+            items: [[
+                "id": "q1", "state": "running", "title": "Fix",
+                "running_since": "2026-12-17T09:46:40Z",
+                "review_round": 1,
+            ]]
+        )
+        d.replies["queue_status"] = ["ok": true, "result": ["running": true]]
+        let m = model(d)
+        var nowTime = start.addingTimeInterval(180)
+        m.now = { nowTime }
+        m.active = true
+        m.follow(directory: "/r/repo", paneId: "")
+        m.refresh()
+        let askedBefore = d.asked.count
+        let firstStatus = m.view["loose"]?.arrayValue?.first?.objectValue?["status"]?.stringValue
+        XCTAssertEqual(firstStatus, "Revising (round 2) · 3m")
+        // Advancing clock and ticking updates elapsed time without hitting cortlandd.
+        nowTime = start.addingTimeInterval(360)
+        m.tickClock()
+        XCTAssertEqual(d.asked.count, askedBefore, "clock tick must not poll cortlandd")
+        let secondStatus = m.view["loose"]?.arrayValue?.first?.objectValue?["status"]?.stringValue
+        XCTAssertEqual(secondStatus, "Revising (round 2) · 6m")
+    }
+
     private func pump() {
         RunLoop.main.run(until: Date() + 0.05)
     }

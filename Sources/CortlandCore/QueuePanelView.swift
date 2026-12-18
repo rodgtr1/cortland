@@ -238,7 +238,9 @@ public enum QueuePanel {
                     e = minutesText(ran + (since.map { max(0, Int(now - $0.timeIntervalSince1970)) } ?? 0))
                 }
                 if e.isEmpty { e = elapsedText(str(o, "started"), nowMs: nowMs) }
-                var out = e.isEmpty ? "Running" : "Running · \(e)"
+                let round = o["review_round"]?.intValue ?? 0
+                let verb = round > 0 ? "Revising (round \(round + 1))" : "Running"
+                var out = e.isEmpty ? verb : "\(verb) · \(e)"
                 let shells = o["shells"]?.intValue ?? 0
                 if shells > 0 {
                     out += shells == 1 ? " · waiting on 1 background shell" : " · waiting on \(shells) background shells"

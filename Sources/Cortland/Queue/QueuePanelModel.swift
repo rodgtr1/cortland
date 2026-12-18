@@ -57,7 +57,10 @@ final class QueuePanelModel {
     private(set) var paneId = ""
     /// Shown: refreshes only while true (or `counting`).
     var active = false {
-        didSet { if active && !oldValue && dirty { refresh() } }
+        didSet {
+            if active && !oldValue && dirty { refresh() }
+            syncClock()
+        }
     }
     /// Keeps `attention` live while not shown.
     var counting = false {
@@ -84,6 +87,12 @@ final class QueuePanelModel {
     private var dirty = true
     private var generation = 0
     private var pendingRefresh = false
+    private var lastItems: [JSONValue] = []
+    private var lastStacks: [JSONValue] = []
+    /// 30-second in-memory timer that updates elapsed minutes on running items
+    /// (matching Linux's QueueModel::m_clock) — zero daemon polling, and runs
+    /// only while `active` and at least one item is running/checking/reviewing.
+    nonisolated(unsafe) private var clockTimer: Timer?
     nonisolated(unsafe) private var observer: NSObjectProtocol?
 
     init(send: @escaping Send = QueuePanelModel.liveSend, observeEvents: Bool = true) {
@@ -96,6 +105,7 @@ final class QueuePanelModel {
     }
 
     deinit {
+        clockTimer?.invalidate()
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
@@ -181,7 +191,10 @@ final class QueuePanelModel {
             status = [:]
             proposals = []
             itemsById = [:]
+            lastItems = []
+            lastStacks = []
             errors = []
+            syncClock()
             setAttention(0)
             onChange?()
             return
@@ -194,15 +207,49 @@ final class QueuePanelModel {
         proposals = (res["proposals"]?.arrayValue ?? []).compactMap(\.objectValue)
         let statusReply = Self.json(stat ?? [:])
         status = statusReply["ok"]?.boolValue == true ? statusReply["result"]?.objectValue ?? [:] : [:]
-        let items = res["items"]?.arrayValue ?? []
+        lastItems = res["items"]?.arrayValue ?? []
+        lastStacks = res["stacks"]?.arrayValue ?? []
         itemsById = [:]
-        for v in items {
+        for v in lastItems {
             if let o = v.objectValue, let id = o["id"]?.stringValue { itemsById[id] = o }
         }
-        view = QueuePanel.view(items: items, stacks: res["stacks"]?.arrayValue ?? [],
+        reshape()
+        syncClock()
+        setAttention(QueuePanel.attention(counts: counts, proposals: proposals.count))
+        onChange?()
+    }
+
+    private func reshape() {
+        view = QueuePanel.view(items: lastItems, stacks: lastStacks,
                                nowMs: Int64(now().timeIntervalSince1970 * 1000), defaultWorker: defaultWorker,
                                runnerOn: status.isEmpty || runnerOn, gh: status["gh"]?.boolValue ?? true)
-        setAttention(QueuePanel.attention(counts: counts, proposals: proposals.count))
+    }
+
+    private var hasTickingItems: Bool {
+        lastItems.contains { v in
+            guard let o = v.objectValue else { return false }
+            let st = o["state"]?.stringValue ?? ""
+            if st == "running" || st == "checking" { return true }
+            return st == "review" && o["agent_review"]?.stringValue == "reviewing"
+        }
+    }
+
+    private func syncClock() {
+        let need = active && hasTickingItems
+        if need && clockTimer == nil {
+            clockTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tickClock() }
+            }
+        } else if !need, let t = clockTimer {
+            t.invalidate()
+            clockTimer = nil
+        }
+    }
+
+    /// Recomputes elapsed times in memory without hitting cortlandd.
+    func tickClock() {
+        guard loaded, error.isEmpty, hasTickingItems else { syncClock(); return }
+        reshape()
         onChange?()
     }
 
