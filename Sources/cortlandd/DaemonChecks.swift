@@ -36,20 +36,20 @@ extension DaemonServer {
             self.runProcessAsync(executable: "/usr/bin/git", arguments: ["-C", root] + args, timeoutMs: 5000,
                                  environment: Self.gitEnvironment()) { next($0) }
         }
-        env.spawn = { [weak self] command, directory, timeoutSeconds, done in
-            guard let self else { return 0 }
-            return self.runProcessAsync(
-                executable: "/bin/sh", arguments: ["-c", command], timeoutMs: timeoutSeconds * 1000,
-                directory: directory, environment: self.checkEnvironment(), ownGroup: true, mergeOutput: true,
-                keepTail: true, maxOutputBytes: Verify.maxOutputBytes
-            ) { result in
-                // A command that couldn't start says why where its output goes.
-                var output = result.stdout
-                if result.terminationStatus == -1, !result.timedOut, output.isEmpty { output = result.stderr }
-                done(Int(result.terminationStatus), Data(output.utf8), result.timedOut)
-            }
+        env.gitEnv = { [weak self] root, args, extra, next in
+            guard let self else { return next(nil) }
+            self.runProcessAsync(executable: "/usr/bin/git", arguments: ["-C", root] + args, timeoutMs: 60_000,
+                                 environment: Self.gitEnvironment(extra.map { "\($0.key)=\($0.value)" })) { next($0) }
         }
-        env.cancel = { [weak self] id in self?.cancelProcessAsync(id) }
+        env.spawn = { [weak self] request, lock, done in
+            guard let self else {
+                done(Verify.Ended(state: .failed, exitCode: -1, output: Data("cortlandd is ending".utf8), durationMs: 0))
+                return {}
+            }
+            let id = self.runCheckAsync(request, lock: lock, done: done)
+            return { [weak self] in self?.cancelProcessAsync(id) }
+        }
+        env.commandEnvironment = { [weak self] in self?.checkEnvironment() ?? [:] }
         // As mail: typed in once an agent is there to read it, kept until then.
         env.sendToAgent = { [weak self] pane, text in
             guard let self, let s = self.findSession(paneId: pane), self.ownsChecks(s) else { return false }
@@ -82,7 +82,7 @@ extension DaemonServer {
 
     /// What check commands run in: a window's environment, whose PATH has the
     /// person's tools, when one has attached (as spawnHeadlessSession).
-    func checkEnvironment() -> [String] {
+    func checkEnvironment() -> [String: String] {
         var env: [String: String] = [:]
         let base = windowEnv.isEmpty ? ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" } : windowEnv
         for entry in base {
@@ -91,7 +91,7 @@ extension DaemonServer {
         }
         env["NO_COLOR"] = "1"
         env["CORTLAND_VERIFY"] = "1"
-        return env.map { "\($0.key)=\($0.value)" }
+        return env
     }
 
     func runChecksLater() {
@@ -284,6 +284,7 @@ extension DaemonServer {
     /// Tells the window, and the task's log, what changed about a session's checks.
     func updateChecks() {
         guard let model = headlessChecksModel else { return }
+        startHeldProofRuns()
         for s in orderedSessions() where ownsChecks(s) {  // an ended one keeps its last result
             let pane = s.paneId
             let now = model.status(pane: pane)
@@ -314,41 +315,49 @@ extension DaemonServer {
     /// answers it (AutomationCoordinator.verifyResponse).
     func runChecksFor(_ client: ControlClient, session s: Session, wait: Bool) {
         let fd = client.fd
+        runChecks(session: s, wait: wait) { [weak self] response in
+            guard let self, let c = self.controlClients[fd], !c.closed else { return }
+            self.replyControl(c, response)
+        }
+    }
+
+    /// The session's checks, run here: `answer` gets the whole response.
+    func runChecks(session s: Session, wait: Bool, answer: @escaping ([String: JSONValue]) -> Void) {
         let pane = s.paneId
-        let run = { [weak self] (root: String) in
-            guard let self else { return }
-            self.headlessChecks.runForPane(pane, root: root, wait: wait) { [weak self] reply in
-                guard let self, let c = self.controlClients[fd], !c.closed else { return }
-                switch reply {
-                case .failed(let error):
-                    self.replyControl(c, ipcFail(error))
-                case .started(let root):
-                    self.replyControl(c, ipcOk(["root": .string(root), "status": .string("running")]))
-                case .finished(let root, let status, let checks, let reused):
-                    var result: [String: JSONValue] = [
-                        "root": .string(root),
-                        "status": .string(status),
-                        "passed": .number(Double(checks.filter { $0.state == .passed }.count)),
-                        "failed": .number(Double(checks.filter { $0.state.isFailure }.count)),
-                        "checks": .array(checks.map { c in
-                            .object([
-                                "name": .string(c.name),
-                                "command": .string(c.command),
-                                "state": .string(c.state == .timedOut ? "timed_out" : c.state.rawValue),
-                                "exit_code": .number(Double(c.exitCode)),
-                                "duration_ms": .number(Double(c.durationMs)),
-                                "output_tail": .string(c.outputTail),
-                            ])
-                        }),
-                    ]
-                    // Nothing ran: the last run passed on these same files.
-                    if reused { result["reused"] = .bool(true) }
-                    self.replyControl(c, ipcOk(result))
-                }
+        findRepositoryRootAsync(from: s.currentCwd) { [weak self] root in
+            guard let self else { return answer(ipcFail("cortlandd is ending")) }
+            self.headlessChecks.runForPane(pane, root: root ?? "", wait: wait) { reply in
+                answer(Self.checksResponse(reply))
             }
         }
-        findRepositoryRootAsync(from: s.currentCwd) { root in
-            run(root ?? "")
+    }
+
+    /// A reply of the checks as the control socket answers it.
+    static func checksResponse(_ reply: HeadlessChecks.Reply) -> [String: JSONValue] {
+        switch reply {
+        case .failed(let error):
+            return ipcFail(error)
+        case .started(let root):
+            return ipcOk(["root": .string(root), "status": .string("running")])
+        case .finished(let root, let status, let checks, let reused, let evidence):
+            var result: [String: JSONValue] = [
+                "root": .string(root),
+                "status": .string(status),
+                "passed": .number(Double(checks.filter { $0.state == .passed }.count)),
+                "failed": .number(Double(checks.filter { $0.state.isFailure }.count)),
+                "checks": .array(checks.map { encodedJSON(Verify.CheckJSON($0)) }),
+                "evidence": encodedJSON(evidence),
+            ]
+            // Nothing ran: the last run passed on these same files.
+            if reused { result["reused"] = .bool(true) }
+            return ipcOk(result)
         }
+    }
+
+    /// Any Encodable as JSON.
+    static func encodedJSON(_ value: some Encodable) -> JSONValue {
+        guard let data = try? JSONEncoder().encode(value),
+              let json = try? JSONDecoder().decode(JSONValue.self, from: data) else { return .null }
+        return json
     }
 }

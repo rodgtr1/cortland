@@ -53,7 +53,9 @@ public struct WorktreeCore: Sendable {
     private func runGit(repositoryRoot: String, arguments: [String]) throws -> ProcessResult {
         try runner.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/git"),
-            arguments: ["-C", repositoryRoot] + arguments,
+            // core.fsmonitor names a program git runs: never one a
+            // repository's config chose.
+            arguments: ["-c", "core.fsmonitor=false", "-C", repositoryRoot] + arguments,
             currentDirectoryURL: URL(fileURLWithPath: repositoryRoot),
             environment: nil,
             timeout: ProcessRunner.defaultTimeout

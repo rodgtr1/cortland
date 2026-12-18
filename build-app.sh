@@ -132,11 +132,6 @@ echo "📋 Adding cortland-agent-status CLI..."
 cp ".build/release/cortland-agent-status" "${BUILD_DIR}/${BUNDLE_NAME}/Contents/MacOS/cortland-agent-status"
 chmod +x "${BUILD_DIR}/${BUNDLE_NAME}/Contents/MacOS/cortland-agent-status"
 
-# Create cortland-mcp MCP server in bundle (Model Context Protocol)
-echo "📋 Adding cortland-mcp MCP server..."
-cp ".build/release/cortland-mcp" "${BUILD_DIR}/${BUNDLE_NAME}/Contents/MacOS/cortland-mcp"
-chmod +x "${BUILD_DIR}/${BUNDLE_NAME}/Contents/MacOS/cortland-mcp"
-
 # Create cortland-telemetry helper in bundle (Stop-hook token/cost reporter)
 echo "📋 Adding cortland-telemetry helper..."
 cp ".build/release/cortland-telemetry" "${BUILD_DIR}/${BUNDLE_NAME}/Contents/MacOS/cortland-telemetry"
@@ -168,6 +163,15 @@ mkdir -p "${DELEGATE_DEST}/agents"
 cp "${DELEGATE_SOURCE}/SKILL.md" "${DELEGATE_DEST}/SKILL.md"
 cp "${DELEGATE_SOURCE}/agents/openai.yaml" "${DELEGATE_DEST}/agents/openai.yaml"
 
+# The cortland-queue skill: always installed beside cortland-panes, and
+# InstalledSkillRefresher keeps it current, as on Linux.
+echo "📋 Adding cortland-queue skill..."
+QUEUE_SOURCE=".claude/skills/cortland-queue"
+QUEUE_DEST="${BUILD_DIR}/${BUNDLE_NAME}/Contents/Resources/skills/cortland-queue"
+mkdir -p "${QUEUE_DEST}/agents"
+cp "${QUEUE_SOURCE}/SKILL.md" "${QUEUE_DEST}/SKILL.md"
+cp "${QUEUE_SOURCE}/agents/openai.yaml" "${QUEUE_DEST}/agents/openai.yaml"
+
 # Code-sign the bundle (helpers first, main app last) with a stable identity.
 if security find-identity -p codesigning -v 2>/dev/null | grep -q "${SIGN_IDENTITY}"; then
     echo "🔏 Signing with '${SIGN_IDENTITY}'..."
@@ -192,7 +196,7 @@ if security find-identity -p codesigning -v 2>/dev/null | grep -q "${SIGN_IDENTI
         --sign "${SIGN_IDENTITY}" \
         "${BUILD_DIR}/${BUNDLE_NAME}/Contents/Frameworks/Sparkle.framework"
 
-    for HELPER in cortland-ctl cortland-agent-status cortland-mcp cortland-telemetry cortlandd; do
+    for HELPER in cortland-ctl cortland-agent-status cortland-telemetry cortlandd; do
         codesign --force ${RUNTIME_FLAG} ${TIMESTAMP_FLAG} \
             --entitlements Cortland.entitlements \
             --sign "${SIGN_IDENTITY}" \
@@ -256,6 +260,3 @@ echo ""
 echo "🛠️  To add CLI tools to PATH:"
 echo "   ln -sf /Applications/${BUNDLE_NAME}/Contents/MacOS/cortland-ctl /usr/local/bin/cortland-ctl"
 echo "   ln -sf /Applications/${BUNDLE_NAME}/Contents/MacOS/cortland-agent-status /usr/local/bin/cortland-agent-status"
-echo ""
-echo "🔌 To register the MCP server with Claude Code:"
-echo "   claude mcp add --scope user cortland /Applications/${BUNDLE_NAME}/Contents/MacOS/cortland-mcp"

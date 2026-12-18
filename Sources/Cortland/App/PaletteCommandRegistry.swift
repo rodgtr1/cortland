@@ -50,6 +50,8 @@ protocol PaletteCommandHost: AnyObject {
     func showQuickOpen()
     func showSessions()
     func showPreferences()
+    /// Opens first-run setup again (OnboardingWindowController).
+    func showOnboarding()
     func openConfigFile()
     /// Hands the active tab's agent off to a fresh session of the same CLI.
     func continueActiveTabInFreshSession()
@@ -63,6 +65,8 @@ protocol PaletteCommandHost: AnyObject {
     /// enabled = true). Off by default; gates both the ⌃` chord and the
     /// palette entry.
     var isArcadeEnabled: Bool { get }
+    /// `[queue] enabled`: the Queue panel's palette entry shows only while on.
+    var isQueueEnabled: Bool { get }
 
     // Skills
     /// Skill roots to scan for palette-tagged skills, in precedence order
@@ -158,6 +162,12 @@ final class PaletteCommandRegistry {
         )
 
         actions.append(
+            PaletteAction(title: "Show First-Run Setup", subtitle: "Connect agents and find your way in", symbolName: "sparkles.rectangle.stack") { [weak self] in
+                self?.host?.showOnboarding()
+            }
+        )
+
+        actions.append(
             PaletteAction(title: "Edit Config File", subtitle: "config.toml", symbolName: "doc.badge.gearshape") { [weak self] in
                 self?.host?.openConfigFile()
             }
@@ -199,6 +209,16 @@ final class PaletteCommandRegistry {
             actions.append(
                 PaletteAction(title: "End All Sessions", subtitle: "End every agent and command in cortlandd", symbolName: "stop.circle") { [weak self] in
                     self?.host?.stopAllSessions()
+                }
+            )
+        }
+
+        // The work queue, while it's on.
+        if host?.isQueueEnabled == true {
+            actions.append(
+                PaletteAction(title: "Queue: Show Panel", subtitle: KeyboardCommand.showPanel(.queue).displayShortcut,
+                              symbolName: "checklist") { [weak self] in
+                    self?.host?.showPanel(.queue)
                 }
             )
         }
@@ -305,4 +325,8 @@ final class PaletteCommandRegistry {
             ApprovalQueue.shared.resolveOldest(accepted: accept)
         }
     }
+}
+
+extension PaletteCommandHost {
+    func showOnboarding() {}
 }

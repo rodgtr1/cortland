@@ -1,11 +1,16 @@
 ---
 name: delegate
-description: Delegate an implementation task to a worker agent in a visible Cortland pane, supervise it, then independently review the result and iterate with feedback until it passes. Runs as a one-worker Cortland task, so the worker gets the user's request verbatim and reports back on its own. The worker defaults to the supervisor's own model; say "cheap" for the smaller model in the same family, or name any Claude, Codex or Gemini model ("delegate sonnet", "delegate hydrogen", "delegate codex astra"), which is looked up from the CLIs' own model lists. Use when the user says "delegate this", "have opus do this", "send this to a worker", "spin up a worker for this", or wants the calling agent to hand off build work and act as the reviewer. The worker is a separate interactive CLI process driven via cortland-ctl; the caller stays as supervisor.
+description: Delegate an implementation task to a worker agent in a visible Cortland pane, supervise it, then independently review the result and iterate with feedback until it passes. Runs as a one-worker Cortland task, so the worker gets the user's request verbatim and reports back on its own. The worker defaults to the supervisor's own model; say "cheap" for the smaller model in the same family, or name any Claude, Codex or Gemini model ("delegate sonnet", "delegate hydrogen", "delegate codex astra"), which is looked up from the CLIs' own model lists. Quick, in-place one-offs in the current checkout; for isolated branch/worktree or stacked work, use the cortland-queue skill instead. Use when the user says "delegate this", "have opus do this", "send this to a worker", "spin up a worker for this", or wants the calling agent to hand off build work and act as the reviewer. The worker is a separate interactive CLI process driven via cortland-ctl; the caller stays as supervisor.
 cortland-palette: true
 cortland-palette-label: Delegate to Worker
 ---
 
 # Delegate
+
+**Delegate vs Queue.** Delegate is for quick, synchronous, in-place one-offs: the worker edits the
+current checkout and branch and you review it right here, with no worktree, branch or PR.
+For tracked, isolated, asynchronous work (own worktree and branch, independent reviewer,
+stacked phases), use the `cortland-queue` skill instead.
 
 Hand a well-specified task to one worker agent in a split pane, then review its
 work yourself (the diff, the tests, its report) and send it feedback until the
@@ -120,11 +125,11 @@ cortland-ctl task spawn tk3f9 --role impl \
 # {"worker":"tk3f9.1","name":"impl","pane_id":"…"}
 ```
 
-- **Checks.** If the project has Cortland checks (`.cortland/verify.toml`),
-  say "`cortland-ctl verify --wait` passes" in done-when instead of naming the
-  same build and test commands.
 - **No prompt in the command.** Cortland writes it. `--part` holds up to 8000
   characters and `--done-when` 4000; longer detail goes in `task note`.
+- **Checks.** If the project has checks set up for Cortland (a
+  `.cortland/verify.toml`, or `[verify]` in Cortland's config), make done-when
+  "`cortland-ctl verify --wait` passes" rather than listing those commands.
 - The worker id (`tk3f9.1`) works anywhere a pane does.
 - Default to the same checkout, since you are reviewing, not editing. If you
   or another agent are editing the same files, add `--worktree <branch>`.
@@ -166,18 +171,32 @@ review against what the user asked, then:
 
 - `git status` and `git diff` (in the worker's worktree if it has one): read
   the actual changes.
-- Run the done-when commands yourself, except those the project's checks
-  cover: for these, `cortland-ctl verify --pane <worker> --wait` (give it
-  several minutes). Cortland runs the checks once the worker reports, and this
-  waits for that run; building alongside it makes both wait on each other.
-  If it says there are no checks, run the commands.
+- Run the checks with `cortland-ctl verify --pane <worker> --wait`, which joins
+  the run Cortland starts after a report. Don't run the same commands
+  yourself meanwhile: two builds in one checkout get in each other's way. Run
+  any done-when commands the checks don't cover, or all of them if there are
+  no checks.
 - Check for scope creep: files or behavior the part didn't call for.
+- Read its proof: `cortland-ctl task status tk3f9` (JSON). The worker's
+  `proof` is judged as the person's proof card judges it: `outcome` is
+  `verified` only when Cortland itself checked every part and no requirement
+  of the request is `missing`; `failed`, `pending` or `needs_a_look`
+  otherwise. Look at each `parts[]` entry's `outcome`, `source` (`agent` is
+  its word only), `error`, `assertions` and `shots` (screenshot files you can
+  open), and at `asked[]` for requirements no part covers. No `proof` means it
+  sent none (or none since your last feedback). Don't accept a `failed` part,
+  a `missing` requirement or results you can't check: put them in your
+  feedback and ask for proof again.
 
 **If it fails**, send one consolidated round of feedback, not a drip:
 
 ```sh
 cortland-ctl send tk3f9.1 "Review feedback: <specific defects, file:line>. Fix these, rerun <checks>, and report again."
 ```
+
+Your message sets its proof aside (so does the person's Send it back on the
+proof card): `task status` shows none until it sends proof for the fixed
+work, so a stale pass can't be mistaken for the new one.
 
 Then wait again (step 4). **Two feedback rounds at most.** If it still fails,
 stop and tell the user honestly what's wrong rather than looping.

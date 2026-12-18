@@ -93,7 +93,7 @@ nonisolated struct WorktreeService: Sendable {
             throw WorktreeError.notAGitRepository
         }
 
-        let status = try git.run(repositoryRoot: primaryRoot, arguments: ["status", "--porcelain"])
+        let status = try git.run(repositoryRoot: primaryRoot, arguments: GitService.statusArguments(["--porcelain"]))
         guard status.succeeded else {
             throw WorktreeError.gitFailed("unable to read status of the primary checkout")
         }
@@ -117,7 +117,7 @@ nonisolated struct WorktreeService: Sendable {
     func mergeCheck(worktreePath: String, branch: String, target: String, repoRoot: String) -> WorktreeMergeCheck {
         let ahead = commitsAhead(branch: branch, target: target, repoRoot: repoRoot)
         var listing = (files: [String](), total: 0)
-        if let status = try? git.run(repositoryRoot: worktreePath, arguments: ["status", "--porcelain", "--untracked-files=all"]),
+        if let status = try? git.run(repositoryRoot: worktreePath, arguments: GitService.statusArguments(["--porcelain", "--untracked-files=all"])),
            status.succeeded {
             listing = WorktreeMergeFeedback.stageAllFiles(fromPorcelain: status.stdout)
         }

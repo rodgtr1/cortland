@@ -655,6 +655,45 @@ final class TabController: NSObject {
         host?.didKeepHeadlessWorker(worker.paneID)
     }
 
+    /// A queue stack's tab (docs/queue.md, "Where workers live"): its
+    /// headless workers together in one ordinary tab, `Queue · <stack title>`.
+    /// A worker already in a tab stays there; with none left headless, the
+    /// tab holding the first of `paneIDs` is shown. False when none is open.
+    @discardableResult
+    func keepStackAsTab(_ workers: [HeadlessWorker], paneIDs: [UUID], title: String) -> Bool {
+        let headless = workers.filter { w in !tabs.contains { !$0.isAgentView && $0.panes.contains { $0.id == w.paneID } } }
+        guard !headless.isEmpty else {
+            guard let index = tabs.firstIndex(where: { t in !t.isAgentView && t.panes.contains { paneIDs.contains($0.id) } })
+            else { return false }
+            switchToTab(index: index)
+            return true
+        }
+        if headless.contains(where: { $0.paneID == agentViewPane }) { closeAgentView(keepFocus: true) }
+        let tab = TabModel(createInitialPane: false)
+        for worker in headless {
+            let pane = PaneModel(id: worker.paneID)
+            pane.createTerminalViewController(
+                config: config,
+                initialDirectory: Self.validatedRestoredDirectory(worker.cwd),
+                session: SavedSession(id: worker.sessionID, command: worker.isCommand ? true : nil),
+                keepHeadless: false,
+                takeOver: false
+            )
+            tab.panes.append(pane)
+        }
+        tab.customTitle = title
+        for pane in tab.panes {
+            pane.terminalViewController?.onReopenFailed = { [weak self, weak pane] in
+                if let pane { self?.closePanes([pane]) }
+            }
+        }
+        guard installTab(tab) else { return false }
+        restoreFocus(for: tab)
+        saveSession()
+        for worker in headless { host?.didKeepHeadlessWorker(worker.paneID) }
+        return true
+    }
+
     /// Ends every session in cortlandd and closes the panes that had them.
     /// `confirm` is asked first, with how many there are; `report` is told why
     /// nothing was stopped.

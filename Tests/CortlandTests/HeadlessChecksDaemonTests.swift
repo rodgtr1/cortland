@@ -762,6 +762,114 @@ while True:
         XCTAssertEqual(runs, 5)
     }
 
+    /// Drops a control request in the agent's folder; `answer` waits for its reply.
+    private func post(_ agent: Agent, _ request: [String: Any]) throws -> URL {
+        let tag = UUID().uuidString.prefix(8)
+        try JSONSerialization.data(withJSONObject: request).write(to: agent.dir.appendingPathComponent("\(tag).req"),
+                                                                  options: .atomic)
+        return agent.dir.appendingPathComponent("\(tag).rep")
+    }
+
+    private func answer(_ rep: URL, timeout: TimeInterval = 30) throws -> [String: Any] {
+        try waitUntil("a reply", timeout: timeout) { FileManager.default.fileExists(atPath: rep.path) }
+        return (try? JSONSerialization.jsonObject(with: Data(contentsOf: rep)) as? [String: Any]) ?? [:]
+    }
+
+    func testALockWaitDoesNotCountAgainstAHeadlessChecksTimeout() throws {
+        // 1 s to run: the first waits 2 s for a lock, then passes; the second
+        // waits longer than lock_wait_seconds and gives up.
+        try startDaemon(config: """
+        [verify]
+        timeout_seconds = 1
+        lock_wait_seconds = 3
+        commands = [
+          { name = "build", run = '''echo "waiting build" >&$CORTLAND_LOCK_FD; sleep 2; echo acquired >&$CORTLAND_LOCK_FD''' },
+          { name = "db", run = '''echo "waiting db" >&$CORTLAND_LOCK_FD; sleep 20''' },
+        ]
+        """)
+        let repo = try makeRepo()
+        let (lead, task) = try startLead(in: repo)
+        let worker = try startWorker(lead: lead, task: task)
+        let reply = try sendControl(["action": "verify_run", "pane_id": worker.pane, "wait": true], timeout: 30)
+        let result = try XCTUnwrap(reply["result"] as? [String: Any], "\(reply)")
+        let checks = try XCTUnwrap(result["checks"] as? [[String: Any]])
+        XCTAssertEqual(checks.map { $0["state"] as? String }, ["passed", "wait_timed_out"], "\(checks)")
+        XCTAssertEqual(checks[0]["lock"] as? String, "build")
+        XCTAssertGreaterThanOrEqual(checks[0]["lock_wait_ms"] as? Int ?? 0, 1500)
+        XCTAssertLessThan(checks[0]["run_ms"] as? Int ?? 9999, 1000)
+        XCTAssertEqual(checks[1]["exit_kind"] as? String, "wait_timeout")
+        XCTAssertTrue((checks[1]["reason"] as? String ?? "").hasPrefix("gave up after waiting 3 s for db"), "\(checks[1])")
+        XCTAssertEqual(result["failed"] as? Int, 1)
+        XCTAssertNotNil(result["checks_wait_ms"])
+        let evidence = try XCTUnwrap(result["evidence"] as? [String: Any])
+        XCTAssertEqual(evidence["revision"] as? String,
+                       try git(repo, ["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines))
+        XCTAssertEqual(evidence["tree"] as? String, evidence["tree_after"] as? String)
+        XCTAssertNil(evidence["inputs_changed"])
+    }
+
+    func testHeavyChecksInWorktreesOfOneRepositoryTakeTurns() throws {
+        try startDaemon(config: "[queue]\nheavy_checks = 1\n" + verifyTable(sleep: 3))
+        try "".write(to: root.appendingPathComponent("pass"), atomically: true, encoding: .utf8)
+        let repo = try makeRepo()
+        let tree = root.appendingPathComponent("wt")
+        try git(repo, ["worktree", "add", "-q", "--detach", tree.path])
+        let (leadA, taskA) = try startLead(in: repo)
+        let (leadB, taskB) = try startLead(in: tree)
+        let a = try startWorker(lead: leadA, task: taskA)
+        let b = try startWorker(lead: leadB, task: taskB)
+
+        let first = try post(a, ["action": "verify_run", "wait": true])
+        try waitUntil("A's checks start") { self.runs == 1 }
+        let second = try post(b, ["action": "verify_run", "wait": true])
+        usleep(300_000)
+        // Without --wait: told at once that it waits, and why.
+        let told = try XCTUnwrap(try sendControl(["action": "verify_run", "pane_id": b.pane])["result"] as? [String: Any])
+        XCTAssertEqual(told["status"] as? String, "waiting", "\(told)")
+        XCTAssertTrue((told["reason"] as? String ?? "").hasPrefix("waiting for heavy checks: 1 of 1 at once in repo running"),
+                      "\(told)")
+        XCTAssertEqual(runs, 1, "B's checks haven't started")
+
+        let ra = try XCTUnwrap(try answer(first)["result"] as? [String: Any])
+        let rb = try XCTUnwrap(try answer(second)["result"] as? [String: Any])
+        XCTAssertEqual(ra["passed"] as? Int, 1, "\(ra)")
+        XCTAssertEqual(rb["passed"] as? Int, 1, "\(rb)")
+        XCTAssertLessThan(ra["checks_wait_ms"] as? Int ?? -1, 1000)
+        XCTAssertGreaterThanOrEqual(rb["checks_wait_ms"] as? Int ?? 0, 1500, "B waited for A's run")
+        XCTAssertEqual(runs, 2, "B's waiting calls shared one run")
+
+        // Another repository doesn't wait for this one's permit.
+        let other = try makeRepo("other")
+        let (leadC, taskC) = try startLead(in: other)
+        let c = try startWorker(lead: leadC, task: taskC)
+        try "x\n".write(to: repo.appendingPathComponent("changed.txt"), atomically: true, encoding: .utf8)
+        let busy = try post(a, ["action": "verify_run", "wait": true, "full": true])
+        try waitUntil("A's checks start again") { self.runs == 3 }
+        let free = try XCTUnwrap(try sendControl(["action": "verify_run", "pane_id": c.pane])["result"] as? [String: Any])
+        XCTAssertEqual(free["status"] as? String, "running", "\(free)")
+        _ = try answer(busy)
+    }
+
+    func testAWaitForTheHeavyCheckPermitGivesUpAfterCheckWait() throws {
+        try startDaemon(config: "[queue]\nheavy_checks = 1\ncheck_wait = \"1s\"\n" + verifyTable(sleep: 4))
+        let repo = try makeRepo()
+        let tree = root.appendingPathComponent("wt")
+        try git(repo, ["worktree", "add", "-q", "--detach", tree.path])
+        let (leadA, taskA) = try startLead(in: repo)
+        let (leadB, taskB) = try startLead(in: tree)
+        let a = try startWorker(lead: leadA, task: taskA)
+        let b = try startWorker(lead: leadB, task: taskB)
+        let first = try post(a, ["action": "verify_run", "wait": true])
+        try waitUntil("A's checks start") { self.runs == 1 }
+        let started = Date()
+        let gaveUp = try run(b, ["action": "verify_run", "wait": true])
+        XCTAssertEqual(gaveUp["ok"] as? Bool, false, "\(gaveUp)")
+        XCTAssertEqual(gaveUp["error"] as? String, "gave up after waiting 1s for repo's heavy checks (check_wait)")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3.5)
+        _ = try answer(first)
+        XCTAssertEqual(runs, 1, "B's checks never ran")
+    }
+
     func testChecksKeepCortlanddUpAndStopWhenTheSessionEnds() throws {
         try startDaemon(config: "[verify]\ncommands = [{ name = \"slow\", run = \"echo $$ > \(root.path)/check.pid; exec sleep 30\" }]\n",
                         idleTimeoutMs: 300, extraArgs: ["--exited-ttl", "0"])

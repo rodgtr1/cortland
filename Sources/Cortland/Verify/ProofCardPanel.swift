@@ -1,0 +1,483 @@
+import Cocoa
+import CortlandCore
+import CortlandDaemonProtocol
+import CortlandProof
+
+/// A proof card (cortland-linux ProofCard and ProofCardView.qml), opened from
+/// an Agents panel row's proof line. Top to bottom: the summary, the verdict
+/// from the checks, the risky change alarm and how each part was judged,
+/// what the person asked for (when the request had a checklist), each part
+/// the agent listed with what Cortland ran and its judgment, then Merge it,
+/// Try it and Send it back. It goes stale (the actions off) when the agent
+/// starts another turn, and stays after the pane closes until dismissed.
+@MainActor
+final class ProofCardPanel: NSObject, NSWindowDelegate {
+    let paneID: UUID
+    var onClose: (() -> Void)?
+
+    private weak var center: ProofCenter?
+    private let panel: NSPanel
+    private let list = NSStackView()
+    private let messageLabel = NSTextField(wrappingLabelWithString: "")
+    private let noteField = NSTextField()
+    private let mergeButton = NSButton(title: "Merge it", target: nil, action: nil)
+    private let tryButton = NSButton(title: "Try it", target: nil, action: nil)
+    private let sendBackButton = NSButton(title: "Send it back", target: nil, action: nil)
+    private let dismissButton = NSButton(title: "Dismiss", target: nil, action: nil)
+
+    private(set) var stale = false
+    private var agent = ""
+    private var worker = ""
+    private var row: ProofInbox.Row?
+    private var mergeWay: ProofCard.MergeWay = .none
+    private var branch = ""
+    /// Try it: "", "starting" or "running".
+    private(set) var tryState = ""
+    private var busy = false
+
+    init(paneID: UUID, center: ProofCenter) {
+        self.paneID = paneID
+        self.center = center
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 680, height: 560),
+                        styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: true)
+        super.init()
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        build()
+    }
+
+    func show(over window: NSWindow?) {
+        if let window, panel.parent == nil {
+            let frame = window.frame
+            panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.midY - panel.frame.height / 2))
+            window.addChildWindow(panel, ordered: .above)
+        }
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func close() { panel.close() }
+
+    func windowWillClose(_ notification: Notification) {
+        // Its site stops with it.
+        stopTry()
+        panel.parent?.removeChildWindow(panel)
+        onClose?()
+    }
+
+    // MARK: - What it shows
+
+    func load(agent: String, row: ProofInbox.Row, worker: String, stale: Bool) {
+        let first = self.row == nil
+        self.agent = agent
+        self.worker = worker
+        if stale && !self.stale { stopTry() }
+        self.stale = stale
+        if !first, self.row == row { return updateButtons() }
+        self.row = row
+        panel.title = (row.title.isEmpty ? Proof.cardTitle(proofSent: row.proofSent) : row.title)
+            + (agent.isEmpty ? "" : " · \(agent)")
+        if first { lookAtCheckout() }
+        rebuild()
+    }
+
+    /// The proof went (a new turn began, it was sent back): keep what's
+    /// shown, and say so. Its site stops, so the agent's next proof can start
+    /// its own at the same url.
+    func markStale() {
+        guard !stale else { return }
+        stale = true
+        stopTry()
+        rebuild()
+    }
+
+    private func build() {
+        let content = NSView()
+        list.orientation = .vertical
+        list.alignment = .leading
+        list.spacing = 8
+        list.translatesAutoresizingMaskIntoConstraints = false
+        let document = ProofFlippedView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(list)
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.documentView = document
+
+        messageLabel.font = NSFont.systemFont(ofSize: 12)
+        messageLabel.isHidden = true
+        noteField.placeholderString = "What to fix (Send it back)"
+        mergeButton.target = self
+        mergeButton.action = #selector(mergeClicked)
+        tryButton.target = self
+        tryButton.action = #selector(tryClicked)
+        sendBackButton.target = self
+        sendBackButton.action = #selector(sendBackClicked)
+        dismissButton.target = self
+        dismissButton.action = #selector(dismissClicked)
+        let closeButton = NSButton(title: "Close", target: self, action: #selector(closeClicked))
+        closeButton.keyEquivalent = "\u{1b}"
+        let buttons = NSStackView(views: [mergeButton, tryButton, noteField, sendBackButton, dismissButton, closeButton])
+        buttons.orientation = .horizontal
+        buttons.spacing = 8
+        noteField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        for v in [scroll, messageLabel, buttons] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            document.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            list.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            list.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            list.topAnchor.constraint(equalTo: document.topAnchor),
+            list.bottomAnchor.constraint(equalTo: document.bottomAnchor),
+            messageLabel.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 8),
+            messageLabel.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
+            messageLabel.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
+            buttons.topAnchor.constraint(equalTo: messageLabel.bottomAnchor, constant: 8),
+            buttons.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
+            buttons.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
+            buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
+        ])
+        panel.contentView = content
+    }
+
+    private func text(_ s: String, size: CGFloat = 12, weight: NSFont.Weight = .regular, color: NSColor = .labelColor,
+                      mono: Bool = false) -> NSTextField {
+        let field = NSTextField(wrappingLabelWithString: s)
+        field.font = mono ? NSFont.monospacedSystemFont(ofSize: size - 1, weight: weight) : NSFont.systemFont(ofSize: size, weight: weight)
+        field.textColor = color
+        field.isSelectable = true
+        return field
+    }
+
+    static func toneColor(_ tone: String) -> NSColor {
+        switch tone {
+        case "good": return AppTheme.success
+        case "bad": return AppTheme.error
+        case "warn": return AppTheme.warning
+        default: return .secondaryLabelColor
+        }
+    }
+
+    static func evidenceColor(_ e: Proof.Evidence) -> NSColor {
+        switch e {
+        case .verified: return AppTheme.success
+        case .failed: return AppTheme.error
+        case .blocked, .pending, .observed: return AppTheme.warning
+        case .reported, .unverified: return .secondaryLabelColor
+        }
+    }
+
+    /// The checks the card judges by, from the row's checks line.
+    static func checks(_ text: String) -> ProofCard.Checks {
+        let t = text.lowercased()
+        var c = ProofCard.Checks()
+        if t.isEmpty { return c }
+        if t.contains("failed") { c.state = "failed" }
+        else if t.contains("running") { c.state = "running" }
+        else if t.contains("passed") { c.state = "passed" }
+        else if t.contains("approv") { c.state = "approval" }
+        else if t.contains("can't run") || t.contains("error") { c.state = "error" }
+        return c
+    }
+
+    private func rebuild() {
+        for v in list.arrangedSubviews {
+            list.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        guard let row else { return }
+        func add(_ v: NSView, after spacing: CGFloat? = nil) {
+            list.addArrangedSubview(v)
+            v.widthAnchor.constraint(lessThanOrEqualTo: list.widthAnchor).isActive = true
+            if let spacing { list.setCustomSpacing(spacing, after: v) }
+        }
+        let p = row.proof
+        if stale {
+            add(text("Out of date: the agent has started another turn, or its proof was set aside. This is the last proof it sent.",
+                     color: AppTheme.warning))
+        }
+        add(text(p.summary.isEmpty ? "No proof sent." : p.summary, size: 14, weight: .semibold))
+        let risk = RiskCenter.shared.summary(paneID: paneID)
+        let verdict = ProofCard.verdict(checks: Self.checks(checksText(row)),
+                                        risk: ProofCard.Risk(count: risk?.total ?? 0, counts: risk?.counts ?? false),
+                                        tally: ProofCard.tally(p), coverage: ProofCard.coverage(p), proofSent: row.proofSent)
+        add(text(verdict.text, weight: .medium, color: Self.toneColor(verdict.tone)))
+        if !row.why.isEmpty { add(text("Shown because " + row.why + ".", size: 11, color: .secondaryLabelColor)) }
+        if let risk { add(text("Risky changes: " + risk.text + (risk.more > 0 ? " (and \(risk.more) more)" : ""), size: 11,
+                               color: risk.counts ? AppTheme.error : AppTheme.warning)) }
+
+        let asked = ProofCard.askedList(p)
+        if !asked.isEmpty {
+            add(text(p.askedFrom == "part" ? "What this worker's part asked for" : "What you asked for",
+                     weight: .semibold), after: 4)
+            for a in asked {
+                let mark = a.state == "verified" ? "✓" : a.state == "weak" ? "~" : "✗"
+                let color = a.state == "verified" ? AppTheme.success : a.state == "weak" ? AppTheme.warning : AppTheme.error
+                let parts = a.parts.isEmpty ? "no part shows it" : "part " + a.parts.map { String($0 + 1) }.joined(separator: ", ")
+                add(text("\(mark) \(a.asked)  (\(parts))", size: 12, color: color))
+            }
+        }
+
+        let items = ProofCard.checklist(p)
+        if !items.isEmpty { add(text("Parts", weight: .semibold), after: 4) }
+        for (i, item) in items.enumerated() {
+            let head = NSMutableAttributedString(string: "\(i + 1). \(item.asked)  ", attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.labelColor])
+            head.append(NSAttributedString(string: item.evidenceText, attributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: Self.evidenceColor(item.evidence)]))
+            let headField = text("")
+            headField.attributedStringValue = head
+            add(headField)
+            let source = item.source == "cortland" ? "Cortland ran it" : "the agent says"
+            if !item.proof.isEmpty { add(text("\(item.kind) · \(source): \(item.proof)", size: 11, color: .secondaryLabelColor)) }
+            if !item.run.isEmpty {
+                var ran = "$ \(item.run)"
+                if !item.status.isEmpty { ran += "  →  \(item.status)" }
+                add(text(ran, size: 12, mono: true))
+            }
+            for step in item.steps { add(text("  " + step, size: 11, color: .secondaryLabelColor, mono: true)) }
+            for a in item.assertions {
+                let color: NSColor = a.state == "held" ? AppTheme.success : a.state == "failed" ? AppTheme.error : .secondaryLabelColor
+                var line = "  \(a.state == "held" ? "✓" : a.state == "failed" ? "✗" : "·") \(a.what)"
+                if !a.counts && !a.why.isEmpty { line += " (doesn't count: \(a.why))" }
+                add(text(line, size: 11, color: color))
+            }
+            if !item.error.isEmpty { add(text(item.error, size: 11, color: AppTheme.error)) }
+            if !item.output.isEmpty {
+                let out = text(item.output, size: 11, color: .secondaryLabelColor, mono: true)
+                out.maximumNumberOfLines = 30
+                add(out)
+            }
+            if !item.shots.isEmpty {
+                let shots = NSStackView()
+                shots.orientation = .horizontal
+                shots.spacing = 8
+                for shot in item.shots {
+                    let button = NSButton(title: "", target: self, action: #selector(openShot(_:)))
+                    button.image = NSImage(contentsOfFile: shot.path)
+                    button.imageScaling = .scaleProportionallyDown
+                    button.bezelStyle = .shadowlessSquare
+                    button.isBordered = false
+                    button.toolTip = (shot.failure ? "Failed: " : "") + shot.label + "\n" + shot.path
+                    button.identifier = NSUserInterfaceItemIdentifier(shot.path)
+                    button.translatesAutoresizingMaskIntoConstraints = false
+                    button.widthAnchor.constraint(equalToConstant: 200).isActive = true
+                    button.heightAnchor.constraint(equalToConstant: 125).isActive = true
+                    let label = text(shot.label, size: 10, color: shot.failure ? AppTheme.error : .secondaryLabelColor)
+                    let column = NSStackView(views: [button, label])
+                    column.orientation = .vertical
+                    column.alignment = .leading
+                    shots.addArrangedSubview(column)
+                }
+                add(shots)
+            }
+            list.setCustomSpacing(12, after: list.arrangedSubviews.last ?? headField)
+        }
+        updateButtons()
+    }
+
+    private func checksText(_ row: ProofInbox.Row) -> String {
+        // The line ends with the checks: "Fixed RSS dates · checks passed".
+        guard let dot = row.line.range(of: " · ", options: .backwards) else { return "" }
+        return String(row.line[dot.upperBound...])
+    }
+
+    private func updateButtons() {
+        let isKept = center?.isKept(paneID) ?? false
+        mergeButton.isEnabled = !stale && !busy && mergeWay != .none
+        mergeButton.toolTip = ProofCard.mergeHint(mergeWay, worker: worker, branch: branch)
+        let site = !(row?.proof.site.isEmpty ?? true)
+        tryButton.isEnabled = !stale && !busy && site && tryState != "starting"
+        tryButton.title = tryState == "running" ? "Stop" : tryState == "starting" ? "Starting…" : "Try it"
+        tryButton.toolTip = site ? "Starts the site in the agent's checkout and opens it in your browser"
+            : "No [proof] serve and url in .cortland/verify.toml"
+        sendBackButton.isEnabled = !stale && !busy
+        dismissButton.isHidden = !isKept
+    }
+
+    private func say(_ message: String, error: Bool) {
+        messageLabel.stringValue = message
+        messageLabel.textColor = error ? AppTheme.error : .secondaryLabelColor
+        messageLabel.isHidden = message.isEmpty
+    }
+
+    /// The checkout: a linked worktree, and its branch, for Merge it.
+    private func lookAtCheckout() {
+        guard let root = row?.root, !root.isEmpty else { return }
+        let isWorker = !worker.isEmpty
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            func git(_ args: [String]) -> String {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+                p.arguments = ["-C", root] + args
+                let out = Pipe()
+                p.standardOutput = out
+                p.standardError = FileHandle.nullDevice
+                guard (try? p.run()) != nil else { return "" }
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let gitDir = git(["rev-parse", "--absolute-git-dir"])
+            let common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            var branch = git(["symbolic-ref", "--short", "-q", "HEAD"])
+            let linked = !gitDir.isEmpty && !common.isEmpty && gitDir != common
+            if !linked { branch = "" }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.branch = branch
+                self.mergeWay = ProofCard.mergeWay(worker: isWorker, linkedWorktree: linked, branch: branch)
+                self.updateButtons()
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc private func closeClicked() { panel.close() }
+
+    @objc private func dismissClicked() {
+        center?.dismissKept(paneID)
+    }
+
+    @objc private func openShot(_ sender: NSButton) {
+        guard let path = sender.identifier?.rawValue else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    private func request(_ r: [String: Any], _ reply: @escaping @MainActor @Sendable ([String: Any]?) -> Void) {
+        (center?.environment.request ?? { _, done in done(nil) })(r, reply)
+    }
+
+    private static func failure(_ answer: [String: Any]?) -> String? {
+        guard let answer else { return "Cortland didn't answer" }
+        return answer["ok"] as? Bool == true ? nil : (answer["error"] as? String ?? "It didn't work")
+    }
+
+    @objc private func mergeClicked() {
+        guard let row, !stale else { return }
+        let pane = paneID.uuidString.lowercased()
+        let accept: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self, !self.worker.isEmpty else { return }
+            self.busy = true
+            self.updateButtons()
+            self.request(["action": "task_accept", "pane_id": pane, "text": "Accepted from the proof card."]) { [weak self] answer in
+                guard let self else { return }
+                self.busy = false
+                if let why = Self.failure(answer) { self.say(why, error: true) } else { self.say("Accepted \(self.worker).", error: false) }
+                self.updateButtons()
+            }
+        }
+        switch mergeWay {
+        case .none:
+            return
+        case .accept:
+            accept()
+        case .worktree:
+            let alert = NSAlert()
+            alert.messageText = "Merge '\(branch)'?"
+            alert.informativeText = ProofCard.mergeHint(.worktree, worker: worker, branch: branch)
+            alert.addButton(withTitle: "Merge")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let root = row.root
+            let branch = self.branch
+            let primary = Verify.mainRepository(root)
+            busy = true
+            updateButtons()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var error = ""
+                do {
+                    _ = try WorktreeService().mergeWorktree(atPath: root, branch: branch, primaryRoot: primary)
+                } catch let e {
+                    error = "\(e)"
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.busy = false
+                    if !error.isEmpty {
+                        self.say("The merge didn't work: \(error)", error: true)
+                        self.updateButtons()
+                        return
+                    }
+                    self.say("Merged '\(branch)'.", error: false)
+                    self.updateButtons()
+                    accept()
+                }
+            }
+        }
+    }
+
+    @objc private func tryClicked() {
+        guard !stale else { return }
+        let pane = paneID.uuidString.lowercased()
+        if tryState == "running" { return stopTry() }
+        tryState = "starting"
+        say("Starting the site…", error: false)
+        updateButtons()
+        request(["action": "task_proof_try", "pane_id": pane]) { [weak self] answer in
+            guard let self, self.tryState == "starting" else { return }
+            if let why = Self.failure(answer) {
+                self.tryState = ""
+                self.say(why, error: true)
+            } else if let url = (answer?["result"] as? [String: Any])?["url"] as? String, let u = URL(string: url) {
+                self.tryState = "running"
+                self.say("The site runs at \(url) until you stop it or close the card.", error: false)
+                self.center?.environment.openURL(u)
+            }
+            self.updateButtons()
+        }
+    }
+
+    private func stopTry() {
+        guard !tryState.isEmpty else { return }
+        tryState = ""
+        request(["action": "task_proof_try", "pane_id": paneID.uuidString.lowercased(), "stop": true]) { _ in }
+        if panel.isVisible { updateButtons() }
+    }
+
+    @objc private func sendBackClicked() {
+        guard let row, !stale else { return }
+        let note = noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty else {
+            say("Say what to fix first.", error: true)
+            return
+        }
+        let text = ProofCard.sendBackText(note: note, row.proof)
+        let pane = paneID.uuidString.lowercased()
+        // Given to the agent as review comments are; a worker's task records it.
+        let pasted = center?.environment.sendToAgent(paneID, text) ?? false
+        let done: @MainActor @Sendable ([String: Any]?) -> Void = { [weak self] answer in
+            guard let self else { return }
+            self.busy = false
+            if let why = Self.failure(answer) {
+                self.say(why, error: true)
+            } else {
+                self.noteField.stringValue = ""
+                self.say("Sent back.", error: false)
+            }
+            self.updateButtons()
+        }
+        busy = true
+        updateButtons()
+        if !worker.isEmpty && pasted {
+            request(["action": "task_send_back", "pane_id": pane, "text": note], done)
+        } else if pasted {
+            done(["ok": true])
+        } else {
+            request(["action": "pane_message", "pane_id": pane, "text": text], done)
+        }
+    }
+}
+
+private final class ProofFlippedView: NSView {
+    override var isFlipped: Bool { true }
+}

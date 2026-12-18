@@ -837,7 +837,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         let paneID = self.paneID
         let cwd = currentCWD
         TurnSnapshotService.queue.async {
-            _ = TurnSnapshotService.shared.snapshotTurn(paneID: paneID, workingDirectory: cwd, isSessionStart: isSessionStart)
+            guard let snapshot = TurnSnapshotService.shared.snapshotTurn(paneID: paneID, workingDirectory: cwd, isSessionStart: isSessionStart)
+            else { return }
+            // What the risky change alarm compares the turn's end with.
+            RiskBaselines.shared.capture(paneID: paneID, workingDirectory: cwd, snapshot: snapshot)
         }
     }
 

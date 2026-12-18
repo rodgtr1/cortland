@@ -1,4 +1,6 @@
+import CortlandCore
 import CortlandDaemonProtocol
+import CortlandProof
 import Darwin
 import Foundation
 
@@ -10,13 +12,28 @@ func fail(_ message: String, status: Int32) -> Never {
     exit(status)
 }
 
+// Helpers cortlandd starts for proof (CortlandProof/ProofSite.swift): its
+// loop runs nothing that blocks, so these run as processes of their own.
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--proof-run" {
+    exit(ProofSite.helperMain(specPath: CommandLine.arguments[2], tidy: { Verify.tidyOutput($0, maxLines: 0) }))
+}
+if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--proof-wait" {
+    exit(ProofSite.waitMain(url: CommandLine.arguments[2], seconds: Int(CommandLine.arguments[3]) ?? 0))
+}
+
 let environment = ProcessInfo.processInfo.environment
 var options: [String: String] = [:]
+var takeover = false
 var arguments = CommandLine.arguments.dropFirst()
 while let flag = arguments.popFirst() {
+    // A new build adopting the running daemon's sessions (DaemonTakeover.swift).
+    if flag == "--takeover" {
+        takeover = true
+        continue
+    }
     guard ["--socket", "--control-socket", "--config", "--replay-bytes", "--exited-ttl", "--idle-timeout"].contains(flag),
           let value = arguments.popFirst() else {
-        fail("usage: cortlandd [--socket PATH] [--control-socket PATH] [--config PATH] [--replay-bytes BYTES] [--exited-ttl MS] [--idle-timeout MS]", status: 2)
+        fail("usage: cortlandd [--takeover] [--socket PATH] [--control-socket PATH] [--config PATH] [--replay-bytes BYTES] [--exited-ttl MS] [--idle-timeout MS]", status: 2)
     }
     options[flag] = value
 }
@@ -39,9 +56,15 @@ let server = DaemonServer(configuration: .init(
     idleTimeout: number("--idle-timeout", "CORTLAND_DAEMON_IDLE_MS", default: 30_000)
 ))
 do {
-    try server.listen()
+    if takeover {
+        if try server.takeoverAndListen() == .alreadyCurrent { exit(0) }
+    } else {
+        try server.listen()
+    }
 } catch {
     DaemonLog.write("\(error)")
     fail("\(error)", status: 1)
 }
+// The queues whose runner was on, or with work under way.
+server.queueLoadRoots()
 server.run()

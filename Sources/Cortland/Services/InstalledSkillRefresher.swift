@@ -30,6 +30,12 @@ nonisolated enum InstalledSkillRefresher {
     /// touches a copy that carries `managedMarker`.
     static let delegateSkillName = "delegate"
 
+    /// The queue skill (docs/queue.md). Always goes with cortland-panes, the
+    /// same way Linux installs it: wherever cortland-panes is a real directory,
+    /// cortland-queue is installed or refreshed beside it. A symlinked
+    /// `cortland-queue/` is the user's and stays.
+    static let queueSkillName = "cortland-queue"
+
     /// Written inside a `delegate/` Cortland created. Only marked copies are
     /// refreshed or removed; a symlink or an unmarked directory is the user's.
     static let managedMarker = ".cortland-installed"
@@ -113,6 +119,7 @@ nonisolated enum InstalledSkillRefresher {
         let roots = defaultInstallRoots()
         let bundledPanes = bundledSkillDirectory
         let bundledDelegate = bundledSkillDirectory(named: delegateSkillName)
+        let bundledQueue = bundledSkillDirectory(named: queueSkillName)
         if bundledPanes == nil {
             Log.debug("Skill refresh: \(skillName) is not bundled in this build", category: "app")
         }
@@ -120,6 +127,9 @@ nonisolated enum InstalledSkillRefresher {
         DispatchQueue.global(qos: .utility).async {
             if let bundledPanes {
                 log(refresh(bundledSkillDirectory: bundledPanes, installRoots: roots), skill: skillName)
+            }
+            if let bundledQueue {
+                log(syncQueueSkill(bundledSkillDirectory: bundledQueue, installRoots: roots), skill: queueSkillName)
             }
             // Keep delegate in step with [skills] delegate: when on, installed
             // (or refreshed) beside every cortland-panes; when off, marked
@@ -239,9 +249,11 @@ nonisolated enum InstalledSkillRefresher {
     /// Throws only when the skill is bundled and the copy fails; a build without
     /// the skill is a no-op, since an integration is still worth installing
     /// without it.
+    /// The queue skill goes with it (see `syncQueueSkill`).
     static func install(
         into root: URL,
         bundledSkillDirectory bundled: URL? = bundledSkillDirectory,
+        bundledQueueSkillDirectory bundledQueue: URL? = bundledSkillDirectory(named: queueSkillName),
         files: [String] = managedFiles,
         fileManager: FileManager = .default
     ) throws {
@@ -266,7 +278,73 @@ nonisolated enum InstalledSkillRefresher {
             )
         }
 
+        if let bundledQueue,
+           case .failed(let reason) = syncQueueSkill(
+               root: root, bundled: bundledQueue, files: files, fileManager: fileManager
+           ) {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: reason])
+        }
+
         removeLegacySkill(from: root, fileManager: fileManager)
+    }
+
+    // MARK: - The queue skill
+
+    /// Installs or refreshes `cortland-queue/` in every root where
+    /// `cortland-panes/` is a real directory, matching Linux, where the queue
+    /// skill is copied whenever cortland-panes is. Unlike `refresh`, a missing
+    /// `cortland-queue/` is created: the integration (cortland-panes) is the
+    /// opt-in, so an integration made before the queue skill shipped picks it
+    /// up on the next launch. Roots without cortland-panes, or where either
+    /// directory is a symlink, are left alone. Keyed by root path.
+    @discardableResult
+    static func syncQueueSkill(
+        bundledSkillDirectory bundled: URL,
+        installRoots: [URL],
+        files: [String] = managedFiles,
+        fileManager: FileManager = .default
+    ) -> [String: Outcome] {
+        var outcomes: [String: Outcome] = [:]
+        for root in installRoots {
+            outcomes[root.path] = syncQueueSkill(root: root, bundled: bundled, files: files, fileManager: fileManager)
+        }
+        return outcomes
+    }
+
+    private static func syncQueueSkill(
+        root: URL,
+        bundled: URL,
+        files: [String],
+        fileManager: FileManager
+    ) -> Outcome {
+        let panes = root.appendingPathComponent(skillName, isDirectory: true)
+        guard fileManager.fileExists(atPath: panes.path) else { return .notInstalled }
+        guard !isSymbolicLink(panes, fileManager: fileManager) else { return .skippedSymlink }
+        let dir = root.appendingPathComponent(queueSkillName, isDirectory: true)
+        guard !isSymbolicLink(dir, fileManager: fileManager) else { return .skippedSymlink }
+
+        var wroteAny = false
+        for file in files {
+            let source = bundled.appendingPathComponent(file)
+            guard fileManager.fileExists(atPath: source.path) else { continue }
+            let destination = dir.appendingPathComponent(file)
+            guard !isSymbolicLink(destination, fileManager: fileManager) else { continue }
+            do {
+                let bundledData = try Data(contentsOf: source)
+                if let installedData = try? Data(contentsOf: destination), installedData == bundledData {
+                    continue
+                }
+                try fileManager.createDirectory(
+                    at: destination.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try AtomicFile.replace(destination, with: bundledData, permissions: 0o644, fileManager: fileManager)
+                wroteAny = true
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+        }
+        return wroteAny ? .refreshed : .upToDate
     }
 
     /// Deletes a pre-rename `sidekick-panes/` from this root. Best-effort — the

@@ -1,5 +1,6 @@
 import CortlandCore
 import CortlandDaemonProtocol
+import CortlandProof
 import Darwin
 import Foundation
 
@@ -40,6 +41,41 @@ struct PendingMailEnter {
     let sessionId: String
     let paneId: String
     let sendEnterAt: Int
+    /// Its queue item, when it's one's mail (else empty).
+    var tag = MailTag()
+    /// When it was typed in (ms): the person's keys after that mean it
+    /// isn't Cortland's alone to send.
+    var pastedAt = 0
+    /// The agent was at work when it was typed: it takes it as its next
+    /// message, so it counts as sent once Enter is pressed.
+    var busy = false
+    /// Enter was pressed at this time (0: not yet); then it waits for the
+    /// agent to start its turn on it.
+    var enteredAt = 0
+}
+
+/// Agent mail for a queue item (docs/queue.md, "Unsent messages"): which
+/// item and which of its messages, so the Queue can say what became of it.
+struct MailTag: Equatable {
+    var root = ""
+    var item = ""
+    /// question, answer, feedback, proposal, draft.
+    var kind = ""
+    /// A question's lead_asked: a newer ask makes it stale.
+    var stamp = ""
+
+    var isQueue: Bool { !root.isEmpty && !item.isEmpty }
+}
+
+/// One message waiting in a pane's outbox.
+struct OutMail {
+    var envelope: String
+    var tag = MailTag()
+    /// Since when it has waited on the person (ms); 0 when it doesn't.
+    var heldSinceMs = 0
+    var held = ""
+    /// The Queue has heard that it waits on the person.
+    var heldReported = false
 }
 
 struct ChildWaiter {
@@ -75,15 +111,14 @@ extension DaemonServer {
             flushDirtyTasks()
         }
 
-        // 2. Pending mail Enters (150 ms after body): recheck runsAgent right before sending!
-        for idx in pendingMailEnters.indices.reversed() {
-            let entry = pendingMailEnters[idx]
-            guard t >= entry.sendEnterAt else { continue }
-            pendingMailEnters.remove(at: idx)
-            guard let session = sessions[entry.sessionId], session.runsAgent else { continue }
-            let cr = Data("\r".utf8)
-            handleSessionInput(cr, for: session)
-            writeInput(cr, to: session)
+        // 2. Pending mail Enters (150 ms after body), then the agent taking it.
+        checkMailInFlight(t)
+
+        // 2b. Queue mail waiting on the person: past mailHumanMs, the Queue hears.
+        for (paneId, box) in mailOutbox {
+            guard let first = box.first, first.tag.isQueue, first.heldSinceMs > 0, !first.heldReported,
+                  t - first.heldSinceMs >= mailHumanMs, mailCooldownUntil[paneId] == nil else { continue }
+            flushOutbox(paneId)
         }
 
         // 3. Mail outbox cooldowns / typing retries.
@@ -119,7 +154,11 @@ extension DaemonServer {
             waits.append(flushAt - t)
         }
         for entry in pendingMailEnters {
-            waits.append(entry.sendEnterAt - t)
+            waits.append(entry.enteredAt > 0 ? min(entry.enteredAt + mailConfirmMs - t, 200) : entry.sendEnterAt - t)
+        }
+        for box in mailOutbox.values {
+            guard let first = box.first, first.tag.isQueue, first.heldSinceMs > 0, !first.heldReported else { continue }
+            waits.append(first.heldSinceMs + mailHumanMs - t)
         }
         for until in mailCooldownUntil.values {
             waits.append(until - t)
@@ -391,6 +430,7 @@ extension DaemonServer {
                 } else {
                     tasks[task.id] = task
                 }
+                abandonProofRuns(task.id)
             }
         }
         if parentOf.isEmpty, let initialParentOf {
@@ -451,7 +491,8 @@ extension DaemonServer {
             guard reloadedTaskDirs.insert(dirPath).inserted else { continue }
             var waiting: [TaskBoard.Task] = []
             for task in TaskBoard.loadOpenTasks(in: URL(fileURLWithPath: dirPath, isDirectory: true)) {
-                guard TaskBoard.isTaskID(task.id), tasks[task.id] == nil else { continue }
+                // The queue's own tasks have no lead pane: the runner reads them back as it needs them.
+                guard TaskBoard.isTaskID(task.id), tasks[task.id] == nil, task.queueRoot.isEmpty else { continue }
                 if restoreTask(task, projectRoot: projectRoot) {
                     changed = true
                 } else {
@@ -480,6 +521,7 @@ extension DaemonServer {
             waiting.append(WaitingWorker(taskId: task.id, workerId: worker.id, pane: pane, projectRoot: projectRoot))
         }
         tasks[task.id] = restored
+        abandonProofRuns(task.id)
         waitingWorkers.removeAll { $0.taskId == task.id }
         waitingWorkers += waiting.suffix(Self.maxWaitingWorkersPerTask)
         waitingWorkers = waitingWorkers.suffix(Self.maxWaitingWorkers)
@@ -571,6 +613,7 @@ extension DaemonServer {
 
     func clearDraft(for session: Session) {
         session.typedInput.clear()
+        session.mailLeftover.clear()
         session.windowHasUnsentInput = nil
         session.recentInputHoldUntil = 0
         if session.mailHeldNoticeShown {
@@ -612,6 +655,7 @@ extension DaemonServer {
         let slice = ArraySlice(bytes)
         if TypedInput.isTerminalGeneratedReport(slice) { return }
         session.typedInput.handle(slice)
+        session.mailLeftover.handle(slice)
         session.lastUserInputAt = now()
         if session.mailHeldNoticeShown && !session.hasUnsentInput {
             session.mailHeldNoticeShown = false
@@ -629,26 +673,45 @@ extension DaemonServer {
     func canQueueMail(to paneId: String, envelope: String) -> Bool {
         let existing = mailOutbox[paneId] ?? []
         if existing.count >= Self.maxMailOutboxPerPane { return false }
-        let existingBytes = existing.reduce(0) { $0 + $1.utf8.count }
+        let existingBytes = existing.reduce(0) { $0 + $1.envelope.utf8.count }
         return existingBytes + envelope.utf8.count <= Self.maxMailOutboxBytesPerPane
     }
 
-    func deliverMail(to paneId: String, envelope: String) {
-        mailOutbox[paneId, default: []].append(envelope)
+    /// Mail is typed into the receiving agent's input box, which is the
+    /// person's too. So it is never typed while anything else may be there
+    /// (the person's unsent text, or earlier mail nobody sent), while someone
+    /// types, or into anything but an agent. Enter follows only if nobody
+    /// typed since; mail for a queue item (`tag`) counts as sent once the
+    /// agent starts its turn on it, and what Cortland can't confirm is left
+    /// where it is, the item saying so (unsent) for the person to look at.
+    func deliverMail(to paneId: String, envelope: String, tag: MailTag = MailTag()) {
+        mailOutbox[paneId, default: []].append(OutMail(envelope: envelope, tag: tag))
         flushOutbox(paneId)
+    }
+
+    /// A queue worker's pane: its item, for mail to it (empty: not one).
+    func workerMailTag(_ paneId: String, kind: String) -> MailTag {
+        let root = queueRootOf(parentOf[paneId])
+        guard !root.isEmpty, let ref = taskOfWorker(paneId: paneId), let t = tasks[ref.id] else { return MailTag() }
+        let role = t.workers[ref.index].role
+        guard Queue.isItemId(role) else { return MailTag() }
+        return MailTag(root: root, item: role, kind: kind)
+    }
+
+    /// Whether a question is still the lead's to take: one it no longer has
+    /// (answered, yours, asked again, or the lead moved) is never typed.
+    func mailStillWanted(_ paneId: String, _ tag: MailTag) -> Bool {
+        guard tag.kind == "question", !tag.root.isEmpty else { return true }
+        guard case .success(let it) = Queue.loadItem(Queue.queueDir(tag.root), tag.item) else { return false }
+        return it.state == .blocked && it.leadAsked == tag.stamp && Queue.leadOf(it) == paneId
     }
 
     func flushOutbox(_ paneId: String) {
         guard mailCooldownUntil[paneId] == nil else { return }
+        // One message at a time: the next waits until this one is sent or left.
+        if pendingMailEnters.contains(where: { $0.paneId == paneId }) { return }
         guard let session = findSession(paneId: paneId), session.exit == nil, session.master >= 0 else {
             mailOutbox.removeValue(forKey: paneId)
-            return
-        }
-        // Deliver only to a pane running an agent; otherwise keep queued until one runs there.
-        guard session.runsAgent else {
-            if mailOutbox[paneId]?.isEmpty == true {
-                mailOutbox.removeValue(forKey: paneId)
-            }
             return
         }
         guard var queue = mailOutbox[paneId], !queue.isEmpty else {
@@ -663,6 +726,15 @@ extension DaemonServer {
             }
             return
         }
+        // A question the lead no longer has goes without a word.
+        if !mailStillWanted(paneId, queue[0].tag) {
+            queue.removeFirst()
+            mailOutbox[paneId] = queue.isEmpty ? nil : queue
+            flushOutbox(paneId)
+            return
+        }
+        // Deliver only to a pane running an agent; otherwise keep queued until one runs there.
+        guard session.runsAgent else { return }
 
         if session.hasUnsentInput {
             if !session.mailHeldNoticeShown {
@@ -682,29 +754,218 @@ extension DaemonServer {
             ])
         }
 
-        let typing = session.isBeingTypedIn(nowMs: now())
-        if !typing {
-            let msg = queue.removeFirst()
-            let bytes = Data(msg.utf8)
+        let t = now()
+        let typing = session.isBeingTypedIn(nowMs: t)
+        if typing {
+            var m = queue[0]
+            let why = session.hasUnsentInput ? "its input box may hold text nobody sent" : "someone is typing there"
+            if m.heldSinceMs == 0 || m.held != why {
+                m.heldSinceMs = t
+                m.held = why
+            }
+            // Waiting on the person: the Queue says so, once, and a question
+            // goes to the person rather than wait on them for its lead.
+            if m.tag.isQueue, !m.heldReported, t - m.heldSinceMs >= mailHumanMs {
+                m.heldReported = true
+                if m.tag.kind == "question" {
+                    queue.removeFirst()
+                    mailOutbox[paneId] = queue.isEmpty ? nil : queue
+                    mailOutcome(paneId, m.tag, .held, why: why)
+                    mailCooldownUntil[paneId] = t + Self.mailCooldownTypingMs
+                    return
+                }
+                queue[0] = m
+                mailOutbox[paneId] = queue
+                mailOutcome(paneId, m.tag, .held, why: why)
+            } else {
+                queue[0] = m
+                mailOutbox[paneId] = queue
+            }
+        } else {
+            let m = queue.removeFirst()
+            if m.heldReported { mailOutcome(paneId, m.tag, .delivering, why: "") }
+            let bytes = Data(m.envelope.utf8)
             handleSessionInput(bytes, for: session)
             writeInput(bytes, to: session)
             pendingMailEnters.append(PendingMailEnter(
                 sessionId: session.id,
                 paneId: paneId,
-                sendEnterAt: now() + Self.mailEnterDelayMs
+                sendEnterAt: t + Self.mailEnterDelayMs,
+                tag: m.tag,
+                pastedAt: t,
+                busy: session.agentState == .working
             ))
             mailOutbox[paneId] = queue.isEmpty ? nil : queue
         }
         // Cooldown holds even when queue is now empty, so a message arriving right
         // after waits until this one's Enter has landed and settled.
-        mailCooldownUntil[paneId] = now() + (typing ? Self.mailCooldownTypingMs : Self.mailCooldownSentMs)
+        mailCooldownUntil[paneId] = t + (typing ? Self.mailCooldownTypingMs : Self.mailCooldownSentMs)
+    }
+
+    /// Mail typed in: Enter once it's due, unless the person typed since (it's
+    /// theirs to send or clear, then) or the agent went; then, for a queue
+    /// item's, sent once the agent starts its turn.
+    func checkMailInFlight(_ t: Int) {
+        for idx in pendingMailEnters.indices.reversed() {
+            guard idx < pendingMailEnters.count else { continue }
+            var entry = pendingMailEnters[idx]
+            guard let session = sessions[entry.sessionId], session.exit == nil else {
+                pendingMailEnters.remove(at: idx)
+                if entry.tag.isQueue { mailOutcome(entry.paneId, entry.tag, .unconfirmed, why: "its pane closed") }
+                continue
+            }
+            func leftInBox(_ why: String) {
+                pendingMailEnters.remove(at: idx)
+                // It may sit in the input box: later mail never lands on it,
+                // and the person's keys there say what it holds now. A box
+                // that isn't an agent's any more holds none.
+                if session.runsAgent { session.mailLeftover.markUnknown() } else { session.mailLeftover.clear() }
+                if entry.tag.isQueue { mailOutcome(entry.paneId, entry.tag, .unconfirmed, why: why) }
+                flushOutbox(entry.paneId)
+            }
+            if entry.enteredAt == 0 {
+                guard t >= entry.sendEnterAt else { continue }
+                if session.lastUserInputAt >= entry.pastedAt {
+                    leftInBox("someone typed in the pane while Cortland typed the message, so it didn't press Enter")
+                    continue
+                }
+                guard session.runsAgent else {
+                    leftInBox("the agent changed state before Cortland pressed Enter")
+                    continue
+                }
+                if !mailStillWanted(entry.paneId, entry.tag) {
+                    leftInBox("the question was settled before Cortland pressed Enter")
+                    continue
+                }
+                let cr = Data("\r".utf8)
+                handleSessionInput(cr, for: session)
+                writeInput(cr, to: session)
+                // Untagged mail, or an agent at work (it takes it as its next
+                // message): sent with its Enter.
+                if !entry.tag.isQueue || entry.busy {
+                    pendingMailEnters.remove(at: idx)
+                    if entry.tag.isQueue { mailOutcome(entry.paneId, entry.tag, .confirmed, why: "") }
+                    continue
+                }
+                entry.enteredAt = max(t, 1)
+                pendingMailEnters[idx] = entry
+                continue
+            }
+            // Entered: sent once the agent starts its turn, and not before.
+            if session.agentState == .working && session.agentStateChangedAtMs >= Int64(entry.enteredAt) {
+                pendingMailEnters.remove(at: idx)
+                mailOutcome(entry.paneId, entry.tag, .confirmed, why: "")
+                flushOutbox(entry.paneId)
+                continue
+            }
+            if session.lastUserInputAt >= entry.enteredAt {
+                leftInBox("someone typed in the pane before the agent took the message")
+            } else if !session.runsAgent {
+                leftInBox("the agent stopped before it took the message")
+            } else if t - entry.enteredAt >= mailConfirmMs {
+                leftInBox("the agent didn't start on it after Enter")
+            }
+        }
+    }
+
+    enum MailOutcome { case confirmed, unconfirmed, held, released, delivering }
+
+    /// What became of a queue item's mail, on the item: the lead took its
+    /// question (lead_delivered), or a message waits on the person or may sit
+    /// unsent (unsent, unsent_pane, unsent_note, and a Needs you card).
+    func mailOutcome(_ paneId: String, _ tag: MailTag, _ outcome: MailOutcome, why: String) {
+        if outcome != .confirmed {
+            let what: String
+            switch outcome {
+            case .delivering: what = "typed now"
+            case .released: what = "no longer waits on the person"
+            default: what = why
+            }
+            DaemonLog.write("agent mail to pane \(shortIdOf(paneId: paneId))\(tag.item.isEmpty ? "" : " (\(tag.item))"): \(what)")
+        }
+        guard tag.isQueue else { return }
+        let qdir = Queue.queueDir(tag.root)
+        guard case .success(var it) = Queue.loadItem(qdir, tag.item) else { return }
+        let question = tag.kind == "question"
+        let asked = question && it.state == .blocked && it.leadAsked == tag.stamp && Queue.leadOf(it) == paneId
+        let pane = "pane \(shortIdOf(paneId: paneId))"
+        let what: String
+        switch tag.kind {
+        case "question": what = "question to the lead"
+        case "answer": what = "lead's answer to the worker"
+        case "feedback": what = "feedback to the worker"
+        case "proposal": what = "message to the planning agent"
+        default: what = "message"
+        }
+        let heldBehind = " A later message to that pane waits behind it and hasn't been typed yet."
+        switch outcome {
+        case .confirmed, .released, .delivering:
+            var changed = false
+            if outcome == .confirmed && asked && it.leadDelivered.isEmpty {
+                it.leadDelivered = Queue.now()
+                changed = true
+            }
+            // It waited on the person and doesn't now, so the Queue's note
+            // about that is over. One about an earlier message nobody confirmed stays.
+            if !it.unsent.isEmpty && it.unsentPane == paneId {
+                if Queue.unsentStage(it.unsentNote) == "held" && it.unsent == tag.kind {
+                    it.unsent = ""
+                    it.unsentPane = ""
+                    it.unsentNote = ""
+                    changed = true
+                } else if let r = it.unsentNote.range(of: heldBehind) {
+                    it.unsentNote = String(it.unsentNote[..<r.lowerBound])
+                    changed = true
+                }
+            }
+            guard changed else { return }
+            _ = Queue.saveItem(qdir, it)
+            queueChanged(tag.root)
+        case .held:
+            if asked {
+                queueLeadFallback(tag.root, &it, note: "Not sent to the lead (\(pane)): \(why)", kind: "fallback", by: "Cortland")
+                return
+            }
+            if question { return }
+            if it.unsentPane == paneId && Queue.unsentStage(it.unsentNote) == "unconfirmed" {
+                // Behind one nobody confirmed: that one is what to look at.
+                if !it.unsentNote.contains(heldBehind) { it.unsentNote += heldBehind }
+            } else {
+                it.unsent = tag.kind
+                it.unsentPane = paneId
+                it.unsentNote = "Waiting to type the \(what) into \(pane): \(why). It hasn't been typed yet."
+            }
+            _ = Queue.saveItem(qdir, it)
+            queueNeedsYou(tag.root, it, pane: paneId, kind: "unsent", reason: it.unsentNote)
+        case .unconfirmed:
+            it.unsent = tag.kind
+            it.unsentPane = paneId
+            it.unsentNote = "Cortland couldn't confirm the \(what) was sent: \(why). It may sit unsent in \(pane)'s input "
+                + "box: go to the pane, then send or clear it there."
+            // One save (queueLeadFallback's): the item never says both that its
+            // question may be unsent and that the lead has it.
+            if asked {
+                queueLeadFallback(tag.root, &it, note: it.unsentNote, kind: "fallback", by: "Cortland")
+                return
+            }
+            _ = Queue.saveItem(qdir, it)
+            queueNeedsYou(tag.root, it, pane: paneId, kind: "unsent", reason: it.unsentNote)
+        }
     }
 
     // MARK: - Worker events, state changes, exit, close
 
     func onSessionAgentStateChanged(_ session: Session, newState: AgentState, emitWorkerEvent: Bool = true) {
         if newState == .idle {
+            // The agent's gone: mail typed in is left there, unsent.
+            for entry in pendingMailEnters where entry.sessionId == session.id {
+                if entry.tag.isQueue {
+                    mailOutcome(entry.paneId, entry.tag, .unconfirmed, why: "the agent stopped before it took the message")
+                }
+            }
             pendingMailEnters.removeAll { $0.sessionId == session.id }
+        } else if newState == .working, pendingMailEnters.contains(where: { $0.sessionId == session.id && $0.enteredAt > 0 }) {
+            checkMailInFlight(now())
         } else if session.runsAgent {
             flushOutbox(session.paneId)
         }
@@ -712,10 +973,16 @@ extension DaemonServer {
            newState == .done || newState == .ready {
             workerEvent(child: session.paneId, type: "agent_state", state: newState.rawValue)
         }
+        // A queue worker at work again: its idle clock stops, a prompt or idle block is over.
+        if emitWorkerEvent, newState == .working, session.exit == nil, !queueRootOf(parentOf[session.paneId]).isEmpty {
+            queueWorkerEvent(child: session.paneId, type: "agent_state", state: "working")
+        }
     }
 
     func workerEvent(child: String, type: String, exitCode: Int? = nil, state: String? = nil) {
         guard let lead = parentOf[child], !lead.isEmpty else { return }
+        // A queue worker's lead is the queue's runner, not a pane.
+        if queueWorkerEvent(child: child, type: type, state: state, exitCode: exitCode) { return }
         var ev: [String: JSONValue] = [
             "type": .string(type),
             "pane_id": .string(child),
@@ -787,6 +1054,7 @@ extension DaemonServer {
 
     func onWorkerSessionClosed(paneId: String) {
         guard !paneId.isEmpty, findSession(paneId: paneId) == nil else { return }
+        forgetPaneProof(paneId)
         pendingMailEnters.removeAll { $0.paneId == paneId }
         mailOutbox.removeValue(forKey: paneId)
         mailCooldownUntil.removeValue(forKey: paneId)
@@ -844,6 +1112,15 @@ extension DaemonServer {
                 "pane_id": .string(pid),
             ]
             if !w.doneWhen.isEmpty { row["done_when"] = .string(w.doneWhen) }
+            // Its proof, judged as the card judges it, for the lead to read
+            // before it accepts (never for the queue's workers and reviewers).
+            if !TaskBoard.isQueueTask(task) {
+                if !w.proof.isEmpty {
+                    row["proof"] = .object(Proof.workerResults(w.proof, request: task.request, part: w.part,
+                                                                soleWorker: task.workers.count == 1))
+                }
+                if w.proofAsked { row["proof_asked"] = .bool(true) }
+            }
             if !pid.isEmpty, let s = findSession(paneId: pid) {
                 row["agent_status"] = .string(s.agentState.rawValue)
                 row["running"] = .bool(s.exit == nil && s.master >= 0)
@@ -855,7 +1132,7 @@ extension DaemonServer {
             "title": .string(task.title),
             "file": .string(task.file),
             "done": .bool(task.done),
-            "lead": .string(task.leadPane.uuidString.lowercased()),
+            "lead": .string(task.leadName),
             "workers": .array(workers),
         ]
     }
@@ -1060,16 +1337,33 @@ extension DaemonServer {
             }
             logToTask(id, from: label, to: "lead", kind: kind, text: text)
             workerEvent(child: caller, type: kind)
-            if !asking { checksWorkerReported(pane: caller) }
+            if !asking {
+                checksWorkerReported(pane: caller)
+                lookAtWorkerFiles(caller, mayAsk: true)
+            }
             var result: [String: JSONValue] = [
                 "task": .string(id),
                 "delivered": .bool(delivered),
             ]
+            if !task.queueRoot.isEmpty {
+                result["delivered"] = .bool(true)
+                result["note"] = .string(asking ? "Cortland's queue has your question; the answer arrives in your input"
+                    : "Cortland's queue has your report: it runs the checks once your work is committed")
+            }
             if queued {
                 result["queued"] = .bool(true)
                 result["note"] = .string("No agent is running in the lead's pane: the message is queued until one is")
             }
             replyControl(client, ipcOk(result))
+
+        case "task_proof":
+            handleProof(client: client, req: req, callerPane: callerPane)
+
+        case "task_proof_try":
+            handleProofTry(client: client, req: req, paneId: paneId.lowercased())
+
+        case "task_send_back":
+            handleSendBack(client: client, paneId: paneId.lowercased(), text: text, callerPane: callerPane)
 
         case "task_note":
             let id = tasks[taskId] != nil ? taskId : callerTask?.id
@@ -1275,14 +1569,28 @@ extension DaemonServer {
             replyControl(client, ipcFail("Target pane's mail queue is full"))
             return
         }
-        deliverMail(to: paneId, envelope: envelope)
+        deliverMail(to: paneId, envelope: envelope, tag: workerMailTag(paneId, kind: "answer"))
+        // Your answer from the queue drawer, with an agent's draft in its box:
+        // logged as yours, drafted by it (only from you, not an agent's pane).
+        let drafted = (req["queue_draft"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !drafted.isEmpty, fromWorker == nil, !(findSession(paneId: sender)?.runsAgent ?? false) {
+            queueDraftSent(workerPane: paneId, id: drafted, text: text,
+                           from: (req["queue_draft_by"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        // Your message to a blocked queue worker unblocks its item.
+        if toWorker == nil || fromWorker?.id != toWorker?.id { queueMessaged(paneId) }
+        var setAside = false
         if let taskId, var task = tasks[taskId] {
             let to: String
             if let toWorker, toWorker.id == taskId {
                 to = task.workers[toWorker.index].label
-                if sender == task.leadPane.uuidString.lowercased(),
-                   ["waiting on lead", "reported"].contains(task.workers[toWorker.index].status) {
-                    task.workers[toWorker.index].status = "working"
+                // The lead's answer or feedback sets the worker going again. So
+                // does the person's (Send it back on the proof card: no pane of theirs).
+                if sender == task.leadPane.uuidString.lowercased() || sender.isEmpty {
+                    if ["waiting on lead", "reported"].contains(task.workers[toWorker.index].status) {
+                        task.workers[toWorker.index].status = "working"
+                    }
+                    setAside = TaskBoard.feedbackSetsProofAside(&task.workers[toWorker.index])
                     tasks[taskId] = task
                 }
             } else {
@@ -1291,6 +1599,7 @@ extension DaemonServer {
             let who = fromWorker.flatMap { tasks[$0.id]?.workers[$0.index].label }
                 ?? (sender == task.leadPane.uuidString.lowercased() ? "lead" : label)
             logToTask(taskId, from: who, to: to, kind: "message", text: text)
+            if setAside { logToTask(taskId, from: "Cortland", to: to, kind: "note", text: Proof.setAsideText) }
         }
         if !sender.isEmpty, parentOf[sender] == paneId {
             workerEvent(child: sender, type: "message")

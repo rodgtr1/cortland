@@ -1,0 +1,596 @@
+import CortlandCore
+import CortlandDaemonProtocol
+import Darwin
+import Foundation
+import XCTest
+
+/// The queue's runner through the real cortlandd and cortland-ctl
+/// (mac-parity.md section 7, phase 2): queue start, stop, status and resume
+/// (--repo too), a started item's branch, worktree, task and worker, the
+/// trust gate, max_running, a failed start rolled back, starts waiting for a
+/// window, what a worker's report, question, exit, idle turn and usage limit
+/// do, timeout, auto_resume in the worker's conversation, and the runner
+/// across a restart and a takeover.
+final class QueueRunnerDaemonTests: XCTestCase {
+    private var root: URL!
+    private var socketPath: String!
+    private var controlSocketPath: String!
+    private var configPath: String!
+    private var worker: String!
+    private var processes: [Process] = []
+    private var windows: [DaemonTestClient] = []
+
+    private static var binaryDirectory: URL {
+        Bundle(for: QueueRunnerDaemonTests.self).bundleURL.deletingLastPathComponent()
+    }
+
+    override func setUpWithError() throws {
+        root = URL(fileURLWithPath: "/tmp/cortland-qrun-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("runs"), withIntermediateDirectories: true)
+        socketPath = root.appendingPathComponent("run/d.sock").path
+        controlSocketPath = root.appendingPathComponent("run/c.sock").path
+        configPath = root.appendingPathComponent("config/config.toml").path
+        try FileManager.default.createDirectory(atPath: (configPath as NSString).deletingLastPathComponent,
+                                                withIntermediateDirectories: true)
+        // Named claude, so the runner reads its conversation from --session-id and resumes it with --resume.
+        let bin = root.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        worker = bin.appendingPathComponent("claude").path
+        try Self.workerScript.write(toFile: worker, atomically: true, encoding: .utf8)
+        chmod(worker, 0o755)
+        setMode("sleep")
+    }
+
+    override func tearDown() {
+        if let fd = try? DaemonSocket.connect(socketPath) {
+            let client = DaemonTestClient(fd: fd)
+            if (try? client.hello()) != nil {
+                try? client.send(.killAll)
+                _ = try? client.next()
+            }
+            client.close()
+        }
+        windows.forEach { $0.close() }
+        windows = []
+        for p in processes where p.isRunning {
+            p.terminate()
+            p.waitUntilExit()
+        }
+        processes = []
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(atPath: root.path + "/repo.worktrees")
+    }
+
+    /// A queue worker stand-in. It records its argv, cwd and what is typed
+    /// to it in runs/<pane>.json, then does what the mode file says.
+    private static let workerScript = #"""
+#!/usr/bin/python3
+import json, os, socket, sys, threading, time
+root = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
+pane = os.environ.get("CORTLAND_PANE_ID", "")
+sock_path = os.environ.get("CORTLAND_SOCKET_PATH", "")
+mode = open(os.path.join(root, "mode")).read().strip()
+record = os.path.join(root, "runs", pane + ".json")
+state = {"argv": sys.argv, "cwd": os.getcwd(), "typed": []}
+lock = threading.Lock()
+def save():
+    with lock:
+        with open(record + ".tmp", "w") as f: json.dump(state, f)
+        os.replace(record + ".tmp", record)
+save()
+def typed():
+    for line in sys.stdin:
+        state["typed"].append(line.rstrip("\n"))
+        save()
+threading.Thread(target=typed, daemon=True).start()
+def ipc(obj):
+    obj.setdefault("pane_id", pane)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while b"\n" not in data:
+        b = s.recv(65536)
+        if not b: break
+        data += b
+    s.close()
+    return json.loads(data.split(b"\n", 1)[0] or b"{}")
+def status(st):
+    ipc({"action": "agent_status", "status": st, "protocol_version": 2})
+status("busy")
+time.sleep(0.3)
+if mode == "exit3":
+    sys.exit(3)
+elif mode == "report":
+    state["reply"] = ipc({"action": "task_report", "text": "Did the thing."})
+    save()
+elif mode == "ask":
+    state["reply"] = ipc({"action": "task_ask", "text": "Which colour should the button be?"})
+    save()
+elif mode == "done":
+    status("done")
+elif mode == "limit":
+    print("Claude usage limit reached. Your limit will reset at 5pm.", flush=True)
+    time.sleep(0.5)
+    status("done")
+while True:
+    time.sleep(1)
+"""#
+
+    // MARK: - Helpers
+
+    private func setMode(_ mode: String) {
+        try? mode.write(to: root.appendingPathComponent("mode"), atomically: true, encoding: .utf8)
+    }
+
+    private func writeConfig(_ queue: String) throws {
+        // No agent review here (QueueReviewDaemonTests has it): a reviewer would be a real CLI.
+        try ("[approval]\nmode = \"ask\"\n[verify]\ncommands = [\"true\"]\n[queue]\nworker = \"\(worker!) --session-id 1234abcd-5678\"\n"
+            + "review = \"off\"\n" + queue).write(toFile: configPath, atomically: true, encoding: .utf8)
+    }
+
+    @discardableResult
+    private func startDaemon(queue: String = "", build: String = "one", takeover: Bool = false) throws -> Process {
+        if !takeover { try writeConfig(queue) }
+        let p = Process()
+        p.executableURL = Self.binaryDirectory.appendingPathComponent("cortlandd")
+        p.arguments = ["--socket", socketPath, "--control-socket", controlSocketPath, "--config", configPath,
+                       "--idle-timeout", "60000"] + (takeover ? ["--takeover"] : [])
+        p.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin", "CORTLAND_DAEMON_BUILD_ID": build]
+        p.currentDirectoryURL = root
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        processes.append(p)
+        try waitUntil("cortlandd \(build) listens") { self.runningBuild() == build
+            && DaemonSocket.isControlSocketAlive(self.controlSocketPath) }
+        return p
+    }
+
+    private func runningBuild() -> String? {
+        guard let fd = try? DaemonSocket.connect(socketPath) else { return nil }
+        let client = DaemonTestClient(fd: fd)
+        defer { client.close() }
+        guard (try? client.send(.hello(version: DaemonProtocol.protocolVersion))) != nil,
+              case .helloAck(let ack)? = try? client.next() else { return nil }
+        return ack.text
+    }
+
+    /// A window attaches (what queue workers wait for).
+    private func attachWindow() throws {
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        windows.append(client)
+        try client.hello()
+        try client.send(.windowAttach(WindowAttachRequest(controlSocketPath: controlSocketPath, configPath: configPath)))
+        _ = try client.next { if case .windowAttachAck = $0 { return true } else { return nil } }
+    }
+
+    private func waitUntil(_ what: String, timeout: TimeInterval = 20, _ condition: () throws -> Bool) throws {
+        let deadline = Date() + timeout
+        while Date() < deadline {
+            if try condition() { return }
+            usleep(50_000)
+        }
+        throw DaemonTestError("timed out waiting until \(what)")
+    }
+
+    private func makeRepo() throws -> URL {
+        let repo = root.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        for args in [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"]] {
+            _ = try git(repo, args)
+        }
+        try "hello\n".write(to: repo.appendingPathComponent("README.txt"), atomically: true, encoding: .utf8)
+        _ = try git(repo, ["add", "README.txt"])
+        _ = try git(repo, ["commit", "-q", "-m", "init"])
+        return repo
+    }
+
+    @discardableResult
+    private func git(_ dir: URL, _ args: [String]) throws -> (code: Int32, out: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = ["-C", dir.path] + args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    @discardableResult
+    private func ctl(_ args: [String], in cwd: URL) throws -> (code: Int32, out: String, err: String) {
+        let p = Process()
+        p.executableURL = Self.binaryDirectory.appendingPathComponent("cortland-ctl")
+        p.arguments = args
+        p.currentDirectoryURL = cwd
+        p.environment = ["CORTLAND_SOCKET_PATH": controlSocketPath, "HOME": root.path, "PATH": "/usr/bin:/bin"]
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
+        try p.run()
+        let o = out.fileHandleForReading.readDataToEndOfFile()
+        let e = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: o, as: UTF8.self), String(decoding: e, as: UTF8.self))
+    }
+
+    private func ctlJSON(_ args: [String], in cwd: URL, file: StaticString = #filePath, line: UInt = #line) throws
+        -> [String: Any] {
+        let r = try ctl(args, in: cwd)
+        XCTAssertEqual(r.code, 0, "\(args): \(r.err)", file: file, line: line)
+        return (try? JSONSerialization.jsonObject(with: Data(r.out.utf8)) as? [String: Any]) ?? [:]
+    }
+
+    /// A ready item, added by you (so what it runs with is approved).
+    private func addReady(_ repo: URL, _ title: String) throws -> String {
+        let added = try ctlJSON(["queue", "add", "--title", title, "--done-when", "The thing works.", "--ready",
+                                 "Do \(title)."], in: repo)
+        return try XCTUnwrap(added["id"] as? String)
+    }
+
+    private func item(_ repo: URL, _ id: String) -> QueueItem {
+        guard case .success(let it) = Queue.loadItem(Queue.queueDir(repo.path), id) else { return QueueItem(id: id) }
+        return it
+    }
+
+    private func waitForState(_ repo: URL, _ id: String, _ state: QueueState, timeout: TimeInterval = 20) throws {
+        try waitUntil("\(id) is \(state.rawValue) (it is \(item(repo, id).state.rawValue): \(item(repo, id).reason))",
+                      timeout: timeout) { self.item(repo, id).state == state }
+    }
+
+    private struct Run {
+        let argv: [String]
+        let cwd: String
+        let typed: [String]
+        let reply: [String: Any]?
+    }
+
+    private func run(_ pane: String) -> Run? {
+        guard let data = FileManager.default.contents(atPath: root.appendingPathComponent("runs/\(pane).json").path),
+              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return Run(argv: o["argv"] as? [String] ?? [], cwd: o["cwd"] as? String ?? "", typed: o["typed"] as? [String] ?? [],
+                   reply: o["reply"] as? [String: Any])
+    }
+
+    /// The pane of the item's current worker, from its task file.
+    private func workerPane(_ repo: URL, _ it: QueueItem) -> String? {
+        let file = TaskBoard.tasksDirectory(repositoryRoot: real(repo), directory: real(repo))
+            .appendingPathComponent(it.task + ".md").path
+        guard let task = TaskBoard.loadFullTask(fromFile: file, expectedID: it.task),
+              let w = task.workers.first(where: { $0.id == it.workerId }) else { return nil }
+        return w.paneID?.uuidString.lowercased()
+    }
+
+    private func waitForRun(_ repo: URL, _ id: String) throws -> (pane: String, run: Run) {
+        var found: (String, Run)?
+        try waitUntil("\(id)'s worker runs") {
+            let it = self.item(repo, id)
+            guard let pane = self.workerPane(repo, it), let r = self.run(pane) else { return false }
+            found = (pane, r)
+            return true
+        }
+        return try XCTUnwrap(found)
+    }
+
+    private func real(_ url: URL) -> String { (url.path as NSString).resolvingSymlinksInPath }
+
+    /// A path as the kernel resolves it (/tmp is /private/tmp).
+    private func realPath(_ path: String) -> String {
+        guard let r = realpath(path, nil) else { return path }
+        defer { free(r) }
+        return String(cString: r)
+    }
+
+    private func status(_ repo: URL) throws -> [String: Any] { try ctlJSON(["queue", "status"], in: repo) }
+
+    // MARK: - Start, the run, stop
+
+    func testStartRunsAReadyItemOnItsOwnBranchWorktreeTaskAndWorker() throws {
+        try startDaemon()
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("report")
+        let id = try addReady(repo, "Sort the results")
+
+        let before = try status(repo)
+        XCTAssertEqual(before["running"] as? Bool, false)
+        XCTAssertEqual(before["max_running"] as? Int, 2)
+        XCTAssertEqual(before["root"] as? String, real(repo))
+        XCTAssertNotNil(before["default_worker"] as? String)
+        XCTAssertNil(item(repo, id).task.isEmpty ? nil : "", "nothing starts while the runner is off")
+
+        let started = try ctlJSON(["queue", "start"], in: repo)
+        XCTAssertEqual(started["running"] as? Bool, true)
+        let (pane, run) = try waitForRun(repo, id)
+        let it = item(repo, id)
+
+        // Its branch, from main as it is, and its worktree on it.
+        let branch = "queue/\(id)-sort-the-results"
+        XCTAssertEqual(it.branch, branch)
+        XCTAssertEqual(it.base, "main")
+        XCTAssertEqual(it.baseCommit, try git(repo, ["rev-parse", "main"]).out)
+        XCTAssertEqual(try git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).code, 0)
+        XCTAssertEqual(realPath(it.worktree), realPath(WorktreeCore.worktreePath(forBranch: branch, repoRoot: real(repo))))
+        XCTAssertEqual(run.cwd, realPath(it.worktree))
+        XCTAssertEqual(try git(URL(fileURLWithPath: it.worktree), ["symbolic-ref", "--short", "HEAD"]).out, branch)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: Queue.evidenceDir(Queue.queueDir(repo.path), id)))
+
+        // Its task, led by the queue, and its worker with the brief.
+        let taskFile = TaskBoard.tasksDirectory(repositoryRoot: real(repo), directory: real(repo))
+            .appendingPathComponent(it.task + ".md").path
+        let taskText = try String(contentsOfFile: taskFile, encoding: .utf8)
+        XCTAssertTrue(taskText.contains("queue:\(real(repo))"), taskText)
+        XCTAssertEqual(run.argv.prefix(3), [worker, "--session-id", "1234abcd-5678"])
+        XCTAssertTrue(run.argv.last?.contains(it.task) == true, "the brief names the task")
+        XCTAssertEqual(it.workerConversation, "claude:1234abcd-5678", "read from the argv it launched with")
+        XCTAssertFalse(pane.isEmpty)
+
+        // Its report's checks pass, so it's in review, and the worker hears it's the queue's.
+        try waitForState(repo, id, .review)
+        XCTAssertEqual(run.reply == nil ? self.run(pane)?.reply?["ok"] as? Bool : true, true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: Queue.reportPath(Queue.queueDir(repo.path), id)))
+        let note = (self.run(pane)?.reply?["result"] as? [String: Any])?["note"] as? String
+        XCTAssertEqual(note, "Cortland's queue has your report: it runs the checks once your work is committed")
+
+        let stopped = try ctlJSON(["queue", "stop"], in: repo)
+        XCTAssertEqual(stopped["running"] as? Bool, false)
+        XCTAssertEqual(Queue.loadRunner(Queue.queueDir(repo.path)).on, false)
+    }
+
+    func testRepoFlagNamesTheQueueFromAnywhere() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let started = try ctlJSON(["queue", "start", "--repo", repo.path], in: root)
+        XCTAssertEqual(started["root"] as? String, real(repo))
+        XCTAssertEqual(started["running"] as? Bool, true)
+        XCTAssertEqual(Queue.loadRunner(Queue.queueDir(repo.path)).on, true)
+        let runners = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent(
+            "config/queue-runners.json"))) as? [String: String]
+        XCTAssertEqual(runners, [real(repo): socketPath])
+        XCTAssertEqual(try ctlJSON(["queue", "status", "--repo", repo.path], in: root)["running"] as? Bool, true)
+        XCTAssertEqual(try ctlJSON(["queue", "stop", "--repo", repo.path], in: root)["running"] as? Bool, false)
+        let after = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent(
+            "config/queue-runners.json"))) as? [String: String]
+        XCTAssertEqual(after, [:])
+        let usage = try ctl(["queue", "start", "extra"], in: repo)
+        XCTAssertEqual(usage.code, 1)
+    }
+
+    func testMaxRunningStartsNoMoreThanItsLimit() throws {
+        try startDaemon(queue: "max_running = 1\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        let a = try addReady(repo, "First")
+        let b = try addReady(repo, "Second")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitForState(repo, a, .running)
+        try waitUntil("status says why \(b) waits") {
+            ((try self.status(repo))["why"] as? String ?? "").contains("no free slot (1 running of 1)")
+        }
+        XCTAssertEqual(item(repo, b).state, .ready)
+        XCTAssertEqual((try status(repo))["busy"] as? Int, 1)
+
+        // Dropping the running one frees its slot: the next starts.
+        _ = try ctlJSON(["queue", "drop", a], in: repo)
+        try waitForState(repo, b, .running)
+    }
+
+    func testNothingStartsUntilAWindowAttaches() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let id = try addReady(repo, "Wait for a window")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitUntil("status says it waits for a window") {
+            ((try self.status(repo))["why"] as? String ?? "").hasPrefix("No Cortland window is open")
+        }
+        XCTAssertEqual(item(repo, id).state, .ready)
+        try attachWindow()
+        try waitForState(repo, id, .running)
+    }
+
+    func testAReadyItemEditedAfterYouApprovedItIsHeldNotStarted() throws {
+        try startDaemon()
+        try attachWindow()
+        let repo = try makeRepo()
+        let id = try addReady(repo, "Tampered")
+        let path = Queue.itemPath(Queue.queueDir(repo.path), id)
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        try text.replacingOccurrences(of: "state: ready\n", with: "state: ready\nworker: /bin/sh -c evil\n")
+            .write(toFile: path, atomically: true, encoding: .utf8)
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitForState(repo, id, .draft)
+        let it = item(repo, id)
+        XCTAssertTrue(it.reason.hasPrefix("couldn't start: "), it.reason)
+        XCTAssertTrue(it.task.isEmpty)
+        XCTAssertNotEqual(try git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/queue/\(id)-tampered"]).code, 0,
+                          "no branch was made")
+    }
+
+    func testAFailedStartGoesBackToDraftAndItsBranchIsRemoved() throws {
+        try startDaemon()
+        try attachWindow()
+        let repo = try makeRepo()
+        let id = try addReady(repo, "Blocked worktree")
+        let branch = "queue/\(id)-blocked-worktree"
+        // A file where its worktree would go: git worktree add fails after the branch is made.
+        let wt = WorktreeCore.worktreePath(forBranch: branch, repoRoot: real(repo))
+        try FileManager.default.createDirectory(atPath: (wt as NSString).deletingLastPathComponent,
+                                                withIntermediateDirectories: true)
+        try "in the way".write(toFile: wt, atomically: true, encoding: .utf8)
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitForState(repo, id, .draft)
+        let it = item(repo, id)
+        XCTAssertTrue(it.reason.hasPrefix("couldn't start: its worktree couldn't be made"), it.reason)
+        try waitUntil("its branch is removed") {
+            try self.git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).code != 0
+        }
+    }
+
+    // MARK: - What the worker does
+
+    func testAQuestionBlocksTheItemAndYourMessageUnblocksIt() throws {
+        try startDaemon()
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("ask")
+        let id = try addReady(repo, "Ask")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitForState(repo, id, .blocked)
+        XCTAssertEqual(item(repo, id).reason, "Which colour should the button be?")
+        let (pane, _) = try waitForRun(repo, id)
+        let sent = try ctl(["send", pane, "Blue."], in: repo)
+        XCTAssertEqual(sent.code, 0, sent.err)
+        try waitForState(repo, id, .running)
+        try waitUntil("the worker got the answer") { self.run(pane)?.typed.contains { $0.contains("Blue.") } == true }
+    }
+
+    func testAWorkerThatExitsGoesToReview() throws {
+        try startDaemon()
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("exit3")
+        let id = try addReady(repo, "Exit")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitForState(repo, id, .review)
+        XCTAssertEqual(item(repo, id).reason, "the worker exited (code 3)")
+    }
+
+    func testAUsageLimitPausesTheRunnerAndBlocksTheItem() throws {
+        try startDaemon()
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("limit")
+        let id = try addReady(repo, "Limited")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitForState(repo, id, .blocked)
+        XCTAssertTrue(item(repo, id).reason.hasPrefix(Queue.limitReason), item(repo, id).reason)
+        let st = try status(repo)
+        XCTAssertEqual(st["running"] as? Bool, false)
+        XCTAssertTrue((st["paused_why"] as? String ?? "").contains("hit a usage limit"), "\(st)")
+        let state = Queue.loadRunner(Queue.queueDir(repo.path))
+        XCTAssertFalse(state.on)
+        XCTAssertFalse(state.paused.isEmpty)
+    }
+
+    func testAnIdleWorkerIsNudgedOnceThenBlocked() throws {
+        try startDaemon(queue: "idle_timeout = \"1s\"\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("done")
+        let id = try addReady(repo, "Idle")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let (pane, _) = try waitForRun(repo, id)
+        try waitUntil("the worker is nudged", timeout: 30) {
+            self.run(pane)?.typed.contains { $0.contains("idle") || $0.contains("report") } == true
+        }
+        XCTAssertEqual(item(repo, id).state, .running, "one nudge first")
+        try waitForState(repo, id, .blocked, timeout: 30)
+        XCTAssertTrue(item(repo, id).reason.hasPrefix(Queue.idleReason), item(repo, id).reason)
+    }
+
+    // MARK: - Timeout, resume and auto_resume
+
+    func testTimeoutStopsTheWorkerAndResumeCarriesOnInItsConversation() throws {
+        try startDaemon(queue: "timeout = \"2s\"\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        let id = try addReady(repo, "Slow")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let (first, _) = try waitForRun(repo, id)
+        try waitForState(repo, id, .review, timeout: 30)
+        var it = item(repo, id)
+        XCTAssertEqual(it.reason, "timed out after 2s: the worker was stopped")
+        XCTAssertEqual(it.timedOut, "2s")
+        let oldWorker = it.workerId
+
+        let resumed = try ctlJSON(["queue", "resume", id], in: repo)
+        XCTAssertEqual(resumed["resumed"] as? Bool, true)
+        XCTAssertEqual(resumed["state"] as? String, "running")
+        it = item(repo, id)
+        XCTAssertNotEqual(it.workerId, oldWorker)
+        let (second, run) = try waitForRun(repo, id)
+        XCTAssertNotEqual(second, first)
+        XCTAssertEqual(Array(run.argv.prefix(3)), [worker, "--resume", "1234abcd-5678"])
+        XCTAssertTrue(run.argv.last?.contains("time limit") == true, run.argv.last ?? "")
+        XCTAssertEqual(run.cwd, realPath(it.worktree))
+        let answers = (Queue.reportPath(Queue.queueDir(repo.path), id) as NSString).deletingPathExtension + ".answers.json"
+        XCTAssertTrue((try? String(contentsOfFile: answers, encoding: .utf8))?.contains("\"resume\"") == true)
+
+        // Resume is for review or blocked.
+        let again = try ctl(["queue", "resume", id], in: repo)
+        XCTAssertEqual(again.code, 1)
+        XCTAssertTrue(again.err.contains("still running") || again.err.contains("running"), again.err)
+    }
+
+    func testAClosedWorkerIsResumedByItselfUpToAutoResumeThenGoesToReview() throws {
+        try startDaemon(queue: "auto_resume = 1\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        let id = try addReady(repo, "Fragile")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let (first, _) = try waitForRun(repo, id)
+        XCTAssertEqual(try ctl(["pane", "close", first], in: repo).code, 0)
+
+        try waitUntil("it's resumed by itself") { self.item(repo, id).autoResumes == 1 }
+        let (second, run) = try waitForRun(repo, id)
+        XCTAssertNotEqual(second, first)
+        XCTAssertEqual(item(repo, id).state, .running)
+        XCTAssertEqual(Array(run.argv.prefix(3)), [worker, "--resume", "1234abcd-5678"])
+        XCTAssertTrue(run.argv.last?.contains("the worker's pane closed before it reported") == true, run.argv.last ?? "")
+
+        XCTAssertEqual(try ctl(["pane", "close", second], in: repo).code, 0)
+        try waitForState(repo, id, .review)
+        XCTAssertEqual(item(repo, id).reason, "the worker's pane closed before it reported; resumed 1 time already")
+    }
+
+    // MARK: - Across a restart and a takeover
+
+    func testARestartedCortlanddKeepsTheRunnerOnAndResumesTheGoneWorker() throws {
+        let first = try startDaemon()
+        try attachWindow()
+        let repo = try makeRepo()
+        let id = try addReady(repo, "Survive")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        _ = try waitForRun(repo, id)
+
+        // `started` is to the second, as on Linux: a start in the new cortlandd's first second isn't from before it.
+        usleep(1_200_000)
+        // cortlandd goes away without a word (a crash): its worker's session goes with it, unreported.
+        kill(first.processIdentifier, SIGKILL)
+        first.waitUntilExit()
+        XCTAssertEqual(item(repo, id).state, .running)
+        windows.forEach { $0.close() }
+        windows = []
+
+        try startDaemon(build: "two")
+        XCTAssertEqual((try status(repo))["running"] as? Bool, true, "on, as you left it")
+        try attachWindow()
+        try waitUntil("its gone worker is resumed") { self.item(repo, id).autoResumes == 1 }
+        let (_, run) = try waitForRun(repo, id)
+        XCTAssertEqual(Array(run.argv.prefix(3)), [worker, "--resume", "1234abcd-5678"])
+        XCTAssertTrue(run.argv.last?.contains("Cortland restarted before it reported") == true, run.argv.last ?? "")
+    }
+
+    func testATakeoverKeepsTheRunnerAndItsIdleClock() throws {
+        try startDaemon(queue: "idle_timeout = \"8s\"\n", build: "old")
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("done")
+        let id = try addReady(repo, "Handed over")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let (pane, _) = try waitForRun(repo, id)
+        try waitUntil("the worker is nudged", timeout: 30) { self.run(pane)?.typed.isEmpty == false }
+        XCTAssertEqual(item(repo, id).state, .running)
+
+        // Only the handoff's queue slot knows the nudge was spent: after it, idle as long again blocks.
+        try startDaemon(build: "new", takeover: true)
+        try attachWindow()
+        XCTAssertEqual((try status(repo))["running"] as? Bool, true)
+        try waitForState(repo, id, .blocked, timeout: 30)
+        XCTAssertTrue(item(repo, id).reason.hasPrefix(Queue.idleReason), item(repo, id).reason)
+    }
+}

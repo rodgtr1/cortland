@@ -10,7 +10,6 @@ let package = Package(
         .executable(name: "Cortland", targets: ["Cortland"]),
         .executable(name: "cortland-ctl", targets: ["CortlandCtl"]),
         .executable(name: "cortland-agent-status", targets: ["CortlandAgentStatus"]),
-        .executable(name: "cortland-mcp", targets: ["CortlandMCP"]),
         .executable(name: "cortland-telemetry", targets: ["CortlandTelemetry"]),
         .executable(name: "cortlandd", targets: ["cortlandd"]),
     ],
@@ -47,8 +46,19 @@ let package = Package(
             name: "CortlandCore",
             // GhostText reads SwiftTerm's cells, for the window's pane reads and cortlandd's.
             // Verify reads verify.toml, for the window's checks and cortlandd's.
-            dependencies: ["SwiftTerm", "TOMLKit"],
+            dependencies: ["SwiftTerm", "TOMLKit", "CortlandDaemonProtocol", "CortlandProof"],
             path: "Sources/CortlandCore",
+            swiftSettings: [
+                .unsafeFlags(["-swift-version", "6"])
+            ]
+        ),
+        // Proof cards (cortland-linux src/proof.h): what agents send with
+        // cortland-ctl proof, how it is judged, and the card's verdict. Pure,
+        // so cortland-ctl, cortlandd and the window share one copy.
+        .target(
+            name: "CortlandProof",
+            dependencies: ["CortlandDaemonProtocol"],
+            path: "Sources/CortlandProof",
             swiftSettings: [
                 .unsafeFlags(["-swift-version", "6"])
             ]
@@ -85,6 +95,7 @@ let package = Package(
                 "CortlandIPCCore",
                 // Panes that run in cortlandd (DaemonPty).
                 "CortlandDaemonProtocol",
+                "CortlandProof",
                 .product(name: "SwiftTreeSitter", package: "SwiftTreeSitter"),
                 .product(name: "TreeSitterSwift", package: "tree-sitter-swift"),
                 .product(name: "TreeSitterGo", package: "tree-sitter-go"),
@@ -128,7 +139,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "CortlandCtl",
-            dependencies: ["CortlandIPCCore"],
+            dependencies: ["CortlandIPCCore", "CortlandDaemonProtocol", "CortlandProof"],
             path: "Sources/cortland-ctl",
             swiftSettings: [
                 .unsafeFlags(["-swift-version", "6"])
@@ -138,24 +149,6 @@ let package = Package(
             name: "CortlandAgentStatus",
             dependencies: ["CortlandIPCCore"],
             path: "Sources/cortland-agent-status",
-            swiftSettings: [
-                .unsafeFlags(["-swift-version", "6"])
-            ]
-        ),
-        // The MCP tool catalog, extracted from the executable so its schemas and
-        // argument handling can be unit tested (CortlandTests depends on it).
-        .target(
-            name: "CortlandMCPCore",
-            dependencies: ["CortlandIPCCore"],
-            path: "Sources/CortlandMCPCore",
-            swiftSettings: [
-                .unsafeFlags(["-swift-version", "6"])
-            ]
-        ),
-        .executableTarget(
-            name: "CortlandMCP",
-            dependencies: ["CortlandIPCCore", "CortlandMCPCore"],
-            path: "Sources/cortland-mcp",
             swiftSettings: [
                 .unsafeFlags(["-swift-version", "6"])
             ]
@@ -184,6 +177,7 @@ let package = Package(
                 "CortlandCore",
                 "CortlandDaemonProtocol",
                 "CortlandIPCCore",
+                "CortlandProof",
                 "CortlandTelemetryCore",
                 // Draws the screen of a pane no window shows, for pane_read and wait_output.
                 "SwiftTerm",
@@ -196,7 +190,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CortlandTests",
-            dependencies: ["Cortland", "CortlandCore", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandMCPCore", "CortlandDaemonProtocol", "cortlandd"],
+            dependencies: ["Cortland", "CortlandCore", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandDaemonProtocol", "CortlandProof", "cortlandd"],
             path: "Tests/CortlandTests"
         ),
     ]

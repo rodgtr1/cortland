@@ -1,4 +1,6 @@
 import AppKit
+import CortlandDaemonProtocol
+import CortlandProof
 import Foundation
 
 /// Workers that report back, messages between panes, and tasks: the state
@@ -504,6 +506,13 @@ extension AutomationCoordinator {
                 paneID: worker.paneID?.uuidString.lowercased() ?? ""
             )
             if !worker.doneWhen.isEmpty { row.doneWhen = worker.doneWhen }
+            if !TaskBoard.isQueueTask(task) {
+                if !worker.proof.isEmpty {
+                    row.proof = .object(Proof.workerResults(worker.proof, request: task.request, part: worker.part,
+                                                            soleWorker: task.workers.count == 1))
+                }
+                if worker.proofAsked { row.proofAsked = true }
+            }
             if let paneID = worker.paneID, let pane = pane(paneID) {
                 row.agentStatus = pane.agentState.rawValue
                 row.running = pane.terminalViewController?.isProcessRunning ?? false

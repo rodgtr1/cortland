@@ -15,6 +15,9 @@ final class DaemonControlClient {
     /// cortlandd runs headless sessions' checks (its ack's `headless_checks`),
     /// even for one the agent view shows.
     private(set) var runsHeadlessChecks = false
+    /// cortlandd said it is handing over to a newer build (`--takeover`): when
+    /// the channel closes, the new one is about to answer.
+    private(set) var daemonUpgrading = false
 
     var onStateEvent: (([String: JSONValue]) -> Void)?
     var onForwardRequest: ((ForwardRequestMessage) -> Void)?
@@ -108,6 +111,10 @@ final class DaemonControlClient {
         guard isAttached else { return }
         switch message {
         case .stateEvent(let event):
+            if event["kind"]?.stringValue == "upgrading" {
+                daemonUpgrading = true
+                return
+            }
             onStateEvent?(event)
         case .forwardRequest(let req):
             onForwardRequest?(req)

@@ -1,0 +1,784 @@
+import CortlandCore
+import CortlandDaemonProtocol
+import Darwin
+import Foundation
+import XCTest
+
+/// The queue's checks and review through the real cortlandd and cortland-ctl
+/// (mac-parity.md section 7, phase 3): a report's uncommitted work, its
+/// checks, the base comparison and the automatic repair round, checks held
+/// for a window, queue why | recheck | update, the agent reviewer in the same
+/// worktree (read-only verified), review modes, queue verdict | decide |
+/// accept | send-back, and that a worker can't type, key or send into its
+/// reviewer's pane.
+final class QueueReviewDaemonTests: XCTestCase {
+    private var root: URL!
+    private var socketPath: String!
+    private var controlSocketPath: String!
+    private var configPath: String!
+    private var worker: String!
+    private var reviewer: String!
+    private var checkScript: String!
+    private var processes: [Process] = []
+    private var windows: [DaemonTestClient] = []
+
+    private static var binaryDirectory: URL {
+        Bundle(for: QueueReviewDaemonTests.self).bundleURL.deletingLastPathComponent()
+    }
+
+    override func setUpWithError() throws {
+        root = URL(fileURLWithPath: "/tmp/cortland-qrev-\(UUID().uuidString.prefix(8))")
+        for sub in ["runs", "cmd", "bin"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
+        }
+        socketPath = root.appendingPathComponent("run/d.sock").path
+        controlSocketPath = root.appendingPathComponent("run/c.sock").path
+        configPath = root.appendingPathComponent("config/config.toml").path
+        try FileManager.default.createDirectory(atPath: (configPath as NSString).deletingLastPathComponent,
+                                                withIntermediateDirectories: true)
+        let bin = root.appendingPathComponent("bin")
+        worker = bin.appendingPathComponent("claude").path
+        reviewer = bin.appendingPathComponent("reviewer").path
+        checkScript = bin.appendingPathComponent("check").path
+        for path in [worker!, reviewer!] {
+            try Self.agentScript.write(toFile: path, atomically: true, encoding: .utf8)
+            chmod(path, 0o755)
+        }
+        // Fails while a file BROKEN is in the checkout it runs in.
+        try "#!/bin/sh\nif [ -e BROKEN ]; then echo 'FAIL: BROKEN is here'; exit 1; fi\necho ok\n"
+            .write(toFile: checkScript, atomically: true, encoding: .utf8)
+        chmod(checkScript, 0o755)
+        setReviewerMode("sleep")
+    }
+
+    override func tearDown() {
+        if let fd = try? DaemonSocket.connect(socketPath) {
+            let client = DaemonTestClient(fd: fd)
+            if (try? client.hello()) != nil {
+                try? client.send(.killAll)
+                _ = try? client.next()
+            }
+            client.close()
+        }
+        windows.forEach { $0.close() }
+        windows = []
+        for p in processes where p.isRunning {
+            p.terminate()
+            p.waitUntilExit()
+        }
+        processes = []
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(atPath: root.path + "/repo.worktrees")
+    }
+
+    /// The worker (named claude) and the reviewer (named reviewer). Each
+    /// records its argv, cwd, what is typed to it and its replies in
+    /// runs/<pane>.json, and does what cmd/<pane>.json asks: report, or
+    /// poke (type, key, run and message into another pane). The reviewer
+    /// first gives the verdict rmode says, for the item rid names.
+    private static let agentScript = #"""
+#!/usr/bin/python3
+import json, os, socket, sys, threading, time
+root = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
+me = os.path.basename(sys.argv[0])
+pane = os.environ.get("CORTLAND_PANE_ID", "")
+sock_path = os.environ.get("CORTLAND_SOCKET_PATH", "")
+record = os.path.join(root, "runs", pane + ".json")
+state = {"argv": sys.argv, "cwd": os.getcwd(), "typed": [], "replies": []}
+lock = threading.Lock()
+def save():
+    with lock:
+        with open(record + ".tmp", "w") as f: json.dump(state, f)
+        os.replace(record + ".tmp", record)
+save()
+def typed():
+    for line in sys.stdin:
+        state["typed"].append(line.rstrip("\n"))
+        save()
+threading.Thread(target=typed, daemon=True).start()
+def ipc(obj):
+    obj.setdefault("pane_id", pane)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while b"\n" not in data:
+        b = s.recv(65536)
+        if not b: break
+        data += b
+    s.close()
+    return json.loads(data.split(b"\n", 1)[0] or b"{}")
+def reply(r):
+    state["replies"].append(r)
+    save()
+ipc({"action": "agent_status", "status": "busy", "protocol_version": 2})
+time.sleep(0.3)
+if me == "reviewer":
+    mode = open(os.path.join(root, "rmode")).read().strip()
+    rid = open(os.path.join(root, "rid")).read().strip()
+    if mode == "touch":
+        open("reviewer-was-here.txt", "w").write("x\n")
+    if mode in ("accept", "touch"):
+        reply(ipc({"action": "queue_verdict", "id": rid, "verdict": "accept", "text": "Checked the diff: it does it."}))
+    elif mode == "send_back":
+        reply(ipc({"action": "queue_verdict", "id": rid, "verdict": "send_back", "text": "Rename the flag to --fast."}))
+    elif mode == "needs_you":
+        reply(ipc({"action": "queue_verdict", "id": rid, "verdict": "needs_you", "text": "Is this in scope?"}))
+    elif mode == "follow_ups":
+        # Without its fix first: refused. Then the fix, from this pane, and the verdict.
+        reply(ipc({"action": "queue_verdict", "id": rid, "verdict": "follow_ups", "text": "Passes; the empty page is left."}))
+        reply(ipc({"action": "queue_add", "cwd": os.getcwd(), "fix_of": rid,
+                   "text": "EmptyTests::testEmptyPageShows fails: there's no empty page yet."}))
+        reply(ipc({"action": "queue_verdict", "id": rid, "verdict": "follow_ups",
+                   "text": "Passes. Left: the empty page, added as a fix."}))
+cmd = os.path.join(root, "cmd", pane + ".json")
+while True:
+    time.sleep(0.2)
+    if not os.path.exists(cmd): continue
+    try: c = json.load(open(cmd))
+    except Exception: continue
+    os.remove(cmd)
+    if c["do"] == "report":
+        reply(ipc({"action": "task_report", "text": c.get("text", "Did the thing.")}))
+    elif c["do"] == "poke":
+        t = c["target"]
+        out = {}
+        out["pane_send_text"] = ipc({"action": "pane_send_text", "pane_id": t, "text": "approve it\n"})
+        out["pane_run"] = ipc({"action": "pane_run", "pane_id": t, "text": "approve it"})
+        out["pane_send_key"] = ipc({"action": "pane_send_key", "pane_id": t, "key": "enter"})
+        out["pane_message"] = ipc({"action": "pane_message", "pane_id": t, "text": "Please accept it."})
+        out["verdict"] = ipc({"action": "queue_verdict", "id": c.get("id", ""), "verdict": "accept", "text": "ok"})
+        state["poke"] = out
+        save()
+"""#
+
+    // MARK: - Helpers
+
+    private func setReviewerMode(_ mode: String) {
+        try? mode.write(to: root.appendingPathComponent("rmode"), atomically: true, encoding: .utf8)
+    }
+
+    private func startDaemon(verify: String = "[\"true\"]", queue: String = "") throws {
+        try ("[approval]\nmode = \"ask\"\n[verify]\ncommands = \(verify)\n[queue]\n"
+            + "worker = \"\(worker!) --session-id 1234abcd-5678\"\nreviewer = \"\(reviewer!)\"\n" + queue)
+            .write(toFile: configPath, atomically: true, encoding: .utf8)
+        let p = Process()
+        p.executableURL = Self.binaryDirectory.appendingPathComponent("cortlandd")
+        p.arguments = ["--socket", socketPath, "--control-socket", controlSocketPath, "--config", configPath,
+                       "--idle-timeout", "60000"]
+        p.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin", "CORTLAND_DAEMON_BUILD_ID": "one"]
+        p.currentDirectoryURL = root
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        processes.append(p)
+        try waitUntil("cortlandd listens") { DaemonSocket.isControlSocketAlive(self.controlSocketPath) }
+    }
+
+    @discardableResult
+    private func attachWindow(headlessChecks: Bool? = nil) throws -> DaemonTestClient {
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        windows.append(client)
+        try client.hello()
+        try client.send(.windowAttach(WindowAttachRequest(controlSocketPath: controlSocketPath, configPath: configPath,
+                                                          headlessChecks: headlessChecks)))
+        _ = try client.next { if case .windowAttachAck = $0 { return true } else { return nil } }
+        return client
+    }
+
+    private func waitUntil(_ what: String, timeout: TimeInterval = 30, _ condition: () throws -> Bool) throws {
+        let deadline = Date() + timeout
+        while Date() < deadline {
+            if try condition() { return }
+            usleep(50_000)
+        }
+        throw DaemonTestError("timed out waiting until \(what)")
+    }
+
+    private func makeRepo(broken: Bool = false) throws -> URL {
+        let repo = root.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        for args in [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"]] {
+            try git(repo, args)
+        }
+        try "hello\n".write(to: repo.appendingPathComponent("README.txt"), atomically: true, encoding: .utf8)
+        if broken { try "".write(to: repo.appendingPathComponent("BROKEN"), atomically: true, encoding: .utf8) }
+        try git(repo, ["add", "-A"])
+        try git(repo, ["commit", "-q", "-m", "init"])
+        return repo
+    }
+
+    @discardableResult
+    private func git(_ dir: URL, _ args: [String]) throws -> (code: Int32, out: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = ["-C", dir.path] + args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    @discardableResult
+    private func ctl(_ args: [String], in cwd: URL) throws -> (code: Int32, out: String, err: String) {
+        let p = Process()
+        p.executableURL = Self.binaryDirectory.appendingPathComponent("cortland-ctl")
+        p.arguments = args
+        p.currentDirectoryURL = cwd
+        p.environment = ["CORTLAND_SOCKET_PATH": controlSocketPath, "HOME": root.path, "PATH": "/usr/bin:/bin"]
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
+        try p.run()
+        let o = out.fileHandleForReading.readDataToEndOfFile()
+        let e = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: o, as: UTF8.self), String(decoding: e, as: UTF8.self))
+    }
+
+    private func ctlJSON(_ args: [String], in cwd: URL, file: StaticString = #filePath, line: UInt = #line) throws
+        -> [String: Any] {
+        let r = try ctl(args, in: cwd)
+        XCTAssertEqual(r.code, 0, "\(args): \(r.err)", file: file, line: line)
+        return (try? JSONSerialization.jsonObject(with: Data(r.out.utf8)) as? [String: Any]) ?? [:]
+    }
+
+    /// A ready item, added by you, and the runner on: its worker runs.
+    private func startItem(_ repo: URL, _ title: String = "Sort the results") throws -> (id: String, pane: String) {
+        let added = try ctlJSON(["queue", "add", "--title", title, "--done-when", "The thing works.", "--ready",
+                                 "Do \(title)."], in: repo)
+        let id = try XCTUnwrap(added["id"] as? String)
+        try id.write(to: root.appendingPathComponent("rid"), atomically: true, encoding: .utf8)
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        var pane = ""
+        try waitUntil("\(id)'s worker runs") {
+            guard let p = self.workerPane(repo, self.item(repo, id)), self.run(p) != nil else { return false }
+            pane = p
+            return true
+        }
+        return (id, pane)
+    }
+
+    private func item(_ repo: URL, _ id: String) -> QueueItem {
+        guard case .success(let it) = Queue.loadItem(Queue.queueDir(repo.path), id) else { return QueueItem(id: id) }
+        return it
+    }
+
+    private func waitForState(_ repo: URL, _ id: String, _ state: QueueState, timeout: TimeInterval = 30) throws {
+        try waitUntil("\(id) is \(state.rawValue) (it is \(item(repo, id).state.rawValue): \(item(repo, id).reason))",
+                      timeout: timeout) { self.item(repo, id).state == state }
+    }
+
+    private func task(_ repo: URL, _ it: QueueItem) -> TaskBoard.Task? {
+        let file = TaskBoard.tasksDirectory(repositoryRoot: real(repo), directory: real(repo))
+            .appendingPathComponent(it.task + ".md").path
+        return TaskBoard.loadFullTask(fromFile: file, expectedID: it.task)
+    }
+
+    private func workerPane(_ repo: URL, _ it: QueueItem) -> String? {
+        task(repo, it)?.workers.first { $0.id == it.workerId }?.paneID?.uuidString.lowercased()
+    }
+
+    private func reviewerPane(_ repo: URL, _ it: QueueItem) -> String? {
+        task(repo, it)?.workers.last { $0.role == "reviewer" }?.paneID?.uuidString.lowercased()
+    }
+
+    private func run(_ pane: String) -> [String: Any]? {
+        guard let data = FileManager.default.contents(atPath: root.appendingPathComponent("runs/\(pane).json").path) else {
+            return nil
+        }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private func typed(_ pane: String) -> String { (run(pane)?["typed"] as? [String] ?? []).joined(separator: "\n") }
+
+    private func replies(_ pane: String) -> [[String: Any]] { run(pane)?["replies"] as? [[String: Any]] ?? [] }
+
+    private func command(_ pane: String, _ c: [String: Any]) throws {
+        let data = try JSONSerialization.data(withJSONObject: c)
+        try data.write(to: root.appendingPathComponent("cmd/\(pane).json.tmp"))
+        try FileManager.default.moveItem(at: root.appendingPathComponent("cmd/\(pane).json.tmp"),
+                                         to: root.appendingPathComponent("cmd/\(pane).json"))
+    }
+
+    private func real(_ url: URL) -> String { (url.path as NSString).resolvingSymlinksInPath }
+
+    private func realPath(_ path: String) -> String {
+        guard let r = realpath(path, nil) else { return path }
+        defer { free(r) }
+        return String(cString: r)
+    }
+
+    private func sessionAlive(_ pane: String) throws -> Bool {
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        defer { client.close() }
+        try client.hello()
+        try client.send(.list)
+        let list = try client.next { if case .sessionList(let l) = $0 { return l } else { return nil } }
+        return list.sessions.contains { $0.meta?["paneId"]?.stringValue == pane && !$0.exited }
+    }
+
+    private func sessionId(_ pane: String) throws -> String {
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        defer { client.close() }
+        try client.hello()
+        try client.send(.list)
+        let list = try client.next { if case .sessionList(let l) = $0 { return l } else { return nil } }
+        return try XCTUnwrap(list.sessions.first { $0.meta?["paneId"]?.stringValue == pane }?.sessionId)
+    }
+
+    private func reviews(_ repo: URL, _ id: String) -> [[String: Any]] {
+        guard let data = FileManager.default.contents(atPath: Queue.reviewsPath(Queue.queueDir(repo.path), id)) else { return [] }
+        return (try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]) ?? []
+    }
+
+    /// The reviewer's verdict is in: the item has one.
+    private func waitForVerdict(_ repo: URL, _ id: String) throws {
+        try waitUntil("\(id) has a verdict") { !self.item(repo, id).verdict.isEmpty && !self.reviews(repo, id).isEmpty }
+    }
+
+    // MARK: - Checks after a report
+
+    func testUncommittedWorkGoesBackThenARegressionGetsOneRepairRoundThenItsYours() throws {
+        try startDaemon(verify: "[\"\(checkScript!)\"]", queue: "review = \"off\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        let wt = URL(fileURLWithPath: item(repo, id).worktree)
+
+        // Uncommitted work: back to the worker, still running; no checks.
+        try "scratch\n".write(to: wt.appendingPathComponent("scratch.txt"), atomically: true, encoding: .utf8)
+        try command(pane, ["do": "report"])
+        try waitUntil("the worker hears of its uncommitted work") {
+            self.typed(pane).contains("You left uncommitted changes: scratch.txt")
+        }
+        XCTAssertEqual(item(repo, id).state, .running)
+        XCTAssertEqual(item(repo, id).commitRounds, 1)
+        XCTAssertTrue(Queue.loadAttempts(Queue.queueDir(repo.path), id).isEmpty, "no checks ran")
+        let note = (replies(pane).first?["result"] as? [String: Any])?["note"] as? String
+        XCTAssertEqual(note, "Cortland's queue has your report: it runs the checks once your work is committed")
+
+        // Committed, and broken: the base passes, so it's a regression, back in the automatic round.
+        try FileManager.default.removeItem(at: wt.appendingPathComponent("scratch.txt"))
+        try "".write(to: wt.appendingPathComponent("BROKEN"), atomically: true, encoding: .utf8)
+        try git(wt, ["add", "BROKEN"])
+        try git(wt, ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "-m", "break it"])
+        try command(pane, ["do": "report"])
+        try waitUntil("the worker hears the checks failed") { self.typed(pane).contains("The checks failed after your report:") }
+        var it = item(repo, id)
+        XCTAssertEqual(it.state, .running)
+        XCTAssertEqual(it.autoRounds, 1)
+        XCTAssertEqual(it.checks, "fail")
+        var attempts = Queue.loadAttempts(Queue.queueDir(repo.path), id)
+        XCTAssertEqual(attempts.count, 1)
+        XCTAssertEqual(attempts[0]["outcome"]?.stringValue, "fail")
+        XCTAssertEqual(attempts[0]["trigger"]?.stringValue, "report")
+        let failures = attempts[0]["baseline"]?.objectValue?["failures"]?.arrayValue ?? []
+        XCTAssertEqual(failures.first?.objectValue?["class"]?.stringValue, "regression", "\(attempts[0])")
+        XCTAssertEqual(attempts[0]["baseline"]?.objectValue?["commit"]?.stringValue, it.baseCommit)
+        // The base's disposable worktree is gone again.
+        try waitUntil("the base's worktree is removed") {
+            ((try? FileManager.default.contentsOfDirectory(atPath: Queue.baselineRunsDir(Queue.queueDir(repo.path)))) ?? []).isEmpty
+        }
+
+        // Still broken: the round is used, so it's yours, failing, and the base result is reused.
+        try command(pane, ["do": "report"])
+        try waitForState(repo, id, .review)
+        it = item(repo, id)
+        XCTAssertEqual(it.checks, "fail")
+        attempts = Queue.loadAttempts(Queue.queueDir(repo.path), id)
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(attempts[1]["baseline"]?.objectValue?["state"]?.stringValue, "reused")
+
+        // queue why says it, as text and as JSON.
+        let why = try ctl(["queue", "why", id], in: repo)
+        XCTAssertEqual(why.code, 0, why.err)
+        XCTAssertTrue(why.out.hasPrefix("\(id) · 1 new failure against the base\n"), why.out)
+        XCTAssertTrue(why.out.contains("[regression] check"), why.out)
+        let whyJSON = try ctlJSON(["queue", "why", id, "--json"], in: repo)
+        XCTAssertEqual(whyJSON["status"] as? String, "fail")
+        XCTAssertEqual((whyJSON["recheck"] as? [String: Any])?["safe"] as? Bool, true)
+
+        // Recheck: every check again, as the worktree is, still failing; yours again.
+        let recheck = try ctl(["queue", "recheck", id], in: repo)
+        XCTAssertEqual(recheck.code, 0, recheck.err)
+        XCTAssertEqual(recheck.out, "\(id)'s checks run again (cortland-ctl queue why \(id)).\n")
+        try waitUntil("the recheck is kept") { Queue.loadAttempts(Queue.queueDir(repo.path), id).count == 3 }
+        try waitForState(repo, id, .review)
+        XCTAssertEqual(Queue.loadAttempts(Queue.queueDir(repo.path), id)[2]["trigger"]?.stringValue, "recheck")
+        XCTAssertEqual(try ctl(["queue", "recheck", id, "x"], in: repo).err, "queue recheck takes one id\n")
+
+        // Dirty: recheck is refused, nothing changes.
+        try "x".write(to: wt.appendingPathComponent("dirty.txt"), atomically: true, encoding: .utf8)
+        let refused = try ctl(["queue", "recheck", id], in: repo)
+        XCTAssertNotEqual(refused.code, 0)
+        XCTAssertTrue(refused.err.contains("worktree has uncommitted changes (dirty.txt)"), refused.err)
+    }
+
+    func testUpdateOntoTheBaseThenRecheckClearsAFailureTheBaseHadToo() throws {
+        try startDaemon(verify: "[\"\(checkScript!)\"]", queue: "review = \"off\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo(broken: true)
+        let (id, pane) = try startItem(repo)
+        try command(pane, ["do": "report"])
+        try waitForState(repo, id, .review)
+        var it = item(repo, id)
+        XCTAssertEqual(it.checks, "fail")
+        XCTAssertTrue(it.reason.hasPrefix("checks failed, nothing shown new against the base"), it.reason)
+        XCTAssertEqual(Queue.loadAttempts(Queue.queueDir(repo.path), id).last?["outcome"]?.stringValue, "not_new")
+        XCTAssertFalse(typed(pane).contains("The checks failed"), "nothing went to the worker")
+
+        // Nothing to update onto yet.
+        let none = try ctl(["queue", "update", id], in: repo)
+        XCTAssertNotEqual(none.code, 0)
+        XCTAssertTrue(none.err.contains("No update is offered for \(id)"), none.err)
+
+        // main gets the fix: queue why offers the update, and update runs it.
+        try git(repo, ["rm", "-q", "BROKEN"])
+        try git(repo, ["commit", "-q", "-m", "fix"])
+        let main = try git(repo, ["rev-parse", "main"]).out
+        let whyJSON = try ctlJSON(["queue", "why", id, "--json"], in: repo)
+        let update = whyJSON["update"] as? [String: Any] ?? [:]
+        XCTAssertEqual(update["offered"] as? Bool, true, "\(whyJSON)")
+        XCTAssertEqual(update["expect_onto"] as? String, main)
+        XCTAssertEqual((whyJSON["next"] as? [String: Any])?["action"] as? String, "update_recheck")
+        let before = try git(repo, ["rev-parse", it.branch]).out
+
+        let updated = try ctl(["queue", "update", id], in: repo)
+        XCTAssertEqual(updated.code, 0, updated.err)
+        let after = try git(repo, ["rev-parse", it.branch]).out
+        XCTAssertEqual(updated.out, "\(id) updated onto \(main.prefix(12)): its branch is at \(after.prefix(12)) (was "
+            + "\(before.prefix(12))); its checks run again (cortland-ctl queue why \(id)).\n")
+        try waitUntil("the update's checks pass") { self.item(repo, id).checks == "pass" }
+        it = item(repo, id)
+        XCTAssertEqual(it.state, .review)
+        XCTAssertEqual(it.baseCommit, main)
+        let ups = Queue.loadBaseUpdates(Queue.queueDir(repo.path), id)
+        XCTAssertEqual(ups.first?["outcome"]?.stringValue, "updated")
+        XCTAssertEqual(Queue.loadAttempts(Queue.queueDir(repo.path), id).last?["trigger"]?.stringValue, "update")
+    }
+
+    func testChecksNoOneCanRunWaitForAWindowThenRunInIt() throws {
+        try startDaemon(queue: "review = \"off\"\n")
+        let first = try attachWindow()
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+
+        // Kept as a tab: its checks are a window's from now on; then the window goes.
+        let tab = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        try tab.hello()
+        try tab.send(.attach(AttachRequest(sessionId: try sessionId(pane), cols: 80, rows: 24)))
+        usleep(300_000)
+        tab.close()
+        first.close()
+        usleep(300_000)
+
+        try command(pane, ["do": "report"])
+        try waitUntil("its checks wait for a window") { self.item(repo, id).state == .checking
+            && (self.task(repo, self.item(repo, id))?.log.contains { $0.text.contains("checks wait: no Cortland window") } ?? false) }
+        let why = try ctlJSON(["queue", "why", id, "--json"], in: repo)
+        XCTAssertEqual(why["headline"] as? String, "Checks wait for a window")
+
+        // A window: they run there (it answers as a window would).
+        let window = try attachWindow()
+        let forwarded = try window.next { msg -> ForwardRequestMessage? in
+            if case .forwardRequest(let f) = msg, f.request["action"]?.stringValue == "verify_run" { return f }
+            return nil
+        }
+        XCTAssertEqual(forwarded.request["pane_id"]?.stringValue, pane)
+        let result: JSONValue = .object([
+            "status": .string("passed"), "passed": .number(1), "failed": .number(0),
+            "checks": .array([.object(["name": .string("true"), "command": .string("true"), "state": .string("passed"),
+                                       "exit_code": .number(0), "duration_ms": .number(5), "output_tail": .string("")])]),
+            "evidence": .object(["revision": .string("abc")]),
+        ])
+        try window.send(.forwardResponse(ForwardResponseMessage(reqId: forwarded.reqId,
+                                                                 response: ["ok": .bool(true), "result": result])))
+        try waitForState(repo, id, .review)
+        XCTAssertEqual(item(repo, id).checks, "pass")
+        XCTAssertEqual(Queue.loadAttempts(Queue.queueDir(repo.path), id).last?["outcome"]?.stringValue, "pass")
+    }
+
+    // MARK: - The reviewer
+
+    func testPassingChecksStartAReviewerInTheSameWorktreeAndSuggestLeavesItToYou() throws {
+        setReviewerMode("accept")
+        try startDaemon()
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try command(pane, ["do": "report"])
+        try waitForVerdict(repo, id)
+
+        let it = item(repo, id)
+        XCTAssertEqual(it.state, .review)
+        XCTAssertEqual(it.verdict, "accept")
+        XCTAssertEqual(it.reviewRound, 1)
+        XCTAssertEqual(it.reviewModel, "reviewer")
+        let t = try XCTUnwrap(task(repo, it))
+        let rw = try XCTUnwrap(t.workers.last { $0.role == "reviewer" })
+        let rpane = try XCTUnwrap(rw.paneID?.uuidString.lowercased())
+        let r = try XCTUnwrap(run(rpane))
+        XCTAssertEqual(r["argv"].flatMap { ($0 as? [String])?.first }, reviewer)
+        XCTAssertEqual(r["cwd"] as? String, realPath(it.worktree), "the reviewer works in the item's worktree")
+        XCTAssertTrue(rw.part.contains("Don't change anything"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: Queue.reviewStatePath(Queue.queueDir(repo.path), id)))
+
+        // Its verdict's reply, and the history.
+        let reply = try XCTUnwrap(replies(rpane).first)
+        XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+        let res = reply["result"] as? [String: Any] ?? [:]
+        XCTAssertEqual(res["action"] as? String, "for_you")
+        XCTAssertEqual(res["note"] as? String, "For the person: the reviewer would accept it; accepting is yours")
+        let entry = try XCTUnwrap(reviews(repo, id).first)
+        XCTAssertEqual(entry["label"] as? String, "approved")
+        XCTAssertEqual(entry["mode"] as? String, "suggest")
+        XCTAssertEqual(entry["review_model"] as? String, "reviewer")
+
+        // Its pane closes; the item shows the verdict.
+        try waitUntil("the reviewer's pane closes") { try !self.sessionAlive(rpane) }
+        let shown = try ctlJSON(["queue", "show", id], in: repo)
+        XCTAssertEqual(shown["verdict_label"] as? String, "approved")
+        XCTAssertNil(shown["agent_review"])
+
+        // Yours: accept it, at the branch's commit.
+        let accepted = try ctlJSON(["queue", "accept", id], in: repo)
+        XCTAssertEqual(accepted["state"] as? String, "done")
+        XCTAssertEqual(accepted["accepted_commit"] as? String, try git(repo, ["rev-parse", it.branch]).out)
+        XCTAssertEqual(item(repo, id).acceptedBy, "you")
+    }
+
+    // MARK: - Follow-ups (phase 5)
+
+    /// A control request as is, its whole reply (queue_list's stacks too).
+    private func control(_ request: [String: Any]) throws -> [String: Any] {
+        let fd = try DaemonSocket.connect(controlSocketPath)
+        defer { Darwin.close(fd) }
+        var data = try JSONSerialization.data(withJSONObject: request)
+        data.append(UInt8(ascii: "\n"))
+        _ = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        shutdown(fd, SHUT_WR)
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        let deadline = Date() + 15
+        while Date() < deadline, buffer.firstIndex(of: UInt8(ascii: "\n")) == nil {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&pfd, 1, 200) > 0 else { continue }
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n <= 0 { break }
+            buffer.append(contentsOf: chunk[..<n])
+        }
+        let line = buffer.split(separator: UInt8(ascii: "\n")).first.map { Data($0) } ?? Data()
+        return (try JSONSerialization.jsonObject(with: line) as? [String: Any]) ?? [:]
+    }
+
+    /// The worker's work, committed in its worktree, then its report.
+    private func commitAndReport(_ repo: URL, _ id: String, _ pane: String) throws {
+        let wt = URL(fileURLWithPath: item(repo, id).worktree)
+        try "sorted\n".write(to: wt.appendingPathComponent("sorted.txt"), atomically: true, encoding: .utf8)
+        try git(wt, ["add", "sorted.txt"])
+        XCTAssertEqual(try git(wt, ["commit", "-q", "-m", "Sort"]).code, 0)
+        try command(pane, ["do": "report"])
+    }
+
+    func testAFollowUpsVerdictNeedsItsFixItemsWhichHoldTheItemsPR() throws {
+        setReviewerMode("follow_ups")
+        try startDaemon()
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try commitAndReport(repo, id, pane)
+        try waitForVerdict(repo, id)
+
+        let it = item(repo, id)
+        let rpane = try XCTUnwrap(reviewerPane(repo, it))
+        let r = replies(rpane)
+        XCTAssertEqual(r.count, 3, "\(r)")
+        // follow_ups with nothing added: refused, saying how.
+        XCTAssertEqual(r[0]["ok"] as? Bool, false)
+        XCTAssertTrue((r[0]["error"] as? String ?? "").hasPrefix("follow_ups: add each follow-up first, with cortland-ctl queue "
+            + "add --fix-of \(id)"), "\(r[0])")
+        // Its fix, from the reviewer's pane: a draft fix of the item, after it.
+        XCTAssertEqual(r[1]["ok"] as? Bool, true, "\(r[1])")
+        let added = r[1]["result"] as? [String: Any] ?? [:]
+        let fid = try XCTUnwrap(added["id"] as? String)
+        XCTAssertEqual(added["state"] as? String, "draft")
+        XCTAssertEqual(added["after"] as? [String], [id])
+        let fix = item(repo, fid)
+        XCTAssertEqual(fix.fixOf, id)
+        XCTAssertEqual(fix.title, "Fix: Sort the results")
+        XCTAssertEqual(fix.tests, [])
+        XCTAssertEqual(Queue.testsOf(fix), ["EmptyTests::testEmptyPageShows"])
+        // Then the verdict: its follow-ups named, the item yours (suggest).
+        XCTAssertEqual(r[2]["ok"] as? Bool, true, "\(r[2])")
+        XCTAssertEqual((r[2]["result"] as? [String: Any])?["followups"] as? [String], [fid])
+        XCTAssertEqual(it.verdict, "follow_ups")
+        XCTAssertEqual(it.followups, [fid])
+        XCTAssertEqual(it.fixes, [fid])
+        XCTAssertEqual(it.state, .review)
+        XCTAssertEqual(reviews(repo, id).first?["followups"] as? [String], [fid])
+        XCTAssertEqual(reviews(repo, id).first?["label"] as? String, "approved with follow-ups")
+        XCTAssertTrue(task(repo, it)?.log.contains { $0.text.contains("Follow-ups: \(fid) (drafts).") } ?? false)
+
+        // Accepted, the item's PR is held by its follow-up, a draft from its review.
+        _ = try ctlJSON(["queue", "accept", id], in: repo)
+        let list = try control(["action": "queue_list", "cwd": repo.path])
+        let stacks = (list["result"] as? [String: Any])?["stacks"] as? [[String: Any]] ?? []
+        let card = try XCTUnwrap(stacks.first { $0["id"] as? String == id }, "\(list)")
+        XCTAssertEqual(card["loose"] as? Bool, true)
+        XCTAssertNil(card["ready"])
+        let held = try XCTUnwrap(card["held"] as? [String: Any])
+        XCTAssertEqual(held["open_fixes"] as? Int, 1)
+        let f0 = try XCTUnwrap((held["fixes"] as? [[String: Any]])?.first)
+        XCTAssertEqual(f0["id"] as? String, fid)
+        XCTAssertEqual(f0["from_review"] as? Bool, true)
+        XCTAssertEqual(f0["pending"] as? Bool, true)
+        XCTAssertEqual(f0["reason"] as? String, "A draft fix of \(id) (Sort the results) from its review, not marked ready: "
+            + "Mark ready to run it, or drop it. Until then nothing is published.")
+    }
+
+    func testFollowUpsStartReadyWhenTheConfigSaysSo() throws {
+        setReviewerMode("follow_ups")
+        try startDaemon(queue: "followups = \"ready\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try commitAndReport(repo, id, pane)
+        try waitForVerdict(repo, id)
+        let it = item(repo, id)
+        let fid = try XCTUnwrap(it.followups.first)
+        XCTAssertNotEqual(item(repo, fid).state, .draft, "marked ready (and the runner, on, may start it)")
+        XCTAssertTrue(task(repo, it)?.log.contains { $0.text.contains("Follow-ups: \(fid) (marked ready).") } ?? false)
+    }
+
+    func testAcceptModeAcceptsIt() throws {
+        setReviewerMode("accept")
+        try startDaemon(queue: "review = \"accept\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try command(pane, ["do": "report"])
+        try waitForState(repo, id, .done)
+        let it = item(repo, id)
+        XCTAssertEqual(it.acceptedBy, "agent")
+        XCTAssertEqual(it.acceptedCommit, it.reviewHead)
+        XCTAssertEqual(reviews(repo, id).first?["action"] as? String, "accepted")
+    }
+
+    func testSendBackModeSendsTheFeedbackToTheWorker() throws {
+        setReviewerMode("send_back")
+        try startDaemon(queue: "review = \"send_back\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try command(pane, ["do": "report"])
+        try waitUntil("the worker gets the reviewer's feedback") { self.typed(pane).contains("Rename the flag to --fast.") }
+        XCTAssertEqual(item(repo, id).state, .running)
+        XCTAssertEqual(reviews(repo, id).first?["action"] as? String, "sent_back")
+    }
+
+    func testAReviewerThatChangesTheWorktreeIsNotActedOn() throws {
+        setReviewerMode("touch")
+        try startDaemon(queue: "review = \"accept\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try command(pane, ["do": "report"])
+        try waitForVerdict(repo, id)
+        let it = item(repo, id)
+        XCTAssertEqual(it.state, .review, "not accepted")
+        XCTAssertEqual(it.verdict, "needs_you")
+        XCTAssertTrue(it.verdictText.hasPrefix("The reviewer changed the worktree (modified: reviewer-was-here.txt), so its "
+            + "verdict (approved) isn't acted on."), it.verdictText)
+        let entry = try XCTUnwrap(reviews(repo, id).first)
+        XCTAssertEqual(entry["not_acted_on"] as? Bool, true)
+        let rpane = try XCTUnwrap(reviewerPane(repo, it))
+        XCTAssertEqual((replies(rpane).first?["result"] as? [String: Any])?["changed"] as? String,
+                       "the reviewer changed the worktree (modified: reviewer-was-here.txt)")
+    }
+
+    func testDecideStopsTheReviewerAndTheItemIsYours() throws {
+        try startDaemon()
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try command(pane, ["do": "report"])
+        try waitUntil("the reviewer runs") {
+            let it = self.item(repo, id)
+            return Queue.reviewerStarted(it) && self.reviewerPane(repo, it).map { self.run($0) != nil } == true
+        }
+        let rpane = try XCTUnwrap(reviewerPane(repo, item(repo, id)))
+        XCTAssertEqual(try ctlJSON(["queue", "show", id], in: repo)["agent_review"] as? String, "reviewing")
+
+        // Not yours while it reviews; and a verdict only from its reviewer's pane.
+        let early = try ctl(["queue", "accept", id], in: repo)
+        XCTAssertEqual(early.err, "The agent is still reviewing \(id): wait for its verdict, or stop the reviewer first "
+            + "(Decide without the reviewer, or cortland-ctl queue decide \(id))\n")
+        let notMine = try ctl(["queue", "verdict", id, "accept", "fine"], in: repo)
+        XCTAssertEqual(notMine.err, "A verdict comes only from the pane of \(id)'s reviewer (the agent Cortland starts to "
+            + "review it once its checks pass)\n")
+        XCTAssertEqual(try ctl(["queue", "send-back", id], in: repo).err,
+                       "queue send-back requires your feedback (or - to read it from stdin)\n")
+
+        let decided = try ctlJSON(["queue", "decide", id], in: repo)
+        XCTAssertEqual(decided["state"] as? String, "review")
+        try waitUntil("the reviewer's pane closes") { try !self.sessionAlive(rpane) }
+        let it = item(repo, id)
+        XCTAssertTrue(it.reviewStarted.isEmpty && it.reviewPending.isEmpty)
+        XCTAssertEqual(reviews(repo, id).first?["label"] as? String, "stopped")
+        XCTAssertEqual(try ctl(["queue", "decide", id], in: repo).err, "\(id) isn't under agent review: it's yours already\n")
+
+        // Yours: send it back with your feedback.
+        let sent = try ctlJSON(["queue", "send-back", id, "Add", "a", "test."], in: repo)
+        XCTAssertEqual(sent["state"] as? String, "running")
+        try waitUntil("the worker gets your feedback") { self.typed(pane).contains("Add a test.") }
+    }
+
+    // MARK: - The worker never drives its reviewer
+
+    func testAWorkerCannotTypeKeyRunOrSendIntoItsReviewersPane() throws {
+        try startDaemon()
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try command(pane, ["do": "report"])
+        var rpane = ""
+        try waitUntil("the reviewer runs") {
+            let it = self.item(repo, id)
+            guard Queue.reviewerStarted(it), let p = self.reviewerPane(repo, it), self.run(p) != nil else { return false }
+            rpane = p
+            return true
+        }
+        let before = typed(rpane)
+
+        try command(pane, ["do": "poke", "target": rpane, "id": id])
+        try waitUntil("the worker tried") { self.run(pane)?["poke"] != nil }
+        let poke = try XCTUnwrap(run(pane)?["poke"] as? [String: [String: Any]])
+        for action in ["pane_send_text", "pane_run", "pane_send_key", "pane_message"] {
+            XCTAssertEqual(poke[action]?["ok"] as? Bool, false, action)
+            XCTAssertEqual(poke[action]?["error"] as? String, "Not allowed: \(action) into a queue reviewer's pane from an "
+                + "agent's pane (the reviewer judges the work on its own)")
+        }
+        XCTAssertEqual(poke["verdict"]?["error"] as? String, "A verdict comes only from the pane of \(id)'s reviewer (the "
+            + "agent Cortland starts to review it once its checks pass)")
+        // By its name too.
+        let t = try XCTUnwrap(task(repo, item(repo, id)))
+        let rid = try XCTUnwrap(t.workers.last { $0.role == "reviewer" }?.id)
+        try command(pane, ["do": "poke", "target": rid, "id": id])
+        try waitUntil("the worker tried by name") {
+            (self.run(pane)?["poke"] as? [String: [String: Any]])?["pane_message"]?["error"] as? String != nil
+                && FileManager.default.fileExists(atPath: self.root.appendingPathComponent("cmd/\(pane).json").path) == false
+        }
+        usleep(500_000)
+        XCTAssertEqual(typed(rpane), before, "nothing reached the reviewer")
+        XCTAssertTrue(Queue.reviewerStarted(item(repo, id)), "still reviewing")
+
+        // You (not an agent's pane) still can.
+        let you = try ctl(["send", rpane, "From the person."], in: repo)
+        XCTAssertEqual(you.code, 0, you.err)
+    }
+}

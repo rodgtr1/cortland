@@ -1,0 +1,650 @@
+import AppKit
+import CortlandCore
+import CortlandDaemonProtocol
+import XCTest
+@testable import Cortland
+
+/// mac-parity.md section 7, phase 7: proposed plans in core, the queue
+/// panel's view (QueuePanel.view), its model (state, badge, live refresh),
+/// the panel's actions and drawer, the rail's Queue icon and badge, and ⌃⇧Q.
+@MainActor
+final class QueuePanelTests: XCTestCase {
+    typealias Object = [String: JSONValue]
+
+    private var dir: String!
+
+    override func setUpWithError() throws {
+        dir = NSTemporaryDirectory() + "cortland-qpanel-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(atPath: dir)
+    }
+
+    // MARK: - Proposals in core
+
+    func testProposalIdsAndTheirFile() {
+        var draws = [0, 0, 0, 0, 1, 1, 1, 1]
+        let id = Queue.newProposalId(taken: { $0 == "paaaa" }, random: { _ in draws.removeFirst() })
+        XCTAssertEqual(id, "pbbbb", "a taken id is drawn again")
+        XCTAssertTrue(Queue.isProposalId("p7k2m"))
+        for bad in ["q7k2m", "p7k2", "p7k2mm", "P7K2M", "p1k2m", "p0k2m"] { XCTAssertFalse(Queue.isProposalId(bad), bad) }
+        XCTAssertEqual(Queue.proposalPath("/r/.cortland/queue", "p7k2m"), "/r/.cortland/queue/proposals/p7k2m.json")
+    }
+
+    func testSaveLoadListAndRemove() throws {
+        let a = QueueProposal(id: "pbbbb", pane: "pane-1", text: "B plan", created: "2026-12-17T10:00:00.000Z")
+        let b = QueueProposal(id: "paaaa", text: "A plan", created: "2026-12-17T09:00:00.000Z")
+        let c = QueueProposal(id: "pcccc", text: "C plan", created: "2026-12-17T10:00:00.000Z")
+        for p in [a, b, c] { XCTAssertNoThrow(try Queue.saveProposal(dir, p).get()) }
+        let file = try String(contentsOfFile: Queue.proposalPath(dir, "pbbbb"), encoding: .utf8)
+        XCTAssertEqual(file, "{\n  \"created\" : \"2026-12-17T10:00:00.000Z\",\n  \"id\" : \"pbbbb\",\n  \"pane\" : \"pane-1\",\n"
+            + "  \"text\" : \"B plan\"\n}\n")
+        XCTAssertEqual(try Queue.loadProposal(dir, "pbbbb").get(), a)
+        // Oldest first, then by id.
+        XCTAssertEqual(Queue.loadProposals(dir).map(\.id), ["paaaa", "pbbbb", "pcccc"])
+        XCTAssertTrue(Queue.removeProposal(dir, "pbbbb"))
+        XCTAssertFalse(Queue.removeProposal(dir, "pbbbb"))
+        XCTAssertEqual(try? Queue.loadProposal(dir, "pbbbb").get(), nil)
+        if case .failure(let e) = Queue.loadProposal(dir, "pbbbb") {
+            XCTAssertEqual(e.message, "No proposed plan pbbbb (added, discarded or replaced already?)")
+        }
+        if case .failure(let e) = Queue.saveProposal(dir, QueueProposal(id: "nope", text: "x")) {
+            XCTAssertEqual(e.message, "'nope' isn't a proposal id")
+        } else {
+            XCTFail("an id that isn't a proposal's is refused")
+        }
+        // An empty plan can't be read.
+        XCTAssertNoThrow(try Queue.saveProposal(dir, QueueProposal(id: "pdddd", text: "  \n")).get())
+        if case .failure(let e) = Queue.loadProposal(dir, "pdddd") {
+            XCTAssertEqual(e.message, "Proposed plan pdddd can't be read")
+        } else {
+            XCTFail("an empty plan isn't a proposal")
+        }
+    }
+
+    func testPreviewOfAStackPlan() throws {
+        let text = "---\ntitle: Parser\nstack: true\n---\nIntro line.\n\n## Tokens\nworker: codex\nreview_by: claude\n"
+            + "done_when: tokens pass\nTokenize.\n\n## Tree\nafter_mode: merged\nsandbox: false\nBuild it.\n"
+        let p = try Queue.proposalPreview(QueueProposal(id: "paaaa", pane: "x", text: text, created: "c")).get()
+        XCTAssertEqual(p["title"]?.stringValue, "Parser")
+        XCTAssertEqual(p["stack"]?.boolValue, true)
+        XCTAssertEqual(p["intro"]?.stringValue, "Intro line.\n")
+        XCTAssertEqual(p["pane"]?.stringValue, "x")
+        let phases = (p["phases"]?.arrayValue ?? []).compactMap(\.objectValue)
+        XCTAssertEqual(phases.map { $0["label"]?.stringValue }, ["1 · Tokens", "2 · Tree"])
+        XCTAssertEqual(phases[0]["done_when"]?.stringValue, "tokens pass")
+        XCTAssertEqual(phases[0]["suggested"]?.objectValue?["worker"]?.stringValue, "codex")
+        XCTAssertEqual(phases[0]["suggested"]?.objectValue?["review_by"]?.stringValue, "claude")
+        XCTAssertEqual(phases[1]["after_mode"]?.stringValue, "merged")
+        XCTAssertEqual(phases[1]["suggested"]?.objectValue?["sandbox"]?.boolValue, false)
+    }
+
+    func testHandsOffModesChoicesAndThePlanningAgent() {
+        XCTAssertEqual(Queue.handsOffModes().map(\.key), ["check", "signoff", "overnight"])
+        let overnight = Queue.handsOffMode(" Overnight ")
+        XCTAssertEqual(overnight?.review, .accept)
+        XCTAssertEqual(overnight?.afterMode, .checks)
+        XCTAssertEqual(overnight?.ready, true)
+        XCTAssertEqual(Queue.handsOffMode("check")?.review, .suggest)
+        XCTAssertEqual(Queue.handsOffMode("signoff")?.afterMode, .accept)
+        XCTAssertNil(Queue.handsOffMode("lazy"))
+        XCTAssertEqual(Queue.defaultHandsOff("accept"), "signoff")
+        XCTAssertEqual(Queue.defaultHandsOff("suggest"), "check")
+        XCTAssertEqual(Queue.defaultHandsOff(""), "check")
+        XCTAssertEqual(Queue.agentChoices(), ["claude --model opus", "claude --model sonnet", "codex",
+                                              "agy --model gemini-4-neon-medium -i"])
+        XCTAssertEqual(Queue.agentChoices(installed: { $0 == "codex" }), ["codex"])
+        let argv = Queue.planAgentArgv("claude --model opus")
+        XCTAssertEqual(Array(argv.prefix(3)), ["claude", "--model", "opus"])
+        XCTAssertEqual(argv.last, Queue.planBrief())
+        XCTAssertTrue(Queue.planBrief().contains("cortland-ctl queue propose (not queue add)"))
+        XCTAssertEqual(Queue.planAgentArgv("  ").first, "claude")
+    }
+
+    // MARK: - The tracks view
+
+    private func item(_ id: String, _ state: String, title: String? = nil, stack: String = "", extra: Object = [:]) -> JSONValue {
+        var o: Object = ["id": .string(id), "state": .string(state), "title": .string(title ?? id)]
+        if !stack.isEmpty { o["stack"] = .string(stack) }
+        for (k, v) in extra { o[k] = v }
+        return .object(o)
+    }
+
+    private func stack(_ id: String, _ title: String, _ items: [String]) -> JSONValue {
+        .object(["id": .string(id), "title": .string(title), "items": .array(items.map { .string($0) })])
+    }
+
+    func testTracksStationsDotsAndProgress() {
+        let items = [
+            item("q1", "done", title: "One", stack: "s1"),
+            item("q2", "running", title: "Two", stack: "s1", extra: ["started": .string("2026-12-17T10:00:00Z")]),
+            item("q3", "draft", title: "Three", stack: "s1"),
+        ]
+        let v = QueuePanel.view(items: items, stacks: [stack("s1", "Parser", ["q1", "q2", "q3"])],
+                                nowMs: 1_797_502_200_000, defaultWorker: "claude")
+        let tracks = (v["tracks"]?.arrayValue ?? []).compactMap(\.objectValue)
+        XCTAssertEqual(tracks.count, 1)
+        let t = tracks[0]
+        XCTAssertEqual(t["title"]?.stringValue, "Parser")
+        XCTAssertEqual(t["done"]?.intValue, 1)
+        XCTAssertEqual(t["total"]?.intValue, 3)
+        let stations = (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue)
+        XCTAssertEqual(stations.map { $0["id"]?.stringValue }, ["q1", "q2", "q3"])
+        XCTAssertEqual(stations.map { $0["role"]?.stringValue }, ["done", "running", "draft"])
+        XCTAssertEqual(stations.map { $0["dot"]?.stringValue }, ["filled", "filled", "dashed"])
+        XCTAssertEqual(stations.map { $0["label"]?.stringValue }, ["1 · One", "2 · Two", "3 · Three"])
+        XCTAssertEqual(v["needs"]?.arrayValue?.count, 0)
+        XCTAssertEqual(v["counts"]?.objectValue?["running"]?.intValue, 1)
+    }
+
+    func testNeedsYouCardsComeInOrderAndCountOnTheBadge() {
+        let items = [
+            item("q1", "stale", title: "Stale one"),
+            item("q2", "blocked", title: "Blocked one", extra: ["question": .string("Which?"), "pane": .string(UUID().uuidString)]),
+            item("q3", "review", title: "Review one"),
+        ]
+        let v = QueuePanel.view(items: items, stacks: [], nowMs: 0)
+        let needs = (v["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        XCTAssertEqual(needs.map { $0["role"]?.stringValue }, ["review", "blocked", "stale"])
+        let counts = v["counts"]?.objectValue ?? [:]
+        XCTAssertEqual(QueuePanel.attention(counts: counts, proposals: 2), 5)
+        // Loose items: each a station.
+        XCTAssertEqual((v["loose"]?.arrayValue ?? []).count, 3)
+    }
+
+    func testAStackReadyForItsPRIsACardAndCounts() {
+        let items = [item("q1", "done", title: "One", stack: "s1"), item("q2", "done", title: "Two", stack: "s1")]
+        var st = stack("s1", "Parser", ["q1", "q2"]).objectValue!
+        st["ready"] = .object(["branch": .string("queue/s1"), "commit": .string("abc"), "base": .string("main")])
+        let v = QueuePanel.view(items: items, stacks: [.object(st)], nowMs: 0)
+        let needs = (v["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        XCTAssertEqual(needs.first?["role"]?.stringValue, "stack_ready", "\(needs)")
+        XCTAssertEqual(QueuePanel.attention(counts: v["counts"]?.objectValue ?? [:], proposals: 0), 1)
+    }
+
+    func testFinishedRunsArePastNewestFirst() {
+        let items = [
+            item("q1", "done", title: "Old", extra: ["finished": .string("2026-12-01T10:00:00Z")]),
+            item("q2", "done", title: "New", extra: ["finished": .string("2026-12-10T10:00:00Z")]),
+        ]
+        let v = QueuePanel.view(items: items, stacks: [], nowMs: 0)
+        let past = (v["past"]?.arrayValue ?? []).compactMap(\.objectValue)
+        XCTAssertEqual(past.map { $0["title"]?.stringValue }, ["New", "Old"])
+        XCTAssertEqual(v["counts"]?.objectValue?["past"]?.intValue, 2)
+        XCTAssertEqual(v["tracks"]?.arrayValue?.count, 0)
+    }
+
+    // MARK: - The model
+
+    /// A fake cortlandd: replies by action, and records what was asked.
+    @MainActor
+    private final class FakeDaemon {
+        var replies: [String: [String: Any]] = [:]
+        var asked: [[String: Any]] = []
+        var send: QueuePanelModel.Send {
+            { [unowned self] request, reply in
+                MainActor.assumeIsolated {
+                self.asked.append(request)
+                let action = request["action"] as? String ?? ""
+                reply(self.replies[action] ?? ["ok": false, "error": "no reply for \(action)"])
+                }
+            }
+        }
+    }
+
+    private func listReply(items: [[String: Any]], stacks: [[String: Any]] = [], proposals: [[String: Any]] = []) -> [String: Any] {
+        ["ok": true, "result": ["root": "/r/repo", "items": items, "stacks": stacks, "proposals": proposals, "errors": []]]
+    }
+
+    private func model(_ daemon: FakeDaemon) -> QueuePanelModel {
+        let m = QueuePanelModel(send: daemon.send, observeEvents: false)
+        m.debounce = 0
+        return m
+    }
+
+    func testRefreshAsksAboutTheFocusedPanesRepoAndShapesTheView() {
+        let d = FakeDaemon()
+        d.replies["queue_list"] = listReply(items: [["id": "q1", "state": "review", "title": "R"]],
+                                            proposals: [["id": "paaaa", "title": "Plan"]])
+        d.replies["queue_status"] = ["ok": true, "result": ["running": true, "sandboxed": false, "default_worker": "codex"]]
+        let m = model(d)
+        var badges: [Int] = []
+        m.onAttention = { badges.append($0) }
+        m.follow(directory: "/r/repo/sub", paneId: "pane-1")
+        m.refresh()
+        XCTAssertEqual(d.asked.compactMap { $0["action"] as? String }, ["queue_list", "queue_status"])
+        XCTAssertEqual(d.asked[0]["cwd"] as? String, "/r/repo/sub")
+        XCTAssertEqual(d.asked[0]["pane_id"] as? String, "pane-1")
+        XCTAssertNil(d.asked[1]["pane_id"])
+        XCTAssertTrue(m.loaded)
+        XCTAssertEqual(m.error, "")
+        XCTAssertEqual(m.repoName, "repo")
+        XCTAssertTrue(m.runnerOn)
+        XCTAssertTrue(m.unsandboxed)
+        XCTAssertEqual(m.defaultWorker, "codex")
+        XCTAssertEqual(m.proposals.count, 1)
+        XCTAssertEqual(m.attention, 2, "one review card and one proposal")
+        XCTAssertEqual(badges, [2])
+        XCTAssertFalse(m.isEmpty)
+        XCTAssertEqual(m.planAgentArgv().first, "codex")
+    }
+
+    func testAFailedListEmptiesTheViewAndTheBadge() {
+        let d = FakeDaemon()
+        d.replies["queue_list"] = listReply(items: [["id": "q1", "state": "blocked", "title": "B"]])
+        d.replies["queue_status"] = ["ok": true, "result": [:] as [String: Any]]
+        let m = model(d)
+        m.follow(directory: "/r/repo", paneId: "")
+        m.refresh()
+        XCTAssertEqual(m.attention, 1)
+        d.replies["queue_list"] = ["ok": false, "error": "The queue is off ([queue] enabled = false)"]
+        m.refresh()
+        XCTAssertEqual(m.error, "The queue is off ([queue] enabled = false)")
+        XCTAssertEqual(m.attention, 0)
+        XCTAssertTrue(m.isEmpty)
+        d.replies["queue_list"] = ["ok": false, "error": "Invalid arguments: no such folder"]
+        m.refresh()
+        XCTAssertEqual(m.error, "This pane's folder is gone. Focus a pane in a git repository to see its queue.")
+        // No folder at all.
+        let none = model(FakeDaemon())
+        none.refresh()
+        XCTAssertEqual(none.error, "Focus a pane in a git repository to see its queue.")
+    }
+
+    func testQueueEventsRefreshOnlyTheirRepoAndOnlyWhileShownOrCounting() {
+        let d = FakeDaemon()
+        d.replies["queue_list"] = listReply(items: [])
+        d.replies["queue_status"] = ["ok": true, "result": [:] as [String: Any]]
+        let m = model(d)
+        m.follow(directory: "/r/repo", paneId: "")
+        pump()
+        XCTAssertEqual(d.asked.count, 0, "neither shown nor counting: nothing is asked")
+        m.counting = true
+        XCTAssertEqual(d.asked.count, 2, "counting refreshes what changed while it wasn't")
+        m.queueEvent(root: "/elsewhere")
+        pump()
+        XCTAssertEqual(d.asked.count, 2)
+        m.queueEvent(root: "/r/repo")
+        m.queueEvent(root: "/r/repo")
+        pump()
+        XCTAssertEqual(d.asked.count, 4, "a burst of events is one refresh")
+        m.queueEvent(root: "")
+        pump()
+        XCTAssertEqual(d.asked.count, 6)
+        // Through the notification AutomationCoordinator posts.
+        let live = QueuePanelModel(send: d.send)
+        live.debounce = 0
+        live.follow(directory: "/r/repo", paneId: "")
+        live.active = true
+        pump()
+        let before = d.asked.count
+        NotificationCenter.default.post(name: .queueChanged, object: "/r/repo")
+        pump()
+        XCTAssertEqual(d.asked.count, before + 2)
+    }
+
+    func testRequestsAddTheFolderAndRefreshOnSuccess() {
+        let d = FakeDaemon()
+        d.replies["queue_list"] = listReply(items: [])
+        d.replies["queue_status"] = ["ok": true, "result": [:] as [String: Any]]
+        d.replies["queue_ready"] = ["ok": true, "result": ["ready": ["q1"]]]
+        let m = model(d)
+        m.active = true
+        m.follow(directory: "/r/repo", paneId: "")
+        pump()
+        d.asked = []
+        var result: (Bool, String)?
+        m.request(["action": "queue_ready", "id": "q1"]) { ok, _, error in result = (ok, error) }
+        XCTAssertEqual(result?.0, true)
+        XCTAssertEqual(d.asked.first?["cwd"] as? String, "/r/repo")
+        pump()
+        XCTAssertEqual(d.asked.compactMap { $0["action"] as? String }, ["queue_ready", "queue_list", "queue_status"])
+        m.request(["action": "queue_drop", "id": "q1"]) { ok, _, error in result = (ok, error) }
+        XCTAssertEqual(result?.0, false)
+        XCTAssertEqual(result?.1, "no reply for queue_drop")
+    }
+
+    func testStackWorkerPanesFollowTheStacksOrder() {
+        let d = FakeDaemon()
+        let a = UUID(), b = UUID()
+        d.replies["queue_list"] = listReply(items: [
+            ["id": "q1", "state": "running", "title": "One", "stack": "s1", "pane": b.uuidString],
+            ["id": "q2", "state": "running", "title": "Two", "stack": "s1", "pane": a.uuidString],
+            ["id": "q3", "state": "draft", "title": "Three", "stack": "s1"],
+            ["id": "q4", "state": "running", "title": "Other", "pane": UUID().uuidString],
+        ], stacks: [["id": "s1", "title": "S", "items": ["q2", "q1", "q3"]]])
+        d.replies["queue_status"] = ["ok": true, "result": [:] as [String: Any]]
+        let m = model(d)
+        m.follow(directory: "/r/repo", paneId: "")
+        m.refresh()
+        XCTAssertEqual(m.stackItemIds("s1"), ["q2", "q1", "q3"])
+        XCTAssertEqual(m.stackWorkerPanes("s1"), [a, b])
+        XCTAssertEqual(m.stackWorkerPanes("nope"), [])
+    }
+
+    // MARK: - The panel
+
+    private final class Spy: QueuePanelDelegate {
+        var files: [String] = []
+        var diffs: [(String, String)] = []
+        var panes: [UUID] = []
+        var agents: [(String, [String], String)] = []
+        var stackTabs: [(String, [UUID])] = []
+        func queuePanel(openFile path: String) { files.append(path) }
+        func queuePanel(openDiff worktree: String, base: String) { diffs.append((worktree, base)) }
+        func queuePanel(goToPane paneID: UUID) { panes.append(paneID) }
+        func queuePanel(openAgentIn directory: String, argv: [String], title: String) { agents.append((directory, argv, title)) }
+        func queuePanel(openStackTab title: String, panes: [UUID]) -> Bool {
+            stackTabs.append((title, panes))
+            return true
+        }
+    }
+
+    private func panel(_ d: FakeDaemon, items: [[String: Any]], stacks: [[String: Any]] = [],
+                       proposals: [[String: Any]] = [], status: [String: Any] = ["sandboxed": false]) -> (QueuePanelViewController, Spy) {
+        d.replies["queue_list"] = listReply(items: items, stacks: stacks, proposals: proposals)
+        d.replies["queue_status"] = ["ok": true, "result": status]
+        let m = model(d)
+        let vc = QueuePanelViewController(model: m)
+        let spy = Spy()
+        vc.delegate = spy
+        _ = vc.view
+        m.follow(directory: "/r/repo", paneId: "")
+        m.refresh()
+        return (vc, spy)
+    }
+
+    private func texts(_ v: NSView) -> [String] {
+        var out: [String] = []
+        if let f = v as? NSTextField { out.append(f.stringValue) }
+        if let b = v as? NSButton { out.append(b.title) }
+        for s in v.subviews { out += texts(s) }
+        return out
+    }
+
+    private func button(_ v: NSView, _ title: String) -> NSButton? {
+        if let b = v as? NSButton, b.title == title { return b }
+        for s in v.subviews { if let b = button(s, title) { return b } }
+        return nil
+    }
+
+    func testThePanelSaysTheSandboxGapAndShowsEverySection() {
+        let d = FakeDaemon()
+        let paneId = UUID()
+        let (vc, _) = panel(d, items: [
+            ["id": "q1", "state": "review", "title": "Needs review"],
+            ["id": "q2", "state": "running", "title": "Phase", "stack": "s1", "pane": paneId.uuidString],
+            ["id": "q3", "state": "draft", "title": "Loose draft"],
+            ["id": "q4", "state": "done", "title": "Finished", "finished": "2026-12-01T10:00:00Z"],
+        ], stacks: [["id": "s1", "title": "Parser", "items": ["q2"]]],
+           proposals: [["id": "paaaa", "title": "Proposed plan", "phases": [], "modes": Queue.handsOffJSON().map { $0.any },
+                        "hands_off": "signoff", "choices": ["codex"], "default_worker": "claude", "pane_open": false]])
+        let shown = texts(vc.view)
+        XCTAssertTrue(shown.contains(QueuePanelViewController.sandboxNotice), "\(shown)")
+        XCTAssertEqual(QueuePanelViewController.sandboxNotice,
+                       "Sandbox gap: Until the Mac has a sandbox, queue workers run unsandboxed in their own worktree.")
+        for s in ["Start runner", "Plan work with an agent", "Proposed plans", "Proposed plan", "Needs you", "Needs review",
+                  "Tracks", "Parser", "Open tab", "Loose items", "Past runs (1)"].map({ $0 }) {
+            XCTAssertTrue(shown.contains { $0.caseInsensitiveCompare(s) == .orderedSame || $0.hasSuffix(s) }, "\(s) in \(shown)")
+        }
+        XCTAssertEqual(button(vc.view, "Change\u{2026}")?.isEnabled, false, "its pane is closed")
+        XCTAssertEqual(button(vc.view, "Open tab")?.isEnabled, true)
+        // Past runs fold open.
+        XCTAssertFalse(texts(vc.view).contains { $0.hasPrefix("Finished") })
+        vc.togglePast()
+        XCTAssertTrue(texts(vc.view).contains { $0.hasPrefix("Finished") })
+    }
+
+    func testWithASandboxTheNoticeGoes() {
+        let (vc, _) = panel(FakeDaemon(), items: [["id": "q1", "state": "draft", "title": "D"]], status: ["sandboxed": true])
+        XCTAssertFalse(texts(vc.view).contains(QueuePanelViewController.sandboxNotice))
+    }
+
+    func testRunnerAddAndPlanWork() {
+        let d = FakeDaemon()
+        let (vc, spy) = panel(d, items: [["id": "q1", "state": "draft", "title": "D"]],
+                              status: ["running": false, "default_worker": "claude --model opus"])
+        d.replies["queue_start"] = ["ok": true, "result": [:] as [String: Any]]
+        d.replies["queue_template"] = ["ok": true, "result": ["file": "/r/repo/.cortland/queue/new.md"]]
+        d.asked = []
+        button(vc.view, "Start runner")?.performClick(nil)
+        XCTAssertEqual(d.asked.first?["action"] as? String, "queue_start")
+        button(vc.view, "+ Add")?.performClick(nil)
+        XCTAssertEqual(spy.files, ["/r/repo/.cortland/queue/new.md"])
+        button(vc.view, "Plan work with an agent")?.performClick(nil)
+        XCTAssertEqual(spy.agents.first?.0, "/r/repo")
+        XCTAssertEqual(spy.agents.first?.1, Queue.planAgentArgv("claude --model opus"))
+        XCTAssertEqual(spy.agents.first?.2, "Plan work")
+    }
+
+    func testProposalAddSendsTheModeAndWorkerChangeAndDiscard() {
+        let d = FakeDaemon()
+        let proposal: [String: Any] = [
+            "id": "paaaa", "title": "Plan", "hands_off": "signoff", "default_worker": "claude", "pane_open": true,
+            "modes": Queue.handsOffJSON().map { $0.any }, "choices": ["claude --model opus", "codex"],
+            "phases": [["label": "1 · A", "suggested": ["worker": "codex"]], ["label": "2 · B", "suggested": ["worker": "codex"]]],
+        ]
+        let (vc, _) = panel(d, items: [], proposals: [proposal])
+        let p = vc.model.proposals[0]
+        XCTAssertEqual(vc.preselectedWorker(p), "codex", "the agent's suggestion, one of Cortland's")
+        XCTAssertEqual(vc.proposalWorkerChoices(p).map(\.title),
+                       ["[queue]'s default (claude)", "claude --model opus", "codex  ✦ suggested by the agent"])
+        XCTAssertEqual(vc.proposalAddRequest("paaaa") as NSDictionary,
+                       ["action": "queue_proposal_add", "id": "paaaa", "mode": "signoff", "worker": "codex"] as NSDictionary)
+        // A suggestion Cortland doesn't list isn't preselected.
+        var odd = p
+        odd["phases"] = .array([.object(["suggested": .object(["worker": .string("sh -c evil")])])])
+        XCTAssertEqual(vc.preselectedWorker(odd), "")
+        XCTAssertEqual(vc.proposalWorkerChoices(odd).last?.title, "sh -c evil  ✦ suggested by the agent (not one of Cortland's)")
+
+        d.replies["queue_proposal_add"] = ["ok": true, "result": ["stack": "s1", "items": ["q1", "q2"]]]
+        d.replies["queue_proposal_change"] = ["ok": true, "result": ["sent": true]]
+        d.replies["queue_proposal_discard"] = ["ok": true, "result": ["discarded": true]]
+        d.asked = []
+        button(vc.view, "Add to queue")?.performClick(nil)
+        XCTAssertEqual(d.asked.first?["action"] as? String, "queue_proposal_add")
+        XCTAssertEqual(vc.notice, "Added s1 to the queue.")
+        vc.askText = { _, _, _ in "smaller please" }
+        vc.changeProposal("paaaa")
+        XCTAssertEqual(d.asked.last?["text"] as? String, "smaller please")
+        XCTAssertEqual(vc.notice, "Sent to the planning agent.")
+        vc.discardProposal("paaaa")
+        XCTAssertEqual(d.asked.last?["action"] as? String, "queue_proposal_discard")
+        XCTAssertEqual(d.asked.last?["id"] as? String, "paaaa")
+    }
+
+    func testNeedsYouActionsByRole() {
+        let d = FakeDaemon()
+        let pane = UUID()
+        let (vc, spy) = panel(d, items: [
+            ["id": "q1", "state": "review", "title": "R", "worktree": "/w/q1", "base": "main", "reviewer": "claude"],
+            ["id": "q2", "state": "blocked", "title": "B", "question": "Which?", "pane": pane.uuidString],
+            ["id": "q3", "state": "stale", "title": "S"],
+        ])
+        let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        func titles(_ role: String) -> [String] {
+            vc.needsActions(needs.first { $0["role"]?.stringValue == role } ?? [:]).compactMap { ($0 as? NSButton)?.title }
+        }
+        XCTAssertEqual(titles("review"), ["Accept", "Send back\u{2026}", "Open diff", "Decide", "Retry"])
+        XCTAssertEqual(titles("blocked"), ["Answer\u{2026}", "Ask an agent", "Go to pane", "Retry"])
+        XCTAssertEqual(titles("stale"), ["Retry", "Drop"])
+
+        d.replies["queue_accept"] = ["ok": true, "result": [:] as [String: Any]]
+        d.replies["queue_send_back"] = ["ok": true, "result": [:] as [String: Any]]
+        d.replies["pane_message"] = ["ok": true]
+        d.asked = []
+        button(vc.view, "Accept")?.performClick(nil)
+        XCTAssertEqual(d.asked.last as NSDictionary?, ["action": "queue_accept", "id": "q1", "cwd": "/r/repo"] as NSDictionary)
+        vc.askText = { _, _, _ in "Use the second" }
+        vc.sendBack("q1")
+        XCTAssertEqual(d.asked.last?["text"] as? String, "Use the second")
+        vc.answer("q2", pane: pane.uuidString)
+        XCTAssertEqual(d.asked.last as NSDictionary?,
+                       ["action": "pane_message", "pane_id": pane.uuidString, "text": "Use the second"] as NSDictionary)
+        button(vc.view, "Go to pane")?.performClick(nil)
+        XCTAssertEqual(spy.panes, [pane])
+        vc.askText = { _, _, _ in nil }
+        let before = d.asked.count
+        vc.sendBack("q1")
+        XCTAssertEqual(d.asked.count, before, "cancelled: nothing sent")
+    }
+
+    func testAStackReadyCardPublishesWithWhatItShowed() {
+        let d = FakeDaemon()
+        let (vc, spy) = panel(d, items: [["id": "q1", "state": "done", "title": "One", "stack": "s1"]],
+                              stacks: [["id": "s1", "title": "Parser", "items": ["q1"],
+                                        "ready": ["branch": "queue/s1", "commit": "abc", "base": "def"]]],
+                              status: ["gh": true])
+        let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        let card = try? XCTUnwrap(needs.first { $0["role"]?.stringValue == "stack_ready" })
+        let titles = vc.needsActions(card ?? [:]).compactMap { ($0 as? NSButton)?.title }
+        XCTAssertTrue(titles.contains("Open diff") && titles.contains("Dismiss"), "\(titles)")
+        d.replies["queue_stack_pr"] = ["ok": true, "result": ["branch": "queue/s1"]]
+        d.replies["queue_stack_diff"] = ["ok": true, "result": ["worktree": "/w/s1", "base": "main"]]
+        d.asked = []
+        (vc.needsActions(card ?? [:]).first as? NSButton)?.performClick(nil)
+        XCTAssertEqual(d.asked.first?["action"] as? String, "queue_stack_pr")
+        XCTAssertEqual(d.asked.first?["expect_commit"] as? String, "abc")
+        XCTAssertEqual(d.asked.first?["expect_base"] as? String, "def")
+        vc.stackDiff("s1")
+        XCTAssertEqual(spy.diffs.first?.0, "/w/s1")
+        XCTAssertEqual(spy.diffs.first?.1, "main")
+    }
+
+    func testOpenTabGathersTheStacksWorkers() {
+        let d = FakeDaemon()
+        let a = UUID(), b = UUID()
+        let (vc, spy) = panel(d, items: [
+            ["id": "q1", "state": "running", "title": "One", "stack": "s1", "pane": a.uuidString],
+            ["id": "q2", "state": "review", "title": "Two", "stack": "s1", "pane": b.uuidString],
+        ], stacks: [["id": "s1", "title": "Parser", "items": ["q1", "q2"]]])
+        button(vc.view, "Open tab")?.performClick(nil)
+        XCTAssertEqual(spy.stackTabs.first?.0, "Queue · Parser")
+        XCTAssertEqual(spy.stackTabs.first?.1, [a, b])
+        vc.openStackTab("s9", title: "Nothing")
+        XCTAssertEqual(vc.notice, "No worker of Nothing is running.")
+    }
+
+    // MARK: - The drawer
+
+    func testTheDrawerShowsTheRecordAndItsActionsByState() {
+        let d = FakeDaemon()
+        let pane = UUID()
+        let wt = dir!
+        let (vc, spy) = panel(d, items: [["id": "q1", "state": "review", "title": "R"]])
+        d.replies["queue_show"] = ["ok": true, "result": ["item": [
+            "id": "q1", "state": "review", "title": "R", "spec": "Do the thing.", "worktree": wt, "base": "main",
+            "pane": pane.uuidString, "file": "/r/repo/.cortland/queue/q1.md", "checks": "fail",
+            "checks_explain": ["headline": "Checks failed: tests"], "verdict_label": "Changes requested",
+            "verdict_text": "Missing a test.", "review_model": "claude", "question": "Which?",
+            "answers": [["by": "lead", "kind": "answer", "text": "The first."]],
+        ] as [String: Any]]]
+        vc.openDrawer("q1")
+        XCTAssertEqual(vc.drawerId, "q1")
+        XCTAssertEqual(vc.drawerItem?["spec"]?.stringValue, "Do the thing.")
+        let shown = texts(vc.view)
+        for s in ["\u{2190} Back", "Do the thing.", "Checks failed: tests", "claude: Changes requested", "Missing a test.",
+                  "Which?", "lead (answer): The first.", "Status: Review"].map({ $0 }) {
+            XCTAssertTrue(shown.contains { $0 == s || $0.hasPrefix(s) }, "\(s) in \(shown)")
+        }
+        let actions = vc.drawerActions(vc.drawerItem ?? [:]).map(\.title)
+        XCTAssertEqual(actions, ["Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop", "Set lead\u{2026}",
+                                 "Open spec", "Open diff", "Go to pane"])
+        vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Open diff" }?.run()
+        XCTAssertEqual(spy.diffs.first?.0, wt)
+        vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Open spec" }?.run()
+        XCTAssertEqual(spy.files, ["/r/repo/.cortland/queue/q1.md"])
+        d.replies["queue_set_lead"] = ["ok": true, "result": [:] as [String: Any]]
+        vc.askText = { _, _, _ in "none" }
+        vc.setLead("q1")
+        XCTAssertEqual(d.asked.last as NSDictionary?,
+                       ["action": "queue_set_lead", "id": "q1", "pane": "none", "cwd": "/r/repo"] as NSDictionary)
+        XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("draft")]).map(\.title), ["Ready", "Drop", "Set lead\u{2026}"])
+        XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("ready"), "unready": .bool(true)]).map(\.title),
+                       ["Unready", "Drop", "Set lead\u{2026}"])
+        XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("stale")]).map(\.title), ["Retry", "Drop"])
+        vc.closeDrawer()
+        XCTAssertNil(vc.drawerId)
+        XCTAssertTrue(texts(vc.view).contains("NEEDS YOU"))
+        // From Past runs: read only.
+        vc.openDrawer("q1", readOnly: true)
+        XCTAssertEqual(vc.drawerActions(vc.drawerItem ?? [:]).count, 0)
+    }
+
+    // MARK: - The rail, the sidebar and ⌃⇧Q
+
+    func testControlShiftQTogglesTheQueuePanel() {
+        let router = KeyboardCommandRouter()
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.control, .shift], timestamp: 0,
+                                     windowNumber: 0, context: nil, characters: "\u{11}", charactersIgnoringModifiers: "Q",
+                                     isARepeat: false, keyCode: 12)!
+        XCTAssertEqual(router.command(for: event, tabCount: 1), .showPanel(.queue))
+        XCTAssertEqual(KeyboardCommand.showPanel(.queue).displayShortcut, "⌃⇧Q")
+        // ⌘Q stays Quit, ⌃Q alone isn't the queue.
+        for mods: NSEvent.ModifierFlags in [[.command], [.control], [.command, .shift]] {
+            let other = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods, timestamp: 0, windowNumber: 0,
+                                         context: nil, characters: "q", charactersIgnoringModifiers: "q", isARepeat: false,
+                                         keyCode: 12)!
+            XCTAssertNotEqual(router.command(for: other, tabCount: 1), .showPanel(.queue), "\(mods)")
+        }
+        XCTAssertEqual(SidebarPanel.fromPersistedName("queue"), .queue)
+        XCTAssertEqual(SidebarPanel.queue.shortcut, "⌃⇧Q")
+    }
+
+    func testTheRailShowsTheQueueIconAndBadgeOnlyWhileTheQueueIsOn() {
+        let bar = ActivityBarView(frame: NSRect(x: 0, y: 0, width: 44, height: 600))
+        bar.queueEnabled = false
+        bar.layoutSubtreeIfNeeded()
+        bar.layout()
+        XCTAssertFalse(bar._queueButtonShown)
+        bar.updateQueueBadge(count: 3)
+        XCTAssertNil(bar._queueBadgeText, "no badge while the queue is off")
+        bar.queueEnabled = true
+        bar.layout()
+        XCTAssertTrue(bar._queueButtonShown)
+        bar.updateQueueBadge(count: 3)
+        XCTAssertEqual(bar._queueBadgeText, "3")
+        bar.updateQueueBadge(count: 12)
+        XCTAssertEqual(bar._queueBadgeText, "9+")
+        bar.updateQueueBadge(count: 0)
+        XCTAssertNil(bar._queueBadgeText)
+        bar.updateQueueBadge(count: 1)
+        bar.queueEnabled = false
+        XCTAssertNil(bar._queueBadgeText, "turning the queue off takes the badge away")
+    }
+
+    func testTheSidebarMakesTheQueuePanelAndFallsBackToAgentsWhenTheQueueGoesOff() {
+        let container = SidebarContainerView(frame: NSRect(x: 0, y: 0, width: 240, height: 400))
+        container.setQueueEnabled(true)
+        XCTAssertTrue(container.queueModel.counting)
+        container.setVisible(true)
+        container.showPanel(.queue)
+        XCTAssertNotNil(container._queueController)
+        XCTAssertTrue(container._queueController?.model === container.queueModel)
+        XCTAssertTrue(container.queueModel.active)
+        container.setQueueEnabled(false)
+        XCTAssertEqual(container.currentPanel, .agents)
+        XCTAssertFalse(container.queueModel.counting)
+        XCTAssertFalse(container.queueModel.active)
+    }
+
+    private func pump() {
+        RunLoop.main.run(until: Date() + 0.05)
+    }
+}
+
+private extension JSONValue {
+    /// As JSONSerialization would give it.
+    var any: Any {
+        switch self {
+        case .string(let s): return s
+        case .number(let n): return n
+        case .bool(let b): return b
+        case .array(let a): return a.map(\.any)
+        case .object(let o): return o.mapValues(\.any)
+        default: return NSNull()
+        }
+    }
+}

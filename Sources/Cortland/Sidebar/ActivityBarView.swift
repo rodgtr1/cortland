@@ -12,6 +12,8 @@ enum SidebarPanel: String, CaseIterable {
     case agents = "Agents"
     case search = "Search"
     case changes = "Changes"
+    /// The work queue (docs/queue.md): shown only while `[queue] enabled`.
+    case queue = "Queue"
 
     /// Resolves a persisted or configured panel name (case-insensitive).
     /// Legacy "git" and "worktrees" names map to `.changes`.
@@ -21,6 +23,7 @@ enum SidebarPanel: String, CaseIterable {
         case "agents": return .agents
         case "search": return .search
         case "changes", "git", "worktrees": return .changes
+        case "queue": return .queue
         default: return nil
         }
     }
@@ -31,6 +34,7 @@ enum SidebarPanel: String, CaseIterable {
         case .changes: return "arrow.branch"
         case .search: return "magnifyingglass"
         case .agents: return "sparkles"
+        case .queue: return "checklist"
         }
     }
 
@@ -41,6 +45,7 @@ enum SidebarPanel: String, CaseIterable {
         case .changes: return "⌘⇧G"
         case .search: return "⌘⇧F"
         case .agents: return "⌘⇧A"
+        case .queue: return "⌃⇧Q"
         }
     }
 
@@ -51,13 +56,14 @@ enum SidebarPanel: String, CaseIterable {
         case .search: return "search"
         case .changes: return "source-control"
         case .agents: return "sparkle"
+        case .queue: return "checklist"
         }
     }
 
     /// This panel's icon as a tinted template image. Returns nil to fall back
     /// to `icon` (an SF Symbol) for Agents.
     func customImage(pointSize: CGFloat) -> NSImage? {
-        if self == .agents { return nil }
+        if self == .agents || self == .queue { return nil }
         return SidebarIcons.codicon(codiconName, pointSize: pointSize)
     }
 }
@@ -75,6 +81,15 @@ class ActivityBarView: NSView {
     /// The extension ids behind `extensionButtons`, in the same order.
     private(set) var extensionPanelIDs: [String] = []
     private var agentsBadge: NSTextField?
+    private var queueBadge: NSTextField?
+    /// `[queue] enabled`: the Queue icon shows only while it's on.
+    var queueEnabled = true {
+        didSet {
+            guard queueEnabled != oldValue else { return }
+            if !queueEnabled { updateQueueBadge(count: 0) }
+            needsLayout = true
+        }
+    }
     /// A one-pixel rule down the trailing edge, so the icon column reads as
     /// separate from the sidebar panel (or the terminal) beside it.
     private let trailingRule = NSView()
@@ -117,6 +132,7 @@ class ActivityBarView: NSView {
         applyBackground(enableBlur: true)
         updateSelectedButton(panel: selectedPanel)
         agentsBadge?.layer?.backgroundColor = Theme.shared.current.red.cgColor
+        queueBadge?.layer?.backgroundColor = Theme.shared.current.red.cgColor
     }
 
     func applyBackground(enableBlur: Bool) {
@@ -342,11 +358,53 @@ class ActivityBarView: NSView {
         )
     }
 
+    /// Shows a count badge on the Queue icon: queue items that need you plus
+    /// plans agents proposed (QueuePanel.attention).
+    func updateQueueBadge(count: Int) {
+        guard count > 0, queueEnabled else {
+            queueBadge?.removeFromSuperview()
+            queueBadge = nil
+            return
+        }
+        let badge: NSTextField
+        if let existing = queueBadge {
+            badge = existing
+        } else {
+            badge = NSTextField(labelWithString: "")
+            badge.font = NSFont.systemFont(ofSize: 9, weight: .bold)
+            badge.textColor = .white
+            badge.alignment = .center
+            badge.wantsLayer = true
+            badge.layer?.backgroundColor = Theme.shared.current.red.cgColor
+            badge.layer?.cornerRadius = 7
+            addSubview(badge)
+            queueBadge = badge
+        }
+        badge.stringValue = count > 9 ? "9+" : "\(count)"
+        positionQueueBadge()
+    }
+
+    /// Test hook: the Queue badge's text, nil when none shows.
+    var _queueBadgeText: String? { queueBadge?.stringValue }
+    /// Test hook: whether the Queue icon shows.
+    var _queueButtonShown: Bool {
+        guard let i = SidebarPanel.allCases.firstIndex(of: .queue), let b = buttons[safe: i] else { return false }
+        return !b.isHidden
+    }
+
+    private func positionQueueBadge() {
+        guard let badge = queueBadge, let index = SidebarPanel.allCases.firstIndex(of: .queue),
+              let button = buttons[safe: index] else { return }
+        let size: CGFloat = 14
+        badge.frame = NSRect(x: button.frame.maxX - size + 2, y: button.frame.maxY - size + 2, width: size, height: size)
+    }
+
     override func layout() {
         super.layout()
 
+        if let i = SidebarPanel.allCases.firstIndex(of: .queue) { buttons[safe: i]?.isHidden = !queueEnabled }
         // Reposition buttons if view size changed
-        for (index, button) in (buttons + extensionButtons).enumerated() {
+        for (index, button) in (buttons + extensionButtons).filter({ !$0.isHidden }).enumerated() {
             // Position from top so icons line up with the terminal content below the tabs.
             let offsetFromTop = topInset + CGFloat(index) * (buttonSize + buttonSpacing) + buttonSpacing
             let y = bounds.height - offsetFromTop - buttonSize
@@ -355,5 +413,6 @@ class ActivityBarView: NSView {
         }
 
         positionAgentsBadge()
+        positionQueueBadge()
     }
 }

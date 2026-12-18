@@ -1417,3 +1417,140 @@ final class DaemonControl2aTests: XCTestCase {
         return (p.terminationStatus, out)
     }
 }
+
+// MARK: - Section 4: status, agent-summary, attention, ping's build
+
+extension DaemonControl2aTests {
+    private func runCtlFull(_ args: [String]) throws -> (code: Int32, out: String, err: String) {
+        let p = Process()
+        p.executableURL = Self.cortlandCtlBinary
+        p.arguments = args
+        p.environment = ["CORTLAND_SOCKET_PATH": controlSocketPath, "HOME": root.path, "PATH": "/usr/bin:/bin"]
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        try p.run()
+        let o = out.fileHandleForReading.readDataToEndOfFile()
+        let e = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: o, as: UTF8.self), String(decoding: e, as: UTF8.self))
+    }
+
+    func testCtlStatusAgentSummaryAttentionAndPingWithNoWindow() throws {
+        // Not running: the bar's "off" line, and success.
+        let off = try runCtlFull(["status"])
+        XCTAssertEqual(off.code, 0)
+        XCTAssertEqual(off.out, #"{"alt":"off","approvals":0,"attention":0,"class":"off","done":0,"failed":0,"ready":0,"text":"","tooltip":"Cortland isn't running","working":0}"# + "\n")
+
+        try startDaemon()
+        XCTAssertEqual(try runCtlFull(["status"]).out,
+                       #"{"alt":"idle","approvals":0,"attention":0,"class":"idle","done":0,"failed":0,"ready":0,"text":"","tooltip":"No agents running","working":0}"# + "\n")
+
+        let paneId = "11111111-2222-4333-8444-555555555555"
+        _ = try spawnDaemonSession(paneId: paneId)
+        XCTAssertEqual(try sendControl(["action": "agent_status", "pane_id": paneId, "status": "busy", "protocol_version": 2])["ok"] as? Bool, true)
+
+        let working = try runCtlFull(["status"])
+        let line = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(working.out.utf8)) as? [String: Any])
+        XCTAssertEqual(line["alt"] as? String, "working")
+        XCTAssertEqual(line["text"] as? String, "◐1")
+        XCTAssertEqual(line["working"] as? Int, 1)
+        XCTAssertTrue((line["tooltip"] as? String ?? "").hasPrefix("Working: repo (main) · "), "\(line)")
+
+        // agent-summary: agent_list's fields and the directory.
+        let summary = try runCtlFull(["agent-summary"])
+        XCTAssertEqual(summary.code, 0, summary.err)
+        let agents = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(summary.out.utf8)) as? [[String: Any]])
+        XCTAssertEqual(agents.count, 1)
+        XCTAssertEqual(agents.first?["pane_id"] as? String, paneId)
+        XCTAssertEqual(agents.first?["state"] as? String, "working")
+        XCTAssertEqual(agents.first?["tab"] as? String, "repo (main)")
+        XCTAssertEqual((agents.first?["cwd"] as? String).map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path },
+                       root.resolvingSymlinksInPath().path)
+        let one = try runCtlFull(["agent-summary", paneId])
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: Data(one.out.utf8)) as? [[String: Any]])?.count, 1)
+        let missing = try runCtlFull(["agent-summary", "00000000-0000-4000-8000-000000000000"])
+        XCTAssertEqual(missing.code, 1)
+        XCTAssertEqual(missing.err, "Pane not found\n")
+
+        // attention needs a window.
+        let attention = try runCtlFull(["attention"])
+        XCTAssertEqual(attention.code, 1)
+        XCTAssertEqual(attention.err, "No window attached\n")
+
+        // ping names the build.
+        let ping = try sendControl(["action": "ping"])
+        XCTAssertFalse(((ping["result"] as? [String: Any])?["build_id"] as? String ?? "").isEmpty, "\(ping)")
+    }
+
+    /// `status --follow` says "off" while Cortland isn't running, keeps
+    /// trying, and prints a line when it starts and when an agent changes.
+    func testCtlStatusFollowPrintsALinePerChange() throws {
+        let ctl = Process()
+        ctl.executableURL = Self.cortlandCtlBinary
+        ctl.arguments = ["status", "--follow"]
+        ctl.environment = ["CORTLAND_SOCKET_PATH": controlSocketPath, "HOME": root.path, "PATH": "/usr/bin:/bin"]
+        let out = Pipe()
+        ctl.standardOutput = out
+        let lines = LineCollector(out)
+        try ctl.run()
+        defer { ctl.terminate(); ctl.waitUntilExit() }
+
+        try waitUntil("the off line") { lines.lines.count == 1 }
+        XCTAssertTrue(lines.lines[0].contains(#""alt":"off""#))
+
+        try startDaemon()
+        try waitUntil("the idle line once cortlandd answers", timeout: 8) { lines.lines.count == 2 }
+        XCTAssertTrue(lines.lines[1].contains(#""alt":"idle""#))
+
+        let paneId = "11111111-2222-4333-8444-555555555555"
+        _ = try spawnDaemonSession(paneId: paneId)
+        usleep(300_000)
+        XCTAssertEqual(try sendControl(["action": "agent_status", "pane_id": paneId, "status": "ready", "protocol_version": 2])["ok"] as? Bool, true)
+        try waitUntil("a line for the agent that needs you", timeout: 3) { lines.lines.count == 3 }
+        XCTAssertTrue(lines.lines[2].contains(#""alt":"attention""#), lines.lines[2])
+        XCTAssertTrue(lines.lines[2].contains(#""text":"●1""#), lines.lines[2])
+    }
+
+    /// With a window attached, cortlandd hands agent_summary and
+    /// focus_attention to it, so the summary has what the window knows.
+    @MainActor
+    func testWindowAnswersAgentSummaryAndAttentionThroughDaemon() throws {
+        try startDaemon()
+        let pane = PaneModel()
+        pane.sessionTitle = "Ship the parser"
+        pane.agentState = .ready
+        let (host, coordinator, _, _) = makeWindowCoordinator(panes: [pane])
+        defer { _ = host }
+        let launcher = DaemonLauncher(socketPath: socketPath, binaryPath: Self.cortlanddBinary.path,
+                                      controlSocketPath: controlSocketPath, configPath: configPath)
+        let win = DaemonControlClient()
+        XCTAssertTrue(win.attach(launcher: launcher, controlSocketPath: controlSocketPath, configPath: configPath, timeout: 2.0))
+        coordinator.attachDaemonControlClient(win) {}
+        defer { coordinator.detachDaemonControlClient() }
+        pumpMainRunLoop(seconds: 0.1)
+
+        func ask(_ request: [String: Any]) -> [String: Any] {
+            let done = expectation(description: "\(request)")
+            nonisolated(unsafe) var reply: [String: Any] = [:]
+            DispatchQueue.global().async {
+                reply = (try? self.sendControl(request)) ?? [:]
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 5)
+            return reply
+        }
+        let summary = ask(["action": "agent_summary"])
+        let agents = (summary["result"] as? [String: Any])?["agents"] as? [[String: Any]] ?? []
+        XCTAssertEqual(agents.count, 1, "\(summary)")
+        XCTAssertEqual(agents.first?["title"] as? String, "Ship the parser")
+        XCTAssertEqual(agents.first?["state"] as? String, "ready")
+
+        let attention = ask(["action": "focus_attention"])
+        XCTAssertEqual(attention["ok"] as? Bool, true, "\(attention)")
+        XCTAssertEqual((attention["result"] as? [String: Any])?["pane_id"] as? String, pane.id.uuidString.lowercased())
+
+        let ping = ask(["action": "ping"])
+        XCTAssertNotNil((ping["result"] as? [String: Any])?["build_id"] as? String)
+    }
+}

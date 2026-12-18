@@ -663,6 +663,24 @@ final class DaemonServerTests: XCTestCase {
         XCTAssertFalse(try attach(client, "s").ok)
     }
 
+    func testAnExitedSessionKeepsOnlyTheEndOfItsReplay() throws {
+        try startDaemon()
+        let observer = try client()
+        let owner = try client()
+        // 600 KB, more than an exited session keeps, then the end; it exits detached.
+        let script = #"sleep 0.5; $|=1; print "a" x 600000; print "THE-END"; sleep 0.2"#
+        XCTAssertTrue(try spawn(owner, "/usr/bin/perl", ["-e", script], id: "s").ok)
+        owner.close()
+        try waitUntil("s exits detached") { try self.session("s", observer)?.exited == true }
+        XCTAssertEqual(try session("s", observer)?.replayBytes, 256 * 1024)
+        let reply = try attach(observer, "s")
+        XCTAssertEqual(reply.exited, true)
+        let bytes = try replay(observer)
+        XCTAssertEqual(bytes.first, 0x18)   // output was dropped from its start
+        XCTAssertEqual(bytes.count, 256 * 1024 + 1)
+        XCTAssertTrue(String(decoding: bytes, as: UTF8.self).hasSuffix("THE-END"))
+    }
+
     func testExitedSessionsExpire() throws {
         try startDaemon(environment: ["CORTLAND_DAEMON_EXITED_TTL_MS": "700"])
         let client = try client()

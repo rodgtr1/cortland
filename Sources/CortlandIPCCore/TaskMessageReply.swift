@@ -17,6 +17,8 @@ public enum TaskMessageReply {
             return ("Saved in the task file.",
                     "warning: the lead's pane isn't taking messages; the \(asking ? "question" : "report") is only in the task file")
         }
-        return (asking ? "Sent to the lead. The answer arrives in your input." : "Sent to the lead.", nil)
+        // The queue runner's note ("Cortland's queue has your report…").
+        return (asking ? "Sent to the lead. The answer arrives in your input." : "Sent to the lead.",
+                (result?["note"] as? String).map { "warning: \($0)" })
     }
 }

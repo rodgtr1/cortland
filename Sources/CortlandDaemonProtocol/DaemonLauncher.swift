@@ -108,23 +108,45 @@ public struct DaemonLauncher: Sendable {
     public var environment: [String: String]
     public var controlSocketPath: String?
     public var configPath: String?
+    /// The build `binaryPath` is (`DaemonBuild.id`). When set, the first connect
+    /// finds out which build is running, and a different one is replaced live
+    /// (`cortlandd --takeover`) with every session kept. Nil: any build will do.
+    public var buildId: String?
 
     public init(socketPath: String, binaryPath: String,
                 environment: [String: String] = ProcessInfo.processInfo.environment,
-                controlSocketPath: String? = nil, configPath: String? = nil) {
+                controlSocketPath: String? = nil, configPath: String? = nil, buildId: String? = nil) {
         self.socketPath = socketPath
         self.binaryPath = binaryPath
         self.environment = environment
         self.controlSocketPath = controlSocketPath
         self.configPath = configPath
+        self.buildId = buildId
+    }
+
+    /// What `upgradeIfStale` found.
+    public enum Upgrade: Equatable, Sendable {
+        /// No daemon was running.
+        case notRunning
+        /// The daemon running is this build (or no build was asked for, or it was checked already).
+        case current
+        /// A protocol v1 daemon, which can't hand its sessions over: left alone.
+        case legacy
+        /// A different build handed every session to this one.
+        case upgraded(from: String)
+        /// The takeover didn't happen; the old daemon still serves its sessions.
+        case failed(String)
     }
 
     /// Held while starting a daemon, so panes opening together start one.
     private static let startLock = NSLock()
     /// Under `startLock`: the last start that failed.
     nonisolated(unsafe) private static var lastFailure: (launcher: DaemonLauncher, error: any Error, at: DispatchTime)?
+    /// Under `startLock`: sockets whose daemon's build this process has checked.
+    nonisolated(unsafe) private static var checkedBuilds: Set<String> = []
 
     public func connect(timeout: TimeInterval = 3) throws -> Connection {
+        if buildId != nil { _ = upgradeIfStale() }
         if let fd = try connectIfListening() { return Connection(fd: fd, startedPid: nil) }
         let asked = DispatchTime.now()
         return try Self.startLock.withLock {
@@ -139,6 +161,48 @@ public struct DaemonLauncher: Sendable {
                 throw error
             }
         }
+    }
+
+    /// Once per socket in this process: when a different build of cortlandd is
+    /// running there, starts this build with `--takeover` and waits (at most
+    /// `timeout`) until it answers in the old one's place. Blocks.
+    @discardableResult
+    public func upgradeIfStale(timeout: TimeInterval = 10) -> Upgrade {
+        guard let buildId, !buildId.isEmpty else { return .current }
+        return Self.startLock.withLock {
+            guard Self.checkedBuilds.insert(socketPath).inserted else { return .current }
+            guard let running = runningBuild() else { return .notRunning }
+            guard running.ok, running.version >= 2 else { return .legacy }
+            if running.build == buildId { return .current }
+            let pid: pid_t
+            do {
+                pid = try start(takeover: true)
+            } catch {
+                return .failed("cannot start cortlandd --takeover: \(error)")
+            }
+            let deadline = DispatchTime.now() + timeout
+            repeat {
+                usleep(50_000)
+                if runningBuild()?.build == buildId { return .upgraded(from: running.build) }
+                // It gave up: a build before takeovers, say, which can't hand over.
+                if kill(pid, 0) != 0, errno == ESRCH {
+                    return .failed("cortlandd --takeover exited; build \(running.build) keeps its sessions")
+                }
+            } while DispatchTime.now() < deadline
+            return .failed("build \(buildId) did not take over from \(running.build) in time")
+        }
+    }
+
+    /// The HelloAck of the daemon on the socket, or nil when none answers.
+    private func runningBuild() -> (version: UInt32, ok: Bool, build: String)? {
+        guard let fd = try? connectIfListening() else { return nil }
+        defer { close(fd) }
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        guard (try? HandoffIO.writeFrame(fd, DaemonMessage.hello(version: DaemonProtocol.protocolVersion).frame,
+                                         timeoutMs: 2000)) != nil,
+              let frame = try? HandoffIO.readFrame(fd, timeoutMs: 2000),
+              case .helloAck(let ack)? = try? DaemonMessage(frame: frame) else { return nil }
+        return (ack.serverVersion, ack.ok, ack.text)
     }
 
     private func startAndConnect(timeout: TimeInterval) throws -> Connection {
@@ -161,7 +225,7 @@ public struct DaemonLauncher: Sendable {
 
     /// posix_spawn rather than fork: the app is multithreaded. The daemon leads
     /// its own session, so it outlives the app, and inherits no descriptors.
-    private func start() throws -> pid_t {
+    private func start(takeover: Bool = false) throws -> pid_t {
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
         defer { posix_spawn_file_actions_destroy(&actions) }
@@ -187,6 +251,7 @@ public struct DaemonLauncher: Sendable {
         if let configPath, !configPath.isEmpty {
             arguments += ["--config", configPath]
         }
+        if takeover { arguments.append("--takeover") }
         let variables: [String] = environment.map { "\($0.key)=\($0.value)" }
         var argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) } + [nil]
         var envp: [UnsafeMutablePointer<CChar>?] = variables.map { strdup($0) } + [nil]

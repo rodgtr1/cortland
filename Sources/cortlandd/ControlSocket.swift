@@ -1,5 +1,6 @@
 import CortlandCore
 import CortlandDaemonProtocol
+import CortlandProof
 import CortlandIPCCore
 import CortlandTelemetryCore
 import Darwin
@@ -222,8 +223,16 @@ extension DaemonServer {
         approvalConfig = ApprovalConfig(mode: "ask")
         telemetryRates = TelemetryRates.defaults
         headlessWorkers = false
+        queueEnabled = true
+        queueSettings = QueueSettings()
         verifyConfig = nil
-        defer { headlessChecksModel?.reloadAll() }
+        var heavyChecks = 1
+        var checkWait = "1h"
+        defer {
+            headlessChecksModel?.reloadAll()
+            gateConfigure(heavyChecks: heavyChecks, checkWait: checkWait)
+            queueConfigChanged()
+        }
 
         guard let text = try? String(contentsOfFile: path, encoding: .utf8),
               let table = try? TOMLTable(string: text) else {
@@ -245,6 +254,14 @@ extension DaemonServer {
         }
         if let headless = table["tasks"]?.table?["headless_workers"]?.bool {
             headlessWorkers = headless
+        }
+        if let queue = table["queue"]?.table {
+            if let on = queue["enabled"]?.bool { queueEnabled = on }
+            queueSettings = QueueSettings(table: queue)
+            if let n = queue["heavy_checks"]?.int { heavyChecks = min(max(n, 1), 16) }
+            if let wait = queue["check_wait"] {
+                checkWait = wait.string ?? wait.int.map(String.init) ?? wait.bool.map { $0 ? "1h" : "off" } ?? checkWait
+            }
         }
         if let verify = table["verify"]?.table {
             verifyConfig = try? TOMLDecoder().decode(VerifyConfig.self, from: verify)
@@ -544,6 +561,8 @@ extension DaemonServer {
         )
         send(.windowAttachAck(ack), to: client)
         client.windowAcked = true
+        // Starts and resumes that waited for a window go on.
+        queueWindowAttached()
 
         // Re-push any currently held mail notices so the reattached window shows them.
         for session in sessions.values where session.mailHeldNoticeShown {
@@ -715,7 +734,7 @@ extension DaemonServer {
     }
 
     func forwardToWindow(
-        _ client: ControlClient,
+        _ client: ControlClient?,
         request: [String: JSONValue],
         callerPane: String?,
         onResponse: (([String: JSONValue]) -> Void)? = nil
@@ -724,18 +743,19 @@ extension DaemonServer {
             let resp = ipcFail("No window attached", noWindow: true)
             if let onResponse {
                 onResponse(resp)
-            } else {
+            } else if let client {
                 replyControl(client, resp)
             }
             return
         }
         let reqId = nextForwardReqId
         nextForwardReqId += 1
-        pendingForwards[reqId] = PendingForward(clientFd: client.fd, onResponse: onResponse)
+        pendingForwards[reqId] = PendingForward(clientFd: client?.fd ?? -1, onResponse: onResponse)
         let msg = ForwardRequestMessage(
             reqId: reqId,
             restricted: false,
-            peerPid: Int64(client.peerPid),
+            // cortlandd's own (no client): 0, which only it sends.
+            peerPid: Int64(client?.peerPid ?? 0),
             callerPane: callerPane,
             request: request
         )
@@ -799,6 +819,7 @@ extension DaemonServer {
             "sessionAutoApprove": .bool(sessionAutoApprove),
             "tasks": taskSnap["tasks"] ?? .array([]),
             "parentOf": taskSnap["parentOf"] ?? .object([:]),
+            "proofs": paneProofsJSON(),
         ]
     }
 
@@ -850,6 +871,7 @@ extension DaemonServer {
             resolveStatusWaiters(sessionId: session.id, newState: state, closed: false)
             onSessionAgentStateChanged(session, newState: state, emitWorkerEvent: true)
             checksSawState(session, from: previous, to: state)
+            proofSawState(session, from: previous, to: state)
         } else if session.runsAgent, mailOutbox[session.paneId] != nil {
             flushOutbox(session.paneId)
         }
@@ -941,6 +963,7 @@ extension DaemonServer {
         resolveStatusWaiters(sessionId: session.id, newState: newState, closed: false)
         onSessionAgentStateChanged(session, newState: newState, emitWorkerEvent: emitWorkerEvent)
         checksSawState(session, from: previous, to: newState)
+        proofSawState(session, from: previous, to: newState)
 
         pushStateEvent([
             "kind": .string("agent_state"),
@@ -1090,14 +1113,21 @@ extension DaemonServer {
     // MARK: - Events and status waiters
 
     func broadcastIpcEvent(_ event: [String: JSONValue]) {
-        let evType = event["type"]?.stringValue ?? ""
-        let evPane = event["pane_id"]?.stringValue ?? ""
         for client in Array(controlClients.values) {
-            guard case .streamingEvents(let paneFilter, let typeFilter) = client.mode else { continue }
-            if let typeFilter, !typeFilter.isEmpty, typeFilter != evType { continue }
-            if let paneFilter, !paneFilter.isEmpty, paneFilter != evPane { continue }
+            guard case .streamingEvents(let paneFilter, let typeFilter) = client.mode,
+                  ControlEvents.matches(event, paneFilter: paneFilter, typeFilter: typeFilter) else { continue }
             _ = streamLineControl(client, event)
         }
+    }
+
+    /// The public `queue` event (§4.3) for a repository whose queue changed:
+    /// live only, never in a backlog, and built only for subscribers.
+    func publishQueueEvent(root: String, needs: [String: JSONValue]? = nil) {
+        guard controlClients.values.contains(where: {
+            if case .streamingEvents = $0.mode { return true }
+            return false
+        }) else { return }
+        broadcastIpcEvent(ControlEvents.queue(root: root, needs: needs))
     }
 
     func resolveStatusWaiters(sessionId: String, newState: AgentState?, closed: Bool) {
@@ -1136,12 +1166,33 @@ extension DaemonServer {
 
         let callerPaneId = callerPaneForPid(client.peerPid)
 
+        // A queue reviewer's pane takes no typing, keys or mail from an
+        // agent's pane, its worker's included: the reviewer judges the work
+        // on its own. Before anything is forwarded to a window.
+        if ["pane_send_text", "pane_run", "pane_send_key", "pane_message"].contains(action),
+           let raw = root["pane_id"]?.stringValue, !raw.isEmpty {
+            var target = ""
+            if let uuid = UUID(uuidString: raw) {
+                target = uuid.uuidString.lowercased()
+            } else if case .success(let resolved) = PaneNames.resolve(raw, in: paneDirectory()) {
+                target = resolved
+            } else if let w = findWorkerById(raw), let t = tasks[w.id] {
+                target = t.workers[w.index].paneID?.uuidString.lowercased() ?? ""
+            }
+            if !target.isEmpty, queueAgentDrivesReviewer(callerPane: callerPaneId, targetPane: target) {
+                replyControl(client, ipcFail(Self.queueReviewerRefusal(action)))
+                return
+            }
+        }
+
         // When a window is attached, forward pane/agent/wait commands to it
         // unchanged so worker ids (e.g. t5rps.1), window-set pane names, editor/changes
         // panes, and in-process panes all work identically to in-process mode.
         let windowPreferredActions: Set<String> = [
             "pane_list", "agent_list", "pane_current", "pane_rename",
             "pane_send_text", "pane_run", "pane_send_key", "wait_agent_status",
+            // The window has what makes a summary: titles, last messages, screens.
+            "agent_summary",
         ]
         // Except for a pane no window shows (a headless worker): cortlandd answers for it.
         if windowClient != nil, windowPreferredActions.contains(action),
@@ -1156,7 +1207,7 @@ extension DaemonServer {
             "pane_current", "pane_close", "pane_send_text", "pane_run", "pane_send_key",
             "pane_rename", "events", "wait_agent_status", "approval_list",
             "pane_message", "wait_children", "task_accept", "task_close", "pane_split",
-            "pane_read", "wait_output",
+            "pane_read", "wait_output", "agent_summary",
         ]
         if namedTargetActions.contains(action), let rawPane = req["pane_id"]?.stringValue, !rawPane.isEmpty {
             if let uuid = UUID(uuidString: rawPane) {
@@ -1190,7 +1241,9 @@ extension DaemonServer {
 
         switch action {
         case "ping":
-            replyControl(client, ipcOk())
+            // Its build id: cortland-ctl tells an older Cortland that needs a
+            // restart from an unknown command by it.
+            replyControl(client, ipcOk(["build_id": .string(Self.buildId)]))
 
         case "events":
             let subscriberCount = controlClients.values.filter {
@@ -1262,6 +1315,28 @@ extension DaemonServer {
                 .filter { $0.exit == nil && $0.agentState != .idle }
                 .map { .object(sessionAgentListItem($0, nowMs: nowMs)) }
             replyControl(client, ipcOk(["agents": .array(agents)]))
+
+        case "agent_summary":
+            // With no window (or for a pane no window shows): what cortlandd
+            // knows, agent_list's fields and the working directory.
+            let nowMs = currentEpochMs()
+            func summary(_ s: Session) -> JSONValue {
+                var item = sessionAgentListItem(s, nowMs: nowMs)
+                let cwd = s.currentCwd
+                if !cwd.isEmpty { item["cwd"] = .string(cwd) }
+                return .object(item)
+            }
+            if req["pane_id"] != nil {
+                guard UUID(uuidString: paneId) != nil else { invalid(); return }
+                guard let s = findSession(paneId: paneId), s.exit == nil else {
+                    replyControl(client, ipcFail("Pane not found"))
+                    return
+                }
+                replyControl(client, ipcOk(["agents": .array([summary(s)])]))
+            } else {
+                let agents = orderedSessions().filter { $0.exit == nil && $0.agentState != .idle }.map(summary)
+                replyControl(client, ipcOk(["agents": .array(agents)]))
+            }
 
         case "status_summary":
             let nowMs = currentEpochMs()
@@ -1421,8 +1496,10 @@ extension DaemonServer {
             let logPath = req["log_path"]?.stringValue ?? ""
             let agent = req["agent"]?.stringValue ?? ""
             if let session {
-                if !logPath.isEmpty && logPath.count <= 4096 { session.logPath = logPath }
-                else if action == "reset_telemetry" { session.logPath = nil }
+                if !logPath.isEmpty && logPath.count <= 4096 {
+                    session.logPath = logPath
+                    queueRecordConversation(session.paneId)
+                } else if action == "reset_telemetry" { session.logPath = nil }
                 if !agent.isEmpty { session.reportedAgent = agent }
                 else if action == "reset_telemetry" { session.reportedAgent = nil }
             }
@@ -1521,6 +1598,9 @@ extension DaemonServer {
         case "worktree_list", "worktree_remove", "worktree_prune":
             handleWorktree(client: client, action: action, req: req, callerPane: callerPaneId)
 
+        case let a where a.hasPrefix("queue_"):
+            handleQueue(client: client, action: a, req: req, callerPane: callerPaneId)
+
         case let a where a.hasPrefix("task_"):
             handleTask(client: client, action: a, req: req, paneId: paneId, callerPane: callerPaneId)
 
@@ -1547,11 +1627,17 @@ extension DaemonServer {
             if target.isEmpty, !raw.isEmpty, case .success(let resolved) = PaneNames.resolve(raw, in: paneDirectory()) {
                 target = resolved
             }
-            if let s = findSession(paneId: target), ownsChecks(s) {
-                runChecksFor(client, session: s, wait: root["wait"]?.boolValue ?? false)
+            guard let s = findSession(paneId: target) else {
+                // The window that has it says what it is.
+                forwardToWindow(client, request: root, callerPane: callerPaneId)
                 return
             }
-            forwardToWindow(client, request: root, callerPane: callerPaneId)
+            // Once its repository's heavy-check permit is free: joining
+            // checks already running in its worktree. `full` asks for every
+            // check; a queue item's own worker otherwise gets one narrow check
+            // when its change allows it.
+            gatedVerifyRun(client, session: s, wait: root["wait"]?.boolValue ?? false,
+                           full: root["full"]?.boolValue ?? false)
 
         case "new_tab", "pane_focus",
              "agent_ready", "agent_busy", "agent_done", "agent_idle",

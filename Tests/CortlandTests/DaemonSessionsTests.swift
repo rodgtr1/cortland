@@ -668,6 +668,7 @@ extension DaemonReattachTests {
     var paletteHostWindow: NSWindow? { nil }
     var canSendEditorSelection: Bool { false }
     var isArcadeEnabled: Bool { false }
+    var isQueueEnabled: Bool { false }
     var paletteSkillRoots: [URL] { [] }
     var extensionPaletteCommands: [ExtensionPaletteCommand] { [] }
     func createNewTabFromCommand() {}
