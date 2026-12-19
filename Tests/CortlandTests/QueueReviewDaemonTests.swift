@@ -6,8 +6,8 @@ import XCTest
 
 /// The queue's checks and review through the real cortlandd and cortland-ctl
 /// (mac-parity.md section 7, phase 3): a report's uncommitted work, its
-/// checks, the base comparison and the automatic repair round, checks held
-/// for a window, queue why | recheck | update, the agent reviewer in the same
+/// checks, the base comparison and the automatic repair round, checks run
+/// with no window, queue why | recheck | update, the agent reviewer in the same
 /// worktree (read-only verified), review modes, queue verdict | decide |
 /// accept | send-back, and that a worker can't type, key or send into its
 /// reviewer's pane.
@@ -598,13 +598,13 @@ while True:
         XCTAssertEqual(Queue.loadAttempts(Queue.queueDir(repo.path), id).last?["trigger"]?.stringValue, "update")
     }
 
-    func testChecksNoOneCanRunWaitForAWindowThenRunInIt() throws {
+    func testAWorkerKeptAsATabIsStillCheckedOnceTheWindowCloses() throws {
         try startDaemon(queue: "review = \"off\"\n")
         let first = try attachWindow()
         let repo = try makeRepo()
         let (id, pane) = try startItem(repo)
 
-        // Kept as a tab: its checks are a window's from now on; then the window goes.
+        // Kept as a tab, then the window goes: its checks are still cortlandd's.
         let tab = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
         try tab.hello()
         try tab.send(.attach(AttachRequest(sessionId: try sessionId(pane), cols: 80, rows: 24)))
@@ -614,26 +614,6 @@ while True:
         usleep(300_000)
 
         try command(pane, ["do": "report"])
-        try waitUntil("its checks wait for a window") { self.item(repo, id).state == .checking
-            && (self.task(repo, self.item(repo, id))?.log.contains { $0.text.contains("checks wait: no Cortland window") } ?? false) }
-        let why = try ctlJSON(["queue", "why", id, "--json"], in: repo)
-        XCTAssertEqual(why["headline"] as? String, "Checks wait for a window")
-
-        // A window: they run there (it answers as a window would).
-        let window = try attachWindow()
-        let forwarded = try window.next { msg -> ForwardRequestMessage? in
-            if case .forwardRequest(let f) = msg, f.request["action"]?.stringValue == "verify_run" { return f }
-            return nil
-        }
-        XCTAssertEqual(forwarded.request["pane_id"]?.stringValue, pane)
-        let result: JSONValue = .object([
-            "status": .string("passed"), "passed": .number(1), "failed": .number(0),
-            "checks": .array([.object(["name": .string("true"), "command": .string("true"), "state": .string("passed"),
-                                       "exit_code": .number(0), "duration_ms": .number(5), "output_tail": .string("")])]),
-            "evidence": .object(["revision": .string("abc")]),
-        ])
-        try window.send(.forwardResponse(ForwardResponseMessage(reqId: forwarded.reqId,
-                                                                 response: ["ok": .bool(true), "result": result])))
         try waitForState(repo, id, .review)
         XCTAssertEqual(item(repo, id).checks, "pass")
         XCTAssertEqual(Queue.loadAttempts(Queue.queueDir(repo.path), id).last?["outcome"]?.stringValue, "pass")
