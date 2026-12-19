@@ -629,9 +629,22 @@ extension DaemonServer {
         guard made, !at.isEmpty else { return finish() }
         removeWorktreeAsync(forBranch: branch, directory: root, force: false) { [weak self] _ in
             guard let self else { return }
+            var trustLog = ""
+            AgyTrust.forgetGone(log: &trustLog)
+            if !trustLog.isEmpty { DaemonLog.write(trustLog) }
             self.runGitAsync(arguments: ["update-ref", "-d", "refs/heads/\(branch)", at], currentDirectory: root,
                              isMutatingWorktree: true) { _ in finish() }
         }
+    }
+
+    /// Trusts `worktree` for agy (when `root` is already trusted in agy's
+    /// settings.json) before spawning an agy worker, reviewer, or drafter.
+    func queueTrustAgyWorktree(root: String, worktree: String, argv: [String]) {
+        guard AgyTrust.isAgyCommand(argv), !worktree.isEmpty else { return }
+        var log = ""
+        AgyTrust.forgetGone(log: &log)
+        AgyTrust.trustWorktree(mainCheckout: root, worktree: worktree, log: &log)
+        if !log.isEmpty { DaemonLog.write(log) }
     }
 
     /// A worker of `task` for `item`, started by cortlandd in its worktree
@@ -653,6 +666,7 @@ extension DaemonServer {
         }
         let taken = orderedSessions().map(\.paneId)
         let paneId = PaneNames.newPaneID(taken: taken).uuidString.lowercased()
+        queueTrustAgyWorktree(root: root, worktree: worktree, argv: baseArgv)
         switch spawnHeadlessSession(paneId: paneId, cwd: worktree, command: argv, name: name,
                                     worktreeBranch: branch, headless: true) {
         case .failure(let e):

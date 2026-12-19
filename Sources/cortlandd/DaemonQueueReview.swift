@@ -232,6 +232,7 @@ extension DaemonServer {
             name = n
         }
         let paneId = PaneNames.newPaneID(taken: orderedSessions().map(\.paneId)).uuidString.lowercased()
+        queueTrustAgyWorktree(root: root, worktree: it.worktree, argv: argv)
         switch spawnHeadlessSession(paneId: paneId, cwd: it.worktree, command: full, name: name,
                                     worktreeBranch: it.branch, headless: true) {
         case .failure(let e):

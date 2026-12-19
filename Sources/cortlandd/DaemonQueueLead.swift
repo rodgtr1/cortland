@@ -652,6 +652,7 @@ extension DaemonServer {
         drafter.part = drafter.part.isEmpty ? drafter.command : drafter.part
         let paneId = PaneNames.newPaneID(taken: orderedSessions().map(\.paneId)).uuidString.lowercased()
         let cwd = item.worktree.isEmpty ? root : item.worktree
+        queueTrustAgyWorktree(root: root, worktree: cwd, argv: argv)
         switch spawnHeadlessSession(paneId: paneId, cwd: cwd, command: argv, name: "",
                                     worktreeBranch: item.branch.isEmpty ? nil : item.branch, headless: true) {
         case .failure(let e):
