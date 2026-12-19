@@ -271,6 +271,8 @@ final class DaemonServer {
     /// Long enough for a shell on a busy machine to hang up its background jobs,
     /// which are in process groups of their own, so only it can.
     private static let killGraceMs = 2000
+    /// How long a hung-up shell's terminal stays open for it to end its jobs.
+    private static let hangupGraceMs = 500
 
     let config: Configuration
     let kq = kqueue()
@@ -380,7 +382,7 @@ final class DaemonServer {
     /// Killed sessions: hung up, then SIGKILLed at `killAt` if still alive. `reaped`
     /// is for the child, which can end before its foreground group; `foreground`
     /// is 0 once that has ended or been killed.
-    var dying: [(pid: pid_t, reaped: Bool, foreground: pid_t, killAt: Int, killed: Bool)] = []
+    var dying: [(pid: pid_t, reaped: Bool, foreground: pid_t, killAt: Int, killed: Bool, master: Int32, closeAt: Int)] = []
     private var idleSince: Int?
     var stopping = false
     /// Handed every session to a newer cortlandd (`--takeover`): it exits
@@ -1116,7 +1118,16 @@ final class DaemonServer {
                 kill(-group, SIGHUP)
                 kill(-group, SIGCONT)  // a stopped program acts on no signal
             }
-            dying.append((session.pid, false, foreground, now() + Self.killGraceMs, false))
+            // Closing the terminal hangs the shell up again, which can end bash
+            // before it has hung up its background jobs: reapDying closes it.
+            if session.master >= 0 {
+                unwatch(session.master, EVFILT_READ)
+                unwatch(session.master, EVFILT_WRITE)
+            }
+            dying.append((session.pid, false, foreground, now() + Self.killGraceMs, false,
+                          session.master, now() + Self.hangupGraceMs))
+            session.master = -1
+            session.inputQueue = ByteQueue()
         }
         closeMaster(session)
         if wasPresent {
@@ -1152,6 +1163,10 @@ final class DaemonServer {
                 // One a takeover adopted is not this daemon's child: it is gone
                 // once nothing answers to its pid.
                 child.reaped = reaped > 0 || (reaped < 0 && (errno != ECHILD || kill(child.pid, 0) != 0))
+            }
+            if child.master >= 0, child.reaped || now() >= child.closeAt {
+                close(child.master)
+                child.master = -1
             }
             // The child's pid is its session's id. Once gone, the group's id can be reused.
             if child.foreground > 0, !ProcessQueries.isAlive(group: child.foreground, session: child.pid) {
