@@ -15,6 +15,8 @@ final class AsyncGitJob {
     var stdout = Data()
     var stderr = Data()
     var exited = false
+    /// Said to have exited, but not reaped yet: tried again shortly.
+    var exitSeen = false
     var exitedAt: Int? = nil
     var exitCode: Int32 = -1
     var deadlineAt: Int
@@ -189,6 +191,7 @@ extension DaemonServer {
         watch(outPipe[0], EVFILT_READ)
         watch(errPipe[0], EVFILT_READ)
         if !watchProcessExit(pid) {
+            job.exitSeen = true
             reapGitJob(job)
             finishGitJobIfReady(job)
         }
@@ -382,6 +385,9 @@ extension DaemonServer {
         guard let job = asyncGitJobs.values.first(where: { $0.pid == pid }) else {
             return false
         }
+        // NOTE_EXIT can arrive just before the child can be waited for, and
+        // only once: handleGitTimers tries again.
+        job.exitSeen = true
         reapGitJob(job)
         finishGitJobIfReady(job)
         return true
@@ -428,6 +434,8 @@ extension DaemonServer {
                 if let exitedAt = job.exitedAt {
                     waits.append(exitedAt + Self.postExitDrainGraceMs - t)
                 }
+            } else if job.exitSeen {
+                waits.append(10)
             } else if let termAt = job.sigtermSentAt {
                 waits.append(termAt + Self.sigtermGraceMs - t)
             } else {
