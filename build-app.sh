@@ -46,9 +46,17 @@ mkdir -p "${BUILD_DIR}/${BUNDLE_NAME}/Contents/Frameworks"
 echo "📋 Copying executable..."
 cp ".build/release/${APP_NAME}" "${BUILD_DIR}/${BUNDLE_NAME}/Contents/MacOS/${APP_NAME}"
 
-# Copy Info.plist
+# Copy Info.plist and stamp CFBundleVersion with the git commit (plus a
+# timestamp when dirty) so each build has a distinct DaemonBuild.id and
+# reopening Cortland triggers live `cortlandd --takeover` keeping all sessions.
 echo "📋 Copying Info.plist..."
 cp "Info.plist" "${BUILD_DIR}/${BUNDLE_NAME}/Contents/Info.plist"
+BUILD_ID="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+    BUILD_ID="${BUILD_ID}-$(date +%Y%m%d%H%M%S)"
+fi
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_ID}" "${BUILD_DIR}/${BUNDLE_NAME}/Contents/Info.plist"
+echo "🏷️  Stamped CFBundleVersion: ${BUILD_ID}"
 
 # Embed Sparkle. SwiftPM links the XCFramework but does not embed it, so the
 # framework is copied in by hand; ditto (not cp) because the framework is a
