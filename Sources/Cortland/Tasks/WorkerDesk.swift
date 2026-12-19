@@ -25,6 +25,7 @@ final class WorkerDesk {
     /// `wait_children` requests still open.
     var childWaiters: [ChildWaiter] = []
     /// Worker events that came while nothing waited, per lead (latest 100).
+    /// One whose words were typed into the lead's pane isn't here.
     var childEvents: [UUID: [IPCWorkerEvent]] = [:]
     /// Tasks by id. They live in the running app, not across a restart.
     var tasks: [String: TaskBoard.Task] = [:]
@@ -149,7 +150,12 @@ extension AutomationCoordinator {
             terminal.setNotice(nil)
         }
         if !typing {
-            Self.typeIntoAgent(terminal, queue.removeFirst())
+            let envelope = queue.removeFirst()
+            // Typed: no wait repeats it.
+            if let index = desk.childEvents[paneID]?.firstIndex(where: { $0.envelope == envelope }) {
+                desk.childEvents[paneID]?.remove(at: index)
+            }
+            Self.typeIntoAgent(terminal, envelope)
         }
         desk.outbox[paneID] = queue.isEmpty ? nil : queue
         // The next one (or this one, retried) after the Enter has landed. The
@@ -174,12 +180,19 @@ extension AutomationCoordinator {
     // MARK: - Worker events
 
     /// Something a worker did, for its lead's `wait_children`: handed to the
-    /// waits open now, else kept for the next one.
-    func workerEvent(_ child: UUID, type: String, exitCode: Int? = nil, state: String? = nil) {
-        guard let lead = desk.parentOf[child] else { return }
+    /// waits open now, else kept for the next one. What it says (`text`)
+    /// reaches the lead once: with no wait open it's typed into the lead's
+    /// pane as `envelope` (nil when nothing there takes messages), and once
+    /// typed its event goes. True when an open wait took it.
+    @discardableResult
+    func workerEvent(
+        _ child: UUID, type: String, exitCode: Int? = nil, state: String? = nil,
+        text: String? = nil, envelope: String? = nil
+    ) -> Bool {
+        guard let lead = desk.parentOf[child] else { return false }
         var event = IPCWorkerEvent(
             type: type, paneID: child.uuidString.lowercased(), name: senderLabel(child),
-            at: WorkerDesk.timestamp(), exitCode: exitCode, state: state
+            at: WorkerDesk.timestamp(), exitCode: exitCode, state: state, text: text.map(AgentMail.clean)
         )
         if let (taskID, index) = desk.task(ofWorker: child) {
             event.task = taskID
@@ -187,10 +200,12 @@ extension AutomationCoordinator {
         }
         let waiting = desk.childWaiters.filter { $0.lead == lead }
         guard !waiting.isEmpty else {
+            event.envelope = envelope
             var pending = desk.childEvents[lead, default: []]
             pending.append(event)
             desk.childEvents[lead] = Array(pending.suffix(100))
-            return
+            if let envelope { deliver(envelope, to: lead) }
+            return false
         }
         desk.childWaiters.removeAll { $0.lead == lead }
         for waiter in waiting {
@@ -199,6 +214,7 @@ extension AutomationCoordinator {
             result.events = [event]
             waiter.completion(IPCResponse(result: result))
         }
+        return true
     }
 
     /// A worker's program ended: its lead hears how, with the last lines of
@@ -224,10 +240,10 @@ extension AutomationCoordinator {
         // bottom rows, and a short command's output sits at the top.
         let recent = TerminalText.recentRead(terminal.recentReadSnapshot(since: nil), since: nil, lineLimit: 40).text
         let report = AgentMail.exitReport(exitCode: exitCode, screen: recent, readTarget: readTarget)
-        if acceptsMessages(pane: lead) {
-            deliver(AgentMail.wrap(from: senderLabel(pane.id), report,
-                                   attributes: [("task", workerRef?.id ?? ""), ("kind", "exit")]), to: lead)
-        }
+        let envelope = acceptsMessages(pane: lead)
+            ? AgentMail.wrap(from: senderLabel(pane.id), report,
+                             attributes: [("task", workerRef?.id ?? ""), ("kind", "exit")])
+            : nil
         if let (taskID, index) = workerRef, var task = desk.tasks[taskID] {
             if !task.workers[index].status.hasPrefix("accepted") {
                 task.workers[index].status = exitCode.map { "exited \($0)" } ?? "ended"
@@ -235,7 +251,7 @@ extension AutomationCoordinator {
             desk.tasks[taskID] = task
             logToTask(taskID, from: task.workers[index].label, to: "lead", kind: "exit", text: report)
         }
-        workerEvent(pane.id, type: "exit", exitCode: exitCode)
+        workerEvent(pane.id, type: "exit", exitCode: exitCode, text: report, envelope: envelope)
     }
 
     /// A running worker finished a turn or stopped for input: its lead's wait
@@ -321,7 +337,13 @@ extension AutomationCoordinator {
         let taskID = fromWorker?.id ?? toWorker?.id
         var label = sender.map(senderLabel) ?? "outside Cortland"
         if let taskID, let sender, sender == desk.tasks[taskID]?.leadPane { label = "\(taskID) lead" }
-        deliver(AgentMail.wrap(from: label, text, attributes: [("task", taskID ?? "")]), to: paneID)
+        let envelope = AgentMail.wrap(from: label, text, attributes: [("task", taskID ?? "")])
+        // A worker writing to its lead wakes the lead's wait.
+        if let sender, desk.parentOf[sender] == paneID {
+            workerEvent(sender, type: "message", text: text, envelope: envelope)
+        } else {
+            deliver(envelope, to: paneID)
+        }
         if let taskID, var task = desk.tasks[taskID] {
             let to: String
             if let toWorker, toWorker.id == taskID {
@@ -337,8 +359,6 @@ extension AutomationCoordinator {
             let who = fromWorker.map { task.workers[$0.index].label } ?? (sender == task.leadPane ? "lead" : label)
             logToTask(taskID, from: who, to: to, kind: "message", text: text)
         }
-        // A worker writing to its lead wakes the lead's wait.
-        if let sender, desk.parentOf[sender] == paneID { workerEvent(sender, type: "message") }
         var result = IPCResult()
         result.from = label
         // Waiting on the person, not just on the previous message's cooldown.
@@ -356,6 +376,15 @@ extension AutomationCoordinator {
             return
         }
         if let pending = desk.childEvents.removeValue(forKey: lead), !pending.isEmpty {
+            // Their envelopes not typed yet never will be.
+            for envelope in pending.compactMap(\.envelope) {
+                if let index = desk.outbox[lead]?.firstIndex(of: envelope) { desk.outbox[lead]?.remove(at: index) }
+            }
+            if desk.outbox[lead]?.isEmpty == true {
+                desk.outbox[lead] = nil
+                let terminal = pane(lead)?.terminalViewController
+                if terminal?.noticeText == WorkerDesk.heldNotice { terminal?.setNotice(nil) }
+            }
             var result = IPCResult(matched: true)
             result.events = pending
             completion(IPCResponse(result: result))
@@ -378,8 +407,8 @@ extension AutomationCoordinator {
         }
         RunLoop.main.add(timer, forMode: .common)
         desk.childWaiters.append(WorkerDesk.ChildWaiter(id: id, lead: lead, timer: timer, completion: completion))
-        // A client that hung up stops waiting, so later events are kept for the
-        // next wait instead of going to a dead socket.
+        // A client that hung up stops waiting, so later events are typed into
+        // the pane or kept for the next wait instead of going to a dead socket.
         registerDisconnect { [weak self] in
             DispatchQueue.main.async { self?.dropChildWaiter(id) }
         }
@@ -683,15 +712,15 @@ extension AutomationCoordinator {
             task.workers[index].status = asking ? "waiting on lead" : "reported"
             desk.tasks[id] = task
             let label = task.workers[index].label
-            let delivered = acceptsMessages(pane: task.leadPane)
-            if delivered {
-                deliver(AgentMail.wrap(from: label, text, attributes: [("task", id), ("kind", kind)]), to: task.leadPane)
-            }
+            let accepts = acceptsMessages(pane: task.leadPane)
             logToTask(id, from: label, to: "lead", kind: kind, text: text)
-            workerEvent(caller, type: kind)
+            let waited = workerEvent(
+                caller, type: kind, text: text,
+                envelope: accepts ? AgentMail.wrap(from: label, text, attributes: [("task", id), ("kind", kind)]) : nil
+            )
             var result = IPCResult()
             result.task = id
-            result.delivered = delivered
+            result.delivered = accepts || waited
             completion(IPCResponse(result: result))
 
         case .note:

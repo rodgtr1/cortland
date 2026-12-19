@@ -61,6 +61,124 @@ final class QueueReviewTests: XCTestCase {
                        "the reviewer leaves this one to you")
     }
 
+    // MARK: - Weakened tests
+
+    func testAnAcceptIsHeldForYouWhileSomethingHoldsIt() {
+        let held = "Weakened tests: test file deleted: a.test.ts"
+        for v in [QueueVerdict.accept, .follow_ups] {
+            XCTAssertEqual(Queue.decideReview(v, mode: .accept, round: 1, maxRounds: 2, held: held), QueueReviewDecision(.forYou, held))
+            XCTAssertEqual(Queue.decideReview(v, mode: .accept, round: 1, maxRounds: 2, held: "").action, .accept)
+        }
+        // Yours or the worker's already: as without it.
+        XCTAssertEqual(Queue.decideReview(.send_back, mode: .accept, round: 1, maxRounds: 2, held: held).action, .sendBack)
+        XCTAssertEqual(Queue.decideReview(.needs_you, mode: .accept, round: 1, maxRounds: 2, held: held).why,
+                       "the reviewer leaves this one to you")
+    }
+
+    func testWhatHoldsAnAccept() {
+        var it = QueueItem(id: "q1")
+        XCTAssertEqual(Queue.weakenedHold(it, commit: "abc"),
+                       "Couldn't check it for weakened tests: the commit reviewed wasn't scanned")
+        Queue.recordWeakened(&it, QueueWeakenedScan(head: "abc"))
+        XCTAssertEqual(Queue.weakenedHold(it, commit: "abc"), "")
+        XCTAssertFalse(Queue.weakenedHold(it, commit: "def").isEmpty, "a commit made since")
+        XCTAssertFalse(Queue.weakenedHold(it, commit: "").isEmpty)
+        Queue.recordWeakened(&it, QueueWeakenedScan(head: "abc", found: (1...52).map { "t\($0)" }, note: "git\n failed"))
+        XCTAssertTrue(Queue.weakenedHold(it, commit: "abc").hasPrefix("Weakened tests: t1; t2; "))
+        XCTAssertTrue(Queue.weakenedHold(it, commit: "abc")
+            .hasSuffix("t50; and 2 more. Couldn't check all of it for weakened tests: git failed"))
+        XCTAssertEqual(Queue.toJSON(it)["weakened_text"], .string(Queue.weakenedText(it)))
+    }
+
+    func testTheReviewersBriefSaysWhatTheScanFound() {
+        var it = QueueItem(id: "q7k2m")
+        func part() -> String { Queue.reviewerPart(it, checks: "", evidence: "/e") }
+        XCTAssertFalse(part().contains("eakened tests"), "not scanned: nothing to say")
+        Queue.recordWeakened(&it, QueueWeakenedScan(head: "abc"))
+        XCTAssertTrue(part().contains("Cortland's scan found none."))
+        Queue.recordWeakened(&it, QueueWeakenedScan(head: "abc", found: ["test file deleted: a.test.ts"]))
+        XCTAssertTrue(part().contains("Weakened tests: test file deleted: a.test.ts. Look at this yourself"), part())
+        it.weakenedTests = "allow"
+        XCTAssertTrue(part().contains("The spec allows weakened tests (weakened_tests: allow)"), part())
+    }
+
+    @discardableResult
+    private func git(_ args: String...) throws -> String {
+        let r = try XCTUnwrap(RiskGitRunner.live(dir, ["-c", "user.name=T", "-c", "user.email=t@example.com"] + args))
+        XCTAssertTrue(r.succeeded, "\(args): \(r.stderr)")
+        return r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Commits `files` (nil deletes one) and returns the commit.
+    private func commit(_ files: [String: String?]) throws -> String {
+        for (path, text) in files {
+            let url = URL(fileURLWithPath: dir).appendingPathComponent(path)
+            if let text {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            } else {
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+        try git("add", "-A")
+        try git("commit", "-q", "-m", "x")
+        return try git("rev-parse", "HEAD")
+    }
+
+    private static let pyTest = "import pytest\n\n\ndef test_sorts():\n    assert sort([2, 1]) == [1, 2]\n"
+
+    func testScanFindsDeletedAndSkippedTestsInTheWholeDiff() throws {
+        try git("init", "-q", "-b", "main")
+        let base = try commit(["tests/test_a.py": Self.pyTest, "tests/test_b.py": Self.pyTest, "tests/t\u{e9}st_c.py": Self.pyTest,
+                               "sort.py": "x = 1\n"])
+        let skipped = Self.pyTest.replacingOccurrences(of: "def test", with: "@pytest.mark.skip\ndef test")
+        _ = try commit(["tests/test_a.py": nil])
+        // Not the last commit alone.
+        let head = try commit(["tests/test_b.py": skipped, "tests/t\u{e9}st_c.py": skipped, "sort.py": "x = 2\n"])
+        let scan = Queue.scanWeakened(dir, base: base, head: head)
+        XCTAssertEqual(scan.note, "")
+        XCTAssertEqual([scan.base, scan.head], [base, head])
+        XCTAssertEqual(scan.found.count, 3, "\(scan.found)")
+        XCTAssertTrue(scan.found.contains { $0.contains("deleted") && $0.contains("tests/test_a.py") }, "\(scan.found)")
+        XCTAssertTrue(scan.found.contains { $0.contains("skipped") && $0.contains("tests/test_b.py") }, "\(scan.found)")
+        XCTAssertTrue(scan.found.contains { $0.contains("skipped") && $0.contains("tests/t\u{e9}st_c.py") }, "\(scan.found)")
+    }
+
+    /// The branch's own .gitattributes can't hide a test as binary.
+    func testScanGoesByTheMainCheckoutsAttributes() throws {
+        try git("init", "-q", "-b", "main")
+        let base = try commit(["tests/test_a.py": Self.pyTest])
+        try git("checkout", "-q", "-b", "work")
+        let head = try commit([".gitattributes": "*.py binary\n",
+                               "tests/test_a.py": Self.pyTest.replacingOccurrences(of: "def test", with: "@pytest.mark.skip\ndef test")])
+        try git("checkout", "-q", "main")
+        let scan = Queue.scanWeakened(dir, base: base, head: head)
+        XCTAssertEqual(scan.note, "")
+        XCTAssertEqual(scan.found.count, 1, "\(scan.found)")
+    }
+
+    func testACleanChangeScansClean() throws {
+        try git("init", "-q", "-b", "main")
+        let base = try commit(["tests/test_a.py": Self.pyTest, "sort.py": "x = 1\n"])
+        let head = try commit(["tests/test_a.py": Self.pyTest + "\n\ndef test_more():\n    assert sort([]) == []\n", "sort.py": "x = 2\n"])
+        XCTAssertEqual(Queue.scanWeakened(dir, base: base, head: head), QueueWeakenedScan(base: base, head: head))
+        XCTAssertEqual(Queue.scanWeakened(dir, base: base, head: base).note, "", "nothing changed")
+    }
+
+    func testAScanThatCannotReadTheChangeSaysSo() throws {
+        try git("init", "-q", "-b", "main")
+        let base = try commit(["tests/test_a.py": Self.pyTest])
+        let head = try commit(["tests/test_a.py": Self.pyTest + "\u{0}"])
+        XCTAssertEqual(Queue.scanWeakened(dir, base: base, head: head).note, "git doesn't show what changed in tests/test_a.py")
+        XCTAssertEqual(Queue.scanWeakened(dir, base: base, head: "").note, "its branch has no commit to read")
+        XCTAssertEqual(Queue.scanWeakened(dir, base: "", head: head).note, "no base commit was pinned when its branch was made")
+        let gone = String(repeating: "1", count: 40)
+        XCTAssertTrue(Queue.scanWeakened(dir, base: gone, head: head).note.hasPrefix("its base commit 111111111111 can't be read ("))
+        XCTAssertTrue(Queue.scanWeakened(dir, base: base, head: gone).note.hasPrefix("its changes since \(base.prefix(12)) can't be read ("))
+        let none = Queue.scanWeakened(dir, base: base, head: head) { _, _ in nil }
+        XCTAssertEqual(none.note, "its base commit \(base.prefix(12)) can't be read (git failed)")
+    }
+
     func testReviewingAndReviewerStarted() {
         var it = QueueItem(id: "q1")
         it.state = .review

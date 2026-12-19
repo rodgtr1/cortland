@@ -209,7 +209,7 @@ struct CortlandCtl {
                     } else {
                         views = (res["integration"]?.arrayValue ?? []).compactMap(\.objectValue)
                     }
-                    // Whether cortlandd has gh: without it, Open PR and Push to PR can't run.
+                    // Whether cortlandd has gh: without it, Open PR and Update PR can't run.
                     var st: [String: Any] = ["action": "queue_status", "cwd": request["cwd"] ?? ""]
                     if let repo = request["repo"] { st["repo"] = repo }
                     let status = client.send(st)

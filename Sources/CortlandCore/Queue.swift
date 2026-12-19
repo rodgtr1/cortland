@@ -128,6 +128,15 @@ public struct QueueItem: Equatable, Sendable {
     /// (review: suggest | send_back | accept | off).
     public var reviewBy = ""
     public var review = ""
+    /// "allow", or empty: an agent's accept is held for you while the change
+    /// weakens tests.
+    public var weakenedTests = ""
+    /// Added by Cortland as a report goes to review: the commit it scanned for
+    /// weakened tests, what it found ("; " between them), and why it couldn't
+    /// scan all of it. Cleared when the review is over.
+    public var weakenedScanned = ""
+    public var weakenedFound = ""
+    public var weakenedNote = ""
     public var reviewer = ""
     public var reviewModel = ""
     public var reviewPending = ""
@@ -311,6 +320,7 @@ public enum Queue {
             it.followups = []
             it.reviewHead = ""
             it.reviewTree = ""
+            recordWeakened(&it, QueueWeakenedScan())
             it.reviewerConversation = ""
             it.reviewerWorkspace = ""
             it.reviewRestarted = false
@@ -434,7 +444,8 @@ public enum Queue {
         "title", "state", "worker", "after", "after_mode", "stack", "done_when", "timeout", "budget_usd", "order",
         "sandbox", "created", "task", "worker_id", "branch", "base", "worktree", "started", "reported", "checks",
         "reason", "auto_rounds", "fixes", "fix_of", "checked", "checks_detail", "finished", "worktree_note",
-        "sandbox_allow", "review_by", "review", "reviewer", "review_model", "review_pending", "review_started",
+        "sandbox_allow", "review_by", "review", "weakened_tests", "reviewer", "weakened_scanned", "weakened_found",
+        "weakened_note", "review_model", "review_pending", "review_started",
         "review_round", "verdict", "verdict_text", "followups", "review_head", "review_tree", "accepted_by",
         "accepted_commit", "pr_dismissed", "pr_dismissed_commit", "pr_url", "pr_branch", "pr_pushed",
         "published_commit", "published_at", "lead", "lead_conversation", "lead_workspace", "lead_asked", "lead_note",
@@ -449,7 +460,7 @@ public enum Queue {
     ]
     /// What a phase of a stack plan may set under its heading.
     private static let phaseKeys = ["worker", "done_when", "after_mode", "timeout", "budget_usd", "sandbox", "review_by",
-                                    "review", "paths"]
+                                    "review", "weakened_tests", "paths"]
 
     /// The item's plain text fields, by front matter key.
     private static func stringFields() -> [String: WritableKeyPath<QueueItem, String>] {
@@ -461,6 +472,8 @@ public enum Queue {
             "merge_target": \.mergeTarget, "pr_repair": \.prRepair, "checked": \.checked,
             "checks_detail": \.checksDetail, "finished": \.finished, "worktree_note": \.worktreeNote,
             "review_by": \.reviewBy, "reviewer": \.reviewer, "review_model": \.reviewModel,
+            "weakened_tests": \.weakenedTests, "weakened_scanned": \.weakenedScanned,
+            "weakened_found": \.weakenedFound, "weakened_note": \.weakenedNote,
             "review_pending": \.reviewPending, "review_started": \.reviewStarted, "verdict": \.verdict,
             "verdict_text": \.verdictText, "review_head": \.reviewHead, "review_tree": \.reviewTree,
             "accepted_by": \.acceptedBy, "pr_dismissed": \.prDismissed, "pr_dismissed_commit": \.prDismissedCommit,
@@ -663,7 +676,7 @@ public enum Queue {
     }
 
     /// Sets one field from its value; false with `error` for a bad state,
-    /// after_mode or review.
+    /// after_mode, review or weakened_tests.
     static func setItemField(_ it: inout QueueItem, _ key: String, _ value: String, error: inout String) -> Bool {
         let v = unquote(value)
         switch key {
@@ -700,6 +713,13 @@ public enum Queue {
                 return false
             }
             it.review = v.isEmpty ? "" : reviewModeName(v)!
+        case "weakened_tests":
+            let allow = trimmed(v).lowercased()
+            if !allow.isEmpty && allow != "allow" {
+                error = "weakened_tests is allow, or left out, not '\(v)'"
+                return false
+            }
+            it.weakenedTests = allow
         case "review_restarted": it.reviewRestarted = v == "true"
         default:
             if let kp = stringFields()[key] {
@@ -742,7 +762,8 @@ public enum Queue {
 
     /// An item file: front matter between "---" lines, then the spec
     /// verbatim. A file without front matter is all spec, and a draft. Fails
-    /// on a bad state, after_mode or review, or front matter that never closes.
+    /// on a bad state, after_mode, review or weakened_tests, or front matter
+    /// that never closes.
     public static func parseItem(_ text: String, id: String) -> Result<QueueItem, QueueError> {
         var it = QueueItem(id: id)
         switch splitFrontMatter(text) {
@@ -822,8 +843,8 @@ public enum Queue {
     /// titled by its heading, each after the one before. The first phase is
     /// after whatever the plan's own `after` names. The plan's other fields
     /// are every phase's defaults; a phase overrides worker, done_when,
-    /// after_mode, paths, timeout, budget_usd, sandbox, review_by or review
-    /// with "key: value" lines right under its heading.
+    /// after_mode, paths, timeout, budget_usd, sandbox, review_by, review or
+    /// weakened_tests with "key: value" lines right under its heading.
     public static func parseStackPlan(_ text: String, taken: (String) -> Bool,
                                       random: (Int) -> Int = { Int.random(in: 0..<$0) }) -> Result<QueueParsedStack, QueueError> {
         let plan: QueueItem
@@ -945,7 +966,7 @@ public enum Queue {
     /// An item an agent's pane adds: nothing in its front matter may widen
     /// what runs. Its sandbox stays on with no extra mounts, its worker and
     /// reviewer are [queue]'s, its review is suggest or send_back at most,
-    /// and the fields Cortland sets as it runs are cleared. Returns the front
+    /// weakened tests aren't allowed, and the fields Cortland sets as it runs are cleared. Returns the front
     /// matter keys it dropped or changed, for a note.
     public static func limitAgentItem(_ it: inout QueueItem) -> [String] {
         var dropped: [String] = []
@@ -959,6 +980,8 @@ public enum Queue {
             dropped.append("review")
             it.review = ""
         }
+        drop("weakened_tests", !it.weakenedTests.isEmpty)
+        it.weakenedTests = ""
         drop("sandbox", !it.sandbox)
         it.sandbox = true
         drop("sandbox_allow", !it.sandboxAllow.isEmpty)
@@ -968,6 +991,7 @@ public enum Queue {
             || !it.checks.isEmpty || !it.checksDetail.isEmpty || !it.checked.isEmpty || !it.finished.isEmpty
             || !it.worktreeNote.isEmpty || !it.reason.isEmpty || it.autoRounds != 0 || it.commitRounds != 0
             || !it.uncommitted.isEmpty || !it.commitNote.isEmpty || !it.reviewer.isEmpty || !it.reviewModel.isEmpty
+            || !it.weakenedScanned.isEmpty || !it.weakenedFound.isEmpty || !it.weakenedNote.isEmpty
             || !it.reviewPending.isEmpty || !it.reviewStarted.isEmpty || it.reviewRound != 0 || !it.verdict.isEmpty
             || !it.verdictText.isEmpty || !it.followups.isEmpty || !it.reviewHead.isEmpty || !it.reviewTree.isEmpty
             || !it.acceptedBy.isEmpty || !it.acceptedCommit.isEmpty || !it.leadAsked.isEmpty || !it.leadNote.isEmpty
@@ -1007,6 +1031,7 @@ public enum Queue {
         if !trimmed(it.reviewBy).isEmpty { out.append("review_by") }
         let review = trimmed(it.review).lowercased()
         if review == "accept" || review == "off" { out.append("review") }
+        if allowsWeakenedTests(it) { out.append("weakened_tests") }
         if !it.sandbox { out.append("sandbox") }
         if !it.sandboxAllow.isEmpty { out.append("sandbox_allow") }
         return out
@@ -1020,6 +1045,8 @@ public enum Queue {
             + ",\"review_by\":\(jsonString(trimmed(it.reviewBy)))"
             + ",\"sandbox\":\(it.sandbox ? "true" : "false")"
             + ",\"sandbox_allow\":[\(allow.map(jsonString).joined(separator: ","))]"
+            // Only when set, so what was approved before there was such a field still is.
+            + (allowsWeakenedTests(it) ? ",\"weakened_tests\":\"allow\"" : "")
             + ",\"worker\":\(jsonString(trimmed(it.worker)))}"
         return SHA256.hash(data: Data(json.utf8)).map { String(format: "%02x", $0) }.joined()
     }
@@ -1303,6 +1330,8 @@ public enum Queue {
         put("pr_repair", it.prRepair)
         put("review_by", it.reviewBy)
         put("review", it.review)
+        put("weakened_tests", it.weakenedTests)
+        put("weakened_text", weakenedText(it))
         put("reviewer", it.reviewer)
         put("review_model", it.reviewModel)
         put("review_pending", it.reviewPending)

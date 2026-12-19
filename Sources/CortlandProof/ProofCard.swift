@@ -79,6 +79,8 @@ public enum ProofCard {
         public var text = ""
         /// "good", "warn", "bad" or "neutral"
         public var tone = ""
+        /// What the card says quietly under the verdict; empty for nothing.
+        public var note = ""
     }
 
     private static func capitalized(_ s: String) -> String {
@@ -139,9 +141,9 @@ public enum ProofCard {
         if cover.known && cover.missing == 1 && cover.asked == 1 { clauses.append("the one thing asked for has no part") }
         else if cover.known && cover.missing == 1 { clauses.append("1 of \(cover.asked) things asked for has no part") }
         else if cover.known && cover.missing > 1 { clauses.append("\(cover.missing) of \(cover.asked) things asked for have no part") }
-        else if !cover.known { clauses.append("coverage unknown: the request has no single checklist") }
 
         var v = Verdict()
+        if !cover.known { v.note = "Coverage unknown: the request has no single checklist." }
         let lead: String
         let allVerified = proofSent && t.total > 0 && t.verified == t.total
         if checksFailed || s == "error" || t.failed > 0 {
@@ -233,6 +235,40 @@ public enum ProofCard {
             }
             return item
         }
+    }
+
+    /// The expected results the card lists for a part, and how many it folds
+    /// into one line: with the output right below, those that held only
+    /// repeat it. One that held but doesn't count is listed, with why.
+    public static func shownAssertions(_ item: Item) -> (shown: [Proof.Assertion], folded: Int) {
+        guard !item.output.isEmpty else { return (item.assertions, 0) }
+        let shown = item.assertions.filter { $0.state != "held" || !$0.counts }
+        return (shown, item.assertions.count - shown.count)
+    }
+
+    /// Files a browser shows or runs, for `siteHint`. Wider than
+    /// `Proof.interfaceGlobs` in scripts, narrower in templates.
+    public static let siteGlobs = [
+        "*.html", "*.htm", "*.css", "*.scss", "*.sass", "*.less", "*.js", "*.jsx", "*.ts", "*.tsx", "*.vue",
+        "*.svelte", "*.astro",
+    ]
+
+    public struct SiteHint: Equatable, Sendable {
+        public var title: String
+        public var text: String
+    }
+
+    /// Site files changed, no screenshots came, and `[proof]` doesn't say how
+    /// to start the site: what to set.
+    public static func siteHint(changed: [String], config: Proof.Config, _ p: Proof.Submission) -> SiteHint? {
+        guard config.serve.isEmpty || config.url.isEmpty, p.site.isEmpty,
+              !p.parts.contains(where: { !$0.ran.shots.isEmpty }),
+              changed.contains(where: { Proof.matchesAny(siteGlobs, $0) }) else { return nil }
+        var set: [String] = []
+        if config.serve.isEmpty { set.append("serve to the command that starts it (such as \"npm run dev\")") }
+        if config.url.isEmpty { set.append("url to the address it answers at (such as \"http://localhost:3000\")") }
+        return SiteHint(title: "No screenshots: Cortland doesn't know how to start this site",
+                        text: "In .cortland/verify.toml, under [proof], set " + set.joined(separator: " and ") + ".")
     }
 
     /// The request's checklist: each item's state ("verified": a verified

@@ -98,6 +98,8 @@ extension DaemonServer {
     private static let mailCooldownTypingMs = 500
     private static let maxTaskFrameBytes = 8 * 1024 * 1024
     private static let maxChildEventsPerLead = 100
+    /// In a kept event: its envelope, while that waits to be typed. Never sent.
+    private static let eventEnvelopeKey = "envelope"
     private static let maxMailOutboxPerPane = 64
     private static let maxMailOutboxBytesPerPane = 256 * 1024
 
@@ -783,6 +785,7 @@ extension DaemonServer {
             }
         } else {
             let m = queue.removeFirst()
+            dropTypedEvent(paneId, envelope: m.envelope)
             if m.heldReported { mailOutcome(paneId, m.tag, .delivering, why: "") }
             let bytes = Data(m.envelope.utf8)
             handleSessionInput(bytes, for: session)
@@ -979,10 +982,17 @@ extension DaemonServer {
         }
     }
 
-    func workerEvent(child: String, type: String, exitCode: Int? = nil, state: String? = nil) {
-        guard let lead = parentOf[child], !lead.isEmpty else { return }
+    /// Something a worker did, for its lead. What it says (`text`) reaches the
+    /// lead once: in the answer to an open wait_children, or typed into its
+    /// pane as `envelope` (nil when the lead has no pane to type into). Until
+    /// the envelope is typed the next wait can still take it; typed, its event
+    /// goes. True when an open wait took it.
+    @discardableResult
+    func workerEvent(child: String, type: String, exitCode: Int? = nil, state: String? = nil,
+                     text: String? = nil, envelope: String? = nil, tag: MailTag = MailTag()) -> Bool {
+        guard let lead = parentOf[child], !lead.isEmpty else { return false }
         // A queue worker's lead is the queue's runner, not a pane.
-        if queueWorkerEvent(child: child, type: type, state: state, exitCode: exitCode) { return }
+        if queueWorkerEvent(child: child, type: type, state: state, exitCode: exitCode) { return false }
         var ev: [String: JSONValue] = [
             "type": .string(type),
             "pane_id": .string(child),
@@ -991,6 +1001,7 @@ extension DaemonServer {
         ]
         if let exitCode { ev["exit_code"] = .number(Double(exitCode)) }
         if let state { ev["state"] = .string(state) }
+        if let text { ev["text"] = .string(AgentMail.clean(text)) }
         if let ref = taskOfWorker(paneId: child), let worker = tasks[ref.id]?.workers[ref.index] {
             ev["task"] = .string(ref.id)
             ev["worker"] = .string(worker.id)
@@ -1005,17 +1016,51 @@ extension DaemonServer {
             }
         }
         if liveWaiters.isEmpty {
+            if let envelope { ev[Self.eventEnvelopeKey] = .string(envelope) }
             var pending = childEvents[lead, default: []]
             pending.append(ev)
             if pending.count > Self.maxChildEventsPerLead {
                 pending.removeFirst(pending.count - Self.maxChildEventsPerLead)
             }
             childEvents[lead] = pending
-            return
+            if let envelope { deliverMail(to: lead, envelope: envelope, tag: tag) }
+            return false
         }
         for client in liveWaiters {
             replyControl(client, ipcOk(["matched": .bool(true), "events": .array([.object(ev)])]))
         }
+        return true
+    }
+
+    /// Whether a wait_children is open for `lead`, its client still there.
+    private func hasLiveWaiter(_ lead: String) -> Bool {
+        childWaiters.contains {
+            guard $0.leadPane == lead, let client = controlClients[$0.clientFd] else { return false }
+            return !client.closed && !isPeerHungUp(client.fd)
+        }
+    }
+
+    /// `envelope` was typed into `lead`'s pane: no wait repeats it.
+    private func dropTypedEvent(_ lead: String, envelope: String) {
+        guard let index = childEvents[lead]?.firstIndex(where: {
+            $0[Self.eventEnvelopeKey]?.stringValue == envelope
+        }) else { return }
+        childEvents[lead]?.remove(at: index)
+        if childEvents[lead]?.isEmpty == true { childEvents.removeValue(forKey: lead) }
+    }
+
+    /// The events kept for `lead`'s next wait. Their envelopes not typed yet
+    /// never will be.
+    private func takePendingEvents(_ lead: String) -> [[String: JSONValue]] {
+        guard var pending = childEvents.removeValue(forKey: lead) else { return [] }
+        for i in pending.indices {
+            guard let envelope = pending[i].removeValue(forKey: Self.eventEnvelopeKey)?.stringValue,
+                  let mail = mailOutbox[lead]?.firstIndex(where: { $0.envelope == envelope }) else { continue }
+            mailOutbox[lead]?.remove(at: mail)
+        }
+        // Clears the pane's "messages are waiting" notice when none is left.
+        if mailOutbox[lead] != nil { flushOutbox(lead) }
+        return pending
     }
 
     func onWorkerSessionExited(_ session: Session, exitCode: Int) {
@@ -1034,13 +1079,13 @@ extension DaemonServer {
         let codeOrNil: Int? = exitCode < 0 ? nil : exitCode
         let report = AgentMail.exitReport(exitCode: codeOrNil, screen: recent, readTarget: target)
 
+        var envelope: String?
         if let leadSess = findSession(paneId: lead), leadSess.exit == nil {
-            let envelope = AgentMail.wrap(
+            envelope = AgentMail.wrap(
                 from: senderLabel(paneId: paneId),
                 report,
                 attributes: [("task", workerRef?.id ?? ""), ("kind", "exit")]
             )
-            deliverMail(to: lead, envelope: envelope)
         }
         if let (taskId, index) = workerRef, var task = tasks[taskId] {
             if !task.workers[index].status.hasPrefix("accepted") {
@@ -1049,7 +1094,7 @@ extension DaemonServer {
             tasks[taskId] = task
             logToTask(taskId, from: task.workers[index].label, to: "lead", kind: "exit", text: report)
         }
-        workerEvent(child: paneId, type: "exit", exitCode: exitCode)
+        workerEvent(child: paneId, type: "exit", exitCode: exitCode, text: report, envelope: envelope)
     }
 
     func onWorkerSessionClosed(paneId: String) {
@@ -1326,31 +1371,29 @@ extension DaemonServer {
             let delivered = leadSess?.runsAgent == true
             let queued = (leadSess != nil && leadSess!.exit == nil && !delivered)
             let envelope = AgentMail.wrap(from: label, text, attributes: [("task", id), ("kind", kind)])
-            if (delivered || queued), !canQueueMail(to: leadId, envelope: envelope) {
+            if (delivered || queued), !hasLiveWaiter(leadId), !canQueueMail(to: leadId, envelope: envelope) {
                 replyControl(client, ipcFail("Target pane's mail queue is full"))
                 return
             }
             task.workers[index].status = asking ? "waiting on lead" : "reported"
             tasks[id] = task
-            if delivered || queued {
-                deliverMail(to: leadId, envelope: envelope)
-            }
             logToTask(id, from: label, to: "lead", kind: kind, text: text)
-            workerEvent(child: caller, type: kind)
+            let waited = workerEvent(child: caller, type: kind, text: text,
+                                     envelope: delivered || queued ? envelope : nil)
             if !asking {
                 checksWorkerReported(pane: caller)
                 lookAtWorkerFiles(caller, mayAsk: true)
             }
             var result: [String: JSONValue] = [
                 "task": .string(id),
-                "delivered": .bool(delivered),
+                "delivered": .bool(delivered || waited),
             ]
             if !task.queueRoot.isEmpty {
                 result["delivered"] = .bool(true)
                 result["note"] = .string(asking ? "Cortland's queue has your question; the answer arrives in your input"
                     : "Cortland's queue has your report: it runs the checks once your work is committed")
             }
-            if queued {
+            if queued && !waited {
                 result["queued"] = .bool(true)
                 result["note"] = .string("No agent is running in the lead's pane: the message is queued until one is")
             }
@@ -1565,11 +1608,18 @@ extension DaemonServer {
         }
         let queued = !target.runsAgent
         let envelope = AgentMail.wrap(from: label, text, attributes: [("task", taskId ?? "")])
-        if !canQueueMail(to: paneId, envelope: envelope) {
+        let toLead = !sender.isEmpty && parentOf[sender] == paneId
+        if !(toLead && hasLiveWaiter(paneId)), !canQueueMail(to: paneId, envelope: envelope) {
             replyControl(client, ipcFail("Target pane's mail queue is full"))
             return
         }
-        deliverMail(to: paneId, envelope: envelope, tag: workerMailTag(paneId, kind: "answer"))
+        let tag = workerMailTag(paneId, kind: "answer")
+        var waited = false
+        if toLead {
+            waited = workerEvent(child: sender, type: "message", text: text, envelope: envelope, tag: tag)
+        } else {
+            deliverMail(to: paneId, envelope: envelope, tag: tag)
+        }
         // Your answer from the queue drawer, with an agent's draft in its box:
         // logged as yours, drafted by it (only from you, not an agent's pane).
         let drafted = (req["queue_draft"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1601,11 +1651,10 @@ extension DaemonServer {
             logToTask(taskId, from: who, to: to, kind: "message", text: text)
             if setAside { logToTask(taskId, from: "Cortland", to: to, kind: "note", text: Proof.setAsideText) }
         }
-        if !sender.isEmpty, parentOf[sender] == paneId {
-            workerEvent(child: sender, type: "message")
-        }
         var result: [String: JSONValue] = ["from": .string(label)]
-        if queued {
+        if waited {
+            // In the lead's hands already.
+        } else if queued {
             result["queued"] = .bool(true)
             result["note"] = .string("No agent is running in that pane: the message is queued until one is")
         } else if mailOutbox[paneId] != nil && target.isBeingTypedIn(nowMs: now()) {
@@ -1640,7 +1689,8 @@ extension DaemonServer {
             replyControl(client, ipcFail("wait_children needs a pane: run it inside one, or name one"))
             return
         }
-        if let pending = childEvents.removeValue(forKey: lead), !pending.isEmpty {
+        let pending = takePendingEvents(lead)
+        if !pending.isEmpty {
             replyControl(client, ipcOk([
                 "matched": .bool(true),
                 "events": .array(pending.map { .object($0) }),

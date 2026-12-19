@@ -76,7 +76,8 @@ def send_ipc(obj):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(sock_path)
     s.sendall((json.dumps(obj) + "\n").encode("utf-8"))
-    s.shutdown(socket.SHUT_WR)
+    if obj.get("action") != "wait_children":  # as cortland-ctl: a half-closed wait reads as hung up
+        s.shutdown(socket.SHUT_WR)
     chunks = []
     while True:
         b = s.recv(65536)
@@ -486,7 +487,7 @@ while not stop_flag.is_set():
             return panes.first(where: { $0["pane_id"] as? String == w1Pane })?["agent_status"] as? String == "working"
         }
 
-        // 3. Worker 1 asks a question -> lead receives envelope and wait_children event
+        // 3. Worker 1 asks a question -> typed into the lead, so its next wait doesn't repeat it
         let askResp = try runFromStandin(cmdDir: w1Dir, request: [
             "action": "task_ask",
             "text": "Should I use option A?",
@@ -505,12 +506,10 @@ while not stop_flag.is_set():
 
         let wc1 = try runFromStandin(cmdDir: lead.cmdDir, request: [
             "action": "wait_children",
-            "timeout_ms": 3000,
+            "timeout_ms": 500,
         ])
         XCTAssertEqual(wc1["ok"] as? Bool, true)
-        let ev1 = try XCTUnwrap(((wc1["result"] as? [String: Any])?["events"] as? [[String: Any]])?.first)
-        XCTAssertEqual(ev1["type"] as? String, "question")
-        XCTAssertEqual(ev1["worker"] as? String, "\(taskId).1")
+        XCTAssertEqual((wc1["result"] as? [String: Any])?["matched"] as? Bool, false, "\(wc1)")
 
         // 4. Lead replies via pane_message (addressed by worker alias!)
         let sendResp = try runFromStandin(cmdDir: lead.cmdDir, request: [
@@ -531,9 +530,10 @@ while not stop_flag.is_set():
         let rep2 = try runFromStandin(cmdDir: w2Dir, request: ["action": "task_report", "text": "Reviewed LGTM"])
         XCTAssertEqual(rep2["ok"] as? Bool, true)
 
-        let wc2 = try runFromStandin(cmdDir: lead.cmdDir, request: ["action": "wait_children", "timeout_ms": 3000])
-        let ev2 = ((wc2["result"] as? [String: Any])?["events"] as? [[String: Any]]) ?? []
-        XCTAssertEqual(ev2.filter { $0["type"] as? String == "report" }.count, 2)
+        try waitUntil("lead receives both reports") {
+            let lines = self.logLines(at: lead.logURL)
+            return lines.contains { $0.contains("Implemented A") } && lines.contains { $0.contains("Reviewed LGTM") }
+        }
 
         // 6. Accept both workers, mark idle so task_done doesn't block on "still working"
         XCTAssertEqual(try sendControl(["action": "agent_status", "pane_id": w1Pane, "status": "done", "protocol_version": 2])["ok"] as? Bool, true)
@@ -581,6 +581,153 @@ while not stop_flag.is_set():
                 $0.contains("kind=\"exit\"") && $0.contains("exited 0.") && $0.contains("95 pass 0 fail")
             }
         }
+    }
+
+    // MARK: - Each worker notice reaches the lead once
+
+    private struct TaskPanes {
+        let taskId: String
+        let file: String
+        let lead: (paneId: String, cmdDir: URL, logURL: URL)
+        let workerDir: URL
+    }
+
+    /// A lead with one worker, both stand-ins.
+    private func startTaskWithWorker(leadRunsAgent: Bool = true) throws -> TaskPanes {
+        try startDaemon()
+        let repo = try makeTempGitRepo()
+        let lead = try spawnStandin(cwd: repo, name: "once-lead", noAgent: !leadRunsAgent)
+        let new = try runFromStandin(cmdDir: lead.cmdDir, request: ["action": "task_new", "text": "Once"])
+        let result = try XCTUnwrap(new["result"] as? [String: Any])
+        let taskId = try XCTUnwrap(result["task"] as? String)
+        let workerDir = root.appendingPathComponent("once-worker")
+        let spawned = try runFromStandin(cmdDir: lead.cmdDir, request: [
+            "action": "task_spawn", "task": taskId, "role": "impl", "text": "Do it", "brief": false,
+            "command": ["/usr/bin/python3", standinScriptPath!, "--dir", workerDir.path,
+                        "--log", root.appendingPathComponent("once-worker.txt").path],
+        ])
+        XCTAssertEqual(spawned["ok"] as? Bool, true, "\(spawned)")
+        try waitUntil("worker ready") { FileManager.default.fileExists(atPath: workerDir.appendingPathComponent("ready").path) }
+        return TaskPanes(taskId: taskId, file: try XCTUnwrap(result["file"] as? String),
+                         lead: (lead.paneId, lead.cmdDir, lead.logURL), workerDir: workerDir)
+    }
+
+    /// Opens a wait_children from inside the lead's pane; returns what reads its answer.
+    private func openWait(_ lead: URL, timeoutMs: Int = 10_000) throws -> () throws -> [String: Any] {
+        let tag = UUID().uuidString.prefix(8)
+        let reply = lead.appendingPathComponent("\(tag).rep")
+        try JSONSerialization.data(withJSONObject: ["action": "wait_children", "timeout_ms": timeoutMs])
+            .write(to: lead.appendingPathComponent("\(tag).req"), options: .atomic)
+        usleep(400_000)  // the stand-in polls every 20 ms: the wait is open by now
+        return {
+            try self.waitUntil("the wait answers", timeout: Double(timeoutMs) / 1000 + 5) {
+                FileManager.default.fileExists(atPath: reply.path)
+            }
+            let answer = try JSONSerialization.jsonObject(with: Data(contentsOf: reply)) as? [String: Any]
+            return try XCTUnwrap(answer?["result"] as? [String: Any], "\(answer ?? [:])")
+        }
+    }
+
+    private func events(_ result: [String: Any]) -> [[String: Any]] { result["events"] as? [[String: Any]] ?? [] }
+
+    private func timesTyped(_ text: String, _ panes: TaskPanes) -> Int {
+        logLines(at: panes.lead.logURL).filter { $0.contains(text) }.count
+    }
+
+    func testAWaitingLeadGetsTheWorkersWordsInTheEventAndNothingTyped() throws {
+        let panes = try startTaskWithWorker()
+        let long = "Report-words " + String(repeating: "detail ", count: 600) + "end"
+        for (type, request) in [
+            ("question", ["action": "task_ask", "text": "Question-words"]),
+            ("report", ["action": "task_report", "text": long]),
+            ("message", ["action": "pane_message", "pane_id": panes.lead.paneId, "text": "Message-words"]),
+        ] {
+            let answer = try openWait(panes.lead.cmdDir)
+            let sent = try runFromStandin(cmdDir: panes.workerDir, request: request)
+            XCTAssertEqual(sent["ok"] as? Bool, true, "\(sent)")
+            let got = events(try answer())
+            XCTAssertEqual(got.map { $0["type"] as? String }, [type])
+            XCTAssertEqual(got.first?["text"] as? String, request["text"])
+            XCTAssertEqual(got.first?["worker"] as? String, "\(panes.taskId).1")
+            XCTAssertNil(got.first?["envelope"])
+        }
+        let answer = try openWait(panes.lead.cmdDir)
+        try "3\nLast-words".write(to: panes.workerDir.appendingPathComponent("exit"), atomically: true, encoding: .utf8)
+        let exit = try XCTUnwrap(events(try answer()).first)
+        XCTAssertEqual(exit["type"] as? String, "exit")
+        XCTAssertEqual(exit["exit_code"] as? Int, 3)
+        let exitText = try XCTUnwrap(exit["text"] as? String)
+        XCTAssertTrue(exitText.contains("exited 3.") && exitText.contains("Last-words"), exitText)
+
+        usleep(1_200_000)  // past the mail cooldown
+        XCTAssertEqual(timesTyped("words", panes), 0, "\(logLines(at: panes.lead.logURL))")
+        try waitUntil("the task file has all of it") {
+            let file = try String(contentsOfFile: panes.file, encoding: .utf8)
+            return ["Question-words", "Report-words", "Message-words", "Last-words"].allSatisfy(file.contains)
+        }
+    }
+
+    func testALeadNotWaitingGetsEachTypedOnceAndNoWaitRepeatsThem() throws {
+        let panes = try startTaskWithWorker()
+        for request in [
+            ["action": "task_ask", "text": "Question-words"],
+            ["action": "task_report", "text": "First-report"],
+            ["action": "task_report", "text": "Second-report"],
+            ["action": "pane_message", "pane_id": panes.lead.paneId, "text": "Message-words"],
+        ] {
+            XCTAssertEqual(try runFromStandin(cmdDir: panes.workerDir, request: request)["ok"] as? Bool, true)
+        }
+        try "3\nLast-words".write(to: panes.workerDir.appendingPathComponent("exit"), atomically: true, encoding: .utf8)
+        let all = ["Question-words", "First-report", "Second-report", "Message-words", "Last-words"]
+        try waitUntil("all five are typed", timeout: 15) { all.allSatisfy { self.timesTyped($0, panes) > 0 } }
+        let result = try openWait(panes.lead.cmdDir, timeoutMs: 1000)()
+        XCTAssertEqual(result["matched"] as? Bool, false, "\(result)")
+        for text in all { XCTAssertEqual(timesTyped(text, panes), 1, text) }
+    }
+
+    func testAWaitThatTimedOutOrHungUpFallsBackToTypingOnce() throws {
+        let panes = try startTaskWithWorker()
+        XCTAssertEqual(try openWait(panes.lead.cmdDir, timeoutMs: 200)()["matched"] as? Bool, false)
+        XCTAssertEqual(try runFromStandin(cmdDir: panes.workerDir, request: ["action": "task_report", "text": "After-timeout"])["ok"] as? Bool, true)
+
+        // A wait whose client goes just before the worker's next report.
+        let fd = try DaemonSocket.connect(controlSocketPath)
+        writeAll(Data(#"{"action":"wait_children","pane_id":"\#(panes.lead.paneId)","timeout_ms":60000}"#.utf8) + Data("\n".utf8), to: fd)
+        try waitUntil("the first is typed") { self.timesTyped("After-timeout", panes) == 1 }
+        usleep(300_000)
+        Darwin.close(fd)
+        XCTAssertEqual(try runFromStandin(cmdDir: panes.workerDir, request: ["action": "task_report", "text": "After-hangup"])["ok"] as? Bool, true)
+        try waitUntil("the second is typed") { self.timesTyped("After-hangup", panes) == 1 }
+
+        XCTAssertEqual(try openWait(panes.lead.cmdDir, timeoutMs: 1000)()["matched"] as? Bool, false)
+        XCTAssertEqual(timesTyped("After-timeout", panes), 1)
+        XCTAssertEqual(timesTyped("After-hangup", panes), 1)
+    }
+
+    func testBackToBackReportsToAWaitingLeadEachArriveOnce() throws {
+        let panes = try startTaskWithWorker()
+        let answer = try openWait(panes.lead.cmdDir)
+        for text in ["First-report", "Second-report"] {
+            XCTAssertEqual(try runFromStandin(cmdDir: panes.workerDir, request: ["action": "task_report", "text": text])["ok"] as? Bool, true)
+        }
+        XCTAssertEqual(events(try answer()).map { $0["text"] as? String }, ["First-report"])
+        try waitUntil("the second is typed") { self.timesTyped("Second-report", panes) == 1 }
+        XCTAssertEqual(try openWait(panes.lead.cmdDir, timeoutMs: 1000)()["matched"] as? Bool, false)
+        XCTAssertEqual(timesTyped("First-report", panes), 0)
+        XCTAssertEqual(timesTyped("Second-report", panes), 1)
+    }
+
+    /// Mail for a pane with no agent waits to be typed. A wait there takes it
+    /// instead, and then it's never typed.
+    func testAWaitTakesWhatHasNotBeenTypedYet() throws {
+        let panes = try startTaskWithWorker(leadRunsAgent: false)
+        XCTAssertEqual(try runFromStandin(cmdDir: panes.workerDir, request: ["action": "task_report", "text": "Held-report"])["ok"] as? Bool, true)
+        let got = events(try openWait(panes.lead.cmdDir)())
+        XCTAssertEqual(got.map { $0["text"] as? String }, ["Held-report"])
+        XCTAssertNil(got.first?["envelope"])
+        XCTAssertEqual(try sendControl(["action": "agent_status", "pane_id": panes.lead.paneId, "status": "busy", "protocol_version": 2])["ok"] as? Bool, true)
+        usleep(1_000_000)
+        XCTAssertEqual(timesTyped("Held-report", panes), 0)
     }
 
     // MARK: - 2. Real window side + quit/reopen mid-task
@@ -698,10 +845,9 @@ while not stop_flag.is_set():
         XCTAssertEqual(rIndices.count, 1)
         XCTAssertLessThan(qIndices[0], rIndices[0])
 
-        // Wait children returns both events exactly once, none lost or repeated
-        let wc = try runFromStandin(cmdDir: lead.cmdDir, request: ["action": "wait_children", "timeout_ms": 2000])
-        let events = ((wc["result"] as? [String: Any])?["events"] as? [[String: Any]]) ?? []
-        XCTAssertEqual(events.map { $0["type"] as? String }, ["question", "report"])
+        // Both were typed into the lead, so a wait repeats neither.
+        let wc = try runFromStandin(cmdDir: lead.cmdDir, request: ["action": "wait_children", "timeout_ms": 500])
+        XCTAssertEqual((wc["result"] as? [String: Any])?["matched"] as? Bool, false, "\(wc)")
 
         // Also verify real window-side close_pane StateEvent closes the worker pane via PaneSplitController
         let doneResp = try runFromStandin(cmdDir: lead.cmdDir, request: ["action": "task_done", "task": taskId, "force": true])

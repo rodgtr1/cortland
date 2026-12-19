@@ -79,6 +79,22 @@ public struct QueueTreeSnap: Equatable, Sendable {
     }
 }
 
+/// The tests a change weakens, from `base` to the commit `head`, by
+/// RiskScan's rules. `note`: why not all of it was scanned.
+public struct QueueWeakenedScan: Equatable, Sendable {
+    public var base: String
+    public var head: String
+    public var found: [String]
+    public var note: String
+
+    public init(base: String = "", head: String = "", found: [String] = [], note: String = "") {
+        self.base = base
+        self.head = head
+        self.found = found
+        self.note = note
+    }
+}
+
 extension Queue {
     /// Rounds a run's report may come back for uncommitted changes.
     public static let maxCommitRounds = 2
@@ -338,13 +354,15 @@ extension Queue {
     public static func verdictLabel(_ name: String) -> String { QueueVerdict(name: name)?.label ?? "" }
 
     /// `round` is the review that gave the verdict; a send back goes by
-    /// itself only while round <= maxRounds. needs_you is always yours.
-    public static func decideReview(_ v: QueueVerdict, mode: QueueReviewMode, round: Int, maxRounds: Int) -> QueueReviewDecision {
+    /// itself only while round <= maxRounds. needs_you is always yours, and
+    /// so is an accept with something in `held` (weakenedHold).
+    public static func decideReview(_ v: QueueVerdict, mode: QueueReviewMode, round: Int, maxRounds: Int,
+                                    held: String = "") -> QueueReviewDecision {
         switch v {
         case .needs_you:
             return QueueReviewDecision(.forYou, "the reviewer leaves this one to you")
         case .accept, .follow_ups:
-            if mode == .accept { return QueueReviewDecision(.accept) }
+            if mode == .accept { return held.isEmpty ? QueueReviewDecision(.accept) : QueueReviewDecision(.forYou, held) }
             return QueueReviewDecision(.forYou, "the reviewer would accept it; accepting is yours")
         case .send_back:
             if mode == .suggest || mode == .off {
@@ -354,6 +372,126 @@ extension Queue {
             return QueueReviewDecision(.forYou, maxRounds == 1 ? "sent back once already; the next round is yours"
                 : "sent back \(maxRounds) times already; the next round is yours")
         }
+    }
+
+    // MARK: - Weakened tests
+
+    /// The tests `head` weakens since `base`: the change read with git, and
+    /// RiskScan's weakened-test rules over all of it. Blocks on git: call it
+    /// off cortlandd's loop.
+    public static func scanWeakened(_ root: String, base: String, head: String,
+                                    git: RiskGit = RiskGitRunner.live) -> QueueWeakenedScan {
+        var s = QueueWeakenedScan(base: base, head: head)
+        func failed(_ why: String) -> QueueWeakenedScan {
+            s.note = why
+            return s
+        }
+        if head.isEmpty { return failed("its branch has no commit to read") }
+        if base.isEmpty { return failed("no base commit was pinned when its branch was made") }
+        func why(_ r: ProcessResult?) -> String {
+            let line = r?.stderr.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            return line.isEmpty ? "git failed" : line
+        }
+        let from = git(root, ["rev-parse", "--verify", "--end-of-options", base + "^{commit}"])
+        guard let from, from.succeeded else {
+            return failed("its base commit \(base.prefix(12)) can't be read (\(why(from)))")
+        }
+        // In the main checkout, whose .gitattributes the worker's branch can't
+        // change: its own could call a test file binary and hide what changed.
+        let args = ["diff-tree", "-r", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv"]
+        let commits = [trimmed(from.stdout), head]
+        let names = git(root, args + ["--name-status", "-z"] + commits)
+        guard let names, names.succeeded else {
+            return failed("its changes since \(base.prefix(12)) can't be read (\(why(names)))")
+        }
+        let patch = git(root, ["-c", "core.quotePath=false"] + args + ["-p", "-U3", "--src-prefix=a/", "--dst-prefix=b/"] + commits)
+        guard let patch, patch.succeeded else {
+            return failed("its changes since \(base.prefix(12)) can't be read (\(why(patch)))")
+        }
+        let diffs = patchesByHeader(patch.stdout)
+        let fields = names.stdout.split(separator: "\0").map(String.init)
+        var changes: [RiskChange] = []
+        for i in stride(from: 0, to: fields.count - 1, by: 2) {
+            let path = fields[i + 1]
+            changes.append(RiskChange(path: path, status: fields[i] == "D" ? .deleted : fields[i] == "A" ? .added : .modified,
+                                      diff: diffs["diff --git a/\(path) b/\(path)"] ?? ""))
+        }
+        var notes: [String] = []
+        // Code git shows no lines of (a NUL byte makes it "binary") can't be read.
+        if let c = changes.first(where: { c in
+            c.status != .deleted && RiskScan.isCodeFile(c.path)
+                && (c.diff.isEmpty || (c.diff.contains("\nBinary files ") && !c.diff.contains("\n@@ ")))
+        }) { notes.append("git doesn't show what changed in \(c.path)") }
+        let scan = RiskScan.scan(changes)
+        if !scan.complete { notes.append("the change is too big to scan all of it") }
+        s.note = notes.joined(separator: "; ")
+        s.found = scan.findings.filter { $0.category == .weakenedTest }
+            .map { weakenedLabel($0.message, path: $0.path, line: $0.line) }
+        return s
+    }
+
+    /// A patch's files, by their "diff --git" line. By bytes: a Character can
+    /// hold a file's "\r\n", which isn't a "\n".
+    private static func patchesByHeader(_ patch: String) -> [String: String] {
+        var out: [String: String] = [:]
+        var header = ""
+        var section: [UInt8] = []
+        func close() {
+            if !header.isEmpty { out[header, default: ""] += String(decoding: section, as: UTF8.self) }
+            section = []
+        }
+        let mark = Array("diff --git ".utf8)
+        for line in patch.utf8.split(separator: 0x0A, omittingEmptySubsequences: false) {
+            if line.starts(with: mark) {
+                close()
+                header = String(decoding: line, as: UTF8.self)
+            }
+            section += line
+            section.append(0x0A)
+        }
+        close()
+        return out
+    }
+
+    /// One found, for a list: "test skipped in a.test.ts:3 (web/a.test.ts:3)".
+    /// The message names the file alone; its folder too, when it's in one.
+    static func weakenedLabel(_ message: String, path: String, line: Int) -> String {
+        let at = line > 0 ? "\(path):\(line)" : path
+        return simplified(message.hasSuffix(at) ? message : "\(message) (\(at))")
+    }
+
+    /// Keeps a scan on the item.
+    public static func recordWeakened(_ it: inout QueueItem, _ scan: QueueWeakenedScan) {
+        let most = 50
+        var shown = Array(scan.found.prefix(most))
+        if scan.found.count > most { shown.append("and \(scan.found.count - most) more") }
+        it.weakenedScanned = scan.head
+        it.weakenedFound = shown.joined(separator: "; ")
+        it.weakenedNote = simplified(scan.note)
+    }
+
+    /// What the scan found, or why it couldn't look, as the panel, the brief
+    /// and the person's notice say it; empty: nothing to say.
+    public static func weakenedText(_ it: QueueItem) -> String {
+        var parts: [String] = []
+        if !it.weakenedFound.isEmpty { parts.append("Weakened tests: \(it.weakenedFound)") }
+        if !it.weakenedNote.isEmpty { parts.append("Couldn't check all of it for weakened tests: \(it.weakenedNote)") }
+        return parts.joined(separator: ". ")
+    }
+
+    public static func allowsWeakenedTests(_ it: QueueItem) -> Bool { trimmed(it.weakenedTests).lowercased() == "allow" }
+
+    /// Why an agent's accept of `commit` is the person's instead: weakened
+    /// tests, or no finished scan of that commit. Empty: nothing holds it.
+    /// Doesn't look at weakened_tests: allow, which counts only as the person
+    /// approved it.
+    public static func weakenedHold(_ it: QueueItem, commit: String) -> String {
+        let text = weakenedText(it)
+        if !text.isEmpty { return text }
+        if commit.isEmpty || it.weakenedScanned != commit {
+            return "Couldn't check it for weakened tests: the commit reviewed wasn't scanned"
+        }
+        return ""
     }
 
     /// Its reviewer is at work: reviewing, and spawned, so a verdict can come.
@@ -425,6 +563,16 @@ extension Queue {
             part += "Evidence: the worker's screenshots, recordings and other evidence are in \(evidence) (you can "
                 + "read it, not change it). For a change to the interface, look at them: they're how you see it.\n"
         }
+        let weakened = weakenedText(it)
+        if !weakened.isEmpty {
+            part += weakened + ". " + (allowsWeakenedTests(it)
+                ? "The spec allows weakened tests (weakened_tests: allow): check that these are what it asks for.\n"
+                : "Look at this yourself, and say in your text whether the spec calls for it. Cortland doesn't accept the "
+                    + "item on your accept or follow_ups while this stands: it goes to the person with your sign-off. Give "
+                    + "send_back when the worker should put it right.\n")
+        } else if !it.weakenedScanned.isEmpty {
+            part += "Weakened tests (deleted, skipped, fewer assertions): Cortland's scan found none.\n"
+        }
         part += fixOrigin(it)
         let id = it.id
         part += "Don't change anything: no edits, commits, checkouts, merges or pushes. You may run read-only "
@@ -444,8 +592,11 @@ extension Queue {
             + "cortland-ctl queue add --fix-of \(id) --test <each failing test> \"<what's left, where, how to tell it's fixed>\", then give "
             + "follow_ups with a sign-off that names them. It's compared with the queue and the default branch first: "
             + "if it isn't added because it may be known, compare the failing tests and causes, not titles, then do as "
-            + "it says. Write each in plain English: what goes wrong, and when. No labels or code phrases. "
-            + "When all that's left is known already, give accept, naming what has it.\n"
+            + "it says: --distinct \"<why, naming each item>\" for another problem, --uncertain \"<what you saw>\" when "
+            + "you can't tell, and the rest alone when part is known. Related fixes small enough to review in one sitting "
+            + "are one fix item. Write each in plain English: what goes wrong, and when. No labels or code phrases. "
+            + "When all that's left is known already, give accept, naming what has it: follow_ups needs an item you added. "
+            + "Never leave a finding out: each is added or in your sign-off.\n"
             + "- send_back: it doesn't do what the spec asks yet. The text is your feedback to the worker: what's "
             + "wrong, where, and what done looks like.\n"
             + "- needs_you: only for what isn't yours to decide or judge: a change of scope, a product choice, "

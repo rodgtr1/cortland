@@ -2,6 +2,7 @@ import CortlandCore
 import CortlandDaemonProtocol
 import Foundation
 import XCTest
+@testable import Cortland
 
 /// Publishing's decisions (mac-parity.md section 7, phase 6), as the Linux
 /// tests have them (tests/queue_tests.cpp): what proves accepted work landed
@@ -266,11 +267,19 @@ final class QueuePublishTests: XCTestCase {
         XCTAssertTrue(spec.contains("src/a.swift"), spec)
         XCTAssertTrue(spec.contains("main"), spec)
         let repair = Queue.repairPrSpec(title: "Parser", prUrl: "https://github.com/o/r/pull/7", branch: "queue/qa",
-                                        commit: sha("c"), failed: [.object(["name": .string("build"), "summary": .string("failed"),
+                                        commit: sha("c"), target: "release", failed: [.object(["name": .string("build"), "summary": .string("failed"),
                                                                             "log": .string("error: boom")])])
         XCTAssertTrue(repair.contains("build"), repair)
         XCTAssertTrue(repair.contains("error: boom"), repair)
         XCTAssertTrue(repair.contains("https://github.com/o/r/pull/7"), repair)
+        // Whether the PR's target already fixed it comes before any diagnosis.
+        let first = repair.range(of: "1. First see whether `origin/release` already fixed it")
+        let diagnose = repair.range(of: "2. Find the cause")
+        XCTAssertNotNil(first, repair)
+        XCTAssertNotNil(diagnose, repair)
+        if let first, let diagnose {
+            XCTAssertTrue(repair[first.lowerBound..<diagnose.lowerBound].contains("stop here"), repair)
+        }
         let long = (1...500).map { "line \($0)" }.joined(separator: "\n")
         let excerpt = Queue.failedLogExcerpt(long)
         XCTAssertTrue(excerpt.contains("line 500"))
@@ -295,10 +304,10 @@ final class QueuePublishTests: XCTestCase {
         let pr: JSONValue = .object(["url": .string("https://github.com/o/r/pull/7"), "number": .number(7),
                                      "branch": .string("queue/qa-x"), "state": .string("OPEN"), "base": .string("main")])
 
-        // An open PR without the late fix: Push to PR, pinned to what it showed.
+        // An open PR without the late fix: Update PR, pinned to what it showed.
         var n = QueueNext.nextStep(view("outstanding", "push_to_pr", ["pr": pr]))
         XCTAssertEqual(n["action"]?.stringValue, "push_to_pr")
-        XCTAssertEqual(n["label"]?.stringValue, "Push to PR")
+        XCTAssertEqual(n["label"]?.stringValue, "Update PR")
         XCTAssertEqual(n["enabled"]?.boolValue, true)
         XCTAssertEqual(n["headline"]?.stringValue, "PR #7 is missing 1 accepted item")
         XCTAssertEqual(n["expect_commit"]?.stringValue, "fffffff1")
@@ -346,6 +355,30 @@ final class QueuePublishTests: XCTestCase {
         XCTAssertEqual(n["action"]?.stringValue, "view_pr")
         XCTAssertEqual(n["view_url"]?.stringValue, "https://github.com/o/r/pull/7")
         XCTAssertEqual(n["tone"]?.stringValue, "done")
+        // CI under way on the accepted commit: active work, not muted text.
+        var ciPr = pr.objectValue ?? [:]
+        ciPr["head"] = .string("fffffff1")
+        ciPr["ci"] = .object(["state": .string("pending")])
+        n = QueueNext.nextStep(view("published", "none", ["pr": .object(ciPr), "outstanding": .array([])]))
+        XCTAssertEqual(n["headline"]?.stringValue, "CI running")
+        XCTAssertEqual(n["tone"]?.stringValue, "run")
+        XCTAssertEqual(n["action"]?.stringValue, "view_pr")
+        // CI failed: Repair PR, with a note only when the target moved since.
+        ciPr["base"] = .string("release")
+        ciPr["ci"] = .object(["state": .string("fail"), "checks": .array([
+            .object(["name": .string("build"), "state": .string("fail")])])])
+        ciPr["merge_state"] = .string("BLOCKED")
+        n = QueueNext.nextStep(view("published", "none", ["pr": .object(ciPr), "outstanding": .array([])]))
+        XCTAssertEqual(n["action"]?.stringValue, "repair_pr")
+        XCTAssertNil(n["note"])
+        ciPr["merge_state"] = .string("BEHIND")
+        let behind = view("published", "none", ["pr": .object(ciPr), "outstanding": .array([])])
+        n = QueueNext.nextStep(behind)
+        XCTAssertEqual(n["action"]?.stringValue, "repair_pr")
+        XCTAssertEqual(n["enabled"]?.boolValue, true)
+        let note = "release has moved since this run and may have fixed it already: try updating PR #7's branch from release first"
+        XCTAssertEqual(n["note"]?.stringValue, note)
+        XCTAssertTrue(QueueNext.integrationText(behind).contains(note))
         n = QueueNext.nextStep(view("merged", "none", ["pr": pr, "outstanding": .array([])]))
         XCTAssertEqual(n["headline"]?.stringValue, "Merged")
 
@@ -360,10 +393,23 @@ final class QueuePublishTests: XCTestCase {
         XCTAssertTrue(text.contains("  Origin:    queue/qa-x is at aaaaaaa\n"), text)
         XCTAssertTrue(text.contains("  Remains:   qf · Cover it (fix): not on the PR\n"), text)
         XCTAssertTrue(text.contains("  Why:       the reason\n"), text)
-        XCTAssertTrue(text.contains("  Next:      Push to PR, from its card in the Queue panel"), text)
+        XCTAssertTrue(text.contains("  Next:      Update PR, from its card in the Queue panel"), text)
         XCTAssertTrue(text.contains("  Evidence:  fresh, checked 4 s ago\n"), text)
         XCTAssertTrue(QueueNext.integrationText(view("unknown", "refresh", ["pr": pr]))
             .contains("  Next:      Refresh: cortland-ctl queue integration sabcd --refresh\n"))
+    }
+
+    /// Clicking a Ready for PR or held card opens its latest phase (held
+    /// cards keep theirs under "held"), or a loose item itself.
+    @MainActor
+    func testReadyAndHeldCardsOpenTheirLatestPhase() {
+        let vc = QueuePanelViewController(model: QueuePanelModel(send: { _, _ in }, observeEvents: false))
+        let phases: JSONValue = .object(["phases": .array([.object(["id": .string("q1")]), .object(["id": .string("q2")])])])
+        for (role, key) in [("stack_ready", "ready"), ("stack_held", "held")] {
+            XCTAssertEqual(vc.needsCardTargetId(["id": .string("s1"), "role": .string(role), key: phases]), "q2", role)
+            XCTAssertEqual(vc.needsCardTargetId(["id": .string("q5"), "role": .string(role), "loose": .bool(true)]), "q5", role)
+        }
+        XCTAssertEqual(vc.needsCardTargetId(["id": .string("q7"), "role": .string("review")]), "q7")
     }
 
     // MARK: - Landed work

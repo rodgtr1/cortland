@@ -51,7 +51,12 @@ final class ProofCenter {
     private(set) var kept: [Kept] = []
     /// What each pane's row showed at the last reload.
     private var rows: [UUID: (agent: String, row: ProofInbox.Row, worker: String)] = [:]
-    private var cards: [UUID: ProofCardPanel] = [:]
+    private(set) var cards: [UUID: ProofCardPanel] = [:]
+    /// "Send it back" notes typed on a card that closed before they were
+    /// sent, by pane.
+    private(set) var drafts: [UUID: String] = [:]
+    /// The files each pane's proof is about, for the card's setup hint.
+    private var changed: [UUID: [String]] = [:]
     /// Panes on no task asked for proof, and the turn (its start) they were asked in.
     private var askedTurn: [UUID: Date] = [:]
     /// `[proof]` settings by checkout, read again when the file changes.
@@ -85,9 +90,12 @@ final class ProofCenter {
         let paneProof = worker == nil ? environment.paneProofs()[paneID] : nil
         if worker == nil && paneProof == nil { return nil }
         if let worker, worker.changed == nil || TaskBoard.atWork(worker) { return nil }
-        return ProofInbox.row(task: task, worker: worker, paneProof: paneProof, paneDone: paneDone,
-                              turnFiles: turnFiles, root: root, risky: risky, checksText: checksText,
-                              config: config(root))
+        let row = ProofInbox.row(task: task, worker: worker, paneProof: paneProof, paneDone: paneDone,
+                                 turnFiles: turnFiles, root: root, risky: risky, checksText: checksText,
+                                 config: config(root))
+        // A new turn's files aren't what the last proof was about.
+        if row != nil { changed[paneID] = worker?.changed ?? turnFiles }
+        return row
     }
 
     /// The Agents panel reloaded: `now` is each pane's row (nil: none), and
@@ -113,11 +121,13 @@ final class ProofCenter {
             }
         }
         askedTurn = askedTurn.filter { live.contains($0.key) }
+        changed = changed.filter { live.contains($0.key) || isKept($0.key) || cards[$0.key] != nil }
     }
 
     func dismissKept(_ paneID: UUID) {
         kept.removeAll { $0.paneID == paneID }
         cards[paneID]?.close()
+        drafts[paneID] = nil
         NotificationCenter.default.post(name: .paneProofsChanged, object: nil)
     }
 
@@ -155,6 +165,27 @@ final class ProofCenter {
             return card.close()
         }
         card.show(over: window)
+    }
+
+    /// The person went to a tab or pane: the cards would cover it.
+    func closeAllCards() {
+        for card in Array(cards.values) { card.close() }
+    }
+
+    func isCardWindow(_ window: NSWindow?) -> Bool {
+        window != nil && cards.values.contains { $0.panel === window }
+    }
+
+    func changedFiles(_ paneID: UUID) -> [String] { changed[paneID] ?? [] }
+
+    func keepDraft(_ paneID: UUID, _ note: String) {
+        drafts[paneID] = note.isEmpty ? nil : note
+    }
+
+    /// `note` reached the agent: forgotten, unless it was edited since.
+    func noteSent(_ paneID: UUID, _ note: String) {
+        if drafts[paneID]?.trimmingCharacters(in: .whitespacesAndNewlines) == note { drafts[paneID] = nil }
+        cards[paneID]?.noteSent(note)
     }
 
     var isKept: (UUID) -> Bool { { [weak self] pane in self?.kept.contains(where: { $0.paneID == pane }) ?? false } }

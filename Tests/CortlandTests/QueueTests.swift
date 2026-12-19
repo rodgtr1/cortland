@@ -654,6 +654,46 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(mild.review, "suggest")
     }
 
+    func testWeakenedTestsIsAllowOrNothingAndOnlyYoursToSet() throws {
+        let text = "---\ntitle: x\nstate: ready\nweakened_tests: allow\ncustom: kept\n---\nspec\n"
+        var it = try XCTUnwrap(parse(text, "qbbbb"))
+        XCTAssertTrue(Queue.allowsWeakenedTests(it))
+        XCTAssertEqual(Queue.renderItem(it), text)
+        XCTAssertEqual(Queue.toJSON(it)["weakened_tests"], .string("allow"))
+        XCTAssertEqual(parseError("---\nweakened_tests: yes\n---\n"), "weakened_tests is allow, or left out, not 'yes'")
+        XCTAssertEqual(Queue.privilegedFields(it), ["weakened_tests"])
+        // A stack's phase can ask for it, for itself alone.
+        let p = try plan("---\ntitle: p\nstack: true\n---\n## One\nweakened_tests: allow\nspec 1\n## Two\nspec 2\n")
+        XCTAssertEqual(p.items.map(\.weakenedTests), ["allow", ""])
+        XCTAssertEqual(p.items[0].body, "spec 1\n")
+
+        // An agent's item doesn't keep it, nor a scan it wrote itself.
+        it.weakenedScanned = "abc"
+        it.weakenedFound = "nothing"
+        it.weakenedNote = "x"
+        XCTAssertEqual(Queue.limitAgentItem(&it), ["weakened_tests", "Cortland's run fields"])
+        XCTAssertTrue(it.weakenedTests.isEmpty && it.weakenedScanned.isEmpty && it.weakenedFound.isEmpty && it.weakenedNote.isEmpty)
+        XCTAssertFalse(Queue.renderItem(it).contains("weakened"))
+
+        // Approved as it was: adding it later isn't covered by the approval.
+        let store = QueueTrustStore(path: tmp.appendingPathComponent("config/queue-trust.json").path)
+        it.sandbox = false
+        guard case .success = store.trust(root: "/repo", item: it) else { return XCTFail() }
+        XCTAssertTrue(Queue.privilegedTrusted(store, root: "/repo", item: it).ok)
+        it.weakenedTests = "allow"
+        XCTAssertFalse(Queue.privilegedTrusted(store, root: "/repo", item: it).ok)
+    }
+
+    func testAScanGoesWhenItsReviewIsOver() {
+        for event in [QueueEvent.sendBack, .retry] {
+            var it = QueueItem(id: "qbbbb")
+            it.state = .review
+            Queue.recordWeakened(&it, QueueWeakenedScan(head: "abc", found: ["test file deleted: a"], note: "why"))
+            XCTAssertTrue(Queue.apply(&it, event), "\(event)")
+            XCTAssertTrue(it.weakenedScanned.isEmpty && it.weakenedFound.isEmpty && it.weakenedNote.isEmpty, "\(event)")
+        }
+    }
+
     func testPrivilegedFieldsAndTheirHash() {
         var plain = QueueItem(id: "q7k2m")
         XCTAssertTrue(Queue.privilegedFields(plain).isEmpty)
@@ -704,6 +744,10 @@ final class QueueTests: XCTestCase {
         wide.sandboxAllow = ["/srv/b", "/srv/a"]
         // ... {"review":"accept","review_by":"codex","sandbox":false,"sandbox_allow":["/srv/a","/srv/b"],"worker":"sh -c \"evil\""}
         XCTAssertEqual(Queue.privilegedHash(wide), "020bd177ce463d08d8adefdfc1c6e62a156a7e1707bad9d84ab3bcf6e1d4194f")
+        // weakened_tests is among them only when set, so earlier approvals still hold.
+        unsandboxed.weakenedTests = "allow"
+        // ... {"review":"","review_by":"","sandbox":false,"sandbox_allow":[],"weakened_tests":"allow","worker":""}
+        XCTAssertEqual(Queue.privilegedHash(unsandboxed), "f8875352310e38feab39539931cd9e098b4732ea982659b5c2018f9905146990")
     }
 
     func testTheTrustStoreApprovesThatItemAsItWas() throws {

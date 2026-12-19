@@ -758,7 +758,12 @@ class MainWindowController: NSWindowController {
 
     private func setupKeyboardShortcuts() {
         keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self = self, event.window === self.window else { return event }
+            guard let self = self else { return event }
+            // An open proof card has the keys: the shortcuts that go to a tab
+            // still work from it.
+            let fromCard = ProofCenter.shared.isCardWindow(event.window)
+                && self.keyboardCommandRouter.command(for: event, tabCount: self.tabs.count)?.goesToTab == true
+            guard event.window === self.window || fromCard else { return event }
             return self.handleKeyDown(event) ? nil : event
         }
 
@@ -1085,7 +1090,7 @@ class MainWindowController: NSWindowController {
     /// the tab cap refused the tab.
     @discardableResult
     func createNewTab(workingDirectory: String? = nil, command: [String]? = nil) -> Bool {
-        tabController.createNewTab(workingDirectory: workingDirectory, command: command)
+        tabController.createNewTab(workingDirectory: workingDirectory, command: command, byUser: true)
     }
 
     private func updateTabBar() {
@@ -1140,11 +1145,21 @@ class MainWindowController: NSWindowController {
     }
 
     private func switchToTab(index: Int) {
-        tabController.switchToTab(index: index)
+        tabController.switchToTab(index: index, byUser: true)
     }
 
     private func closeTab(index: Int) {
         tabController.closeTab(index: index)
+    }
+}
+
+extension KeyboardCommand {
+    /// It shows another tab, or opens one.
+    var goesToTab: Bool {
+        switch self {
+        case .cycleTabs, .selectTab, .newTab, .focusAgentAttention: return true
+        default: return false
+        }
     }
 }
 
@@ -1418,7 +1433,7 @@ extension MainWindowController: SidebarContainerDelegate {
         openEditorPane(for: url, line: line, searchTerm: searchTerm)
     }
 
-    private func openEditorPane(for url: URL, line: Int? = nil, searchTerm: String? = nil) {
+    private func openEditorPane(for url: URL, line: Int? = nil, searchTerm: String? = nil, byUser: Bool = true) {
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
 
@@ -1442,7 +1457,7 @@ extension MainWindowController: SidebarContainerDelegate {
         )
         // The agent view takes no splits: the file opens in a tab of its own.
         if currentTab.isAgentView {
-            openSinglePaneTab(pane: editorPane)
+            openSinglePaneTab(pane: editorPane, byUser: byUser)
             return
         }
         currentTab.addPane(editorPane)
@@ -1781,13 +1796,13 @@ extension MainWindowController: SidebarContainerDelegate {
         return true
     }
 
-    private func openSinglePaneTab(pane: PaneModel, activate: Bool = true) {
+    private func openSinglePaneTab(pane: PaneModel, activate: Bool = true, byUser: Bool = true) {
         let tab = TabModel()
         tab.panes = [pane]
         tab.activePaneIndex = 0
         tab.updateTitleFromActivePane()
 
-        guard tabController.installTab(tab, activate: activate), activate else { return }
+        guard tabController.installTab(tab, activate: activate, byUser: byUser), activate else { return }
         syncSidebarToActiveTab()
     }
 
@@ -2192,8 +2207,7 @@ extension MainWindowController {
     /// finished ones, then working ones. Repeated presses walk all tabs in that
     /// bucket. Ordering lives in `TabModel.nextAttentionIndex`.
     private func jumpToNextAttentionTab() {
-        guard let next = TabModel.nextAttentionIndex(in: tabs, activeIndex: activeTabIndex),
-              next != activeTabIndex else { return }
+        guard let next = TabModel.nextAttentionIndex(in: tabs, activeIndex: activeTabIndex) else { return }
         switchToTab(index: next)
     }
 
@@ -2429,7 +2443,7 @@ extension MainWindowController: AutomationHost {
     }
 
     func automationCreateNewTab(workingDirectory: String?) -> Bool {
-        createNewTab(workingDirectory: workingDirectory)
+        tabController.createNewTab(workingDirectory: workingDirectory)
     }
 
     func automationClosePane(_ pane: PaneModel) {
@@ -2497,7 +2511,7 @@ extension MainWindowController: AutomationHost {
     }
 
     func automationOpenFile(_ url: URL) {
-        openFileInEditor(url)
+        openEditorPane(for: url, byUser: false)
     }
 
     func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {

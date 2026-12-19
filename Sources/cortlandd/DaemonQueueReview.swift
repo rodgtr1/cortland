@@ -154,28 +154,60 @@ extension DaemonServer {
         }
         run.reviewStarting.insert(id)
         let task = it.task
+        let base = it.baseCommit
         let reported = run.reports[id] ?? 0
         queueSnapTree(root, worktree: it.worktree, branch: it.branch) { [weak self] snap in
-            guard let self else { return }
-            let run = self.queueRunner(root)
-            run.reviewStarting.remove(id)
-            guard case .success(let fresh) = Queue.loadItem(qdir, id) else { return }
-            if fresh.task != task {
-                if fresh.state == .review, !fresh.reviewPending.isEmpty, !Queue.reviewerStarted(fresh) {
-                    self.queueStartReview(root, id)
+            self?.inBackground({ Queue.scanWeakened(root, base: base, head: snap.head) }) { [weak self] weakened in
+                guard let self else { return }
+                let run = self.queueRunner(root)
+                run.reviewStarting.remove(id)
+                guard case .success(var fresh) = Queue.loadItem(qdir, id) else { return }
+                if fresh.task != task {
+                    if fresh.state == .review, !fresh.reviewPending.isEmpty, !Queue.reviewerStarted(fresh) {
+                        self.queueStartReview(root, id)
+                    }
+                    return
                 }
-                return
+                // Kept whoever decides: you see it too, with no reviewer.
+                self.queueRecordWeakened(root, &fresh, reported: reported, weakened)
+                // You decided, or it's no longer in review: no review.
+                guard fresh.state == .review, !fresh.reviewPending.isEmpty else { return }
+                // Reported again meanwhile: this snapshot is the round before's.
+                if (run.reports[id] ?? 0) != reported { return self.queueStartReview(root, id) }
+                let state: JSONValue = .object(["head": .string(snap.head), "tree": .string(snap.tree),
+                                                "files": .object(snap.files.mapValues { .string($0) })])
+                let e = JSONEncoder()
+                e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                if let data = try? e.encode(state) { _ = Queue.writeData(Queue.reviewStatePath(qdir, id), data) }
+                self.queueSpawnReviewer(root, id, head: snap.head, tree: snap.tree)
             }
-            // You decided, or it's no longer in review: no review.
-            guard fresh.state == .review, !fresh.reviewPending.isEmpty else { return }
-            // Reported again meanwhile: this snapshot is the round before's.
-            if (run.reports[id] ?? 0) != reported { return self.queueStartReview(root, id) }
-            let state: JSONValue = .object(["head": .string(snap.head), "tree": .string(snap.tree),
-                                            "files": .object(snap.files.mapValues { .string($0) })])
-            let e = JSONEncoder()
-            e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            if let data = try? e.encode(state) { _ = Queue.writeData(Queue.reviewStatePath(qdir, id), data) }
-            self.queueSpawnReviewer(root, id, head: snap.head, tree: snap.tree)
+        }
+    }
+
+    /// Keeps a scan on the item, if it's of this report and base: another's
+    /// says nothing about it.
+    private func queueRecordWeakened(_ root: String, _ item: inout QueueItem, reported: Int, _ scan: QueueWeakenedScan) {
+        guard item.state == .review, item.baseCommit == scan.base,
+              (queueRunner(root).reports[item.id] ?? 0) == reported else { return }
+        Queue.recordWeakened(&item, scan)
+        _ = Queue.saveItem(Queue.queueDir(root), item)
+        queueChanged(root)
+    }
+
+    /// Scans an item that went to review with no agent to review it, for you
+    /// to see. One being reviewed is scanned as its review starts.
+    func queueScanWeakened(_ root: String, _ id: String) {
+        let qdir = Queue.queueDir(root)
+        guard case .success(let it) = Queue.loadItem(qdir, id), it.state == .review, !Queue.reviewing(it) else { return }
+        let reported = queueRunner(root).reports[id] ?? 0
+        inBackground({
+            let ref = it.branch.isEmpty ? nil
+                : RiskGitRunner.live(root, ["rev-parse", "--verify", "--quiet", "refs/heads/" + it.branch])
+            let head = (ref?.stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return Queue.scanWeakened(root, base: it.baseCommit, head: head)
+        }) { [weak self] scan in
+            guard let self, case .success(var fresh) = Queue.loadItem(qdir, id), fresh.task == it.task else { return }
+            self.queueRecordWeakened(root, &fresh, reported: reported, scan)
         }
     }
 
@@ -371,6 +403,19 @@ extension DaemonServer {
         let qdir = Queue.queueDir(root)
         let mode = Queue.reviewModeOf(item, configured: queueSettings.review)
         let round = max(1, item.reviewRound)
+        var (verdict, text, forYou) = (verdict, text, forYou)
+        // An agent doesn't accept weakened tests, unless the spec allows them
+        // as the person approved it.
+        if forYou.isEmpty, !(Queue.allowsWeakenedTests(item) && Queue.privilegedTrusted(queueTrustStore, root: root, item: item).ok) {
+            let held = Queue.weakenedHold(item, commit: head.isEmpty ? item.reviewHead : head)
+            if !held.isEmpty, Queue.decideReview(verdict, mode: mode, round: round, maxRounds: queueSettings.maxReviewRounds,
+                                                 held: held) == QueueReviewDecision(.forYou, held) {
+                text = (item.weakenedFound.isEmpty ? "It couldn't be checked for weakened tests" : "It weakens tests")
+                    + ", so its verdict (\(verdict.label)) isn't acted on.\n\n\(text)\n\n\(held)"
+                verdict = .needs_you
+                forYou = held
+            }
+        }
         let items = Queue.loadItems(qdir)
         item.verdict = verdict.rawValue
         item.verdictText = Queue.shortReason(text, max: 2000)
