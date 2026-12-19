@@ -1722,9 +1722,10 @@ extension Proof {
 
     /// What good proof is, for every text that asks an agent for it.
     public static let guidance =
-        "Prove the outcome, not that you did the work. If people use it in a browser, use screenshot steps with an "
-        + "expect. If you changed a value, show the new value and where it came from. Every claim in the summary needs "
-        + "a part. Searching the source, git status, or --stat alone doesn't show it works."
+        "Prove the outcome, not that you did the work: run what you changed and show what it does now. If people use "
+        + "it in a browser, use screenshot steps with an expect. If you changed a value, config or copy, show the new "
+        + "value and where it came from. Every claim in the summary needs a part that supports it. Searching the "
+        + "source (grep), git status or git diff --stat alone doesn't prove that anything works."
 
     /// The mail that asks a worker once for proof.
     /// Two lines: a program that reads its terminal by the line gets at most
