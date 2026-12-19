@@ -194,6 +194,7 @@ extension AutomationCoordinator {
             type: type, paneID: child.uuidString.lowercased(), name: senderLabel(child),
             at: WorkerDesk.timestamp(), exitCode: exitCode, state: state, text: text.map(AgentMail.clean)
         )
+        if text != nil { event.from = event.name }
         if let (taskID, index) = desk.task(ofWorker: child) {
             event.task = taskID
             event.worker = desk.tasks[taskID]?.workers[index].id
