@@ -487,7 +487,9 @@ final class WorkerDeskTests: XCTestCase {
 
         let first = openWait()
         XCTAssertTrue(report("all done"))
-        XCTAssertEqual(first.response?.result?.events?.map(\.text), ["all done"])
+        let told = try XCTUnwrap(first.response?.result?.events?.first)
+        XCTAssertEqual(told.text, "all done")
+        XCTAssertEqual(told.from, coordinator.senderLabel(workerPane.id))
 
         let second = openWait()
         coordinator.terminalProcessDidExit(Notification(name: .init("exit"), object: workerTerminal, userInfo: ["exitCode": 3]))
