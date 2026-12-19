@@ -436,6 +436,7 @@ for line in sys.stdin:
         try waitUntil("\(id) runs again") { self.item(repo, id).state == .running }
         try waitUntil("the worker got the lead's answer") { self.workerTyped(workerPane).contains("Use blue.") }
         XCTAssertTrue(workerTyped(workerPane).contains("from=\"lead\""))
+        try waitUntil("the lead's reply is saved") { !self.leadReplies(leadPane).isEmpty }
         XCTAssertEqual(leadReplies(leadPane).first?["ok"] as? Bool, true, "\(leadReplies(leadPane))")
         let answer = try XCTUnwrap(answers(repo, id).first { $0["kind"] as? String == "answer" })
         XCTAssertEqual(answer["by"] as? String, "lead")
@@ -510,6 +511,7 @@ for line in sys.stdin:
         let it = item(repo, id)
         XCTAssertEqual(it.state, .blocked)
         XCTAssertEqual(it.leadAsked, "")
+        try waitUntil("the lead's reply is saved") { !self.leadReplies(leadPane).isEmpty }
         XCTAssertEqual(leadReplies(leadPane).first?["result"].flatMap { ($0 as? [String: Any])?["escalated"] as? Bool }, true)
         var shown = try show(repo, id)
         XCTAssertEqual(shown["question"] as? String, "Which colour should the button be?")
