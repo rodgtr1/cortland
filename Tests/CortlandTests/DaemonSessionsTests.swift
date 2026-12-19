@@ -357,7 +357,7 @@ extension DaemonReattachTests {
                     SessionPaneState(type: "terminal", cwd: nil, url: nil, session: SavedSession(id: "a"))],
             activePaneIndex: 1, customTitle: "Pair"
         )])
-        waitUntil("they reopen") { window.panes.count == 4 }
+        waitUntil("they reopen") { window.panes.dropFirst().compactMap(self.sessionID).count == 3 }
         pause(0.5)
         XCTAssertEqual(window.tabs.tabs.count, 3)
         let pair = try XCTUnwrap(window.tabs.tabs.first { $0.panes.count == 2 })
