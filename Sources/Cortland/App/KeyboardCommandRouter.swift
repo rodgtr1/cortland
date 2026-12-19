@@ -52,6 +52,7 @@ extension KeyboardCommand {
         case .showPanel(.changes): return "⇧⌘G"
         case .showPanel(.search): return "⇧⌘F"
         case .showPanel(.agents): return "⇧⌘A"
+        case .showPanel(.queue): return "⌃⇧Q"
         case .toggleSidebar: return "⌘B"
         case .toggleHiddenFiles: return "⇧⌘."
         case .zoomIn: return "⌘="
@@ -111,6 +112,12 @@ struct KeyboardCommandRouter {
         // panel's show/hide toggle.
         if keyCode == 0 && modifiers == [.control, .shift] {
             return .focusAgentInbox
+        }
+
+        // ⌃⇧Q toggles the Queue panel, as on Linux (Ctrl+Shift+Q). The window
+        // controller lets it through to the pane while [queue] is off.
+        if keyCode == 12 && modifiers == [.control, .shift] {
+            return .showPanel(.queue)
         }
 
         // ⇧⌥F formats the document, as in VS Code. The window controller only

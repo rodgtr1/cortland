@@ -58,6 +58,7 @@ class KeyboardShortcutsPanel: NSPanel {
         (.showPanel(.changes), "Show changes panel", "Sidebar"),
         (.showPanel(.search), "Show search-in-files panel", "Sidebar"),
         (.showPanel(.agents), "Show agents panel", "Sidebar"),
+        (.showPanel(.queue), "Toggle queue panel", "Sidebar"),
         (.toggleHiddenFiles, "Toggle hidden files in the file tree", "Sidebar"),
 
         // Agents

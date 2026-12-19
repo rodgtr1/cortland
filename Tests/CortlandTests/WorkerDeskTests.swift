@@ -453,6 +453,99 @@ final class WorkerDeskTests: XCTestCase {
         XCTAssertEqual(coordinator.desk.childEvents[lead.id]?.map(\.type), ["message"])
     }
 
+    /// A running program that takes messages, in `pane`.
+    private func runCat(in pane: PaneModel) throws -> TerminalViewController {
+        pane.createTerminalViewController(config: Config(), command: ["/bin/cat"])
+        let terminal = try XCTUnwrap(pane.terminalViewController)
+        let started = expectation(description: "cat runs")
+        func poll() {
+            if terminal.isProcessRunning { return started.fulfill() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { poll() }
+        }
+        poll()
+        wait(for: [started], timeout: 5)
+        return terminal
+    }
+
+    private func openWait(timeoutMS: Int = 60_000, onHangUp: ((@escaping @Sendable () -> Void) -> Void)? = nil) -> ResponseBox {
+        let box = ResponseBox()
+        coordinator.ipcServer(IPCServer.shared, didReceiveCommand: .waitChildren(paneID: .id(lead.id), timeoutMS: timeoutMS),
+                              onClientDisconnect: { onHangUp?($0) }) { box.response = $0 }
+        return box
+    }
+
+    private func report(_ text: String) -> Bool {
+        coordinator.workerEvent(workerPane.id, type: "report", text: text, envelope: "<cortland>\(text)</cortland>")
+    }
+
+    func testAWaitTakesTheWorkersWordsAndNothingIsTyped() throws {
+        tab.addPane(PaneModel())
+        seedTask()
+        let leadTerminal = try runCat(in: lead)
+        let workerTerminal = try runCat(in: workerPane)
+        defer { leadTerminal.terminateProcess(); workerTerminal.terminateProcess() }
+
+        let first = openWait()
+        XCTAssertTrue(report("all done"))
+        XCTAssertEqual(first.response?.result?.events?.map(\.text), ["all done"])
+
+        let second = openWait()
+        coordinator.terminalProcessDidExit(Notification(name: .init("exit"), object: workerTerminal, userInfo: ["exitCode": 3]))
+        let exit = try XCTUnwrap(second.response?.result?.events?.first)
+        XCTAssertEqual(exit.type, "exit")
+        XCTAssertTrue(exit.text?.hasPrefix("exited 3.") == true, exit.text ?? "")
+
+        XCTAssertNil(coordinator.desk.outbox[lead.id])
+        XCTAssertFalse(coordinator.desk.flushing.contains(lead.id), "nothing was typed")
+        XCTAssertEqual(coordinator.desk.tasks["tk3f9"]?.log.map(\.kind), ["exit"])
+    }
+
+    func testWithNoWaitEachIsTypedOnceOrTakenByTheNextWait() throws {
+        tab.addPane(PaneModel())
+        seedTask()
+        let terminal = try runCat(in: lead)
+        defer { terminal.terminateProcess() }
+
+        XCTAssertFalse(report("first"))
+        XCTAssertTrue(coordinator.desk.flushing.contains(lead.id), "typed at once")
+        XCTAssertEqual(coordinator.desk.childEvents[lead.id] ?? [], [], "so no wait repeats it")
+
+        // The second waits out the cooldown; a wait opened meanwhile takes it.
+        XCTAssertFalse(report("second"))
+        XCTAssertEqual(openWait().response?.result?.events?.map(\.text), ["second"])
+        XCTAssertNil(coordinator.desk.outbox[lead.id], "and it isn't typed")
+        XCTAssertEqual(openWait(timeoutMS: 60_000).response?.result?.events, nil, "the next wait has nothing to return")
+    }
+
+    func testAWaitThatEndedFallsBackToTypingOnce() throws {
+        tab.addPane(PaneModel())
+        seedTask()
+        let terminal = try runCat(in: lead)
+        defer { terminal.terminateProcess() }
+
+        let timedOut = openWait(timeoutMS: 20)
+        var hangUp: (@Sendable () -> Void)?
+        let hungUp = openWait(onHangUp: { hangUp = $0 })
+        try XCTUnwrap(hangUp)()
+        let ended = expectation(description: "both waits end")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { ended.fulfill() }
+        wait(for: [ended], timeout: 2)
+        XCTAssertEqual(timedOut.response?.result?.matched, false)
+
+        XCTAssertFalse(report("late"))
+        XCTAssertNil(hungUp.response)
+        XCTAssertTrue(coordinator.desk.flushing.contains(lead.id), "typed")
+        XCTAssertEqual(coordinator.desk.childEvents[lead.id] ?? [], [])
+    }
+
+    func testAnEventIsSentWithItsTextButNotItsEnvelope() throws {
+        var event = IPCWorkerEvent(type: "report", paneID: "p", name: "n", at: "t")
+        event.text = "words"
+        event.envelope = "<cortland>words</cortland>"
+        let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: String]
+        XCTAssertEqual(sent, ["type": "report", "pane_id": "p", "name": "n", "at": "t", "text": "words"])
+    }
+
     func testClosingAWorkerWakesItsLeadsWait() throws {
         seedTask()
         let box = ResponseBox()

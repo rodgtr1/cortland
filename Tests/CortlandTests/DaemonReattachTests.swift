@@ -73,7 +73,15 @@ final class DaemonReattachTests: XCTestCase {
         }
     }
 
-    func launch(laidOut: Bool = true, config: Config = Config()) -> Window {
+    /// These tests reopen saved panes, so restore_session is on unless a test
+    /// passes its own config (the shipped default is off).
+    static var restoringConfig: Config {
+        var config = Config()
+        config.behavior.restoreSession = true
+        return config
+    }
+
+    func launch(laidOut: Bool = true, config: Config = DaemonReattachTests.restoringConfig) -> Window {
         let window = Window(file: sessionFile, config: config)
         windows.append(window)
         if laidOut { window.layOut() }
@@ -417,6 +425,7 @@ final class DaemonReattachTests: XCTestCase {
         func add(_ message: DaemonMessage) { lock.withLock { all.append(message) } }
         func end() { lock.withLock { ended = true } }
         var hasEnded: Bool { lock.withLock { ended } }
+        var received: [DaemonMessage] { lock.withLock { all } }
         var attached: Bool { lock.withLock { all.contains { if case .attach = $0 { return true } else { return false } } } }
         var killed: Bool { lock.withLock { all.contains { if case .kill = $0 { return true } else { return $0 == .killAll } } } }
     }
@@ -509,7 +518,7 @@ final class DaemonReattachTests: XCTestCase {
             waitForText("[Lost the connection to cortlandd]", in: pane)
             waitUntil("the pane ends") { (try? self.terminal(pane).isProcessRunning) == false }
             waitUntil("the connection closes") { frames.hasEnded }
-            XCTAssertFalse(frames.killed)
+            XCTAssertFalse(frames.killed, "garbled: \(garbled), received: \(frames.received)")
             XCTAssertFalse(try terminal(pane).isReplaying)
             XCTAssertEqual(try terminal(pane).savedSession?.id, "s")
         }

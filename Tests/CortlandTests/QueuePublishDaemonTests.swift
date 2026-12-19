@@ -1,0 +1,769 @@
+import CortlandCore
+import CortlandDaemonProtocol
+import Darwin
+import Foundation
+import XCTest
+
+/// Publishing through the real cortlandd and cortland-ctl (mac-parity.md
+/// section 7, phase 6), with origin a bare repository on disk and a fake gh
+/// on cortlandd's PATH (no network): Open PR and Update PR from a Ready for
+/// PR card (never a merge), an open fix holding it, the conflict check before
+/// a push with Fix conflicts, queue check-merge, following the PR until it
+/// merges (a squash merge releasing an after_mode: merged item), Repair PR
+/// when CI fails, and queue integration and queue audit.
+final class QueuePublishDaemonTests: XCTestCase {
+    private var root: URL!
+    private var socketPath: String!
+    private var controlSocketPath: String!
+    private var configPath: String!
+    private var ghDir: URL!
+    private var origin: URL!
+    private var processes: [Process] = []
+
+    private static var binaryDirectory: URL {
+        Bundle(for: QueuePublishDaemonTests.self).bundleURL.deletingLastPathComponent()
+    }
+
+    override func setUpWithError() throws {
+        root = URL(fileURLWithPath: "/tmp/cortland-qpub-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        socketPath = root.appendingPathComponent("run/d.sock").path
+        controlSocketPath = root.appendingPathComponent("run/c.sock").path
+        configPath = root.appendingPathComponent("config/config.toml").path
+        try FileManager.default.createDirectory(atPath: (configPath as NSString).deletingLastPathComponent,
+                                                withIntermediateDirectories: true)
+        ghDir = root.appendingPathComponent("gh")
+        try FileManager.default.createDirectory(at: ghDir.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        origin = root.appendingPathComponent("origin.git")
+        let script = Self.fakeGh.replacingOccurrences(of: "@STATE@", with: ghDir.path)
+            .replacingOccurrences(of: "@ORIGIN@", with: origin.path)
+        let gh = ghDir.appendingPathComponent("bin/gh")
+        try script.write(to: gh, atomically: true, encoding: .utf8)
+        chmod(gh.path, 0o755)
+        try "[]".write(to: ghDir.appendingPathComponent("prs.json"), atomically: true, encoding: .utf8)
+    }
+
+    override func tearDown() {
+        if let fd = try? DaemonSocket.connect(socketPath) {
+            let client = DaemonTestClient(fd: fd)
+            if (try? client.hello()) != nil {
+                try? client.send(.killAll)
+                _ = try? client.next()
+            }
+            client.close()
+        }
+        for p in processes where p.isRunning {
+            p.terminate()
+            p.waitUntilExit()
+        }
+        processes = []
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    /// GitHub as far as the queue asks it: `pr view` and `pr create` from
+    /// prs.json (a PR's head commit is origin's, unless `frozen`), `run view`
+    /// prints joblog. Every call is logged; anything else fails.
+    private static let fakeGh = #"""
+#!/usr/bin/python3
+import json, os, subprocess, sys
+D = "@STATE@"
+ORIGIN = "@ORIGIN@"
+args = sys.argv[1:]
+with open(os.path.join(D, "log"), "a") as f:
+    f.write(json.dumps(args) + "\n")
+path = os.path.join(D, "prs.json")
+with open(path) as f:
+    prs = json.load(f)
+def save():
+    with open(path + ".tmp", "w") as f:
+        json.dump(prs, f)
+    os.replace(path + ".tmp", path)
+def head_of(b):
+    out = subprocess.run(["/usr/bin/git", "ls-remote", "--heads", ORIGIN, "refs/heads/" + b],
+                         capture_output=True, text=True).stdout
+    return out.split("\t")[0] if out else ""
+def find(ref):
+    for p in prs:
+        if p["url"] == ref or str(p["number"]) == ref or (p["headRefName"] == ref and p["state"] == "OPEN"):
+            return p
+    return None
+if args[:2] == ["pr", "view"]:
+    p = find(args[2])
+    if p is None:
+        sys.stderr.write('no pull requests found for branch "%s"\n' % args[2])
+        sys.exit(1)
+    o = dict(p)
+    if not o.get("frozen"):
+        o["headRefOid"] = head_of(o["headRefName"])
+    print(json.dumps(o))
+    sys.exit(0)
+if args[:2] == ["pr", "create"]:
+    a = lambda k: args[args.index(k) + 1]
+    n = len(prs) + 1
+    url = "https://github.com/o/r/pull/%d" % n
+    prs.append({"url": url, "number": n, "state": "OPEN", "headRefName": a("--head"), "baseRefName": a("--base"),
+                "isCrossRepository": False, "mergeCommit": None, "statusCheckRollup": [],
+                "title": a("--title"), "body": a("--body")})
+    save()
+    print(url)
+    sys.exit(0)
+if args[:2] == ["run", "view"]:
+    with open(os.path.join(D, "joblog")) as f:
+        sys.stdout.write(f.read())
+    sys.exit(0)
+sys.stderr.write("fake gh: not supported: %s\n" % args)
+sys.exit(1)
+"""#
+
+    // MARK: - Helpers
+
+    private func startDaemon(prPace: String = "1") throws {
+        try "[approval]\nmode = \"ask\"\n[verify]\ncommands = [\"true\"]\n".write(toFile: configPath, atomically: true, encoding: .utf8)
+        let p = Process()
+        p.executableURL = Self.binaryDirectory.appendingPathComponent("cortlandd")
+        p.arguments = ["--socket", socketPath, "--control-socket", controlSocketPath, "--config", configPath,
+                       "--idle-timeout", "60000"]
+        p.environment = ["HOME": root.path, "PATH": ghDir.appendingPathComponent("bin").path + ":/usr/bin:/bin",
+                         "CORTLANDD_PR_PACE": prPace]
+        p.currentDirectoryURL = root
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        processes.append(p)
+        try waitUntil("cortlandd listens") {
+            DaemonSocket.isControlSocketAlive(self.socketPath) && DaemonSocket.isControlSocketAlive(self.controlSocketPath)
+        }
+    }
+
+    private func waitUntil(_ what: String, timeout: TimeInterval = 20, _ condition: () throws -> Bool) throws {
+        let deadline = Date() + timeout
+        while Date() < deadline {
+            if try condition() { return }
+            usleep(50_000)
+        }
+        throw DaemonTestError("timed out waiting until \(what)")
+    }
+
+    /// The repository, its origin (bare, on disk) with main pushed.
+    private func makeRepo() throws -> URL {
+        let repo = root.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        try git(root, ["init", "-q", "--bare", "-b", "main", origin.path])
+        for args in [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"],
+                     ["remote", "add", "origin", origin.path]] {
+            try git(repo, args)
+        }
+        try "hello\n".write(to: repo.appendingPathComponent("README.txt"), atomically: true, encoding: .utf8)
+        try git(repo, ["add", "README.txt"])
+        try git(repo, ["commit", "-q", "-m", "init"])
+        try git(repo, ["push", "-q", "origin", "main"])
+        try git(repo, ["fetch", "-q", "origin"])
+        return repo
+    }
+
+    @discardableResult
+    private func git(_ dir: URL, _ args: [String]) throws -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = ["-C", dir.path] + args
+        p.environment = ["HOME": root.path, "GIT_CONFIG_NOSYSTEM": "1", "PATH": "/usr/bin:/bin"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0, "git \(args)")
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// git fetch origin, again while cortlandd's own fetch holds the ref's lock.
+    private func fetch(_ repo: URL) throws {
+        for _ in 0..<50 {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = ["-C", repo.path, "fetch", "-q", "origin"]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            p.waitUntilExit()
+            if p.terminationStatus == 0 { return }
+            usleep(100_000)
+        }
+        XCTFail("git fetch origin kept failing")
+    }
+
+    /// A commit on `branch` (checked out, then main again) changing `file`.
+    @discardableResult
+    private func commit(_ repo: URL, on branch: String, file: String, text: String, subject: String) throws -> String {
+        try git(repo, ["checkout", "-q", branch])
+        let url = repo.appendingPathComponent(file)
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        try git(repo, ["add", file])
+        try git(repo, ["commit", "-q", "-m", subject])
+        let hash = try git(repo, ["rev-parse", "HEAD"])
+        try git(repo, ["checkout", "-q", "main"])
+        return hash
+    }
+
+    /// Someone else's commit on origin's main, made in a clone of its own.
+    @discardableResult
+    private func pushToOriginMain(file: String, text: String) throws -> String {
+        let other = root.appendingPathComponent("other-\(UUID().uuidString.prefix(6))")
+        try git(root, ["clone", "-q", origin.path, other.path])
+        for args in [["config", "user.email", "o@example.com"], ["config", "user.name", "O"]] { try git(other, args) }
+        try text.write(to: other.appendingPathComponent(file), atomically: true, encoding: .utf8)
+        try git(other, ["add", file])
+        try git(other, ["commit", "-q", "-m", "Elsewhere: \(file)"])
+        try git(other, ["push", "-q", "origin", "main"])
+        return try git(other, ["rev-parse", "HEAD"])
+    }
+
+    /// GitHub squash-merges `branch` into main: one new commit on origin's
+    /// main with the branch's changes, none of its commits. Its merge commit.
+    private func squashMerge(_ branch: String) throws -> String {
+        let other = root.appendingPathComponent("squash-\(UUID().uuidString.prefix(6))")
+        try git(root, ["clone", "-q", origin.path, other.path])
+        for args in [["config", "user.email", "g@example.com"], ["config", "user.name", "G"]] { try git(other, args) }
+        try git(other, ["merge", "-q", "--squash", "origin/" + branch])
+        try git(other, ["commit", "-q", "-m", "Squashed \(branch)"])
+        try git(other, ["push", "-q", "origin", "main"])
+        return try git(other, ["rev-parse", "HEAD"])
+    }
+
+    @discardableResult
+    private func ctl(_ args: [String], in cwd: URL) throws -> (code: Int32, out: String, err: String) {
+        let p = Process()
+        p.executableURL = Self.binaryDirectory.appendingPathComponent("cortland-ctl")
+        p.arguments = args
+        p.currentDirectoryURL = cwd
+        p.environment = ["CORTLAND_SOCKET_PATH": controlSocketPath, "HOME": root.path, "PATH": "/usr/bin:/bin"]
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
+        try p.run()
+        let o = out.fileHandleForReading.readDataToEndOfFile()
+        let e = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: o, as: UTF8.self), String(decoding: e, as: UTF8.self))
+    }
+
+    private func ctlJSON(_ args: [String], in cwd: URL, file: StaticString = #filePath, line: UInt = #line) throws -> Any {
+        let r = try ctl(args, in: cwd)
+        XCTAssertEqual(r.code, 0, "\(args): \(r.err)", file: file, line: line)
+        return (try? JSONSerialization.jsonObject(with: Data(r.out.utf8))) ?? [:]
+    }
+
+    /// A control request as is, its whole reply.
+    private func control(_ request: [String: Any], timeout: TimeInterval = 30) throws -> [String: Any] {
+        let fd = try DaemonSocket.connect(controlSocketPath)
+        defer { Darwin.close(fd) }
+        var data = try JSONSerialization.data(withJSONObject: request)
+        data.append(UInt8(ascii: "\n"))
+        _ = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        let deadline = Date() + timeout
+        while Date() < deadline, buffer.firstIndex(of: UInt8(ascii: "\n")) == nil {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&pfd, 1, 200) > 0 else { continue }
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n <= 0 { break }
+            buffer.append(contentsOf: chunk[..<n])
+        }
+        let line = buffer.split(separator: UInt8(ascii: "\n")).first.map { Data($0) } ?? Data()
+        return (try JSONSerialization.jsonObject(with: line) as? [String: Any]) ?? [:]
+    }
+
+    private func list(_ repo: URL, refresh: Bool = false) throws -> [String: Any] {
+        var req: [String: Any] = ["action": "queue_list", "cwd": repo.path]
+        if refresh { req["refresh"] = true }
+        let r = try control(req)
+        XCTAssertEqual(r["ok"] as? Bool, true, "\(r)")
+        return r["result"] as? [String: Any] ?? [:]
+    }
+
+    private func card(_ repo: URL, _ id: String, refresh: Bool = false) throws -> [String: Any]? {
+        let stacks = try list(repo, refresh: refresh)["stacks"] as? [[String: Any]] ?? []
+        return stacks.first { $0["id"] as? String == id }
+    }
+
+    private func item(_ repo: URL, _ id: String) -> QueueItem {
+        guard case .success(let it) = Queue.loadItem(Queue.queueDir(repo.path), id) else { return QueueItem(id: id) }
+        return it
+    }
+
+    private func save(_ repo: URL, _ it: QueueItem) {
+        guard case .success = Queue.saveItem(Queue.queueDir(repo.path), it) else { return XCTFail("couldn't save \(it.id)") }
+    }
+
+    /// A loose item, accepted by hand: done, on its own branch at a commit
+    /// changing `file`. Its id and accepted commit.
+    private func acceptedLoose(_ repo: URL, title: String, file: String, text: String) throws -> (id: String, branch: String, commit: String) {
+        let added = try ctlJSON(["queue", "add", "--title", title, "Make \(file) say what it should."], in: repo) as? [String: Any]
+        let id = try XCTUnwrap(added?["id"] as? String)
+        let branch = "queue/\(id)-work"
+        try git(repo, ["branch", branch, "main"])
+        let hash = try commit(repo, on: branch, file: file, text: text, subject: "Work of \(id)")
+        var it = item(repo, id)
+        it.state = .done
+        it.branch = branch
+        it.acceptedCommit = hash
+        it.acceptedBy = "you"
+        save(repo, it)
+        return (id, branch, hash)
+    }
+
+    private func ghCalls() -> [[String]] {
+        let text = (try? String(contentsOf: ghDir.appendingPathComponent("log"), encoding: .utf8)) ?? ""
+        return text.split(separator: "\n").compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String] }
+    }
+
+    private func editPrs(_ change: (inout [[String: Any]]) -> Void) throws {
+        let path = ghDir.appendingPathComponent("prs.json")
+        var prs = try JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [[String: Any]] ?? []
+        change(&prs)
+        let tmp = ghDir.appendingPathComponent("prs.json.tmp")
+        try JSONSerialization.data(withJSONObject: prs).write(to: tmp)
+        _ = rename(tmp.path, path.path)
+    }
+
+    private func originHead(_ branch: String) throws -> String {
+        let out = try git(root, ["ls-remote", "--heads", origin.path, "refs/heads/" + branch])
+        return String(out.split(separator: "\t").first ?? "")
+    }
+
+    // MARK: - Open PR and Update PR
+
+    func testOpenPrPushesTheAcceptedCommitCreatesItsPrAndPushToPrOnlyGoesForward() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+
+        // The Ready for PR card: what git and origin say of it.
+        let before = try XCTUnwrap(try card(repo, a.id), "the loose item's card")
+        let ready = try XCTUnwrap(before["ready"] as? [String: Any])
+        XCTAssertEqual(ready["pushed"] as? Bool, false)
+        XCTAssertEqual(ready["pr_base"] as? String, "main")
+        XCTAssertEqual(ready["behind"] as? Int, 0)
+        XCTAssertEqual(ready["behind_text"] as? String, "behind main by 0")
+        XCTAssertEqual(ready["diff"] as? String, "+1 \u{2212}0")
+        XCTAssertEqual(ready["evidence"] as? Int, 0)
+        let view = try XCTUnwrap(before["integration"] as? [String: Any])
+        XCTAssertEqual(view["status"] as? String, "not_published")
+        XCTAssertEqual(view["next_action"] as? String, "open_pr")
+
+        // The preview checks everything and pushes nothing.
+        let preview = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id, "preview": true])
+        XCTAssertEqual(preview["ok"] as? Bool, true, "\(preview)")
+        let pv = preview["result"] as? [String: Any] ?? [:]
+        XCTAssertEqual(pv["plan"] as? String, "push_and_create_pr")
+        XCTAssertEqual(pv["remote_head"] as? String, "")
+        XCTAssertEqual(try originHead(a.branch), "", "a preview pushes nothing")
+
+        // A preview that origin moved since is refused.
+        let moved = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id, "expect_remote": "0123456",
+                                 "expect_commit": a.commit])
+        XCTAssertEqual(moved["ok"] as? Bool, false)
+        XCTAssertTrue((moved["error"] as? String ?? "").contains("moved since the preview"), "\(moved)")
+
+        // Open PR: the accepted commit pushed, the PR created, both recorded.
+        let opened = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id, "expect_remote": "",
+                                  "expect_commit": a.commit, "expect_base": "main"])
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        let res = opened["result"] as? [String: Any] ?? [:]
+        let url = try XCTUnwrap(res["url"] as? String)
+        XCTAssertEqual(url, "https://github.com/o/r/pull/1")
+        XCTAssertEqual(res["existing"] as? Bool, false)
+        XCTAssertEqual(res["pushed"] as? Bool, true)
+        XCTAssertEqual(res["published"] as? String, a.commit)
+        XCTAssertEqual(try originHead(a.branch), a.commit)
+        let recorded = item(repo, a.id)
+        XCTAssertEqual(recorded.prUrl, url)
+        XCTAssertEqual(recorded.prBranch, a.branch)
+        XCTAssertEqual(recorded.publishedCommit, a.commit)
+        let create = try XCTUnwrap(ghCalls().first { $0.prefix(2) == ["pr", "create"] })
+        XCTAssertEqual(create[create.firstIndex(of: "--base")! + 1], "main")
+        XCTAssertEqual(create[create.firstIndex(of: "--head")! + 1], a.branch)
+        XCTAssertEqual(create[create.firstIndex(of: "--title")! + 1], "Greeting")
+
+        // Opened again: the same PR, nothing pushed.
+        let again = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(again["ok"] as? Bool, true, "\(again)")
+        XCTAssertEqual((again["result"] as? [String: Any])?["plan"] as? String, "none")
+        XCTAssertEqual((again["result"] as? [String: Any])?["url"] as? String, url)
+        XCTAssertEqual(ghCalls().filter { $0.prefix(2) == ["pr", "create"] }.count, 1)
+
+        // A fix accepted on top: Update PR fast-forwards the PR's branch.
+        let fixed = try commit(repo, on: a.branch, file: "greet.txt", text: "hello\n", subject: "Fix")
+        let added = try ctlJSON(["queue", "add", "--fix-of", a.id, "Say hello."], in: repo) as? [String: Any]
+        var fix = item(repo, try XCTUnwrap(added?["id"] as? String))
+        fix.state = .done
+        fix.branch = a.branch
+        fix.acceptedCommit = fixed
+        fix.acceptedBy = "you"
+        save(repo, fix)
+        let pushed = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(pushed["ok"] as? Bool, true, "\(pushed)")
+        let pr = pushed["result"] as? [String: Any] ?? [:]
+        XCTAssertEqual(pr["plan"] as? String, "update")
+        XCTAssertEqual(pr["existing"] as? Bool, true)
+        XCTAssertEqual(pr["published"] as? String, fixed)
+        XCTAssertEqual(try originHead(a.branch), fixed)
+        XCTAssertEqual(item(repo, a.id).publishedCommit, fixed)
+
+        // Someone else pushed to the PR's branch: Update PR won't build on it.
+        let elsewhere = root.appendingPathComponent("elsewhere")
+        try git(root, ["clone", "-q", "-b", a.branch, origin.path, elsewhere.path])
+        for args in [["config", "user.email", "o@example.com"], ["config", "user.name", "O"]] { try git(elsewhere, args) }
+        try "theirs\n".write(to: elsewhere.appendingPathComponent("theirs.txt"), atomically: true, encoding: .utf8)
+        try git(elsewhere, ["add", "theirs.txt"])
+        try git(elsewhere, ["commit", "-q", "-m", "Theirs"])
+        try git(elsewhere, ["push", "-q", "origin", a.branch])
+        let theirs = try git(elsewhere, ["rev-parse", "HEAD"])
+        let refused = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(refused["ok"] as? Bool, false)
+        XCTAssertTrue((refused["error"] as? String ?? "").contains("has commits"), "\(refused)")
+        XCTAssertEqual(try originHead(a.branch), theirs, "origin's branch is as they left it")
+
+        // Cortland never merges.
+        XCTAssertFalse(ghCalls().contains { $0.contains("merge") }, "\(ghCalls())")
+    }
+
+    func testAnOpenFixHoldsThePrAndANewCommitOnTheBranchIsNeverPublished() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+
+        // A commit nobody accepted on the branch: nothing is pushed.
+        try commit(repo, on: a.branch, file: "extra.txt", text: "x\n", subject: "Unaccepted")
+        let r = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(r["ok"] as? Bool, false)
+        XCTAssertTrue((r["error"] as? String ?? "").contains("weren't accepted"), "\(r)")
+        try git(repo, ["branch", "-f", a.branch, a.commit])
+
+        // An open fix (a draft) holds it.
+        let fix = try ctlJSON(["queue", "add", "--fix-of", a.id, "Greet in French too."], in: repo) as? [String: Any]
+        let fid = try XCTUnwrap(fix?["id"] as? String)
+        let held = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(held["ok"] as? Bool, false)
+        XCTAssertTrue((held["error"] as? String ?? "").contains("isn't ready for a PR"), "\(held)")
+        XCTAssertTrue((held["error"] as? String ?? "").contains(fid), "\(held)")
+        XCTAssertEqual(try originHead(a.branch), "")
+        XCTAssertFalse(ghCalls().contains { $0.prefix(2) == ["pr", "create"] })
+    }
+
+    // MARK: - Conflicts
+
+    func testAConflictWithMainIsRefusedBeforeAnyPushAndFixConflictsAddsItsFix() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Readme", file: "README.txt", text: "ours\n")
+        let theirs = try pushToOriginMain(file: "README.txt", text: "theirs\n")
+
+        let r = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(r["ok"] as? Bool, false)
+        XCTAssertEqual(r["code"] as? String, "conflict", "\(r)")
+        XCTAssertEqual(r["conflict_files"] as? [String], ["README.txt"])
+        XCTAssertEqual(r["target_branch"] as? String, "main")
+        XCTAssertEqual(r["target_commit"] as? String, theirs)
+        XCTAssertEqual(try originHead(a.branch), "", "nothing was pushed")
+
+        // The card says so: Fix conflicts is the next step.
+        let view = try XCTUnwrap(try card(repo, a.id, refresh: true)?["integration"] as? [String: Any])
+        let candidate = try XCTUnwrap(view["candidate"] as? [String: Any])
+        XCTAssertEqual(candidate["state"] as? String, "conflict")
+        XCTAssertEqual(candidate["action"] as? String, "fix_conflicts")
+        let text = try ctl(["queue", "integration", a.id], in: repo)
+        XCTAssertEqual(text.code, 0, text.err)
+        XCTAssertTrue(text.out.contains("README.txt"), text.out)
+
+        // check-merge has nothing to run: exit 1 on a conflict.
+        let check = try ctl(["queue", "check-merge", a.id], in: repo)
+        XCTAssertEqual(check.code, 1, check.out + check.err)
+
+        // Fix conflicts: a ready fix item that merges main in, marked with its commit.
+        let fixed = try control(["action": "queue_fix_conflicts", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(fixed["ok"] as? Bool, true, "\(fixed)")
+        let out = fixed["result"] as? [String: Any] ?? [:]
+        XCTAssertEqual(out["created"] as? Bool, true)
+        XCTAssertEqual(out["conflict_files"] as? [String], ["README.txt"])
+        let fid = try XCTUnwrap(out["id"] as? String)
+        let fix = item(repo, fid)
+        XCTAssertEqual(fix.mergeTarget, theirs)
+        XCTAssertEqual(fix.fixOf, a.id)
+        XCTAssertEqual(fix.state, .ready)
+        XCTAssertEqual(fix.title, "Resolve conflicts with main")
+        XCTAssertTrue(fix.body.contains("README.txt"), fix.body)
+
+        // Asked again: the same fix, not another.
+        let again = try control(["action": "queue_fix_conflicts", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual((again["result"] as? [String: Any])?["existing"] as? Bool, true, "\(again)")
+        XCTAssertEqual((again["result"] as? [String: Any])?["id"] as? String, fid)
+    }
+
+    func testCheckMergeRunsTheChecksOnTheCombinationAndARefreshedPassIsReady() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        try pushToOriginMain(file: "other.txt", text: "other\n")
+
+        // Until main's new commit is here, there's nothing to check it with.
+        let early = try ctl(["queue", "check-merge", a.id], in: repo)
+        XCTAssertEqual(early.code, 1)
+        XCTAssertTrue(early.err.contains("run git fetch origin"), early.err)
+        try fetch(repo)
+        let r = try ctl(["queue", "check-merge", a.id, "--wait"], in: repo)
+        XCTAssertEqual(r.code, 0, r.out + r.err)
+        XCTAssertTrue(r.out.contains("Ready to merge into main"), r.out)
+        let view = try XCTUnwrap(try card(repo, a.id)?["integration"] as? [String: Any])
+        let candidate = try XCTUnwrap(view["candidate"] as? [String: Any])
+        XCTAssertEqual(candidate["ready"] as? Bool, true, "\(candidate)")
+        // Its checkout went with it, and no branch moved.
+        try waitUntil("the merge check's worktree is gone") {
+            let runs = (Queue.queueDir(repo.path) as NSString).appendingPathComponent("candidate-runs")
+            return ((try? FileManager.default.contentsOfDirectory(atPath: runs)) ?? []).isEmpty
+        }
+        XCTAssertEqual(try git(repo, ["rev-parse", a.branch]), a.commit)
+        XCTAssertEqual(try originHead(a.branch), "")
+    }
+
+    // MARK: - A base that merged on origin only
+
+    /// A loose item accepted on top of `parent`'s branch.
+    private func acceptedOnTop(_ repo: URL, of parent: String) throws -> (id: String, branch: String) {
+        let child = try acceptedLoose(repo, title: "Use it", file: "use.txt", text: "use\n")
+        try git(repo, ["checkout", "-q", child.branch])
+        try git(repo, ["reset", "-q", "--hard", parent])
+        try git(repo, ["checkout", "-q", "main"])
+        var it = item(repo, child.id)
+        it.acceptedCommit = try commit(repo, on: child.branch, file: "use.txt", text: "use\n", subject: "Use it")
+        it.base = parent
+        save(repo, it)
+        return (child.id, child.branch)
+    }
+
+    private func prBase(_ repo: URL, _ id: String) throws -> (onto: String?, waits: String?) {
+        let ready = try XCTUnwrap(try card(repo, id)?["ready"] as? [String: Any], "\(id)'s card")
+        return (ready["pr_base"] as? String, ready["pr_waits"] as? String)
+    }
+
+    func testABaseMergedIntoOriginsMainCountsThoughLocalMainIsBehind() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let main = try git(repo, ["rev-parse", "main"])
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let b = try acceptedOnTop(repo, of: a.branch)
+        XCTAssertNil(try prBase(repo, b.id).onto)
+        XCTAssertEqual(try prBase(repo, b.id).waits, "Waits for Greeting to have a PR: this builds on it")
+
+        // Its commits as they are.
+        try git(repo, ["push", "-q", "origin", "\(a.commit):refs/heads/main"])
+        try fetch(repo)
+        XCTAssertEqual(try prBase(repo, b.id).onto, "main")
+
+        // A copy of them, as a rebase or squash merge leaves.
+        try git(origin, ["update-ref", "refs/heads/main", main])
+        try pushToOriginMain(file: "other.txt", text: "other\n")
+        try git(repo, ["push", "-q", "origin", a.branch])
+        _ = try squashMerge(a.branch)
+        try git(repo, ["push", "-q", "origin", ":" + a.branch])
+        try git(repo, ["fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"])
+        XCTAssertEqual(try prBase(repo, b.id).onto, "main")
+        XCTAssertEqual(try git(repo, ["rev-parse", "main"]), main)
+    }
+
+    func testOpenPrFetchesOriginsMainBeforeSayingItsBaseHasNoPr() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let main = try git(repo, ["rev-parse", "main"])
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let b = try acceptedOnTop(repo, of: a.branch)
+        let preview: [String: Any] = ["action": "queue_stack_pr", "cwd": repo.path, "id": b.id, "preview": true]
+
+        // Not merged anywhere: still refused.
+        let refused = try control(preview)
+        XCTAssertEqual(refused["error"] as? String, "Waits for Greeting to have a PR: this builds on it", "\(refused)")
+
+        // Merged by someone else, its branch gone, and nothing fetched here.
+        let other = root.appendingPathComponent("merged-elsewhere")
+        try git(root, ["clone", "-q", origin.path, other.path])
+        try git(other, ["pull", "-q", "--ff-only", repo.path, a.branch])
+        try git(other, ["push", "-q", "origin", "HEAD:main"])
+        XCTAssertEqual(try git(repo, ["rev-parse", "origin/main"]), main)
+        let ok = try control(preview)
+        XCTAssertEqual(ok["ok"] as? Bool, true, "\(ok)")
+        XCTAssertEqual((ok["result"] as? [String: Any])?["base"] as? String, "main")
+        XCTAssertEqual(try git(repo, ["rev-parse", "origin/main"]), a.commit)
+        XCTAssertEqual(try git(repo, ["rev-parse", "main"]), main, "your own main stays where it was")
+    }
+
+    func testAMergedPrHasItsBaseFetchedSoWhatBuildsOnItGoesOntoMain() throws {
+        try startDaemon(prPace: "0.002")
+        let repo = try makeRepo()
+        let main = try git(repo, ["rev-parse", "main"])
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let opened = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        let b = try acceptedOnTop(repo, of: a.branch)
+        XCTAssertEqual(try prBase(repo, b.id).onto, a.branch)
+
+        // GitHub merges it between two looks: origin's main and the PR change together.
+        let squash = try squashMerge(a.branch)
+        try editPrs { prs in
+            prs[0]["state"] = "MERGED"
+            prs[0]["headRefOid"] = a.commit
+            prs[0]["frozen"] = true
+            prs[0]["mergeCommit"] = ["oid": squash]
+        }
+        try waitUntil("origin/main is fetched", timeout: 30) {
+            _ = try self.list(repo)
+            return try self.git(repo, ["rev-parse", "origin/main"]) == squash
+        }
+        try waitUntil("what builds on it goes onto main") { try self.prBase(repo, b.id).onto == "main" }
+        XCTAssertEqual(try git(repo, ["rev-parse", "main"]), main, "your own main stays where it was")
+    }
+
+    // MARK: - Following the PR
+
+    func testAPrIsFollowedUntilItsSquashMergeWhichReleasesAnAfterMergedItem() throws {
+        try startDaemon(prPace: "0.002")
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let b = try ctlJSON(["queue", "add", "--after", a.id, "--after-mode", "merged", "--ready", "Use the greeting."],
+                            in: repo) as? [String: Any]
+        let bid = try XCTUnwrap(b?["id"] as? String)
+        let opened = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+
+        // Not merged yet: the runner says what it waits for.
+        let on = try control(["action": "queue_start", "cwd": repo.path])
+        XCTAssertEqual(on["ok"] as? Bool, true, "\(on)")
+        try waitUntil("the runner says \(bid) waits for the merge") {
+            let s = try self.control(["action": "queue_status", "cwd": repo.path])["result"] as? [String: Any]
+            return (s?["why"] as? String ?? "").contains("to be merged into main")
+        }
+
+        // GitHub squash-merges it: no commit of the branch is in main. You
+        // pull main first, then GitHub says it merged.
+        let squash = try squashMerge(a.branch)
+        try fetch(repo)
+        try git(repo, ["merge", "-q", "--ff-only", "origin/main"])
+        XCTAssertFalse(try git(repo, ["log", "--format=%H", "main"]).contains(a.commit), "a squash keeps none of its commits")
+        try editPrs { prs in
+            prs[0]["state"] = "MERGED"
+            prs[0]["headRefOid"] = a.commit
+            prs[0]["frozen"] = true
+            prs[0]["mergeCommit"] = ["oid": squash]
+        }
+
+        // cortlandd follows the PR by itself: the card goes, and B is released.
+        let watching = try list(repo)  // a PR nobody watches yet is watched from now on
+        XCTAssertNotNil(watching["integration"])
+        try waitUntil("the merged PR takes its card with it", timeout: 30) {
+            self.item(repo, a.id).prDismissed == a.branch
+        }
+        XCTAssertEqual(item(repo, a.id).prDismissedCommit, a.commit)
+        try waitUntil("\(bid) can start: only the window is missing", timeout: 30) {
+            let s = try self.control(["action": "queue_status", "cwd": repo.path])["result"] as? [String: Any]
+            return (s?["why"] as? String ?? "").contains("No Cortland window is open")
+        }
+        let views = try list(repo)["integration"] as? [[String: Any]] ?? []
+        XCTAssertEqual(views.first { $0["unit"] as? String == a.id }?["status"] as? String, "merged")
+        XCTAssertFalse(ghCalls().contains { $0.contains("merge") })
+    }
+
+    func testRepairPrAddsAFixWithTheFailedJobsLog() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let opened = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+
+        // Nothing failing: nothing added.
+        let fine = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(fine["ok"] as? Bool, true, "\(fine)")
+        XCTAssertEqual((fine["result"] as? [String: Any])?["created"] as? Bool, false)
+
+        try "Run tests\nerror: expected 2, got 3\nProcess completed with exit code 1.\n"
+            .write(to: ghDir.appendingPathComponent("joblog"), atomically: true, encoding: .utf8)
+        try editPrs { prs in
+            prs[0]["statusCheckRollup"] = [[
+                "__typename": "CheckRun", "name": "build", "workflowName": "CI", "status": "COMPLETED",
+                "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/7/job/42",
+            ]]
+        }
+        let view = try ctlJSON(["queue", "integration", a.id, "--refresh", "--json"], in: repo) as? [[String: Any]]
+        let next = try XCTUnwrap(view?.first?["next"] as? [String: Any])
+        XCTAssertEqual(next["action"] as? String, "repair_pr", "\(next)")
+
+        let repaired = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(repaired["ok"] as? Bool, true, "\(repaired)")
+        let out = repaired["result"] as? [String: Any] ?? [:]
+        XCTAssertEqual(out["created"] as? Bool, true)
+        XCTAssertEqual(out["failed_checks"] as? [String], ["build"])
+        let fid = try XCTUnwrap(out["id"] as? String)
+        let fix = item(repo, fid)
+        XCTAssertEqual(fix.prRepair, a.commit)
+        XCTAssertEqual(fix.fixOf, a.id)
+        XCTAssertEqual(fix.title, "Repair CI: build")
+        XCTAssertTrue(fix.body.contains("expected 2, got 3"), fix.body)
+        XCTAssertTrue(fix.body.contains("`origin/main` already fixed it"), fix.body)
+        XCTAssertTrue(ghCalls().contains { $0.prefix(4) == ["run", "view", "--job", "42"] })
+        let again = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual((again["result"] as? [String: Any])?["id"] as? String, fid, "\(again)")
+        XCTAssertFalse(ghCalls().contains { $0.contains("merge") })
+    }
+
+    // MARK: - queue integration and queue audit
+
+    func testIntegrationSaysTheNextStepAndAuditPassesOnlyOnceItLanded() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+
+        let text = try ctl(["queue", "integration"], in: repo)
+        XCTAssertEqual(text.code, 0, text.err)
+        XCTAssertTrue(text.out.contains(a.id), text.out)
+        XCTAssertTrue(text.out.contains("Open PR"), text.out)
+        let json = try ctlJSON(["queue", "integration", "--json"], in: repo) as? [[String: Any]]
+        XCTAssertEqual(json?.first?["unit"] as? String, a.id)
+        XCTAssertEqual((json?.first?["next"] as? [String: Any])?["action"] as? String, "open_pr")
+        XCTAssertNotNil(try ctl(["queue", "integration", "--bogus"], in: repo).err.range(of: "supports only"))
+        // From anywhere, with --repo.
+        let elsewhere = try ctl(["queue", "integration", "--repo", repo.path, "--json"], in: root)
+        XCTAssertEqual(elsewhere.code, 0, elsewhere.err)
+        XCTAssertTrue(elsewhere.out.contains(a.id), elsewhere.out)
+        XCTAssertEqual(try ctl(["queue", "audit", "--repo", repo.path], in: root).code, 1)
+        let check = try ctl(["queue", "check-merge", a.id, "--repo", repo.path, "--wait"], in: root)
+        XCTAssertEqual(check.code, 0, check.out + check.err)
+        XCTAssertTrue(check.out.contains("Ready to merge into main"), check.out)
+
+        // Not landed: the audit says so, and exits 1.
+        let before = try ctl(["queue", "audit", "--json"], in: repo)
+        XCTAssertEqual(before.code, 1, before.out + before.err)
+        let audit = try JSONSerialization.jsonObject(with: Data(before.out.utf8)) as? [String: Any]
+        XCTAssertEqual(audit?["all_clear"] as? Bool, false)
+        let plain = try ctl(["queue", "audit"], in: repo)
+        XCTAssertEqual(plain.code, 1)
+        XCTAssertFalse(plain.out.isEmpty)
+
+        // Published, then squash-merged on GitHub: the audit finds it landed.
+        let opened = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        let squash = try squashMerge(a.branch)
+        try editPrs { prs in
+            prs[0]["state"] = "MERGED"
+            prs[0]["headRefOid"] = a.commit
+            prs[0]["frozen"] = true
+            prs[0]["mergeCommit"] = ["oid": squash]
+        }
+        try fetch(repo)
+        let after = try ctl(["queue", "audit", a.id, "--json"], in: repo)
+        let landed = try JSONSerialization.jsonObject(with: Data(after.out.utf8)) as? [String: Any]
+        XCTAssertEqual(after.code, 0, after.out + after.err)
+        XCTAssertEqual(landed?["all_clear"] as? Bool, true, "\(String(describing: landed))")
+        XCTAssertEqual((landed?["counts"] as? [String: Any])?["landed"] as? Int, 1)
+        XCTAssertNotNil(try ctl(["queue", "audit", "--json", "x", "y"], in: repo).err.range(of: "supports only"))
+    }
+}

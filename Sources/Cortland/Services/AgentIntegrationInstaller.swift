@@ -345,13 +345,19 @@ nonisolated enum AgentIntegrationInstaller {
 
     // MARK: - Install
 
+    @discardableResult
     static func install(
         _ agent: AgentID,
         home: URL = home,
         helperDirectory: URL? = bundledHelperDirectory,
         bundledSkill: URL? = InstalledSkillRefresher.bundledSkillDirectory,
+        bundledQueueSkill: URL? = InstalledSkillRefresher.bundledSkillDirectory(
+            named: InstalledSkillRefresher.queueSkillName
+        ),
         bundledDelegateSkill: URL? = nil
-    ) throws {
+    ) throws -> [String] {
+        // Why a skill couldn't be written, for the row that pressed Install.
+        var skillErrors: [String] = []
         switch agent {
         case .claude: try installClaude(home: home, helperDirectory: helperDirectory)
         case .codex: try installCodex(home: home, helperDirectory: helperDirectory)
@@ -360,17 +366,19 @@ nonisolated enum AgentIntegrationInstaller {
         }
 
         // The pane-orchestration skill (what teaches the agent to drive
-        // cortland-ctl and the MCP verbs) is part of the integration, and this is
+        // cortland-ctl) is part of the integration, and this is
         // the only installer an app-only user ever runs — from source,
         // scripts/install-agent-status-hooks writes the same files. Best-effort:
         // the hooks are what the button promises, and a skill that failed to copy
-        // must not fail the wiring that did land.
+        // must not fail the wiring that did land. cortland-queue goes with it.
         do {
             try InstalledSkillRefresher.install(
                 into: skillRoot(for: agent, home: home),
-                bundledSkillDirectory: bundledSkill
+                bundledSkillDirectory: bundledSkill,
+                bundledQueueSkillDirectory: bundledQueueSkill
             )
         } catch {
+            skillErrors.append("\(InstalledSkillRefresher.skillName): \(error.localizedDescription)")
             Log.error(
                 "Agent integration: installed \(agent.displayName) hooks but could not install the "
                     + "\(InstalledSkillRefresher.skillName) skill: \(error.localizedDescription)",
@@ -387,6 +395,7 @@ nonisolated enum AgentIntegrationInstaller {
                 bundledSkillDirectory: bundledDelegateSkill
             )
             for error in errors.values {
+                skillErrors.append("\(InstalledSkillRefresher.delegateSkillName): \(error.localizedDescription)")
                 Log.error(
                     "Agent integration: installed \(agent.displayName) hooks but could not install the "
                         + "\(InstalledSkillRefresher.delegateSkillName) skill: \(error.localizedDescription)",
@@ -394,6 +403,7 @@ nonisolated enum AgentIntegrationInstaller {
                 )
             }
         }
+        return skillErrors
     }
 
     /// The bundled delegate skill when `[skills] delegate` is on (the default),
@@ -421,7 +431,7 @@ nonisolated enum AgentIntegrationInstaller {
     }
 
     /// Hook events shared by the Claude and Codex integrations.
-    private static let statusHooks: [(event: String, state: String)] = [
+    static let statusHooks: [(event: String, state: String)] = [
         ("UserPromptSubmit", "busy"),
         ("Stop", "done")
     ]
@@ -433,7 +443,7 @@ nonisolated enum AgentIntegrationInstaller {
     /// (An earlier version of this file wrongly believed Codex exposed neither
     /// and gave it only a PermissionRequest hook; its hook schema mirrors Claude
     /// Code's, PreToolUse included.)
-    private static let sharedRefinementHooks: [(event: String, state: String)] = [
+    static let sharedRefinementHooks: [(event: String, state: String)] = [
         ("PreToolUse", "busy"),         // tool about to run (overridden by ready if it prompts)
         ("PermissionRequest", "ready")
     ]
@@ -442,7 +452,7 @@ nonisolated enum AgentIntegrationInstaller {
     /// SessionEnd event: a Codex pane instead clears from the agents panel when
     /// its root process exits (TerminalViewController.handleProcessTerminated ->
     /// AgentStateDetector.reset -> .idle), so the session-end signal isn't lost.
-    private static let claudeOnlyStatusHooks: [(event: String, state: String)] = [
+    static let claudeOnlyStatusHooks: [(event: String, state: String)] = [
         // Notification is kept as a secondary trigger for the idle/gated case;
         // the helper suppresses its "waiting for your input" idle reminder.
         ("Notification", "ready"),
@@ -1159,7 +1169,7 @@ nonisolated enum AgentIntegrationInstaller {
     /// embedded like ShellIntegration's scripts so the app needs no source
     /// checkout. `__CORTLAND_TELEMETRY_BIN__` is replaced at install time with the
     /// absolute cortland-telemetry path (or "" to disable telemetry).
-    private static let piExtensionSource = #"""
+    static let piExtensionSource = #"""
     // Cortland agent-status + telemetry extension for the Pi coding agent.
     //
     // Reports Pi's lifecycle to Cortland's agents panel using the same OSC 666

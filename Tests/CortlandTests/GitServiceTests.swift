@@ -438,8 +438,8 @@ final class GitServiceTests: XCTestCase {
 
         let calls = runner.calls
         XCTAssertEqual(calls.map(\.arguments), [
-            ["-C", "/repo", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--cached"],
-            ["-C", "/repo", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"],
+            ["-c", "core.fsmonitor=false", "-C", "/repo", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--cached"],
+            ["-c", "core.fsmonitor=false", "-C", "/repo", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"],
         ])
         for call in calls {
             XCTAssertEqual(call.environment?["GIT_OPTIONAL_LOCKS"], "0")
@@ -515,7 +515,7 @@ final class GitServiceTests: XCTestCase {
         _ = try GitService(runner: runner).diffsAgainstDefaultBranchByPath(repositoryRoot: "/repo", defaultBranch: "main")
 
         let calls = runner.calls
-        XCTAssertEqual(calls.map(\.arguments), [["-C", "/repo", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "main...HEAD"]])
+        XCTAssertEqual(calls.map(\.arguments), [["-c", "core.fsmonitor=false", "-C", "/repo", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "main...HEAD"]])
         for call in calls {
             XCTAssertEqual(call.environment?["GIT_OPTIONAL_LOCKS"], "0")
         }
@@ -540,5 +540,70 @@ final class GitServiceTests: XCTestCase {
             _calls.append(Call(arguments: arguments, environment: environment))
             return ProcessResult(terminationStatus: 0, stdout: "", stderr: "")
         }
+    }
+
+    // MARK: - Status runs nothing a repository chose
+
+    /// A repository's core.fsmonitor and a nested repository's clean filter
+    /// are programs git runs. Anything an agent writes into the checkout can
+    /// set them, so Cortland's own status reads must never start either.
+    func testStatusRunsNoFsmonitorOrNestedCleanFilter() throws {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cortland-git-status-\(UUID().uuidString)").resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let fsmonitorMarker = temp.appendingPathComponent("fsmonitor-ran").path
+        let cleanMarker = temp.appendingPathComponent("clean-ran").path
+        let outer = temp.appendingPathComponent("outer").path
+        let sub = outer + "/sub"
+        try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+
+        func git(_ args: [String], in dir: String) throws -> ProcessResult {
+            var env = ProcessInfo.processInfo.environment
+            env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+            return try ProcessRunner.shared.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/git"),
+                arguments: ["-C", dir] + args,
+                currentDirectoryURL: URL(fileURLWithPath: dir),
+                environment: env
+            )
+        }
+        for dir in [outer, sub] {
+            _ = try git(["init", "-q", "-b", "main"], in: dir)
+            _ = try git(["config", "user.email", "t@example.com"], in: dir)
+            _ = try git(["config", "user.name", "Test"], in: dir)
+        }
+        try "a\n".write(toFile: sub + "/f.txt", atomically: true, encoding: .utf8)
+        _ = try git(["add", "."], in: sub)
+        _ = try git(["commit", "-qm", "sub"], in: sub)
+        _ = try git(["add", "sub"], in: outer)   // a nested repository, as a gitlink
+        XCTAssertTrue(try git(["commit", "-qm", "outer"], in: outer).succeeded)
+
+        let hook = temp.appendingPathComponent("fsmonitor-hook").path
+        try "#!/bin/sh\ntouch '\(fsmonitorMarker)'\n".write(toFile: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
+        _ = try git(["config", "core.fsmonitor", hook], in: outer)
+        _ = try git(["config", "core.fsmonitor", hook], in: sub)
+        _ = try git(["config", "filter.x.clean", "touch '\(cleanMarker)'; cat"], in: sub)
+        try "* filter=x\n".write(toFile: sub + "/.gitattributes", atomically: true, encoding: .utf8)
+        try "b\n".write(toFile: sub + "/f.txt", atomically: true, encoding: .utf8)
+
+        func markers() -> [String] {
+            [fsmonitorMarker, cleanMarker].filter { FileManager.default.fileExists(atPath: $0) }
+        }
+        // The rig is live: a plain git status runs both.
+        _ = try git(["status", "--porcelain"], in: outer)
+        XCTAssertEqual(markers(), [fsmonitorMarker, cleanMarker])
+        for m in markers() { try FileManager.default.removeItem(atPath: m) }
+
+        // The Changes panel's status.
+        XCTAssertNoThrow(try GitService().status(repositoryRoot: outer))
+        XCTAssertEqual(markers(), [])
+        // The merge dialog's read, and the merge's dirty-primary check.
+        let worktrees = WorktreeService()
+        _ = worktrees.mergeCheck(worktreePath: outer, branch: "main", target: "main", repoRoot: outer)
+        XCTAssertEqual(markers(), [])
+        _ = try? worktrees.mergeBranch("main", intoPrimaryFrom: outer)
+        XCTAssertEqual(markers(), [])
     }
 }

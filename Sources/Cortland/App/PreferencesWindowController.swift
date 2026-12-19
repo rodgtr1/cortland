@@ -49,11 +49,35 @@ class PreferencesWindowController: NSWindowController {
     private var liveReloadCheckbox: NSButton!
     private var markdownReadModeCheckbox: NSButton!
     private var showHiddenFilesCheckbox: NSButton!
-    private var agentStatusLabels: [AgentIntegrationInstaller.AgentID: NSTextField] = [:]
+    /// Preferences > Agents, per agent: the three facts, missing skills,
+    /// what to do, and what the last Install or Reinstall did.
+    private var agentFactsLabels: [AgentIntegrationInstaller.AgentID: NSTextField] = [:]
+    private var agentMissingSkillsLabels: [AgentIntegrationInstaller.AgentID: NSTextField] = [:]
+    private var agentGuidanceLabels: [AgentIntegrationInstaller.AgentID: NSTextField] = [:]
+    private var agentResultLabels: [AgentIntegrationInstaller.AgentID: NSTextField] = [:]
     private var agentInstallButtons: [AgentIntegrationInstaller.AgentID: NSButton] = [:]
+    private var agentRemoveButtons: [AgentIntegrationInstaller.AgentID: NSButton] = [:]
+    var agentInstallLog = AgentInstallLog()
+
+    // About Tab
+    let diagnostics = Diagnostics()
+    private var aboutVersionLabel: NSTextField!
+    private var aboutInstallLabel: NSTextField!
+    private var aboutRendererLabel: NSTextField!
+    /// The report as a table, one row per check (Linux's About).
+    private var aboutReportRows: NSStackView!
+    private var aboutCopyButton: NSButton!
+    private var aboutRefreshButton: NSButton!
+    private var aboutSummaryLabel: NSTextField!
+    private var aboutCopiedLabel: NSTextField!
     private var showChangesOnAgentDonePopup: NSPopUpButton!
     private var delegateSkillCheckbox: NSButton!
     private var delegateSkillUserCopyLabel: NSTextField!
+    /// `[alarm] enabled`, and the warnings ignored (`RiskCenter`).
+    private var alarmEnabledCheckbox: NSButton!
+    private var riskIgnoredHeading: NSTextField!
+    private var riskIgnoredError: NSTextField!
+    private let riskIgnoredStack = NSStackView()
 
     // Approvals Tab
     private var approvalModePopup: NSPopUpButton!
@@ -111,7 +135,9 @@ class PreferencesWindowController: NSWindowController {
         [opacityLabel, fontSizeLabel, editorFontSizeLabel, diffFontSizeLabel, shellIntegrationStatusLabel].forEach {
             $0?.textColor = AppTheme.secondaryText
         }
-        agentStatusLabels.values.forEach { $0.textColor = AppTheme.secondaryText }
+        agentFactsLabels.values.forEach { $0.textColor = AppTheme.secondaryText }
+        // The guidance, missing-skills and result lines carry their own colours.
+        updateAgentIntegrationStatuses()
     }
 
     /// Repaint the container backgrounds a live theme switch would otherwise
@@ -173,6 +199,10 @@ class PreferencesWindowController: NSWindowController {
         setupAppearanceTab()
         setupExtensionsTab()
         setupExtrasTab()
+        setupAboutTab()
+        tabViewController.onSelect = { [weak self] identifier in
+            if identifier == "about" { self?.refreshDiagnostics() }
+        }
 
         window.contentViewController = tabViewController
         contentView = tabViewController.view
@@ -188,6 +218,17 @@ class PreferencesWindowController: NSWindowController {
         window.setContentSize(Self.paneSize)
         window.center()
         window.title = tabViewController.tabViewItems[safe: tabViewController.selectedTabViewItemIndex]?.label ?? "Preferences"
+        if tabViewController.tabViewItems[safe: tabViewController.selectedTabViewItemIndex]?.identifier as? String == "about" {
+            refreshDiagnostics()
+        }
+    }
+
+    /// Selects a tab by identifier ("agents", "about", …).
+    func select(tab identifier: String) {
+        guard let index = tabViewController.tabViewItems.firstIndex(where: { $0.identifier as? String == identifier }) else {
+            return
+        }
+        tabViewController.selectedTabViewItemIndex = index
     }
 
     private func setupTabView() {
@@ -283,7 +324,7 @@ class PreferencesWindowController: NSWindowController {
         blurCheckbox.font = NSFont.systemFont(ofSize: 13)
 
         restoreSessionCheckbox = NSButton(
-            checkboxWithTitle: "Reopen previous tabs on launch (off starts with one tab at ~/)",
+            checkboxWithTitle: "Reopen all previous tabs on launch, idle shells too (sessions kept running come back either way)",
             target: self,
             action: #selector(restoreSessionChanged(_:))
         )
@@ -306,6 +347,10 @@ class PreferencesWindowController: NSWindowController {
         form.checkbox(confirmCloseCheckbox, gapAbove: 12)
         form.fieldLabel("Raw Config File:", gapAbove: 30)
         form.leadingControl(rawConfigButton, gapAbove: 10)
+        let onboardingButton = NSButton(title: "Show first-run setup…", target: self, action: #selector(showOnboardingClicked(_:)))
+        onboardingButton.bezelStyle = .rounded
+        form.fieldLabel("First-Run Setup:", gapAbove: 30)
+        form.leadingControl(onboardingButton, gapAbove: 10)
         form.finish()
 
         addTab(generalView, identifier: "general", label: "General", symbol: "gearshape")
@@ -376,14 +421,15 @@ class PreferencesWindowController: NSWindowController {
         let form = PreferencesFormBuilder(container: agentsContent)
 
         let blurbLabel = Self.wrappingLabel(
-            "Wire up agent CLIs to report Working / Needs input / Done to the agents panel. Detected from each tool's config directory; safe to re-run.",
+            "Hooks let an agent report Working / Needs input / Done, context and cost to Cortland. Each row shows three separate facts: the command on PATH, the settings folder, and Cortland's hooks there. Nothing here runs the agent or checks sign-in.",
             fontSize: 12,
-            maxLines: 3
+            maxLines: 4,
+            preferredWidth: 480
         )
         form.fullWidth(blurbLabel, gapAbove: 20)
 
         for (index, agent) in AgentIntegrationInstaller.AgentID.allCases.enumerated() {
-            let statusLabel = Self.wrappingLabel("", fontSize: 12, maxLines: 2)
+            let factsLabel = Self.wrappingLabel("", fontSize: 12, maxLines: 2, preferredWidth: 300)
 
             let installButton = NSButton(
                 title: "Install",
@@ -392,11 +438,29 @@ class PreferencesWindowController: NSWindowController {
             )
             installButton.bezelStyle = .rounded
             installButton.tag = index
+            // Shows a preview first; nothing changes until its Remove.
+            let removeButton = NSButton(title: "Remove…", target: self, action: #selector(removeAgentIntegrationClicked(_:)))
+            removeButton.bezelStyle = .rounded
+            removeButton.tag = index
+            let buttons = NSStackView(views: [installButton, removeButton])
+            buttons.orientation = .horizontal
+            buttons.spacing = 6
 
-            form.agentRow(name: agent.displayName, statusLabel: statusLabel, button: installButton, gapAbove: 22)
+            form.agentRow(name: agent.displayName, statusLabel: factsLabel, button: buttons, gapAbove: 22)
+            let missing = Self.wrappingLabel("", fontSize: 11, maxLines: 2, preferredWidth: 480)
+            missing.textColor = AppTheme.warning
+            let guidance = Self.wrappingLabel("", fontSize: 11, maxLines: 4, preferredWidth: 480)
+            let result = Self.wrappingLabel("", fontSize: 11, maxLines: 3, preferredWidth: 480)
+            form.fullWidth(missing, gapAbove: 2)
+            form.fullWidth(guidance, gapAbove: 2)
+            form.fullWidth(result, gapAbove: 2)
 
-            agentStatusLabels[agent] = statusLabel
+            agentFactsLabels[agent] = factsLabel
+            agentMissingSkillsLabels[agent] = missing
+            agentGuidanceLabels[agent] = guidance
+            agentResultLabels[agent] = result
             agentInstallButtons[agent] = installButton
+            agentRemoveButtons[agent] = removeButton
         }
 
         updateAgentIntegrationStatuses()
@@ -436,7 +500,39 @@ class PreferencesWindowController: NSWindowController {
         form.fieldLabel("When an agent finishes a turn that changed files:", gapAbove: 30)
         form.leadingControl(showChangesOnAgentDonePopup, gapAbove: 10, width: 280)
         form.fullWidth(showChangesHelp, gapAbove: 6)
+
+        alarmEnabledCheckbox = NSButton(
+            checkboxWithTitle: "Warn about risky changes an agent makes",
+            target: self,
+            action: #selector(alarmEnabledChanged(_:))
+        )
+        alarmEnabledCheckbox.font = NSFont.systemFont(ofSize: 13)
+        let alarmHelp = Self.wrappingLabel(
+            "After each turn, Cortland looks through what changed for leaked keys, edited git hooks and CI files, new install scripts and weakened tests, and says so on the agent's row in the Agents panel. Fixed rules on this computer, no AI. It only warns.",
+            fontSize: 11,
+            maxLines: 5,
+            preferredWidth: 420
+        )
+        riskIgnoredHeading = NSTextField(labelWithString: "Ignored warnings")
+        riskIgnoredHeading.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        riskIgnoredHeading.textColor = AppTheme.primaryText
+        riskIgnoredError = Self.wrappingLabel("", fontSize: 11, maxLines: 4, preferredWidth: 420)
+        riskIgnoredError.textColor = AppTheme.error
+        riskIgnoredStack.orientation = .vertical
+        riskIgnoredStack.alignment = .leading
+        riskIgnoredStack.spacing = 8
+
+        form.fieldLabel("Risky changes", gapAbove: 30)
+        form.checkbox(alarmEnabledCheckbox, gapAbove: 10)
+        form.fullWidth(alarmHelp, gapAbove: 6)
+        form.fullWidth(riskIgnoredHeading, gapAbove: 14)
+        form.fullWidth(riskIgnoredError, gapAbove: 4)
+        form.fullWidth(riskIgnoredStack, gapAbove: 6)
         form.finish()
+        reloadRiskIgnores()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(riskWarningsChanged), name: .riskWarningsChanged, object: nil
+        )
 
         addTab(agentsView, identifier: "agents", label: "Agents", symbol: "sparkles")
     }
@@ -746,6 +842,168 @@ class PreferencesWindowController: NSWindowController {
         addTab(extrasView, identifier: "extras", label: "Extras", symbol: "puzzlepiece")
     }
 
+    /// Build, install kind and renderer, and the `cortland doctor` report
+    /// with Copy diagnostics (Linux's About page).
+    private func setupAboutTab() {
+        let (aboutView, aboutContent) = makeScrollingPane()
+        let form = PreferencesFormBuilder(container: aboutContent)
+
+        aboutVersionLabel = NSTextField(labelWithString: diagnostics.versionLine)
+        aboutVersionLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        aboutInstallLabel = Self.wrappingLabel(diagnostics.installLine, fontSize: 12, maxLines: 2, preferredWidth: 480)
+        aboutRendererLabel = Self.wrappingLabel(diagnostics.rendererLine, fontSize: 12, maxLines: 2, preferredWidth: 480)
+        let cliHelp = Self.wrappingLabel(
+            "In a terminal, Cortland --version prints the version, and Cortland doctor prints the report below.",
+            fontSize: 11, maxLines: 2, preferredWidth: 480
+        )
+        let reportHelp = Self.wrappingLabel(
+            "A read-only report of what Cortland can see: versions, what's installed, and whether cortlandd answers. It leaves out paths, user names, keys, settings and pane text, so it's safe to paste into a bug report. Nothing is sent anywhere; Copy diagnostics puts the same report, as Cortland doctor's plain text, on the clipboard.",
+            fontSize: 11, maxLines: 5, preferredWidth: 480
+        )
+
+        // As tall as it needs; the page scrolls, not the table.
+        let reportBox = NSView()
+        reportBox.wantsLayer = true
+        reportBox.layer?.borderWidth = 1
+        reportBox.layer?.borderColor = AppTheme.buttonBackground.cgColor
+        reportBox.layer?.cornerRadius = 6
+        reportBox.setAccessibilityElement(true)
+        reportBox.setAccessibilityRole(.group)
+        reportBox.setAccessibilityLabel("Diagnostics report")
+        aboutReportRows = NSStackView()
+        aboutReportRows.orientation = .vertical
+        aboutReportRows.alignment = .leading
+        aboutReportRows.spacing = 7
+        aboutReportRows.translatesAutoresizingMaskIntoConstraints = false
+        reportBox.addSubview(aboutReportRows)
+        NSLayoutConstraint.activate([
+            aboutReportRows.topAnchor.constraint(equalTo: reportBox.topAnchor, constant: 12),
+            aboutReportRows.bottomAnchor.constraint(equalTo: reportBox.bottomAnchor, constant: -12),
+            aboutReportRows.leadingAnchor.constraint(equalTo: reportBox.leadingAnchor, constant: 14),
+            aboutReportRows.trailingAnchor.constraint(equalTo: reportBox.trailingAnchor, constant: -14)
+        ])
+
+        aboutCopyButton = NSButton(title: "Copy diagnostics", target: self, action: #selector(copyDiagnosticsClicked(_:)))
+        aboutCopyButton.bezelStyle = .rounded
+        aboutRefreshButton = NSButton(title: "Check again", target: self, action: #selector(refreshDiagnosticsClicked(_:)))
+        aboutRefreshButton.bezelStyle = .rounded
+        aboutSummaryLabel = NSTextField(labelWithString: "")
+        aboutSummaryLabel.font = NSFont.systemFont(ofSize: 12)
+        aboutSummaryLabel.textColor = AppTheme.secondaryText
+        let buttonRow = NSStackView(views: [aboutCopyButton, aboutRefreshButton, aboutSummaryLabel])
+        buttonRow.orientation = .horizontal
+        buttonRow.spacing = 8
+        aboutCopiedLabel = Self.wrappingLabel("", fontSize: 11, maxLines: 2, preferredWidth: 480)
+
+        form.fieldLabel("Build", gapAbove: 30)
+        form.fullWidth(aboutVersionLabel, gapAbove: 8)
+        form.fullWidth(aboutInstallLabel, gapAbove: 4)
+        form.fullWidth(aboutRendererLabel, gapAbove: 4)
+        form.fullWidth(cliHelp, gapAbove: 6)
+        form.fieldLabel("Diagnostics", gapAbove: 24)
+        form.fullWidth(reportHelp, gapAbove: 6)
+        form.fullWidth(reportBox, gapAbove: 8)
+        form.leadingControl(buttonRow, gapAbove: 8)
+        form.fullWidth(aboutCopiedLabel, gapAbove: 4)
+        form.finish()
+
+        diagnostics.onChange = { [weak self] in self?.updateAboutTab() }
+        updateAboutTab()
+        addTab(aboutView, identifier: "about", label: "About", symbol: "info.circle")
+    }
+
+    /// Runs the report once per visit to About (it ignores a refresh while
+    /// one is running), never in the background.
+    private func refreshDiagnostics() {
+        aboutCopiedLabel?.stringValue = ""
+        diagnostics.refresh(window: mainWindowController?.window)
+    }
+
+    private func updateAboutTab() {
+        aboutRendererLabel.stringValue = diagnostics.rendererLine
+        fillReportTable()
+        // Not while a run may replace the text shown.
+        aboutCopyButton.isEnabled = !diagnostics.report.isEmpty && !diagnostics.running
+        aboutRefreshButton.isEnabled = !diagnostics.running
+        aboutRefreshButton.title = diagnostics.running ? "Checking…" : "Check again"
+        aboutSummaryLabel.stringValue = diagnostics.running || diagnostics.report.isEmpty ? "" : diagnostics.summary
+    }
+
+    /// One row per check: a status pill, the check, its detail, and the
+    /// remedy under it in the status's color.
+    private func fillReportTable() {
+        aboutReportRows.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let width = Self.paneSize.width - 40 - 28
+        guard !diagnostics.checks.isEmpty else {
+            let waiting = Self.wrappingLabel(diagnostics.running ? "Checking…" : "", fontSize: 12, maxLines: 1)
+            waiting.textColor = AppTheme.secondaryText
+            aboutReportRows.addArrangedSubview(waiting)
+            return
+        }
+        let pillWidth: CGFloat = 72, nameWidth: CGFloat = 140, gap: CGFloat = 10
+        let detailWidth = width - pillWidth - nameWidth - 2 * gap
+        for check in diagnostics.checks {
+            let tone: NSColor = switch check.status {
+            case .ok: AppTheme.success
+            case .warn: AppTheme.warning
+            case .fail: AppTheme.error
+            case .unavailable, .unknown, .optional: AppTheme.mutedText
+            }
+            let pillText = NSTextField(labelWithString: check.status == .fail ? "failed" : check.status.rawValue)
+            pillText.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            pillText.textColor = tone
+            pillText.alignment = .center
+            pillText.translatesAutoresizingMaskIntoConstraints = false
+            let pill = NSView()
+            pill.wantsLayer = true
+            pill.layer?.backgroundColor = tone.withAlphaComponent(0.16).cgColor
+            pill.layer?.cornerRadius = 4
+            pill.addSubview(pillText)
+            NSLayoutConstraint.activate([
+                pill.widthAnchor.constraint(equalToConstant: pillWidth),
+                pillText.topAnchor.constraint(equalTo: pill.topAnchor, constant: 2),
+                pillText.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -2),
+                pillText.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 4),
+                pillText.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -4)
+            ])
+
+            let name = Self.wrappingLabel(check.label, fontSize: 12, maxLines: 0, preferredWidth: nameWidth)
+            name.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            name.textColor = AppTheme.primaryText
+            name.widthAnchor.constraint(equalToConstant: nameWidth).isActive = true
+
+            let detail = Self.wrappingLabel(check.detail, fontSize: 12, maxLines: 0, preferredWidth: detailWidth)
+            detail.textColor = AppTheme.primaryText
+            detail.isSelectable = true
+            var lines: [NSView] = [detail]
+            if !check.remedy.isEmpty {
+                let remedy = Self.wrappingLabel("→ " + check.remedy, fontSize: 12, maxLines: 0, preferredWidth: detailWidth)
+                remedy.textColor = tone
+                remedy.isSelectable = true
+                lines.append(remedy)
+            }
+            let detailColumn = NSStackView(views: lines)
+            detailColumn.orientation = .vertical
+            detailColumn.alignment = .leading
+            detailColumn.spacing = 2
+            detailColumn.widthAnchor.constraint(equalToConstant: detailWidth).isActive = true
+
+            let row = NSStackView(views: [pill, name, detailColumn])
+            row.orientation = .horizontal
+            row.alignment = .top
+            row.spacing = gap
+            aboutReportRows.addArrangedSubview(row)
+        }
+    }
+
+    @objc private func copyDiagnosticsClicked(_ sender: NSButton) {
+        aboutCopiedLabel.stringValue = diagnostics.copyFeedback(copied: diagnostics.copy())
+    }
+
+    @objc private func refreshDiagnosticsClicked(_ sender: NSButton) {
+        refreshDiagnostics()
+    }
+
     private func loadCurrentSettings() {
         // Load opacity
         opacitySlider.doubleValue = config.window.opacity
@@ -818,6 +1076,9 @@ class PreferencesWindowController: NSWindowController {
 
         delegateSkillCheckbox.state = (config.skills?.delegate ?? true) ? .on : .off
 
+        alarmEnabledCheckbox.state = config.alarmEnabled ? .on : .off
+        reloadRiskIgnores()
+
         // Load changes-pane settings (defaults when the section is absent).
         showChangesOnAgentDonePopup.selectItem(at: Self.showChangesOnAgentDoneIndex(config.changes?.showOnAgentDone))
 
@@ -889,6 +1150,75 @@ class PreferencesWindowController: NSWindowController {
     @objc private func restoreSessionChanged(_ sender: NSButton) {
         let enabled = sender.state == .on
         mutateConfig { $0.behavior.restoreSession = enabled }
+    }
+
+    @objc private func alarmEnabledChanged(_ sender: NSButton) {
+        let enabled = sender.state == .on
+        mutateConfig {
+            if $0.alarm == nil { $0.alarm = AlarmConfig() }
+            $0.alarm?.enabled = enabled
+        }
+        mainWindowController?.applyRuntimeConfig(config)
+    }
+
+    @objc private func riskWarningsChanged() {
+        reloadRiskIgnores()
+    }
+
+    /// Lists what the risky change alarm ignores, newest first, each with
+    /// Remove; or why the list can't be read.
+    private func reloadRiskIgnores(error removeError: String? = nil) {
+        let (list, readError) = RiskCenter.shared.ignored()
+        for v in riskIgnoredStack.arrangedSubviews {
+            riskIgnoredStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        riskIgnoredIDs = list.map { ($0.repository, $0.ignore.id) }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .none
+        for (index, entry) in list.enumerated() {
+            let label = NSTextField(wrappingLabelWithString: entry.ignore.label)
+            label.font = NSFont.systemFont(ofSize: 12)
+            label.textColor = AppTheme.primaryText
+            label.preferredMaxLayoutWidth = 340
+            let detail = NSTextField(labelWithString: (entry.repository as NSString).lastPathComponent + " · " + formatter.string(from: entry.ignore.at))
+            detail.font = NSFont.systemFont(ofSize: 11)
+            detail.textColor = AppTheme.secondaryText
+            detail.toolTip = entry.repository
+            detail.lineBreakMode = .byTruncatingTail
+            let text = NSStackView(views: [label, detail])
+            text.orientation = .vertical
+            text.alignment = .leading
+            text.spacing = 1
+            text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let remove = NSButton(title: "Remove", target: self, action: #selector(removeRiskIgnoreClicked(_:)))
+            remove.bezelStyle = .rounded
+            remove.tag = index
+            remove.setAccessibilityLabel("Stop ignoring: \(entry.ignore.label)")
+            remove.setContentHuggingPriority(.required, for: .horizontal)
+            let row = NSStackView(views: [text, remove])
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+            riskIgnoredStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: riskIgnoredStack.widthAnchor).isActive = true
+        }
+        let error = removeError ?? readError ?? ""
+        riskIgnoredError.stringValue = error
+        riskIgnoredError.isHidden = error.isEmpty
+        riskIgnoredHeading.isHidden = list.isEmpty && error.isEmpty
+        riskIgnoredStack.isHidden = list.isEmpty
+    }
+
+    /// Each Remove button's ignore, by tag.
+    private var riskIgnoredIDs: [(repository: String, id: String)] = []
+
+    @objc private func removeRiskIgnoreClicked(_ sender: NSButton) {
+        guard riskIgnoredIDs.indices.contains(sender.tag) else { return }
+        let entry = riskIgnoredIDs[sender.tag]
+        let error = RiskCenter.shared.removeIgnored(repository: entry.repository, id: entry.id)
+        reloadRiskIgnores(error: error)
     }
 
     @objc private func arcadeEnabledChanged(_ sender: NSButton) {
@@ -1193,23 +1523,87 @@ class PreferencesWindowController: NSWindowController {
     }
 
     private func updateAgentIntegrationStatuses() {
+        let delegateOn = config.skills?.delegate ?? true
         for agent in AgentIntegrationInstaller.AgentID.allCases {
-            let status = AgentIntegrationInstaller.status(of: agent)
-            agentStatusLabels[agent]?.stringValue = status.description
+            let f = AgentConnection.facts(agent, delegateEnabled: delegateOn)
+            agentFactsLabels[agent]?.stringValue = AgentConnection.factsLine(f)
+
+            let missing = AgentConnection.missingSkillsLine(f)
+            agentMissingSkillsLabels[agent]?.stringValue = missing ?? ""
+            agentMissingSkillsLabels[agent]?.isHidden = missing == nil
+
+            var guidance = f.state == .connected ? "" : AgentConnection.guidance(f)
+            if f.detected, AgentIntegrationInstaller.status(of: agent) == .helperMissing {
+                guidance += (guidance.isEmpty ? "" : " ") + AgentIntegrationInstaller.Status.helperMissing.description
+            }
+            agentGuidanceLabels[agent]?.stringValue = guidance
+            agentGuidanceLabels[agent]?.textColor = f.state == .stale ? AppTheme.warning : AppTheme.secondaryText
+            agentGuidanceLabels[agent]?.isHidden = guidance.isEmpty
+
+            let result = agentInstallLog.record(for: agent).map { AgentConnection.installResult($0) }
+            agentResultLabels[agent]?.stringValue = result?.text ?? ""
+            agentResultLabels[agent]?.textColor = result?.ok == false ? AppTheme.error : AppTheme.success
+            agentResultLabels[agent]?.isHidden = result == nil
 
             let button = agentInstallButtons[agent]
-            switch status {
-            case .installed:
-                button?.title = "Installed ✓"
-                button?.isEnabled = false
-            case .available:
-                button?.title = "Install"
-                button?.isEnabled = true
-            case .notDetected, .helperMissing:
-                button?.title = "Install"
-                button?.isEnabled = false
-            }
+            button?.title = f.installed ? "Reinstall" : "Install"
+            // Install creates the settings file for an agent that hasn't run yet;
+            // Reinstall stays offered while the hooks are in.
+            button?.isEnabled = f.detected || f.onPath || f.installed
+            agentRemoveButtons[agent]?.isHidden = !AgentIntegrationRemoval.plan(agent).removable
         }
+    }
+
+    /// What Remove…'s preview says: a title, the body, and whether its Remove
+    /// button is offered. Changes nothing.
+    static func removalPreview(_ plan: AgentIntegrationRemoval.Plan, name: String) -> (title: String, body: String, canRemove: Bool) {
+        if let error = plan.error {
+            return ("Can't remove \(name)'s integration safely", error, false)
+        }
+        guard !plan.changes.isEmpty else {
+            return ("Nothing of Cortland's is left for \(name).", plan.keeps.map { "–  \($0)" }.joined(separator: "\n"), false)
+        }
+        var body = plan.changes.map { "–  \($0)" }.joined(separator: "\n")
+        if !plan.keeps.isEmpty {
+            body += "\n\nIt keeps:\n" + plan.keeps.map { "–  \($0)" }.joined(separator: "\n")
+        }
+        return ("Removing \(name)'s integration will:", body, true)
+    }
+
+    @objc private func removeAgentIntegrationClicked(_ sender: NSButton) {
+        let agents = AgentIntegrationInstaller.AgentID.allCases
+        guard agents.indices.contains(sender.tag) else { return }
+        let agent = agents[sender.tag]
+        let preview = Self.removalPreview(AgentIntegrationRemoval.plan(agent), name: agent.displayName)
+        let alert = NSAlert()
+        alert.messageText = preview.title
+        alert.informativeText = preview.body
+        alert.alertStyle = preview.canRemove ? .informational : .warning
+        if preview.canRemove {
+            let remove = alert.addButton(withTitle: "Remove")
+            remove.hasDestructiveAction = true
+            alert.addButton(withTitle: "Cancel")
+        } else {
+            alert.addButton(withTitle: "OK")
+        }
+        guard alert.runModal() == .alertFirstButtonReturn, preview.canRemove else { return }
+        // Planned again from the files as they are now, refusing on the same
+        // terms the preview shows.
+        if let error = AgentIntegrationRemoval.remove(agent) {
+            let failed = NSAlert()
+            failed.messageText = "Couldn't remove \(agent.displayName)'s integration"
+            failed.informativeText = error
+            failed.alertStyle = .warning
+            failed.addButton(withTitle: "OK")
+            failed.runModal()
+        } else {
+            agentInstallLog.set(nil, for: agent)
+        }
+        updateAgentIntegrationStatuses()
+    }
+
+    @objc private func showOnboardingClicked(_ sender: NSButton) {
+        mainWindowController?.showOnboarding()
     }
 
     /// `[skills] delegate`. On installs the bundled skill, marked, into every
@@ -1259,20 +1653,10 @@ class PreferencesWindowController: NSWindowController {
         let agents = AgentIntegrationInstaller.AgentID.allCases
         guard sender.tag >= 0 && sender.tag < agents.count else { return }
         let agent = agents[sender.tag]
-
-        let alert = NSAlert()
-        do {
+        // The row says what happened and when (Linux's installAgent).
+        agentInstallLog.install(agent, again: AgentIntegrationInstaller.integrationInstalled(agent)) {
             try AgentIntegrationInstaller.install(agent, bundledDelegateSkill: AgentIntegrationInstaller.delegateSkillToInstall())
-            alert.messageText = "\(agent.displayName) Integration Installed"
-            alert.informativeText = "Restart any running \(agent.displayName) sessions to pick up the change."
-            alert.alertStyle = .informational
-        } catch {
-            alert.messageText = "Installation Failed"
-            alert.informativeText = error.localizedDescription
-            alert.alertStyle = .warning
         }
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
         updateAgentIntegrationStatuses()
     }
 
@@ -1397,12 +1781,16 @@ extension PreferencesWindowController: NSWindowDelegate {
 /// tab (System Settings behavior) and remembers the selection so Preferences
 /// reopens where the user left it.
 private final class PreferencesTabViewController: NSTabViewController {
+    /// Called with the identifier of each tab the user selects.
+    var onSelect: (String) -> Void = { _ in }
+
     override func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
         super.tabView(tabView, didSelect: tabViewItem)
         guard let tabViewItem else { return }
         view.window?.title = tabViewItem.label
         if let identifier = tabViewItem.identifier as? String {
             UserDefaults.standard.set(identifier, forKey: PreferencesWindowController.selectedTabDefaultsKey)
+            onSelect(identifier)
         }
     }
 }

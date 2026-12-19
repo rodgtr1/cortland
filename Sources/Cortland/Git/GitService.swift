@@ -200,7 +200,7 @@ nonisolated final class GitService: Sendable {
         // do in Zed. (Nested git repos such as content/15.x still come back as
         // a single "?? content/15.x/" directory entry; git won't recurse them.)
         let result = try runGit(
-            ["status", "--porcelain", "--untracked-files=all"],
+            Self.statusArguments(["--porcelain", "--untracked-files=all"]),
             repositoryRoot: repositoryRoot,
             allowOptionalLocks: false
         )
@@ -348,6 +348,13 @@ nonisolated final class GitService: Sendable {
         try runGit(arguments, repositoryRoot: repositoryRoot, allowOptionalLocks: allowOptionalLocks, timeout: timeout)
     }
 
+    /// `git status` that runs nothing a repository chose: a dirty submodule
+    /// would be checked with its own clean filters, which anything an agent
+    /// writes into the checkout could set. (`runGit` turns fsmonitor off.)
+    static func statusArguments(_ flags: [String]) -> [String] {
+        ["status", "--ignore-submodules=dirty"] + flags
+    }
+
     static func parseStatusOutput(_ output: String) -> [GitStatusEntry] {
         output
             .split(separator: "\n", omittingEmptySubsequences: true)
@@ -480,7 +487,9 @@ nonisolated final class GitService: Sendable {
 
         return try runner.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/git"),
-            arguments: ["-C", repositoryRoot] + arguments,
+            // core.fsmonitor names a program git runs: never one a
+            // repository's config (anything an agent writes) chose.
+            arguments: ["-c", "core.fsmonitor=false", "-C", repositoryRoot] + arguments,
             currentDirectoryURL: URL(fileURLWithPath: repositoryRoot),
             environment: environment,
             timeout: timeout

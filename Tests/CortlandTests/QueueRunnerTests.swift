@@ -1,0 +1,257 @@
+import CortlandCore
+import Foundation
+import XCTest
+
+/// The queue runner's pure parts (mac-parity.md section 7, phase 2), as
+/// Linux's queue.cpp has them: picking, branches, worker argv, timeouts,
+/// idle clocks, resume argv, the runner's state, and a queue task's lead.
+final class QueueRunnerTests: XCTestCase {
+    private var dir: URL!
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("queue-runner-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func item(_ id: String, _ state: QueueState = .ready, order: Int? = nil, after: [String] = []) -> QueueItem {
+        var it = QueueItem(id: id)
+        it.title = "Item \(id)"
+        it.state = state
+        it.order = order
+        it.after = after
+        return it
+    }
+
+    // MARK: - Picking
+
+    func testPickNextTakesTheFirstReadyItemInPanelOrderFromTheDefaultBranch() {
+        let items = [item("qaaaa", order: 2), item("qbbbb", order: 1), item("qcccc", .draft, order: 0)]
+        let pick = Queue.pickNext(items, maxRunning: 2, isMerged: nil, defaultBranch: "main", tip: { $0 == "main" ? "abc" : "" })
+        XCTAssertEqual(pick.id, "qbbbb")
+        XCTAssertEqual(pick.base.kind, .defaultBranch)
+        XCTAssertEqual(pick.base.branch, "main")
+        XCTAssertEqual(pick.base.commit, "abc")
+    }
+
+    func testPickNextStartsNothingPastMaxRunning() {
+        let items = [item("qaaaa", .running), item("qbbbb", .blocked), item("qcccc")]
+        let full = Queue.pickNext(items, maxRunning: 2, isMerged: nil, defaultBranch: "main", tip: { _ in "abc" })
+        XCTAssertEqual(full.id, "")
+        XCTAssertEqual(full.waiting["qcccc"], "no free slot (2 running of 2)")
+        let room = Queue.pickNext(items, maxRunning: 3, isMerged: nil, defaultBranch: "main", tip: { _ in "abc" })
+        XCTAssertEqual(room.id, "qcccc")
+        XCTAssertEqual(Queue.slotsHeld(items), 2)
+    }
+
+    func testAnItemAfterAnUnfinishedOneWaitsAndThePickMovesOn() {
+        let items = [item("qaaaa", .running, order: 0), item("qbbbb", order: 1, after: ["qaaaa"]), item("qcccc", order: 2)]
+        let pick = Queue.pickNext(items, maxRunning: 4, isMerged: nil, defaultBranch: "main", tip: { _ in "abc" })
+        XCTAssertEqual(pick.id, "qcccc")
+        XCTAssertNotNil(pick.waiting["qbbbb"])
+    }
+
+    // MARK: - Branches and the worker
+
+    func testBranchIsQueueIdSlugAndCountsUpWhenTaken() {
+        var it = item("q7k2m")
+        it.title = "Sort results by updated_at!"
+        XCTAssertEqual(Queue.slug(it.title), "sort-results-by-updated-at")
+        XCTAssertEqual(Queue.slug("!!!"), "item")
+        XCTAssertEqual(Queue.branchFor(it), "queue/q7k2m-sort-results-by-updated-at")
+        let taken: Set = ["queue/q7k2m-sort-results-by-updated-at", "queue/q7k2m-sort-results-by-updated-at-2"]
+        XCTAssertEqual(Queue.branchFor(it, taken: { taken.contains($0) }), "queue/q7k2m-sort-results-by-updated-at-3")
+        XCTAssertEqual(Queue.slug(String(repeating: "abc ", count: 30)), "abc-abc-abc-abc-abc-abc-abc-abc-abc-abc-a", "stops at 40 characters, as Linux does")
+    }
+
+    func testWorkerArgvIsTheItemsWorkerElseTheDefaultSplitAsQtDoes() {
+        var it = item("qaaaa")
+        XCTAssertEqual(Queue.workerArgv(it, fallback: "claude --model opus"), ["claude", "--model", "opus"])
+        it.worker = "codex --full-auto"
+        XCTAssertEqual(Queue.workerArgv(it, fallback: "claude"), ["codex", "--full-auto"])
+        XCTAssertEqual(Queue.splitCommand(#"a "b c" d"#), ["a", "b c", "d"])
+        XCTAssertEqual(Queue.splitCommand(#"a "x"""y""#), ["a", #"x"y"#])
+        XCTAssertEqual(Queue.workerArgv(item("qbbbb"), fallback: "   "), [])
+    }
+
+    func testTheTaskRequestCarriesTheGoalAndWhatItBuildsOn() {
+        var it = item("qbbbb", after: ["qaaaa"])
+        it.body = "Make the list sort."
+        let dep = QueueHandoff(id: "qaaaa", title: "First", branch: "queue/qaaaa-first", file: "/q/qaaaa.md", report: "did it")
+        let request = Queue.taskRequest(it, deps: [dep])
+        XCTAssertTrue(request.contains("Make the list sort."), request)
+        XCTAssertTrue(request.contains("qaaaa"), request)
+        XCTAssertTrue(request.contains("queue/qaaaa-first"), request)
+        XCTAssertFalse(Queue.workerPart(it, evidence: "/q/reports/qbbbb").isEmpty)
+        XCTAssertFalse(Queue.workerDoneWhen(it).isEmpty)
+    }
+
+    func testTheWorkersBriefHasWhatTheSkillUsedToTellIt() {
+        let part = Queue.workerPart(item("qbbbb"), evidence: "/q/reports/qbbbb")
+        for s in ["If the sandbox denies something you need", "don't work around it: ask with cortland-ctl ask \"sandbox denied: ",
+                  "a correction from the person overruling the lead replaces the lead's answer: follow it",
+                  "told to stop because your base changed, stop and commit nothing more",
+                  "--distinct \"<why, naming each item>\"", "--uncertain \"<what you saw>\"",
+                  "report that the branch needs it brought in (you never merge or rebase)"] {
+            XCTAssertTrue(part.contains(s), "\(s) in \(part)")
+        }
+    }
+
+    // MARK: - Timeouts count running time only
+
+    func testTimeoutCountsOnlyTheRunsRunningTime() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var it = item("qaaaa")
+        it.started = "2027-01-15T08:00:00Z"
+        Queue.apply(&it, .start, now: start)
+        XCTAssertEqual(Queue.timeoutReason(it, now: start + 3599, defaultTimeout: "1h"), "")
+        XCTAssertEqual(Queue.timeoutReason(it, now: start + 3600, defaultTimeout: "1h"),
+                       "timed out after 1h: the worker was stopped")
+        // 30 minutes running, then an hour blocked: still 30 minutes in.
+        Queue.apply(&it, .ask, reason: "a question", now: start + 1800)
+        Queue.apply(&it, .answer, now: start + 5400)
+        XCTAssertEqual(Queue.timeoutReason(it, now: start + 5400 + 1799, defaultTimeout: "1h"), "")
+        XCTAssertFalse(Queue.timeoutReason(it, now: start + 5400 + 1800, defaultTimeout: "1h").isEmpty)
+        // The item's own timeout wins; off is off.
+        it.timeout = "3h"
+        XCTAssertEqual(Queue.timeoutReason(it, now: start + 5400 + 1800, defaultTimeout: "1h"), "")
+        it.timeout = ""
+        XCTAssertEqual(Queue.timeoutReason(it, now: start + 99_999, defaultTimeout: "0"), "")
+        XCTAssertEqual(Queue.timeoutReason(it, now: start + 99_999, defaultTimeout: "off"), "")
+    }
+
+    func testAnAutomaticResumeRestartsTheClock() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var it = item("qaaaa")
+        Queue.apply(&it, .start, now: start)
+        it.timedOut = "1h"
+        Queue.restartRun(&it, now: start + 7200)
+        XCTAssertEqual(it.ranSecs, 0)
+        XCTAssertEqual(it.timedOut, "")
+        XCTAssertEqual(Queue.timeoutReason(it, now: start + 7200 + 3599, defaultTimeout: "1h"), "")
+    }
+
+    // MARK: - Idle: one nudge, then blocked
+
+    func testIdleClockNudgesOnceThenBlocks() {
+        var clock = QueueIdleClock()
+        XCTAssertEqual(clock.due(10_000, limitSecs: 60), .nothing, "no turn ended yet")
+        clock.turnEnded(1_000)
+        XCTAssertEqual(clock.due(60_999, limitSecs: 60), .nothing)
+        XCTAssertEqual(clock.due(61_000, limitSecs: 60), .nudge)
+        clock.nudgedAt(61_000)
+        XCTAssertEqual(clock.due(120_000, limitSecs: 60), .nothing)
+        XCTAssertEqual(clock.due(121_000, limitSecs: 60), .block)
+        // Working again stops the clock, but the nudge stays spent.
+        clock.clear()
+        XCTAssertEqual(clock.due(999_000, limitSecs: 60), .nothing)
+        clock.turnEnded(1_000_000)
+        XCTAssertEqual(clock.due(1_060_000, limitSecs: 60), .block)
+        XCTAssertEqual(clock.due(1_060_000, limitSecs: 0), .nothing, "idle_timeout off")
+    }
+
+    func testIdleTimeoutSpans() {
+        XCTAssertEqual(Queue.idleTimeoutSeconds("15m"), 900)
+        XCTAssertEqual(Queue.idleTimeoutSeconds("90s"), 90)
+        XCTAssertEqual(Queue.idleTimeoutSeconds("off"), 0)
+        XCTAssertEqual(Queue.idleTimeoutSeconds("0"), 0)
+        XCTAssertEqual(Queue.idleTimeoutSeconds("nonsense"), 900)
+        XCTAssertEqual(Queue.idleBlockedReason("ab12"), "\(Queue.idleReason) in pane ab12")
+        XCTAssertFalse(Queue.idleNudgeText(900).isEmpty)
+    }
+
+    func testAUsageLimitLineIsFound() {
+        XCTAssertFalse(Queue.rateLimitLine("…\nClaude usage limit reached. Your limit will reset at 5pm.\n").isEmpty)
+        XCTAssertEqual(Queue.rateLimitLine("all tests passed\n"), "")
+    }
+
+    // MARK: - auto_resume: in the worker's own conversation
+
+    func testLaunchConversationOfEachAgent() {
+        XCTAssertEqual(Queue.launchConversation(["claude", "--resume", "abc-123"]), "claude:abc-123")
+        XCTAssertEqual(Queue.launchConversation(["/usr/local/bin/claude", "--session-id=abc-123"]), "claude:abc-123")
+        XCTAssertEqual(Queue.launchConversation(["claude", "--resume", "abc", "--fork-session"]), "")
+        XCTAssertEqual(Queue.launchConversation(["codex", "resume", "0199-aa"]), "codex:0199-aa")
+        XCTAssertEqual(Queue.launchConversation(["agy", "--conversation", "c1"]), "agy:c1")
+        XCTAssertEqual(Queue.launchConversation(["claude", "do the thing"]), "")
+        XCTAssertEqual(Queue.launchConversation(["bash"]), "")
+    }
+
+    func testResumeArgvKeepsTheWorkersFlagsAndNamesTheConversation() {
+        XCTAssertEqual(Queue.resumeArgv(["claude", "--model", "opus", "--resume", "old"], conversation: "claude:new",
+                                        prompt: "go on"),
+                       ["claude", "--model", "opus", "--resume", "new", "go on"])
+        XCTAssertEqual(Queue.resumeArgv(["codex", "-m", "x"], conversation: "codex:c1", prompt: "go on"),
+                       ["codex", "-m", "x", "resume", "c1", "go on"])
+        XCTAssertEqual(Queue.resumeArgv(["agy", "--conversation=old"], conversation: "agy:c2", prompt: ""),
+                       ["agy", "--conversation", "c2"])
+        XCTAssertEqual(Queue.resumeArgv(["codex"], conversation: "claude:c3", prompt: "p"), ["claude", "--resume", "c3", "p"])
+        XCTAssertEqual(Queue.resumeArgv(["claude"], conversation: "", prompt: "p"), [])
+        XCTAssertEqual(Queue.resumeArgv(["claude"], conversation: "vim:x", prompt: "p"), [])
+    }
+
+    func testResumeIsForReviewOrBlockedWithItsWorktree() {
+        var it = item("qaaaa", .running)
+        it.workerConversation = "claude:abc"
+        it.worktree = "/w"
+        it.task = "tabcd"
+        it.workerId = "tabcd.1"
+        it.branch = "queue/qaaaa-item-qaaaa"
+        XCTAssertFalse(Queue.resumeBlocker(it, worktreeExists: true).isEmpty)
+        it.state = .review
+        XCTAssertEqual(Queue.resumeBlocker(it, worktreeExists: true), "")
+        XCTAssertFalse(Queue.resumeBlocker(it, worktreeExists: false).isEmpty)
+        it.workerConversation = ""
+        XCTAssertFalse(Queue.resumeBlocker(it, worktreeExists: true).isEmpty)
+        XCTAssertEqual(Queue.goneReason("gone", autoResumes: 0), "gone")
+        XCTAssertEqual(Queue.goneReason("gone", autoResumes: 2), "gone; resumed 2 times already")
+    }
+
+    // MARK: - The runner's state
+
+    func testRunnerJsonAndTheRunnerStore() throws {
+        let qdir = dir.appendingPathComponent("queue").path
+        XCTAssertEqual(Queue.loadRunner(qdir), QueueRunnerState())
+        XCTAssertNoThrow(try Queue.saveRunner(qdir, QueueRunnerState(on: true, paused: "")).get())
+        XCTAssertEqual(Queue.loadRunner(qdir), QueueRunnerState(on: true))
+        XCTAssertNoThrow(try Queue.saveRunner(qdir, QueueRunnerState(on: false, paused: "limit")).get())
+        XCTAssertEqual(Queue.loadRunner(qdir), QueueRunnerState(on: false, paused: "limit"))
+
+        let store = QueueRunnerStore(path: dir.appendingPathComponent("queue-runners.json").path)
+        XCTAssertFalse(store.isStarted(root: "/r/one", daemon: "/s/a"))
+        XCTAssertNoThrow(try store.setStarted(root: "/r/one", daemon: "/s/a", on: true).get())
+        XCTAssertNoThrow(try store.setStarted(root: "/r/two", daemon: "/s/b", on: true).get())
+        XCTAssertTrue(store.isStarted(root: "/r/one", daemon: "/s/a"))
+        XCTAssertFalse(store.isStarted(root: "/r/one", daemon: "/s/b"), "another cortlandd's runner")
+        XCTAssertEqual(store.roots(daemon: "/s/b"), ["/r/two"])
+        XCTAssertNoThrow(try store.setStarted(root: "/r/one", daemon: "/s/a", on: false).get())
+        XCTAssertEqual(store.roots(daemon: "/s/a"), [])
+        let mode = try FileManager.default.attributesOfItem(atPath: store.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+    }
+
+    // MARK: - A queue task's lead is the queue
+
+    func testAQueueTasksLeadRoundTripsAsQueueRoot() throws {
+        let file = URL(fileURLWithPath: (dir.path as NSString).resolvingSymlinksInPath).appendingPathComponent("tabcd.md")
+        var task = TaskBoard.Task(id: "tabcd", title: "Queue qaaaa: x", request: "do x", leadPane: TaskBoard.queueLead,
+                                  file: file.path, created: Date())
+        task.queueItem = "qaaaa"
+        task.queueRoot = "/Users/me/repo"
+        XCTAssertEqual(task.leadName, "queue:/Users/me/repo")
+        let text = TaskBoard.render(task)
+        XCTAssertTrue(text.contains("queue:/Users/me/repo"), text)
+        try text.write(to: file, atomically: true, encoding: .utf8)
+        let back = try XCTUnwrap(TaskBoard.loadFullTask(fromFile: file.path, expectedID: "tabcd"))
+        XCTAssertEqual(back.queueRoot, "/Users/me/repo")
+        XCTAssertEqual(back.leadPane, TaskBoard.queueLead)
+        XCTAssertEqual(back.queueItem, "qaaaa")
+
+        let pane = UUID()
+        let plain = TaskBoard.Task(id: "tfghj", title: "t", request: "r", leadPane: pane, file: "", created: Date())
+        XCTAssertEqual(plain.leadName, pane.uuidString.lowercased())
+    }
+}

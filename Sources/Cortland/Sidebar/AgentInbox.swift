@@ -146,12 +146,21 @@ nonisolated enum AgentInbox {
         }.count
     }
 
-    /// How many panes need the person: asking, or a command failed. A pane
-    /// held by an edit waiting for review counts through that edit instead.
-    @MainActor static func needsYou(panes: [PaneModel], held: Set<UUID>) -> Int {
+    /// A finished agent's bucket once its risky change warnings count
+    /// (`RiskWarning.countsAsNeedingYou`): it moves up to failed. As Linux's
+    /// `agentinbox::withRisk`.
+    static func withRisk(_ b: Bucket, counts: Bool) -> Bucket {
+        counts && (b == .done || b == .quiet) ? .failed : b
+    }
+
+    /// How many panes need the person: asking, a command failed, or a risky
+    /// change warning that counts (`risky`). A pane held by an edit waiting
+    /// for review counts through that edit instead.
+    @MainActor static func needsYou(panes: [PaneModel], held: Set<UUID>, risky: Set<UUID> = []) -> Int {
         panes.filter { pane in
             guard pane.paneType == .terminal, !held.contains(pane.id) else { return false }
-            let b = bucket(state: pane.agentState, approvalWaiting: false, commandFailed: pane.failedCommandAttention)
+            let b = withRisk(bucket(state: pane.agentState, approvalWaiting: false, commandFailed: pane.failedCommandAttention),
+                             counts: risky.contains(pane.id))
             return b == .asking || b == .failed
         }.count
     }

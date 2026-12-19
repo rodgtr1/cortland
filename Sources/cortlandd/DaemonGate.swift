@@ -1,0 +1,278 @@
+import Foundation
+import CortlandCore
+import CortlandDaemonProtocol
+
+// Heavy checks across worktrees: cortland-ctl verify waits for its
+// repository's permit (CheckGate), so the worktrees of one repository don't
+// build and test all at once. Other repositories don't wait for it.
+// As cortland-linux's tools/daemon/daemongate.cpp.
+
+/// One caller of a permit: its checks run once the permit is granted.
+struct GateCall {
+    var pane = ""
+    /// A queue item's checks (its id and repository), else empty.
+    var item = ""
+    var queueRoot = ""
+    /// False once nobody waits for the answer (a --wait client went away).
+    var alive: () -> Bool = { true }
+    /// The checks' answer (a whole response), and how long the permit took.
+    var done: ([String: JSONValue], Int) -> Void = { _, _ in }
+    /// Runs something else than the pane's checks under the permit: `answer`
+    /// gets what `done` would. nil: the pane's checks.
+    var launch: ((_ answer: @escaping ([String: JSONValue]) -> Void) -> Void)?
+}
+
+struct GateTicket {
+    /// Waiting for the permit, or running.
+    var calls: [GateCall] = []
+    /// Calls whose checks were started and haven't answered.
+    var running = 0
+    var started = false
+}
+
+extension DaemonServer {
+    /// `[queue] heavy_checks` (1 to 16) and `[queue] check_wait` ("1h"; "off"
+    /// for no limit), from config.toml.
+    func gateConfigure(heavyChecks: Int, checkWait: String) {
+        checkGate.setLimit(min(max(heavyChecks, 1), 16))
+        checkGate.maxWaitMs = Self.checkWaitSeconds(checkWait) * 1000
+        // A raised limit lets the next ones through now.
+        gateGranted(checkGate.regrant(nowMs: now()))
+    }
+
+    /// How long a check waits for its permit: 0 (no limit) for "0", "off",
+    /// "none" or "false"; otherwise a span like "1h", "30m", "1h30m" or
+    /// "90s"; anything else is an hour.
+    static func checkWaitSeconds(_ text: String) -> Int {
+        let t = text.trimmingCharacters(in: .whitespaces).lowercased().replacingOccurrences(of: " ", with: "")
+        if ["0", "off", "none", "false"].contains(t) { return 0 }
+        guard !t.isEmpty, let m = try? NSRegularExpression(pattern: #"^(?:(\d+)h)?(?:(\d+)m(?:in)?)?(?:(\d+)s)?$"#)
+            .firstMatch(in: t, range: NSRange(t.startIndex..., in: t)), m.range.length > 0 else { return 3600 }
+        func part(_ i: Int) -> Int {
+            guard let r = Range(m.range(at: i), in: t) else { return 0 }
+            return Int(t[r]) ?? 0
+        }
+        let secs = part(1) * 3600 + part(2) * 60 + part(3)
+        return secs > 0 ? secs : 3600
+    }
+
+    /// verify_run for a pane cortlandd has a session for: its checks start
+    /// once its repository's permit is free. Without `wait` the client hears
+    /// at once whether they run or wait (and why); with it, the result, with
+    /// `checks_wait_ms`.
+    func gatedVerifyRun(_ client: ControlClient, session s: Session, wait: Bool, full askedFull: Bool = false) {
+        let fd = client.fd
+        let pane = s.paneId
+        var label = senderLabel(paneId: pane)
+        if let ref = taskOfWorker(paneId: pane), let t = tasks[ref.id], !t.queueRoot.isEmpty { label = t.workers[ref.index].role }
+        var call = GateCall()
+        call.pane = pane
+        // Without --wait the run was asked for, whoever stays to hear about it.
+        if wait {
+            call.alive = { [weak self] in
+                guard let c = self?.controlClients[fd] else { return false }
+                return !c.closed
+            }
+        }
+        call.done = { [weak self] response, waitedMs in
+            guard wait, let self, let c = self.controlClients[fd], !c.closed else { return }
+            var out = response
+            if out["ok"]?.boolValue == true, case .object(var result)? = out["result"] {
+                result["checks_wait_ms"] = .number(Double(waitedMs))
+                out["result"] = .object(result)
+            }
+            self.replyControl(c, out)
+        }
+        let full: (String) -> Void = { [weak self] _ in self?.gatedFull(call, client: fd, pane: pane, label: label, wait: wait) }
+        // A queue item's own worker, not asking for every check: narrowed as
+        // its report's checks would be.
+        if !askedFull, let ref = taskOfWorker(paneId: pane), let t = tasks[ref.id], !t.queueRoot.isEmpty,
+           case .success(let item) = Queue.loadItem(Queue.queueDir(t.queueRoot), queueTaskItem(t)),
+           item.workerId == t.workers[ref.index].id {
+            let worktree = item.worktree
+            return queueNarrowOr(call, base: item.baseCommit, worktree: worktree, started: { [weak self] _ in
+                guard !wait, let self, let c = self.controlClients[fd], !c.closed else { return }
+                self.replyControl(c, ipcOk(["status": .string("running"), "root": .string(worktree)]))
+            }, full: full)
+        }
+        full("")
+    }
+
+    private func gatedFull(_ call: GateCall, client fd: Int32, pane: String, label: String, wait: Bool) {
+        gatedChecks(call, label: label, joinRunning: true) { [weak self] granted, reason in
+            guard !wait, let self, let c = self.controlClients[fd], !c.closed else { return }
+            if !granted {
+                // Answered now: they start when their turn comes.
+                self.replyControl(c, ipcOk(["status": .string("waiting"), "reason": .string(reason)]))
+                return
+            }
+            // Started (or starting) now. Run here: answered as before, from
+            // the run. In a window: the run the permit waits on is the one
+            // asked of it, so it's said here that it runs.
+            if let now = self.findSession(paneId: pane), self.ownsChecks(now) {
+                return self.runChecksFor(c, session: now, wait: false)
+            }
+            var result: [String: JSONValue] = ["status": .string("running")]
+            if let now = self.findSession(paneId: pane), let root = self.gateCheckout(now) { result["root"] = .string(root) }
+            self.replyControl(c, ipcOk(result))
+        }
+    }
+
+    /// The checkout a session's checks run in, or nil outside a repository.
+    func gateCheckout(_ s: Session) -> String? {
+        let root = CheckGate.checkoutOf(s.currentCwd)
+        return root.isEmpty ? nil : root
+    }
+
+    /// Asks for `call.pane`'s permit. `entered(granted, reason)` says at once
+    /// whether the checks start now or wait, and why. `joinRunning`: join
+    /// checks already running in that worktree rather than wait for a run of
+    /// its own after them.
+    func gatedChecks(_ call: GateCall, label: String, joinRunning: Bool,
+                     entered: ((Bool, String) -> Void)? = nil) {
+        guard let s = findSession(paneId: call.pane) else {
+            entered?(false, "")
+            call.done(ipcFail("the worker's pane is gone, so its checks can't run"), 0)
+            return
+        }
+        guard let root = gateCheckout(s) else {
+            // Not in a repository: nothing to share a permit with, and the
+            // checks say so themselves.
+            entered?(true, "")
+            gateLaunch(0, call, waitedMs: 0)
+            return
+        }
+        gateEnter(call, worktree: root, label: label, joinRunning: joinRunning, entered: entered)
+    }
+
+    func gateEnter(_ call: GateCall, worktree: String, label: String, joinRunning: Bool,
+                   entered: ((Bool, String) -> Void)?) {
+        let checkout = Verify.cleanPath(worktree)
+        let repo = CheckGate.repositoryIdentity(checkout)
+        let t = now()
+        let e = checkGate.enter(repo: repo, worktree: checkout, label: label, joinRunning: joinRunning, nowMs: t)
+        gateTickets[e.ticket, default: GateTicket()].calls.append(call)
+        let reason = checkGate.reason(e.ticket, nowMs: t)
+        entered?(e.granted, reason)
+        // Granted now (new, or joining checks that run): they start. A call
+        // joining a waiting ticket starts with it.
+        if e.granted {
+            if !e.joined { gateGranted([e.ticket]) } else { gateStart(e.ticket) }
+        }
+    }
+
+    func gateGranted(_ tickets: [Int]) {
+        for id in tickets {
+            gateStart(id)
+        }
+    }
+
+    /// Runs a granted ticket's calls that haven't started.
+    func gateStart(_ id: Int) {
+        guard let tk = checkGate.ticket(id), tk.granted else { return }
+        let waited = max(0, tk.grantedMs - tk.askedMs)
+        // Taken out first: a caller's done() below may come back into the
+        // gate and change gateTickets.
+        gateTickets[id, default: GateTicket()].started = true
+        let calls = gateTickets[id]?.calls ?? []
+        gateTickets[id]?.calls = []
+        var pending: [GateCall] = []
+        for c in calls where c.alive() {
+            guard c.launch != nil || findSession(paneId: c.pane) != nil else {
+                c.done(ipcFail("the worker's pane is gone, so its checks can't run"), waited)
+                continue
+            }
+            pending.append(c)
+        }
+        // Looked up again after those callbacks; one may have ended the ticket.
+        guard gateTickets[id] != nil else {
+            for c in pending { c.done(ipcFail("its checks were cancelled before they could start"), waited) }
+            return
+        }
+        gateTickets[id]?.running += pending.count
+        if gateTickets[id]?.running == 0 {
+            // Nobody left to run them for: the permit goes to the next.
+            gateTickets[id] = nil
+            gateGranted(checkGate.leave(id, nowMs: now()))
+            return
+        }
+        for c in pending { gateLaunch(id, c, waitedMs: waited) }
+    }
+
+    func gateLaunch(_ id: Int, _ call: GateCall, waitedMs: Int) {
+        let done = { [weak self] (response: [String: JSONValue]) in
+            call.done(response, waitedMs)
+            if id != 0 { self?.gateCallEnded(id) }
+        }
+        if let launch = call.launch { return launch(done) }
+        guard let s = findSession(paneId: call.pane) else {
+            return done(ipcFail("the worker's pane is gone, so its checks can't run"))
+        }
+        if ownsChecks(s) { return runChecks(session: s, wait: true, answer: done) }
+        // A queue item's, with no window to run them in: not_started tells it
+        // from a window that closed while they ran (queueRunChecks).
+        if !call.item.isEmpty, !queueHasWindow {
+            return done(["ok": .bool(false), "error": .string("No window attached"), "no_window": .bool(true),
+                         "not_started": .bool(true)])
+        }
+        // The permit is held until the window's run answers.
+        forwardToWindow(nil, request: ["action": .string("verify_run"), "pane_id": .string(call.pane),
+                                       "wait": .bool(true), "full": .bool(true)],
+                        callerPane: nil, onResponse: done)
+    }
+
+    /// A call's checks answered: the permit goes once none of its calls run.
+    func gateCallEnded(_ id: Int) {
+        guard var ticket = gateTickets[id] else { return }
+        ticket.running -= 1
+        gateTickets[id] = ticket
+        if ticket.running > 0 { return }
+        // Joined meanwhile, not started yet.
+        if !ticket.calls.isEmpty { return gateStart(id) }
+        gateTickets[id] = nil
+        gateGranted(checkGate.leave(id, nowMs: now()))
+    }
+
+    /// Gives up calls that waited past `check_wait`.
+    func gateExpire() {
+        guard let at = checkGate.nextDeadline, at <= now() else { return }
+        let t = now()
+        var why: [Int: String] = [:]
+        var waited: [Int: Int] = [:]
+        for repo in checkGate.repos {
+            for tk in checkGate.tickets(repo: repo) where !tk.granted {
+                waited[tk.id] = t - tk.askedMs
+                why[tk.id] = "gave up after waiting \((t - tk.askedMs) / 1000)s for "
+                    + "\((tk.repo as NSString).lastPathComponent)'s heavy checks (check_wait)"
+            }
+        }
+        var expired: [Int] = []
+        let granted = checkGate.expire(nowMs: t, expired: &expired)
+        for id in expired {
+            let ticket = gateTickets.removeValue(forKey: id) ?? GateTicket()
+            let reason = why[id] ?? "gave up waiting for heavy checks"
+            for c in ticket.calls { c.done(ipcFail(reason), waited[id] ?? 0) }
+        }
+        gateGranted(granted)
+    }
+
+    /// A queue item's calls aren't wanted any more (dropped, retried, a newer
+    /// report): those waiting go; checks already running finish, and what
+    /// they find is dropped by their generation.
+    func gateCancelItem(root: String, item: String) {
+        var empty: [Int] = []
+        for (id, var ticket) in gateTickets {
+            let before = ticket.calls.count
+            ticket.calls.removeAll { $0.item == item && $0.queueRoot == root }
+            gateTickets[id] = ticket
+            if ticket.calls.count != before, ticket.calls.isEmpty, ticket.running == 0 { empty.append(id) }
+        }
+        for id in empty {
+            gateTickets[id] = nil
+            gateGranted(checkGate.leave(id, nowMs: now()))
+        }
+    }
+
+    /// Which ticket, if any, waits or runs for a worktree.
+    func gateBusy(_ worktree: String) -> Bool { checkGate.ticketFor(worktree: Verify.cleanPath(worktree)) != 0 }
+}

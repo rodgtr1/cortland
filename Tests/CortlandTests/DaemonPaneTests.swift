@@ -654,6 +654,33 @@ final class DaemonPaneTests: XCTestCase {
         pane.close()
     }
 
+    func testAPaneCarriesOnThroughATakeover() throws {
+        try startDaemon()
+        let pane = try shPane()
+        let exit = observeExit(of: pane)
+        let shell = pane.terminal.shellProcessID
+        pane.terminal.send(text: "echo before-$((1+1))\n")
+        waitForText("before-2", in: pane)
+
+        let old = try XCTUnwrap(daemon)
+        let takeover = Process()
+        takeover.executableURL = URL(fileURLWithPath: Self.binary)
+        takeover.arguments = ["--socket", socketPath, "--takeover"]
+        takeover.environment = daemonEnvironment.merging(["CORTLAND_DAEMON_BUILD_ID": "newer"]) { $1 }
+        takeover.standardError = FileHandle.nullDevice
+        try takeover.run()
+        daemon = takeover
+        waitUntil("the old daemon hands over and exits") { !old.isRunning }
+        XCTAssertEqual(old.terminationStatus, 0)
+
+        pane.terminal.send(text: "echo after-$((2+3)) $$\n")
+        waitForText("after-5 \(shell)", in: pane)
+        XCTAssertNil(exit.text, "the pane never ended")
+        XCTAssertFalse(pane.text.contains("[Lost the connection to cortlandd]"))
+        XCTAssertTrue(pane.terminal.isProcessRunning)
+        try assertInDaemon(pane)
+    }
+
     // MARK: - The switch
 
     func testOnInABundleAndOtherwiseOnlyWhenAsked() throws {

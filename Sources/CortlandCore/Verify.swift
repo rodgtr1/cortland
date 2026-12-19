@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import TOMLKit
+import CortlandProof
 
 // Per-project checks: after an agent turn that changed files, Cortland runs
 // the project's test and lint commands in the repository (or worktree) and
@@ -8,9 +9,9 @@ import TOMLKit
 // where failures can go back to the agent.
 //
 // Where the commands come from:
-//   - config.toml `[verify]`: commands, timeout_seconds, auto_send (panes),
-//     headless_auto_send (headless workers, whose checks cortlandd runs),
-//     max_auto_rounds. These are the person's own and run without asking.
+//   - config.toml `[verify]`: commands, timeout_seconds, lock_wait_seconds,
+//     auto_send (panes), headless_auto_send (headless workers, whose checks
+//     cortlandd runs), max_auto_rounds. These are the person's own and run without asking.
 //   - `.cortland/verify.toml` in the repository, with the same keys at the
 //     top level or under `[verify]`. Its `commands` replace the global list
 //     for that repository. A file made on this machine runs without asking
@@ -26,20 +27,39 @@ import TOMLKit
 //
 // Each command runs through `sh -c` with the root as its directory, one after
 // another, all of them whatever the earlier ones did.
+//
+// A table entry may also say how to read and replay its failing tests:
+//   { name = "app", run = "bin/test app", tests = "qtest",
+//     replay = "build/tests/app_tests \"${CORTLAND_REPLAY_TEST##*::}\"" }
+// `tests` names the output format its failing tests are read from ("qtest":
+// QtTest's "FAIL!  : Class::function(...)" lines; nothing else is read).
+// `replay` is a command of the same trusted file: when the run fails with
+// exactly one test so named, it runs once more, on its own, with the same
+// environment, timeout and lock budget, with the test in
+// CORTLAND_REPLAY_TEST. The name is only ever handed over in that variable,
+// and only when it is a plain identifier (`safeTestId`). A replay that passes
+// marks the failure a suspected intermittent one; the check still failed.
+//
+// `narrow` (verify.toml only) names folders whose changes one check of the
+// repository's own covers, so a queue item that touches nothing else runs
+// that check in place of `commands`:
+//   narrow = [{ paths = ["docs/site/"], check = "docs/site/check" }]
+// See `narrowFor` for what has to be shown first; anything short of it runs
+// `commands`.
 
 /// The `[verify]` table as written: config.toml's section, or a repository's
 /// verify.toml. A key left out is nil, so a repository's file overrides only
 /// what it sets. Decoding never fails over a wrong type: that key reads as
 /// unset, so a typo here can't make the whole config.toml unreadable.
 public struct VerifyConfig: Codable, Sendable, Equatable {
-    /// One `commands` entry: a shell string, or `{ name, run }`.
+    /// One `commands` entry: a shell string, or `{ name, run, tests, replay }`.
     public enum Entry: Codable, Sendable, Equatable {
         case command(String)
-        case named(name: String?, run: String)
+        case named(name: String?, run: String, tests: String? = nil, replay: String? = nil)
         /// Neither shape; skipped.
         case invalid
 
-        private enum Keys: String, CodingKey { case name, run }
+        private enum Keys: String, CodingKey { case name, run, tests, replay }
 
         public init(from decoder: Decoder) throws {
             if let single = try? decoder.singleValueContainer(), let text = try? single.decode(String.self) {
@@ -49,7 +69,9 @@ public struct VerifyConfig: Codable, Sendable, Equatable {
             if let table = try? decoder.container(keyedBy: Keys.self),
                let run = (try? table.decodeIfPresent(String.self, forKey: .run)) ?? nil {
                 let name = (try? table.decodeIfPresent(String.self, forKey: .name)) ?? nil
-                self = .named(name: name, run: run)
+                let tests = (try? table.decodeIfPresent(String.self, forKey: .tests)) ?? nil
+                let replay = (try? table.decodeIfPresent(String.self, forKey: .replay)) ?? nil
+                self = .named(name: name, run: run, tests: tests, replay: replay)
                 return
             }
             self = .invalid
@@ -60,10 +82,12 @@ public struct VerifyConfig: Codable, Sendable, Equatable {
             case .command(let text):
                 var single = encoder.singleValueContainer()
                 try single.encode(text)
-            case .named(let name, let run):
+            case .named(let name, let run, let tests, let replay):
                 var table = encoder.container(keyedBy: Keys.self)
                 try table.encodeIfPresent(name, forKey: .name)
                 try table.encode(run, forKey: .run)
+                try table.encodeIfPresent(tests, forKey: .tests)
+                try table.encodeIfPresent(replay, forKey: .replay)
             case .invalid:
                 var single = encoder.singleValueContainer()
                 try single.encode("")
@@ -71,27 +95,65 @@ public struct VerifyConfig: Codable, Sendable, Equatable {
         }
     }
 
+    /// One `narrow` entry: `{ paths, check, name? }`. Anything else reads as
+    /// empty, and `parseNarrow` leaves it out.
+    public struct NarrowEntry: Codable, Sendable, Equatable {
+        public var paths: [String]?
+        public var check: String?
+        public var name: String?
+
+        public init(paths: [String]? = nil, check: String? = nil, name: String? = nil) {
+            self.paths = paths
+            self.check = check
+            self.name = name
+        }
+
+        private enum Keys: String, CodingKey { case paths, check, name }
+
+        public init(from decoder: Decoder) throws {
+            guard let table = try? decoder.container(keyedBy: Keys.self) else { return }
+            paths = (try? table.decodeIfPresent([String].self, forKey: .paths)) ?? nil
+            check = (try? table.decodeIfPresent(String.self, forKey: .check)) ?? nil
+            name = (try? table.decodeIfPresent(String.self, forKey: .name)) ?? nil
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var table = encoder.container(keyedBy: Keys.self)
+            try table.encodeIfPresent(paths, forKey: .paths)
+            try table.encodeIfPresent(check, forKey: .check)
+            try table.encodeIfPresent(name, forKey: .name)
+        }
+    }
+
     public var commands: [Entry]?
     public var timeoutSeconds: Int?
+    public var lockWaitSeconds: Int?
     public var autoSend: Bool?
     public var headlessAutoSend: Bool?
     public var maxAutoRounds: Int?
+    /// Read from a repository's verify.toml only (`parseRepoFile`).
+    public var narrow: [NarrowEntry]?
 
     enum CodingKeys: String, CodingKey {
         case commands
         case timeoutSeconds = "timeout_seconds"
+        case lockWaitSeconds = "lock_wait_seconds"
         case autoSend = "auto_send"
         case headlessAutoSend = "headless_auto_send"
         case maxAutoRounds = "max_auto_rounds"
+        case narrow
     }
 
     public init(commands: [Entry]? = nil, timeoutSeconds: Int? = nil, autoSend: Bool? = nil,
-                headlessAutoSend: Bool? = nil, maxAutoRounds: Int? = nil) {
+                headlessAutoSend: Bool? = nil, maxAutoRounds: Int? = nil, lockWaitSeconds: Int? = nil,
+                narrow: [NarrowEntry]? = nil) {
         self.commands = commands
         self.timeoutSeconds = timeoutSeconds
         self.autoSend = autoSend
         self.headlessAutoSend = headlessAutoSend
         self.maxAutoRounds = maxAutoRounds
+        self.lockWaitSeconds = lockWaitSeconds
+        self.narrow = narrow
     }
 
     public init(from decoder: Decoder) throws {
@@ -101,6 +163,10 @@ public struct VerifyConfig: Codable, Sendable, Equatable {
             commands = (try? container.decode([Entry].self, forKey: .commands)) ?? []
         }
         timeoutSeconds = (try? container.decodeIfPresent(Int.self, forKey: .timeoutSeconds)) ?? nil
+        lockWaitSeconds = (try? container.decodeIfPresent(Int.self, forKey: .lockWaitSeconds)) ?? nil
+        if container.contains(.narrow) {
+            narrow = (try? container.decode([NarrowEntry].self, forKey: .narrow)) ?? []
+        }
         autoSend = (try? container.decodeIfPresent(Bool.self, forKey: .autoSend)) ?? nil
         headlessAutoSend = (try? container.decodeIfPresent(Bool.self, forKey: .headlessAutoSend)) ?? nil
         maxAutoRounds = (try? container.decodeIfPresent(Int.self, forKey: .maxAutoRounds)) ?? nil
@@ -110,6 +176,8 @@ public struct VerifyConfig: Codable, Sendable, Equatable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(commands?.filter { $0 != .invalid }, forKey: .commands)
         try container.encodeIfPresent(timeoutSeconds, forKey: .timeoutSeconds)
+        try container.encodeIfPresent(lockWaitSeconds, forKey: .lockWaitSeconds)
+        try container.encodeIfPresent(narrow, forKey: .narrow)
         try container.encodeIfPresent(autoSend, forKey: .autoSend)
         try container.encodeIfPresent(headlessAutoSend, forKey: .headlessAutoSend)
         try container.encodeIfPresent(maxAutoRounds, forKey: .maxAutoRounds)
@@ -120,16 +188,45 @@ public enum Verify {
     public struct Command: Equatable, Sendable {
         public var name: String
         public var command: String
+        /// The format failing tests are read in ("qtest"); empty: none.
+        public var tests: String
+        /// Runs one failing test alone (CORTLAND_REPLAY_TEST); empty: no replay.
+        public var replay: String
 
-        public init(name: String, command: String) {
+        public init(name: String, command: String, tests: String = "", replay: String = "") {
             self.name = name
             self.command = command
+            self.tests = tests
+            self.replay = replay
         }
+    }
+
+    /// One `narrow` entry: a change wholly inside `paths` is covered by `check`.
+    public struct NarrowRule: Equatable, Sendable {
+        /// The check's, as a command is named (its file name by default).
+        public var name: String
+        /// Folders from the repository's root, each ending in "/".
+        public var paths: [String]
+        /// An executable file of the repository, from its root.
+        public var check: String
+
+        public init(name: String, paths: [String], check: String) {
+            self.name = name
+            self.paths = paths
+            self.check = check
+        }
+
+        public var command: Command { Command(name: name, command: "./" + check) }
     }
 
     public struct Settings: Equatable, Sendable {
         public var commands: [Command] = []
+        /// From the repository's verify.toml, never config.toml.
+        public var narrow: [NarrowRule] = []
         public var timeoutSeconds = Verify.defaultTimeoutSeconds
+        /// How long a command may wait, in all, for a lock it says it waits
+        /// on (CORTLAND_LOCK_FD): that time doesn't count against timeoutSeconds.
+        public var lockWaitSeconds = Verify.defaultLockWaitSeconds
         /// Panes: hand failures to the agent without asking.
         public var autoSend = false
         /// Headless workers, whose checks cortlandd runs (`auto_send` doesn't
@@ -143,6 +240,7 @@ public enum Verify {
     }
 
     public static let defaultTimeoutSeconds = 600
+    public static let defaultLockWaitSeconds = 1800
     public static let tailLines = 200
     public static let promptLines = 150
     /// Output kept per command while it runs (the tail is cut from this).
@@ -158,12 +256,16 @@ public enum Verify {
         for entry in entries {
             var command = ""
             var name = ""
+            var tests = ""
+            var replay = ""
             switch entry {
             case .command(let text):
                 command = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            case .named(let given, let run):
+            case .named(let given, let run, let format, let replayCommand):
                 command = run.trimmingCharacters(in: .whitespacesAndNewlines)
                 name = (given ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                tests = (format ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                replay = (replayCommand ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             case .invalid:
                 continue
             }
@@ -174,7 +276,40 @@ public enum Verify {
             let n = (seen[name] ?? 0) + 1
             seen[name] = n
             if n > 1 { name += " \(n)" }
-            out.append(Command(name: name, command: command))
+            out.append(Command(name: name, command: command, tests: tests, replay: replay))
+        }
+        return out
+    }
+
+    /// The `narrow` list. An entry that isn't {paths, check} in plain relative
+    /// paths (no "..", globs or shell characters) is left out, so it narrows nothing.
+    public static func parseNarrow(_ entries: [VerifyConfig.NarrowEntry]) -> [NarrowRule] {
+        // Plain names only: the check goes into a command line as it is, and
+        // a path is compared with git's, not matched.
+        func plain(_ part: Substring) -> Bool {
+            guard let first = part.unicodeScalars.first else { return false }
+            func allowed(_ c: Unicode.Scalar, extra: String) -> Bool {
+                c.isASCII && (CharacterSet.alphanumerics.contains(c) || c == "_" || extra.unicodeScalars.contains(c))
+            }
+            return allowed(first, extra: "") && part.unicodeScalars.allSatisfy { allowed($0, extra: ".+-") }
+        }
+        func valid(_ path: String) -> Bool {
+            path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy(plain)
+        }
+        var out: [NarrowRule] = []
+        for entry in entries {
+            let check = entry.check ?? ""
+            var name = (entry.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if name.isEmpty { name = String(check.split(separator: "/", omittingEmptySubsequences: false).last ?? "") }
+            var ok = valid(check)
+            var paths: [String] = []
+            for raw in entry.paths ?? [] {
+                var path = raw
+                if path.hasSuffix("/") { path.removeLast() }
+                ok = ok && valid(path)
+                paths.append(path + "/")
+            }
+            if ok && !paths.isEmpty { out.append(NarrowRule(name: name, paths: paths, check: check)) }
         }
         return out
     }
@@ -191,6 +326,7 @@ public enum Verify {
             s.commands = parseCommands(commands)
         }
         if let t = table.timeoutSeconds, t > 0 { s.timeoutSeconds = min(t, 24 * 3600) }
+        if let w = table.lockWaitSeconds, w > 0 { s.lockWaitSeconds = min(w, 24 * 3600) }
         if let a = table.autoSend { s.autoSend = a }
         if let a = table.headlessAutoSend { s.headlessAutoSend = a }
         if let r = table.maxAutoRounds, r >= 0 { s.maxAutoRounds = min(r, 20) }
@@ -201,11 +337,13 @@ public enum Verify {
     /// commands replace the global list.
     public static func merge(global: Settings, repo: Settings, repoTable: VerifyConfig) -> Settings {
         var s = global
+        s.narrow = repo.narrow
         if repo.hasCommands {
             s.commands = repo.commands
             s.hasCommands = true
         }
         if repoTable.timeoutSeconds != nil { s.timeoutSeconds = repo.timeoutSeconds }
+        if repoTable.lockWaitSeconds != nil { s.lockWaitSeconds = repo.lockWaitSeconds }
         if repoTable.autoSend != nil { s.autoSend = repo.autoSend }
         if repoTable.headlessAutoSend != nil { s.headlessAutoSend = repo.headlessAutoSend }
         if repoTable.maxAutoRounds != nil { s.maxAutoRounds = repo.maxAutoRounds }
@@ -225,6 +363,9 @@ public enum Verify {
         /// The [verify] table, or the top level.
         public var table = VerifyConfig()
         public var settings = Settings()
+        /// `[proof]`: which changed files call for a full proof card, and how
+        /// Cortland runs a proof's commands and starts its site (CortlandProof).
+        public var proof = Proof.Config()
 
         public init() {}
     }
@@ -262,7 +403,34 @@ public enum Verify {
         let source = top["verify"]?.table ?? top
         f.table = (try? TOMLDecoder().decode(VerifyConfig.self, from: source)) ?? VerifyConfig()
         f.settings = settings(from: f.table)
+        f.settings.narrow = parseNarrow(f.table.narrow ?? [])
+        if let proof = top["proof"]?.table { f.proof = Proof.configFrom(plainTable(proof)) }
         return f
+    }
+
+    /// A TOML table as Swift values (String, Int, Double, Bool, [Any]), for
+    /// Proof.configFrom.
+    static func plainTable(_ table: TOMLTable) -> [String: Any] {
+        func plain(_ v: TOMLValueConvertible) -> Any? {
+            if let s = v.string { return s }
+            if let b = v.bool { return b }
+            if let i = v.int { return i }
+            if let d = v.double { return d }
+            if let a = v.array { return a.compactMap { plain($0) } }
+            return nil
+        }
+        var out: [String: Any] = [:]
+        for (key, value) in table { if let p = plain(value) { out[key] = p } }
+        return out
+    }
+
+    /// The `[proof]` settings a checkout uses: its verify.toml's, or the main
+    /// checkout's for a worktree without one; the defaults when there's none
+    /// or it doesn't parse.
+    public static func proofConfig(_ root: String) -> Proof.Config {
+        guard !root.isEmpty else { return Proof.Config() }
+        let f = readRepoFile(repoFileRoot(root, repository: mainRepository(root)))
+        return f.error.isEmpty ? f.proof : Proof.Config()
     }
 
     public static func readRepoFile(_ root: String) -> RepoFile {
@@ -321,15 +489,18 @@ public enum Verify {
     /// on this machine is trusted without asking: not tracked by git
     /// (untracked or ignored), tracked with uncommitted edits (the
     /// working-tree content is local), or tracked with its latest commit on
-    /// no remote-tracking ref (made here, not fetched). Asked: its latest
-    /// commit is on a remote ref, so it came with a clone, pull or fetch.
+    /// no remote-tracking ref and made here by `git commit` (a reflog says
+    /// so). Asked: its latest commit is on a remote ref, so it came with a
+    /// clone, pull or fetch; or no reflog shows it committed here (fetched
+    /// or pulled straight onto a local branch, or git can't say).
     /// Commit authors aren't consulted (anyone can write any name in one).
     public struct Provenance: Equatable, Sendable {
         /// Came from a remote: ask.
         public var fetched = false
         /// Where from, for the dialog ("github.com/o/r"); may be empty.
         public var remote = ""
-        /// "no git", "untracked", "modified", "local commit", "remote commit", "unknown"
+        /// "no git", "untracked", "modified", "local commit", "remote commit",
+        /// "not committed here", "unknown"
         public var why = ""
 
         public init(fetched: Bool = false, remote: String = "", why: String = "") {
@@ -425,7 +596,18 @@ public enum Verify {
                         git(["for-each-ref", "--contains", commit, "--format=%(refname)", "refs/remotes"]) { refs in
                             guard let refs, refs.succeeded else { return unsure() }
                             let names = refs.stdout.split(whereSeparator: \.isNewline).map(String.init)
-                            if names.isEmpty { return done(Provenance(why: "local commit")) }
+                            // On no remote-tracking ref proves nothing: `git fetch
+                            // <url> pull/N/head:pr` and `git pull <url>` put a
+                            // commit straight on a local branch. Trusted only when
+                            // a reflog shows it was made here.
+                            if names.isEmpty {
+                                return git(["reflog", "show", "--all", "--format=%H %gs"]) { reflog in
+                                    guard let reflog, reflog.succeeded else { return unsure() }
+                                    done(madeHere(commit, reflog: reflog.stdout)
+                                        ? Provenance(why: "local commit")
+                                        : Provenance(fetched: true, why: "not committed here"))
+                                }
+                            }
                             // refs/remotes/<remote>/<branch>: the remote's URL, preferring origin.
                             func remoteName(_ ref: String) -> String {
                                 let parts = ref.split(separator: "/", omittingEmptySubsequences: false)
@@ -442,6 +624,19 @@ public enum Verify {
                     }
                 }
             }
+        }
+    }
+
+    /// Whether `reflog` (`git reflog show --all --format="%H %gs"`) shows
+    /// `commit` made by `git commit` here: a plain commit, an amend, or the
+    /// first commit. A fetch, pull, clone, cherry-pick or rebase doesn't count.
+    public static func madeHere(_ commit: String, reflog: String) -> Bool {
+        let prefix = commit + " "
+        return reflog.split(whereSeparator: \.isNewline).contains { line in
+            guard line.hasPrefix(prefix) else { return false }
+            let subject = line.dropFirst(prefix.count)
+            return subject.hasPrefix("commit: ") || subject.hasPrefix("commit (amend): ")
+                || subject.hasPrefix("commit (initial): ")
         }
     }
 
@@ -562,13 +757,30 @@ public enum Verify {
 
     // MARK: - Results
 
+    /// timedOut: it ran past timeoutSeconds (time it spent waiting for a
+    /// lock not counted). waitTimedOut: it waited for a lock past
+    /// lockWaitSeconds and was stopped: a busy checkout, not something in the
+    /// change to fix.
     public enum State: String, Sendable {
         case queued, running, passed, failed
         case timedOut
         case cancelled
+        case waitTimedOut
 
-        public var isFailure: Bool { self == .failed || self == .timedOut }
+        /// Didn't pass: failed, timed out, or gave up waiting for a lock.
+        public var isFailure: Bool { isRepairable || self == .waitTimedOut }
+        /// Says something about the code: failed or ran too long. Waiting too
+        /// long for a lock doesn't, so it isn't handed to an agent to fix.
+        public var isRepairable: Bool { self == .failed || self == .timedOut }
         public var isSettled: Bool { self != .queued && self != .running }
+        /// As cortland-ctl verify prints it: timed_out, wait_timed_out, ...
+        public var jsonName: String {
+            switch self {
+            case .timedOut: return "timed_out"
+            case .waitTimedOut: return "wait_timed_out"
+            default: return rawValue
+            }
+        }
     }
 
     public struct CheckResult: Equatable, Sendable {
@@ -576,8 +788,29 @@ public enum Verify {
         public var command: String
         public var state: State = .queued
         public var exitCode = -1
+        /// From start to end, waits included.
         public var durationMs = 0
         public var outputTail = ""
+        /// Of durationMs, how long it waited for a lock.
+        public var lockWaitMs = 0
+        /// The lock it waited for last ("build/.lock").
+        public var lockName = ""
+        /// Running, and waiting for lockName now.
+        public var waiting = false
+        /// How it ended, when that needs saying (`endReason`).
+        public var reason = ""
+        /// Failing tests read from its output (Command.tests); safe
+        /// identifiers only.
+        public var tests: [String] = []
+        /// The replay of one failing test (Command.replay): the test, and how
+        /// it ended (queued: none ran; running: running now).
+        public var replayTest = ""
+        public var replayState: State = .queued
+        public var replayExitCode = -1
+        public var replayDurationMs = 0
+        public var replayTail = ""
+        /// Why it failed and wasn't replayed (`replayUnavailable`).
+        public var replayNote = ""
 
         public init(name: String, command: String, state: State = .queued, exitCode: Int = -1, durationMs: Int = 0,
                     outputTail: String = "") {
@@ -594,7 +827,9 @@ public enum Verify {
     /// command with its exit code and the tail of its output, at most
     /// `maxLines` lines of output across all of them. Empty when none failed.
     public static func failurePrompt(_ checks: [CheckResult], timeoutSeconds: Int, maxLines: Int = Verify.promptLines) -> String {
-        let failed = checks.filter { $0.state.isFailure }
+        // A wait for a lock that gave up, and a suspected intermittent
+        // failure, aren't the agent's to fix.
+        let failed = checks.filter { repairable($0) }
         if failed.isEmpty { return "" }
         let each = max(1, maxLines / failed.count)
         var p: [String] = [
@@ -639,22 +874,29 @@ public enum Verify {
         public var tree: String
         public var commands: [Command]
         public var checks: [CheckResult]
+        /// What it ran on and with (`Evidence`).
+        public var evidence: Evidence
 
-        /// The record of a finished run, nil unless every check passed and
-        /// its tree is known.
-        public init?(tree: String?, commands: [Command], checks: [CheckResult]) {
-            guard let tree, !tree.isEmpty, !checks.isEmpty, checks.allSatisfy({ $0.state == .passed }) else {
+        /// The record of a finished run, nil unless every check passed, its
+        /// tree is known, and its files didn't change while it ran.
+        public init?(tree: String?, commands: [Command], checks: [CheckResult], evidence: Evidence = Evidence()) {
+            guard let tree, !tree.isEmpty, !checks.isEmpty, checks.allSatisfy({ $0.state == .passed }),
+                  !evidence.inputsChanged else {
                 return nil
             }
             self.tree = tree
             self.commands = commands
             self.checks = checks
+            self.evidence = evidence
         }
 
-        /// Whether a run of `commands` on `tree` would test what this one did.
-        public func covers(commands other: [Command], tree now: String?) -> Bool {
-            guard let now, !now.isEmpty else { return false }
-            return now == tree && other == commands
+        /// Whether a run of `commands` on `tree` would test what this one
+        /// did: the same files, commands and limits (`config`), environment
+        /// and commit.
+        public func covers(commands other: [Command], tree now: String?, evidence e: Evidence? = nil) -> Bool {
+            guard let now, !now.isEmpty, now == tree, other == commands else { return false }
+            guard let e else { return true }
+            return e.config == evidence.config && e.environment == evidence.environment && e.revision == evidence.revision
         }
     }
 
@@ -670,7 +912,10 @@ public enum Verify {
     /// git can't tell (not a repository, or it failed). One git command at a
     /// time: cortlandd runs them on its event loop, the window on a
     /// background queue.
-    public static func treeFingerprint(_ root: String, git: @escaping GitEnvStep, done: @escaping (String?) -> Void) {
+    public static func treeFingerprint(_ root: String, git gitStep: @escaping GitEnvStep, done: @escaping (String?) -> Void) {
+        // core.fsmonitor names a program git runs: never one a repository's
+        // config chose (as Linux's git::runGit).
+        let git: GitEnvStep = { args, env, next in gitStep(["-c", "core.fsmonitor=false"] + args, env, next) }
         git(["rev-parse", "--git-path", "index"], [:]) { located in
             guard let located, located.succeeded else { return done(nil) }
             var index = located.stdout.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -216,14 +216,37 @@ nonisolated struct IPCAgentInfo: Codable, Sendable {
     let worktree: String?
     /// The pane's name; omitted when unnamed.
     var name: String? = nil
+    /// `agent_summary` only (Linux protocol §13.6), each omitted when unknown:
+    /// the session's title, the pane's directory, its repository's folder
+    /// name and branch, the agent's last reply, and the question it's asking.
+    var title: String? = nil
+    var cwd: String? = nil
+    var repo: String? = nil
+    var branch: String? = nil
+    var lastMessage: String? = nil
+    var question: IPCAgentQuestion? = nil
 
     enum CodingKeys: String, CodingKey {
-        case tab, agent, state, worktree, name
+        case tab, agent, state, worktree, name, title, cwd, repo, branch, question
         case paneID = "pane_id"
         case tabID = "tab_id"
         case sinceS = "since_s"
         case costUSD = "cost_usd"
+        case lastMessage = "last_message"
     }
+}
+
+/// A prompt with numbered choices on a ready agent's screen.
+nonisolated struct IPCAgentQuestion: Codable, Sendable, Equatable {
+    struct Choice: Codable, Sendable, Equatable {
+        let key: String
+        let label: String
+    }
+
+    let text: String
+    /// Omitted when empty.
+    var detail: String? = nil
+    let choices: [Choice]
 }
 
 nonisolated struct IPCResult: Codable, Sendable {
@@ -270,8 +293,23 @@ nonisolated struct IPCResult: Codable, Sendable {
     /// `verify_run`: true when nothing ran, the last run having passed on
     /// the same files with the same commands. Absent otherwise.
     var reused: Bool? = nil
+    /// `verify_run` with `wait`: what the checks ran on (`Verify.Evidence`).
+    var evidence: Verify.Evidence? = nil
     /// `approval_list`: currently parked approval cards.
     var approvals: [IPCApprovalCard]? = nil
+    /// `ping`: this build, so cortland-ctl can tell an older Cortland from an
+    /// unknown command.
+    var buildID: String? = nil
+    /// `focus_attention`: the pane raised, "" for none.
+    var paneID: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case panes, pane, agents, text, matched, commands, worktrees, cursor, truncated, validation, installation, update
+        case events, from, held, task, file, delivered, title, done, lead, workers
+        case root, status, passed, failed, checks, reused, approvals, evidence
+        case buildID = "build_id"
+        case paneID = "pane_id"
+    }
 
     init(
         panes: [IPCPaneInfo]? = nil,
@@ -316,31 +354,22 @@ nonisolated struct IPCWorkerEvent: Codable, Sendable, Equatable {
     var state: String? = nil
     var task: String? = nil
     var worker: String? = nil
+    /// What the worker said, or how its program ended, in full.
+    var text: String? = nil
+    /// The envelope waiting to be typed into the lead's pane for this event.
+    /// Not sent.
+    var envelope: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case type, name, at, state, task, worker
+        case type, name, at, state, task, worker, text
         case paneID = "pane_id"
         case exitCode = "exit_code"
     }
 }
 
-/// One check's result, for `verify_run` with `wait`.
-nonisolated struct IPCVerifyCheck: Codable, Sendable, Equatable {
-    let name: String
-    let command: String
-    /// passed, failed, timed_out or cancelled
-    let state: String
-    let exitCode: Int
-    let durationMS: Int
-    let outputTail: String
-
-    enum CodingKeys: String, CodingKey {
-        case name, command, state
-        case exitCode = "exit_code"
-        case durationMS = "duration_ms"
-        case outputTail = "output_tail"
-    }
-}
+/// One check's result, for `verify_run` with `wait`: as cortland-linux's
+/// verify::checkJson has it.
+typealias IPCVerifyCheck = Verify.CheckJSON
 
 /// A task's worker, for `task_status` and `task_accept`.
 nonisolated struct IPCTaskWorker: Codable, Sendable, Equatable {
@@ -352,12 +381,16 @@ nonisolated struct IPCTaskWorker: Codable, Sendable, Equatable {
     let paneID: String
     var agentStatus: String? = nil
     var running: Bool? = nil
+    /// Its proof, judged as the card judges it (Proof.workerResults).
+    var proof: JSONValue? = nil
+    var proofAsked: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, role, part, status, running
+        case id, role, part, status, running, proof
         case doneWhen = "done_when"
         case paneID = "pane_id"
         case agentStatus = "agent_status"
+        case proofAsked = "proof_asked"
     }
 }
 
@@ -463,6 +496,11 @@ nonisolated enum IPCCommandType {
     case agentStatus(paneID: UUID, status: String)
     case paneList
     case agentList
+    /// `agent_list`'s rows with title, repo, last message and question (Linux
+    /// protocol §13.6): every agent pane, or the one named.
+    case agentSummary(paneID: PaneRef?)
+    /// Raise the window on the next agent that needs the person.
+    case focusAttention
     case paneCurrent(paneID: PaneRef?)
     case paneSplit(paneID: PaneRef, direction: SplitDirection, cwd: String?, command: [String]?, focus: Bool, worktree: String?, name: String?, report: Bool = false)
     case paneMessage(paneID: PaneRef, text: String)
@@ -565,6 +603,14 @@ nonisolated enum IPCCommandType {
             return .command(.paneList)
         case "agent_list":
             return .command(.agentList)
+        case "agent_summary":
+            if let raw = command.paneID {
+                guard let paneID = PaneRef(raw) else { return .invalidArguments }
+                return .command(.agentSummary(paneID: paneID))
+            }
+            return .command(.agentSummary(paneID: nil))
+        case "focus_attention":
+            return .command(.focusAttention)
         case "pane_current":
             if let rawPaneID = command.paneID {
                 guard let paneID = PaneRef(rawPaneID) else { return .invalidArguments }

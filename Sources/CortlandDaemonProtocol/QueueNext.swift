@@ -1,0 +1,350 @@
+import Foundation
+
+// The next step for a stack's (or a loose item's) accepted work, from its
+// integration view (docs/queue.md in the Linux repository, "Integration" and
+// "The next step"; src/queuenext.{h,cpp} there). The queue panel's card, the
+// item drawer and `cortland-ctl queue integration` all say it through these,
+// so they agree. JSON only, so cortland-ctl uses it without the queue's core.
+public enum QueueNext {
+    private static func str(_ o: [String: JSONValue], _ k: String) -> String { o[k]?.stringValue ?? "" }
+    private static func obj(_ o: [String: JSONValue], _ k: String) -> [String: JSONValue] { o[k]?.objectValue ?? [:] }
+    private static func short7(_ s: String) -> String { s.isEmpty ? "nothing" : String(s.prefix(7)) }
+
+    /// Where an item's accepted commit is, in words.
+    static func whereText(_ inWhere: String, hasPr: Bool) -> String {
+        switch inWhere {
+        case "merged": return "merged"
+        case "other_branch": return "merged into another branch"
+        case "on_pr": return "on the PR"
+        case "published": return "published, by Cortland's record"
+        case "no": return hasPr ? "not on the PR" : "not published"
+        case "unknown": return "unknown"
+        case "not_accepted": return "not accepted yet"
+        default: return inWhere
+        }
+    }
+
+    /// {status, headline, tone, reason, pr?, onto?, remains, action, label,
+    /// enabled, note?, problem?, view_url?, expect_commit?, expect_base?, ci?,
+    /// merge?}. `action` is the one thing to do, never more.
+    public static func nextStep(_ v: [String: JSONValue], gh: Bool = true) -> [String: JSONValue] {
+        let status = str(v, "status")
+        let next = str(v, "next_action")
+        let pr = obj(v, "pr")
+        let base = obj(v, "base")
+        let hasPr = !str(pr, "url").isEmpty
+        let number = pr["number"]?.intValue ?? 0
+        let prLabel = number != 0 ? "PR #\(number)" : "the PR"
+        var out: [String: JSONValue] = ["status": .string(status), "reason": .string(str(v, "reason"))]
+        if hasPr {
+            var p: [String: JSONValue] = ["label": .string(number != 0 ? "PR #\(number)" : "PR"), "url": .string(str(pr, "url"))]
+            if !str(pr, "branch").isEmpty { p["branch"] = .string(str(pr, "branch")) }
+            if !str(pr, "base").isEmpty { p["onto"] = .string(str(pr, "base")) }
+            if !str(pr, "state").isEmpty { p["state"] = .string(str(pr, "state")) }
+            out["pr"] = .object(p)
+        }
+        let onto = hasPr && !str(pr, "base").isEmpty ? str(pr, "base") : str(base, "onto")
+        if !onto.isEmpty { out["onto"] = .string(onto) }
+
+        var remains: [JSONValue] = []
+        var missing = 0
+        for x in v["outstanding"]?.arrayValue ?? [] {
+            let o = x.objectValue ?? [:]
+            let kind = str(o, "kind") == "fix" ? "fix" : "phase"
+            var r: [String: JSONValue] = ["id": .string(str(o, "id")), "kind": .string(kind), "title": .string(str(o, "title")),
+                                          "in": .string(str(o, "in"))]
+            if !str(o, "why").isEmpty { r["why"] = .string(str(o, "why")) }
+            var line = str(o, "title").isEmpty ? str(o, "id") : "\(str(o, "id")) · \(str(o, "title"))"
+            if kind == "fix" { line += " (fix)" }
+            let elsewhere = str(o, "in") == "other_branch"
+            if !elsewhere { missing += 1 }
+            line += ": " + ((elsewhere || str(o, "in") == "not_accepted") && !str(o, "why").isEmpty
+                ? str(o, "why") : whereText(str(o, "in"), hasPr: hasPr))
+            r["line"] = .string(line)
+            remains.append(.object(r))
+        }
+        out["remains"] = .array(remains)
+        func accepted(_ n: Int) -> String { n == 1 ? "1 accepted item" : "\(n) accepted items" }
+
+        var headline = "", tone = "", action = "", label = "", note = ""
+        var enabled = false
+        switch status {
+        case "in_progress":
+            headline = "In progress"
+            tone = "sub"
+        case "waiting":
+            headline = hasPr
+                ? "\(prLabel) was merged into \(str(pr, "base").isEmpty ? "an unknown branch" : str(pr, "base")), not \(str(obj(v, "target"), "branch"))"
+                : "Waiting for its base"
+            tone = "blocked"
+        case "not_published":
+            headline = onto.isEmpty ? "Not on a PR yet" : "Not on a PR yet · onto \(onto)"
+            tone = "needs"
+        case "published":
+            headline = "\(prLabel) has everything accepted"
+            tone = "done"
+        case "outstanding":
+            headline = next == "open_new_pr" ? "\(prLabel) merged without \(accepted(missing))" : "\(prLabel) is missing \(accepted(missing))"
+            tone = next == "open_new_pr" ? "blocked" : "needs"
+        case "merged":
+            headline = "Merged"
+            tone = "done"
+        case "closed":
+            headline = "\(prLabel) was closed without merging"
+            tone = "blocked"
+        case "diverged":
+            headline = "\(hasPr ? prLabel : "Its branch") changed outside Cortland"
+            tone = "blocked"
+        default:
+            headline = next == "retry" ? "No record of what was accepted"
+                : next == "refresh" ? "Unknown until checked" : "Unknown: this repository can't tell"
+            tone = "blocked"
+        }
+
+        switch next {
+        case "open_pr":
+            action = "open_pr"
+            label = "Open PR"
+            enabled = gh
+        case "push_to_pr":
+            let foreign = v["external_push"]?.boolValue ?? false
+            action = foreign ? "preview_push" : "push_to_pr"
+            label = foreign ? "Preview update" : "Update PR"
+            enabled = gh
+            if foreign { note = "Someone else pushed to \(prLabel)'s branch: preview what's there before updating it" }
+        case "refresh":
+            action = "refresh"
+            label = "Refresh"
+            enabled = true
+        case "none":
+            action = hasPr ? "view_pr" : "none"
+            if hasPr {
+                label = "View PR"
+                enabled = true
+            }
+        case "wait":
+            action = "wait"
+        case "open_new_pr":
+            action = "open_new_pr"
+            note = "\(prLabel) is merged: Update PR can't add to it, and Cortland doesn't open a second PR for the same "
+                + "work. Open a new PR for what remains yourself."
+        case "retry":
+            action = "retry"
+            note = "Retry the item named, then accept it again: nothing is published without a recorded commit"
+        case "resolve":
+            action = "resolve"
+            note = "Cortland won't update it: look at \(hasPr ? prLabel : "the branch") and origin yourself, then refresh"
+        default:
+            action = "none"
+        }
+        let merge = obj(v, "candidate")
+        if str(merge, "action") == "fix_conflicts" && ["open_pr", "push_to_pr", "preview_push"].contains(action) {
+            action = "fix_conflicts"
+            label = str(merge, "label")
+            enabled = true
+            note = ""
+        }
+        if status == "published" {
+            let into = onto.isEmpty ? str(obj(v, "target"), "branch") : onto
+            let head = str(pr, "head"), tried = str(merge, "state")
+            let current = !head.isEmpty && head == str(obj(v, "accepted"), "commit")
+            let ci = current ? obj(pr, "ci") : [:]
+            if !ci.isEmpty { out["ci"] = .object(ci) }
+            let ciState = str(ci, "state"), github = str(pr, "merge_state")
+            let conflict = tried == "conflict"
+                || ((merge.isEmpty || tried == "unknown") && current && str(pr, "mergeable") == "CONFLICTING")
+            if conflict {
+                headline = tried == "conflict" ? str(merge, "headline") : "Conflict with \(into)"
+                tone = "blocked"
+                action = "fix_conflicts"
+                label = "Fix conflicts"
+            } else if ciState == "fail" {
+                let failed = (ci["checks"]?.arrayValue ?? []).compactMap { $0.objectValue }.filter { str($0, "state") == "fail" }
+                    .map { str($0, "name") }
+                headline = "CI failed · \(failed.first ?? "")"
+                if failed.count > 1 { headline += " +\(failed.count - 1)" }
+                tone = "blocked"
+                action = "repair_pr"
+                label = "Repair PR"
+                enabled = gh
+                if github == "BEHIND" {
+                    note = "\(into) has moved since this run and may have fixed it already: try updating \(prLabel)'s branch "
+                        + "from \(into) first"
+                }
+            } else if ciState == "pending" {
+                headline = "CI running"
+                tone = "run"
+            } else if ciState == "pass" {
+                let why = github == "BLOCKED" ? "GitHub blocks the merge"
+                    : github == "BEHIND" ? "Behind \(into)" : github == "DRAFT" ? "Draft" : "Ready to merge"
+                headline = "All checks passed · \(why)"
+            }
+        }
+        if ["open_pr", "push_to_pr", "preview_push", "repair_pr"].contains(action) && !gh {
+            note = "\(label) needs the GitHub CLI (gh) on cortlandd's PATH"
+        }
+        if v["publishing"]?.boolValue == true {
+            action = "publishing"
+            label = hasPr ? "Updating PR\u{2026}" : "Opening PR\u{2026}"
+            enabled = false
+            note = "Cortland is pushing the branch and asking GitHub. This shows the PR when it's done"
+        } else if enabled && action != "view_pr" && !str(v, "publish_error").isEmpty {
+            out["problem"] = .string("The last try failed: \(str(v, "publish_error"))")
+        }
+        if ["open_pr", "push_to_pr", "preview_push"].contains(action) {
+            let commit = str(obj(v, "accepted"), "commit")
+            if !commit.isEmpty { out["expect_commit"] = .string(commit) }
+            if !onto.isEmpty { out["expect_base"] = .string(onto) }
+        }
+        if hasPr && (action == "view_pr" || status == "published" || status == "merged") { out["view_url"] = .string(str(pr, "url")) }
+        if !merge.isEmpty { out["merge"] = .object(merge) }
+        out["headline"] = .string(headline)
+        out["tone"] = .string(tone)
+        out["action"] = .string(action)
+        out["label"] = .string(label)
+        out["enabled"] = .bool(enabled)
+        if !note.isEmpty { out["note"] = .string(note) }
+        return out
+    }
+
+    /// The view as text for a terminal: a heading line, then PR, accepted,
+    /// published, what remains, why, next and evidence, one per line.
+    public static func integrationText(_ v: [String: JSONValue], gh: Bool = true) -> String {
+        let n = nextStep(v, gh: gh)
+        let kind = str(v, "kind") == "loose" ? "item" : "stack"
+        var out = "\(str(v, "title")) (\(kind) \(str(v, "unit"))): \(str(n, "headline"))\n"
+        func line(_ key: String, _ text: String) {
+            guard !text.isEmpty else { return }
+            let k = key.isEmpty ? "" : key + ":"
+            out += "  \(k.padding(toLength: max(10, k.count), withPad: " ", startingAt: 0)) \(text)\n"
+        }
+        line("Status", str(v, "status"))
+        let pr = obj(v, "pr")
+        if !str(pr, "url").isEmpty {
+            var bits: [String] = []
+            if !str(pr, "branch").isEmpty { bits.append("head \(str(pr, "branch"))") }
+            if !str(pr, "base").isEmpty { bits.append("onto \(str(pr, "base"))") }
+            if !str(pr, "state").isEmpty { bits.append(str(pr, "state").lowercased()) }
+            let number = pr["number"]?.intValue ?? 0
+            line("PR", "\(number != 0 ? "#\(number) " : "")\(str(pr, "url"))\(bits.isEmpty ? "" : " (\(bits.joined(separator: ", ")))")")
+        } else if !str(n, "onto").isEmpty {
+            line("PR", "none yet; Open PR goes onto \(str(n, "onto"))")
+        } else if !str(obj(v, "base"), "waits").isEmpty {
+            line("PR", "none yet: \(str(obj(v, "base"), "waits"))")
+        }
+        let a = obj(v, "accepted")
+        if !a.isEmpty { line("Accepted", "\(str(a, "branch")) at \(short7(str(a, "commit"))) (\(str(a, "item")))") }
+        let p = obj(v, "published")
+        if !p.isEmpty {
+            line("Published", str(p, "at").isEmpty ? short7(str(p, "commit")) : "\(short7(str(p, "commit"))) at \(str(p, "at"))")
+        }
+        if v["remote_head"] != nil {
+            line("Origin", "\(str(pr, "branch")) is at \(short7(str(v, "remote_head")))"
+                + (v["external_push"]?.boolValue == true ? " (pushed from elsewhere)" : ""))
+        }
+        let remains = n["remains"]?.arrayValue ?? []
+        for (i, r) in remains.enumerated() { line(i == 0 ? "Remains" : "", str(r.objectValue ?? [:], "line")) }
+        if remains.isEmpty { line("Remains", "nothing") }
+        line("Why", str(v, "reason"))
+        let ci = obj(n, "ci")["checks"]?.arrayValue ?? []
+        for (i, c) in ci.enumerated() {
+            let o = c.objectValue ?? [:]
+            line(i == 0 ? "CI" : "", "- \(str(o, "name")): \(str(o, "summary"))")
+        }
+        let m = obj(v, "candidate")
+        if !m.isEmpty {
+            line("Merge", str(m, "headline"))
+            for f in m["files"]?.arrayValue ?? [] { line("", "- " + str(f.objectValue ?? [:], "line")) }
+            for c in m["checks"]?.arrayValue ?? [] {
+                let o = c.objectValue ?? [:]
+                let reason = str(o, "reason")
+                line("", "- \(str(o, "name")): \(reason.isEmpty ? str(o, "state") : reason)")
+            }
+            line("", str(m, "reason"))
+            line("", str(m, "expected"))
+            line("", str(m, "note"))
+            let unit = str(v, "unit"), act = str(m, "action")
+            switch act {
+            case "check": line("", "\(str(m, "label")): cortland-ctl queue check-merge \(unit)")
+            case "cancel": line("", "\(str(m, "label")): cortland-ctl queue check-merge \(unit) --cancel")
+            case "refresh": line("", "Refresh: cortland-ctl queue integration \(unit) --refresh")
+            case "fix_conflicts": line("", "\(str(m, "label")): from its card in the Queue panel")
+            default: break
+            }
+        }
+        let action = str(n, "action")
+        let nextText: String
+        switch action {
+        case "open_pr", "push_to_pr", "preview_push":
+            nextText = "\(str(n, "label")), from its card in the Queue panel (cortland-ctl doesn't publish)"
+        case "fix_conflicts": nextText = "Fix conflicts, from its card in the Queue panel (nothing is pushed)"
+        case "repair_pr": nextText = "Repair PR, from its card in the Queue panel (nothing is pushed)"
+        case "refresh": nextText = "Refresh: cortland-ctl queue integration \(str(v, "unit")) --refresh"
+        case "view_pr": nextText = "nothing to do (View PR: \(str(pr, "url")))"
+        case "publishing": nextText = "wait: its PR is being opened or updated now"
+        case "wait": nextText = "wait: \(str(v, "reason"))"
+        case "none": nextText = "nothing to do"
+        case "open_new_pr": nextText = "a new PR for what remains, by hand (nothing is pushed)"
+        case "retry": nextText = "retry the item named, then accept it again (nothing is pushed)"
+        default: nextText = "resolve it by hand (nothing is pushed)"
+        }
+        line("Next", nextText)
+        line("", str(n, "note"))
+        line("", str(n, "problem"))
+        let ev = obj(v, "evidence")
+        if !ev.isEmpty {
+            var e = str(ev, "state")
+            if let age = ev["age_secs"]?.doubleValue {
+                e += ", checked \(Int64(age)) s ago"
+            } else if e == "missing" {
+                e += ", not checked yet"
+            }
+            if !str(ev, "error").isEmpty { e += ": " + str(ev, "error") }
+            line("Evidence", e)
+        }
+        return out
+    }
+
+    /// The landed-work audit as text for a terminal.
+    public static func auditText(_ a: [String: JSONValue]) -> String {
+        var out = ""
+        let scope = obj(a, "scope")
+        let id = str(scope, "id")
+        out += "\(id.isEmpty ? "Whole queue" : "\(str(scope, "title")) (\(str(scope, "kind")) \(id))"): \(str(a, "headline"))\n"
+        let target = obj(a, "target"), ev = obj(a, "evidence")
+        out += "  Target:   origin's \(str(target, "branch")) at \(str(target, "commit").isEmpty ? "an unknown commit" : str(target, "commit"))\n"
+        out += "  Evidence: \(str(ev, "state"))\(str(ev, "checked_at").isEmpty ? "" : ", checked " + str(ev, "checked_at"))\n"
+        func section(_ title: String, _ lines: [String]) {
+            guard !lines.isEmpty else { return }
+            out += "\n\(title) (\(lines.count))\n"
+            for l in lines { out += "  \(l)\n" }
+        }
+        func lines(_ key: String, _ field: String = "line", _ status: String = "") -> [String] {
+            (a[key]?.arrayValue ?? []).compactMap { v -> String? in
+                let o = v.objectValue ?? [:]
+                return status.isEmpty || str(o, "status") == status ? str(o, field) : nil
+            }
+        }
+        section("Not landed", lines("accepted", "line", "absent"))
+        section("Not found, no PR recorded", lines("accepted", "line", "no_record"))
+        section("Can't be verified", lines("accepted", "line", "unverifiable"))
+        section("Unknown", lines("accepted", "line", "unknown"))
+        section("Records missing", lines("gaps", "text"))
+        section("Unresolved", lines("unresolved"))
+        section("Landed", lines("accepted", "line", "landed"))
+        section("Left out", lines("excluded"))
+        section("PRs (having a commit isn't landing it)", lines("prs"))
+        section("No PR recorded", lines("missing_prs"))
+        var next: [String] = []
+        for v in a["next"]?.arrayValue ?? [] {
+            let o = v.objectValue ?? [:]
+            var t = str(o, "text")
+            if !str(o, "url").isEmpty { t += "\n      " + str(o, "url") }
+            if !str(o, "command").isEmpty { t += "\n      $ " + str(o, "command") }
+            next.append(t)
+        }
+        section("Next, yours to do", next)
+        out += "\n\(str(a, "note"))\n"
+        return out
+    }
+}

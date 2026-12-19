@@ -20,9 +20,16 @@ public struct Config: Codable {
     public var sessionTitles: SessionTitlesConfig?  // Make optional for backwards compatibility
     public var skills: SkillsConfig?  // Make optional for backwards compatibility
     public var sessions: SessionsConfig?  // Make optional for backwards compatibility
+    /// `[alarm]`: the risky change alarm. Optional for backwards compatibility.
+    public var alarm: AlarmConfig?
+    /// `[queue]`: the work queue. Optional for backwards compatibility.
+    public var queue: QueueConfig?
     /// Per-project checks after an agent turn (`Verify`). Nil when the file
     /// has no `[verify]` section.
     public var verify: VerifyConfig?
+    /// `[onboarding]`: first-run setup. Nil (no section) is an existing
+    /// install, never shown it; see `OnboardingConfig`.
+    public var onboarding: OnboardingConfig?
 
     /// True when this value is the defaults returned because the on-disk file
     /// existed but could not be read or parsed — as opposed to a legitimate
@@ -39,6 +46,9 @@ public struct Config: Codable {
         case skills
         case sessions
         case verify
+        case alarm
+        case queue
+        case onboarding
     }
 
     public init() {
@@ -59,7 +69,15 @@ public struct Config: Codable {
         self.sessionTitles = SessionTitlesConfig()
         self.skills = SkillsConfig()
         self.sessions = SessionsConfig()
+        self.alarm = AlarmConfig()
+        self.queue = QueueConfig()
     }
+
+    /// `[queue] enabled`; on when the file doesn't say.
+    var queueEnabled: Bool { queue?.enabled ?? true }
+
+    /// `[alarm] enabled`; on when the file doesn't say.
+    var alarmEnabled: Bool { alarm?.enabled ?? true }
 
     public static func load(from path: String = "~/.config/cortland/config.toml") -> Config {
         let expandedPath = NSString(string: path).expandingTildeInPath
@@ -168,8 +186,10 @@ clipboard_write = true
 mouse_autohide = true
 # audible_bell: true | false — play a sound on the terminal bell.
 audible_bell = false
-# restore_session: true | false — restore tabs and working dirs on launch.
-restore_session = true
+# restore_session: true | false. Reopens every tab, split, and directory from
+#   last time, including idle shells. Off by default: sessions kept running
+#   when you quit (agents, servers) come back on their own either way.
+restore_session = false
 # confirm_close: true | false — ask before Cmd+W / Shift+Cmd+W closes a tab or pane,
 # and before quitting with idle agents or commands running.
 confirm_close = true
@@ -345,6 +365,21 @@ timeout_seconds = 600
 # most max_auto_rounds times in a row (reset when the checks pass).
 auto_send = false
 max_auto_rounds = 2
+
+[alarm]
+# enabled: after each agent turn, look through what changed for leaked keys,
+#   edited git hooks and CI files, new install scripts and weakened tests, and
+#   say so on the agent's row in the Agents panel. Fixed rules on this
+#   computer, no AI. It only warns. Ignored warnings are listed in
+#   Preferences ▸ Agents and kept in ~/.config/cortland/risk-ignores.json.
+enabled = true
+
+[queue]
+# The work queue: a per-repository backlog of specs in <repo>/.cortland/queue,
+#   one Markdown file per item, each run by a worker in its own worktree
+#   (cortland-ctl queue add | list | show | ready | unready | drop | order).
+# enabled: false turns it off: queue requests fail, saying so.
+enabled = true
 
 [session_titles]
 # The Agents panel titles each agent session in a few words: the agent's own
@@ -526,7 +561,7 @@ public struct BehaviorConfig: Codable {
         self.clipboardWrite = true
         self.mouseAutohide = true
         self.audibleBell = false
-        self.restoreSession = true
+        self.restoreSession = false
         self.confirmClose = true
     }
 
@@ -876,5 +911,99 @@ nonisolated public struct SkillsConfig: Codable, Equatable, Sendable {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
         delegate = try container.decodeIfPresent(Bool.self, forKey: .delegate) ?? delegate
+    }
+}
+
+/// `[onboarding]`: first-run setup (OnboardingWindowController), as Linux
+/// keeps it. `done = false` is written on the launch that created config.toml,
+/// so setup waits for a launch it can show on, and `true` once it's put away.
+/// A config without the key is an existing user, never shown it.
+nonisolated public struct OnboardingConfig: Codable, Equatable, Sendable {
+    public var done: Bool?
+
+    public init(done: Bool? = nil) {
+        self.done = done
+    }
+}
+
+/// `[alarm]`: the risky change alarm (`RiskAlarm`).
+nonisolated public struct AlarmConfig: Codable, Equatable, Sendable {
+    /// Warn about risky changes an agent makes.
+    public var enabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+    }
+
+    public init(enabled: Bool = true) {
+        self.enabled = enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
+    }
+}
+
+/// `[queue]`: the work queue (docs/queue.md in the Linux repository). cortlandd
+/// reads the same keys from config.toml; every one but `enabled` is kept here
+/// only as written, so saving the config never drops it.
+nonisolated public struct QueueConfig: Codable, Equatable, Sendable {
+    /// The queue on or off.
+    public var enabled: Bool
+    public var maxRunning: Int?
+    public var heavyChecks: Int?
+    public var checkWait: String?
+    public var worker: String?
+    public var reviewer: String?
+    public var review: String?
+    public var leadTimeout: String?
+    public var idleTimeout: String?
+    public var timeout: String?
+    public var retainDays: Int?
+    public var autoResume: Int?
+    public var maxReviewRounds: Int?
+    public var followups: String?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case maxRunning = "max_running"
+        case heavyChecks = "heavy_checks"
+        case checkWait = "check_wait"
+        case worker, reviewer, review
+        case leadTimeout = "lead_timeout"
+        case idleTimeout = "idle_timeout"
+        case timeout
+        case retainDays = "retain_days"
+        case autoResume = "auto_resume"
+        case maxReviewRounds = "max_review_rounds"
+        case followups
+    }
+
+    public init(enabled: Bool = true) {
+        self.enabled = enabled
+    }
+
+    /// Each key read on its own: one of the wrong type is left out rather
+    /// than failing the whole config (check_wait may be a number or a bool).
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? enabled
+        maxRunning = try? c.decodeIfPresent(Int.self, forKey: .maxRunning)
+        heavyChecks = try? c.decodeIfPresent(Int.self, forKey: .heavyChecks)
+        checkWait = (try? c.decodeIfPresent(String.self, forKey: .checkWait))
+            ?? (try? c.decodeIfPresent(Int.self, forKey: .checkWait)).map(String.init)
+        worker = try? c.decodeIfPresent(String.self, forKey: .worker)
+        reviewer = try? c.decodeIfPresent(String.self, forKey: .reviewer)
+        review = try? c.decodeIfPresent(String.self, forKey: .review)
+        leadTimeout = try? c.decodeIfPresent(String.self, forKey: .leadTimeout)
+        idleTimeout = try? c.decodeIfPresent(String.self, forKey: .idleTimeout)
+        timeout = try? c.decodeIfPresent(String.self, forKey: .timeout)
+        retainDays = try? c.decodeIfPresent(Int.self, forKey: .retainDays)
+        autoResume = try? c.decodeIfPresent(Int.self, forKey: .autoResume)
+        maxReviewRounds = try? c.decodeIfPresent(Int.self, forKey: .maxReviewRounds)
+        followups = try? c.decodeIfPresent(String.self, forKey: .followups)
     }
 }

@@ -1,4 +1,6 @@
 import Cocoa
+import CortlandCore
+import CortlandProof
 import CortlandTelemetryCore
 
 protocol AgentDashboardDelegate: AnyObject {
@@ -22,12 +24,18 @@ protocol AgentDashboardDelegate: AnyObject {
     func agentDashboard(_ dashboard: AgentDashboardViewController, didOpenHeadless paneID: UUID, title: String, keep: Bool)
     /// Esc in the inbox: close the agent view. False when none is open.
     func agentDashboardCloseAgentView(_ dashboard: AgentDashboardViewController) -> Bool
+    /// A risky change warning's Show change: `paneID`'s change to `path`
+    /// (repository-relative, in `root`), at `line` (0: the whole file).
+    func agentDashboard(_ dashboard: AgentDashboardViewController, showRiskyChangeIn root: String, path: String, line: Int,
+                        followingPane paneID: UUID)
 }
 
 extension AgentDashboardDelegate {
     func agentDashboardHeadless(_ dashboard: AgentDashboardViewController) -> [AgentDashboardViewController.HeadlessEntry] { [] }
     func agentDashboard(_ dashboard: AgentDashboardViewController, didOpenHeadless paneID: UUID, title: String, keep: Bool) {}
     func agentDashboardCloseAgentView(_ dashboard: AgentDashboardViewController) -> Bool { false }
+    func agentDashboard(_ dashboard: AgentDashboardViewController, showRiskyChangeIn root: String, path: String, line: Int,
+                        followingPane paneID: UUID) {}
 }
 
 /// The Agents panel: edits waiting for review on top, then the inbox, one row
@@ -103,6 +111,14 @@ final class AgentDashboardViewController: NSViewController {
         var headlessChecks: HeadlessChecksState? = nil
         /// What its status says when its checks moved it up: still done.
         var statusBucket: AgentInbox.Bucket? = nil
+        /// Its risky change warnings (`RiskCenter`): the most serious, and how
+        /// many more.
+        var risk: RiskRowSummary? = nil
+        /// What it showed of its work (`ProofInbox`): a line, or a proof card.
+        var proof: ProofInbox.Row? = nil
+        /// A proof card kept after its pane closed (`ProofCenter.kept`): a
+        /// click opens the card, never a pane.
+        var keptProof = false
     }
 
     /// A worker cortlandd runs with no pane, as the inbox lists it.
@@ -134,6 +150,11 @@ final class AgentDashboardViewController: NSViewController {
     /// landed there.
     private static let filesLineIdentifier = "turnFiles"
     private static let checksLineIdentifier = "headlessChecks"
+    private static let riskLineIdentifier = "riskWarnings"
+    private static let proofLineIdentifier = "proofLine"
+
+    /// The risky changes of the row whose warning line was clicked.
+    private var riskPanel: RiskWarningsPanel?
 
     /// Red when they failed or can't run, amber while running, sent back or
     /// waiting for approval, else muted.
@@ -162,6 +183,12 @@ final class AgentDashboardViewController: NSViewController {
             self,
             selector: #selector(paneAgentStateChanged(_:)),
             name: .paneAgentStateChanged,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(proofsChanged),
+            name: .paneProofsChanged,
             object: nil
         )
         NotificationCenter.default.addObserver(
@@ -210,6 +237,12 @@ final class AgentDashboardViewController: NSViewController {
             self,
             selector: #selector(agentStateChanged),
             name: .headlessWorkersChanged,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(agentStateChanged),
+            name: .riskWarningsChanged,
             object: nil
         )
     }
@@ -385,6 +418,8 @@ final class AgentDashboardViewController: NSViewController {
         reload()
     }
 
+    @objc private func proofsChanged() { reload() }
+
     @objc private func paneDidClose(_ notification: Notification) {
         guard let pane = notification.object as? PaneModel else { return }
         turnFiles.remove(paneID: pane.id)
@@ -426,6 +461,12 @@ final class AgentDashboardViewController: NSViewController {
                     currentState: pane.agentState,
                     currentTurnStartedAt: pane.terminalViewController?.turnSnapshotRequestedAt
                 )
+                // A pane on no task that changed interface files is asked once a turn for proof.
+                if pane.agentState == .done, result.turnStartedAt == pane.terminalViewController?.turnSnapshotRequestedAt {
+                    ProofCenter.shared.askPaneIfDue(paneID: paneID, turnStartedAt: result.turnStartedAt,
+                                                    turnFiles: result.files.map(\.path),
+                                                    root: result.repositoryRoot ?? pane.currentDirectory)
+                }
                 self.reload()
             }
         }
@@ -436,13 +477,54 @@ final class AgentDashboardViewController: NSViewController {
         reloadApprovals()
         let tabs = delegate?.agentDashboardTabs(self) ?? []
         updateFooter(tabs)
-        apply(AgentInbox.sort(Self.rows(
+        var rows = Self.rows(
             tabs: tabs,
             held: Set(ApprovalQueue.shared.pending.compactMap(\.paneID)),
             files: turnFiles,
             checks: VerifyModel.shared?.paneChecks ?? [:],
-            headless: delegate?.agentDashboardHeadless(self) ?? []
-        )))
+            headless: delegate?.agentDashboardHeadless(self) ?? [],
+            risks: Self.riskSummaries(tabs)
+        )
+        addProofs(&rows, tabs: tabs)
+        apply(AgentInbox.sort(rows))
+    }
+
+    /// Each row's proof (`ProofCenter`), and a row for each proof card kept
+    /// after its pane closed.
+    private func addProofs(_ rows: inout [Row], tabs: [TabModel]) {
+        let center = ProofCenter.shared
+        let panes = Dictionary(tabs.flatMap(\.panes).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var seen: [UUID: (agent: String, row: ProofInbox.Row?, worker: String)] = [:]
+        for i in rows.indices {
+            let id = rows[i].paneID
+            let pane = panes[id]
+            let entry = turnFiles.entries[id]
+            let root = entry?.repositoryRoot ?? pane?.currentDirectory ?? ""
+            let checks = rows[i].checks.map(VerifySummary.paneText) ?? rows[i].headlessChecks?.text ?? ""
+            let done = (pane?.agentState ?? .done) == .done
+            let proof = center.row(paneID: id, paneDone: done, turnFiles: entry?.files.map(\.path) ?? [], root: root,
+                                   risky: rows[i].risk != nil, checksText: checks)
+            rows[i].proof = proof
+            seen[id] = (rows[i].title, proof, proof == nil ? "" : (rows[i].task == nil ? "" : rows[i].title))
+        }
+        center.reloaded(seen, live: Set(rows.map(\.paneID)))
+        let listed = Set(rows.map(\.paneID))
+        for k in center.kept where !listed.contains(k.paneID) {
+            var row = Row(paneID: k.paneID, bucket: .done, since: Date(), title: k.agent)
+            row.proof = k.row
+            row.keptProof = true
+            row.lastReply = "Its pane has closed"
+            rows.append(row)
+        }
+    }
+
+    /// Each pane's risky change warnings, for its row.
+    private static func riskSummaries(_ tabs: [TabModel]) -> [UUID: RiskRowSummary] {
+        var out: [UUID: RiskRowSummary] = [:]
+        for pane in tabs.flatMap(\.panes) {
+            if let summary = RiskCenter.shared.summary(paneID: pane.id) { out[pane.id] = summary }
+        }
+        return out
     }
 
     /// One row per agent pane, unsorted. A pane is listed once an agent has
@@ -455,7 +537,8 @@ final class AgentDashboardViewController: NSViewController {
         held: Set<UUID>,
         files: TurnChangedFilesStore,
         checks: [UUID: VerifyModel.PaneChecks] = [:],
-        headless: [HeadlessEntry] = []
+        headless: [HeadlessEntry] = [],
+        risks: [UUID: RiskRowSummary] = [:]
     ) -> [Row] {
         var ledBy: [UUID: TabTaskSummary] = [:]
         var workerOf: [UUID: (task: TabTaskSummary, worker: TabTaskSummary.Worker)] = [:]
@@ -474,9 +557,12 @@ final class AgentDashboardViewController: NSViewController {
                 let approval = held.contains(pane.id)
                 guard pane.agentState != .idle || telemetry != nil || task != nil
                         || pane.failedCommandAttention || approval else { continue }
-                let bucket = AgentInbox.bucket(
+                let stateBucket = AgentInbox.bucket(
                     state: pane.agentState, approvalWaiting: approval, commandFailed: pane.failedCommandAttention
                 )
+                // Warnings that need the person move a finished agent up; its status still says done.
+                let risk = risks[pane.id]
+                let bucket = AgentInbox.withRisk(stateBucket, counts: risk?.counts ?? false)
                 let title = rowTitle(
                     name: pane.name,
                     workerID: worker?.worker.id,
@@ -493,7 +579,7 @@ final class AgentDashboardViewController: NSViewController {
                     paneID: pane.id,
                     parentPane: worker?.task.leadPane,
                     bucket: bucket,
-                    since: bucket == .failed ? pane.failedCommandAttentionChangedAt : pane.agentStateChangedAt,
+                    since: stateBucket == .failed ? pane.failedCommandAttentionChangedAt : pane.agentStateChangedAt,
                     title: title,
                     workerNote: worker.flatMap { workerNote(status: $0.worker.status) },
                     task: task.map { $0.title.isEmpty ? $0.id : "\($0.id) · \($0.title)" },
@@ -505,7 +591,9 @@ final class AgentDashboardViewController: NSViewController {
                     startedAt: pane.agentStartedAt,
                     files: AgentRowFiles.make(paneIDs: [pane.id], store: files),
                     checks: checks[pane.id],
-                    isActive: tab.isActive && tab.activePane?.id == pane.id
+                    isActive: tab.isActive && tab.activePane?.id == pane.id,
+                    statusBucket: bucket == stateBucket ? nil : stateBucket,
+                    risk: risk
                 ))
             }
         }
@@ -739,6 +827,14 @@ final class AgentDashboardViewController: NSViewController {
             delegate?.agentDashboard(self, didRequestTurnChangesIn: root, followingPane: paneID, focusedFilePath: nil)
             return
         }
+        if rows[row].keptProof || (rows[row].proof != nil && clickedLine(row: row, identifier: Self.proofLineIdentifier)) {
+            ProofCenter.shared.showCard(paneID: rows[row].paneID, over: view.window)
+            return
+        }
+        if rows[row].risk != nil, clickedLine(row: row, identifier: Self.riskLineIdentifier) {
+            showRiskyChanges(rows[row])
+            return
+        }
         // Asks about the verify.toml; cortlandd runs the checks once it's allowed.
         if let checks = rows[row].headlessChecks, checks.state == "approval", !checks.root.isEmpty,
            clickedLine(row: row, identifier: Self.checksLineIdentifier) {
@@ -748,11 +844,27 @@ final class AgentDashboardViewController: NSViewController {
         open(rows[row], keep: false)
     }
 
+    /// The row's risky changes, each with Show change and Ignore.
+    private func showRiskyChanges(_ row: Row) {
+        guard let window = view.window else { return }
+        riskPanel?.close()
+        let panel = RiskWarningsPanel(paneID: row.paneID, agentName: row.title)
+        panel.onShowChange = { [weak self] warning in
+            guard let self else { return }
+            self.delegate?.agentDashboard(self, showRiskyChangeIn: warning.root, path: warning.finding.path,
+                                          line: warning.finding.line, followingPane: row.paneID)
+        }
+        panel.onClose = { [weak self] in self?.riskPanel = nil }
+        riskPanel = panel
+        panel.show(over: window)
+    }
+
     /// Enter on the selected row focuses its pane, or shows a headless
     /// worker in the agent view; Cmd+Return keeps a headless one in a tab.
     private func openSelectedRow(keep: Bool) {
         let row = tableView.selectedRow
         guard row >= 0 && row < rows.count else { return }
+        if rows[row].keptProof { return ProofCenter.shared.showCard(paneID: rows[row].paneID, over: view.window) }
         open(rows[row], keep: keep)
     }
 
@@ -782,6 +894,14 @@ final class AgentDashboardViewController: NSViewController {
     }
 
     // MARK: - Row text
+
+    /// A proof card's "Proof ready · Fixed RSS dates · checks passed", or the
+    /// plain line. Internal for unit tests.
+    static func proofText(_ proof: ProofInbox.Row) -> String {
+        guard proof.level == .card else { return proof.line }
+        let title = proof.title.isEmpty ? Proof.cardTitle(proofSent: proof.proofSent) : proof.title
+        return proof.line.isEmpty ? title : "\(title) · \(proof.line)"
+    }
 
     /// "Needs input · 12s", "· reported" after a worker waiting on its lead,
     /// then the task on a top row. Internal for unit tests.
@@ -817,6 +937,11 @@ final class AgentDashboardViewController: NSViewController {
             if !nested { usage.append("\(billed.userPrompts)t") }
         }
         return [place, usage.joined(separator: " · ")].filter { !$0.isEmpty }.joined(separator: "  ·  ")
+    }
+
+    /// "⚠ possible Stripe key in pay.ts:14  ·  +2 more". Internal for unit tests.
+    static func riskText(_ risk: RiskRowSummary) -> String {
+        "⚠ " + risk.text + (risk.more > 0 ? "  ·  +\(risk.more) more" : "")
     }
 
     /// How long its agent has been running, or "" before one reported.
@@ -878,7 +1003,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
     }
 
     /// The lines a row shows below its title, in order.
-    private enum Line { case status, placeAndUsage, reply, files, headlessChecks, contextBar }
+    private enum Line { case status, placeAndUsage, reply, files, headlessChecks, risk, proof, contextBar }
 
     private static func lines(for row: Row) -> [Line] {
         let nested = row.depth > 0
@@ -887,6 +1012,8 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         if row.lastReply != nil { lines.append(.reply) }
         if !nested && row.files.count > 0 { lines.append(.files) }
         if row.headlessChecks != nil { lines.append(.headlessChecks) }
+        if row.risk != nil { lines.append(.risk) }
+        if row.proof != nil { lines.append(.proof) }
         if row.usage?.contextFraction() != nil { lines.append(.contextBar) }
         return lines
     }
@@ -905,7 +1032,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
             switch line {
             case .status, .placeAndUsage: height += spacing + lineHeight(fonts.line)
             case .reply: height += spacing + lineHeight(fonts.reply)
-            case .files, .headlessChecks: height += spacing + lineHeight(NSFont.systemFont(ofSize: 11))
+            case .files, .headlessChecks, .risk, .proof: height += spacing + lineHeight(NSFont.systemFont(ofSize: 11))
             case .contextBar: height += contextBarGap(nested: nested) + contextBarHeight(nested: nested)
             }
         }
@@ -1052,6 +1179,22 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                     ? "Answer the question about this repository's .cortland/verify.toml"
                     : checks.reason.isEmpty ? nil : checks.reason
                 line.identifier = NSUserInterfaceItemIdentifier(Self.checksLineIdentifier)
+                view = line
+            case .risk:
+                guard let risk = rowData.risk else { continue }
+                let line = label(Self.riskText(risk), font: NSFont.systemFont(ofSize: 11),
+                                 color: risk.counts ? AppTheme.error : AppTheme.warning)
+                line.toolTip = "Risky changes: show them, and ignore the ones you expected"
+                line.identifier = NSUserInterfaceItemIdentifier(Self.riskLineIdentifier)
+                view = line
+            case .proof:
+                guard let proof = rowData.proof else { continue }
+                let card = proof.level == .card
+                let line = label(Self.proofText(proof), font: NSFont.systemFont(ofSize: 11, weight: card ? .semibold : .regular),
+                                 color: card ? AppTheme.accent : AppTheme.mutedText)
+                line.toolTip = card ? "Open the proof card" + (proof.why.isEmpty ? "" : ": shown because \(proof.why)")
+                    : "Open the proof"
+                line.identifier = NSUserInterfaceItemIdentifier(Self.proofLineIdentifier)
                 view = line
             case .contextBar:
                 guard let usage = rowData.usage, let fraction = usage.contextFraction() else { continue }
@@ -1261,12 +1404,10 @@ private final class ApprovalCardView: NSView {
         }
 
         let rejectButton = NSButton(title: "Reject", target: self, action: #selector(rejectClicked))
-        rejectButton.bezelStyle = .rounded
-        rejectButton.controlSize = .small
+        AppTheme.styleButton(rejectButton)
 
         let approveButton = NSButton(title: "Approve", target: self, action: #selector(approveClicked))
-        approveButton.bezelStyle = .rounded
-        approveButton.controlSize = .small
+        AppTheme.styleButton(approveButton, primary: true)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)

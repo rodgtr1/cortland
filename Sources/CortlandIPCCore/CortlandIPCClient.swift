@@ -12,8 +12,8 @@ public func defaultCortlandSocketPath() -> String {
         ?? NSString("~/.config/cortland/cortland.sock").expandingTildeInPath
 }
 
-/// Shared client for Cortland's control socket, used by `cortland-ctl`,
-/// `cortland-mcp`, and `cortland-telemetry`. Previously each helper carried its
+/// Shared client for Cortland's control socket, used by `cortland-ctl`
+/// and `cortland-telemetry`. Previously each helper carried its
 /// own near-identical copy of the connect/write/read plumbing — with subtle
 /// drift (an fd leak on the path-too-long branch, and a read loop that stopped at
 /// the first newline and so truncated multi-line replies like `pane_read`
@@ -36,9 +36,8 @@ public final class CortlandIPCClient {
 
         // Convert a broken-pipe write into an EPIPE return instead of a SIGPIPE:
         // if Cortland closes the read side mid-`write` below, the default signal
-        // would terminate the caller — fatal for the long-lived `cortland-mcp`
-        // server. The write loop already treats a non-positive return as failure,
-        // so EPIPE is handled gracefully. Darwin-only socket option; on Linux the
+        // would terminate the caller. The write loop already treats a
+        // non-positive return as failure, so EPIPE is handled gracefully. Darwin-only socket option; on Linux the
         // helpers ignore SIGPIPE process-wide instead.
         #if !canImport(Glibc)
         var noSigPipe: Int32 = 1

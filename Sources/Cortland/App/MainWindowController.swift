@@ -171,6 +171,7 @@ class MainWindowController: NSWindowController {
     /// Retained so a pick-a-row palette command reuses one picker panel.
     private var extensionRowPicker: ExtensionRowPickerPanel?
     private var preferencesWindowController: PreferencesWindowController?
+    private var onboardingWindowController: OnboardingWindowController?
     // Set on the main actor; removed in the nonisolated deinit at end-of-life.
     nonisolated(unsafe) private var keyEventMonitor: Any?
     nonisolated(unsafe) private var clickEventMonitor: Any?
@@ -264,6 +265,7 @@ class MainWindowController: NSWindowController {
         Log.debug("✅ IPC server started", category: "app")
 
         setupVerify()
+        RiskCenter.shared.setEnabled(config.alarmEnabled)
 
         notificationCoordinator = NotificationCoordinator(
             host: self,
@@ -606,6 +608,7 @@ class MainWindowController: NSWindowController {
         sidebarContainerView = SidebarContainerView()
         sidebarContainerView.delegate = self
         sidebarContainerView.setVisible(false)
+        applyQueueEnabled()
         sidebarContainerView.translatesAutoresizingMaskIntoConstraints = false
         window?.contentView?.addSubview(sidebarContainerView)
 
@@ -708,6 +711,7 @@ class MainWindowController: NSWindowController {
 
     func applyRuntimeConfig(_ newConfig: Config) {
         config = newConfig
+        applyQueueEnabled()
         window?.alphaValue = 1.0
         configureWindowBackgroundEffect()
         activityBarView?.topInset = CGFloat(newConfig.window.padding)
@@ -726,6 +730,7 @@ class MainWindowController: NSWindowController {
         syncAgentAutoApprove()
         automationCoordinator?.notifyDaemonConfigReload()
         verifyModel.reloadAll()
+        RiskCenter.shared.setEnabled(newConfig.alarmEnabled)
     }
 
     private func configureWindowBackgroundEffect() {
@@ -753,7 +758,12 @@ class MainWindowController: NSWindowController {
 
     private func setupKeyboardShortcuts() {
         keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self = self, event.window === self.window else { return event }
+            guard let self = self else { return event }
+            // An open proof card has the keys: the shortcuts that go to a tab
+            // still work from it.
+            let fromCard = ProofCenter.shared.isCardWindow(event.window)
+                && self.keyboardCommandRouter.command(for: event, tabCount: self.tabs.count)?.goesToTab == true
+            guard event.window === self.window || fromCard else { return event }
             return self.handleKeyDown(event) ? nil : event
         }
 
@@ -778,6 +788,14 @@ class MainWindowController: NSWindowController {
     }
 
     private func setupCWDTracking() {
+        // A risky change warning came or went: the badge counts it.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(riskWarningsChanged(_:)),
+            name: .riskWarningsChanged,
+            object: nil
+        )
+
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(terminalCWDChanged(_:)),
@@ -1034,9 +1052,14 @@ class MainWindowController: NSWindowController {
     /// by an edit for review), plus edits queued for approval.
     func refreshAgentsBadge() {
         let pending = ApprovalQueue.shared.pending
-        let waiting = AgentInbox.needsYou(panes: tabs.flatMap(\.panes), held: Set(pending.compactMap(\.paneID)))
+        let waiting = AgentInbox.needsYou(panes: tabs.flatMap(\.panes), held: Set(pending.compactMap(\.paneID)),
+                                          risky: RiskCenter.shared.panesNeedingYou())
             + AgentInbox.headlessNeedsYou(automationCoordinator?.headless.all ?? [])
         activityBarView.updateAgentsBadge(count: waiting + pending.count)
+    }
+
+    @objc private func riskWarningsChanged(_ notification: Notification) {
+        refreshAgentsBadge()
     }
 
     /// The last pending-approval count, so queue-change notifications can tell
@@ -1067,7 +1090,7 @@ class MainWindowController: NSWindowController {
     /// the tab cap refused the tab.
     @discardableResult
     func createNewTab(workingDirectory: String? = nil, command: [String]? = nil) -> Bool {
-        tabController.createNewTab(workingDirectory: workingDirectory, command: command)
+        tabController.createNewTab(workingDirectory: workingDirectory, command: command, byUser: true)
     }
 
     private func updateTabBar() {
@@ -1122,11 +1145,21 @@ class MainWindowController: NSWindowController {
     }
 
     private func switchToTab(index: Int) {
-        tabController.switchToTab(index: index)
+        tabController.switchToTab(index: index, byUser: true)
     }
 
     private func closeTab(index: Int) {
         tabController.closeTab(index: index)
+    }
+}
+
+extension KeyboardCommand {
+    /// It shows another tab, or opens one.
+    var goesToTab: Bool {
+        switch self {
+        case .cycleTabs, .selectTab, .newTab, .focusAgentAttention: return true
+        default: return false
+        }
     }
 }
 
@@ -1238,6 +1271,40 @@ extension MainWindowController: SidebarContainerDelegate {
         } else {
             tabController.showAgentView(worker, title: title)
         }
+    }
+
+    func sidebarContainer(_ container: SidebarContainerView, queueAttentionChanged count: Int) {
+        activityBarView.updateQueueBadge(count: count)
+    }
+
+    func sidebarContainer(_ container: SidebarContainerView, didRequestStackTab title: String, panes: [UUID]) -> Bool {
+        let workers = panes.compactMap { automationCoordinator?.headless[$0] }
+        return tabController.keepStackAsTab(workers, paneIDs: panes, title: title)
+    }
+
+    func sidebarContainer(_ container: SidebarContainerView, didRequestAgentIn directory: String, argv: [String], title: String) {
+        guard createNewTab(workingDirectory: directory, command: argv) else { return }
+        tabs[safe: activeTabIndex]?.customTitle = title
+        reloadTabBar()
+    }
+
+    func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String) {
+        openQueueInNewTab(repositoryPath: repositoryPath)
+    }
+
+    private func openQueueInNewTab(repositoryPath: String) {
+        let clean = Verify.cleanPath(repositoryPath)
+        for (tabIndex, tab) in tabs.enumerated() {
+            for pane in tab.panes where pane.paneType == .queue {
+                if Verify.cleanPath(pane.currentDirectory) == clean {
+                    switchToTab(index: tabIndex)
+                    automationSplitController(forTab: tab.id)?.focusPane(id: pane.id)
+                    return
+                }
+            }
+        }
+        let pane = PaneFactory.queuePane(repositoryPath: repositoryPath, delegate: sidebarContainerView)
+        openSinglePaneTab(pane: pane)
     }
 
     func sidebarContainerCloseAgentView(_ container: SidebarContainerView) -> Bool {
@@ -1366,7 +1433,7 @@ extension MainWindowController: SidebarContainerDelegate {
         openEditorPane(for: url, line: line, searchTerm: searchTerm)
     }
 
-    private func openEditorPane(for url: URL, line: Int? = nil, searchTerm: String? = nil) {
+    private func openEditorPane(for url: URL, line: Int? = nil, searchTerm: String? = nil, byUser: Bool = true) {
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
 
@@ -1390,7 +1457,7 @@ extension MainWindowController: SidebarContainerDelegate {
         )
         // The agent view takes no splits: the file opens in a tab of its own.
         if currentTab.isAgentView {
-            openSinglePaneTab(pane: editorPane)
+            openSinglePaneTab(pane: editorPane, byUser: byUser)
             return
         }
         currentTab.addPane(editorPane)
@@ -1498,12 +1565,15 @@ extension MainWindowController: SidebarContainerDelegate {
                 paneSnapshots: (try? service.list(repositoryRoot: root, paneID: paneID)) ?? [],
                 changeCount: { try service.changesSinceSnapshot(commit: $0.commit, repositoryRoot: root).count }
             )
+            // The risky change alarm's look at what the turn changed.
+            let riskScan = snapshot.flatMap { RiskBaselines.shared.scanTurn(paneID: paneID, root: root, snapshot: $0) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let hold = self.automationCoordinator?.desk.holdsChecks(pane: paneID) ?? false
                 // The agent view shows a headless worker, whose checks cortlandd runs.
                 let checksElsewhere = self.tabController.agentViewPane == paneID
                     && self.automationCoordinator?.daemonRunsHeadlessChecks == true
+                if !checksElsewhere { RiskCenter.shared.turnEnded(paneID: paneID, scan: riskScan) }
                 guard !checksElsewhere else {
                     if snapshot != nil {
                         self.sidebarContainerView.refreshWorktreesIfVisible()
@@ -1726,13 +1796,13 @@ extension MainWindowController: SidebarContainerDelegate {
         return true
     }
 
-    private func openSinglePaneTab(pane: PaneModel, activate: Bool = true) {
+    private func openSinglePaneTab(pane: PaneModel, activate: Bool = true, byUser: Bool = true) {
         let tab = TabModel()
         tab.panes = [pane]
         tab.activePaneIndex = 0
         tab.updateTitleFromActivePane()
 
-        guard tabController.installTab(tab, activate: activate), activate else { return }
+        guard tabController.installTab(tab, activate: activate, byUser: byUser), activate else { return }
         syncSidebarToActiveTab()
     }
 
@@ -1768,6 +1838,33 @@ extension MainWindowController: SidebarContainerDelegate {
         }
 
         sessionsPanel?.show(relativeTo: window)
+    }
+
+    /// Opens Preferences on one tab ("agents", "about", …).
+    func showPreferences(tab: String) {
+        UserDefaults.standard.set(tab, forKey: PreferencesWindowController.selectedTabDefaultsKey)
+        if let existing = preferencesWindowController, existing.window?.isVisible == true {
+            existing.select(tab: tab)
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        showPreferences()
+    }
+
+    /// First-run setup, opened again on request or shown on first launch.
+    /// One window at a time; `[onboarding] done` is set when it closes.
+    func showOnboarding() {
+        if let existing = onboardingWindowController, existing.window?.isVisible == true {
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let controller = OnboardingWindowController(mainWindowController: self)
+        controller.onDismiss = { [weak self] _ in
+            OnboardingState.setDone(true)
+            self?.onboardingWindowController = nil
+        }
+        onboardingWindowController = controller
+        controller.present()
     }
 
     func showPreferences() {
@@ -1882,30 +1979,62 @@ extension MainWindowController: SidebarContainerDelegate {
     private func setupIPC() {
         automationCoordinator = AutomationCoordinator(host: self)
         IPCServer.shared.delegate = automationCoordinator
+        // Proof cards read the tasks and the panes' proofs, and give the agent Send it back.
+        ProofCenter.shared.environment.tasks = { [weak self] in Array(self?.automationCoordinator?.desk.tasks.values ?? [:].values) }
+        ProofCenter.shared.environment.paneProofs = { [weak self] in self?.automationCoordinator?.paneProofs ?? [:] }
+        ProofCenter.shared.environment.sendToAgent = { [weak self] paneID, text in
+            self?.sendReviewComments(text, toPane: paneID) ?? false
+        }
         automationCoordinator.setSessionTitles(config.sessionTitles ?? SessionTitlesConfig())
 
         if let launcher = DaemonPty.launcher {
-            let client = DaemonControlClient()
-            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-            if client.attach(
-                launcher: launcher,
-                controlSocketPath: launcher.controlSocketPath,
-                configPath: launcher.configPath,
-                sessionAutoApprove: sessionAutoApproveEdits,
-                windowEnv: TerminalViewController.defaultBaseEnvironment(),
-                termProgramVersion: version,
-                approvalModeFilePath: AgentApprovalState.modeFileURL.path,
-                shimDirectoryPath: ShellIntegration.shimDirectoryURL.path,
-                timeout: 2.0
-            ) {
-                automationCoordinator.attachDaemonControlClient(client) {
-                    IPCServer.shared.start()
-                }
-                return
-            }
-            Log.info("DaemonControlClient fallback to in-process IPCServer: \(client.lastError ?? "unavailable")", category: "ipc")
+            if attachDaemonControl(launcher) { return }
         }
         IPCServer.shared.start()
+    }
+
+    /// The window's control channel to cortlandd. False when it isn't there.
+    private func attachDaemonControl(_ launcher: DaemonLauncher) -> Bool {
+        let client = DaemonControlClient()
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        guard client.attach(
+            launcher: launcher,
+            controlSocketPath: launcher.controlSocketPath,
+            configPath: launcher.configPath,
+            sessionAutoApprove: sessionAutoApproveEdits,
+            windowEnv: TerminalViewController.defaultBaseEnvironment(),
+            termProgramVersion: version,
+            approvalModeFilePath: AgentApprovalState.modeFileURL.path,
+            shimDirectoryPath: ShellIntegration.shimDirectoryURL.path,
+            timeout: 2.0
+        ) else {
+            Log.info("DaemonControlClient fallback to in-process IPCServer: \(client.lastError ?? "unavailable")", category: "ipc")
+            return false
+        }
+        automationCoordinator.attachDaemonControlClient(client) { [weak self, weak client] in
+            if client?.daemonUpgrading == true {
+                self?.reattachDaemonControl(launcher, until: Date() + 5)
+            } else {
+                IPCServer.shared.start()
+            }
+        }
+        return true
+    }
+
+    /// A newer cortlandd took over (`--takeover`) and the old one closed the
+    /// channel: the new one answers a moment later, so attach to it. Only with
+    /// no daemon back in 5 s does the window serve the control socket itself.
+    private func reattachDaemonControl(_ launcher: DaemonLauncher, until deadline: Date, delay: TimeInterval = 0.05) {
+        // Never starts a daemon: the one taking over is about to answer.
+        if DaemonSocket.isControlSocketAlive(launcher.socketPath), attachDaemonControl(launcher) { return }
+        guard Date() < deadline else {
+            Log.info("cortlandd did not come back; serving the control socket in-process", category: "ipc")
+            IPCServer.shared.start()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.reattachDaemonControl(launcher, until: deadline, delay: min(delay * 2, 0.5))
+        }
     }
 
     func detachDaemonControlClient() {
@@ -1981,6 +2110,11 @@ extension MainWindowController {
         // With the arcade disabled (the default), ⌃` falls through to the
         // terminal rather than being swallowed by a no-op command.
         if command == .toggleArcade && !isArcadeEnabled {
+            return false
+        }
+
+        // ⌃⇧Q only while the queue is on; else it's the pane's keystroke.
+        if command == .showPanel(.queue) && !config.queueEnabled {
             return false
         }
 
@@ -2073,8 +2207,7 @@ extension MainWindowController {
     /// finished ones, then working ones. Repeated presses walk all tabs in that
     /// bucket. Ordering lives in `TabModel.nextAttentionIndex`.
     private func jumpToNextAttentionTab() {
-        guard let next = TabModel.nextAttentionIndex(in: tabs, activeIndex: activeTabIndex),
-              next != activeTabIndex else { return }
+        guard let next = TabModel.nextAttentionIndex(in: tabs, activeIndex: activeTabIndex) else { return }
         switchToTab(index: next)
     }
 
@@ -2113,6 +2246,14 @@ extension MainWindowController {
         } else {
             window?.performClose(nil)
         }
+    }
+
+    /// `[queue] enabled`: the rail's Queue icon, its badge and the panel follow it.
+    func applyQueueEnabled() {
+        guard sidebarContainerView != nil else { return }
+        activityBarView?.queueEnabled = config.queueEnabled
+        sidebarContainerView.setQueueEnabled(config.queueEnabled)
+        if !config.queueEnabled { activityBarView?.selectPanel(sidebarContainerView.currentPanel) }
     }
 
     func toggleSidebar() {
@@ -2302,7 +2443,7 @@ extension MainWindowController: AutomationHost {
     }
 
     func automationCreateNewTab(workingDirectory: String?) -> Bool {
-        createNewTab(workingDirectory: workingDirectory)
+        tabController.createNewTab(workingDirectory: workingDirectory)
     }
 
     func automationClosePane(_ pane: PaneModel) {
@@ -2325,8 +2466,52 @@ extension MainWindowController: AutomationHost {
         }
     }
 
+    func automationVerifyForwarded(_ request: [String: JSONValue], answer reply: @escaping ([String: JSONValue]) -> Void) {
+        // Called back on the main thread only.
+        nonisolated(unsafe) let answer = reply
+        let fail: @Sendable (String) -> Void = { why in answer(["ok": .bool(false), "error": .string(why)]) }
+        let ok: @Sendable (any Encodable) -> Void = { value in
+            guard let data = try? JSONEncoder().encode(value),
+                  let json = try? JSONDecoder().decode(JSONValue.self, from: data) else { return fail("couldn't encode the result") }
+            answer(["ok": .bool(true), "result": json])
+        }
+        let action = request["action"]?.stringValue ?? ""
+        let dir = request["dir"]?.stringValue ?? ""
+        if action == "verify_baseline_stop" {
+            let stopped = verifyModel.stopBaseline(dir, why: request["why"]?.stringValue ?? "stopped")
+            return answer(["ok": .bool(true), "result": .object(["stopped": .bool(stopped)])])
+        }
+        let narrow = action == "verify_narrow_baseline" ? request["narrow"]?.stringValue ?? "" : ""
+        if action == "verify_narrow_baseline" && narrow.isEmpty { return fail("no narrow check was named") }
+        guard let paneID = (request["pane_id"]?.stringValue).flatMap(UUID.init(uuidString:)),
+              let cwd = tabs.lazy.flatMap(\.panes).first(where: { $0.id == paneID })?.resolvedWorkingDirectory() else {
+            return fail("the worker's pane is gone")
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let root = GitService().repositoryRoot(from: cwd)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return fail("checks aren't available in this window") }
+                if action == "verify_narrow" {
+                    self.verifyModel.runNarrow(paneID, root: root, base: request["base"]?.stringValue ?? "") { reply in
+                        let response = AutomationCoordinator.verifyResponse(reply)
+                        guard response.ok, let result = response.result else { return fail(response.error ?? "the checks failed") }
+                        ok(result)
+                    }
+                    return
+                }
+                self.verifyModel.runBaseline(root: root ?? "", dir: dir, through: request["through"]?.intValue ?? 0,
+                                             narrow: narrow) { outcome in
+                    switch outcome {
+                    case .failed(let why): fail(why)
+                    case .ran(let result): ok(result)
+                    }
+                }
+            }
+        }
+    }
+
     func automationOpenFile(_ url: URL) {
-        openFileInEditor(url)
+        openEditorPane(for: url, byUser: false)
     }
 
     func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {
@@ -2345,6 +2530,21 @@ extension MainWindowController: AutomationHost {
     func automationSetActiveTabAgentState(_ state: AgentState) {
         guard let tab = tabs[safe: activeTabIndex] else { return }
         applyAgentState(state, to: tab, alerting: Self.alerts(to: state))
+    }
+
+    func automationRaiseAttention(paneID: UUID?, approvals: Bool) {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        if let paneID {
+            if tabs.contains(where: { !$0.isAgentView && $0.panes.contains { $0.id == paneID } }) {
+                focusPaneFromNotification(paneID: paneID)
+            } else if let worker = automationCoordinator?.headless[paneID] {
+                // A worker with no pane.
+                tabController.showAgentView(worker, title: worker.name.isEmpty
+                    ? (worker.cwd as NSString).lastPathComponent : worker.name)
+            }
+        }
+        if approvals { showPanel(.agents) }
     }
 }
 
@@ -2430,6 +2630,8 @@ extension MainWindowController: PaletteCommandHost {
     func findInActiveTerminal() {
         tabs[safe: activeTabIndex]?.activePane?.terminalViewController?.showFindBar()
     }
+
+    var isQueueEnabled: Bool { config.queueEnabled }
 
     var isArcadeEnabled: Bool {
         config.arcade?.enabled ?? false

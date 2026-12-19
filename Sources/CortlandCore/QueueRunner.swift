@@ -1,0 +1,702 @@
+import CortlandDaemonProtocol
+import Foundation
+
+// The queue's runner, phase 2 (docs/queue.md in the Linux repository, "The
+// runner" and "Resume"): the pure rules cortlandd's runner applies. Which item
+// starts next and on what base, its branch, its worker's command and brief,
+// the run's clocks (timeout and idle_timeout), resuming a gone worker in its
+// own conversation, and the runner's on/off state. Ported from the Linux
+// app's src/queue.{h,cpp}; nothing here touches git or a process.
+
+/// Where an item starts from (Linux's queue::Base): every dependency merged →
+/// the default branch; one unmerged → its branch; two or more → wait.
+public struct QueueBase: Equatable, Sendable {
+    public enum Kind: Sendable { case defaultBranch, dependency, wait }
+    public var kind: Kind = .defaultBranch
+    /// What to start from (empty when waiting).
+    public var branch = ""
+    /// The commit of `branch` it was decided on, which the worker starts
+    /// from (cortlandd pins it).
+    public var commit = ""
+    public var waitReason = ""
+    public init(kind: Kind = .defaultBranch, branch: String = "", commit: String = "", waitReason: String = "") {
+        self.kind = kind
+        self.branch = branch
+        self.commit = commit
+        self.waitReason = waitReason
+    }
+}
+
+/// Pick-next's answer: the item to start (empty: none), its base, and why
+/// each ready item passed over waits.
+public struct QueuePick: Equatable, Sendable {
+    public var id = ""
+    public var base = QueueBase()
+    public var waiting: [String: String] = [:]
+    public init() {}
+}
+
+/// A dependency's handoff in a worker's request: what it builds on.
+public struct QueueHandoff: Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var branch: String
+    public var file: String
+    public var report: String
+    public init(id: String, title: String, branch: String, file: String, report: String) {
+        self.id = id
+        self.title = title
+        self.branch = branch
+        self.file = file
+        self.report = report
+    }
+}
+
+/// One worker's idle clock (docs/queue.md, "Idle without reporting"). Its
+/// turn ended without a report: the clock starts. Working again, a report, a
+/// question or its exit clears it. Idle idle_timeout: nudged once a run, and
+/// the clock starts over; idle that long again, the item is blocked. Kept in
+/// cortlandd's memory only: a restart starts every clock over.
+public struct QueueIdleClock: Equatable, Sendable {
+    public var sinceMs: Int64 = 0
+    public var nudged = false
+    public enum Due: Sendable { case nothing, nudge, block }
+    public init() {}
+    public mutating func turnEnded(_ nowMs: Int64) { sinceMs = nowMs }
+    public mutating func clear() { sinceMs = 0 }
+    public func due(_ nowMs: Int64, limitSecs: Int) -> Due {
+        if limitSecs <= 0 || sinceMs <= 0 || nowMs - sinceMs < Int64(limitSecs) * 1000 { return .nothing }
+        return nudged ? .block : .nudge
+    }
+    public mutating func nudgedAt(_ nowMs: Int64) {
+        nudged = true
+        sinceMs = nowMs
+    }
+}
+
+/// Whether a repository's runner is on, and why a usage limit paused it
+/// (empty: it didn't). Kept in <queue folder>/runner.json.
+public struct QueueRunnerState: Equatable, Sendable {
+    public var on = false
+    public var paused = ""
+    public init(on: Bool = false, paused: String = "") {
+        self.on = on
+        self.paused = paused
+    }
+}
+
+/// The repositories whose runner the person started, each with the cortlandd
+/// (its socket) that runs it: queue-runners.json, {root: socket}. How a
+/// restarted cortlandd finds them, and what makes a runner.json count: one
+/// that came with a clone starts nothing, and neither does a second cortlandd.
+public struct QueueRunnerStore: Sendable {
+    public let path: String
+
+    /// Empty: ~/.config/cortland/queue-runners.json, beside queue-trust.json.
+    public init(path: String = "") {
+        self.path = path.isEmpty
+            ? (NSHomeDirectory() as NSString).appendingPathComponent(".config/cortland/queue-runners.json") : path
+    }
+
+    private func load() -> [String: String] {
+        guard let data = FileManager.default.contents(atPath: path),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
+        return object.compactMapValues { $0 as? String }
+    }
+
+    public func roots(daemon: String) -> [String] {
+        load().filter { $0.value == daemon }.map(\.key).sorted()
+    }
+
+    public func isStarted(root: String, daemon: String) -> Bool {
+        roots(daemon: daemon).contains(Queue.cleanPath(root))
+    }
+
+    public func setStarted(root: String, daemon: String, on: Bool) -> Result<Void, QueueError> {
+        var all = load()
+        let before = all
+        let key = Queue.cleanPath(root)
+        if on { all[key] = daemon } else { all.removeValue(forKey: key) }
+        if all == before { return .success(()) }
+        do {
+            try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
+                                                    withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: all, options: [.prettyPrinted, .sortedKeys])
+            try AtomicFile.replace(URL(fileURLWithPath: path), with: data, permissions: 0o600)
+        } catch {
+            return .failure(QueueError("couldn't write \(path): \(error.localizedDescription)"))
+        }
+        return .success(())
+    }
+}
+
+extension Queue {
+    /// A time as the queue writes it ("…Z", with or without ms); nil for anything else.
+    public static func time(_ s: String) -> Date? { clockTime(s) }
+
+    // MARK: - Blocked reasons
+
+    public static let promptReason = "waiting on a prompt"
+    public static let sandboxReason = "sandbox denied"
+    public static let limitReason = "usage limit"
+    public static let idleReason = "idle without reporting"
+
+    /// What a blocked item waits on, from the start of its reason: "prompt",
+    /// "sandbox", "limit", "idle" or "question"; empty unless blocked.
+    public static func blockedKind(_ it: QueueItem) -> String {
+        guard it.state == .blocked else { return "" }
+        if it.reason.hasPrefix(promptReason) { return "prompt" }
+        if it.reason.lowercased().hasPrefix(sandboxReason) { return "sandbox" }
+        if it.reason.hasPrefix(limitReason) { return "limit" }
+        if it.reason.hasPrefix(idleReason) { return "idle" }
+        return "question"
+    }
+
+    /// A worker's question cut to at most `max` characters, at a word, with
+    /// an ellipsis when cut.
+    public static func shortReason(_ text: String, max: Int = 500) -> String {
+        let t = trimmed(text)
+        if t.count <= max { return t }
+        var cut = String(t.prefix(max - 1))
+        if let space = cut.lastIndex(where: { $0.isWhitespace }), cut.distance(from: cut.startIndex, to: space) > max / 2 {
+            cut = String(cut[..<space])
+        }
+        return trimmed(cut) + "\u{2026}"
+    }
+
+    // MARK: - Base and pick-next
+
+    public typealias IsMerged = (String) -> Bool
+    /// The commit a branch is at now; empty when there's no such branch.
+    public typealias Tip = (String) -> String
+
+    public static func decideBase(_ it: QueueItem, lookup: Lookup, isMerged: IsMerged?, defaultBranch: String) -> QueueBase {
+        if it.afterMode == .merged { return QueueBase(kind: .defaultBranch, branch: defaultBranch) }
+        var unmerged: [(id: String, item: QueueItem?)] = []
+        for id in it.after {
+            let d = lookup(id)
+            if let d, !d.branch.isEmpty, isMerged?(d.branch) == true { continue }
+            unmerged.append((id, d))
+        }
+        if unmerged.isEmpty { return QueueBase(kind: .defaultBranch, branch: defaultBranch) }
+        if unmerged.count == 1 {
+            if let d = unmerged[0].item, !d.branch.isEmpty { return QueueBase(kind: .dependency, branch: d.branch) }
+            return QueueBase(kind: .wait, waitReason: "\(unmerged[0].id) has no branch yet")
+        }
+        var ids = unmerged.map(\.id)
+        if ids.count == 2 { return QueueBase(kind: .wait, waitReason: "merge \(ids[0]) or \(ids[1]) first") }
+        let last = ids.removeLast()
+        return QueueBase(kind: .wait, waitReason: "merge all but one of \(ids.joined(separator: ", ")) and \(last) first")
+    }
+
+    /// A ready item in merged mode with something to wait on.
+    public static func waitsForMerge(_ it: QueueItem) -> Bool {
+        it.state == .ready && it.afterMode == .merged && !it.after.isEmpty
+    }
+
+    /// A ready item could start now (slots aside): its dependencies are met
+    /// and its base is decided. With `tip` the base is pinned to its branch's
+    /// commit, and a done dependency it builds on must still be at its
+    /// accepted commit.
+    public static func canStart(_ it: QueueItem, lookup: Lookup, isMerged: IsMerged?, defaultBranch: String,
+                                landed: ((QueueItem) -> Landing)? = nil, tip: Tip? = nil) -> (base: QueueBase?, why: String) {
+        let deps = depsMet(it, lookup: lookup, landed: landed)
+        if !deps.met { return (nil, deps.why) }
+        var b = decideBase(it, lookup: lookup, isMerged: isMerged, defaultBranch: defaultBranch)
+        if b.kind == .wait { return (nil, b.waitReason) }
+        if let tip {
+            b.commit = tip(b.branch)
+            if b.commit.isEmpty { return (nil, "the branch \(b.branch) it would start from is gone") }
+            if b.kind == .dependency {
+                for id in it.after {
+                    guard let d = lookup(id), d.branch == b.branch, d.state == .done, !d.acceptedCommit.isEmpty,
+                          d.acceptedCommit != b.commit else { continue }
+                    let accepted = String(d.acceptedCommit.prefix(7)), now = String(b.commit.prefix(7))
+                    return (nil, "\(id)'s branch moved since it was accepted (accepted \(accepted), at \(now) now): move it "
+                        + "back (git branch -f \(b.branch) \(d.acceptedCommit)), or put the new commits in a fix item and accept that")
+                }
+            }
+        }
+        return (b, "")
+    }
+
+    /// Whether a dependency is still the one an item was picked on.
+    public static func sameRevision(_ picked: QueueItem, _ now: QueueItem) -> Bool {
+        picked.id == now.id && picked.task == now.task && picked.branch == now.branch && picked.reported == now.reported
+            && picked.baseCommit == now.baseCommit && (picked.acceptedCommit == now.acceptedCommit || picked.state != .done)
+    }
+
+    /// The items holding a slot: running, checking and blocked, but not a
+    /// checking item whose checks wait for the heavy-check permit.
+    public static func slotsHeld(_ items: [QueueItem], waitingChecks: Set<String> = []) -> Int {
+        items.filter { holdsSlot($0.state) && !($0.state == .checking && waitingChecks.contains($0.id)) }.count
+    }
+
+    /// Pick-next: the first ready item in panel order whose dependencies are
+    /// met and whose base can be decided, if fewer than `maxRunning` hold a slot.
+    public static func pickNext(_ items: [QueueItem], maxRunning: Int, isMerged: IsMerged?, defaultBranch: String,
+                                waitingChecks: Set<String> = [], landed: ((QueueItem) -> Landing)? = nil,
+                                tip: Tip? = nil) -> QueuePick {
+        var pick = QueuePick()
+        let byId = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let lookup: Lookup = { byId[$0] }
+        let busy = slotsHeld(items, waitingChecks: waitingChecks)
+        let ordered = panelOrder(items)
+        if busy >= maxRunning {
+            for it in ordered where it.state == .ready {
+                pick.waiting[it.id] = "no free slot (\(busy) running of \(maxRunning))"
+            }
+            return pick
+        }
+        for it in ordered where it.state == .ready {
+            let can = canStart(it, lookup: lookup, isMerged: isMerged, defaultBranch: defaultBranch, landed: landed, tip: tip)
+            guard let base = can.base else {
+                pick.waiting[it.id] = can.why
+                continue
+            }
+            pick.id = it.id
+            pick.base = base
+            break
+        }
+        return pick
+    }
+
+    /// Stale rule: the ids of items after `depId` that have started.
+    public static func staleAfter(_ items: [QueueItem], _ depId: String) -> [String] {
+        items.filter { $0.after.contains(depId) && started($0.state) }.map(\.id)
+    }
+
+    // MARK: - The run's files, branch and worker
+
+    public static func reportPath(_ dir: String, _ id: String) -> String {
+        (dir as NSString).appendingPathComponent("reports/\(id).md")
+    }
+
+    public static func evidenceDir(_ dir: String, _ id: String) -> String {
+        (dir as NSString).appendingPathComponent("reports/\(id)")
+    }
+
+    /// "Sort results by updated_at!" → "sort-results-by-updated-at", at most
+    /// 40 characters, "item" when nothing is left.
+    public static func slug(_ title: String) -> String {
+        var out = ""
+        var dash = false
+        for c in title.lowercased() {
+            if (c >= "a" && c <= "z") || (c >= "0" && c <= "9") {
+                if dash && !out.isEmpty { out.append("-") }
+                out.append(c)
+                dash = false
+            } else {
+                dash = true
+            }
+            if out.count >= 40 { break }
+        }
+        while out.hasSuffix("-") { out.removeLast() }
+        return out.isEmpty ? "item" : out
+    }
+
+    /// The branch a run works on: queue/<id>-<slug>, with "-2", "-3", … when
+    /// `taken` says an earlier run's branch is still there.
+    public static func branchFor(_ it: QueueItem, taken: ((String) -> Bool)? = nil) -> String {
+        let base = "queue/\(it.id)-\(slug(it.title))"
+        guard let taken, taken(base) else { return base }
+        for n in 2..<1000 where !taken("\(base)-\(n)") { return "\(base)-\(n)" }
+        return base
+    }
+
+    /// A command line as argv, as Qt's QProcess::splitCommand reads it:
+    /// whitespace separates, double quotes group, and "" inside quotes is one
+    /// literal quote.
+    public static func splitCommand(_ command: String) -> [String] {
+        var args: [String] = []
+        var tmp = ""
+        var quoteCount = 0
+        var inQuote = false
+        var any = false
+        for c in command {
+            if c == "\"" {
+                quoteCount += 1
+                any = true
+                if quoteCount == 3 {
+                    quoteCount = 0
+                    tmp.append(c)
+                }
+                continue
+            }
+            if quoteCount > 0 {
+                if quoteCount == 1 { inQuote.toggle() }
+                quoteCount = 0
+            }
+            if !inQuote && c.isWhitespace {
+                if !tmp.isEmpty || any { args.append(tmp) }
+                tmp = ""
+                any = false
+            } else {
+                tmp.append(c)
+                any = true
+            }
+        }
+        if !tmp.isEmpty || any { args.append(tmp) }
+        return args
+    }
+
+    /// The worker command as argv: the item's, else `fallback`.
+    public static func workerArgv(_ it: QueueItem, fallback: String) -> [String] {
+        let cmd = trimmed(it.worker).isEmpty ? trimmed(fallback) : trimmed(it.worker)
+        return splitCommand(cmd)
+    }
+
+    /// The task a run becomes: the spec verbatim, then a handoff note per dependency.
+    public static func taskRequest(_ it: QueueItem, deps: [QueueHandoff]) -> String {
+        var out = "Queue item \(it.id): \(it.title.isEmpty ? it.id : it.title)\n\n"
+        out += trimmed(it.body) + "\n"
+        if !deps.isEmpty {
+            out += "\n## Handoff\n\nThis item builds on the work below. Read each one's spec and report first, so you know "
+                + "what already exists; don't redo or change it here (if it has a bug that blocks you, ask).\n"
+            for d in deps {
+                out += "\n### \(d.id): \(d.title.isEmpty ? d.id : d.title)\n"
+                if !d.branch.isEmpty { out += "Branch: \(d.branch)\n" }
+                if !d.file.isEmpty { out += "Spec: \(d.file)\n" }
+                var report = trimmed(d.report)
+                if report.count > 4000 { report = String(report.prefix(4000)) + "\n[… cut]" }
+                out += report.isEmpty ? "Report: none\n" : "Report:\n\(report)\n"
+            }
+        }
+        return out
+    }
+
+    public static func workerPart(_ it: QueueItem, evidence: String = "") -> String {
+        var part = "Do queue item \(it.id), as the request above describes, in this worktree"
+        if !it.branch.isEmpty { part += " (branch \(it.branch)" }
+        if !it.base.isEmpty { part += ", started from \(it.base)" }
+        if !it.branch.isEmpty { part += ")" }
+        part += ". Commit your work on this branch; "
+        part += it.mergeTarget.isEmpty
+            ? "never merge, rebase or push"
+            : "merge \(it.mergeTarget) into it as the request says, and never merge anything else, rebase or push"
+        part += ". Cortland runs the repository's checks when you report, and a person reviews the result. A report with "
+            + "uncommitted changes (new files included) comes back to you instead: commit first.\n"
+            + "Commits are the person's: Cortland gives git their name and email. If a commit fails because git doesn't "
+            + "know who you are, ask (cortland-ctl ask); never set an identity yourself (no git config user.*, no "
+            + "--author, no -c user.*).\n"
+            + "A bug outside your item that blocks you: ask. One that doesn't: first compare it with the original task's "
+            + "goal. If this branch or stack broke something that worked, or misses what its spec asks for, add a fix "
+            + "item for the person, cortland-ctl queue add --fix-of <id of the item whose work has the bug, such as one in "
+            + "the handoff> --test <each failing test> \"<what's wrong, where, how to tell it's fixed>\" (it waits as a "
+            + "draft), say so in your report, and carry on with your own item. It's compared with the queue and the "
+            + "default branch first: if it isn't added because it may be known, compare the failing tests and causes, "
+            + "not titles, then do as it says: the same failure and cause already in the queue, add nothing and name that "
+            + "item in your report; fixed on the default branch but not here, don't fix it again, report that the branch "
+            + "needs it brought in (you never merge or rebase); your own fix is on the branch and the test still fails, or "
+            + "it's another problem in the same test or file, add it with --distinct \"<why, naming each item>\"; part of it "
+            + "known, add the rest alone; can't tell, add it with --uncertain \"<what you saw>\". Related fixes small enough "
+            + "to review in one sitting are one fix item. "
+            + "Write the fix in plain English, with no labels or code phrases. If the bug "
+            + "is an edge case that was there before, or a cleanup beside the goal, don't add a fix item: note it briefly "
+            + "in your report, so the person can decide whether to queue it separately. Never leave a finding out of your "
+            + "report.\n"
+            + "If the sandbox denies something you need (a read-only file system, permission denied, no network, a path "
+            + "that isn't there), don't work around it: ask with cortland-ctl ask \"sandbox denied: <the path or command, "
+            + "and why you need it>\". Answers arrive in your input; a correction from the person overruling the lead "
+            + "replaces the lead's answer: follow it. If you're told to stop because your base changed, stop and commit "
+            + "nothing more.\n"
+            + "Long or background commands: run them under timeout (timeout 10m <command>). Give any polling or wait loop "
+            + "a deadline, and make it print why it stopped. Before you report, stop every background process you "
+            + "started. Don't end your turn to wait on something you can't see making progress: a turn that ends without "
+            + "a report is noticed, you're reminded once, and then the item goes to the person."
+        if !it.fixOf.isEmpty {
+            part += "\nThis item is itself a fix of \(it.fixOf). Read the original task with cortland-ctl queue show "
+                + "\(it.fixOf) (its \"spec\"; if it has a \"fix_of\" too, follow that back to the first item)."
+        }
+        if !evidence.isEmpty {
+            part += "\nEvidence: save screenshots, recordings and other evidence of your work in \(evidence) (not a "
+                + "scratch folder, which is gone by review) and cite each in your report by that path. The reviewer and "
+                + "the person look there; a change to the interface needs a screenshot of it."
+        }
+        return part
+    }
+
+    public static func workerDoneWhen(_ it: QueueItem) -> String {
+        let dw = trimmed(it.doneWhen)
+        if dw.isEmpty || dw.lowercased() == "verify" {
+            return "The repository's checks pass (cortland-ctl verify --wait) and your work is committed."
+        }
+        return dw
+    }
+
+    // MARK: - Clocks
+
+    /// "2h", "90m", "1h30m", "45s" → seconds; nil for anything else.
+    public static func durationSeconds(_ text: String) -> Int? {
+        let t = trimmed(text).lowercased().replacingOccurrences(of: " ", with: "")
+        guard !t.isEmpty, let m = try? NSRegularExpression(pattern: #"^(?:(\d+)h)?(?:(\d+)m(?:in)?)?(?:(\d+)s)?$"#)
+            .firstMatch(in: t, range: NSRange(t.startIndex..., in: t)), m.range.length > 0 else { return nil }
+        func part(_ i: Int) -> Int {
+            guard let r = Range(m.range(at: i), in: t) else { return 0 }
+            return Int(t[r]) ?? 0
+        }
+        let secs = part(1) * 3600 + part(2) * 60 + part(3)
+        return secs > 0 ? secs : nil
+    }
+
+    /// The limit a run has ("3h"): the item's own timeout, else `defaultTimeout`;
+    /// empty when there's none.
+    public static func timeoutLimit(_ it: QueueItem, defaultTimeout: String) -> String {
+        let timeout = trimmed(trimmed(it.timeout).isEmpty ? defaultTimeout : it.timeout)
+        return durationSeconds(timeout) != nil ? timeout : ""
+    }
+
+    /// Why a running item must stop now: past its timeout in this run's
+    /// running time (not checks, review or blocked). Empty when it may go on.
+    public static func timeoutReason(_ it: QueueItem, now: Date, defaultTimeout: String) -> String {
+        guard it.state == .running else { return "" }
+        let timeout = timeoutLimit(it, defaultTimeout: defaultTimeout)
+        guard !timeout.isEmpty, let limit = durationSeconds(timeout) else { return "" }
+        if it.runningSince.isEmpty && it.ranSecs == 0 && clockTime(it.started) == nil { return "" }
+        if runSeconds(it, now: now) < limit { return "" }
+        return "timed out after \(timeout): the worker was stopped"
+    }
+
+    /// A new run of an item that stays running (its gone worker resumed by
+    /// itself): the clock back at 0 from `now`, and no longer timed out.
+    public static func restartRun(_ it: inout QueueItem, now: Date = Date()) {
+        it.ranSecs = 0
+        it.runningSince = it.state == .running ? clockText(now) : ""
+        it.timedOut = ""
+    }
+
+    /// [queue] idle_timeout in seconds; 0 when it's off ("0", "off", "none",
+    /// "false"). Anything else that isn't a duration means 15m.
+    public static func idleTimeoutSeconds(_ text: String) -> Int {
+        let t = trimmed(text).lowercased()
+        if ["0", "off", "none", "false"].contains(t) { return 0 }
+        return durationSeconds(t) ?? 15 * 60
+    }
+
+    /// "15m", "1h 5m", "40s".
+    public static func spanText(_ secs: Int) -> String {
+        let s = max(0, secs)
+        let h = s / 3600, m = s % 3600 / 60
+        if h > 0 { return m > 0 ? "\(h)h \(m)m" : "\(h)h" }
+        if m > 0 { return "\(m)m" }
+        return "\(s % 60)s"
+    }
+
+    public static func idleNudgeText(_ idleSecs: Int) -> String {
+        "Your turn ended \(spanText(idleSecs)) ago without a report. If you're waiting on something (a background "
+            + "command, a build), check that it's still making progress, and stop anything stuck or looping. Then report "
+            + "with cortland-ctl report, or ask with cortland-ctl ask."
+    }
+
+    public static func idleBlockedReason(_ shortPane: String) -> String { "\(idleReason) in pane \(shortPane)" }
+
+    /// The line on a worker's screen saying it hit a usage or rate limit;
+    /// empty when there's none.
+    public static func rateLimitLine(_ screen: String) -> String {
+        let pattern = #"(usage limit|hit your (usage )?limit|(5-hour|weekly|session|daily) limit|limit reached|rate[ _-]?limit(ed)?\b|too many requests|api error: 429|overloaded_error)"#
+        guard let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return "" }
+        func matches(_ s: String) -> Bool { re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil }
+        let lines = screen.components(separatedBy: "\n")
+        for line in lines.reversed() {
+            let l = simplified(line)
+            if !l.isEmpty && matches(l) { return String(l.prefix(300)) }
+        }
+        let joined = lines.map { trimmed($0) }.joined()
+        let ns = joined as NSString
+        guard let last = re.matches(in: joined, range: NSRange(location: 0, length: ns.length)).last else { return "" }
+        let from = max(0, last.range.location - 120)
+        return String(simplified(ns.substring(with: NSRange(location: from, length: last.range.location + last.range.length - from)))
+            .prefix(300))
+    }
+
+    // MARK: - Resume
+
+    private static func okConversationId(_ id: String) -> Bool {
+        id.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", options: .regularExpression) != nil
+    }
+
+    /// The conversation a pane was launched into, from its argv: "claude:<id>"
+    /// for `claude --resume <id>` (-r, --resume=<id>, --session-id <id>),
+    /// "codex:<id>" for `codex resume <id>`, "agy:<id>" for `agy
+    /// --conversation <id>`. Empty for anything else.
+    public static func launchConversation(_ argv: [String]) -> String {
+        guard let first = argv.first else { return "" }
+        let prog = (first as NSString).lastPathComponent
+        func flagValue(_ flags: [String]) -> String? {
+            var found = ""
+            var i = 1
+            while i < argv.count {
+                let a = argv[i]
+                if a == "--" { break }
+                var v = ""
+                for f in flags {
+                    if a == f && i + 1 < argv.count { v = argv[i + 1] } else if f.hasPrefix("--") && a.hasPrefix(f + "=") {
+                        v = String(a.dropFirst(f.count + 1))
+                    }
+                }
+                i += 1
+                if v.isEmpty { continue }
+                if !okConversationId(v) || (!found.isEmpty && found != v) { return nil }
+                found = v
+            }
+            return found
+        }
+        switch prog {
+        case "claude":
+            let id = flagValue(["--resume", "-r", "--session-id"]) ?? ""
+            if argv.contains("--fork-session") { return "" }
+            return id.isEmpty ? "" : "claude:" + id
+        case "agy":
+            let id = flagValue(["--conversation"]) ?? ""
+            return id.isEmpty ? "" : "agy:" + id
+        case "codex":
+            var i = 1
+            while i + 1 < argv.count {
+                if argv[i] == "--" { break }
+                if argv[i] != "resume" {
+                    i += 1
+                    continue
+                }
+                for j in (i + 1)..<argv.count where !argv[j].hasPrefix("-") {
+                    return okConversationId(argv[j]) ? "codex:" + argv[j] : ""
+                }
+                return ""
+            }
+            return ""
+        default:
+            return ""
+        }
+    }
+
+    /// The argv that resumes a gone worker in `conversation`, typing `prompt`
+    /// to it first: the worker's own command (its model, its flags) when it
+    /// runs that agent, without a conversation it named, else the bare
+    /// agent; then `--resume <id>` (claude), `resume <id>` (codex) or
+    /// `--conversation <id>` (agy). Empty for anything else.
+    public static func resumeArgv(_ workerArgv: [String], conversation: String, prompt: String) -> [String] {
+        guard let colon = conversation.firstIndex(of: ":"), colon != conversation.startIndex else { return [] }
+        let agent = String(conversation[..<colon]), id = String(conversation[conversation.index(after: colon)...])
+        guard okConversationId(id), ["claude", "codex", "agy"].contains(agent) else { return [] }
+        var argv: [String] = []
+        if let first = workerArgv.first, (first as NSString).lastPathComponent == agent {
+            argv.append(first)
+            var i = 1
+            while i < workerArgv.count {
+                let a = workerArgv[i]
+                i += 1
+                if agent == "claude" {
+                    if a == "--resume" || a == "-r" || a == "--session-id" {
+                        i += 1
+                        continue
+                    }
+                    if a.hasPrefix("--resume=") || a.hasPrefix("--session-id=") || a == "--fork-session"
+                        || a == "--continue" || a == "-c" { continue }
+                } else if agent == "agy" {
+                    if a == "--conversation" {
+                        i += 1
+                        continue
+                    }
+                    if a.hasPrefix("--conversation=") { continue }
+                } else if a == "resume" {
+                    break
+                }
+                argv.append(a)
+            }
+        } else {
+            argv.append(agent)
+        }
+        switch agent {
+        case "claude": argv += ["--resume", id]
+        case "codex": argv += ["resume", id]
+        default: argv += ["--conversation", id]
+        }
+        if !prompt.isEmpty { argv.append(prompt) }
+        return argv
+    }
+
+    public static func resumePrompt(_ it: QueueItem) -> String {
+        if !it.timedOut.isEmpty {
+            return "You were stopped at the queue's time limit (\(it.timedOut) for a run), and the person resumed you. "
+                + "Your worktree and conversation are as you left them: carry on where you left off: queue item \(it.id), "
+                + "\"\(it.title)\". Report with cortland-ctl report when done."
+        }
+        return "Cortland restarted and your session ended. Carry on where you left off: queue item \(it.id), "
+            + "\"\(it.title)\". Report with cortland-ctl report when done."
+    }
+
+    public static func autoResumePrompt(_ it: QueueItem, why: String) -> String {
+        "Your session ended before you reported (\(why)), and Cortland resumed it. Carry on where you left off: queue "
+            + "item \(it.id), \"\(it.title)\". Report with cortland-ctl report when done."
+    }
+
+    public static func goneReason(_ why: String, autoResumes: Int) -> String {
+        guard autoResumes > 0 else { return why }
+        return "\(why); resumed \(autoResumes) \(autoResumes == 1 ? "time" : "times") already"
+    }
+
+    /// The agent is reviewing it (phase 3): no verdict yet, a reviewer started or pending.
+    public static func reviewing(_ it: QueueItem) -> Bool {
+        it.state == .review && it.verdict.isEmpty && (!it.reviewStarted.isEmpty || !it.reviewPending.isEmpty)
+    }
+
+    /// Why `it`'s gone worker can't be resumed, as far as the item says;
+    /// empty when it can. Whether its session is gone, and its task, are
+    /// cortlandd's to check.
+    public static func resumeBlocker(_ it: QueueItem, worktreeExists: Bool) -> String {
+        if it.state != .review && it.state != .blocked {
+            return "\(it.id) is \(it.state.rawValue): resume is for an item in review or blocked"
+        }
+        if reviewing(it) {
+            return "The agent is still reviewing \(it.id): wait for its verdict, or stop the reviewer first"
+        }
+        if it.task.isEmpty || it.workerId.isEmpty || it.branch.isEmpty {
+            return "\(it.id) has no run to resume: retry it instead"
+        }
+        if it.workerConversation.isEmpty {
+            return "Cortland doesn't know \(it.id)'s worker's conversation, so it can't resume it: retry it instead"
+        }
+        if resumeArgv([], conversation: it.workerConversation, prompt: "").isEmpty {
+            return "\(it.id)'s worker's conversation (\(it.workerConversation)) isn't one Cortland can resume: retry it instead"
+        }
+        if it.worktree.isEmpty || !worktreeExists {
+            return "\(it.id)'s worktree is gone, so its worker can't carry on there: retry it instead"
+        }
+        return ""
+    }
+
+    /// The conversation an agent's transcript belongs to: "claude:<uuid>" for
+    /// ~/.claude/projects/<dir>/<uuid>.jsonl, "codex:<uuid>" for a Codex
+    /// rollout-…-<uuid>.jsonl; empty otherwise.
+    public static func transcriptConversation(_ path: String) -> String {
+        let name = (path as NSString).lastPathComponent
+        let pattern = "([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\\.jsonl$"
+        guard let r = name.range(of: pattern, options: .regularExpression) else { return "" }
+        let id = String(name[r].dropLast(6)).lowercased()
+        if path.contains("/.claude/projects/") && name.count == id.count + 6 { return "claude:" + id }
+        if path.contains("/.codex/sessions/") && name.hasPrefix("rollout-") { return "codex:" + id }
+        return ""
+    }
+
+    // MARK: - The runner's state
+
+    public static func runnerPath(_ dir: String) -> String { (dir as NSString).appendingPathComponent("runner.json") }
+
+    /// Off when there's no file, or it can't be read; never on while paused.
+    public static func loadRunner(_ dir: String) -> QueueRunnerState {
+        guard let data = FileManager.default.contents(atPath: runnerPath(dir)), data.count <= 64 * 1024,
+              let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return QueueRunnerState() }
+        let paused = o["paused"] as? String ?? ""
+        return QueueRunnerState(on: (o["on"] as? Bool ?? false) && paused.isEmpty, paused: paused)
+    }
+
+    /// Writes only a change: the folder is watched.
+    public static func saveRunner(_ dir: String, _ state: QueueRunnerState) -> Result<Void, QueueError> {
+        if loadRunner(dir) == state { return .success(()) }
+        var o: [String: Any] = ["on": state.on]
+        if !state.paused.isEmpty { o["paused"] = state.paused }
+        guard let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { return .failure(QueueError("couldn't encode runner.json")) }
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        return save(runnerPath(dir), text + "\n")
+    }
+}

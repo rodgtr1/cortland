@@ -53,12 +53,9 @@ final class PullRequestSectionView: NSView {
 
     private func button(_ title: String, action: Selector, enabled: Bool, tip: String) -> NSButton {
         let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .rounded
-        b.controlSize = .small
-        b.font = NSFont.systemFont(ofSize: fontSize)
+        AppTheme.styleButton(b, fontSize: fontSize)
         b.isEnabled = enabled
         b.toolTip = tip
-        b.refusesFirstResponder = true
         return b
     }
 

@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Wires Claude Code / Codex / Pi to report agent status to Cortland: builds the
-# helper binaries into ~/.local/bin, installs the cortland-panes skill, and adds
+# helper binaries into ~/.local/bin, installs the cortland-panes and
+# cortland-queue skills, and adds
 # the hook entries that name those binaries.
 #
 # Run it once, by hand, to opt in. After that it is maintenance, and maintenance
@@ -14,7 +15,7 @@ set -euo pipefail
 #   --refresh-only        Do nothing unless the integration is already installed.
 #                         This is how install.sh calls it: opted-in users get a
 #                         silent refresh, everyone else is left alone with a hint.
-#   --binaries-from DIR   Take cortland-agent-status / cortland-mcp from DIR
+#   --binaries-from DIR   Take cortland-agent-status from DIR
 #                         instead of building them. install.sh passes the app
 #                         bundle it just installed, which skips a redundant
 #                         release build AND guarantees the ~/.local/bin helpers
@@ -50,8 +51,8 @@ done
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bin_dir="${HOME}/.local/bin"
 status_bin="${bin_dir}/cortland-agent-status"
-mcp_bin="${bin_dir}/cortland-mcp"
 skill_source="${repo}/.claude/skills/cortland-panes"
+queue_skill_source="${repo}/.claude/skills/cortland-queue"
 claude_settings="${HOME}/.claude/settings.json"
 codex_config="${HOME}/.codex/config.toml"
 legacy_skill="sidekick-panes"
@@ -67,7 +68,7 @@ legacy_skill="sidekick-panes"
 # refresh over one of those is precisely to replace the sidekick-* wiring, and
 # treating it as "never installed" would leave a dead agents panel behind.
 integration_installed() {
-    if [ -e "$status_bin" ] || [ -e "$mcp_bin" ] \
+    if [ -e "$status_bin" ] \
         || [ -e "${bin_dir}/sidekick-agent-status" ] || [ -e "${bin_dir}/sidekick-mcp" ]; then
         return 0
     fi
@@ -96,19 +97,14 @@ mkdir -p "$bin_dir"
 if [ -n "$binaries_from" ]; then
     # Binaries handed to us (install.sh passing the app bundle it just
     # installed). Nothing to build.
-    for helper in cortland-agent-status cortland-mcp; do
-        if [ ! -f "${binaries_from}/${helper}" ]; then
-            echo "❌ ${binaries_from}/${helper} not found — build the app first (./build-app.sh)." >&2
-            exit 1
-        fi
-    done
+    if [ ! -f "${binaries_from}/cortland-agent-status" ]; then
+        echo "❌ ${binaries_from}/cortland-agent-status not found — build the app first (./build-app.sh)." >&2
+        exit 1
+    fi
     install -m 0755 "${binaries_from}/cortland-agent-status" "$status_bin"
-    install -m 0755 "${binaries_from}/cortland-mcp" "$mcp_bin"
 else
     swift build --package-path "$repo" -c release --product cortland-agent-status
-    swift build --package-path "$repo" -c release --product cortland-mcp
     install -m 0755 "$repo/.build/release/cortland-agent-status" "$status_bin"
-    install -m 0755 "$repo/.build/release/cortland-mcp" "$mcp_bin"
 fi
 
 # Pre-rename helpers in ~/.local/bin: nothing points at them once the hooks
@@ -116,7 +112,7 @@ fi
 # by hand. Only the ones we put there.
 rm -f "${bin_dir}/sidekick-agent-status" "${bin_dir}/sidekick-mcp" "${bin_dir}/sidekick-telemetry"
 
-# Install the same pane-orchestration skill for Claude Code, Codex, and Pi.
+# Install the same pane-orchestration and queue skills for Claude Code, Codex, and Pi.
 # All three load Agent Skills standard SKILL.md files; Pi reads ~/.pi/agent/skills.
 # The pre-rename copy goes: two skills describing the same panes, one of them
 # naming binaries that no longer exist, is worse than either alone. A symlinked
@@ -125,6 +121,12 @@ for skill_root in "${HOME}/.claude/skills" "${HOME}/.codex/skills" "${HOME}/.pi/
     mkdir -p "${skill_root}/cortland-panes/agents"
     install -m 0644 "${skill_source}/SKILL.md" "${skill_root}/cortland-panes/SKILL.md"
     install -m 0644 "${skill_source}/agents/openai.yaml" "${skill_root}/cortland-panes/agents/openai.yaml"
+    # The queue skill goes with it, as on Linux. A symlinked one is the user's.
+    if [ ! -L "${skill_root}/cortland-queue" ]; then
+        mkdir -p "${skill_root}/cortland-queue/agents"
+        install -m 0644 "${queue_skill_source}/SKILL.md" "${skill_root}/cortland-queue/SKILL.md"
+        install -m 0644 "${queue_skill_source}/agents/openai.yaml" "${skill_root}/cortland-queue/agents/openai.yaml"
+    fi
     if [ -d "${skill_root}/${legacy_skill}" ] && [ ! -L "${skill_root}/${legacy_skill}" ]; then
         rm -rf "${skill_root:?}/${legacy_skill}"
     fi
@@ -361,41 +363,25 @@ if [ -d "${HOME}/.pi/agent" ]; then
     pi_note="  ${HOME}/.pi/agent/extensions/cortland-status.ts"
 fi
 
-# Register the MCP server with Claude Code via the canonical `claude mcp add`
-# (user scope), idempotently. Other MCP clients (Claude Desktop, Cursor) can
-# use the .mcp.json snippet in the README.
-if command -v claude >/dev/null 2>&1; then
-    # The pre-rename server points at a binary this install just deleted, and
-    # its tools would show up beside the new ones under the old prefix.
-    if claude mcp list 2>/dev/null | grep -q '^sidekick'; then
-        claude mcp remove --scope user sidekick >/dev/null 2>&1 || true
-    fi
-    if claude mcp list 2>/dev/null | grep -q "cortland"; then
-        mcp_note="  Claude Code MCP server 'cortland' (already registered)"
-    elif claude mcp add --scope user cortland "$mcp_bin" >/dev/null 2>&1; then
-        mcp_note="  Registered Claude Code MCP server 'cortland' -> $mcp_bin"
-    else
-        mcp_note="  Could not auto-register; run: claude mcp add --scope user cortland \"$mcp_bin\""
-    fi
-else
-    mcp_note="  Register with your MCP client (e.g. claude mcp add --scope user cortland \"$mcp_bin\")"
+# The pre-rename MCP server points at a binary this install just deleted.
+if command -v claude >/dev/null 2>&1 && claude mcp list 2>/dev/null | grep -q '^sidekick'; then
+    claude mcp remove --scope user sidekick >/dev/null 2>&1 || true
 fi
 
 cat <<EOF
 Installed:
   $status_bin
-  $mcp_bin (MCP server)
   $HOME/.claude/skills/cortland-panes/SKILL.md
   $HOME/.codex/skills/cortland-panes/SKILL.md
   $HOME/.pi/agent/skills/cortland-panes/SKILL.md
+  $HOME/.claude/skills/cortland-queue/SKILL.md
+  $HOME/.codex/skills/cortland-queue/SKILL.md
+  $HOME/.pi/agent/skills/cortland-queue/SKILL.md
 ${pi_note}
 
 Updated:
   $HOME/.claude/settings.json
   $HOME/.codex/config.toml
 
-MCP server:
-${mcp_note}
-
-Restart Claude Code/Codex/pi sessions for hook and MCP changes to take effect.
+Restart Claude Code/Codex/pi sessions for hook changes to take effect.
 EOF

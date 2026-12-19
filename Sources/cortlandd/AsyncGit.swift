@@ -15,11 +15,24 @@ final class AsyncGitJob {
     var stdout = Data()
     var stderr = Data()
     var exited = false
+    /// Said to have exited, but not reaped yet: tried again shortly.
+    var exitSeen = false
     var exitedAt: Int? = nil
     var exitCode: Int32 = -1
-    let deadlineAt: Int
+    var deadlineAt: Int
     var sigtermSentAt: Int? = nil
     var timedOut = false
+    /// A check command's lock pipe (CORTLAND_LOCK_FD), its read end; -1 for none.
+    var lockFd: Int32 = -1
+    var lockBuffer = Data()
+    /// Its run and wait budgets, while it says it waits (`Verify.LockClock`).
+    var lockClock: Verify.LockClock?
+    /// The deadline is the waits' budget, not the run's.
+    var deadlineIsWait = false
+    /// It waited for a lock past its budget and was stopped.
+    var waitExpired = false
+    /// It started or stopped waiting for a lock.
+    var onLock: ((Verify.LockStatus) -> Void)?
     /// In a process group of its own, signalled as a whole (a check command
     /// and whatever it started).
     var ownGroup = false
@@ -76,6 +89,7 @@ extension DaemonServer {
         mergeOutput: Bool = false,
         keepTail: Bool = false,
         maxOutputBytes: Int = maxGitOutputBytes,
+        inheritFd: Int32 = -1,
         completion: @escaping (ProcessResult) -> Void
     ) -> Int {
         var outPipe: [Int32] = [-1, -1]
@@ -104,6 +118,8 @@ extension DaemonServer {
         posix_spawn_file_actions_addclose(&fileActions, errPipe[0])
         posix_spawn_file_actions_addclose(&fileActions, errPipe[1])
         if let directory, !directory.isEmpty { posix_spawn_file_actions_addchdir_np(&fileActions, directory) }
+        // A descriptor the child keeps across exec (a check's lock pipe).
+        if inheritFd >= 0 { posix_spawn_file_actions_addinherit_np(&fileActions, inheritFd) }
 
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
@@ -175,6 +191,7 @@ extension DaemonServer {
         watch(outPipe[0], EVFILT_READ)
         watch(errPipe[0], EVFILT_READ)
         if !watchProcessExit(pid) {
+            job.exitSeen = true
             reapGitJob(job)
             finishGitJobIfReady(job)
         }
@@ -200,7 +217,9 @@ extension DaemonServer {
         timeoutMs: Int = defaultGitTimeoutMs,
         completion: @escaping (ProcessResult) -> Void
     ) {
-        var gitArgs: [String] = []
+        // core.fsmonitor names a program git runs: never one a repository's
+        // config chose.
+        var gitArgs: [String] = ["-c", "core.fsmonitor=false"]
         if let dir = currentDirectory, !dir.isEmpty {
             gitArgs.append(contentsOf: ["-C", dir])
         }
@@ -215,6 +234,10 @@ extension DaemonServer {
     }
 
     func handleGitPipeReadable(_ fd: Int32) -> Bool {
+        if let job = asyncGitJobs.values.first(where: { $0.lockFd == fd }) {
+            drainLock(job)
+            return true
+        }
         guard let job = asyncGitJobs.values.first(where: { $0.stdoutFd == fd || $0.stderrFd == fd }) else {
             return false
         }
@@ -254,6 +277,102 @@ extension DaemonServer {
         }
     }
 
+    /// A check command, as `Verify.Spawner` starts it: `sh -c` in its own
+    /// process group, stdout and stderr together, its last
+    /// `Verify.maxOutputBytes`, with CORTLAND_LOCK_FD naming a pipe whose
+    /// "waiting"/"acquired" lines stop and restart its timeout. Returns the
+    /// job's id, for `cancelProcessAsync`.
+    @discardableResult
+    func runCheckAsync(_ request: Verify.SpawnRequest, lock: @escaping (Verify.LockStatus) -> Void,
+                       done: @escaping (Verify.Ended) -> Void) -> Int {
+        var env = request.environment
+        var fds: [Int32] = [-1, -1]
+        var writeEnd: Int32 = -1
+        var readEnd: Int32 = -1
+        if pipe(&fds) == 0 {
+            readEnd = fds[0]
+            setNonBlockingCloseOnExec(readEnd)
+            // Never below 10: a lock helper may take fd 9 (exec 9>).
+            writeEnd = fcntl(fds[1], F_DUPFD_CLOEXEC, 10)
+            close(fds[1])
+        }
+        if writeEnd >= 0 {
+            env[Verify.lockFdVariable] = String(writeEnd)
+        } else {
+            env[Verify.lockFdVariable] = nil
+            if readEnd >= 0 { close(readEnd) }
+            readEnd = -1
+        }
+        let started = now()
+        final class Box { var job: AsyncGitJob? }
+        let box = Box()
+        let id = runProcessAsync(
+            executable: "/bin/sh", arguments: ["-c", request.command], timeoutMs: request.timeoutSeconds * 1000,
+            directory: request.directory, environment: env.map { "\($0.key)=\($0.value)" }, ownGroup: true,
+            mergeOutput: true, keepTail: true, maxOutputBytes: Verify.maxOutputBytes, inheritFd: writeEnd
+        ) { [weak self] result in
+            let job = box.job
+            box.job = nil
+            let t = self?.now() ?? started
+            job?.lockClock?.finish(now: t)
+            // A command that couldn't start says why where its output goes.
+            var output = result.stdout
+            if result.terminationStatus == -1, !result.timedOut, output.isEmpty { output = result.stderr }
+            let state: Verify.State = job?.waitExpired == true ? .waitTimedOut
+                : result.timedOut ? .timedOut : result.terminationStatus == 0 ? .passed : .failed
+            done(Verify.Ended(state: state, exitCode: Int(result.terminationStatus), output: Data(output.utf8),
+                              durationMs: t - started, lockWaitMs: job?.lockClock?.waitedMs(now: t) ?? 0,
+                              lockName: job?.lockClock?.lockName ?? ""))
+        }
+        // The command has its copy; with this one closed, the pipe ends when it does.
+        if writeEnd >= 0 { close(writeEnd) }
+        guard id != 0, let job = asyncGitJobs[id] else {
+            if readEnd >= 0 { close(readEnd) }
+            return id
+        }
+        box.job = job
+        job.lockClock = Verify.LockClock(timeoutSeconds: request.timeoutSeconds, lockWaitSeconds: request.lockWaitSeconds,
+                                         now: started)
+        job.onLock = lock
+        if readEnd >= 0 {
+            job.lockFd = readEnd
+            watch(readEnd, EVFILT_READ)
+        }
+        return id
+    }
+
+    /// Reads what a check wrote to its lock pipe and moves its deadline.
+    private func drainLock(_ job: AsyncGitJob) {
+        guard job.lockFd >= 0 else { return }
+        var eof = false
+        while true {
+            let n = Darwin.read(job.lockFd, &readBuffer, readBuffer.count)
+            if n > 0 {
+                job.lockBuffer.append(contentsOf: readBuffer[..<n])
+                continue
+            }
+            if n < 0, errno == EINTR { continue }
+            eof = n == 0
+            break
+        }
+        for event in Verify.takeLockLines(&job.lockBuffer) where !job.cancelled {
+            let t = now()
+            guard job.lockClock?.apply(event, now: t) == true, let clock = job.lockClock else { continue }
+            let deadline = clock.deadline
+            job.deadlineAt = deadline.at
+            job.deadlineIsWait = deadline.expiry == .wait
+            job.onLock?(Verify.LockStatus(waiting: clock.waiting, lockName: clock.lockName, waitedMs: clock.waitedMs(now: t)))
+        }
+        if eof { closeLock(job) }
+    }
+
+    private func closeLock(_ job: AsyncGitJob) {
+        guard job.lockFd >= 0 else { return }
+        unwatch(job.lockFd, EVFILT_READ)
+        close(job.lockFd)
+        job.lockFd = -1
+    }
+
     private func closeGitPipe(_ job: AsyncGitJob, isStdout: Bool) {
         let fd = isStdout ? job.stdoutFd : job.stderrFd
         guard fd >= 0 else { return }
@@ -266,6 +385,9 @@ extension DaemonServer {
         guard let job = asyncGitJobs.values.first(where: { $0.pid == pid }) else {
             return false
         }
+        // NOTE_EXIT can arrive just before the child can be waited for, and
+        // only once: handleGitTimers tries again.
+        job.exitSeen = true
         reapGitJob(job)
         finishGitJobIfReady(job)
         return true
@@ -285,6 +407,7 @@ extension DaemonServer {
                         reapGitJob(job)
                     }
                 } else if t >= job.deadlineAt {
+                    if job.deadlineIsWait { job.waitExpired = true }
                     job.timedOut = true
                     job.sigtermSentAt = t
                     kill(job.ownGroup ? -job.pid : job.pid, SIGTERM)
@@ -311,6 +434,8 @@ extension DaemonServer {
                 if let exitedAt = job.exitedAt {
                     waits.append(exitedAt + Self.postExitDrainGraceMs - t)
                 }
+            } else if job.exitSeen {
+                waits.append(10)
             } else if let termAt = job.sigtermSentAt {
                 waits.append(termAt + Self.sigtermGraceMs - t)
             } else {
@@ -325,6 +450,7 @@ extension DaemonServer {
         asyncGitJobs.removeAll()
         var mutating: [AsyncGitJob] = []
         for job in jobs {
+            closeLock(job)
             if job.isMutatingWorktree && !job.exited {
                 mutating.append(job)
                 continue
@@ -380,6 +506,9 @@ extension DaemonServer {
 
     private func finishGitJobIfReady(_ job: AsyncGitJob) {
         guard job.exited, job.stdoutFd < 0, job.stderrFd < 0 else { return }
+        // The last lines it wrote, then the pipe goes with it.
+        drainLock(job)
+        closeLock(job)
         guard asyncGitJobs.removeValue(forKey: job.id) != nil, !job.cancelled else { return }
         let stdout = String(decoding: job.stdout, as: UTF8.self)
         let stderr = job.timedOut

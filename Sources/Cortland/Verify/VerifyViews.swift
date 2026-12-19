@@ -8,7 +8,7 @@ enum VerifySummary {
     static func tone(_ state: Verify.State) -> Tone {
         switch state {
         case .passed: return .success
-        case .failed, .timedOut: return .failure
+        case .failed, .timedOut, .waitTimedOut: return .failure
         case .running: return .running
         default: return .neutral
         }
@@ -17,7 +17,7 @@ enum VerifySummary {
     static func glyph(_ state: Verify.State) -> String {
         switch state {
         case .passed: return "\u{2713}"
-        case .failed, .timedOut: return "\u{2717}"
+        case .failed, .timedOut, .waitTimedOut: return "\u{2717}"
         case .running: return "\u{25CF}"
         case .queued: return "\u{25CB}"
         case .cancelled: return "\u{2013}"
@@ -27,6 +27,7 @@ enum VerifySummary {
     /// How long a settled check took: "1.2s", "14s", "2m 5s", "timed out".
     static func duration(_ c: Verify.CheckResult) -> String {
         if c.state == .timedOut { return "timed out" }
+        if c.state == .waitTimedOut { return "gave up waiting" }
         guard c.state == .passed || c.state == .failed else { return "" }
         let ms = c.durationMs
         if ms < 10_000 { return String(format: "%.1fs", Double(ms) / 1000) }
@@ -38,9 +39,16 @@ enum VerifySummary {
     static func detail(_ c: Verify.CheckResult, timeoutSeconds: Int) -> String {
         let secs = String(format: c.durationMs < 10_000 ? "%.1f" : "%.0f", Double(c.durationMs) / 1000)
         switch c.state {
-        case .passed: return "passed in \(secs) s"
-        case .failed: return c.exitCode >= 0 ? "failed with exit code \(c.exitCode) after \(secs) s" : "failed after \(secs) s"
-        case .timedOut: return "timed out after \(timeoutSeconds) s"
+        case .passed:
+            return c.reason.isEmpty ? "passed in \(secs) s" : "passed in \(secs) s; \(c.reason)"
+        case .failed:
+            var text = c.exitCode >= 0 ? "failed with exit code \(c.exitCode) after \(secs) s" : "failed after \(secs) s"
+            if !c.reason.isEmpty { text += "; \(c.reason)" }
+            // Evidence, never a pass: it still failed.
+            if Verify.intermittent(c) { text += "; \(c.replayTest) passed when run again alone: suspected intermittent" }
+            return text
+        case .timedOut: return c.reason.isEmpty ? "timed out after \(timeoutSeconds) s" : c.reason
+        case .waitTimedOut: return c.reason.isEmpty ? "gave up waiting for a lock" : c.reason
         case .running: return "running"
         case .queued: return "waiting to run"
         case .cancelled: return "stopped: a newer turn restarted the checks"
@@ -484,15 +492,9 @@ final class ChecksView: NSView {
 
     private func button(_ title: String, action: Selector, primary: Bool = false, tip: String) -> NSButton {
         let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .rounded
-        b.controlSize = .small
-        b.font = NSFont.systemFont(ofSize: fontSize)
+        AppTheme.styleButton(b, primary: primary, fontSize: fontSize)
         b.toolTip = tip
-        b.refusesFirstResponder = true
-        if primary {
-            b.keyEquivalent = ""
-            b.bezelColor = AppTheme.accent
-        }
+        if primary { b.keyEquivalent = "" }
         b.setContentCompressionResistancePriority(.required, for: .horizontal)
         return b
     }

@@ -3,8 +3,8 @@ import XCTest
 
 /// Self-healing the helper binaries in `~/.local/bin` on app launch.
 ///
-/// `scripts/install-agent-status-hooks` copies `cortland-agent-status` and
-/// `cortland-mcp` there once and writes hooks naming those absolute paths;
+/// `scripts/install-agent-status-hooks` copies `cortland-agent-status` there
+/// once and writes hooks naming that absolute path;
 /// nothing ever updated them again, so an app upgrade left the hooks running
 /// weeks-old binaries — silently, because a hook that can't reach Cortland exits
 /// 0 rather than disturb the agent.
@@ -164,7 +164,7 @@ final class InstalledHelperRefreshTests: XCTestCase {
         // cortland-ctl and cortland-telemetry ship in the bundle but the
         // installer never copies them to ~/.local/bin, so a file of that name
         // there is not ours to replace.
-        XCTAssertEqual(InstalledHelperRefresher.managedHelpers, ["cortland-agent-status", "cortland-mcp"])
+        XCTAssertEqual(InstalledHelperRefresher.managedHelpers, ["cortland-agent-status"])
 
         try writeBundled("bundled-ctl", named: "cortland-ctl")
         let foreign = try writeInstalled("the-users-own-ctl", named: "cortland-ctl")
@@ -178,19 +178,127 @@ final class InstalledHelperRefreshTests: XCTestCase {
 
     func testEachHelperIsRefreshedIndependently() throws {
         try writeBundled("status-v2", named: "cortland-agent-status")
-        try writeBundled("mcp-v2", named: "cortland-mcp")
+        try writeBundled("other-v2", named: "other-helper")
         let status = try writeInstalled("status-v1", named: "cortland-agent-status")
-        // cortland-mcp was never installed; that must not stop the status helper
+        // other-helper was never installed; that must not stop the status helper
         // from being refreshed.
 
-        let outcomes = InstalledHelperRefresher.refresh(
+        let outcomes = refresh(["cortland-agent-status", "other-helper"])
+        XCTAssertEqual(outcomes["cortland-agent-status"], .refreshed)
+        XCTAssertEqual(outcomes["other-helper"], .notInstalled)
+        XCTAssertEqual(try contents(of: status), "status-v2")
+        XCTAssertFalse(fm.fileExists(atPath: installDirectory.appendingPathComponent("other-helper").path))
+    }
+
+    // MARK: - Retired helpers (cortland-mcp)
+
+    private let retired = "cortland-mcp"
+
+    private var appBundle: URL { root.appendingPathComponent("Cortland.app") }
+
+    private func removeRetired() -> InstalledHelperRefresher.RetiredOutcome? {
+        InstalledHelperRefresher.removeRetired(
+            bundleURL: appBundle,
             bundleDirectory: bundleDirectory,
             installDirectory: installDirectory
+        )[retired]
+    }
+
+    private var retiredPath: URL { installDirectory.appendingPathComponent(retired) }
+
+    private func exists(_ url: URL) -> Bool {
+        (try? fm.attributesOfItem(atPath: url.path)) != nil
+    }
+
+    func testCortlandMCPIsRetired() {
+        XCTAssertEqual(InstalledHelperRefresher.retiredHelpers, ["cortland-mcp"])
+        XCTAssertFalse(InstalledHelperRefresher.managedHelpers.contains("cortland-mcp"))
+    }
+
+    func testRetiredHelperNotInstalledIsLeftAlone() {
+        XCTAssertEqual(removeRetired(), .notInstalled)
+    }
+
+    func testLinkIntoTheAppIsRemovedEvenWhenTheAppNoLongerShipsIt() throws {
+        // The usual case after an update: the link points at the bundle's old
+        // copy, which this build no longer has, so it dangles.
+        try fm.createSymbolicLink(
+            at: retiredPath,
+            withDestinationURL: bundleDirectory.appendingPathComponent(retired)
         )
-        XCTAssertEqual(outcomes["cortland-agent-status"], .refreshed)
-        XCTAssertEqual(outcomes["cortland-mcp"], .notInstalled)
-        XCTAssertEqual(try contents(of: status), "status-v2")
-        XCTAssertFalse(fm.fileExists(atPath: installDirectory.appendingPathComponent("cortland-mcp").path))
+
+        XCTAssertEqual(removeRetired(), .removed)
+        XCTAssertFalse(exists(retiredPath))
+    }
+
+    func testRelativeLinkIntoTheAppIsRemoved() throws {
+        try writeBundled("mcp", named: retired)
+        try fm.createSymbolicLink(
+            atPath: retiredPath.path,
+            withDestinationPath: "../../Cortland.app/Contents/MacOS/\(retired)"
+        )
+
+        XCTAssertEqual(removeRetired(), .removed)
+        XCTAssertFalse(exists(retiredPath))
+        XCTAssertTrue(exists(bundleDirectory.appendingPathComponent(retired)), "the link goes, not what it points at")
+    }
+
+    func testLinkOutsideTheAppIsKept() throws {
+        let theirs = root.appendingPathComponent("my-mcp")
+        try Data("their own server".utf8).write(to: theirs)
+        try fm.createSymbolicLink(at: retiredPath, withDestinationURL: theirs)
+
+        XCTAssertEqual(removeRetired(), .kept)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: retiredPath.path), theirs.path)
+        XCTAssertEqual(try contents(of: theirs), "their own server")
+    }
+
+    func testLinkToASiblingOfTheAppWithAMatchingPrefixIsKept() throws {
+        // "Cortland.app-old/..." starts with "Cortland.app" but is not inside it.
+        let sibling = root.appendingPathComponent("Cortland.app-old/\(retired)")
+        try fm.createDirectory(at: sibling.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: sibling)
+        try fm.createSymbolicLink(at: retiredPath, withDestinationURL: sibling)
+
+        XCTAssertEqual(removeRetired(), .kept)
+        XCTAssertTrue(exists(retiredPath))
+    }
+
+    func testPlainFileWithNothingToCompareWithIsKept() throws {
+        // This build ships no cortland-mcp, so a plain file can't be shown to be
+        // Cortland's, even one an older build's installer wrote.
+        try writeInstalled("#!/bin/sh\n# my own mcp server\n", named: retired)
+
+        XCTAssertEqual(removeRetired(), .kept)
+        XCTAssertEqual(try contents(of: retiredPath), "#!/bin/sh\n# my own mcp server\n")
+    }
+
+    func testPlainFileIdenticalToABundledCopyIsRemoved() throws {
+        try writeBundled("mcp-build", named: retired)
+        try writeInstalled("mcp-build", named: retired)
+
+        XCTAssertEqual(removeRetired(), .removed)
+        XCTAssertFalse(exists(retiredPath))
+        XCTAssertTrue(exists(bundleDirectory.appendingPathComponent(retired)))
+    }
+
+    func testPlainFileDifferentFromTheBundledCopyIsKept() throws {
+        try writeBundled("mcp-build", named: retired)
+        try writeInstalled("their-own-mcp", named: retired)
+
+        XCTAssertEqual(removeRetired(), .kept)
+        XCTAssertEqual(try contents(of: retiredPath), "their-own-mcp")
+    }
+
+    func testRetiredCleanupLeavesManagedHelpersAlone() throws {
+        let status = try writeInstalled("status", named: "cortland-agent-status")
+        try fm.createSymbolicLink(
+            at: retiredPath,
+            withDestinationURL: bundleDirectory.appendingPathComponent(retired)
+        )
+
+        XCTAssertEqual(removeRetired(), .removed)
+        XCTAssertEqual(try contents(of: status), "status")
     }
 
     func testMissingInstallDirectoryIsNotCreated() throws {

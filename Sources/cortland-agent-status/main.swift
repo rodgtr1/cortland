@@ -41,9 +41,20 @@ func hookPayload() -> [String: Any] {
 }
 
 let payload = hookPayload()
+
+// The pane's state is its outermost agent's: one that agent started inside
+// the pane says nothing about it.
+if PaneAgent.isInner() { exit(0) }
+
 // agy has no notification hook, so its payload says when busy or done means
 // something else (protocol §7.5).
-let refinedStatus = AgentStatusReport.agyStatus(requested: requestedStatus, payload: payload)
+// Claude's Stop with a background command still going isn't the end of the
+// turn either: Claude wakes again when it exits.
+let refinedStatus = AgentStatusReport.claudeStatus(
+    requested: AgentStatusReport.agyStatus(requested: requestedStatus, payload: payload),
+    payload: payload,
+    hasBackgroundShell: { ClaudeBackgroundShell.isRunning() }
+)
 
 if AgentStatusReport.isIdleReminder(status: refinedStatus, hookMessage: payload["message"] as? String) {
     exit(0)

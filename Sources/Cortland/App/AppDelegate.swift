@@ -44,7 +44,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // agents' skills directories, so an upgraded app doesn't leave agents
         // reading last month's instructions for driving it. The delegate
         // skill follows [skills] delegate.
+        // First run: config.toml doesn't exist until Config.load creates it.
+        // `[onboarding] done = false` then waits for a launch setup can show on.
+        let firstRun = !FileManager.default.fileExists(atPath: OnboardingState.defaultPath)
         let launchConfig = Config.load()
+        if firstRun { OnboardingState.setDone(false) }
         InstalledSkillRefresher.refreshOnLaunch(
             delegateEnabled: launchConfig.loadDidFail ? nil : (launchConfig.skills?.delegate ?? true)
         )
@@ -90,6 +94,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             Log.debug("✅ Window visibility calls completed", category: "app")
         } else {
             Log.error("❌ Window is nil!", category: "app")
+        }
+
+        // First-run setup, while `[onboarding] done` is false. An existing
+        // integration means Cortland was set up here before: mark it done.
+        let anyHooks = AgentIntegrationInstaller.AgentID.allCases.contains {
+            AgentIntegrationInstaller.integrationInstalled($0)
+        }
+        switch OnboardingState.decide(done: OnboardingState.done(), anyHooksInstalled: anyHooks) {
+        case .show: mainWindowController?.showOnboarding()
+        case .markDone: OnboardingState.setDone(true)
+        case .nothing: break
         }
     }
 

@@ -11,8 +11,8 @@ Cortland understands what they're doing: it tracks each agent's state live and
 tells you when one needs you, watches context usage as a session approaches
 its token limit, isolates parallel agents into their own git worktrees, puts
 their edits through an inline diff review before they land, and exposes the
-entire terminal through [MCP](https://modelcontextprotocol.io), so agents
-can orchestrate other agents.
+entire terminal through the `cortland-ctl` CLI, so agents can orchestrate
+other agents.
 
 It's also still a normal terminal (tabs, splits, session restore, a file
 tree, a Changes panel), written in Swift and AppKit, not Electron. And every
@@ -111,13 +111,10 @@ Go, Rust, Python, TypeScript/JavaScript/JSX/TSX, Markdown), or set
 `file_open_mode = "terminal"` to open files in your own `$EDITOR`/nvim
 instead; the built-in editor is opt-in, not the only option.
 
-**Scriptable down to the socket**: the `cortland-mcp` server exposes pane
-orchestration as native MCP tools (`pane_list`, `pane_split`, `pane_run`,
-`pane_read`, `wait_agent_status`, and more) so Claude Code, Claude Desktop,
-Cursor, or any other MCP client can drive Cortland directly, and the
-`cortland-ctl` CLI talks to the same Unix socket for plain scripts, so any
-agent or script, not just the ones running inside Cortland, can list panes,
-split them, run commands, and read output. See [MCP Server](#mcp-server).
+**Scriptable down to the socket**: the `cortland-ctl` CLI talks to a Unix
+socket, so any agent or script, not just the ones running inside Cortland, can
+list panes, split them, run commands, read output, and wait on agent status.
+See [Pane Automation](#pane-automation-cortland-ctl).
 
 **Quality of life**: quick open (`⌘P`) and a command palette (`⇧⌘P`),
 paste an image straight into a terminal as a temp-file path, app-wide font
@@ -216,9 +213,29 @@ writing to them:
 ### Agents
 
 **Preferences → Agents** has one row per supported agent (Claude Code, Codex,
-Pi). Cortland detects whether each is installed (by looking for its config
-directory) and shows an **Install** button that is safe to click more than
-once.
+Pi, Antigravity). Each row shows three separate facts: the agent's command on
+`PATH`, its settings folder, and Cortland's hooks there (plus **Skills
+missing**, with the names, when a skill Cortland installs is gone). Nothing
+runs the agent or checks sign-in. **Install** (or **Reinstall**) is safe to
+click more than once, and the row says what it did and when. **Remove…**
+first shows what it will change and what stays, then takes out only what
+Cortland wrote: its hook entries, Pi's extension, agy's `cortland` hook set,
+and skill folders that still match the bundled copies. Your own hooks,
+settings, linked or edited skills and an unmarked `delegate` stay; if
+anything runs a Cortland helper in a way Cortland didn't write, it refuses and
+changes nothing. The first launch shows the same facts in a short setup
+(Welcome, Connect your agents, Start working), which the command palette
+reopens with **Show First-Run Setup**.
+
+`Cortland doctor` (the app's binary, for example
+`/Applications/Cortland.app/Contents/MacOS/Cortland doctor`) prints a
+read-only report: build, install kind, cortlandd, renderer, each agent's CLI,
+settings and hooks, Git and `gh`, as `ok`, `warn`, `FAIL`, `unavailable`,
+`unknown` or `optional`. It opens no window and changes nothing, and it holds
+no paths, names, keys or logs, so it's safe to paste into a bug report. It
+exits 1 when any check is `FAIL`. **Preferences → About** shows the same
+report with the renderer the window uses, and **Copy diagnostics** copies
+exactly that text.
 Installing wires that agent's own hook/extension system to a bundled status
 helper so its state shows up live in the Agents dashboard and context-usage
 bar:
@@ -378,34 +395,10 @@ panel well behaved. `cortland-ctl extension validate <folder>` checks a folder
 against the contract, and the `cortland-extension-builder` skill in
 `.claude/skills/` teaches an AI agent to build one for you.
 
-## MCP Server
-
-`cortland-mcp` exposes Cortland's pane orchestration as MCP tools over
-stdio, so any MCP client can drive it directly, with no `cortland-ctl`
-shell-outs needed:
-
-```json
-{ "mcpServers": { "cortland": { "command": "/path/to/cortland-mcp" } } }
-```
-
-```bash
-# Register it with Claude Code (also installs a build to ~/.local/bin)
-scripts/install-agent-status-hooks
-
-# Or point Claude Code at the copy inside the app bundle directly
-claude mcp add --scope user cortland /Applications/Cortland.app/Contents/MacOS/cortland-mcp
-```
-
-Tools: `pane_list` / `pane_current` / `pane_split` / `pane_focus` /
-`pane_close`, `pane_send_text` / `pane_run` / `pane_send_key`, `pane_read`
-(incl. `--json` command records), `wait_agent_status` / `wait_output`,
-`verify_run` (the checks `cortland-ctl verify` runs), and `new_tab`.
-Honors `CORTLAND_SOCKET_PATH` (default `~/.config/cortland/cortland.sock`).
-
 ## Pane Automation (`cortland-ctl`)
 
-For scripts and agents that want lower-level control, `cortland-ctl` talks to
-the same Unix socket the MCP server uses. That socket is at
+Scripts and agents control Cortland through `cortland-ctl`, which talks to a
+Unix socket. That socket is at
 `~/.config/cortland/cortland.sock`, outside whatever repo an agent is working
 in, so under either Auto approval mode a sandboxed agent may ask before
 reaching it — the workspace boundary doing its job. Full access is the mode

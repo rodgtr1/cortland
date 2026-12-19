@@ -31,7 +31,9 @@ final class DaemonPty: PtyBackend {
         return DaemonLauncher(socketPath: DaemonSocket.defaultPath(environment: environment),
                               binaryPath: binary, environment: environment,
                               controlSocketPath: DaemonSocket.defaultControlPath(environment: environment),
-                              configPath: configPath)
+                              configPath: configPath,
+                              // A different build running is replaced live, keeping its sessions.
+                              buildId: DaemonBuild.id(environment: environment))
     }
 
     /// What quitting does with the sessions.
@@ -311,9 +313,19 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     /// No larger, as every pane keeps one.
     private var readBuffer = [UInt8](repeating: 0, count: 16 * 1024)
     private var isAttach = false
+    /// Where to attach again after losing the connection (`reattach`).
+    private var launcher: DaemonLauncher?
+    private var keepsHeadless = false
+    /// cortlandd said it is handing its sessions to a newer build, so losing
+    /// the connection next is no reason to end the pane.
+    private var upgrading = false
 
     // On writeQueue, from when Spawn or Attach has been sent.
     private var fd: Int32 = -1
+    /// What was sent while the connection was down (`reattach`), for the next one.
+    private var held: [DaemonMessage] = []
+    private var heldBytes = 0
+    private var reattaching = false
 
     // Under lock.
     private let lock = NSLock()
@@ -346,7 +358,11 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
         var fd: Int32 = -1
         var answered = false
         let started: Event
-        if case .attach = request { isAttach = true }
+        self.launcher = launcher
+        if case .attach(_, let keepHeadless, _) = request {
+            isAttach = true
+            keepsHeadless = keepHeadless
+        }
         do {
             // Closing the pane ends a session there already, once it's known to be free.
             if isAttach ? lock.withLock({ ending }) == .detached : lock.withLock({ ending }) != nil {
@@ -412,22 +428,84 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             Self.unregister(self)
             return
         }
-        setTimeout(fd, seconds: 0)
-        let connected = fd
+        read(from: fd)
+        post([started])
+        handleFrames()  // any that came with the answer
+    }
+
+    /// Reads the connection from here on.
+    private func read(from connected: Int32) {
+        setTimeout(connected, seconds: 0)
         let source = DispatchSource.makeReadSource(fileDescriptor: connected, queue: readQueue)
         source.setEventHandler { [self] in readAvailable(connected) }
         source.setCancelHandler { [self] in
             shutdown(connected, SHUT_RDWR)  // frees a blocked write
+            // Not finished: `reattach` replaced the connection, and goes on.
+            let done = finished
             writeQueue.async {
-                self.fd = -1
+                if self.fd == connected { self.fd = -1 }
                 Darwin.close(connected)
-                Self.unregister(self)
+                if done { Self.unregister(self) }
             }
         }
         self.source = source
         source.resume()
-        post([started])
-        handleFrames()  // any that came with the answer
+    }
+
+    /// cortlandd said it handed every session to a newer build (`cortlandd
+    /// --takeover`), then closed the connection. Attaches again, without the replay, to whichever daemon
+    /// answers now, for at most 5 s. Never starts one: the new one is about to
+    /// answer. False when the session is gone for good.
+    private func reattach() -> Bool {
+        guard let launcher, let id = lock.withLock({ ending == nil && requestSent ? sessionID : nil }) else { return false }
+        resumeReading()  // a suspended source can't be cancelled
+        let lost = source
+        source = nil
+        lost?.cancel()
+        writeQueue.sync {
+            fd = -1
+            reattaching = true
+        }
+        let deadline = DispatchTime.now() + .seconds(5)
+        var delay: useconds_t = 25_000
+        while DispatchTime.now() < deadline, lock.withLock({ ending == nil }) {
+            usleep(delay)
+            delay = min(delay * 2, 400_000)
+            guard let fd = try? DaemonSocket.connect(launcher.socketPath) else { continue }
+            decoder = DaemonFrameDecoder()
+            do {
+                try hello(fd, timeout: Self.replyTimeout)
+                try write(.attach(AttachRequest(sessionId: id, cols: nil, rows: nil, pixelWidth: nil, pixelHeight: nil,
+                                                replay: false, keepHeadless: keepsHeadless ? true : nil)), to: fd)
+                guard case .attached(let reply) = try receive(fd) else { throw Failure("unexpected answer to Attach") }
+                guard reply.ok else {
+                    Darwin.close(fd)
+                    break  // the session is gone
+                }
+                if let pid = reply.pid { lock.withLock { sessionPid = pid_t(pid) } }
+                upgrading = false
+                writeQueue.sync {
+                    self.fd = fd
+                    reattaching = false
+                    for message in held { try? write(message, to: fd) }
+                    held = []
+                    heldBytes = 0
+                }
+                read(from: fd)
+                handleFrames()
+                return true
+            } catch {
+                Darwin.close(fd)
+            }
+        }
+        decoder = DaemonFrameDecoder()
+        writeQueue.sync {
+            reattaching = false
+            held = []
+            heldBytes = 0
+        }
+        Self.unregister(self)
+        return false
     }
 
     /// Connects and says Hello.
@@ -504,7 +582,17 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     /// A write that fails means the connection is gone, which reading finds out.
     func send(_ message: DaemonMessage) {
         writeQueue.async { [self] in
-            if fd >= 0 { try? write(message, to: fd) }
+            if fd >= 0 {
+                do {
+                    try write(message, to: fd)
+                    return
+                } catch {}
+            } else if !reattaching {
+                return
+            }
+            // The connection may be about to come back (a takeover): keep it, up to a point.
+            if case .input(let bytes) = message { heldBytes += bytes.count }
+            if heldBytes <= 1024 * 1024 { held.append(message) }
         }
     }
 
@@ -658,6 +746,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             finish()
         case .ack:
             finish()  // the Kill's
+        case .error("cortlandd upgrading"):
+            upgrading = true
         default:
             break
         }
@@ -665,6 +755,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
 
     private func lose() {
         guard !finished else { return }
+        if !garbled, upgrading, reattach() { return }
         if !garbled { post([.lost]) }
         finish()
     }

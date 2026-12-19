@@ -1,0 +1,796 @@
+import CortlandCore
+import CortlandDaemonProtocol
+import Darwin
+import Foundation
+import XCTest
+
+/// The queue's lead and its questions through the real cortlandd and
+/// cortland-ctl (mac-parity.md section 7, phase 4): a worker's question goes
+/// to its item's lead first, which answers it (queue answer) or hands it to
+/// you (queue escalate); lead_timeout and a closed lead make it yours; the
+/// lead follows its conversation into a new pane; queue set-lead and queue
+/// overrule are yours; Ask an agent and Get a second opinion draft your
+/// answer (queue draft); and agent mail never types over the person's own
+/// unsent text.
+final class QueueLeadDaemonTests: XCTestCase {
+    private var root: URL!
+    private var socketPath: String!
+    private var controlSocketPath: String!
+    private var configPath: String!
+    private var worker: String!
+    private var lead: String!
+    private var processes: [Process] = []
+    private var windows: [DaemonTestClient] = []
+    private var window: DaemonTestClient? { windows.first }
+    private var leadSessions: [String: String] = [:]  // pane → session
+
+    private static var binaryDirectory: URL {
+        Bundle(for: QueueLeadDaemonTests.self).bundleURL.deletingLastPathComponent()
+    }
+
+    override func setUpWithError() throws {
+        root = URL(fileURLWithPath: "/tmp/cortland-qlead-\(UUID().uuidString.prefix(8))")
+        for sub in ["runs", "leads", "bin", "leadbin"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
+        }
+        socketPath = root.appendingPathComponent("run/d.sock").path
+        controlSocketPath = root.appendingPathComponent("run/c.sock").path
+        configPath = root.appendingPathComponent("config/config.toml").path
+        try FileManager.default.createDirectory(atPath: (configPath as NSString).deletingLastPathComponent,
+                                                withIntermediateDirectories: true)
+        // Both named claude, so Cortland reads their conversations from their argv.
+        worker = root.appendingPathComponent("bin/claude").path
+        try Self.workerScript.write(toFile: worker, atomically: true, encoding: .utf8)
+        chmod(worker, 0o755)
+        lead = root.appendingPathComponent("leadbin/claude").path
+        try Self.leadScript.write(toFile: lead, atomically: true, encoding: .utf8)
+        chmod(lead, 0o755)
+        setLeadMode("answer")
+    }
+
+    override func tearDown() {
+        if let fd = try? DaemonSocket.connect(socketPath) {
+            let client = DaemonTestClient(fd: fd)
+            if (try? client.hello()) != nil {
+                try? client.send(.killAll)
+                _ = try? client.next()
+            }
+            client.close()
+        }
+        windows.forEach { $0.close() }
+        windows = []
+        for p in processes where p.isRunning {
+            p.terminate()
+            p.waitUntilExit()
+        }
+        processes = []
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(atPath: root.path + "/repo.worktrees")
+    }
+
+    /// A queue worker stand-in: it records its argv and what is typed to it
+    /// in runs/<pane>.json and asks its lead a question. Started to draft an
+    /// answer (Ask an agent), it sends its draft instead.
+    private static let workerScript = #"""
+#!/usr/bin/python3
+import json, os, re, socket, sys, threading, time
+root = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
+pane = os.environ.get("CORTLAND_PANE_ID", "")
+sock_path = os.environ.get("CORTLAND_SOCKET_PATH", "")
+record = os.path.join(root, "runs", pane + ".json")
+state = {"argv": sys.argv, "typed": []}
+lock = threading.Lock()
+def save():
+    with lock:
+        with open(record + ".tmp", "w") as f: json.dump(state, f)
+        os.replace(record + ".tmp", record)
+save()
+def typed():
+    for line in sys.stdin:
+        state["typed"].append(line.rstrip("\n"))
+        save()
+threading.Thread(target=typed, daemon=True).start()
+def ipc(obj):
+    obj.setdefault("pane_id", pane)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while b"\n" not in data:
+        b = s.recv(65536)
+        if not b: break
+        data += b
+    s.close()
+    return json.loads(data.split(b"\n", 1)[0] or b"{}")
+def status(st):
+    ipc({"action": "agent_status", "status": st, "protocol_version": 2})
+status("busy")
+time.sleep(0.3)
+m = re.search(r"queue item (q[a-z2-9]{4})'s worker asked", sys.argv[-1])
+if m:
+    state["reply"] = ipc({"action": "queue_draft", "id": m.group(1), "text": "Green, as the spec's mockup shows.",
+                          "why": "The mockup in the spec is green."})
+else:
+    state["reply"] = ipc({"action": "task_ask", "text": "Which colour should the button be?"})
+save()
+while True:
+    time.sleep(1)
+"""#
+
+    /// A planning agent's pane stand-in: at its prompt (done), it records
+    /// what is typed to it in leads/<pane>.json and, on each message, starts
+    /// its turn and does what leadmode says: answer, escalate, stale (answer
+    /// with a wrong --for), silent (takes it, replies nothing) or ignore
+    /// (never starts a turn on it). Asked for a draft, it drafts.
+    private static let leadScript = #"""
+#!/usr/bin/python3
+import json, os, re, socket, sys, time
+root = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
+pane = os.environ.get("CORTLAND_PANE_ID", "")
+sock_path = os.environ.get("CORTLAND_SOCKET_PATH", "")
+record = os.path.join(root, "leads", pane + ".json")
+state = {"argv": sys.argv, "typed": [], "replies": []}
+def save():
+    with open(record + ".tmp", "w") as f: json.dump(state, f)
+    os.replace(record + ".tmp", record)
+def ipc(obj):
+    obj.setdefault("pane_id", pane)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while b"\n" not in data:
+        b = s.recv(65536)
+        if not b: break
+        data += b
+    s.close()
+    return json.loads(data.split(b"\n", 1)[0] or b"{}")
+def status(st):
+    ipc({"action": "agent_status", "status": st, "protocol_version": 2})
+save()
+status("done")
+buf = []
+last = None
+for line in sys.stdin:
+    state["typed"].append(line.rstrip("\n"))
+    save()
+    buf.append(line)
+    if "</cortland>" not in line: continue
+    msg = "".join(buf)
+    buf = []
+    mode = open(os.path.join(root, "leadmode")).read().strip()
+    if mode == "ignore": continue
+    status("busy")
+    time.sleep(0.2)
+    m = re.search(r'queue="(q[a-z2-9]{4})"', msg)
+    key = re.search(r"--for (\S+)", msg)
+    if m and 'kind="question"' in msg:
+        last = (m, key)
+    elif not m and mode == "answer" and last is not None:
+        # Nudged (cortland-ctl send): it answers the question it has.
+        m, key = last
+        msg = 'kind="question"'
+    if m and 'kind="question"' in msg:
+        req = None
+        if mode == "answer":
+            req = {"action": "queue_answer", "id": m.group(1), "text": "Use blue."}
+        elif mode == "stale":
+            req = {"action": "queue_answer", "id": m.group(1), "text": "Use blue.", "for": "zzzzzz"}
+        elif mode == "escalate":
+            req = {"action": "queue_escalate", "id": m.group(1), "reply": "Use blue.",
+                   "text": "A product choice: blue or green.\n\nBackground:\nThe style guide says nothing."}
+        if req is not None:
+            if key and mode != "stale": req["for"] = key.group(1)
+            state["replies"].append(ipc(req))
+    elif m and 'kind="draft"' in msg:
+        state["replies"].append(ipc({"action": "queue_draft", "id": m.group(1), "text": "Blue, as the plan says.",
+                                     "why": "The plan picked blue."}))
+    save()
+    status("done")
+"""#
+
+    // MARK: - Helpers
+
+    private func setLeadMode(_ mode: String) {
+        try? mode.write(to: root.appendingPathComponent("leadmode"), atomically: true, encoding: .utf8)
+    }
+
+    private func startDaemon(queue: String = "", env: [String: String] = [:]) throws {
+        try ("[approval]\nmode = \"ask\"\n[verify]\ncommands = [\"true\"]\n[queue]\nworker = \"\(worker!)\"\n"
+            + "review = \"off\"\n" + queue).write(toFile: configPath, atomically: true, encoding: .utf8)
+        let p = Process()
+        p.executableURL = Self.binaryDirectory.appendingPathComponent("cortlandd")
+        p.arguments = ["--socket", socketPath, "--control-socket", controlSocketPath, "--config", configPath,
+                       "--idle-timeout", "60000"]
+        p.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin", "CORTLAND_DAEMON_BUILD_ID": "one"]
+            .merging(env) { $1 }
+        p.currentDirectoryURL = root
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        processes.append(p)
+        try waitUntil("cortlandd listens") { DaemonSocket.isControlSocketAlive(self.controlSocketPath) }
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        windows.append(client)
+        try client.hello()
+        try client.send(.windowAttach(WindowAttachRequest(controlSocketPath: controlSocketPath, configPath: configPath)))
+        _ = try client.next { if case .windowAttachAck = $0 { return true } else { return nil } }
+    }
+
+    /// A planning agent's pane, as the window opens one: `claude --resume <conversation>`.
+    private func openLead(conversation: String = "aaaa1111-2222-3333") throws -> String {
+        let pane = UUID().uuidString.lowercased()
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        defer { client.close() }
+        try client.hello()
+        try client.send(.spawn(SpawnRequest(
+            program: lead, args: ["--resume", conversation], cwd: root.path,
+            env: ["PATH=/usr/bin:/bin", "HOME=\(root.path)", "TERM=xterm", "CORTLAND_PANE_ID=\(pane)",
+                  "CORTLAND_SOCKET_PATH=\(controlSocketPath!)"],
+            replaceEnv: true, cols: 200, rows: 50,
+            meta: ["paneId": .string(pane), "tabId": .string("tab-1"), "tabTitle": .string("plan"),
+                   "argv": .array([.string(lead), .string("--resume"), .string(conversation)])])))
+        guard case .spawned(let spawned) = try client.next(), spawned.ok, let sid = spawned.sessionId else {
+            throw DaemonTestError("the lead's pane didn't open")
+        }
+        leadSessions[pane] = sid
+        try waitUntil("the lead is at its prompt") { self.leadRecord(pane) != nil && self.agentState(pane) == "done" }
+        return pane
+    }
+
+    private func closeLead(_ pane: String) throws {
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        defer { client.close() }
+        try client.hello()
+        try client.send(.kill(sessionId: leadSessions[pane]))
+        try waitUntil("the lead's pane closed") { self.agentState(pane) == nil }
+    }
+
+    /// The pane's agent state as cortlandd has it; nil when it's gone.
+    private func agentState(_ pane: String) -> String? {
+        guard let fd = try? DaemonSocket.connect(socketPath) else { return nil }
+        let client = DaemonTestClient(fd: fd)
+        defer { client.close() }
+        guard (try? client.hello()) != nil, (try? client.send(.list)) != nil,
+              let list = try? client.next({ if case .sessionList(let l) = $0 { return l } else { return nil } }),
+              let s = list.sessions.first(where: { $0.sessionId == leadSessions[pane] }), !s.exited else { return nil }
+        return s.agentState?.state ?? ""
+    }
+
+    /// The window says what the person has typed into a pane and not sent.
+    private func typing(_ pane: String, unsent: Bool) throws {
+        try XCTUnwrap(window).send(.windowUpdate(["kind": .string("typing_state"), "paneId": .string(pane),
+                                                  "hasUnsentInput": .bool(unsent), "typed": .bool(unsent)]))
+    }
+
+    private func waitUntil(_ what: String, timeout: TimeInterval = 20, _ condition: () throws -> Bool) throws {
+        let deadline = Date() + timeout
+        while Date() < deadline {
+            if try condition() { return }
+            usleep(50_000)
+        }
+        throw DaemonTestError("timed out waiting until \(what)")
+    }
+
+    private func makeRepo() throws -> URL {
+        let repo = root.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        for args in [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"]] {
+            try git(repo, args)
+        }
+        try "hello\n".write(to: repo.appendingPathComponent("README.txt"), atomically: true, encoding: .utf8)
+        try git(repo, ["add", "README.txt"])
+        try git(repo, ["commit", "-q", "-m", "init"])
+        return repo
+    }
+
+    private func git(_ dir: URL, _ args: [String]) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = ["-C", dir.path] + args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        p.waitUntilExit()
+    }
+
+    @discardableResult
+    private func ctl(_ args: [String], in cwd: URL) throws -> (code: Int32, out: String, err: String) {
+        let p = Process()
+        p.executableURL = Self.binaryDirectory.appendingPathComponent("cortland-ctl")
+        p.arguments = args
+        p.currentDirectoryURL = cwd
+        p.environment = ["CORTLAND_SOCKET_PATH": controlSocketPath, "HOME": root.path, "PATH": "/usr/bin:/bin"]
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
+        try p.run()
+        let o = out.fileHandleForReading.readDataToEndOfFile()
+        let e = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: o, as: UTF8.self), String(decoding: e, as: UTF8.self))
+    }
+
+    private func ctlJSON(_ args: [String], in cwd: URL, file: StaticString = #filePath, line: UInt = #line) throws
+        -> [String: Any] {
+        let r = try ctl(args, in: cwd)
+        XCTAssertEqual(r.code, 0, "\(args): \(r.err)", file: file, line: line)
+        return (try? JSONSerialization.jsonObject(with: Data(r.out.utf8)) as? [String: Any]) ?? [:]
+    }
+
+    /// A raw control request, from this test (not a pane): as the window's drawer sends it.
+    private func ipc(_ request: [String: Any]) throws -> [String: Any] {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            for (i, b) in controlSocketPath.utf8.enumerated() where i < buf.count - 1 { buf[i] = b }
+        }
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard ok == 0 else { throw DaemonTestError("couldn't connect to the control socket") }
+        var timeout = timeval(tv_sec: 20, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var data = try JSONSerialization.data(withJSONObject: request)
+        data.append(0x0A)
+        _ = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 65536)
+        while !out.contains(0x0A) {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n <= 0 { break }
+            out.append(contentsOf: buf[..<n])
+        }
+        let line = out.split(separator: 0x0A).first.map { Data($0) } ?? Data()
+        return (try JSONSerialization.jsonObject(with: line) as? [String: Any]) ?? [:]
+    }
+
+    /// An item you add, ready, led by `lead` (front matter lead:).
+    private func addLed(_ repo: URL, lead pane: String, title: String = "Button") throws -> String {
+        let spec = root.appendingPathComponent("spec-\(UUID().uuidString.prefix(4)).md")
+        try "---\ntitle: \(title)\nlead: \(pane)\ndone_when: It works.\n---\nRestyle the \(title.lowercased()).\n"
+            .write(to: spec, atomically: true, encoding: .utf8)
+        let added = try ctlJSON(["queue", "add", "--file", spec.path, "--ready"], in: repo)
+        XCTAssertEqual(added["lead"] as? String, pane)
+        return try XCTUnwrap(added["id"] as? String)
+    }
+
+    private func item(_ repo: URL, _ id: String) -> QueueItem {
+        guard case .success(let it) = Queue.loadItem(Queue.queueDir(repo.path), id) else { return QueueItem(id: id) }
+        return it
+    }
+
+    private func answers(_ repo: URL, _ id: String) -> [[String: Any]] {
+        guard let data = FileManager.default.contents(atPath: Queue.answersPath(Queue.queueDir(repo.path), id)),
+              let a = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        return a
+    }
+
+    private func show(_ repo: URL, _ id: String) throws -> [String: Any] {
+        try ctlJSON(["queue", "show", id], in: repo)
+    }
+
+    private func leadRecord(_ pane: String) -> [String: Any]? {
+        guard let data = FileManager.default.contents(atPath: root.appendingPathComponent("leads/\(pane).json").path) else {
+            return nil
+        }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private func leadTyped(_ pane: String) -> String {
+        ((leadRecord(pane)?["typed"] as? [String]) ?? []).joined(separator: "\n")
+    }
+
+    private func leadReplies(_ pane: String) -> [[String: Any]] {
+        (leadRecord(pane)?["replies"] as? [[String: Any]]) ?? []
+    }
+
+    /// The item's current worker's pane, from its task file.
+    private func workerPane(_ repo: URL, _ it: QueueItem) -> String? {
+        let real = (repo.path as NSString).resolvingSymlinksInPath
+        let file = TaskBoard.tasksDirectory(repositoryRoot: real, directory: real).appendingPathComponent(it.task + ".md").path
+        guard let task = TaskBoard.loadFullTask(fromFile: file, expectedID: it.task),
+              let w = task.workers.first(where: { $0.id == it.workerId }) else { return nil }
+        return w.paneID?.uuidString.lowercased()
+    }
+
+    private func workerTyped(_ pane: String) -> String {
+        guard let data = FileManager.default.contents(atPath: root.appendingPathComponent("runs/\(pane).json").path),
+              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "" }
+        return ((o["typed"] as? [String]) ?? []).joined(separator: "\n")
+    }
+
+    /// Starts the runner and waits for the worker's question to block the item.
+    private func startAndAsk(_ repo: URL, _ id: String) throws -> String {
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitUntil("\(id) is blocked on its question") {
+            let it = self.item(repo, id)
+            return it.state == .blocked && it.reason == "Which colour should the button be?"
+        }
+        return try XCTUnwrap(workerPane(repo, item(repo, id)))
+    }
+
+    // MARK: - The lead answers, or hands it to you
+
+    func testAWorkersQuestionGoesToTheLeadAndItsAnswerUnblocksTheWorker() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        let id = try addLed(repo, lead: leadPane)
+        XCTAssertEqual(item(repo, id).leadConversation, "claude:aaaa1111-2222-3333")
+        let workerPane = try startAndAsk(repo, id)
+        // The lead gets the whole question, with both commands keyed to it.
+        try waitUntil("the lead got the whole question") { self.leadTyped(leadPane).contains("</cortland>") }
+        let typed = leadTyped(leadPane)
+        XCTAssertTrue(typed.contains("Which colour should the button be?"), typed)
+        XCTAssertTrue(typed.contains("kind=\"question\""), typed)
+        XCTAssertTrue(typed.contains("queue=\"\(id)\""), typed)
+        XCTAssertTrue(typed.contains("you added it, so you're its lead"), typed)
+        let key = try XCTUnwrap(typed.range(of: #"--for (\S+)"#, options: .regularExpression)
+            .map { String(typed[$0].dropFirst(6)) })
+        // Its answer goes to the worker, and the item runs again.
+        try waitUntil("\(id) runs again") { self.item(repo, id).state == .running }
+        try waitUntil("the worker got the lead's answer") { self.workerTyped(workerPane).contains("Use blue.") }
+        XCTAssertTrue(workerTyped(workerPane).contains("from=\"lead\""))
+        XCTAssertEqual(leadReplies(leadPane).first?["ok"] as? Bool, true, "\(leadReplies(leadPane))")
+        let answer = try XCTUnwrap(answers(repo, id).first { $0["kind"] as? String == "answer" })
+        XCTAssertEqual(answer["by"] as? String, "lead")
+        XCTAssertEqual(answer["text"] as? String, "Use blue.")
+        XCTAssertEqual(answer["question"] as? String, "Which colour should the button be?")
+        XCTAssertEqual(Queue.questionKey(answer["question_at"] as? String ?? ""), key)
+        let shown = try show(repo, id)
+        XCTAssertEqual((shown["answers"] as? [[String: Any]])?.first?["by"] as? String, "lead")
+
+        // Not waiting on a question any more: a late answer is refused. And
+        // only the lead's pane answers: from here (no pane) it's refused.
+        let late = try ctl(["queue", "answer", id, "Use red."], in: repo)
+        XCTAssertNotEqual(late.code, 0)
+        XCTAssertTrue(late.err.contains("Only \(id)'s lead answers or escalates its questions, from its own pane"), late.err)
+
+        // Overrule is yours: the worker gets your correction.
+        let over = try ctlJSON(["queue", "overrule", id, "Use green instead."], in: repo)
+        XCTAssertEqual(over["sent"] as? Bool, true)
+        try waitUntil("the worker got the correction") {
+            self.workerTyped(workerPane).contains("Correction from the person, overruling the lead: Use green instead.")
+        }
+        let overrule = try XCTUnwrap(answers(repo, id).first { $0["kind"] as? String == "overrule" })
+        XCTAssertEqual(overrule["by"] as? String, "you")
+        XCTAssertEqual(overrule["overrules"] as? String, "Use blue.")
+    }
+
+    func testOnlyTheLeadsPaneAnswersAndAStaleKeyIsRefused() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("stale")
+        let id = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("the lead replied") { !self.leadReplies(leadPane).isEmpty }
+        let reply = leadReplies(leadPane)[0]
+        XCTAssertEqual(reply["ok"] as? Bool, false)
+        XCTAssertEqual(reply["error"] as? String,
+                       "\(id)'s worker has asked another question since: reply to that one, with the command its message gives")
+        XCTAssertEqual(item(repo, id).state, .blocked)
+        XCTAssertFalse(item(repo, id).leadAsked.isEmpty, "still the lead's")
+        // Not from you, either: you answer from the drawer (cortland-ctl send).
+        let mine = try ctl(["queue", "answer", id, "Use red."], in: repo)
+        XCTAssertNotEqual(mine.code, 0)
+        XCTAssertTrue(mine.err.contains("Only \(id)'s lead answers"), mine.err)
+        // Nothing to overrule: the lead hasn't answered.
+        let over = try ctl(["queue", "overrule", id, "Green."], in: repo)
+        XCTAssertNotEqual(over.code, 0)
+        XCTAssertTrue(over.err.contains("\(id)'s lead hasn't answered anything to overrule"), over.err)
+        // The CLI's own checks, as Linux's.
+        let noWhy = try ctl(["queue", "escalate", id, "--reply", "Blue."], in: repo)
+        XCTAssertTrue(noWhy.err.contains("queue escalate requires why it's the person's to decide, besides --reply"), noWhy.err)
+        let noDraft = try ctl(["queue", "draft", id], in: repo)
+        XCTAssertTrue(noDraft.err.contains("queue draft requires the answer with --why"), noDraft.err)
+        let noKey = try ctl(["queue", "answer", id, "--for", "abc"], in: repo)
+        XCTAssertTrue(noKey.err.contains("queue answer --for takes the question's key, then the text"), noKey.err)
+        let keyed = try ctl(["queue", "escalate", id, "--for", "abc", "Yours.", "--reply", "Blue."], in: repo)
+        XCTAssertTrue(keyed.err.contains("Only \(id)'s lead answers"), keyed.err)
+        let twoReplies = try ctl(["queue", "escalate", id, "Yours.", "--reply", "A", "--reply", "B"], in: repo)
+        XCTAssertTrue(twoReplies.err.contains("queue escalate takes one --reply <text>"), twoReplies.err)
+        let noPane = try ctl(["queue", "set-lead", id], in: repo)
+        XCTAssertTrue(noPane.err.contains("queue set-lead takes an item or stack id and one pane (or none)"), noPane.err)
+    }
+
+    func testEscalateHandsItToYouThenTheLeadDraftsAndASecondOpinionDraftsToo() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("escalate")
+        let id = try addLed(repo, lead: leadPane)
+        let workerPane = try startAndAsk(repo, id)
+        try waitUntil("the lead escalated") { self.item(repo, id).leadNote.hasPrefix("The lead escalated: ") }
+        let it = item(repo, id)
+        XCTAssertEqual(it.state, .blocked)
+        XCTAssertEqual(it.leadAsked, "")
+        XCTAssertEqual(leadReplies(leadPane).first?["result"].flatMap { ($0 as? [String: Any])?["escalated"] as? Bool }, true)
+        var shown = try show(repo, id)
+        XCTAssertEqual(shown["question"] as? String, "Which colour should the button be?")
+        let advice = try XCTUnwrap(shown["lead_advice"] as? [String: Any])
+        XCTAssertEqual(advice["text"] as? String, "A product choice: blue or green.")
+        XCTAssertEqual(advice["background"] as? String, "The style guide says nothing.")
+        XCTAssertEqual(advice["reply"] as? String, "Use blue.")
+        XCTAssertFalse(workerTyped(workerPane).contains("Use blue."), "an escalation never reaches the worker")
+        // Once it's yours, the lead can't answer it any more.
+        XCTAssertNil(shown["draft"])
+
+        // Ask for a draft: the lead (it gave advice, not a reply to send).
+        setLeadMode("draft")
+        let asked = try ipc(["action": "queue_ask_agent", "id": id, "cwd": repo.path])
+        XCTAssertEqual(asked["ok"] as? Bool, true, "\(asked)")
+        XCTAssertEqual((asked["result"] as? [String: Any])?["asked"] as? String, "lead")
+        try waitUntil("the lead's draft is in") {
+            ((try self.show(repo, id))["draft"] as? [String: Any])?["state"] as? String == "in"
+        }
+        shown = try show(repo, id)
+        var draft = try XCTUnwrap(shown["draft"] as? [String: Any])
+        XCTAssertEqual(draft["by"] as? String, "lead")
+        XCTAssertEqual(draft["text"] as? String, "Blue, as the plan says.")
+        XCTAssertEqual(draft["why"] as? String, "The plan picked blue.")
+        XCTAssertTrue(leadTyped(leadPane).contains("This isn't queue answer"))
+        XCTAssertEqual(item(repo, id).state, .blocked, "a draft doesn't reach the worker")
+        // A second draft from the same pane is refused.
+        let again = try ctl(["queue", "draft", id, "Red.", "--why", "x"], in: repo)
+        XCTAssertTrue(again.err.contains("Only the pane Cortland asked to draft \(id)'s answer sends its draft"), again.err)
+
+        // Get a second opinion: never the lead; a new agent pane drafts.
+        let second = try ipc(["action": "queue_ask_agent", "id": id, "cwd": repo.path, "another": true])
+        XCTAssertEqual(second["ok"] as? Bool, true, "\(second)")
+        let drafterPane = try XCTUnwrap((second["result"] as? [String: Any])?["pane"] as? String)
+        XCTAssertNotEqual(drafterPane, leadPane)
+        try waitUntil("the second opinion is in") {
+            ((try self.show(repo, id))["draft"] as? [String: Any])?["state"] as? String == "in"
+        }
+        draft = try XCTUnwrap((try show(repo, id))["draft"] as? [String: Any])
+        XCTAssertEqual(draft["by"] as? String, "claude")
+        XCTAssertEqual(draft["text"] as? String, "Green, as the spec's mockup shows.")
+        XCTAssertEqual((draft["earlier"] as? [[String: Any]])?.first?["text"] as? String, "Blue, as the plan says.")
+        let brief = try String(contentsOfFile: Queue.draftDir(Queue.queueDir(repo.path), id) + "/brief.md", encoding: .utf8)
+        XCTAssertTrue(brief.contains("## The worker's question\n\nWhich colour should the button be?"), brief)
+        XCTAssertTrue(brief.contains("The lead handed it to the person: A product choice"), brief)
+
+        // Your answer, with the draft in the box: logged as yours, drafted by it.
+        let sent = try ipc(["action": "pane_message", "pane_id": workerPane, "text": "Green.", "queue_draft": id,
+                            "queue_draft_by": "claude"])
+        XCTAssertEqual(sent["ok"] as? Bool, true, "\(sent)")
+        try waitUntil("\(id) runs again") { self.item(repo, id).state == .running }
+        let mine = try XCTUnwrap(answers(repo, id).last { $0["kind"] as? String == "answer" })
+        XCTAssertEqual(mine["by"] as? String, "you")
+        XCTAssertEqual(mine["drafted_by"] as? String, "claude")
+        // Answered: the request goes.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: Queue.draftPath(Queue.queueDir(repo.path), id)))
+    }
+
+    func testAskAnAgentWithNoLeadOpensADraftingPane() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let spec = root.appendingPathComponent("spec.md")
+        try "---\ntitle: Button\nlead: none\ndone_when: It works.\n---\nRestyle it.\n".write(to: spec, atomically: true, encoding: .utf8)
+        let id = try XCTUnwrap(try ctlJSON(["queue", "add", "--file", spec.path, "--ready"], in: repo)["id"] as? String)
+        _ = try startAndAsk(repo, id)
+        XCTAssertEqual(item(repo, id).leadNote, "", "no lead: no note")
+        let asked = try ipc(["action": "queue_ask_agent", "id": id, "cwd": repo.path])
+        XCTAssertEqual((asked["result"] as? [String: Any])?["asked"] as? String, "claude", "\(asked)")
+        // While it drafts, asking again is refused.
+        let twice = try ipc(["action": "queue_ask_agent", "id": id, "cwd": repo.path])
+        if (try show(repo, id)["draft"] as? [String: Any])?["state"] as? String == "asking" {
+            XCTAssertEqual(twice["error"] as? String, "Already asked claude: its draft comes into the answer box")
+        }
+        try waitUntil("the draft is in") { ((try self.show(repo, id))["draft"] as? [String: Any])?["state"] as? String == "in" }
+        XCTAssertEqual(item(repo, id).state, .blocked)
+        // No such item: refused.
+        let missing = try ipc(["action": "queue_ask_agent", "id": "qzzzz", "cwd": repo.path])
+        XCTAssertEqual(missing["ok"] as? Bool, false)
+    }
+
+    // MARK: - When it's yours instead
+
+    func testALeadThatDoesntAnswerInTimeHandsItToYou() throws {
+        try startDaemon(queue: "lead_timeout = \"1s\"\n")
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("silent")
+        let id = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("the lead got the question") { self.leadTyped(leadPane).contains("Which colour") }
+        try waitUntil("it's yours", timeout: 20) { self.item(repo, id).leadNote == "The lead didn't answer within 1s" }
+        XCTAssertEqual(item(repo, id).leadAsked, "")
+        let fallback = try XCTUnwrap(answers(repo, id).last)
+        XCTAssertEqual(fallback["kind"] as? String, "fallback")
+        XCTAssertEqual(fallback["by"] as? String, "Cortland")
+        XCTAssertEqual(fallback["question"] as? String, "Which colour should the button be?")
+    }
+
+    func testAClosedLeadWithNoOtherPaneMakesItYours() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        let id = try addLed(repo, lead: leadPane)
+        try closeLead(leadPane)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("it's yours") { self.item(repo, id).leadNote == "Not asked the lead: its pane is closed" }
+        XCTAssertEqual(item(repo, id).leadAsked, "")
+    }
+
+    // MARK: - The lead follows its conversation
+
+    func testTheLeadFollowsItsConversationIntoANewPane() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let old = try openLead()
+        let id = try addLed(repo, lead: old)
+        try closeLead(old)
+        // Its session resumed in a new pane (Cortland restarted, say).
+        let new = try openLead()
+        let workerPane = try startAndAsk(repo, id)
+        try waitUntil("the new pane got the question") { self.leadTyped(new).contains("Which colour") }
+        try waitUntil("the worker got the answer") { self.workerTyped(workerPane).contains("Use blue.") }
+        XCTAssertEqual(item(repo, id).lead, new)
+        let moved = try XCTUnwrap(answers(repo, id).first { $0["kind"] as? String == "lead_moved" })
+        XCTAssertEqual(moved["from"] as? String, old)
+        XCTAssertEqual(moved["to"] as? String, new)
+        XCTAssertTrue((moved["text"] as? String ?? "").hasSuffix(": same conversation"))
+    }
+
+    func testTwoPanesWithTheLeadsConversationMakeItYours() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let old = try openLead()
+        let id = try addLed(repo, lead: old)
+        try closeLead(old)
+        let a = try openLead(), b = try openLead()
+        // A pane in another conversation never counts.
+        _ = try openLead(conversation: "bbbb9999-8888")
+        _ = try startAndAsk(repo, id)
+        try waitUntil("it's yours") {
+            self.item(repo, id).leadNote == "Not asked the lead: its pane is closed, and 2 panes have its conversation"
+        }
+        XCTAssertEqual(item(repo, id).lead, old)
+        XCTAssertFalse(leadTyped(a).contains("Which colour"))
+        XCTAssertFalse(leadTyped(b).contains("Which colour"))
+    }
+
+    // MARK: - Change the lead
+
+    func testSetLeadMovesAWaitingQuestionToTheNewLeadOrToYou() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let old = try openLead()
+        setLeadMode("silent")
+        let id = try addLed(repo, lead: old)
+        let workerPane = try startAndAsk(repo, id)
+        try waitUntil("the old lead has the question") { self.leadTyped(old).contains("Which colour") }
+        // Not a worker's pane, and not a pane that runs no agent.
+        let toWorker = try ctl(["queue", "set-lead", id, workerPane], in: repo)
+        XCTAssertNotEqual(toWorker.code, 0)
+        XCTAssertTrue(toWorker.err.contains("a task's worker or reviewer can't lead"), toWorker.err)
+        let candidates = try ipc(["action": "queue_lead_panes", "cwd": repo.path])
+        let panes = ((candidates["result"] as? [String: Any])?["panes"] as? [[String: Any]] ?? []).compactMap { $0["pane"] as? String }
+        XCTAssertTrue(panes.contains(old))
+        XCTAssertFalse(panes.contains(workerPane))
+
+        // A new lead, from anywhere with --repo: the question is asked of it.
+        setLeadMode("answer")
+        let new = try openLead(conversation: "cccc7777-6666")
+        let set = try ctlJSON(["queue", "set-lead", id, new, "--repo", repo.path], in: root)
+        XCTAssertEqual(set["lead"] as? String, new)
+        XCTAssertEqual(set["moved"] as? [String], [id])
+        XCTAssertEqual(set["asked"] as? [String], [id])
+        XCTAssertEqual(set["lead_conversation"] as? String, "claude:cccc7777-6666")
+        try waitUntil("the worker got the new lead's answer") { self.workerTyped(workerPane).contains("Use blue.") }
+        let moved = try XCTUnwrap(answers(repo, id).first { $0["kind"] as? String == "lead_moved" })
+        XCTAssertEqual(moved["by"] as? String, "you")
+        XCTAssertTrue((moved["text"] as? String ?? "").hasSuffix(": set by you"), "\(moved)")
+        XCTAssertEqual(item(repo, id).leadConversation, "claude:cccc7777-6666")
+
+        // none: from then on its questions are yours.
+        let none = try ctlJSON(["queue", "set-lead", id, "none"], in: repo)
+        XCTAssertEqual(none["lead"] as? String, "none")
+        XCTAssertEqual(Queue.leadOf(item(repo, id)), "")
+    }
+
+    func testSetLeadNoneHandsAWaitingQuestionToYou() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let old = try openLead()
+        setLeadMode("silent")
+        let id = try addLed(repo, lead: old)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("the lead has the question") { self.leadTyped(old).contains("Which colour") }
+        // It started its turn on it: the question is no longer on its way.
+        try waitUntil("the lead took the question") { !self.item(repo, id).leadDelivered.isEmpty }
+        XCTAssertEqual((try show(repo, id))["question"] as? String, "Which colour should the button be?")
+        XCTAssertNotNil((try show(repo, id))["question_at"] as? String)
+        let set = try ctlJSON(["queue", "set-lead", id, "none"], in: repo)
+        XCTAssertEqual(set["yours"] as? [String], [id])
+        XCTAssertEqual(item(repo, id).leadNote, "Not asked the lead: you set the lead to none")
+        XCTAssertEqual(item(repo, id).leadAsked, "")
+    }
+
+    // MARK: - Agent mail and the person's unsent text
+
+    func testAQuestionNeverTypesOverThePersonsTextAndComesToYouInstead() throws {
+        try startDaemon(env: ["CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        let id = try addLed(repo, lead: leadPane)
+        // You've typed in the lead's pane and not sent it.
+        try typing(leadPane, unsent: true)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("it's yours") { self.item(repo, id).leadNote.hasPrefix("Not sent to the lead (pane ") }
+        XCTAssertTrue(item(repo, id).leadNote.hasSuffix("): its input box may hold text nobody sent"), item(repo, id).leadNote)
+        XCTAssertEqual(leadTyped(leadPane), "", "nothing typed over your text")
+        // Sent or cleared later: the question that's yours isn't typed after all.
+        try typing(leadPane, unsent: false)
+        usleep(1_500_000)
+        XCTAssertEqual(leadTyped(leadPane), "")
+
+        // Any agent mail waits for your text: held, then typed once you sent it.
+        try typing(leadPane, unsent: true)
+        let sent = try ctl(["send", leadPane, "A note for the lead."], in: repo)
+        XCTAssertEqual(sent.code, 0, sent.err)
+        XCTAssertTrue(sent.out.contains("held"), sent.out)
+        usleep(1_000_000)
+        XCTAssertFalse(leadTyped(leadPane).contains("A note for the lead."))
+        try typing(leadPane, unsent: false)
+        try waitUntil("the note is typed once your text is gone") { self.leadTyped(leadPane).contains("A note for the lead.") }
+    }
+
+    func testTheLeadsAnswerWaitsForThePersonsTextInTheWorkersPaneAndTheQueueSaysSo() throws {
+        try startDaemon(env: ["CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("silent")
+        let id = try addLed(repo, lead: leadPane)
+        let workerPane = try startAndAsk(repo, id)
+        try waitUntil("the lead has the question") { self.leadTyped(leadPane).contains("Which colour") }
+        // You type in the worker's pane; then the lead answers.
+        try typing(workerPane, unsent: true)
+        setLeadMode("answer")
+        let note = try ctl(["send", leadPane, "Please answer."], in: repo)
+        XCTAssertEqual(note.code, 0, note.err)
+        try waitUntil("the answer waits on you") { self.item(repo, id).unsent == "answer" }
+        let it = item(repo, id)
+        XCTAssertEqual(it.unsentPane, workerPane)
+        XCTAssertTrue(it.unsentNote.hasPrefix("Waiting to type the lead's answer to the worker into pane "), it.unsentNote)
+        XCTAssertTrue(it.unsentNote.hasSuffix("It hasn't been typed yet."), it.unsentNote)
+        XCTAssertFalse(workerTyped(workerPane).contains("Use blue."))
+        // You sent your text: it's typed, and the note goes.
+        try typing(workerPane, unsent: false)
+        try waitUntil("the worker got the answer") { self.workerTyped(workerPane).contains("Use blue.") }
+        try waitUntil("the note is gone") { self.item(repo, id).unsent.isEmpty }
+    }
+
+    func testAQuestionTheLeadDidntTakeIsYoursAndLaterMailWaitsUntilYouSayTheBoxIsEmpty() throws {
+        try startDaemon(env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("ignore")
+        let id = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("it's yours") { self.item(repo, id).leadNote.hasPrefix("Cortland couldn't confirm the question to the lead was sent") }
+        var it = item(repo, id)
+        XCTAssertEqual(it.unsent, "question")
+        XCTAssertEqual(it.unsentPane, leadPane)
+        XCTAssertTrue(it.unsentNote.contains("the agent didn't start on it after Enter"), it.unsentNote)
+        // The question may sit in the lead's input box: nothing more lands on it.
+        setLeadMode("answer")
+        let held = try ctl(["send", leadPane, "Second message."], in: repo)
+        XCTAssertTrue(held.out.contains("held"), held.out)
+        usleep(1_000_000)
+        XCTAssertFalse(leadTyped(leadPane).contains("Second message."))
+        // You looked: its box is empty. The note goes and the message is typed.
+        let cleared = try ipc(["action": "queue_unsent_clear", "id": id, "cwd": repo.path])
+        XCTAssertEqual((cleared["result"] as? [String: Any])?["cleared"] as? Bool, true, "\(cleared)")
+        it = item(repo, id)
+        XCTAssertEqual(it.unsent, "")
+        try waitUntil("the message is typed") { self.leadTyped(leadPane).contains("Second message.") }
+    }
+}

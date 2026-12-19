@@ -66,6 +66,9 @@ final class TabController: NSObject {
 
     private let sessionFile: URL
 
+    /// Whose cards close when the person goes to a tab.
+    var proofCenter = ProofCenter.shared
+
     /// What the agent view shows, and the tab to go back to when it closes
     /// while showing.
     private var agentViewWorker: (worker: HeadlessWorker, title: String)?
@@ -108,10 +111,46 @@ final class TabController: NSObject {
             createNewTab()
         }
         reopenLostSessions(saved: session?.tabs ?? [])
+        noticeUnreplacedDaemon()
+    }
+
+    /// When the running cortlandd is an older build this one couldn't take
+    /// over from, the window says so: its sessions, and every newer command,
+    /// stay on that build until they end.
+    private func noticeUnreplacedDaemon() {
+        guard let launcher = DaemonPty.launcher else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let found = launcher.unreplacedDaemon(), let notice = Self.unreplacedDaemonNoticeText(found) else { return }
+            if case .failed(let why) = found { Log.error("cortlandd takeover failed: \(why)", category: "app") }
+            if case .legacy = found { Log.error("an older cortlandd (protocol v1) is running", category: "app") }
+            DispatchQueue.main.async {
+                guard let window = self?.host?.tabContentView.window else { return }
+                let alert = NSAlert()
+                alert.messageText = "Cortland Isn't Fully Updated Yet"
+                alert.informativeText = notice
+                alert.addButton(withTitle: "OK")
+                alert.beginSheetModal(for: window)
+            }
+        }
+    }
+
+    /// The notice for a running cortlandd this build couldn't replace, nil
+    /// when it was replaced or there was none.
+    nonisolated static func unreplacedDaemonNoticeText(_ found: DaemonLauncher.Upgrade) -> String? {
+        switch found {
+        case .legacy:
+            return "An older cortlandd from a previous install is still running. Quit Cortland and choose "
+                + "Quit and End Sessions to switch (that ends its sessions)."
+        case .failed:
+            return "Your sessions run on an older cortlandd that couldn't hand them over, so newer features "
+                + "won't work. Quit Cortland and choose Quit and End Sessions to finish the update (that ends them)."
+        case .notRunning, .current, .upgraded:
+            return nil
+        }
     }
 
     @discardableResult
-    func createNewTab(workingDirectory: String? = nil, command: [String]? = nil) -> Bool {
+    func createNewTab(workingDirectory: String? = nil, command: [String]? = nil, byUser: Bool = false) -> Bool {
         let startDirectory = workingDirectory ?? currentWorkingDirectoryForNewTerminal()
 
         let tab = TabModel()
@@ -119,7 +158,7 @@ final class TabController: NSObject {
             firstPane.createTerminalViewController(config: config, initialDirectory: startDirectory, command: command)
         }
 
-        return installTab(tab)
+        return installTab(tab, byUser: byUser)
     }
 
     /// Shared plumbing for adding a fully-built tab: detaches the current tab,
@@ -133,8 +172,9 @@ final class TabController: NSObject {
     /// the failure (IPC must not report ok on a tab that never opened).
     @discardableResult
     /// `activate: false` adds the tab after the active one without switching
-    /// to it, so focus and the visible tab stay as they are.
-    func installTab(_ tab: TabModel, activate: Bool = true) -> Bool {
+    /// to it, so focus and the visible tab stay as they are. `byUser`: see
+    /// `switchToTab`.
+    func installTab(_ tab: TabModel, activate: Bool = true, byUser: Bool = false) -> Bool {
         // Enforce the tab cap on every live creation path, not just restore.
         // The tab's panes may already have spawned shells, so tear them down
         // rather than leak them (mirrors closeTab's shutdown).
@@ -146,6 +186,8 @@ final class TabController: NSObject {
             }
             return false
         }
+
+        if byUser && activate { proofCenter.closeAllCards() }
 
         let insertIndex = tabs.isEmpty ? 0 : min(activeTabIndex + 1, tabs.count)
         // With no tabs at all there is nothing else to keep showing.
@@ -203,8 +245,12 @@ final class TabController: NSObject {
 
     // MARK: - Switch / close / reorder
 
-    func switchToTab(index: Int) {
+    /// `byUser`: the person asked for this tab, so the proof cards over the
+    /// window close, even when it's the tab already shown. What an agent or
+    /// Cortland does to the tabs leaves them open.
+    func switchToTab(index: Int, byUser: Bool = false) {
         guard index >= 0 && index < tabs.count else { return }
+        if byUser { proofCenter.closeAllCards() }
         guard index != activeTabIndex else { return } // Already on this tab
 
         Log.debug("🔄 Switching from tab \(activeTabIndex) to tab \(index)", category: "app")
@@ -554,7 +600,7 @@ final class TabController: NSObject {
     func showAgentView(_ worker: HeadlessWorker, title: String) {
         if let view = agentView, agentViewPane == worker.paneID,
            let index = tabs.firstIndex(where: { $0 === view }) {
-            switchToTab(index: index)
+            switchToTab(index: index, byUser: true)
             restoreFocus(for: view)
             return
         }
@@ -572,7 +618,7 @@ final class TabController: NSObject {
         bar.onKeep = { [weak self] in self?.keepAgentViewAsTab() }
         bar.onClose = { [weak self] in self?.closeAgentView() }
         agentViewBar = bar
-        guard installTab(tab) else {
+        guard installTab(tab, byUser: true) else {
             agentViewWorker = nil
             agentViewReturnTab = nil
             agentViewBar = nil
@@ -649,10 +695,49 @@ final class TabController: NSObject {
         tab.panes.first?.terminalViewController?.onReopenFailed = { [weak self, weak tab] in
             if let tab { self?.closePanes(tab.panes) }
         }
-        guard installTab(tab) else { return }
+        guard installTab(tab, byUser: true) else { return }
         restoreFocus(for: tab)
         saveSession()
         host?.didKeepHeadlessWorker(worker.paneID)
+    }
+
+    /// A queue stack's tab (docs/queue.md, "Where workers live"): its
+    /// headless workers together in one ordinary tab, `Queue · <stack title>`.
+    /// A worker already in a tab stays there; with none left headless, the
+    /// tab holding the first of `paneIDs` is shown. False when none is open.
+    @discardableResult
+    func keepStackAsTab(_ workers: [HeadlessWorker], paneIDs: [UUID], title: String) -> Bool {
+        let headless = workers.filter { w in !tabs.contains { !$0.isAgentView && $0.panes.contains { $0.id == w.paneID } } }
+        guard !headless.isEmpty else {
+            guard let index = tabs.firstIndex(where: { t in !t.isAgentView && t.panes.contains { paneIDs.contains($0.id) } })
+            else { return false }
+            switchToTab(index: index, byUser: true)
+            return true
+        }
+        if headless.contains(where: { $0.paneID == agentViewPane }) { closeAgentView(keepFocus: true) }
+        let tab = TabModel(createInitialPane: false)
+        for worker in headless {
+            let pane = PaneModel(id: worker.paneID)
+            pane.createTerminalViewController(
+                config: config,
+                initialDirectory: Self.validatedRestoredDirectory(worker.cwd),
+                session: SavedSession(id: worker.sessionID, command: worker.isCommand ? true : nil),
+                keepHeadless: false,
+                takeOver: false
+            )
+            tab.panes.append(pane)
+        }
+        tab.customTitle = title
+        for pane in tab.panes {
+            pane.terminalViewController?.onReopenFailed = { [weak self, weak pane] in
+                if let pane { self?.closePanes([pane]) }
+            }
+        }
+        guard installTab(tab, byUser: true) else { return false }
+        restoreFocus(for: tab)
+        saveSession()
+        for worker in headless { host?.didKeepHeadlessWorker(worker.paneID) }
+        return true
     }
 
     /// Ends every session in cortlandd and closes the panes that had them.
@@ -717,7 +802,7 @@ final class TabController: NSObject {
                         name: pane.name,
                         session: pane.terminalViewController?.savedSession
                     )
-                case .editor, .uncommittedChanges:
+                case .editor, .uncommittedChanges, .queue:
                     // Transient views; don't recreate them on relaunch.
                     return nil
                 }

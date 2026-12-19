@@ -1,5 +1,6 @@
 import CortlandCore
 import CortlandDaemonProtocol
+import CortlandProof
 import CortlandIPCCore
 import CortlandTelemetryCore
 import Darwin
@@ -107,6 +108,10 @@ final class Session {
     /// can land before mail is delivered. Does not count as unsent input.
     var recentInputHoldUntil: Int = 0
     var mailHeldNoticeShown = false
+    /// Mail Cortland typed into the input box and couldn't send, as far as
+    /// cortlandd knows: unknown until the person sends or clears the box
+    /// (Enter, Ctrl+C, Ctrl+U, Esc), so later mail never lands on it.
+    var mailLeftover = TypedInput()
 
     /// Started by cortlandd with no pane, and no window has opened it in a
     /// tab since (meta.headless says so only when it was asked for):
@@ -140,7 +145,7 @@ final class Session {
     }
 
     var hasUnsentInput: Bool {
-        windowHasUnsentInput ?? !typedInput.isEmpty
+        !mailLeftover.isEmpty || (windowHasUnsentInput ?? !typedInput.isEmpty)
     }
 
     func isBeingTypedIn(nowMs: Int) -> Bool {
@@ -221,6 +226,21 @@ final class Session {
         meta = request.meta ?? [:]
         replay = ReplayRing(capacity: replayCapacity)
     }
+
+    /// A session another cortlandd handed over (`--takeover`). `master` is -1 for
+    /// one whose program had already exited.
+    init(adopting id: String, order: Int, spawnCwd: String, pid: pid_t, master: Int32, generation: Int,
+         size: TerminalSize, meta: [String: JSONValue], replay: ReplayRing) {
+        self.id = id
+        self.order = order
+        self.spawnCwd = spawnCwd
+        self.pid = pid
+        self.master = master
+        self.generation = generation
+        self.size = size
+        self.meta = meta
+        self.replay = replay
+    }
 }
 
 /// The daemon: a single-threaded kqueue loop over the listening socket, the
@@ -237,7 +257,9 @@ final class DaemonServer {
         var idleTimeout: Int
     }
 
-    private static let maxRetainedExited = 64
+    static let maxRetainedExited = 64
+    /// What an exited session keeps of its replay.
+    static let exitedReplayBytes = 256 * 1024
     private static let maxClientOutbox = 32 * 1024 * 1024
     /// Output waiting for a client past which its session's PTY is not read, and
     /// the level at which reading resumes.
@@ -249,14 +271,25 @@ final class DaemonServer {
     /// Long enough for a shell on a busy machine to hang up its background jobs,
     /// which are in process groups of their own, so only it can.
     private static let killGraceMs = 2000
+    /// How long a hung-up shell's terminal stays open for it to end its jobs.
+    private static let hangupGraceMs = 500
 
     let config: Configuration
-    private let kq = kqueue()
-    private var listenFd: Int32 = -1
-    private var lockFd: Int32 = -1
+    let kq = kqueue()
+    /// What background work hands back to the loop (DaemonBackground.swift).
+    let background = BackgroundInbox()
+    /// What origin and GitHub last said, per repository (DaemonIntegration.swift).
+    let integration = IntegrationCache()
+    /// Open PR and Update PR: one at a time per repository and branch, by "root\nbranch" (DaemonPublish.swift).
+    var refLines: [String: [RefWaiter]] = [:]
+    /// When the next round of watching open PRs is due (ms; 0: none).
+    var prClockAt: Int64 = 0
+    var nextRefToken = 0
+    var listenFd: Int32 = -1
+    var lockFd: Int32 = -1
     var clients: [Int32: Client] = [:]
     var sessions: [String: Session] = [:]
-    private var nextOrder = 0
+    var nextOrder = 0
     var readBuffer = [UInt8](repeating: 0, count: 64 * 1024)
 
     // Step 2a: control socket, window control channel, approvals, waiters, and events.
@@ -275,6 +308,20 @@ final class DaemonServer {
     var approvalConfig = ApprovalConfig()
     /// `[tasks] headless_workers`: task workers start with no pane unless asked for one.
     var headlessWorkers = false
+    /// `[queue] enabled`: on unless config.toml turns it off.
+    var queueEnabled = true
+    /// The rest of `[queue]` the runner reads (DaemonQueueRunner.swift).
+    var queueSettings = QueueSettings()
+    /// Each repository's runner, by its main checkout (DaemonQueueRunner.swift).
+    var queueRunners: [String: QueueRunner] = [:]
+    /// When the queue's clock (timeouts, idle workers, gone workers) next
+    /// looks; nil while nothing runs.
+    var queueClockAt: Int?
+    /// When this cortlandd started (or the one it took over from), in ms:
+    /// a run started before it lost its worker with the restart.
+    var queueSinceMs = currentEpochMs()
+    /// Queue work due at a time (ms): a reviewer's pane closing after its verdict.
+    var queueLater: [(at: Int, work: () -> Void)] = []
     var sessionAutoApprove = false
     var sessionApprovals: [String: SessionApprovals] = [:]
     var parkedApprovals: [ParkedApproval] = []
@@ -294,12 +341,18 @@ final class DaemonServer {
     var waitingWorkers: [WaitingWorker] = []
     var dirtyTasks: Set<String> = []
     var dirtyTaskFlushAt: Int? = nil
-    var mailOutbox: [String: [String]] = [:]
+    var mailOutbox: [String: [OutMail]] = [:]
+    /// How long mail waits on the person before the Queue hears, and on the
+    /// agent to start its turn after Enter (ms). Environment for tests.
+    let mailHumanMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_HUMAN_MS"] ?? "") ?? 20_000
+    let mailConfirmMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_CONFIRM_MS"] ?? "") ?? 5_000
     var mailCooldownUntil: [String: Int] = [:]
     var pendingMailEnters: [PendingMailEnter] = []
     var childWaiters: [ChildWaiter] = []
     var childEvents: [String: [[String: JSONValue]]] = [:]
     var windowEnv: [String] = []
+    /// The PATH the person's shell sets up (readShellPath); "" until it's known.
+    var shellPath = ""
     var windowTermProgramVersion: String?
     var windowApprovalModeFilePath: String?
     var windowShimDirectoryPath: String?
@@ -315,18 +368,40 @@ final class DaemonServer {
     var checksLater: [() -> Void] = []
     /// config.toml's [verify] table.
     var verifyConfig: VerifyConfig?
+    /// Heavy checks: at most `[queue] heavy_checks` at once per repository
+    /// (DaemonGate.swift).
+    var checkGate = CheckGate()
+    /// Each permit's callers, by ticket.
+    var gateTickets: [Int: GateTicket] = [:]
     /// The attached window leaves headless sessions' checks to cortlandd, even
     /// one it shows (WindowAttach `headlessChecks`).
     var windowHeadlessChecks = false
 
     /// Children whose NOTE_EXIT arrived before waitpid could reap them.
-    private var unreaped: Set<pid_t> = []
+    var unreaped: Set<pid_t> = []
     /// Killed sessions: hung up, then SIGKILLed at `killAt` if still alive. `reaped`
     /// is for the child, which can end before its foreground group; `foreground`
     /// is 0 once that has ended or been killed.
-    private var dying: [(pid: pid_t, reaped: Bool, foreground: pid_t, killAt: Int, killed: Bool)] = []
+    var dying: [(pid: pid_t, reaped: Bool, foreground: pid_t, killAt: Int, killed: Bool, master: Int32, closeAt: Int)] = []
     private var idleSince: Int?
-    private var stopping = false
+    var stopping = false
+    /// Handed every session to a newer cortlandd (`--takeover`): it exits
+    /// without touching them, or the sockets the new one now owns.
+    var handedOff = false
+    /// A handoff is under way on this connection.
+    var handoffInProgress = false
+    /// HandoffState's slots for later features (`handoffSlotKeys`): carried
+    /// from the daemon this one took over from, and on to the next.
+    var handoffSlots: [String: JSONValue] = [:]
+    /// Proof sent by panes on no task (DaemonProof.swift), by pane, until
+    /// their next turn; a worker's is on its task.
+    var paneProofs: [String: JSONObject] = [:]
+    /// Proof commands and screenshots being run, by pane and kind.
+    var proofRuns: [String: ProofRun] = [:]
+    /// Run again: proofs a card asked to have run once more, by pane.
+    var proofsAgain: [String: ProofAgain] = [:]
+    /// Try it: proof sites running, by pane.
+    var proofSites: [String: ProofSiteRun] = [:]
 
     init(configuration: Configuration) {
         config = configuration
@@ -337,10 +412,7 @@ final class DaemonServer {
 
     func listen() throws {
         let path = config.socketPath
-        guard path.utf8.count <= DaemonSocket.maxPathBytes else {
-            throw DaemonError(description: "socket path is longer than \(DaemonSocket.maxPathBytes) bytes: \(path)")
-        }
-        try ensurePrivateDirectory((path as NSString).deletingLastPathComponent)
+        try checkSocketPath()
         try takeLock(path + ".lock")
 
         var st = stat()
@@ -354,19 +426,45 @@ final class DaemonServer {
             }
             unlink(path)
         }
+        finishListening(try bindListener(at: path))
+    }
 
-        listenFd = socket(AF_UNIX, SOCK_STREAM, 0)
-        setNonBlockingCloseOnExec(listenFd)
+    func checkSocketPath() throws {
+        let path = config.socketPath
+        guard path.utf8.count <= DaemonSocket.maxPathBytes else {
+            throw DaemonError(description: "socket path is longer than \(DaemonSocket.maxPathBytes) bytes: \(path)")
+        }
+        try ensurePrivateDirectory((path as NSString).deletingLastPathComponent)
+    }
+
+    /// A listening socket bound at `path`, which must not exist.
+    func bindListener(at path: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw DaemonError(description: "socket() failed: \(describe(errno))") }
+        setNonBlockingCloseOnExec(fd)
         // Only around bind: the sessions' children inherit the daemon's umask.
         let mask = umask(0o077)
-        let bound = DaemonSocket.withAddress(path) { bind(listenFd, $0, $1) }
+        let bound = DaemonSocket.withAddress(path) { bind(fd, $0, $1) }
         let bindError = errno
         umask(mask)
-        guard bound == 0 else { throw DaemonError(description: "bind(\(path)) failed: \(describe(bindError))") }
-        chmod(path, 0o600)
-        guard Darwin.listen(listenFd, 64) == 0 else {
-            throw DaemonError(description: "listen() failed: \(describe(errno))")
+        guard bound == 0 else {
+            close(fd)
+            throw DaemonError(description: "bind(\(path)) failed: \(describe(bindError))")
         }
+        chmod(path, 0o600)
+        guard Darwin.listen(fd, 64) == 0 else {
+            let err = errno
+            close(fd)
+            unlink(path)
+            throw DaemonError(description: "listen() failed: \(describe(err))")
+        }
+        return fd
+    }
+
+    /// Serves `fd`, now bound at the socket path, and the control socket.
+    func finishListening(_ fd: Int32) {
+        let path = config.socketPath
+        listenFd = fd
         watch(listenFd, EVFILT_READ)
 
         if let controlPath = config.controlSocketPath, !controlPath.isEmpty {
@@ -407,7 +505,7 @@ final class DaemonServer {
     /// Held for the daemon's lifetime, so a second daemon never unlinks a live
     /// one's socket. A failed connect can't tell: on macOS a full backlog is
     /// refused just like a dead socket. Waits a moment for one that is shutting down.
-    private func takeLock(_ path: String) throws {
+    func takeLock(_ path: String) throws {
         lockFd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard lockFd >= 0 else { throw DaemonError(description: "cannot open \(path): \(describe(errno))") }
         for _ in 0..<60 {  // longer than `shutDown` takes
@@ -426,7 +524,9 @@ final class DaemonServer {
 
     func run() {
         var events = Array(repeating: kevent(), count: 64)
+        readShellPath()
         while true {
+            if stopping { break }
             handleTimers()
             if stopping { break }
             var timeout = timespec()
@@ -435,7 +535,7 @@ final class DaemonServer {
             let n = withUnsafePointer(to: timeout) {
                 kevent(kq, nil, 0, &events, Int32(events.count), wait == nil ? nil : $0)
             }
-            for event in events.prefix(Int(max(n, 0))) { handle(event) }
+            for event in events.prefix(Int(max(n, 0))) where !handedOff { handle(event) }
         }
         shutDown()
     }
@@ -458,6 +558,8 @@ final class DaemonServer {
             else if let client = clients[fd] { read(client) }
             else if let control = controlClients[fd] { readControl(control) }
             else if let session = session(master: fd) { _ = readOutput(session) }
+        case EVFILT_USER:
+            runBackgroundDone()
         case EVFILT_WRITE:
             let fd = Int32(event.ident)
             if let client = clients[fd] { flush(client) }
@@ -479,7 +581,10 @@ final class DaemonServer {
         handleControlTimers()
         handleTaskTimers()
         handleGitTimers()
+        gateExpire()
         runChecksLater()
+        queueClockTick()
+        queueRunLater()
 
         // Idle exit rule: control-socket connections do NOT keep cortlandd alive,
         // while sessions, PTY/WindowAttach clients, dying children, parked
@@ -510,11 +615,15 @@ final class DaemonServer {
         if let taskWait = nextTaskTimeout() { waits.append(taskWait) }
         if let gitWait = nextGitTimeout() { waits.append(gitWait) }
         if !checksLater.isEmpty { waits.append(0) }
+        if let gateAt = checkGate.nextDeadline { waits.append(gateAt - now() + 5) }
+        if let queueAt = queueClockAt { waits.append(queueAt - now()) }
+        if let laterAt = queueLater.map(\.at).min() { waits.append(laterAt - now()) }
         if let idleSince, config.idleTimeout > 0 { waits.append(idleSince + config.idleTimeout - now()) }
         return waits.min().map { max($0, 0) }
     }
 
     private func shutDown() {
+        if handedOff { return finishHandoff() }
         headlessChecksModel?.stopAll("cortlandd shutting down")
         flushDirtyTasks()
         stopControlSocket()
@@ -626,7 +735,7 @@ final class DaemonServer {
         close(client.fd)
     }
 
-    private func detach(_ client: Client) {
+    func detach(_ client: Client) {
         if let session = attachedSession(client), session.client === client { release(session) }
         client.sessionId = nil
     }
@@ -647,6 +756,10 @@ final class DaemonServer {
         guard client.handshaked else {
             send(.error("handshake required"), to: client)
             closeWhenFlushed(client)
+            return
+        }
+        if frame.type == HandoffFrame.request.rawValue {
+            handleHandoffRequest(frame, from: client)
             return
         }
         let message: DaemonMessage
@@ -978,6 +1091,9 @@ final class DaemonServer {
             return
         }
         session.exit = (code, now())
+        // Kept up to a day for a window to show how it ended: its last
+        // output, not the whole replay (up to 4 MB, for each of 64).
+        session.replay.keepLast(Self.exitedReplayBytes)
     }
 
     private func pruneExited() {
@@ -1002,7 +1118,16 @@ final class DaemonServer {
                 kill(-group, SIGHUP)
                 kill(-group, SIGCONT)  // a stopped program acts on no signal
             }
-            dying.append((session.pid, false, foreground, now() + Self.killGraceMs, false))
+            // Closing the terminal hangs the shell up again, which can end bash
+            // before it has hung up its background jobs: reapDying closes it.
+            if session.master >= 0 {
+                unwatch(session.master, EVFILT_READ)
+                unwatch(session.master, EVFILT_WRITE)
+            }
+            dying.append((session.pid, false, foreground, now() + Self.killGraceMs, false,
+                          session.master, now() + Self.hangupGraceMs))
+            session.master = -1
+            session.inputQueue = ByteQueue()
         }
         closeMaster(session)
         if wasPresent {
@@ -1022,18 +1147,27 @@ final class DaemonServer {
         }
     }
 
-    private func closeMaster(_ session: Session) {
+    func closeMaster(_ session: Session) {
         guard session.master >= 0 else { return }
         close(session.master)
         session.master = -1
         session.inputQueue = ByteQueue()
     }
 
-    private func reapDying() {
+    func reapDying() {
         for index in dying.indices.reversed() {
             var child = dying[index]
             var status: Int32 = 0
-            if !child.reaped { child.reaped = waitpid(child.pid, &status, WNOHANG) != 0 }
+            if !child.reaped {
+                let reaped = waitpid(child.pid, &status, WNOHANG)
+                // One a takeover adopted is not this daemon's child: it is gone
+                // once nothing answers to its pid.
+                child.reaped = reaped > 0 || (reaped < 0 && (errno != ECHILD || kill(child.pid, 0) != 0))
+            }
+            if child.master >= 0, child.reaped || now() >= child.closeAt {
+                close(child.master)
+                child.master = -1
+            }
             // The child's pid is its session's id. Once gone, the group's id can be reused.
             if child.foreground > 0, !ProcessQueries.isAlive(group: child.foreground, session: child.pid) {
                 child.foreground = 0
@@ -1094,7 +1228,7 @@ final class DaemonServer {
         _ = change(UInt(fd), filter, EV_DELETE)
     }
 
-    private func change(_ ident: UInt, _ filter: Int32, _ flags: Int32, _ fflags: UInt32 = 0) -> Int32 {
+    func change(_ ident: UInt, _ filter: Int32, _ flags: Int32, _ fflags: UInt32 = 0) -> Int32 {
         var event = kevent(ident: ident, filter: Int16(filter), flags: UInt16(flags), fflags: fflags, data: 0, udata: nil)
         return kevent(kq, &event, 1, nil, 0, nil)
     }
@@ -1107,10 +1241,7 @@ final class DaemonServer {
     }
 
     /// The app's version when running from its bundle (Bundle.main is then the .app).
-    private static let buildId: String = {
-        if let id = ProcessInfo.processInfo.environment["CORTLAND_DAEMON_BUILD_ID"], !id.isEmpty { return id }
-        return Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-    }()
+    static let buildId = DaemonBuild.id()
 }
 
 func describe(_ error: Int32) -> String {

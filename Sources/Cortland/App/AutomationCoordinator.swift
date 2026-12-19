@@ -1,6 +1,7 @@
 import AppKit
 import CortlandDaemonProtocol
 import CortlandIPCCore
+import CortlandProof
 import CortlandTelemetryCore
 
 /// The surface `AutomationCoordinator` needs from the window controller to
@@ -27,23 +28,36 @@ protocol AutomationHost: DiffApprovalHost {
     /// `verify_run`: runs the checks for the pane's repository; `done` gets
     /// the run's start, its results (`wait`), or why it can't run.
     func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void)
+    /// cortlandd's own checks requests for a pane's checkout (verify_narrow,
+    /// verify_baseline, verify_narrow_baseline, verify_baseline_stop):
+    /// `answer` gets the whole response.
+    func automationVerifyForwarded(_ request: [String: JSONValue], answer: @escaping ([String: JSONValue]) -> Void)
     /// A headless worker was kept as a tab: its checks, as cortlandd knew
     /// them (`checks_released`), are this window's now.
     func automationChecksReleased(paneID: UUID, checks: [String: JSONValue])
+    /// `cortland-ctl attention`: bring the window forward on `paneID` (a
+    /// pane, or a headless worker's agent view), and the Agents panel when
+    /// edits wait for review.
+    func automationRaiseAttention(paneID: UUID?, approvals: Bool)
 }
 
 extension AutomationHost {
     func automationClosePane(_ pane: PaneModel) {}
+    func automationRaiseAttention(paneID: UUID?, approvals: Bool) {}
     func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {}
 
     func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void) {
         done(.failed("Checks aren't available in this window"))
     }
+
+    func automationVerifyForwarded(_ request: [String: JSONValue], answer: @escaping ([String: JSONValue]) -> Void) {
+        answer(["ok": .bool(false), "error": .string("checks aren't available in this window")])
+    }
 }
 
-/// Translates IPC commands (from `cortland-ctl`, `cortland-mcp`, and the
-/// edit-approval hook) into operations on the live pane tree, and is the lone
-/// event-stream emit site. Hook edit approvals are delegated to
+/// Translates IPC commands (from `cortland-ctl` and the edit-approval hook)
+/// into operations on the live pane tree, and is the lone event-stream emit
+/// site. Hook edit approvals are delegated to
 /// `DiffApprovalCoordinator`. Extracted from MainWindowController — see
 /// AutomationHost for the seam back to it.
 final class AutomationCoordinator: NSObject, IPCServerDelegate {
@@ -96,6 +110,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// Workers cortlandd runs with no pane, from its attach snapshot and
     /// state events. The Agents inbox lists them.
     private(set) var headless = HeadlessWorkers()
+    /// Proof that panes on no task sent (`cortland-ctl proof`), as cortlandd
+    /// keeps it until their next turn; a worker's is on its task.
+    private(set) var paneProofs: [UUID: JSONObject] = [:]
 
     /// The CLI each pane's telemetry hook says it is (claude/codex/agy).
     /// More reliable than the foreground program name (agy may run under
@@ -289,6 +306,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .terminal: type = "terminal"
         case .editor: type = "editor"
         case .uncommittedChanges: type = "uncommitted_changes"
+        case .queue: type = "queue"
         }
         let pid = pane.terminalViewController?.shellProcessID ?? 0
         let workerRef = desk.task(ofWorker: pane.id)
@@ -594,6 +612,15 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             handlePaneList(completion: completion)
         case .agentList:
             handleAgentList(completion: completion)
+        case .agentSummary(let ref):
+            var target: UUID?
+            if let ref {
+                guard let resolved = resolvedPaneID(ref, orFail: completion) else { return }
+                target = resolved
+            }
+            handleAgentSummary(paneID: target, completion: completion)
+        case .focusAttention:
+            handleFocusAttention(completion: completion)
         case .paneCurrent(let requestedPaneID):
             var paneID: UUID?
             if let requestedPaneID {
@@ -924,6 +951,15 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 hydrateDaemonTasks(snapshot)
             }
         }
+        // What panes on no task sent (cortlandd's `proofs`).
+        if let proofs = snapshot["proofs"]?.objectValue {
+            paneProofs = [:]
+            for (key, value) in proofs {
+                guard let paneID = UUID(uuidString: key), let o = value.objectValue, !o.isEmpty else { continue }
+                paneProofs[paneID] = o
+            }
+            NotificationCenter.default.post(name: .paneProofsChanged, object: nil)
+        }
         if let sessions = snapshot["sessions"]?.objectValue {
             headless.load(sessions: sessions, here: panesHere)
             headlessWorkersChanged()
@@ -1075,10 +1111,19 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             guard daemonOwnsTasks else { return }
             hydrateDaemonTasks(event)
 
+        case "proof":
+            guard let paneID = event["paneId"]?.stringValue.flatMap(UUID.init(uuidString:)) else { return }
+            if let o = event["proof"]?.objectValue, !o.isEmpty { paneProofs[paneID] = o } else { paneProofs[paneID] = nil }
+            NotificationCenter.default.post(name: .paneProofsChanged, object: nil)
+
         case "close_pane":
             guard let paneStr = event["paneId"]?.stringValue,
                   let paneID = UUID(uuidString: paneStr) else { return }
             closeWorkerPane(paneID)
+
+        case "queue":
+            // A queue changed: its panel and the rail's badge refresh.
+            NotificationCenter.default.post(name: .queueChanged, object: event["root"]?.stringValue ?? "")
 
         case "mail_held":
             guard let paneStr = event["paneId"]?.stringValue,
@@ -1141,6 +1186,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             }
         }
         refreshTaskViews()
+        // A worker's proof, or what it changed, may have come with it.
+        NotificationCenter.default.post(name: .paneProofsChanged, object: nil)
     }
 
     private func sendForwardReply(reqId: Int, response: IPCResponse) {
@@ -1155,9 +1202,31 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         client.sendForwardResponse(reqId: reqId, response: dict)
     }
 
+    /// cortlandd's own checks actions: never a client's (a forwarded client
+    /// request carries its restriction or pid).
+    static let forwardedVerifyActions: Set<String> = [
+        "verify_narrow", "verify_baseline", "verify_narrow_baseline", "verify_baseline_stop",
+    ]
+
     private func handleDaemonForwardRequest(_ msg: ForwardRequestMessage) {
         guard daemonControlClient != nil else { return }
         let reqId = msg.reqId
+        if let action = msg.request["action"]?.stringValue, Self.forwardedVerifyActions.contains(action) {
+            guard !msg.restricted, msg.peerPid == 0 else {
+                daemonControlClient?.sendForwardResponse(
+                    reqId: reqId, response: ["ok": .bool(false), "error": .string("\(action) comes only from cortlandd")])
+                return
+            }
+            guard let host else {
+                daemonControlClient?.sendForwardResponse(
+                    reqId: reqId, response: ["ok": .bool(false), "error": .string("checks aren't available in this window")])
+                return
+            }
+            host.automationVerifyForwarded(msg.request) { [weak self] response in
+                self?.daemonControlClient?.sendForwardResponse(reqId: reqId, response: response)
+            }
+            return
+        }
         guard let data = try? JSONEncoder().encode(msg.request),
               let command = try? JSONDecoder().decode(IPCCommand.self, from: data) else {
             sendForwardReply(reqId: reqId, response: IPCResponse(ok: false, error: "Invalid JSON command"))
@@ -1216,16 +1285,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             result.passed = state.passed
             result.failed = state.failed
             if state.reused { result.reused = true }
-            result.checks = state.checks.map {
-                IPCVerifyCheck(
-                    name: $0.name,
-                    command: $0.command,
-                    state: $0.state == .timedOut ? "timed_out" : $0.state.rawValue,
-                    exitCode: $0.exitCode,
-                    durationMS: $0.durationMs,
-                    outputTail: $0.outputTail
-                )
-            }
+            result.checks = state.checks.map(IPCVerifyCheck.init)
+            result.evidence = state.evidence
         }
         return IPCResponse(ok: true, result: result)
     }
@@ -1233,7 +1294,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     // MARK: - Per-command handlers
 
     private func handlePing(completion: @escaping @Sendable (IPCResponse) -> Void) {
-        completion(IPCResponse(ok: true))
+        var result = IPCResult()
+        result.buildID = DaemonBuild.id()
+        completion(IPCResponse(ok: true, result: result))
     }
 
     private func handleNewTab(cwd: String?, completion: @escaping @Sendable (IPCResponse) -> Void) {
@@ -1360,20 +1423,114 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         return host.automationTabs.flatMap { tab -> [IPCAgentInfo] in
             tab.panes.compactMap { pane -> IPCAgentInfo? in
                 guard pane.agentState != .idle else { return nil }
-                let usage = paneTelemetry[pane.id]
-                return IPCAgentInfo(
-                    paneID: pane.id.uuidString.lowercased(),
-                    tabID: tab.id.uuidString.lowercased(),
-                    tab: tab.title,
-                    agent: usage?.model.map(TelemetryFormat.shortModel),
-                    state: pane.agentState.rawValue,
-                    sinceS: max(0, Int(now.timeIntervalSince(pane.agentStateChangedAt))),
-                    costUSD: usage?.estimatedCostUSD(rates: telemetryRates),
-                    worktree: pane.isInWorktree ? pane.gitBranch : nil,
-                    name: pane.name
-                )
+                return agentInfo(tab: tab, pane: pane, now: now)
             }
         }
+    }
+
+    private func agentInfo(tab: TabModel, pane: PaneModel, now: Date) -> IPCAgentInfo {
+        let usage = paneTelemetry[pane.id]
+        return IPCAgentInfo(
+            paneID: pane.id.uuidString.lowercased(),
+            tabID: tab.id.uuidString.lowercased(),
+            tab: tab.title,
+            agent: usage?.model.map(TelemetryFormat.shortModel),
+            state: pane.agentState.rawValue,
+            sinceS: max(0, Int(now.timeIntervalSince(pane.agentStateChangedAt))),
+            costUSD: usage?.estimatedCostUSD(rates: telemetryRates),
+            worktree: pane.isInWorktree ? pane.gitBranch : nil,
+            name: pane.name
+        )
+    }
+
+    /// `agent_summary` (Linux protocol §13.6): `agent_list`'s rows, or the
+    /// named pane's even when idle, with the session's title, the directory,
+    /// repository and branch, the last reply (read off the main thread), and
+    /// a ready agent's question from its screen.
+    private func handleAgentSummary(paneID: UUID?, completion: @escaping @Sendable (IPCResponse) -> Void) {
+        var targets: [(tab: TabModel, pane: PaneModel)] = []
+        if let paneID {
+            guard let context = automationPane(id: paneID) else {
+                completion(IPCResponse(ok: false, error: "Pane not found"))
+                return
+            }
+            targets = [(context.tab, context.pane)]
+        } else {
+            targets = (host?.automationTabs ?? []).flatMap { tab in
+                tab.panes.filter { $0.agentState != .idle }.map { (tab, $0) }
+            }
+        }
+        struct Pending {
+            var item: IPCAgentInfo
+            let logPath: String?
+        }
+        let now = Date()
+        let pending = targets.map { tab, pane -> Pending in
+            var item = agentInfo(tab: tab, pane: pane, now: now)
+            if let title = pane.sessionTitle, !title.isEmpty { item.title = title }
+            if let cwd = pane.resolvedWorkingDirectory(), !cwd.isEmpty, cwd != "~" { item.cwd = cwd }
+            if let branch = pane.gitBranch, !branch.isEmpty { item.branch = branch }
+            if pane.agentState == .ready, let screen = pane.terminalViewController?.visibleScreenText(),
+               let question = AgentQuestion.parse(screen) {
+                item.question = IPCAgentQuestion(
+                    text: question.text,
+                    detail: question.detail.isEmpty ? nil : question.detail,
+                    choices: question.choices.map { IPCAgentQuestion.Choice(key: $0.key, label: $0.label) }
+                )
+            }
+            return Pending(item: item, logPath: paneSessionLog[pane.id])
+        }
+        // The repository and the last reply mean git and reading the log.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let maxLastMessage = 8000
+            var lastByLog: [String: String] = [:]
+            let agents = pending.map { p -> IPCAgentInfo in
+                var item = p.item
+                if let cwd = item.cwd {
+                    let repo = ((GitService().repositoryRoot(from: cwd) ?? cwd) as NSString).lastPathComponent
+                    if !repo.isEmpty { item.repo = repo }
+                }
+                if let log = p.logPath {
+                    if lastByLog[log] == nil {
+                        let turns = SessionTranscript.turns(at: URL(fileURLWithPath: log))
+                        let last = turns.reversed().lazy
+                            .filter { $0.role == .assistant }
+                            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .first { !$0.isEmpty } ?? ""
+                        lastByLog[log] = String(last.prefix(maxLastMessage))
+                    }
+                    if let last = lastByLog[log], !last.isEmpty { item.lastMessage = last }
+                }
+                return item
+            }
+            completion(IPCResponse(result: IPCResult(agents: agents)))
+        }
+    }
+
+    /// `focus_attention`: raises the window on the next agent that needs the
+    /// person. From outside the window, the focused pane counts when it is
+    /// the one waiting for input.
+    private func handleFocusAttention(completion: @escaping @Sendable (IPCResponse) -> Void) {
+        var ids: [UUID] = []
+        var states: [UUID: AgentState] = [:]
+        var failed: Set<UUID> = []
+        for pane in (host?.automationTabs ?? []).flatMap(\.panes) {
+            ids.append(pane.id)
+            states[pane.id] = pane.agentState
+            if pane.failedCommandAttention { failed.insert(pane.id) }
+        }
+        for worker in headless.all where states[worker.paneID] == nil {
+            ids.append(worker.paneID)
+            states[worker.paneID] = worker.state
+        }
+        let current = activeAutomationContext()?.pane.id
+        let next = current.flatMap { states[$0] == .ready ? $0 : nil }
+            ?? AttentionOrder.next(ids: ids, states: states, failed: failed, from: current, fromBar: true)
+        let approvals = !ApprovalQueue.shared.pending.isEmpty
+        host?.automationRaiseAttention(paneID: next, approvals: approvals)
+        var result = IPCResult()
+        result.paneID = next?.uuidString.lowercased() ?? ""
+        completion(IPCResponse(result: result))
     }
 
     private func handlePaneCurrent(paneID: UUID?, completion: @escaping @Sendable (IPCResponse) -> Void) {

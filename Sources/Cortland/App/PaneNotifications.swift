@@ -24,6 +24,8 @@ nonisolated extension Notification.Name {
     /// A pane reported new agent telemetry (token usage) via the
     /// cortland-telemetry hook. `object` is the affected `TabModel`, if known.
     static let paneTelemetryChanged = Notification.Name("PaneTelemetryChanged")
+    /// A pane's proof (`cortland-ctl proof`) came, changed, or went.
+    static let paneProofsChanged = Notification.Name("CortlandPaneProofsChanged")
 
     /// A shell command finished (OSC 133 D mark). `object` is the `PaneModel`;
     /// `userInfo["status"]` carries a `TerminalCommandStatus` when one is known.

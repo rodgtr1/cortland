@@ -53,8 +53,26 @@ final class VerifyModel {
         /// Opens a file in the editor (where the checks are defined).
         var openFile: (String) -> Void = { _ in }
         /// The working tree of a root as a tree id (`Verify.treeFingerprint`);
-        /// nil when git can't tell. Called off the main thread.
+        /// nil when git can't tell. Called off the main thread. Taken again
+        /// (with the commit, `revision`) once the commands have run: a run
+        /// during which either changed is stale (`Evidence.inputsChanged`).
         var fingerprint: @Sendable (String) -> String? = { Verify.treeFingerprint($0) }
+        /// The commit checked out in a root ("" for none). Off the main thread.
+        var revision: @Sendable (String) -> String = { root in
+            var out = ""
+            Verify.headRevision(git: Verify.syncGit(root, timeout: 10)) { out = $0 }
+            return out
+        }
+        /// Starts a command (`Verify.threadSpawner`); callbacks on the main thread.
+        var spawn: Verify.Spawner = Verify.threadSpawner()
+        /// What the commands run with: this process's environment with the
+        /// shell's PATH, plus NO_COLOR and CORTLAND_VERIFY.
+        var commandEnvironment: () -> [String: String] = {
+            var env = ProcessInfo.processInfo.environment
+            // A Finder-launched app has a bare PATH; the checks get the shell's.
+            env["PATH"] = DocumentFormatter.shellSearchPath
+            return env
+        }
     }
 
     /// "off" (nothing to run), "checking" (looking up, off the main thread,
@@ -93,6 +111,12 @@ final class VerifyModel {
         var passed = 0
         var failed = 0
         var timeoutSeconds = Verify.defaultTimeoutSeconds
+        var lockWaitSeconds = Verify.defaultLockWaitSeconds
+        /// Of `failed`, what an agent can fix (not a wait for a lock that
+        /// gave up, nor a suspected intermittent failure).
+        var repairable = 0
+        /// What the shown checks ran on (`Verify.Evidence`).
+        var evidence = Verify.Evidence()
         /// Whose turn it was.
         var pane: UUID?
         var note = ""
@@ -147,34 +171,41 @@ final class VerifyModel {
     private final class Run {
         let commands: [Verify.Command]
         let seq: Int
-        var index = -1
-        var timedOut = false
-        var process: VerifyProcess?
-        var timer: Timer?
-        var startedAt = Date()
         var cancelled = false
         /// The working tree is being fingerprinted: no command has started.
         var fingerprinting = true
+        /// Every command ran; the tree is being looked at again.
+        var closing = false
         /// The working tree as the run began; nil when git couldn't tell.
         var tree: String?
+        var evidence: Verify.Evidence
+        let environment: [String: String]
+        /// Runs the commands, once the tree is known.
+        var runner: Verify.CheckRunner?
         /// cortland-ctl verify without --wait, answered once it's known
         /// whether this run's commands start or a passing run is reused.
         var startWaiters: [(ControlReply) -> Void] = []
         /// A passing run on the same tree may answer for it.
         let reuse: Bool
+        /// Only its `narrow` check runs, decided against this base.
+        let narrow: Verify.Narrowed?
+        /// The rules it was decided with, to look again when it ends.
+        let narrowRules: [Verify.NarrowRule]
 
-        init(commands: [Verify.Command], seq: Int, reuse: Bool) {
+        init(commands: [Verify.Command], seq: Int, reuse: Bool, evidence: Verify.Evidence, environment: [String: String],
+             narrow: Verify.Narrowed?, narrowRules: [Verify.NarrowRule]) {
             self.commands = commands
             self.seq = seq
             self.reuse = reuse
+            self.evidence = evidence
+            self.environment = environment
+            self.narrow = narrow
+            self.narrowRules = narrowRules
         }
 
         func stop() {
             cancelled = true
-            timer?.invalidate()
-            timer = nil
-            process?.kill()
-            process = nil
+            runner?.cancel()
         }
     }
 
@@ -229,6 +260,10 @@ final class VerifyModel {
         var lastPass: Verify.PassedRun?
         /// The checks shown are the last pass's, reused: nothing ran.
         var reused = false
+        /// What the shown checks are for.
+        var evidence = Verify.Evidence()
+        /// Asked for while a narrowed run was going: started when it ends.
+        var afterNarrow: [() -> Void] = []
 
         init(root: String) {
             self.root = root
@@ -253,10 +288,9 @@ final class VerifyModel {
     private var paneResults: [UUID: PaneChecks] = [:]
     /// Roots waiting for an answer.
     private var askQueue: [String] = []
+    /// Runs of a base's checks, by their disposable worktree (`runBaseline`).
+    private var baselines: [String: Verify.BaselineRun] = [:]
     private(set) var revision = 0
-    /// Spawns run here, so the login shell's PATH lookup never blocks the
-    /// main thread.
-    private let spawnQueue = DispatchQueue(label: "com.cortland.verify.spawn")
 
     init(trustPath: String = "") {
         trust = Verify.TrustStore(path: trustPath)
@@ -313,9 +347,11 @@ final class VerifyModel {
                 status = .error
                 r.reason = ".cortland/verify.toml: \(file.error)"
                 r.settings = Verify.Settings()
-            } else if file.settings.hasCommands && !file.settings.commands.isEmpty {
-                r.fromFile = true
+            } else if (file.settings.hasCommands && !file.settings.commands.isEmpty) || !file.settings.narrow.isEmpty {
+                // Its commands, or its narrow checks: either runs only once it's allowed.
+                r.fromFile = file.settings.hasCommands && !file.settings.commands.isEmpty
                 r.fileCommands = file.settings.commands.map(\.command)
+                    + file.settings.narrow.map { "\($0.command.command)    # narrow: alone, for a change only in \($0.paths.joined(separator: ", "))" }
                 let answer = trust.answer(repository: r.repository, hash: file.hash)
                 var trusted = answer == .allowed || r.onceHash == file.hash
                 var checking = false
@@ -394,11 +430,15 @@ final class VerifyModel {
         s.inherited = s.source == .file && Verify.cleanPath(r.fileRoot) != Verify.cleanPath(r.root)
         s.checks = r.checks
         s.running = r.run != nil
-        s.stale = r.run == nil && r.ranSeq >= 0 && r.ranSeq < r.changeSeq
+        // Files changed since it ran, or while it ran.
+        s.stale = r.run == nil && ((r.ranSeq >= 0 && r.ranSeq < r.changeSeq) || r.evidence.inputsChanged)
         s.finishedAt = r.finishedAt
         s.passed = r.checks.filter { $0.state == .passed }.count
         s.failed = r.checks.filter { $0.state.isFailure }.count
+        s.repairable = r.checks.filter { Verify.repairable($0) }.count
         s.timeoutSeconds = r.checksTimeout
+        s.lockWaitSeconds = r.settings.lockWaitSeconds
+        s.evidence = r.evidence
         s.pane = r.pane
         s.note = r.note
         s.remote = r.remote
@@ -703,9 +743,18 @@ final class VerifyModel {
     }
 
     @discardableResult
-    private func start(_ r: Root, pane: UUID?, trigger: Trigger, reuse: Bool = true) -> Bool {
+    private func start(_ r: Root, pane: UUID?, trigger: Trigger, reuse: Bool = true,
+                       narrow: Verify.Narrowed? = nil) -> Bool {
         guard !r.settings.commands.isEmpty else { return false }
-        let run = Run(commands: r.settings.commands, seq: r.changeSeq, reuse: reuse)
+        let commands = narrow.map { [$0.rule.command] } ?? r.settings.commands
+        var env = environment.commandEnvironment()
+        env["NO_COLOR"] = "1"
+        env["CORTLAND_VERIFY"] = "1"
+        var evidence = Verify.Evidence.starting(commands, timeoutSeconds: r.settings.timeoutSeconds,
+                                                lockWaitSeconds: r.settings.lockWaitSeconds, environment: env)
+        evidence.narrow = narrow?.json
+        let run = Run(commands: commands, seq: r.changeSeq, reuse: reuse, evidence: evidence, environment: env,
+                      narrow: narrow, narrowRules: r.settings.narrow)
         r.reason = ""
         r.trigger = trigger
         if let pane { r.pane = pane }
@@ -713,27 +762,36 @@ final class VerifyModel {
         r.checks = run.commands.map { Verify.CheckResult(name: $0.name, command: $0.command) }
         r.reused = false
         r.run = run
+        r.evidence = evidence
         r.status = .running
         let root = r.root
-        // The tree first, before any command can read a file: a pass is
-        // only ever recorded for files as they were when it began.
+        // The tree and commit first, before any command can read a file: a
+        // pass is only ever recorded for files as they were when it began.
         let fingerprint = environment.fingerprint
+        let revision = environment.revision
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let tree = fingerprint(root)
-            DispatchQueue.main.async { [weak self] in self?.began(root, run: run, tree: tree) }
+            let commit = revision(root)
+            DispatchQueue.main.async { [weak self] in self?.began(root, run: run, tree: tree, revision: commit) }
         }
         return true
     }
 
     /// The run's tree is known: the last pass is its answer if it ran the
-    /// same commands on the same tree; otherwise its commands start.
-    private func began(_ root: String, run: Run, tree: String?) {
+    /// same commands on the same tree, commit and environment; otherwise its
+    /// commands start.
+    private func began(_ root: String, run: Run, tree: String?, revision: String) {
         guard let r = roots[root], r.run === run, !run.cancelled, run.fingerprinting else { return }
         run.fingerprinting = false
+        run.evidence.tree = tree ?? ""
+        run.evidence.revision = revision
+        r.evidence = run.evidence
         let starters = run.startWaiters
         run.startWaiters = []
-        if run.reuse, let last = r.lastPass, last.covers(commands: run.commands, tree: tree) {
+        if run.reuse, let last = r.lastPass, last.covers(commands: run.commands, tree: tree, evidence: run.evidence) {
             r.checks = last.checks
+            r.evidence = last.evidence
+            r.evidence.narrow = run.evidence.narrow
             r.reused = true
             r.waiters += starters
             return complete(r)
@@ -741,22 +799,74 @@ final class VerifyModel {
         run.tree = tree
         r.lastPass = nil
         for s in starters { s(.started(root: root)) }
-        startNext(root)
+        let runner = Verify.CheckRunner(
+            Verify.CheckRunner.Options(commands: run.commands, directory: root, environment: run.environment,
+                                       timeoutSeconds: r.settings.timeoutSeconds,
+                                       lockWaitSeconds: r.settings.lockWaitSeconds),
+            spawn: environment.spawn, later: { work in
+                nonisolated(unsafe) let run = work
+                DispatchQueue.main.async { run() }
+            })
+        runner.onChange = { [weak self, weak run, weak runner] in
+            guard let self, let run, let runner, self.roots[root]?.run === run else { return }
+            self.roots[root]?.checks = runner.checks
+            self.bump()
+        }
+        runner.onFinish = { [weak self, weak run] in
+            guard let self, let run else { return }
+            self.finishRun(root, run: run)
+        }
+        run.runner = runner
+        runner.start()
+    }
+
+    /// Every command ran: the tree, the commit and (for a narrowed run) what
+    /// the change covers are looked at again, then `complete`.
+    private func finishRun(_ root: String, run: Run) {
+        guard let r = roots[root], r.run === run, let runner = run.runner else { return }
+        r.checks = runner.checks
+        let identify = run.tree != nil
+        guard identify || run.narrow != nil else { return complete(r) }
+        run.closing = true
+        let fingerprint = environment.fingerprint
+        let revision = environment.revision
+        let narrow = run.narrow
+        let rules = run.narrowRules
+        let fileRoot = r.fileRoot
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let tree = identify ? fingerprint(root) : nil
+            let commit = identify ? revision(root) : ""
+            let again = narrow.map { Verify.narrowFor(root, base: $0.base, rules: rules, fileRoot: fileRoot) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let r = self.roots[root], r.run === run, !run.cancelled else { return }
+                if identify { run.evidence.ended(tree: tree ?? "", revision: commit) }
+                // Its one check says nothing about a change it no longer covers.
+                if let narrow, let again, !again.ok || again.head != narrow.head || again.rule != narrow.rule {
+                    run.evidence.inputsChanged = true
+                }
+                self.complete(r)
+            }
+        }
     }
 
     /// Kills every run's process group (the window is closing).
     func stopAll() {
         for r in roots.values where r.run != nil { cancel(r) }
+        for b in Array(baselines.values) { b.stop("the window is closing") }
+        baselines = [:]
     }
 
     private func cancel(_ r: Root) {
         guard let run = r.run else { return }
         run.stop()
         r.run = nil
+        startAfterNarrow(r)
         // A stopped run proves nothing about these files.
         if !run.fingerprinting { r.lastPass = nil }
+        if let runner = run.runner { r.checks = runner.checks }
         for i in r.checks.indices where !r.checks[i].state.isSettled {
             r.checks[i].state = .cancelled
+            r.checks[i].waiting = false
         }
         r.status = r.checks.isEmpty ? .idle : .done
         let starters = run.startWaiters
@@ -764,99 +874,37 @@ final class VerifyModel {
         for s in starters { s(.started(root: r.root)) }
     }
 
-    private func startNext(_ root: String) {
-        guard let r = roots[root], let run = r.run, run.process == nil, !run.cancelled, !run.fingerprinting else { return }
-        let index = run.index + 1
-        if index >= run.commands.count {
-            complete(r)
-            return
-        }
-        run.index = index
-        run.timedOut = false
-        r.checks[index].state = .running
-        run.startedAt = Date()
-        let command = run.commands[index].command
-        let timeout = TimeInterval(r.settings.timeoutSeconds)
-        spawnQueue.async { [weak self] in
-            var env = ProcessInfo.processInfo.environment
-            // A Finder-launched app has a bare PATH; the checks get the shell's.
-            env["PATH"] = DocumentFormatter.shellSearchPath
-            env["NO_COLOR"] = "1"
-            env["CORTLAND_VERIFY"] = "1"
-            let outcome = Result { try VerifyProcess(command: command, directory: root, environment: env) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else {
-                    if case .success(let p) = outcome { p.kill() }
-                    return
-                }
-                self.spawned(root: root, run: run, index: index, outcome: outcome, timeout: timeout)
-            }
-        }
-        bump()
-    }
-
-    private func spawned(root: String, run: Run, index: Int, outcome: Result<VerifyProcess, Error>, timeout: TimeInterval) {
-        let current = roots[root]?.run === run && !run.cancelled
-        switch outcome {
-        case .failure(let error):
-            guard current else { return }
-            finishCommand(root: root, run: run, index: index, state: .failed, exitCode: -1,
-                          output: Data("Couldn't start: \(error)".utf8))
-        case .success(let process):
-            guard current else {
-                process.kill()
-                process.start { _, _ in }
-                return
-            }
-            run.process = process
-            run.timer = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak run] _ in
-                MainActor.assumeIsolated {
-                    guard let run, run.process === process else { return }
-                    run.timedOut = true
-                    process.kill()
-                }
-            }
-            process.start { [weak self] exitCode, output in
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.roots[root]?.run === run, run.process === process else { return }
-                    let state: Verify.State = run.timedOut ? .timedOut : exitCode == 0 ? .passed : .failed
-                    self.finishCommand(root: root, run: run, index: index, state: state,
-                                       exitCode: run.timedOut ? -1 : exitCode, output: output)
-                }
-            }
-        }
-    }
-
-    private func finishCommand(root: String, run: Run, index: Int, state: Verify.State, exitCode: Int, output: Data) {
-        guard let r = roots[root], r.run === run else { return }
-        run.timer?.invalidate()
-        run.timer = nil
-        run.process = nil
-        r.checks[index].state = state
-        r.checks[index].exitCode = exitCode
-        r.checks[index].durationMs = Int(Date().timeIntervalSince(run.startedAt) * 1000)
-        r.checks[index].outputTail = Verify.tidyOutput(output)
-        bump()
-        DispatchQueue.main.async { [weak self] in self?.startNext(root) }
-    }
+    private static let staleNote = "The files changed while the checks ran, so their results are stale and don't count as a pass. Run them again."
 
     private func complete(_ r: Root) {
-        let seq = r.run?.seq ?? r.changeSeq
-        if !r.reused, let run = r.run {
-            r.lastPass = Verify.PassedRun(tree: run.tree, commands: run.commands, checks: r.checks)
+        let run = r.run
+        let seq = run?.seq ?? r.changeSeq
+        if !r.reused, let run { r.evidence = run.evidence }
+        let failed = r.checks.filter { $0.state.isFailure }.count
+        // A pass is kept for the next run on the same files; a failure keeps
+        // nothing, and nor does a run whose files changed under it.
+        if !r.reused, let run, failed == 0 {
+            r.lastPass = Verify.PassedRun(tree: run.tree, commands: run.commands, checks: r.checks, evidence: r.evidence)
         }
         r.run = nil
+        startAfterNarrow(r)
         r.ranSeq = seq
         r.finishedAt = Date()
         r.status = .done
-        let failed = r.checks.filter { $0.state.isFailure }.count
-        if let pane = r.pane {
+        let changedUnder = r.evidence.inputsChanged
+        // A pass on files that changed under it is a pass for neither version.
+        if let pane = r.pane, failed > 0 || !changedUnder {
             paneResults[pane] = PaneChecks(state: failed > 0 ? .failed : .passed, failed: failed)
         }
         if failed == 0 {
-            if let pane = r.pane { autoRounds[pane] = nil }
-            r.note = ""
-        } else if r.trigger == .turn, let pane = r.pane, r.settings.autoSend {
+            if changedUnder {
+                r.note = Self.staleNote
+            } else {
+                if let pane = r.pane { autoRounds[pane] = nil }
+                r.note = ""
+            }
+        } else if r.trigger == .turn, let pane = r.pane, r.settings.autoSend,
+                  r.checks.contains(where: { Verify.repairable($0) }) {
             let rounds = autoRounds[pane] ?? 0
             if Verify.shouldAutoSend(r.settings, roundsSoFar: rounds) {
                 autoRounds[pane] = rounds + 1
@@ -871,6 +919,16 @@ final class VerifyModel {
         r.waiters = []
         for w in waiters { w(.finished(snapshot)) }
         bump()
+    }
+
+    /// What waited for a narrowed run to end starts, later on the main thread.
+    private func startAfterNarrow(_ r: Root) {
+        let next = r.afterNarrow
+        r.afterNarrow = []
+        for n in next {
+            nonisolated(unsafe) let run = n
+            DispatchQueue.main.async { run() }
+        }
     }
 
     @discardableResult
@@ -927,6 +985,16 @@ final class VerifyModel {
     func runForPane(_ paneID: UUID, root rootIn: String?, wait: Bool, done: @escaping (ControlReply) -> Void) {
         guard let rootIn, !rootIn.isEmpty else { return done(.failed("That pane isn't in a git repository")) }
         let root = Verify.cleanPath(rootIn)
+        if let existing = roots[root], let run = existing.run, run.narrow != nil {
+            // That run is one check, not these: they start when it ends.
+            var done = done
+            if !wait {
+                done(.started(root: root))
+                done = { _ in }
+            }
+            existing.afterNarrow.append { [weak self] in self?.runForPane(paneID, root: root, wait: wait, done: done) }
+            return
+        }
         if roots[root]?.run == nil {
             let r = load(root)
             switch r.status {
@@ -958,5 +1026,131 @@ final class VerifyModel {
         if wait { return r.waiters.append(done) }
         if run.fingerprinting { return run.startWaiters.append(done) }
         done(.started(root: root))
+    }
+
+    /// The pane's checks as a queue item's, narrowed (`Verify.narrowFor`
+    /// against `base`, its pinned commit): the one `narrow` check runs instead
+    /// of the commands, and `done` gets what runForPane gives with `wait`.
+    /// Nothing runs, and `done` gets `.failed`, whenever the change isn't
+    /// shown to be covered now; the caller then asks for the full checks.
+    /// It's looked at again when the check ends: no longer covered, or on
+    /// another commit, the result is stale (`Evidence.inputsChanged`). Full
+    /// checks asked for meanwhile (runForPane) run after it, not joined to it.
+    func runNarrow(_ paneID: UUID, root rootIn: String?, base: String, done: @escaping (ControlReply) -> Void) {
+        guard let rootIn, !rootIn.isEmpty else { return done(.failed("That pane isn't in a git repository")) }
+        let root = Verify.cleanPath(rootIn)
+        let again = { [weak self] in self?.runNarrow(paneID, root: root, base: base, done: done) ?? () }
+        if let existing = roots[root], let run = existing.run {
+            if run.narrow == nil { return done(.failed("its full checks are running")) }
+            existing.afterNarrow.append(again)
+            return
+        }
+        let r = load(root)
+        if r.status == .checking {
+            r.pendingControl.append(again)
+            return
+        }
+        guard r.status == .idle || r.status == .done else {
+            return done(.failed("its checks can't run (status: \(r.status.rawValue))"))
+        }
+        let rules = r.settings.narrow
+        let fileRoot = r.fileRoot
+        // Called back on the main thread only.
+        nonisolated(unsafe) let done = done
+        nonisolated(unsafe) let retry = again
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let got = Verify.narrowFor(root, base: base, rules: rules, fileRoot: fileRoot)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard got.ok else { return done(.failed(got.why)) }
+                if self.roots[root]?.run != nil { return retry() }  // started meanwhile
+                let r = self.load(root)
+                guard (r.status == .idle || r.status == .done), r.settings.narrow == rules else {
+                    return done(.failed("its verify.toml changed"))
+                }
+                guard self.start(r, pane: paneID, trigger: .control, narrow: got) else {
+                    self.bump()
+                    return done(.failed("The checks couldn't start"))
+                }
+                r.waiters.append(done)
+                self.bump()
+            }
+        }
+    }
+
+    /// A queue item's checks, run once more on its pinned base commit, to
+    /// tell a new failure from one the base has too (`BaseComparison`).
+    /// `dir` is a disposable detached worktree of that commit, which the
+    /// caller made and removes. What runs is what `root` (the item's
+    /// checkout) runs: config.toml's [verify], and its verify.toml only when
+    /// that may run (untrusted, declined or still being looked up: nothing
+    /// runs and `done` gets why), its first `through` commands in order,
+    /// with the checks' environment, timeout and lock budget. Nothing is
+    /// replayed, reused, kept or sent to anyone. `narrow`: the item's failure
+    /// was that `narrow` rule's check, so it's what runs there too. A newer
+    /// call for the same `dir` replaces this one, which gets an error.
+    func runBaseline(root rootIn: String, dir dirIn: String, through: Int, narrow: String = "",
+                     done: @escaping (Verify.BaselineOutcome) -> Void) {
+        let dir = Verify.cleanPath(dirIn)
+        let fail = { (why: String) in DispatchQueue.main.async { done(.failed(why)) } }
+        stopBaseline(dir, why: "a newer run of the base's checks replaced it")
+        guard !rootIn.isEmpty else { return fail("the worker's pane isn't in a git repository") }
+        var isDirectory: ObjCBool = false
+        let dotGit = (dir as NSString).appendingPathComponent(".git")
+        guard !dir.isEmpty, FileManager.default.fileExists(atPath: dir, isDirectory: &isDirectory), isDirectory.boolValue,
+              FileManager.default.fileExists(atPath: dotGit, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            return fail("the base's checkout \(dir) isn't a worktree")
+        }
+        let r = load(rootIn)
+        switch r.status {
+        case .checking: return fail("whether its .cortland/verify.toml may run is still being looked up")
+        case .untrusted: return fail("its .cortland/verify.toml came from the repository's remote and hasn't been allowed")
+        case .declined: return fail("its .cortland/verify.toml is declined (Don't run)")
+        case .error: return fail(r.reason)
+        default: break
+        }
+        var commands = r.settings.commands
+        if !narrow.isEmpty { commands = r.settings.narrow.first { $0.check == narrow }.map { [$0.command] } ?? [] }
+        guard !commands.isEmpty else { return fail("there are no checks to run") }
+        var env = environment.commandEnvironment()
+        env["NO_COLOR"] = "1"
+        env["CORTLAND_VERIFY"] = "1"
+        let run = Verify.BaselineRun(
+            directory: dir, commands: commands, through: through, timeoutSeconds: r.settings.timeoutSeconds,
+            lockWaitSeconds: r.settings.lockWaitSeconds, environment: env, spawn: environment.spawn,
+            git: Self.backgroundGit(dir), later: { work in
+                nonisolated(unsafe) let task = work
+                DispatchQueue.main.async { task() }
+            })
+        baselines[dir] = run
+        run.start { [weak self, weak run] outcome in
+            if let self, let run, self.baselines[dir] === run { self.baselines[dir] = nil }
+            done(outcome)
+        }
+    }
+
+    /// Stops the base run in `dir`: its `done` gets `why`. False when none ran.
+    @discardableResult
+    func stopBaseline(_ dirIn: String, why: String) -> Bool {
+        let dir = Verify.cleanPath(dirIn)
+        guard let run = baselines.removeValue(forKey: dir) else { return false }
+        run.stop(why)
+        return true
+    }
+
+    func runningBaseline(_ dir: String) -> Bool { baselines[Verify.cleanPath(dir)] != nil }
+
+    /// git in `dir`, off the main thread, answered on it.
+    private static func backgroundGit(_ dir: String) -> Verify.GitEnvStep {
+        { args, env, reply in
+            // Called back on the main thread only.
+            nonisolated(unsafe) let next = reply
+            DispatchQueue.global(qos: .userInitiated).async {
+                var out: ProcessResult?
+                Verify.syncGit(dir)(args, env) { out = $0 }
+                let result = out
+                DispatchQueue.main.async { next(result) }
+            }
+        }
     }
 }

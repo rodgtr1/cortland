@@ -27,6 +27,8 @@ struct CortlandTelemetry {
         let agent = CommandLine.arguments.dropFirst().first ?? "claude"
 
         guard let payload = hookPayload() else { return }
+        // The pane's meter is its outermost agent's, not one it started.
+        guard !PaneAgent.isInner() else { return }
         // agy names the event in camelCase, as it does every payload key.
         let event = payload["hook_event_name"] ?? payload["hookEventName"]
         let isSessionStart = event as? String == "SessionStart"

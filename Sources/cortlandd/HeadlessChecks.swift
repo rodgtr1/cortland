@@ -26,13 +26,18 @@ final class HeadlessChecks {
         var git: (_ root: String, _ args: [String], _ next: @escaping (ProcessResult?) -> Void) -> Void = { _, _, next in
             next(nil)
         }
-        /// Starts one check command (`sh -c`, in its own process group) and
-        /// returns an id for `cancel`; `done` gets its exit code (-1 when a
-        /// signal ended it), its output, and whether it ran out of time.
-        var spawn: (_ command: String, _ directory: String, _ timeoutSeconds: Int,
-                    _ done: @escaping (_ exitCode: Int, _ output: Data, _ timedOut: Bool) -> Void) -> Int = { _, _, _, _ in 0 }
-        /// Kills a command `spawn` started (its whole group); its `done` never comes.
-        var cancel: (Int) -> Void = { _ in }
+        /// `git -C root <args>` with `env` added, calling back on the loop.
+        var gitEnv: (_ root: String, _ args: [String], _ env: [String: String],
+                     _ next: @escaping (ProcessResult?) -> Void) -> Void = { _, _, _, next in next(nil) }
+        /// Starts one check command (`sh -c`, in its own process group, with
+        /// CORTLAND_LOCK_FD); its callbacks come on the loop, and the cancel
+        /// it returns kills its group.
+        var spawn: Verify.Spawner = { _, _, done in
+            done(Verify.Ended(state: .failed, exitCode: -1, output: Data(), durationMs: 0))
+            return {}
+        }
+        /// What the commands run with (NO_COLOR and CORTLAND_VERIFY are added).
+        var commandEnvironment: () -> [String: String] = { [:] }
         /// Hands text to the agent in a pane; false when it can't take it.
         var sendToAgent: (_ pane: String, _ text: String) -> Bool = { _, _ in false }
         /// The pane's checks wait: it's a task's worker that hasn't reported.
@@ -52,7 +57,7 @@ final class HeadlessChecks {
         case started(root: String)
         /// `reused`: nothing ran; these are the results of the last run,
         /// which passed on the same files with the same commands.
-        case finished(root: String, status: String, checks: [Verify.CheckResult], reused: Bool)
+        case finished(root: String, status: String, checks: [Verify.CheckResult], reused: Bool, evidence: Verify.Evidence)
         case failed(String)
     }
 
@@ -73,23 +78,29 @@ final class HeadlessChecks {
         let commands: [Verify.Command]
         let seq: Int
         let created = Date()
-        var index = -1
-        var job = 0
-        /// A command of it is running.
-        var running = false
-        var startedAt = Date()
         var cancelled = false
         /// The working tree is being fingerprinted: no command has started.
         var fingerprinting = true
         /// The working tree as the run began; nil when git couldn't tell.
         var tree: String?
+        var evidence: Verify.Evidence
+        let env: [String: String]
+        var runner: Verify.CheckRunner?
         /// cortland-ctl verify without --wait, answered once it's known
         /// whether this run's commands start or a passing run is reused.
         var startWaiters: [(Reply) -> Void] = []
+        /// Only its `narrow` check runs, decided against this base.
+        let narrow: Verify.Narrowed?
+        let narrowRules: [Verify.NarrowRule]
 
-        init(commands: [Verify.Command], seq: Int) {
+        init(commands: [Verify.Command], seq: Int, evidence: Verify.Evidence, env: [String: String],
+             narrow: Verify.Narrowed?, narrowRules: [Verify.NarrowRule]) {
             self.commands = commands
             self.seq = seq
+            self.evidence = evidence
+            self.env = env
+            self.narrow = narrow
+            self.narrowRules = narrowRules
         }
     }
 
@@ -123,6 +134,11 @@ final class HeadlessChecks {
         var lastPass: Verify.PassedRun?
         /// The checks shown are the last pass's, reused: nothing ran.
         var reused = false
+        /// What the shown checks are for.
+        var evidence = Verify.Evidence()
+        /// Asked for while a narrowed run was going: started when it ends.
+        var afterNarrow: [() -> Void] = []
+        var note = ""
 
         init(root: String) {
             self.root = root
@@ -153,6 +169,8 @@ final class HeadlessChecks {
     /// Runs after turns since the pane's checks last passed.
     private var tries: [String: Int] = [:]
     private var results: [String: PaneResult] = [:]
+    /// Runs of a base's checks, by their disposable worktree (`runBaseline`).
+    private var baselines: [String: Verify.BaselineRun] = [:]
 
     private var trust: Verify.TrustStore { Verify.TrustStore(path: environment.trustPath) }
 
@@ -187,7 +205,8 @@ final class HeadlessChecks {
                 status = .error
                 r.reason = ".cortland/verify.toml: \(file.error)"
                 r.settings = Verify.Settings()
-            } else if file.settings.hasCommands && !file.settings.commands.isEmpty {
+            } else if (file.settings.hasCommands && !file.settings.commands.isEmpty) || !file.settings.narrow.isEmpty {
+                // Its commands, or its narrow checks: either runs only once it's allowed.
                 let answer = trust.answer(repository: r.repository, hash: file.hash)
                 var trusted = answer == .allowed
                 var checking = false
@@ -356,9 +375,17 @@ final class HeadlessChecks {
     // MARK: - Runs
 
     @discardableResult
-    private func start(_ r: Root, pane: String?, trigger: Trigger) -> Bool {
+    private func start(_ r: Root, pane: String?, trigger: Trigger, narrow: Verify.Narrowed? = nil) -> Bool {
         guard !r.settings.commands.isEmpty else { return false }
-        let run = Run(commands: r.settings.commands, seq: r.changeSeq)
+        let commands = narrow.map { [$0.rule.command] } ?? r.settings.commands
+        var env = environment.commandEnvironment()
+        env["NO_COLOR"] = "1"
+        env["CORTLAND_VERIFY"] = "1"
+        var evidence = Verify.Evidence.starting(commands, timeoutSeconds: r.settings.timeoutSeconds,
+                                                lockWaitSeconds: r.settings.lockWaitSeconds, environment: env)
+        evidence.narrow = narrow?.json
+        let run = Run(commands: commands, seq: r.changeSeq, evidence: evidence, env: env, narrow: narrow,
+                      narrowRules: r.settings.narrow)
         r.reason = ""
         r.trigger = trigger
         if let pane { r.pane = pane }
@@ -366,28 +393,50 @@ final class HeadlessChecks {
         r.checks = run.commands.map { Verify.CheckResult(name: $0.name, command: $0.command) }
         r.reused = false
         r.run = run
+        r.evidence = evidence
         let root = r.root
-        // The tree first, before any command can read a file: a pass is
-        // only ever recorded for files as they were when it began.
+        // The tree and commit first, before any command can read a file: a
+        // pass is only ever recorded for files as they were when it began.
         environment.later { [weak self, weak run] in
             guard let self, let run, !run.cancelled else { return }
-            self.environment.fingerprint(root) { [weak self, weak run] tree in
+            self.identify(root) { [weak self, weak run] tree, revision in
                 guard let self, let run else { return }
-                self.environment.later { [weak self] in self?.began(root, run: run, tree: tree) }
+                self.environment.later { [weak self] in self?.began(root, run: run, tree: tree, revision: revision) }
             }
         }
         return true
     }
 
+    /// The working tree (`fingerprint`) and the commit checked out in `root`.
+    private func identify(_ root: String, _ done: @escaping (String?, String) -> Void) {
+        // Once the Mac sandboxes agents, a sandboxed run must skip this, as
+        // Linux does (verify.cpp, "A sandboxed agent's checkout isn't
+        // fingerprinted"): its git add -A goes into a nested repository and
+        // runs that repository's clean filter.
+        environment.fingerprint(root) { [weak self] tree in
+            guard let self else { return }
+            Verify.headRevision(git: { [weak self] args, env, next in
+                guard let self else { return next(nil) }
+                self.environment.gitEnv(root, args, env, next)
+            }) { revision in done(tree, revision) }
+        }
+    }
+
     /// The run's tree is known: the last pass is its answer if it ran the
-    /// same commands on the same tree; otherwise its commands start.
-    private func began(_ root: String, run: Run, tree: String?) {
+    /// same commands on the same tree, commit and environment; otherwise its
+    /// commands start.
+    private func began(_ root: String, run: Run, tree: String?, revision: String) {
         guard let r = roots[root], r.run === run, !run.cancelled, run.fingerprinting else { return }
         run.fingerprinting = false
+        run.evidence.tree = tree ?? ""
+        run.evidence.revision = revision
+        r.evidence = run.evidence
         let starters = run.startWaiters
         run.startWaiters = []
-        if let last = r.lastPass, last.covers(commands: run.commands, tree: tree) {
+        if let last = r.lastPass, last.covers(commands: run.commands, tree: tree, evidence: run.evidence) {
             r.checks = last.checks
+            r.evidence = last.evidence
+            r.evidence.narrow = run.evidence.narrow
             r.reused = true
             r.waiters += starters
             return complete(r)
@@ -395,58 +444,105 @@ final class HeadlessChecks {
         run.tree = tree
         r.lastPass = nil
         for s in starters { s(.started(root: root)) }
-        startNext(root)
+        let runner = Verify.CheckRunner(
+            Verify.CheckRunner.Options(commands: run.commands, directory: root, environment: run.env,
+                                       timeoutSeconds: r.settings.timeoutSeconds,
+                                       lockWaitSeconds: r.settings.lockWaitSeconds),
+            spawn: environment.spawn, later: environment.later)
+        runner.onChange = { [weak self, weak run, weak runner] in
+            guard let self, let run, let runner, self.roots[root]?.run === run else { return }
+            self.roots[root]?.checks = runner.checks
+            self.changed()
+        }
+        runner.onFinish = { [weak self, weak run] in
+            guard let self, let run else { return }
+            self.finishRun(root, run: run)
+        }
+        run.runner = runner
+        runner.start()
+    }
+
+    /// Every command ran: the tree, the commit and (for a narrowed run) what
+    /// the change covers are looked at again, then `complete`.
+    private func finishRun(_ root: String, run: Run) {
+        guard let r = roots[root], r.run === run, let runner = run.runner else { return }
+        r.checks = runner.checks
+        let identified = run.tree != nil
+        let narrowed = { [weak self] in
+            guard let self, let r = self.roots[root], r.run === run, !run.cancelled else { return }
+            guard let narrow = run.narrow else { return self.complete(r) }
+            self.narrowFor(root, base: narrow.base, rules: run.narrowRules, fileRoot: r.fileRoot) { [weak self] again in
+                guard let self, let r = self.roots[root], r.run === run, !run.cancelled else { return }
+                // Its one check says nothing about a change it no longer covers.
+                if !again.ok || again.head != narrow.head || again.rule != narrow.rule { run.evidence.inputsChanged = true }
+                self.complete(r)
+            }
+        }
+        guard identified else { return narrowed() }
+        identify(root) { [weak self] tree, revision in
+            guard let self, self.roots[root]?.run === run, !run.cancelled else { return }
+            run.evidence.ended(tree: tree ?? "", revision: revision)
+            narrowed()
+        }
+    }
+
+    private func narrowFor(_ root: String, base: String, rules: [Verify.NarrowRule], fileRoot: String,
+                           done: @escaping (Verify.Narrowed) -> Void) {
+        Verify.narrowFor(root, base: base, rules: rules, fileRoot: fileRoot, git: { [weak self] args, env, next in
+            guard let self else { return next(nil) }
+            self.environment.gitEnv(root, args, env, next)
+        }, done: done)
     }
 
     private func cancel(_ r: Root) {
         guard let run = r.run else { return }
         run.cancelled = true
-        if run.job != 0 { environment.cancel(run.job) }
+        run.runner?.cancel()
         r.run = nil
+        startAfterNarrow(r)
         // A stopped run proves nothing about these files.
         if !run.fingerprinting { r.lastPass = nil }
-        for i in r.checks.indices where !r.checks[i].state.isSettled { r.checks[i].state = .cancelled }
+        if let runner = run.runner { r.checks = runner.checks }
+        for i in r.checks.indices where !r.checks[i].state.isSettled {
+            r.checks[i].state = .cancelled
+            r.checks[i].waiting = false
+        }
         r.status = r.checks.isEmpty ? .idle : .done
         let starters = run.startWaiters
         run.startWaiters = []
         for s in starters { s(.started(root: r.root)) }
     }
 
-    private func startNext(_ root: String) {
-        guard let r = roots[root], let run = r.run, !run.running, !run.cancelled, !run.fingerprinting else { return }
-        let index = run.index + 1
-        if index >= run.commands.count { return complete(r) }
-        run.index = index
-        r.checks[index].state = .running
-        run.startedAt = Date()
-        run.running = true
-        run.job = environment.spawn(run.commands[index].command, root, r.settings.timeoutSeconds) {
-            [weak self, weak run] exitCode, output, timedOut in
-            guard let self, let run, !run.cancelled, self.roots[root]?.run === run, run.index == index else { return }
-            run.running = false
-            let state: Verify.State = timedOut ? .timedOut : exitCode == 0 ? .passed : .failed
-            r.checks[index].state = state
-            r.checks[index].exitCode = timedOut ? -1 : exitCode
-            r.checks[index].durationMs = Int(Date().timeIntervalSince(run.startedAt) * 1000)
-            r.checks[index].outputTail = Verify.tidyOutput(output)
-            self.environment.later { [weak self] in self?.startNext(root) }
-        }
-        changed()
+    /// What waited for a narrowed run to end starts, later on the loop.
+    private func startAfterNarrow(_ r: Root) {
+        let next = r.afterNarrow
+        r.afterNarrow = []
+        for n in next { environment.later(n) }
     }
 
+    static let staleNote = "The files changed while the checks ran, so their results are stale and don't count as a pass. Run them again."
+
     private func complete(_ r: Root) {
-        let seq = r.run?.seq ?? r.changeSeq
-        if !r.reused, let run = r.run {
-            r.lastPass = Verify.PassedRun(tree: run.tree, commands: run.commands, checks: r.checks)
+        let run = r.run
+        let seq = run?.seq ?? r.changeSeq
+        if !r.reused, let run { r.evidence = run.evidence }
+        let failed = r.checks.contains { $0.state.isFailure }
+        // A pass is kept for the next run on the same files; a failure keeps
+        // nothing, and nor does a run whose files changed under it.
+        if !r.reused, let run, !failed {
+            r.lastPass = Verify.PassedRun(tree: run.tree, commands: run.commands, checks: r.checks, evidence: r.evidence)
         }
         r.run = nil
+        startAfterNarrow(r)
         r.ranSeq = seq
         r.status = .done
-        let failed = r.checks.contains { $0.state.isFailure }
+        if !failed && r.evidence.inputsChanged { r.note = Self.staleNote }
         completeHeadless(r, failed: failed)
         let waiters = r.waiters
         r.waiters = []
-        for w in waiters { w(.finished(root: r.root, status: r.status.rawValue, checks: r.checks, reused: r.reused)) }
+        for w in waiters {
+            w(.finished(root: r.root, status: r.status.rawValue, checks: r.checks, reused: r.reused, evidence: r.evidence))
+        }
         changed()
     }
 
@@ -456,7 +552,7 @@ final class HeadlessChecks {
         if let pane = r.pane, !due.contains(pane) {
             // Asked for, by or for a worker no turn of which waits for it.
             r.trigger = .control
-            record(r, pane: pane, failed: failed)
+            if failed || !r.evidence.inputsChanged { record(r, pane: pane, failed: failed) }
         }
         if due.isEmpty { return }
         r.trigger = .turn
@@ -488,6 +584,8 @@ final class HeadlessChecks {
 
     /// A turn's result for these workers; with `send`, r.pane is told.
     private func settle(_ r: Root, panes: [String], failed: Bool, send: Bool) {
+        // Its files changed while it ran: no pass for anyone.
+        if !failed && r.evidence.inputsChanged { return }
         for pane in panes {
             tries[pane, default: 0] += 1
             record(r, pane: pane, failed: failed)
@@ -496,6 +594,7 @@ final class HeadlessChecks {
             if send { autoSend(r) }
             return
         }
+        r.note = ""
         // The checkout passes, with the earlier work in it of those whose own
         // checks failed (and who haven't gone back to work).
         for (pane, was) in results {
@@ -534,6 +633,16 @@ final class HeadlessChecks {
     func runForPane(_ pane: String, root rootIn: String, wait: Bool, done: @escaping (Reply) -> Void) {
         guard !rootIn.isEmpty else { return done(.failed("That pane isn't in a git repository")) }
         let root = Verify.cleanPath(rootIn)
+        if let existing = roots[root], let run = existing.run, run.narrow != nil {
+            // That run is one check, not these: they start when it ends.
+            var done = done
+            if !wait {
+                done(.started(root: root))
+                done = { _ in }
+            }
+            existing.afterNarrow.append { [weak self] in self?.runForPane(pane, root: root, wait: wait, done: done) }
+            return
+        }
         if roots[root]?.run == nil {
             let r = load(root)
             switch r.status {
@@ -560,7 +669,8 @@ final class HeadlessChecks {
         guard let r = roots[root] else { return done(.failed("The checks couldn't start")) }
         guard let run = r.run else {
             // Answered already: a pass reused at once.
-            return done(.finished(root: root, status: r.status.rawValue, checks: r.checks, reused: r.reused))
+            return done(.finished(root: root, status: r.status.rawValue, checks: r.checks, reused: r.reused,
+                                  evidence: r.evidence))
         }
         if wait { return r.waiters.append(done) }
         if run.fingerprinting { return run.startWaiters.append(done) }
@@ -599,7 +709,7 @@ final class HeadlessChecks {
 
     /// A run, or something waiting for one to start.
     var busy: Bool {
-        roots.values.contains { $0.run != nil || $0.pendingTurn || !$0.pendingControl.isEmpty }
+        !baselines.isEmpty || roots.values.contains { $0.run != nil || $0.pendingTurn || !$0.pendingControl.isEmpty }
     }
 
     // MARK: - Lifetime
@@ -625,8 +735,116 @@ final class HeadlessChecks {
         changed()
     }
 
+    /// The pane's checks as a queue item's, narrowed (`Verify.narrowFor`
+    /// against `base`, its pinned commit): the one `narrow` check runs
+    /// instead of the commands, and `done` gets what runForPane gives with
+    /// `wait`. Nothing runs, and `done` gets `.failed`, whenever the change
+    /// isn't shown to be covered now; the caller then asks for the full
+    /// checks. It's looked at again when the check ends: no longer covered,
+    /// or on another commit, the result is stale (`Evidence.inputsChanged`).
+    /// Full checks asked for meanwhile run after it, not joined to it.
+    func runNarrow(_ pane: String, root rootIn: String, base: String, done: @escaping (Reply) -> Void) {
+        guard !rootIn.isEmpty else { return done(.failed("That pane isn't in a git repository")) }
+        let root = Verify.cleanPath(rootIn)
+        let again = { [weak self] in self?.runNarrow(pane, root: root, base: base, done: done) ?? () }
+        if let existing = roots[root], let run = existing.run {
+            if run.narrow == nil { return done(.failed("its full checks are running")) }
+            existing.afterNarrow.append(again)
+            return
+        }
+        let r = load(root)
+        if r.status == .checking {
+            r.pendingControl.append(again)
+            return
+        }
+        guard r.status == .idle || r.status == .done else {
+            return done(.failed("its checks can't run (status: \(r.status.rawValue))"))
+        }
+        let rules = r.settings.narrow
+        narrowFor(root, base: base, rules: rules, fileRoot: r.fileRoot) { [weak self] got in
+            guard let self else { return }
+            guard got.ok else { return done(.failed(got.why)) }
+            if self.roots[root]?.run != nil { return again() }  // started meanwhile
+            let r = self.load(root)
+            guard r.status == .idle || r.status == .done, r.settings.narrow == rules else {
+                return done(.failed("its verify.toml changed"))
+            }
+            guard self.start(r, pane: pane, trigger: .control, narrow: got) else {
+                self.changed()
+                return done(.failed("The checks couldn't start"))
+            }
+            r.waiters.append(done)
+            self.changed()
+        }
+    }
+
+    /// A queue item's checks, run once more on its pinned base commit
+    /// (`BaseComparison`), in `dir`: a disposable detached worktree of that
+    /// commit, which the caller made and removes. What runs is what `root`
+    /// (the item's checkout) runs, only when that may run, its first
+    /// `through` commands (or the `narrow` rule's check), with the checks'
+    /// environment, timeout and lock budget. Nothing is replayed, reused,
+    /// kept or sent. A newer call for the same `dir` replaces this one.
+    func runBaseline(root rootIn: String, dir dirIn: String, through: Int, narrow: String = "",
+                     done: @escaping (Verify.BaselineOutcome) -> Void) {
+        let dir = Verify.cleanPath(dirIn)
+        let fail = { [weak self] (why: String) in
+            guard let self else { return done(.failed(why)) }
+            self.environment.later { done(.failed(why)) }
+        }
+        stopBaseline(dir, why: "a newer run of the base's checks replaced it")
+        guard !rootIn.isEmpty else { return fail("the worker's pane isn't in a git repository") }
+        var isDirectory: ObjCBool = false
+        let dotGit = (dir as NSString).appendingPathComponent(".git")
+        guard !dir.isEmpty, FileManager.default.fileExists(atPath: dir, isDirectory: &isDirectory), isDirectory.boolValue,
+              FileManager.default.fileExists(atPath: dotGit, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            return fail("the base's checkout \(dir) isn't a worktree")
+        }
+        let r = load(rootIn)
+        switch r.status {
+        case .checking: return fail("whether its .cortland/verify.toml may run is still being looked up")
+        case .untrusted: return fail("its .cortland/verify.toml came from the repository's remote and hasn't been allowed")
+        case .declined: return fail("its .cortland/verify.toml is declined (Don't run)")
+        case .error: return fail(r.reason)
+        default: break
+        }
+        var commands = r.settings.commands
+        if !narrow.isEmpty { commands = r.settings.narrow.first { $0.check == narrow }.map { [$0.command] } ?? [] }
+        guard !commands.isEmpty else { return fail("there are no checks to run") }
+        var env = environment.commandEnvironment()
+        env["NO_COLOR"] = "1"
+        env["CORTLAND_VERIFY"] = "1"
+        let run = Verify.BaselineRun(
+            directory: dir, commands: commands, through: through, timeoutSeconds: r.settings.timeoutSeconds,
+            lockWaitSeconds: r.settings.lockWaitSeconds, environment: env, spawn: environment.spawn,
+            git: { [weak self] args, env, next in
+                guard let self else { return next(nil) }
+                self.environment.gitEnv(dir, args, env, next)
+            }, later: environment.later)
+        baselines[dir] = run
+        run.start { [weak self, weak run] outcome in
+            if let self, let run, self.baselines[dir] === run { self.baselines[dir] = nil }
+            done(outcome)
+        }
+    }
+
+    /// Stops the base run in `dir`: its `done` gets `why`. False when none ran.
+    @discardableResult
+    func stopBaseline(_ dirIn: String, why: String) -> Bool {
+        guard let run = baselines.removeValue(forKey: Verify.cleanPath(dirIn)) else { return false }
+        run.stop(why)
+        return true
+    }
+
+    func runningBaseline(_ dir: String) -> Bool { baselines[Verify.cleanPath(dir)] != nil }
+
+    /// Checks are running in `root`: a proof's commands there wait for them.
+    func running(root: String) -> Bool { roots[Verify.cleanPath(root)]?.run != nil }
+
     /// Stops every run (cortlandd is ending); `why` answers whoever waits.
     func stopAll(_ why: String) {
+        for b in Array(baselines.values) { b.stop(why) }
+        baselines = [:]
         for r in roots.values {
             cancel(r)
             r.pendingTurn = false

@@ -30,12 +30,24 @@ protocol SidebarContainerDelegate: AnyObject {
     func sidebarContainer(_ container: SidebarContainerView, didOpenHeadless paneID: UUID, title: String, keep: Bool)
     /// Close the agent view; false when none is open.
     func sidebarContainerCloseAgentView(_ container: SidebarContainerView) -> Bool
+    /// The Queue's badge count changed (QueuePanel.attention).
+    func sidebarContainer(_ container: SidebarContainerView, queueAttentionChanged count: Int)
+    /// A queue stack's workers together in one tab titled `title`.
+    func sidebarContainer(_ container: SidebarContainerView, didRequestStackTab title: String, panes: [UUID]) -> Bool
+    /// A new tab in `directory` running `argv` (the queue's "Plan work with an agent").
+    func sidebarContainer(_ container: SidebarContainerView, didRequestAgentIn directory: String, argv: [String], title: String)
+    /// Opens the full-tab Queue view for `repositoryPath`.
+    func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String)
 }
 
 extension SidebarContainerDelegate {
     func sidebarContainerHeadless(_ container: SidebarContainerView) -> [AgentDashboardViewController.HeadlessEntry] { [] }
     func sidebarContainer(_ container: SidebarContainerView, didOpenHeadless paneID: UUID, title: String, keep: Bool) {}
     func sidebarContainerCloseAgentView(_ container: SidebarContainerView) -> Bool { false }
+    func sidebarContainer(_ container: SidebarContainerView, queueAttentionChanged count: Int) {}
+    func sidebarContainer(_ container: SidebarContainerView, didRequestStackTab title: String, panes: [UUID]) -> Bool { false }
+    func sidebarContainer(_ container: SidebarContainerView, didRequestAgentIn directory: String, argv: [String], title: String) {}
+    func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String) {}
 }
 
 class SidebarContainerView: NSView {
@@ -73,6 +85,19 @@ class SidebarContainerView: NSView {
     private var currentPaneID: String = ""
     private var showHiddenFiles: Bool = false
 
+    /// The queue's data, made at once (unlike the panels) so the rail's
+    /// Queue badge counts while the panel has never been shown.
+    private(set) lazy var queueModel: QueuePanelModel = {
+        let model = QueuePanelModel()
+        model.onAttention = { [weak self] n in
+            guard let self else { return }
+            self.delegate?.sidebarContainer(self, queueAttentionChanged: n)
+        }
+        return model
+    }()
+    /// `[queue] enabled`: the Queue panel and its badge only while on.
+    private(set) var queueEnabled = false
+
     private let headerHeight: CGFloat = 32
     private var headerView: NSView!
     private var titleLabel: NSTextField!
@@ -80,6 +105,7 @@ class SidebarContainerView: NSView {
     private var changesHeaderButtons: NSStackView!
     private var addWorktreeButton: NSButton!
     private var refreshChangesButton: NSButton!
+    private var expandQueueButton: NSButton!
     private var contentView: NSView!
     private var themeObserver: ThemeObserver?
 
@@ -119,6 +145,7 @@ class SidebarContainerView: NSView {
         repoNameLabel?.textColor = AppTheme.mutedText
         addWorktreeButton?.contentTintColor = AppTheme.mutedText
         refreshChangesButton?.contentTintColor = AppTheme.mutedText
+        expandQueueButton?.contentTintColor = AppTheme.mutedText
     }
 
     private func setupHeader() {
@@ -155,6 +182,14 @@ class SidebarContainerView: NSView {
         changesHeaderButtons.translatesAutoresizingMaskIntoConstraints = false
         headerView.addSubview(changesHeaderButtons)
 
+        expandQueueButton = makeHeaderButton(
+            symbol: "arrow.down.left.and.arrow.up.right",
+            tooltip: "Open Queue in tab",
+            action: #selector(expandQueueClicked)
+        )
+        expandQueueButton.isHidden = true
+        headerView.addSubview(expandQueueButton)
+
         NSLayoutConstraint.activate([
             headerView.topAnchor.constraint(equalTo: topAnchor),
             headerView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -167,9 +202,13 @@ class SidebarContainerView: NSView {
             repoNameLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
             repoNameLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
             repoNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: changesHeaderButtons.leadingAnchor, constant: -6),
+            repoNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: expandQueueButton.leadingAnchor, constant: -6),
 
             changesHeaderButtons.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-            changesHeaderButtons.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -8)
+            changesHeaderButtons.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -8),
+
+            expandQueueButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            expandQueueButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -8)
         ])
     }
 
@@ -198,13 +237,26 @@ class SidebarContainerView: NSView {
         (panelControllers[.changes] as? ChangesPanelViewController)?.refreshAll()
     }
 
+    @objc private func expandQueueClicked() {
+        let path = !queueModel.root.isEmpty ? queueModel.root : (currentPath ?? "")
+        guard !path.isEmpty else { return }
+        delegate?.sidebarContainer(self, didRequestQueueTabFor: path)
+    }
+
     private func updateHeaderChrome() {
         let showingChanges = currentExtensionPanelID == nil && currentPanel == .changes
+        let showingQueue = currentExtensionPanelID == nil && currentPanel == .queue
         changesHeaderButtons?.isHidden = !showingChanges
+        expandQueueButton?.isHidden = !showingQueue
         if showingChanges, let changesVC = panelControllers[.changes] as? ChangesPanelViewController {
             titleLabel.stringValue = "CHANGES"
             let repo = changesVC.headerRepoName
             repoNameLabel?.stringValue = repo
+            repoNameLabel?.isHidden = repo.isEmpty
+        } else if showingQueue {
+            titleLabel.stringValue = "QUEUE"
+            let repo = queueModel.repoName
+            repoNameLabel?.stringValue = repo.isEmpty ? "" : "· \(repo)"
             repoNameLabel?.isHidden = repo.isEmpty
         } else {
             repoNameLabel?.isHidden = true
@@ -273,6 +325,12 @@ class SidebarContainerView: NSView {
             let agentDashboardVC = AgentDashboardViewController()
             agentDashboardVC.delegate = self
             return agentDashboardVC
+        case .queue:
+            if let currentPath { queueModel.follow(directory: currentPath, paneId: currentPaneID) }
+            let queueVC = QueuePanelViewController(model: queueModel)
+            queueVC.delegate = self
+            queueVC.onHeaderInfoChanged = { [weak self] in self?.updateHeaderChrome() }
+            return queueVC
         }
     }
 
@@ -312,6 +370,20 @@ class SidebarContainerView: NSView {
         updateHeaderChrome()
         updateExtensionPanelActivity()
     }
+
+    // MARK: - The queue
+
+    /// `[queue] enabled`: on, the badge counts; off, the Queue panel gives way to Agents.
+    func setQueueEnabled(_ on: Bool) {
+        queueEnabled = on
+        queueModel.counting = on
+        if on, let currentPath { queueModel.follow(directory: currentPath, paneId: currentPaneID) }
+        if !on && currentPanel == .queue && currentExtensionPanelID == nil { showPanel(.agents) }
+        updateExtensionPanelActivity()
+    }
+
+    /// Test hook: the queue panel's controller, if created.
+    var _queueController: QueuePanelViewController? { panelControllers[.queue] as? QueuePanelViewController }
 
     // MARK: - Extension panels
 
@@ -410,6 +482,9 @@ class SidebarContainerView: NSView {
         for (id, controller) in extensionControllers {
             controller.setActive(visible && id == currentExtensionPanelID)
         }
+        // The queue panel refreshes only while it shows (its badge counts anyway).
+        (panelControllers[.queue] as? QueuePanelViewController)?
+            .setActive(queueEnabled && visible && currentExtensionPanelID == nil && currentPanel == .queue)
     }
 
     /// Test hook: extension panels whose controllers exist so far.
@@ -467,6 +542,8 @@ class SidebarContainerView: NSView {
         if let searchPanelVC = panelControllers[.search] as? SearchPanelViewController {
             searchPanelVC.updateWorkingDirectory(path)
         }
+
+        if queueEnabled { queueModel.follow(directory: path, paneId: currentPaneID) }
     }
 
     func promptReturned(paneID: String, directory: String) {
@@ -536,6 +613,18 @@ extension SidebarContainerView: AgentDashboardDelegate {
     ) {
         delegate?.sidebarContainer(self, didRequestTurnChangesIn: repositoryPath, followingPane: paneID, focusedFilePath: focusedFilePath)
     }
+
+    /// A risky change warning about a line opens the file at that line; one
+    /// about a whole file (or a deleted one) shows the turn's changes there.
+    func agentDashboard(_ dashboard: AgentDashboardViewController, showRiskyChangeIn root: String, path: String, line: Int,
+                        followingPane paneID: UUID) {
+        let full = URL(fileURLWithPath: root).appendingPathComponent(path).path
+        if line > 0 && FileManager.default.fileExists(atPath: full) {
+            delegate?.sidebarContainer(self, didRequestOpenFile: full, atLine: line, highlighting: nil)
+        } else {
+            delegate?.sidebarContainer(self, didRequestTurnChangesIn: root, followingPane: paneID, focusedFilePath: full)
+        }
+    }
 }
 
 extension SidebarContainerView: ChangesPanelDelegate {
@@ -585,5 +674,27 @@ extension SidebarContainerView: FileTreeDelegate {
 extension SidebarContainerView: SearchPanelDelegate {
     func searchPanel(_ panel: SearchPanelViewController, didRequestOpenFile filePath: String, atLine line: Int, highlighting searchTerm: String) {
         delegate?.sidebarContainer(self, didRequestOpenFile: filePath, atLine: line, highlighting: searchTerm)
+    }
+}
+
+extension SidebarContainerView: QueuePanelDelegate {
+    func queuePanel(openFile path: String) {
+        delegate?.sidebarContainer(self, didOpenFile: URL(fileURLWithPath: path))
+    }
+
+    func queuePanel(openDiff worktree: String, base: String) {
+        delegate?.sidebarContainer(self, didRequestBranchChangesFor: worktree, defaultBranch: base, focusedFilePath: nil)
+    }
+
+    func queuePanel(goToPane paneID: UUID) {
+        delegate?.sidebarContainer(self, didRequestFocusPane: paneID)
+    }
+
+    func queuePanel(openAgentIn directory: String, argv: [String], title: String) {
+        delegate?.sidebarContainer(self, didRequestAgentIn: directory, argv: argv, title: title)
+    }
+
+    func queuePanel(openStackTab title: String, panes: [UUID]) -> Bool {
+        delegate?.sidebarContainer(self, didRequestStackTab: title, panes: panes) ?? false
     }
 }

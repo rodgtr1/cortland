@@ -3,8 +3,8 @@ import Foundation
 /// Keeps the helper binaries in `~/.local/bin` in step with the app that is
 /// running, refreshing them on launch.
 ///
-/// `scripts/install-agent-status-hooks` builds `cortland-agent-status` and
-/// `cortland-mcp`, copies them into `~/.local/bin`, and writes hook entries in
+/// `scripts/install-agent-status-hooks` builds `cortland-agent-status`, copies
+/// it into `~/.local/bin`, and writes hook entries in
 /// `~/.claude/settings.json` and `~/.codex/config.toml` that name those copies by
 /// absolute path. It is a one-time setup: upgrading the app never touched them.
 /// So a machine could run a current Cortland against helpers from weeks ago, and
@@ -24,7 +24,11 @@ nonisolated enum InstalledHelperRefresher {
     /// `cortland-ctl` into `/usr/local/bin` instead, and a symlink is current by
     /// construction. A same-named file in `~/.local/bin` that our installer did
     /// not write is the user's, not ours.
-    static let managedHelpers = ["cortland-agent-status", "cortland-mcp"]
+    static let managedHelpers = ["cortland-agent-status"]
+
+    /// Helpers older builds put in `~/.local/bin` that no build ships any more.
+    /// `cortland-mcp` went when its MCP tools were dropped for `cortland-ctl`.
+    static let retiredHelpers = ["cortland-mcp"]
 
     /// What happened to one helper. Reported rather than thrown so one bad file
     /// can't stop the others from being refreshed.
@@ -65,7 +69,27 @@ nonisolated enum InstalledHelperRefresher {
         guard let bundleDirectory = Bundle.main.executableURL?.deletingLastPathComponent() else { return }
         let installDirectory = defaultInstallDirectory
 
+        let bundleURL = Bundle.main.bundleURL
+
         DispatchQueue.global(qos: .utility).async {
+            let retired = removeRetired(
+                bundleURL: bundleURL,
+                bundleDirectory: bundleDirectory,
+                installDirectory: installDirectory
+            )
+            for (helper, outcome) in retired.sorted(by: { $0.key < $1.key }) {
+                switch outcome {
+                case .removed:
+                    Log.info("Helper cleanup: removed ~/.local/bin/\(helper), which no build ships any more", category: "app")
+                case .kept:
+                    Log.info("Helper cleanup: kept ~/.local/bin/\(helper): not a link into this app or a copy of one it ships (delete it yourself if you don't use it)", category: "app")
+                case .failed(let reason):
+                    Log.error("Helper cleanup: could not remove ~/.local/bin/\(helper): \(reason)", category: "app")
+                case .notInstalled:
+                    break
+                }
+            }
+
             let outcomes = refresh(bundleDirectory: bundleDirectory, installDirectory: installDirectory)
             for (helper, outcome) in outcomes.sorted(by: { $0.key < $1.key }) {
                 switch outcome {
@@ -160,6 +184,81 @@ nonisolated enum InstalledHelperRefresher {
         } catch {
             return .failed(error.localizedDescription)
         }
+    }
+
+    // MARK: - Retired helpers
+
+    /// What happened to one retired helper.
+    enum RetiredOutcome: Equatable {
+        /// It was Cortland's, and is gone.
+        case removed
+        /// Nothing by that name in the install directory.
+        case notInstalled
+        /// Something is there, but nothing shows it is Cortland's: a plain file
+        /// with no bundled copy to compare it with, or a link that points
+        /// outside the app. It may be the user's own, so it stays.
+        case kept
+        case failed(String)
+    }
+
+    /// Removes each retired helper from `installDirectory`, but only one that is
+    /// Cortland's: a symlink whose target lies inside `bundleURL` (the running
+    /// app), or a file byte-identical to the copy of the same name in
+    /// `bundleDirectory`. Anything else is kept. Sitting beside Cortland's other
+    /// helpers proves nothing: on Linux a looser rule deleted people's own files.
+    @discardableResult
+    static func removeRetired(
+        bundleURL: URL,
+        bundleDirectory: URL,
+        installDirectory: URL,
+        helpers: [String] = retiredHelpers,
+        fileManager: FileManager = .default
+    ) -> [String: RetiredOutcome] {
+        var outcomes: [String: RetiredOutcome] = [:]
+        for helper in helpers {
+            let installed = installDirectory.appendingPathComponent(helper)
+            guard isCortlands(
+                installed,
+                bundled: bundleDirectory.appendingPathComponent(helper),
+                bundleURL: bundleURL,
+                fileManager: fileManager
+            ) else {
+                let present = (try? fileManager.attributesOfItem(atPath: installed.path)) != nil
+                outcomes[helper] = present ? .kept : .notInstalled
+                continue
+            }
+            do {
+                try fileManager.removeItem(at: installed)
+                outcomes[helper] = .removed
+            } catch {
+                outcomes[helper] = .failed(error.localizedDescription)
+            }
+        }
+        return outcomes
+    }
+
+    private static func isCortlands(
+        _ installed: URL,
+        bundled: URL,
+        bundleURL: URL,
+        fileManager: FileManager
+    ) -> Bool {
+        if isSymbolicLink(installed, fileManager: fileManager) {
+            guard let destination = try? fileManager.destinationOfSymbolicLink(atPath: installed.path) else {
+                return false
+            }
+            // A relative target is relative to the link's own directory.
+            let target = URL(fileURLWithPath: destination, relativeTo: installed.deletingLastPathComponent())
+                .standardizedFileURL.path
+            let bundlePath = bundleURL.standardizedFileURL.path
+            return target.hasPrefix(bundlePath + "/")
+        }
+        guard fileManager.fileExists(atPath: installed.path),
+              fileManager.fileExists(atPath: bundled.path),
+              let installedData = try? Data(contentsOf: installed, options: .mappedIfSafe),
+              let bundledData = try? Data(contentsOf: bundled, options: .mappedIfSafe)
+        else { return false }
+        return installedData == bundledData
     }
 
     private static func isSymbolicLink(_ url: URL, fileManager: FileManager) -> Bool {

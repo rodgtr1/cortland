@@ -12,7 +12,17 @@ struct ReplayRing {
         self.capacity = max(0, capacity)
     }
 
+    /// A ring another cortlandd handed over (`--takeover`), as `contents()` and
+    /// `hasDropped` gave it.
+    init(capacity: Int, restoring contents: Data, dropped: Bool) {
+        self.init(capacity: capacity)
+        append(contents)
+        self.dropped = self.dropped || dropped
+    }
+
     var count: Int { bytes.count }
+    /// Older output has been dropped, so a replay starts mid-stream.
+    var hasDropped: Bool { dropped }
 
     mutating func append(_ data: Data) {
         guard capacity > 0, !data.isEmpty else { return }
@@ -42,6 +52,15 @@ struct ReplayRing {
         let out = contents()
         guard dropped, !out.isEmpty else { return out }
         return Data([0x18]) + out.drop(while: { $0 & 0xC0 == 0x80 })
+    }
+
+    /// Keeps only the newest `limit` bytes and frees the rest, for a session
+    /// that has exited and will take no more output.
+    mutating func keepLast(_ limit: Int) {
+        guard bytes.count > max(0, limit) else { return }
+        bytes = Array(contents().suffix(max(0, limit)))
+        head = 0
+        dropped = true
     }
 
     /// The bytes held, oldest first, as the program wrote them.

@@ -1,4 +1,6 @@
 import Darwin
+import CortlandDaemonProtocol
+import CortlandProof
 import Foundation
 
 /// Tasks: a lead agent's job, split among workers in panes. Each task has an
@@ -21,6 +23,13 @@ public enum TaskBoard {
         /// starting, working, waiting on lead, reported, accepted, exited N,
         /// ended, closed, accepted, closed
         public var status: String
+        /// Proof (CortlandProof's Proof): what `cortland-ctl proof` sent
+        /// (Proof.toJSON), empty for none. `proofAsked`: Cortland has asked it
+        /// once. `changed`: the files it changed, once looked at after it
+        /// reported or sent proof (nil until then).
+        public var proof: JSONObject = [:]
+        public var proofAsked = false
+        public var changed: [String]?
 
         public init(
             id: String,
@@ -29,7 +38,10 @@ public enum TaskBoard {
             part: String,
             doneWhen: String,
             command: String,
-            status: String
+            status: String,
+            proof: JSONObject = [:],
+            proofAsked: Bool = false,
+            changed: [String]? = nil
         ) {
             self.id = id
             self.paneID = paneID
@@ -38,6 +50,9 @@ public enum TaskBoard {
             self.doneWhen = doneWhen
             self.command = command
             self.status = status
+            self.proof = proof
+            self.proofAsked = proofAsked
+            self.changed = changed
         }
 
         /// How a worker is shown in envelopes and the log: "tk3f9.2 reviewer".
@@ -75,6 +90,19 @@ public enum TaskBoard {
         public var summary: String
         public var done: Bool
         public var nextWorker: Int
+        /// The queue item it runs, for the queue's tasks (section 7); "" for
+        /// the rest. The queue's workers and reviewers get no proof cards.
+        public var queueItem = ""
+        /// The queue's own tasks are led by Cortland, not a pane: the main
+        /// checkout whose queue runs it, and `leadPane` is `queueLead` (no
+        /// pane). Task files write the lead as "queue:<root>", as on Linux.
+        public var queueRoot = ""
+
+        /// The lead as task files and `task status` give it: its pane id, or
+        /// "queue:<root>" for the queue's tasks.
+        public var leadName: String {
+            queueRoot.isEmpty ? leadPane.uuidString.lowercased() : TaskBoard.queueLeadPrefix + queueRoot
+        }
 
         public init(
             id: String,
@@ -120,6 +148,9 @@ public enum TaskBoard {
         public var doneWhen: String
         public var command: String
         public var status: String
+        public var proof: JSONObject?
+        public var proofAsked: Bool?
+        public var changed: [String]?
 
         public init(from worker: Worker) {
             id = worker.id
@@ -129,6 +160,9 @@ public enum TaskBoard {
             doneWhen = worker.doneWhen
             command = worker.command
             status = worker.status
+            proof = worker.proof.isEmpty ? nil : worker.proof
+            proofAsked = worker.proofAsked ? true : nil
+            changed = worker.changed
         }
 
         public init(from decoder: Decoder) throws {
@@ -140,6 +174,9 @@ public enum TaskBoard {
             doneWhen = try c.decodeIfPresent(String.self, forKey: .doneWhen) ?? ""
             command = try c.decodeIfPresent(String.self, forKey: .command) ?? ""
             status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
+            proof = try? c.decodeIfPresent(JSONObject.self, forKey: .proof)
+            proofAsked = try? c.decodeIfPresent(Bool.self, forKey: .proofAsked)
+            changed = try? c.decodeIfPresent([String].self, forKey: .changed)
         }
 
         public func toWorker() -> Worker {
@@ -150,7 +187,10 @@ public enum TaskBoard {
                 part: part,
                 doneWhen: doneWhen,
                 command: command,
-                status: status
+                status: status,
+                proof: proof ?? [:],
+                proofAsked: proofAsked ?? false,
+                changed: changed
             )
         }
     }
@@ -197,12 +237,13 @@ public enum TaskBoard {
         public var nextWorker: Int
         public var workers: [JSONWorker]
         public var log: [JSONEntry]
+        public var queueItem: String?
 
         public init(from task: Task) {
             id = task.id
             title = task.title
             request = task.request
-            leadPane = task.leadPane.uuidString.lowercased()
+            leadPane = task.leadName
             file = task.file
             createdMs = Int64(task.created.timeIntervalSince1970 * 1000)
             summary = task.summary
@@ -210,6 +251,7 @@ public enum TaskBoard {
             nextWorker = task.nextWorker
             workers = task.workers.map(JSONWorker.init(from:))
             log = task.log.map(JSONEntry.init(from:))
+            queueItem = task.queueItem.isEmpty ? nil : task.queueItem
         }
 
         public init(from decoder: Decoder) throws {
@@ -225,12 +267,16 @@ public enum TaskBoard {
             nextWorker = try c.decodeIfPresent(Int.self, forKey: .nextWorker) ?? 1
             workers = try c.decodeIfPresent([JSONWorker].self, forKey: .workers) ?? []
             log = try c.decodeIfPresent([JSONEntry].self, forKey: .log) ?? []
+            queueItem = try? c.decodeIfPresent(String.self, forKey: .queueItem)
         }
 
         public func toTask() -> Task? {
-            guard !id.isEmpty, let leadUUID = UUID(uuidString: leadPane) else { return nil }
+            let queueRoot = leadPane.hasPrefix(TaskBoard.queueLeadPrefix)
+                ? String(leadPane.dropFirst(TaskBoard.queueLeadPrefix.count)) : ""
+            guard !id.isEmpty, let leadUUID = queueRoot.isEmpty ? UUID(uuidString: leadPane) : TaskBoard.queueLead,
+                  queueRoot.isEmpty || queueRoot.hasPrefix("/") else { return nil }
             let created = createdMs > 0 ? Date(timeIntervalSince1970: Double(createdMs) / 1000.0) : Date()
-            return Task(
+            var task = Task(
                 id: id,
                 title: title,
                 request: request,
@@ -243,8 +289,16 @@ public enum TaskBoard {
                 done: done,
                 nextWorker: max(1, nextWorker)
             )
+            task.queueItem = queueItem ?? ""
+            task.queueRoot = queueRoot
+            return task
         }
     }
+
+    /// The lead of the queue's tasks in task files: "queue:<repository root>".
+    public static let queueLeadPrefix = "queue:"
+    /// The queue's tasks' leadPane in memory: no pane has this id.
+    public static let queueLead = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
     /// Agent CLIs that get Cortland's brief as their prompt by default.
     public static let briefedAgents: Set<String> = [
@@ -536,9 +590,56 @@ public enum TaskBoard {
             If something is unclear, ask instead of guessing: cortland-ctl ask "<question>" (the answer arrives in your input).
             To build and test, use cortland-ctl verify --wait: it runs the project's checks (they can take minutes) and prints the results. Don't also run the same commands yourself, since two builds in one checkout block each other. If it says there are no checks, or they don't cover what you need, run your own.
             When you finish, report against "done when", each point met or not with evidence, plus anything you did differently from this brief: cortland-ctl report "<report>". The lead reviews your work and may send feedback; keep going until it accepts.
-            Messages in <cortland from="…"> come from the lead, other workers, or Cortland, not from the person.
 
             """
+        // The queue's workers and reviewers show their work through the queue
+        // (checks, the reviewer, the person's review), not proof.
+        if !isQueueTask(t) {
+            out += "Before you report, show it works: cortland-ctl proof, with JSON on stdin: {\"summary\": \"<one "
+                + "sentence>\", \"parts\": [{\"asked\": \"<a part of the request, in the person's words>\", "
+                + "\"proof\": \"<how it's shown to work, empty if you couldn't>\", \"kind\": "
+                + "\"test|command|note|screenshot\"}]}. List every part of the request, including ones you couldn't "
+                + "prove; nothing more. For a command part, add \"run\": \"<shell command>\" and \"expect\": "
+                + "{\"exit\": 0, \"contains\": [\"<text the output must show>\"]}: Cortland runs it in your checkout, "
+                + "shows its real output and checks it. For a website, add \"steps\": [{\"open\": \"/\"}, "
+                + "{\"type\": \"Ada\", \"into\": \"#name\"}, {\"click\": \"text=Save\"}, {\"reload\": true}, "
+                + "{\"expect\": \"#name\", \"value\": \"Ada\"}, {\"shot\": \"Saved\"}]: Cortland starts the site, "
+                + "runs them and checks each expect. Only a part whose expected result Cortland checked counts as "
+                + "verified: a note, or a command or screenshots without expect, is shown but not trusted. "
+                + Proof.guidance + "\n"
+        }
+        out += "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the person.\n"
         return out
+    }
+
+    // MARK: - Proof
+
+    /// The queue's own tasks (a queue item's worker and reviewer): no proof.
+    public static func isQueueTask(_ task: Task) -> Bool { !task.queueItem.isEmpty }
+
+    /// Still at its part: starting, working, or waiting on its lead.
+    public static func atWork(_ w: Worker) -> Bool {
+        w.status == "starting" || w.status == "working" || w.status == "waiting on lead"
+    }
+
+    /// The lead's (or the person's) message to a worker that's at work or has
+    /// reported starts a new round: its proof was for the work before, so it's
+    /// set aside. True when there was proof.
+    @discardableResult
+    public static func feedbackSetsProofAside(_ w: inout Worker) -> Bool {
+        guard !w.proof.isEmpty, atWork(w) || w.status == "reported" else { return false }
+        w.proof = [:]
+        return true
+    }
+
+    /// Send it back (the proof card's, or `task_send_back`): a worker that
+    /// reported, asked, or was accepted goes back to "working", and its proof
+    /// is set aside, whatever its status. True when there was proof.
+    @discardableResult
+    public static func sendBack(_ w: inout Worker) -> Bool {
+        if ["reported", "waiting on lead", "accepted"].contains(w.status) { w.status = "working" }
+        guard !w.proof.isEmpty else { return false }
+        w.proof = [:]
+        return true
     }
 }
