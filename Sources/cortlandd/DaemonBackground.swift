@@ -161,6 +161,10 @@ enum BGProcess {
             let p = String(d) + "/gh"
             if FileManager.default.isExecutableFile(atPath: p) { return p }
         }
+        // macOS GUI launches inherit launchd's minimal PATH without Homebrew.
+        for fallback in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
+            if FileManager.default.isExecutableFile(atPath: fallback) { return fallback }
+        }
         return ""
     }
 
