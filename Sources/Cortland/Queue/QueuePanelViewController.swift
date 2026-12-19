@@ -1000,6 +1000,9 @@ final class QueuePanelViewController: NSViewController {
                 QueueActionButton("Accept", primary: true) { [weak self] in self?.act("queue_accept", id) },
                 QueueActionButton("Send back\u{2026}") { [weak self] in self?.sendBack(id) },
             ]
+            if c["checks_explain"]?.objectValue?["recheck"]?.objectValue?["safe"]?.boolValue == true {
+                out.append(QueueActionButton("Recheck") { [weak self] in self?.act("queue_recheck", id) })
+            }
             if let wt = c["worktree"]?.stringValue, !wt.isEmpty {
                 let base = c["base"]?.stringValue ?? ""
                 out.append(QueueActionButton("Open diff") { [weak self] in self?.delegate?.queuePanel(openDiff: wt, base: base) })
@@ -1007,7 +1010,6 @@ final class QueuePanelViewController: NSViewController {
             if !(c["reviewer"]?.stringValue ?? "").isEmpty && (c["verdict"]?.stringValue ?? "").isEmpty {
                 out.append(QueueActionButton("Decide") { [weak self] in self?.act("queue_decide", id) })
             }
-            out.append(QueueActionButton("Retry") { [weak self] in self?.act("queue_retry", id) })
             return out
         case "blocked":
             var out: [NSView] = []
