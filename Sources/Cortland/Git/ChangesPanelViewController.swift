@@ -1152,9 +1152,9 @@ final class ChangesPanelViewController: NSViewController {
         ])
     }
 
-    private func makeSmallButton(title: String, action: Selector) -> NSButton {
+    private func makeSmallButton(title: String, action: Selector, primary: Bool = false) -> NSButton {
         let b = NSButton(title: title, target: self, action: action)
-        AppTheme.styleButton(b, fontSize: 12)
+        AppTheme.styleButton(b, primary: primary, fontSize: 12)
         b.translatesAutoresizingMaskIntoConstraints = false
         return b
     }
@@ -1722,8 +1722,7 @@ final class ChangesPanelViewController: NSViewController {
         }
 
         if s.status == .done && s.failed > 0 {
-            let sendBtn = makeSmallButton(title: "Send Failures to Agent", action: #selector(sendCheckFailuresClicked))
-            sendBtn.bezelColor = AppTheme.accent
+            let sendBtn = makeSmallButton(title: "Send Failures to Agent", action: #selector(sendCheckFailuresClicked), primary: true)
             rowViews.append(sendBtn)
         }
 

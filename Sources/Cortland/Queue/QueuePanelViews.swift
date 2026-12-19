@@ -7,10 +7,29 @@ import CortlandDaemonProtocol
 /// A button that runs a closure.
 final class QueueActionButton: NSButton {
     var onClick: (() -> Void)?
+    private var isPrimary = false
+    private var isDanger = false
+
+    override var isEnabled: Bool {
+        didSet {
+            guard isPrimary || isDanger else { return }
+            if isEnabled {
+                AppTheme.styleButton(self, primary: isPrimary, danger: isDanger)
+            } else {
+                bezelColor = nil
+                attributedTitle = NSAttributedString(string: title, attributes: [
+                    .font: NSFont.systemFont(ofSize: 12, weight: .regular),
+                    .foregroundColor: AppTheme.mutedText,
+                ])
+            }
+        }
+    }
 
     convenience init(_ title: String, primary: Bool = false, danger: Bool = false, onClick: @escaping () -> Void) {
         self.init(title: title, target: nil, action: nil)
         self.onClick = onClick
+        self.isPrimary = primary
+        self.isDanger = danger
         target = self
         action = #selector(clicked)
         AppTheme.styleButton(self, primary: primary, danger: danger)
