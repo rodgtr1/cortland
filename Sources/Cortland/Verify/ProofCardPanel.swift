@@ -8,8 +8,9 @@ import CortlandProof
 /// from the checks, the risky change alarm and how each part was judged,
 /// what the person asked for (when the request had a checklist), each part
 /// the agent listed with what Cortland ran and its judgment, then Merge it,
-/// Try it and Send it back. It goes stale (the actions off) when the agent
-/// starts another turn, and stays after the pane closes until dismissed.
+/// Try it, Run again and Send it back. It closes when the agent starts
+/// another turn (the proof was for the one before). When the pane closes it
+/// stays until dismissed, `stale`: the actions off, but for Run again.
 @MainActor
 final class ProofCardPanel: NSObject, NSWindowDelegate {
     let paneID: UUID
@@ -22,6 +23,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
     let noteField = NSTextField()
     let mergeButton = NSButton(title: "Merge it", target: nil, action: nil)
     private let tryButton = NSButton(title: "Try it", target: nil, action: nil)
+    let againButton = NSButton(title: "Run again", target: nil, action: nil)
     private let sendBackButton = NSButton(title: "Send it back", target: nil, action: nil)
     private let dismissButton = NSButton(title: "Dismiss", target: nil, action: nil)
 
@@ -34,6 +36,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
     /// Try it: "", "starting" or "running".
     private(set) var tryState = ""
     private var busy = false
+    private var runningAgain = false
 
     init(paneID: UUID, center: ProofCenter) {
         self.paneID = paneID
@@ -82,16 +85,6 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         rebuild()
     }
 
-    /// The proof went (a new turn began, it was sent back): keep what's
-    /// shown, and say so. Its site stops, so the agent's next proof can start
-    /// its own at the same url.
-    func markStale() {
-        guard !stale else { return }
-        stale = true
-        stopTry()
-        rebuild()
-    }
-
     private func build() {
         let content = NSView()
         list.orientation = .vertical
@@ -113,13 +106,16 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         mergeButton.action = #selector(mergeClicked)
         tryButton.target = self
         tryButton.action = #selector(tryClicked)
+        againButton.target = self
+        againButton.action = #selector(againClicked)
+        againButton.toolTip = "Runs this proof's commands and screenshots again in the agent's checkout as it is now"
         sendBackButton.target = self
         sendBackButton.action = #selector(sendBackClicked)
         dismissButton.target = self
         dismissButton.action = #selector(dismissClicked)
         let closeButton = NSButton(title: "Close", target: self, action: #selector(closeClicked))
         closeButton.keyEquivalent = "\u{1b}"
-        let buttons = NSStackView(views: [mergeButton, tryButton, noteField, sendBackButton, dismissButton, closeButton])
+        let buttons = NSStackView(views: [mergeButton, tryButton, againButton, noteField, sendBackButton, dismissButton, closeButton])
         buttons.orientation = .horizontal
         buttons.spacing = 8
         noteField.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -203,8 +199,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         }
         let p = row.proof
         if stale {
-            add(text("Out of date: the agent has started another turn, or its proof was set aside. This is the last proof it sent.",
-                     color: AppTheme.warning))
+            add(text("The agent's pane has closed. This is the last proof it sent.", color: .secondaryLabelColor))
         }
         add(text(p.summary.isEmpty ? "No proof sent." : p.summary, size: 14, weight: .semibold))
         let risk = RiskCenter.shared.summary(paneID: paneID)
@@ -310,10 +305,13 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         mergeButton.isEnabled = !stale && !busy
         mergeButton.toolTip = ProofCard.mergeHint(mergeWay, worker: worker, branch: branch)
         let site = !(row?.proof.site.isEmpty ?? true)
-        tryButton.isEnabled = !stale && !busy && site && tryState != "starting"
+        tryButton.isEnabled = !stale && !busy && !runningAgain && site && tryState != "starting"
         tryButton.title = tryState == "running" ? "Stop" : tryState == "starting" ? "Starting…" : "Try it"
         tryButton.toolTip = site ? "Starts the site in the agent's checkout and opens it in your browser"
             : "No [proof] serve and url in .cortland/verify.toml"
+        againButton.isHidden = !(row?.proof.parts.contains { $0.runs || $0.shoots } ?? false)
+        againButton.isEnabled = !busy && !runningAgain && tryState.isEmpty && !(row?.root.isEmpty ?? true)
+        againButton.title = runningAgain ? "Running…" : "Run again"
         sendBackButton.isEnabled = !stale && !busy
         dismissButton.isHidden = !isKept
     }
@@ -447,6 +445,51 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
                 self.tryState = "running"
                 self.say("The site runs at \(url) until you stop it or close the card.", error: false)
                 self.center?.environment.openURL(u)
+            }
+            self.updateButtons()
+        }
+    }
+
+    /// New results for the proof shown (ProofCenter.ranAgain).
+    func show(_ proof: Proof.Submission) {
+        row?.proof = proof
+        rebuild()
+    }
+
+    /// Works once the pane has closed too: for a proof that failed for a reason
+    /// the agent can't fix, such as a site that couldn't start.
+    @objc func againClicked() {
+        guard let row, !runningAgain else { return }
+        runningAgain = true
+        say("Running this proof again…", error: false)
+        updateButtons()
+        // Not the last results: they're replaced, and can be long.
+        var sent = row.proof
+        for i in sent.parts.indices { sent.parts[i].ran = Proof.Ran() }
+        guard let data = try? JSONEncoder().encode(JSONValue.object(Proof.toJSON(sent))),
+              let proof = try? JSONSerialization.jsonObject(with: data) else { return }
+        let center = self.center
+        let paneID = self.paneID
+        request(["action": "task_proof_again", "pane_id": paneID.uuidString.lowercased(), "root": row.root,
+                 "proof": proof]) { [weak self] answer in
+            var why = Self.failure(answer)
+            if why == nil {
+                if let o = (answer?["result"] as? [String: Any])?["proof"],
+                   let data = try? JSONSerialization.data(withJSONObject: o),
+                   case .object(let stored)? = try? JSONDecoder().decode(JSONValue.self, from: data) {
+                    // The card may have closed meanwhile: it opens with these.
+                    center?.ranAgain(paneID, Proof.stored(stored))
+                } else {
+                    why = "Cortland's answer made no sense"
+                }
+            }
+            guard let self else { return }
+            self.runningAgain = false
+            if let why {
+                self.say(why, error: true)
+            } else {
+                let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
+                self.say("Run again at \(time), in the checkout as it is now.", error: false)
             }
             self.updateButtons()
         }

@@ -44,7 +44,7 @@ final class ProofCenter {
     struct Kept: Equatable {
         let paneID: UUID
         let agent: String
-        let row: ProofInbox.Row
+        var row: ProofInbox.Row
         let worker: String
     }
 
@@ -100,7 +100,8 @@ final class ProofCenter {
 
     /// The Agents panel reloaded: `now` is each pane's row (nil: none), and
     /// `live` the panes still here. A card-level row whose pane went is kept;
-    /// an open card is refreshed, or goes stale when its proof went.
+    /// an open card is refreshed, or closes when its proof went (a new turn
+    /// began, it was sent back).
     func reloaded(_ now: [UUID: (agent: String, row: ProofInbox.Row?, worker: String)], live: Set<UUID>) {
         for (pane, was) in rows where !live.contains(pane) && was.row.level == .card {
             if !kept.contains(where: { $0.paneID == pane }) {
@@ -117,7 +118,7 @@ final class ProofCenter {
             } else if let k = kept.first(where: { $0.paneID == pane }) {
                 card.load(agent: k.agent, row: k.row, worker: k.worker, stale: true)
             } else {
-                card.markStale()
+                card.close()
             }
         }
         askedTurn = askedTurn.filter { live.contains($0.key) }
@@ -174,6 +175,14 @@ final class ProofCenter {
 
     func isCardWindow(_ window: NSWindow?) -> Bool {
         window != nil && cards.values.contains { $0.panel === window }
+    }
+
+    /// A card's proof was run again: its new results, also for when the card
+    /// is opened next.
+    func ranAgain(_ paneID: UUID, _ proof: Proof.Submission) {
+        rows[paneID]?.row.proof = proof
+        if let i = kept.firstIndex(where: { $0.paneID == paneID }) { kept[i].row.proof = proof }
+        cards[paneID]?.show(proof)
     }
 
     func changedFiles(_ paneID: UUID) -> [String] { changed[paneID] ?? [] }

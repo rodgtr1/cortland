@@ -349,6 +349,8 @@ final class DaemonServer {
     var childWaiters: [ChildWaiter] = []
     var childEvents: [String: [[String: JSONValue]]] = [:]
     var windowEnv: [String] = []
+    /// The PATH the person's shell sets up (readShellPath); "" until it's known.
+    var shellPath = ""
     var windowTermProgramVersion: String?
     var windowApprovalModeFilePath: String?
     var windowShimDirectoryPath: String?
@@ -394,6 +396,8 @@ final class DaemonServer {
     var paneProofs: [String: JSONObject] = [:]
     /// Proof commands and screenshots being run, by pane and kind.
     var proofRuns: [String: ProofRun] = [:]
+    /// Run again: proofs a card asked to have run once more, by pane.
+    var proofsAgain: [String: ProofAgain] = [:]
     /// Try it: proof sites running, by pane.
     var proofSites: [String: ProofSiteRun] = [:]
 
@@ -518,6 +522,7 @@ final class DaemonServer {
 
     func run() {
         var events = Array(repeating: kevent(), count: 64)
+        readShellPath()
         while true {
             if stopping { break }
             handleTimers()

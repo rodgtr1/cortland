@@ -52,8 +52,11 @@ final class ProofCenterTests: XCTestCase {
         let card = try XCTUnwrap(center.row(paneID: pane, paneDone: true, turnFiles: ["src/a.tsx"], root: "",
                                             risky: false, checksText: ""))
         center.reloaded([pane: ("p", card, "")], live: [pane])
+        center.showCard(paneID: pane, over: nil)
+        XCTAssertNotNil(center.cards[pane])
         center.reloaded([pane: ("p", nil, "")], live: [pane])
-        XCTAssertTrue(center.kept.isEmpty, "a new turn makes the card stale; the pane is still here")
+        XCTAssertTrue(center.kept.isEmpty, "the pane is still here")
+        XCTAssertNil(center.cards[pane], "a new turn closes the card: its proof was for the one before")
     }
 
     func testAPaneOnNoTaskIsAskedOncePerTurn() {
@@ -140,6 +143,41 @@ final class ProofCenterTests: XCTestCase {
         XCTAssertEqual(center.cards[pane]?.noteField.stringValue, "", "the card reopened meanwhile forgets it too")
         center.closeAllCards()
         XCTAssertTrue(center.drafts.isEmpty)
+    }
+
+    func testRunAgainWorksOnACardWhosePaneClosedAndKeepsTheNewResults() throws {
+        let center = ProofCenter()
+        let pane = UUID()
+        var p = try Proof.parse(Data(#"{"summary": "Restyled it", "parts": [{"asked": "a", "kind": "command", "run": "npx x", "expect": {"exit": 0}}]}"#.utf8))
+        p.parts[0].ran = Proof.Ran(state: "failed", exitCode: 127, output: "npx: command not found")
+        let sent = Proof.toJSON(p)
+        center.environment.paneProofs = { [pane: sent] }
+        let row = try XCTUnwrap(center.row(paneID: pane, paneDone: true, turnFiles: ["src/a.css"], root: "/tmp", risky: false,
+                                           checksText: "checks passed"))
+        center.reloaded([pane: ("header", row, "")], live: [pane])
+        center.reloaded([:], live: [])
+        var request: [String: Any] = [:]
+        var reply: (@MainActor ([String: Any]?) -> Void)?
+        center.environment.request = { request = $0; reply = $1 }
+        center.showCard(paneID: pane, over: nil)
+        let card = try XCTUnwrap(center.cards[pane])
+        XCTAssertTrue(card.stale)
+        XCTAssertFalse(card.againButton.isHidden)
+        XCTAssertTrue(card.againButton.isEnabled)
+        card.againClicked()
+        XCTAssertFalse(card.againButton.isEnabled, "while it runs")
+        XCTAssertEqual(request["action"] as? String, "task_proof_again")
+        XCTAssertEqual(request["root"] as? String, "/tmp")
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(request))
+
+        p.parts[0].ran = Proof.Ran(state: "passed", exitCode: 0, output: "fine now")
+        let data = try JSONEncoder().encode(JSONValue.object(Proof.toJSON(p)))
+        try XCTUnwrap(reply)(["ok": true, "result": ["proof": try JSONSerialization.jsonObject(with: data)]])
+        XCTAssertTrue(card.againButton.isEnabled)
+        XCTAssertTrue(card.stale, "its pane is still gone")
+        XCTAssertTrue(texts(try XCTUnwrap(card.panel.contentView)).contains { $0.stringValue.contains("fine now") })
+        XCTAssertEqual(center.kept.first?.row.proof.parts[0].ran.output, "fine now")
+        center.closeAllCards()
     }
 
     func testTheCardHidesMergeAndSaysCoverageOnceAndHowToSetUpTheSite() throws {

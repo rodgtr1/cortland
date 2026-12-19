@@ -80,8 +80,29 @@ extension DaemonServer {
         return env.map { "\($0.key)=\($0.value)" } + extra
     }
 
-    /// What check commands run in: a window's environment, whose PATH has the
-    /// person's tools, when one has attached (as spawnHeadlessSession).
+    /// Asks the person's shell for its PATH, as the window does for the checks
+    /// it runs (DocumentFormatter.shellSearchPath): cortlandd's own is bare
+    /// when the app was opened from Finder. Asked again as each window
+    /// attaches, so a changed one is picked up. Keeps the last answer when
+    /// the shell gives none.
+    func readShellPath() {
+        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        // printenv rather than `echo $PATH`: fish holds PATH as a list.
+        _ = runProcessAsync(executable: shell, arguments: ["-ilc", "/usr/bin/printenv PATH"], timeoutMs: 5000,
+                            ownGroup: true) { [weak self] result in
+            // Startup files can print to stdout; PATH is the last line.
+            guard let self, result.terminationStatus == 0,
+                  let path = result.stdout.split(whereSeparator: \.isNewline).last?.trimmingCharacters(in: .whitespaces),
+                  path.contains("/") else { return }
+            self.shellPath = path
+        }
+    }
+
+    private static let systemFolders: Set<Substring> = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+    /// What check commands run in: a window's environment when one has
+    /// attached (as spawnHeadlessSession). With a PATH of only the system's
+    /// folders, as when opened from Finder, the shell's instead.
     func checkEnvironment() -> [String: String] {
         var env: [String: String] = [:]
         let base = windowEnv.isEmpty ? ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" } : windowEnv
@@ -89,6 +110,9 @@ extension DaemonServer {
             guard let eq = entry.firstIndex(of: "=") else { continue }
             env[String(entry[..<eq])] = String(entry[entry.index(after: eq)...])
         }
+        let path = env["PATH"] ?? ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let bare = path.split(separator: ":").allSatisfy(Self.systemFolders.contains)
+        env["PATH"] = bare && !shellPath.isEmpty ? shellPath : path
         env["NO_COLOR"] = "1"
         env["CORTLAND_VERIFY"] = "1"
         return env

@@ -102,12 +102,13 @@ while True:
     // MARK: - Helpers
 
     @discardableResult
-    private func startDaemon(build: String = "one", takeover: Bool = false) throws -> Process {
+    private func startDaemon(build: String = "one", takeover: Bool = false, env: [String: String] = [:]) throws -> Process {
         let p = Process()
         p.executableURL = Self.binaryDirectory.appendingPathComponent("cortlandd")
         p.arguments = ["--socket", socketPath, "--control-socket", controlSocketPath, "--config", configPath,
                        "--idle-timeout", "60000"] + (takeover ? ["--takeover"] : [])
         p.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin", "CORTLAND_DAEMON_BUILD_ID": build]
+            .merging(env) { $1 }
         p.currentDirectoryURL = root
         p.standardError = FileHandle.nullDevice
         try p.run()
@@ -349,6 +350,57 @@ while True:
         let noSite = try control(["action": "task_proof_try", "pane_id": pane.id])
         XCTAssertEqual(noSite["ok"] as? Bool, false)
         XCTAssertTrue((noSite["error"] as? String ?? "").contains("[proof] serve"), "\(noSite)")
+    }
+
+    // MARK: - Run again
+
+    func testRunAgainFindsToolsOnTheShellsPathEvenOnceThePaneIsGone() throws {
+        // On the PATH only a shell that reads its startup files has.
+        let tools = root.appendingPathComponent("tools")
+        try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
+        let tool = tools.appendingPathComponent("fake-npx")
+        try "#!/bin/sh\necho from the shell path\n".write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        try "echo noise\nexport PATH=\"\(tools.path):$PATH\"\n".write(to: root.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+        try startDaemon(env: ["SHELL": "/bin/zsh"])
+        let proof: [String: Any] = ["summary": "It runs", "parts": [
+            ["asked": "it", "kind": "command", "run": "fake-npx", "expect": ["contains": ["from the shell path"]]],
+            ["asked": "a word", "kind": "note", "proof": "said so"],
+        ]]
+        let gone = UUID().uuidString.lowercased()
+        func again(_ proof: [String: Any], root: String) throws -> [String: Any] {
+            try control(["action": "task_proof_again", "pane_id": gone, "root": root, "proof": proof])
+        }
+        // The shell is asked as cortlandd starts: its answer takes a moment.
+        var parts: [[String: Any]] = []
+        try waitUntil("the tool is found") {
+            let reply = try again(proof, root: self.root.path)
+            XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+            parts = (self.result(reply)["proof"] as? [String: Any])?["parts"] as? [[String: Any]] ?? []
+            return ((parts[safe: 0]?["result"] as? [String: Any])?["output"] as? String)?.contains("from the shell path") == true
+        }
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts[1]["proof"] as? String, "said so")
+
+        let noCheckout = try again(proof, root: root.appendingPathComponent("gone").path)
+        XCTAssertEqual(noCheckout["error"] as? String, "the agent's checkout isn't here")
+        let nothing = try again(["summary": "s", "parts": [["asked": "a"]]], root: root.path)
+        XCTAssertEqual(nothing["ok"] as? Bool, false)
+
+        // Still a live pane's proof: the window's copy has the new results. Not for agents.
+        let pane = try spawnStandin(cwd: root)
+        let flag = root.appendingPathComponent("flag").path
+        _ = try from(pane, ["action": "task_proof", "proof": ["summary": "s", "parts": [
+            ["asked": "a", "kind": "command", "run": "cat \(flag)", "expect": ["contains": ["ready"]]]]]])
+        func stored() throws -> JSONObject { try self.windowSnapshot()["proofs"]?.objectValue?[pane.id]?.objectValue ?? [:] }
+        try waitUntil("the first run failed") { Proof.evidence(Proof.stored(try stored()).parts[0]) == .failed }
+        try "ready\n".write(toFile: flag, atomically: true, encoding: .utf8)
+        let data = try JSONEncoder().encode(JSONValue.object(try stored()))
+        let request: [String: Any] = ["action": "task_proof_again", "pane_id": pane.id, "root": root.path,
+                                      "proof": try JSONSerialization.jsonObject(with: data)]
+        XCTAssertEqual(try from(pane, request)["ok"] as? Bool, false)
+        XCTAssertEqual(try control(request)["ok"] as? Bool, true)
+        XCTAssertEqual(Proof.evidence(Proof.stored(try stored()).parts[0]), .verified)
     }
 
     // MARK: - cortland-ctl proof

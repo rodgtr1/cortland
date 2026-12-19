@@ -22,9 +22,20 @@ struct ProofRun {
     let shots: Bool
     let count: Int
     var spec: JSONObject
+    /// For Run again (ProofAgain), not a proof just sent.
+    var again = false
     /// Waiting for the checkout's checks to end.
     var held = false
     var job = 0
+}
+
+/// Run again: a card's proof, its commands and screenshots run once more in
+/// its checkout as it is now. The card may be out of date or its pane closed.
+struct ProofAgain {
+    var proof: Proof.Submission
+    /// Helpers still running: the commands', the screenshots'.
+    var left = 0
+    let done: (Proof.Submission?, String) -> Void
 }
 
 /// Try it: a proof's site, started for the card and left running until it's stopped.
@@ -179,23 +190,10 @@ extension DaemonServer {
                 self.paneProofs[caller] = stored
                 self.pushPaneProof(caller)
             }
-            let at = p.atMs
-            if !commands.isEmpty {
-                let spec = ProofSite.helperSpec(commands: commands, root: root, env: self.proofEnvironment(),
-                                                timeoutSeconds: config.commandTimeout)
-                self.startProofRun(ProofRun(pane: caller, root: root, atMs: at, shots: false, count: commands.count,
-                                            spec: spec))
-            }
-            if !shots.isEmpty {
-                var o = ProofSite.ShootOptions()
-                o.serve = ProofSite.ServeOptions(command: config.serve, workDir: root, env: self.proofEnvironment(),
-                                                 url: config.url, readyTimeoutSeconds: config.serveTimeout)
-                o.browser = ProofSite.findBrowser(env: self.proofEnvironment())
-                let dir = Proof.shotsDirectory(home: self.daemonHomeDirectory())
-                ProofSite.pruneShots(dir)
-                o.outDir = (dir as NSString).appendingPathComponent("\(caller.prefix(8))-\(at)")
-                self.startProofRun(ProofRun(pane: caller, root: root, atMs: at, shots: true, count: shots.count,
-                                            spec: ProofSite.helperSpec(shots: o, parts: shots)))
+            // Both would start the site at the same url.
+            self.cancelProofAgain(caller)
+            for run in self.proofRuns(pane: caller, root: root, atMs: p.atMs, config: config, commands: commands, shots: shots) {
+                self.startProofRun(run)
             }
             done(result)
         }
@@ -208,6 +206,31 @@ extension DaemonServer {
             }
             finish()
         }
+    }
+
+    /// What to run for a proof: its commands and its screenshots, each when it has some.
+    private func proofRuns(pane: String, root: String, atMs: Int64, config: Proof.Config, commands: [String],
+                           shots: [[Proof.Step]], again: Bool = false) -> [ProofRun] {
+        var runs: [ProofRun] = []
+        if !commands.isEmpty {
+            let spec = ProofSite.helperSpec(commands: commands, root: root, env: proofEnvironment(),
+                                            timeoutSeconds: config.commandTimeout)
+            runs.append(ProofRun(pane: pane, root: root, atMs: atMs, shots: false, count: commands.count, spec: spec, again: again))
+        }
+        if !shots.isEmpty {
+            var o = ProofSite.ShootOptions()
+            o.serve = ProofSite.ServeOptions(command: config.serve, workDir: root, env: proofEnvironment(),
+                                             url: config.url, readyTimeoutSeconds: config.serveTimeout)
+            o.browser = ProofSite.findBrowser(env: proofEnvironment())
+            let dir = Proof.shotsDirectory(home: daemonHomeDirectory())
+            ProofSite.pruneShots(dir)
+            // Run again keeps its own: the card may still show the first ones.
+            let name = "\(pane.prefix(8))-\(atMs)" + (again ? "-\(Int64(Date().timeIntervalSince1970 * 1000))" : "")
+            o.outDir = (dir as NSString).appendingPathComponent(name)
+            runs.append(ProofRun(pane: pane, root: root, atMs: atMs, shots: true, count: shots.count,
+                                 spec: ProofSite.helperSpec(shots: o, parts: shots), again: again))
+        }
+        return runs
     }
 
     /// Why the checkout's `[proof] serve` may not run: "" when it may (or there's none).
@@ -242,10 +265,12 @@ extension DaemonServer {
 
     // MARK: - Running it
 
-    private func proofRunKey(_ pane: String, shots: Bool) -> String { pane + (shots ? "#shots" : "#commands") }
+    private func proofRunKey(_ pane: String, shots: Bool, again: Bool = false) -> String {
+        pane + (again ? "#again" : "") + (shots ? "#shots" : "#commands")
+    }
 
     private func startProofRun(_ runIn: ProofRun) {
-        let key = proofRunKey(runIn.pane, shots: runIn.shots)
+        let key = proofRunKey(runIn.pane, shots: runIn.shots, again: runIn.again)
         // A newer proof from the pane replaces what its last one ran.
         if let old = proofRuns.removeValue(forKey: key) { stopHelper(old.job) }
         var run = runIn
@@ -325,6 +350,7 @@ extension DaemonServer {
     }
 
     private func proofRan(_ run: ProofRun, _ results: [Proof.Ran]) {
+        if run.again { return proofRanAgain(run, results) }
         // A newer proof, or none any more: these results are for nothing shown.
         guard let stored = storedProof(run.pane), Proof.storedAt(stored) == run.atMs else { return }
         var p = Proof.stored(stored)
@@ -426,6 +452,83 @@ extension DaemonServer {
             if status.contains("R") || status.contains("C") { _ = entries.popFirst() }
         }
         return files
+    }
+
+    // MARK: - Run again
+
+    /// `{pane_id, root, proof}` from a card: the proof as the card has it,
+    /// since cortlandd drops a pane's at its next turn and when it closes.
+    /// Replies once everything ran, with the proof and its new results.
+    func handleProofAgain(client: ControlClient, req: [String: JSONValue], paneId: String, callerPane: String?) {
+        guard (callerPane ?? "").isEmpty else {
+            return replyControl(client, ipcFail("Only the proof card runs a proof again; an agent sends a new one"))
+        }
+        let clientFd = client.fd
+        runProofAgain(paneId, Proof.stored(req["proof"]?.objectValue), root: req["root"]?.stringValue ?? "") { [weak self] p, error in
+            guard let self, let c = self.controlClients[clientFd], !c.closed else { return }
+            self.replyControl(c, p.map { ipcOk(["proof": .object(Proof.toJSON($0))]) } ?? ipcFail(error))
+        }
+    }
+
+    private func runProofAgain(_ pane: String, _ pIn: Proof.Submission, root: String,
+                               done: @escaping (Proof.Submission?, String) -> Void) {
+        guard proofsAgain[pane] == nil else { return done(nil, "It's already running again") }
+        guard !runningProof(pane) else { return done(nil, "The agent's proof is still running") }
+        var isDirectory: ObjCBool = false
+        guard root.hasPrefix("/"), FileManager.default.fileExists(atPath: root, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return done(nil, "the agent's checkout isn't here")
+        }
+        var p = pIn
+        let config = Verify.proofConfig(root)
+        let commands = Proof.prepareCommands(&p, config)
+        var shots = Proof.prepareShots(&p, config)
+        guard p.parts.contains(where: { $0.runs || $0.shoots }) else {
+            return done(nil, "Nothing in this proof is run by Cortland")
+        }
+        proofsAgain[pane] = ProofAgain(proof: p, done: done)
+        proofSiteRefusal(root) { [weak self] why in
+            guard let self, self.proofsAgain[pane] != nil else { return }
+            if !why.isEmpty {
+                Proof.refuseShots(&p, why)
+                shots = []
+            }
+            let runs = self.proofRuns(pane: pane, root: root, atMs: p.atMs, config: config, commands: commands, shots: shots, again: true)
+            self.proofsAgain[pane]?.proof = p
+            self.proofsAgain[pane]?.left = runs.count
+            if runs.isEmpty { return self.finishProofAgain(pane) }
+            for run in runs { self.startProofRun(run) }
+        }
+    }
+
+    private func proofRanAgain(_ run: ProofRun, _ results: [Proof.Ran]) {
+        guard var a = proofsAgain[run.pane] else { return }
+        if run.shots { Proof.applyShots(&a.proof, results) } else { Proof.applyRan(&a.proof, results) }
+        a.left -= 1
+        proofsAgain[run.pane] = a
+        if a.left == 0 { finishProofAgain(run.pane) }
+    }
+
+    private func finishProofAgain(_ pane: String) {
+        guard let a = proofsAgain.removeValue(forKey: pane) else { return }
+        // Still the pane's proof: its task, or the window's row, has the new results too.
+        if let stored = storedProof(pane), Proof.storedAt(stored) == a.proof.atMs {
+            var p = Proof.stored(stored)
+            if p.parts.count == a.proof.parts.count {
+                for i in p.parts.indices { p.parts[i].ran = a.proof.parts[i].ran }
+                p.site = a.proof.site
+                let log = [Proof.ranLog(p), Proof.shotLog(p)].filter { !$0.isEmpty }.joined(separator: "\n")
+                updateStoredProof(pane, Proof.toJSON(p), log: "Run again from the proof card.\n" + log)
+            }
+        }
+        a.done(a.proof, "")
+    }
+
+    /// The pane sent a new proof: what's run again for its last one stops.
+    private func cancelProofAgain(_ pane: String) {
+        for shots in [false, true] {
+            if let run = proofRuns.removeValue(forKey: proofRunKey(pane, shots: shots, again: true)) { stopHelper(run.job) }
+        }
+        proofsAgain.removeValue(forKey: pane)?.done(nil, "The agent sent a new proof")
     }
 
     // MARK: - Try it

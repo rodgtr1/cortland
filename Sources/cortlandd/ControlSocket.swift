@@ -537,6 +537,7 @@ extension DaemonServer {
         if let env = request.windowEnv, !env.isEmpty {
             windowEnv = env
         }
+        readShellPath()
         if let ver = request.termProgramVersion, !ver.isEmpty {
             windowTermProgramVersion = ver
         }

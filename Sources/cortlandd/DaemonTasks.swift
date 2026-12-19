@@ -1405,6 +1405,9 @@ extension DaemonServer {
         case "task_proof_try":
             handleProofTry(client: client, req: req, paneId: paneId.lowercased())
 
+        case "task_proof_again":
+            handleProofAgain(client: client, req: req, paneId: paneId.lowercased(), callerPane: callerPane)
+
         case "task_send_back":
             handleSendBack(client: client, paneId: paneId.lowercased(), text: text, callerPane: callerPane)
 
