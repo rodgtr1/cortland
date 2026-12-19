@@ -260,9 +260,12 @@ final class DaemonTakeoverTests: XCTestCase {
         _ = try startDaemon(build: "new", takeover: true)
         try waitForBuild("new")
         try waitForExit(old)
-        usleep(300_000)
 
+        // At least 4 more ticks (of 9 bytes at most), however slow the machine.
         let second = try client()
+        func kept() throws -> Int { try XCTUnwrap(try list(second).first { $0.sessionId == "ticker" }).replayBytes }
+        let adopted = try kept()
+        try waitUntil("the new daemon keeps more ticks") { try kept() >= adopted + 36 }
         let attached = try attach(second, "ticker")
         let replay = String(decoding: attached.replay, as: UTF8.self)
         XCTAssertNotNil(replay.range(of: "tick-1\r\n"), "the old daemon's replay is there")
