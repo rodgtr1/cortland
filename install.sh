@@ -17,33 +17,30 @@ fi
 
 echo "🚀 Installing Cortland to Applications..."
 
-# Check if Cortland is running
+WAS_RUNNING=0
 if pgrep -x "Cortland" > /dev/null; then
-    echo "⚠️  Cortland is currently running. Please quit it first."
-    read -p "   Kill Cortland now? (y/n): " -n 1 -r
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        killall Cortland 2>/dev/null || true
-        sleep 1
-    else
-        echo "❌ Installation cancelled. Please quit Cortland and try again."
-        exit 1
-    fi
+    WAS_RUNNING=1
+    echo "ℹ️  Cortland is running — staging update in place (quit with Keep Sessions and reopen to switch)."
 fi
 
-# Remove existing installation if present (sudo only when a previous
-# install is root-owned).
+# Stage into a sibling folder and swap atomically so replacing the bundle while
+# Cortland is running never leaves /Applications/Cortland.app half-written.
+# ditto, not cp: Sparkle.framework is a versioned bundle held together by
+# symlinks, and cp -r follows them into real copies, which breaks its signature.
+STAGING="/Applications/.${APP_NAME}.new"
+BACKUP="/Applications/.${APP_NAME}.old"
+rm -rf "${STAGING}" "${BACKUP}" 2>/dev/null || sudo rm -rf "${STAGING}" "${BACKUP}"
+ditto "${BUILD_DIR}/${APP_NAME}" "${STAGING}" 2>/dev/null || sudo ditto "${BUILD_DIR}/${APP_NAME}" "${STAGING}"
 if [ -d "/Applications/${APP_NAME}" ]; then
-    echo "📦 Removing existing Cortland installation..."
-    rm -rf "/Applications/${APP_NAME}" 2>/dev/null || sudo rm -rf "/Applications/${APP_NAME}"
+    mv "/Applications/${APP_NAME}" "${BACKUP}" 2>/dev/null || sudo mv "/Applications/${APP_NAME}" "${BACKUP}"
 fi
-
-# Copy to Applications. ditto, not cp: Sparkle.framework is a versioned bundle
-# held together by symlinks, and cp -r follows them into real copies, which
-# breaks the framework's code signature and kills the app at launch.
-ditto "${BUILD_DIR}/${APP_NAME}" "/Applications/${APP_NAME}" 2>/dev/null || sudo ditto "${BUILD_DIR}/${APP_NAME}" "/Applications/${APP_NAME}"
+mv "${STAGING}" "/Applications/${APP_NAME}" 2>/dev/null || sudo mv "${STAGING}" "/Applications/${APP_NAME}"
+rm -rf "${BACKUP}" 2>/dev/null || sudo rm -rf "${BACKUP}"
 
 echo "✅ Cortland installed to /Applications/"
+if [ "${WAS_RUNNING}" = "1" ]; then
+    echo "🔄 Close Cortland (keeping sessions) and reopen it — cortlandd will hand off live to the new build."
+fi
 
 # Optionally install CLI tools
 read -p "📦 Install CLI tools to /usr/local/bin? (y/n): " -n 1 -r
