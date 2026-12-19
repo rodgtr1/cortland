@@ -942,6 +942,9 @@ final class QueuePanelViewController: NSViewController {
             let body = QueueUI.label(s, size: 12, color: AppTheme.primaryText)
             views.append(makeFullWidth(QueueUI.callout(QueueUI.vstack([heading, body], spacing: 4), tone: calloutTone)))
         }
+        if let w = c["weakened"]?.stringValue, !w.isEmpty {
+            views.append(QueueUI.label("\u{26A0} \(w)", size: 12, color: AppTheme.warning))
+        }
         if let n = c["lead_note"]?.stringValue, !n.isEmpty {
             views.append(QueueUI.label("Lead: \(n)", size: 12))
         }
@@ -1411,6 +1414,7 @@ final class QueuePanelViewController: NSViewController {
         let reviewerText = it["review_by"]?.stringValue ?? it["reviewer"]?.stringValue ?? ""
         field("Reviewer", reviewerText)
         field("Review", it["review"]?.stringValue ?? "")
+        if !(it["weakened_tests"]?.stringValue ?? "").isEmpty { field("Allows", "weakened tests: an agent may accept them") }
         field("Branch", it["branch"]?.stringValue ?? "")
         field("Base", it["base"]?.stringValue ?? "")
         field("After", (it["after"]?.arrayValue ?? []).compactMap(\.stringValue).joined(separator: ", "))
@@ -1446,6 +1450,10 @@ final class QueuePanelViewController: NSViewController {
                 views.append(QueueUI.label("\(c["name"]?.stringValue ?? "") · \(c["state"]?.stringValue ?? "")", size: 11,
                                            color: AppTheme.secondaryText))
             }
+        }
+        if let w = it["weakened_text"]?.stringValue, !w.isEmpty {
+            views.append(QueueUI.heading("Tests"))
+            views.append(QueueUI.label("\u{26A0} \(w)", size: 12, color: AppTheme.warning))
         }
         if let v = it["verdict_label"]?.stringValue, !v.isEmpty {
             views.append(QueueUI.heading("Reviewer"))

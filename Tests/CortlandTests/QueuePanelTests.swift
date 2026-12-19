@@ -154,6 +154,15 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual((v["loose"]?.arrayValue ?? []).count, 3)
     }
 
+    func testAReviewCardSaysWhatTestsAreWeakened() {
+        let text = "Weakened tests: test file deleted: a.test.ts"
+        let v = QueuePanel.view(items: [item("q1", "review", extra: ["weakened_text": .string(text)]), item("q2", "review")],
+                                stacks: [], nowMs: 0)
+        let needs = (v["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        XCTAssertEqual(needs.first { $0["id"]?.stringValue == "q1" }?["weakened"]?.stringValue, text)
+        XCTAssertNil(needs.first { $0["id"]?.stringValue == "q2" }?["weakened"])
+    }
+
     func testAStackReadyForItsPRIsACardAndCounts() {
         let items = [item("q1", "done", title: "One", stack: "s1"), item("q2", "done", title: "Two", stack: "s1")]
         var st = stack("s1", "Parser", ["q1", "q2"]).objectValue!
@@ -576,6 +585,24 @@ final class QueuePanelTests: XCTestCase {
         // From Past runs: read only.
         vc.openDrawer("q1", readOnly: true)
         XCTAssertEqual(vc.drawerActions(vc.drawerItem ?? [:]).count, 0)
+    }
+
+    func testTheCardAndTheDrawerShowWeakenedTests() {
+        let d = FakeDaemon()
+        let weakened = "Weakened tests: test file deleted: tests/test_sort.py; test skipped: tests/test_page.py:12"
+        let verdict = "It weakens tests, so its verdict (approved) isn't acted on.\n\nChecked the diff: it does it."
+        let it: [String: Any] = [
+            "id": "q1", "state": "review", "title": "Sort the results", "spec": "Sort by date, newest first.", "base": "main",
+            "branch": "queue/q1-sort-the-results", "checks": "pass", "verdict": "needs_you", "verdict_label": "needs you",
+            "verdict_text": verdict, "review_model": "opus", "weakened_tests": "allow", "weakened_text": weakened,
+        ]
+        let (vc, _) = panel(d, items: [it])
+        XCTAssertTrue(texts(vc.view).contains("\u{26A0} \(weakened)"), "\(texts(vc.view))")
+        d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
+        vc.openDrawer("q1")
+        let shown = texts(vc.view)
+        XCTAssertTrue(shown.contains("\u{26A0} \(weakened)"), "\(shown)")
+        XCTAssertTrue(shown.contains { $0.contains("weakened tests: an agent may accept them") }, "\(shown)")
     }
 
     // MARK: - The rail, the sidebar and ⌃⇧Q

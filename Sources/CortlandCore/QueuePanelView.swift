@@ -382,6 +382,8 @@ public enum QueuePanel {
                     card["signoff"] = .string(str(o, "verdict_text"))
                     card["verdict"] = .string(str(o, "verdict"))
                 }
+                // On its own line: a held accept's text has it too, but that text can be cut.
+                if !str(o, "weakened_text").isEmpty { card["weakened"] = .string(str(o, "weakened_text")) }
                 if !str(o, "diff").isEmpty { parts.append(str(o, "diff")) }
                 parts.append(workerOf(o))
                 meta = parts.filter { !$0.isEmpty }.joined(separator: " · ")

@@ -97,6 +97,34 @@ final class BundledSkillsTests: XCTestCase {
         }
     }
 
+    /// Planners, leads and drafters load cortland-queue; workers and reviewers
+    /// have their briefs (Queue.workerPart, Queue.reviewerPart).
+    func testQueueSkillIsForPlannersLeadsAndDraftersOnly() throws {
+        let dir = Self.repoRoot.appendingPathComponent(".claude/skills/cortland-queue")
+        let skill = try contents(of: dir.appendingPathComponent("SKILL.md"))
+        let description = try XCTUnwrap(skill.components(separatedBy: "\n").first { $0.hasPrefix("description: ") })
+        for s in ["Plan work with an agent", "kind=\"question\"", "kind=\"draft\"",
+                  "Queue workers and reviewers don't need it: their briefs carry their instructions."] {
+            XCTAssertTrue(description.contains(s), s)
+        }
+        for s in ["Do queue item q", "Review queue item q", "## Working on a queue item", "## Does it belong on this stack?",
+                  "## Is it known already?", "## Reviewing"] {
+            XCTAssertFalse(skill.contains(s), s)
+        }
+        for s in ["## Planning work with the person", "## You'll be asked: the stack's lead", "## Asked to draft an answer"] {
+            XCTAssertTrue(skill.contains(s), s)
+        }
+        XCTAssertEqual(try fm.subpathsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".md") }, ["SKILL.md"])
+    }
+
+    func testTheRepoHasItsNotesForAgents() throws {
+        XCTAssertEqual(try contents(of: Self.repoRoot.appendingPathComponent("CLAUDE.md")), "@AGENTS.md\n")
+        let notes = try contents(of: Self.repoRoot.appendingPathComponent("AGENTS.md"))
+        for s in ["swift build", "./build-app.sh", ".cortland/test", "CORTLAND_SOCKET_PATH", ".claude/skills/"] {
+            XCTAssertTrue(notes.contains(s), s)
+        }
+    }
+
     func testBuildAppBundlesAllThreeSkills() throws {
         let script = try contents(of: Self.repoRoot.appendingPathComponent("build-app.sh"))
         for name in Self.skillNames {

@@ -487,6 +487,7 @@ extension DaemonServer {
         } else if it.state == .review {
             queueNeedsYou(root, it, pane: queueWorkerPane(it), kind: "review")
         }
+        queueScanWeakened(root, id)  // when no agent reviews it
         // The automatic round: the failure goes back to the same worker.
         if it.state == .running, var t = tasks[it.task], let i = t.workerIndex(id: it.workerId),
            let pane = t.workers[i].paneID?.uuidString.lowercased() {

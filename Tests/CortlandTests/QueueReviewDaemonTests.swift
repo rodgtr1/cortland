@@ -195,7 +195,7 @@ while True:
         throw DaemonTestError("timed out waiting until \(what)")
     }
 
-    private func makeRepo(broken: Bool = false) throws -> URL {
+    private func makeRepo(broken: Bool = false, files: [String: String] = [:]) throws -> URL {
         let repo = root.appendingPathComponent("repo")
         try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
         for args in [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"]] {
@@ -203,6 +203,7 @@ while True:
         }
         try "hello\n".write(to: repo.appendingPathComponent("README.txt"), atomically: true, encoding: .utf8)
         if broken { try "".write(to: repo.appendingPathComponent("BROKEN"), atomically: true, encoding: .utf8) }
+        for (name, text) in files { try text.write(to: repo.appendingPathComponent(name), atomically: true, encoding: .utf8) }
         try git(repo, ["add", "-A"])
         try git(repo, ["commit", "-q", "-m", "init"])
         return repo
@@ -802,6 +803,90 @@ while True:
         XCTAssertEqual(it.acceptedBy, "agent")
         XCTAssertEqual(it.acceptedCommit, it.reviewHead)
         XCTAssertEqual(reviews(repo, id).first?["action"] as? String, "accepted")
+    }
+
+    private static let pyTest = ["test_sort.py": "def test_sorts():\n    assert sort([2, 1]) == [1, 2]\n"]
+
+    /// The worker deletes the repository's test, commits and reports.
+    private func deleteTestAndReport(_ repo: URL, _ id: String, _ pane: String) throws {
+        let wt = URL(fileURLWithPath: item(repo, id).worktree)
+        try git(wt, ["rm", "-q", "test_sort.py"])
+        XCTAssertEqual(try git(wt, ["commit", "-q", "-m", "Drop a test"]).code, 0)
+        try command(pane, ["do": "report"])
+    }
+
+    func testAnAgentsAcceptOfADeletedTestIsHeldForYou() throws {
+        setReviewerMode("accept")
+        try startDaemon(queue: "review = \"accept\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo(files: Self.pyTest)
+        let (id, pane) = try startItem(repo)
+        try deleteTestAndReport(repo, id, pane)
+        try waitForVerdict(repo, id)
+        let it = item(repo, id)
+        XCTAssertEqual(it.state, .review, "not accepted")
+        XCTAssertEqual(it.acceptedBy, "")
+        XCTAssertEqual(it.verdict, "needs_you")
+        XCTAssertEqual(it.weakenedScanned, it.reviewHead)
+        XCTAssertTrue(it.weakenedFound.contains("test_sort.py"), it.weakenedFound)
+        XCTAssertTrue(it.verdictText.hasPrefix("It weakens tests, so its verdict (approved) isn't acted on."), it.verdictText)
+        let entry = try XCTUnwrap(reviews(repo, id).first)
+        XCTAssertEqual(entry["action"] as? String, "for_you")
+        XCTAssertEqual(entry["why"] as? String, Queue.weakenedText(it))
+        XCTAssertEqual(entry["not_acted_on"] as? Bool, true)
+        // The reviewer was told, and you see it.
+        let part = try XCTUnwrap(task(repo, it)?.workers.last { $0.role == "reviewer" }?.part)
+        XCTAssertTrue(part.contains(Queue.weakenedText(it) + ". Look at this yourself"), part)
+        XCTAssertEqual(try ctlJSON(["queue", "show", id], in: repo)["weakened_text"] as? String, Queue.weakenedText(it))
+        // Yours to accept.
+        XCTAssertEqual(try ctlJSON(["queue", "accept", id], in: repo)["state"] as? String, "done")
+        XCTAssertEqual(item(repo, id).acceptedBy, "you")
+    }
+
+    func testAScanThatFailedHoldsAnAgentsAccept() throws {
+        setReviewerMode("accept")
+        try startDaemon(queue: "review = \"accept\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        var it = item(repo, id)
+        it.baseCommit = String(repeating: "1", count: 40)
+        guard case .success = Queue.saveItem(Queue.queueDir(repo.path), it) else { return XCTFail() }
+        try command(pane, ["do": "report"])
+        try waitForVerdict(repo, id)
+        it = item(repo, id)
+        XCTAssertEqual(it.state, .review, "not accepted")
+        XCTAssertEqual(it.verdict, "needs_you")
+        XCTAssertTrue(it.weakenedNote.hasPrefix("its base commit 111111111111 can't be read"), it.weakenedNote)
+        XCTAssertTrue(it.verdictText.hasPrefix("It couldn't be checked for weakened tests, so its verdict"), it.verdictText)
+    }
+
+    /// weakened_tests: allow counts as you approved it (Mark ready).
+    func testWeakenedTestsYouAllowedAreAccepted() throws {
+        setReviewerMode("accept")
+        try startDaemon(queue: "review = \"accept\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo(files: Self.pyTest)
+        let spec = root.appendingPathComponent("spec.md")
+        try "---\ntitle: Drop the old test\nweakened_tests: allow\n---\nDrop it.\n".write(to: spec, atomically: true, encoding: .utf8)
+        let id = try XCTUnwrap(try ctlJSON(["queue", "add", "--file", spec.path, "--ready"], in: repo)["id"] as? String)
+        try id.write(to: root.appendingPathComponent("rid"), atomically: true, encoding: .utf8)
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitUntil("its worker runs") { self.workerPane(repo, self.item(repo, id)).map { self.run($0) != nil } == true }
+        try deleteTestAndReport(repo, id, try XCTUnwrap(workerPane(repo, item(repo, id))))
+        try waitForState(repo, id, .done)
+        XCTAssertEqual(item(repo, id).acceptedBy, "agent")
+    }
+
+    func testWithNoReviewerYouStillSeeWeakenedTests() throws {
+        try startDaemon(queue: "review = \"off\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo(files: Self.pyTest)
+        let (id, pane) = try startItem(repo)
+        try deleteTestAndReport(repo, id, pane)
+        try waitUntil("it's scanned") { !self.item(repo, id).weakenedScanned.isEmpty }
+        XCTAssertEqual(item(repo, id).state, .review)
+        XCTAssertTrue(item(repo, id).weakenedFound.contains("test_sort.py"))
     }
 
     func testSendBackModeSendsTheFeedbackToTheWorker() throws {
