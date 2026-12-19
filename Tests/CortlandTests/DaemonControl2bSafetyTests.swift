@@ -70,7 +70,8 @@ def send_ipc(obj):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(sock_path)
     s.sendall((json.dumps(obj) + "\n").encode("utf-8"))
-    s.shutdown(socket.SHUT_WR)
+    if obj.get("action") != "wait_children":  # as cortland-ctl: a half-closed wait reads as hung up
+        s.shutdown(socket.SHUT_WR)
     chunks = []
     while True:
         b = s.recv(65536)
@@ -459,7 +460,7 @@ while not stop_flag.is_set():
             "role": "exiter",
             "text": "Exit 3",
             "brief": false,
-            "command": ["/bin/sh", "-c", "sleep 0.5; exit 3"],
+            "command": ["/bin/sh", "-c", "sleep 2; exit 3"],
         ])
         XCTAssertEqual(sp["ok"] as? Bool, true)
         let wPaneId = try XCTUnwrap(((sp["result"] as? [String: Any])?["pane"] as? [String: Any])?["pane_id"] as? String)

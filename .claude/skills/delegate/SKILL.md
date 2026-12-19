@@ -142,8 +142,12 @@ Don't end your turn after spawning. Block until the worker has something:
 cortland-ctl wait children --timeout 900000
 ```
 
-It returns events as they happen. Each one also arrives in your input as
-`<cortland from="tk3f9.1 impl" task="tk3f9" kind="…">`.
+It returns events as they happen. A question, report, message or exit carries
+its full words in the event's `text`. Each reaches you once: while you wait, in
+the event only; when no wait is open, typed into your input as
+`<cortland from="tk3f9.1 impl" task="tk3f9" kind="…">`, and the next wait
+doesn't repeat it. So act on one that is already in your input instead of
+waiting for it again.
 
 - **`question`**: answer it with `cortland-ctl send tk3f9.1 "<answer>"`, then
   wait again. If it's a real decision the user should make, ask the user.
@@ -155,8 +159,8 @@ It returns events as they happen. Each one also arrives in your input as
 - **`agent_state` "done" with no report**: its turn ended without reporting.
   Read the pane, then `send` it: "Report against done-when with cortland-ctl
   report."
-- **`exit`**: the worker's program ended. Read the last lines in the event and
-  report what happened.
+- **`exit`**: the worker's program ended. Read the last lines in the event's
+  `text` and report what happened.
 - **Timeout (exit 1)**: check `pane read tk3f9.1 --source visible --lines 20`;
   if it's still working, wait again.
 

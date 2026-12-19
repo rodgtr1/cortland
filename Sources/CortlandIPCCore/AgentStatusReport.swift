@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// How an agent's hook reports a status change to Cortland.
@@ -167,5 +168,122 @@ public enum AgentStatusReport {
             "status": status.rawValue,
             protocolVersionKey: protocolVersion
         ]
+    }
+}
+
+/// Whose hook is calling: the pane's own agent, or one that agent started
+/// inside its pane (`agy -p …` run by Claude). Every agent in a pane inherits
+/// its `CORTLAND_PANE_ID`, so only the process tree tells them apart. The
+/// pane's state and telemetry are its outermost agent's; an inner one's
+/// reports are dropped.
+public enum PaneAgent {
+    /// A process on the way up from a hook to its pane.
+    struct Process: Equatable {
+        var parent: pid_t
+        var group: pid_t
+        /// The agent it runs ("claude", "codex", …), or nil.
+        var agent: String?
+        /// The agent is a script: an interpreter (sh, node, …) is the process.
+        var isScript = false
+        /// `CORTLAND_PANE_ID` in its environment. Nil when it has none or the
+        /// system hides it, as it does for its own programs such as /bin/sh.
+        var paneID: String?
+        /// cortlandd or the app, which start every pane: the pane ends here.
+        var isCortland = false
+    }
+
+    /// Agent programs by file name, and the agent each one is.
+    static let programs: [String: String] = [
+        "claude": "claude", "codex": "codex", "pi": "pi", "agy": "agy", "antigravity": "agy",
+        "opencode": "opencode", "gemini": "gemini", "amp": "amp", "droid": "droid",
+        "cursor-agent": "cursor-agent", "copilot": "copilot",
+    ]
+
+    static let interpreters: Set<String> = ["sh", "bash", "dash", "zsh", "env", "node", "bun", "deno"]
+
+    /// Whether the hook running under `hookParent` belongs to an agent that
+    /// another agent in pane `paneID` started. False when unsure: a pane that
+    /// hears too much beats one that goes silent.
+    public static func isInner(
+        hookParent: pid_t = getppid(),
+        paneID: String? = ProcessInfo.processInfo.environment["CORTLAND_PANE_ID"]
+    ) -> Bool {
+        isInner(hookParent: hookParent, paneID: paneID, process: process)
+    }
+
+    static func isInner(hookParent: pid_t, paneID: String?, process: (pid_t) -> Process?) -> Bool {
+        var pid = hookParent
+        var below: Process?
+        for _ in 0..<64 where pid > 1 {
+            guard let current = process(pid), !current.isCortland else { return false }
+            // Past the pane's own processes, as when Cortland itself was
+            // started by an agent.
+            if let paneID, let other = current.paneID, other.lowercased() != paneID.lowercased() { return false }
+            if current.agent != nil {
+                if let below, !isLauncher(current, pid: pid, of: below) { return true }
+                below = current
+            }
+            pid = current.parent
+        }
+        return false
+    }
+
+    /// Whether `outer` only launched `inner`, the same agent's real program (a
+    /// `codex` node script running the codex binary). A launcher shares its
+    /// process group with the program, which needs the terminal; an agent's
+    /// tools run commands in a group of their own.
+    private static func isLauncher(_ outer: Process, pid: pid_t, of inner: Process) -> Bool {
+        outer.agent == inner.agent && outer.group == inner.group && (outer.isScript || inner.parent == pid)
+    }
+
+    /// The agent a command line runs: by the program's own name, or by the
+    /// script an interpreter runs. A shell's `-c` text names none.
+    static func agent(path: String, arguments: [String]) -> (name: String, isScript: Bool)? {
+        func base(_ path: String) -> String { (path as NSString).lastPathComponent }
+        let names = [arguments.first.map(base), base(path)].compactMap { $0 }
+        if let name = names.lazy.compactMap({ programs[$0] }).first { return (name, false) }
+        guard names.contains(where: interpreters.contains) else { return nil }
+        for argument in arguments.dropFirst() {
+            if argument.hasPrefix("-") {
+                if !argument.hasPrefix("--"), argument.contains("c") { return nil }
+                continue
+            }
+            let script = base(argument)
+            return (programs[script] ?? programs[(script as NSString).deletingPathExtension]).map { ($0, true) }
+        }
+        return nil
+    }
+
+    /// `pid` from the kernel, or nil when it's gone or another user's.
+    static func process(_ pid: pid_t) -> Process? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        var found = Process(parent: pid_t(info.pbi_ppid), group: pid_t(info.pbi_pgid))
+        guard let (path, arguments, environment) = commandLine(pid) else { return found }
+        if let agent = agent(path: path, arguments: arguments) {
+            found.agent = agent.name
+            found.isScript = agent.isScript
+        }
+        let paneKey = "CORTLAND_PANE_ID="
+        found.paneID = environment.first { $0.hasPrefix(paneKey) }.map { String($0.dropFirst(paneKey.count)) }
+        found.isCortland = ["cortlandd", "Cortland"].contains((path as NSString).lastPathComponent)
+        return found
+    }
+
+    /// From KERN_PROCARGS2: int32 argc, the executable's path, NUL padding,
+    /// the arguments, then the environment, each ending in a NUL.
+    private static func commandLine(_ pid: pid_t) -> (path: String, arguments: [String], environment: [String])? {
+        var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
+        var buf = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > 4 else { return nil }
+        let argc = max(Int(buf.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }), 0)
+        let body = buf[4..<size]
+        let path = String(decoding: body.prefix { $0 != 0 }, as: UTF8.self)
+        let strings = body.drop { $0 != 0 }.drop { $0 == 0 }
+            .split(separator: 0, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
+        return (path, Array(strings.prefix(argc)), Array(strings.dropFirst(argc)))
     }
 }
