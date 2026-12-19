@@ -990,6 +990,13 @@ final class QueuePanelViewController: NSViewController {
             if let url = next["view_url"]?.stringValue, let u = URL(string: url) {
                 out.append(QueueActionButton("View PR") { [weak self] in self?.openURL(u) })
             }
+            if let branch = ready["branch"]?.stringValue, !branch.isEmpty {
+                out.append(QueueActionButton("Copy branch") { [weak self] in
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(branch, forType: .string)
+                    self?.say("Copied \(branch)", false)
+                })
+            }
             out.append(QueueActionButton("Open diff") { [weak self] in self?.stackDiff(id) })
             out.append(QueueActionButton("Dismiss") { [weak self] in self?.act("queue_stack_dismiss", id) })
             return out
