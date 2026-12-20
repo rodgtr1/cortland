@@ -331,7 +331,7 @@ class PreferencesWindowController: NSWindowController {
         restoreSessionCheckbox.font = NSFont.systemFont(ofSize: 13)
 
         confirmCloseCheckbox = NSButton(
-            checkboxWithTitle: "Confirm before closing tabs and panes (⌘W / ⇧⌘W)",
+            checkboxWithTitle: "Confirm before closing tabs and panes",
             target: self,
             action: #selector(confirmCloseChanged(_:))
         )

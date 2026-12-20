@@ -190,7 +190,7 @@ audible_bell = false
 #   last time, including idle shells. Off by default: sessions kept running
 #   when you quit (agents, servers) come back on their own either way.
 restore_session = false
-# confirm_close: true | false — ask before Cmd+W / Shift+Cmd+W closes a tab or pane,
+# confirm_close: true | false — ask before closing a tab or pane,
 # and before quitting with idle agents or commands running.
 confirm_close = true
 

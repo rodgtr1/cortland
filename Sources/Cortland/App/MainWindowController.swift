@@ -463,8 +463,11 @@ class MainWindowController: NSWindowController {
         automationCoordinator?.syncWindowStateToDaemon()
     }
 
+    /// Confirmation for mouse-driven closes (a pane's or a tab's X). Respects
+    /// `behavior.confirm_close` for terminal/agent sessions, and always prompts
+    /// for unsaved editor buffers.
     func confirmMouseClose(target: String, panes: [PaneModel]) -> Bool {
-        confirmClose(target: target, panes: panes, confirmSessionClose: false)
+        confirmClose(target: target, panes: panes, confirmSessionClose: config.behavior.confirmClose)
     }
 
     private func confirmClose(target: String, panes: [PaneModel], confirmSessionClose: Bool) -> Bool {
