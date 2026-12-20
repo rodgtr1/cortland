@@ -127,8 +127,12 @@ final class AgentStatusFromPaneOutputTests: XCTestCase {
         // Never let the helper fall back to the socket of a Cortland this test
         // happens to run inside: the report must come through the pane.
         body += "unset CORTLAND_PANE_ID CORTLAND_SOCKET_PATH CORTLAND_ACTIVE_APPROVAL_REVIEWER\n"
+        // Held open for reading and writing: opened anew for each step, it could
+        // still have the last step's writer, whose close would read as the
+        // next step's go-ahead.
+        body += "exec 3<> \(sh(fifo.path))\n"
         for command in steps {
-            body += "read _ < \(sh(fifo.path))\n\(command)\n"
+            body += "read _ <&3\n\(command)\n"
         }
         body += "exec cat\n"
         try body.write(to: script, atomically: true, encoding: .utf8)

@@ -77,7 +77,10 @@ def send_ipc(obj):
     s.connect(sock_path)
     s.sendall((json.dumps(obj) + "\n").encode("utf-8"))
     if obj.get("action") != "wait_children":  # as cortland-ctl: a half-closed wait reads as hung up
-        s.shutdown(socket.SHUT_WR)
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:  # cortlandd has already answered and closed (ENOTCONN)
+            pass
     chunks = []
     while True:
         b = s.recv(65536)
@@ -835,7 +838,9 @@ while not stop_flag.is_set():
         XCTAssertEqual(coord2.desk.tasks[taskId]?.workers.first?.status, "reported")
         XCTAssertFalse(coord2.desk.holdsChecks(pane: wUUID))
         XCTAssertEqual(workerPane2.taskTag?.title, "\(taskId).1")
-        XCTAssertEqual(tab2.task?.id, taskId)
+        // Failed once in CI, cause not found: says what was restored.
+        XCTAssertEqual(tab2.task?.id, taskId,
+                       "lead \(leadUUID), restored \(coord2.desk.tasks[taskId].map { "\($0)" } ?? "no task")")
         XCTAssertEqual(tab2.task?.workers.count, 1)
 
         // Messages were delivered exactly once, in order
