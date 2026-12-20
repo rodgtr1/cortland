@@ -251,6 +251,7 @@ final class ChangesPanelViewController: NSViewController {
     private var createFormView: NSView!
     private var branchInput: NSTextField!
     private var createButton: QueueActionButton!
+    private var andRunLabel: NSTextField!
     private var agentChoiceButtons: [WorktreeAgent: NSButton] = [:]
 
     private var messageStack: NSStackView!
@@ -557,7 +558,7 @@ final class ChangesPanelViewController: NSViewController {
     private func setupUI() {
         emptyLabel = NSTextField(wrappingLabelWithString: "The focused pane isn't in a git repository.")
         emptyLabel.font = NSFont.systemFont(ofSize: 12)
-        emptyLabel.textColor = AppTheme.mutedText
+        emptyLabel.textColor = AppTheme.secondaryText
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(emptyLabel)
 
@@ -627,9 +628,9 @@ final class ChangesPanelViewController: NSViewController {
         createButton.isEnabled = false
         createButton.translatesAutoresizingMaskIntoConstraints = false
 
-        let andRunLabel = NSTextField(labelWithString: "and run")
+        andRunLabel = NSTextField(labelWithString: "and run")
         andRunLabel.font = NSFont.systemFont(ofSize: 11)
-        andRunLabel.textColor = AppTheme.mutedText
+        andRunLabel.textColor = AppTheme.secondaryText
 
         let agentRow = NSStackView()
         agentRow.orientation = .horizontal
@@ -670,7 +671,7 @@ final class ChangesPanelViewController: NSViewController {
         activitySpinner.isDisplayedWhenStopped = false
         activityLabel = NSTextField(labelWithString: "")
         activityLabel.font = NSFont.systemFont(ofSize: 11)
-        activityLabel.textColor = AppTheme.mutedText
+        activityLabel.textColor = AppTheme.secondaryText
         activityLabel.lineBreakMode = .byTruncatingTail
         activityRow = NSStackView(views: [activitySpinner, activityLabel])
         activityRow.orientation = .horizontal
@@ -680,7 +681,7 @@ final class ChangesPanelViewController: NSViewController {
         messageLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         detailLabel = NSTextField(wrappingLabelWithString: "")
         detailLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
-        detailLabel.textColor = AppTheme.mutedText
+        detailLabel.textColor = AppTheme.secondaryText
         detailLabel.maximumNumberOfLines = 10
         detailLabel.isSelectable = false
         for label in [messageLabel!, detailLabel!] {
@@ -701,7 +702,7 @@ final class ChangesPanelViewController: NSViewController {
         // (2) WORKTREES header + list
         worktreesHeaderLabel = NSTextField(labelWithString: "WORKTREES")
         worktreesHeaderLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        worktreesHeaderLabel.textColor = AppTheme.mutedText
+        worktreesHeaderLabel.textColor = AppTheme.secondaryText
         let wtHeaderContainer = NSView()
         wtHeaderContainer.translatesAutoresizingMaskIntoConstraints = false
         worktreesHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -892,7 +893,7 @@ final class ChangesPanelViewController: NSViewController {
 
         cleanLabel = NSTextField(labelWithString: "Nothing to commit")
         cleanLabel.font = NSFont.systemFont(ofSize: 12)
-        cleanLabel.textColor = AppTheme.mutedText
+        cleanLabel.textColor = AppTheme.secondaryText
         let cleanContainer = NSView()
         cleanContainer.translatesAutoresizingMaskIntoConstraints = false
         cleanLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -919,7 +920,7 @@ final class ChangesPanelViewController: NSViewController {
         }
         checksHeaderStatusLabel = NSTextField(labelWithString: "")
         checksHeaderStatusLabel.font = NSFont.systemFont(ofSize: 11)
-        checksHeaderStatusLabel.textColor = AppTheme.mutedText
+        checksHeaderStatusLabel.textColor = AppTheme.secondaryText
         checksHeader.trailingStack.addArrangedSubview(checksHeaderStatusLabel)
         checksSectionContainer.addArrangedSubview(checksHeader)
 
@@ -969,7 +970,7 @@ final class ChangesPanelViewController: NSViewController {
         // Handoff note
         handoffNoteLabel = NSTextField(wrappingLabelWithString: "")
         handoffNoteLabel.font = NSFont.systemFont(ofSize: 11)
-        handoffNoteLabel.textColor = AppTheme.mutedText
+        handoffNoteLabel.textColor = AppTheme.secondaryText
         handoffNoteLabel.isHidden = true
         let handoffContainer = NSStackView(views: [handoffNoteLabel])
         handoffContainer.orientation = .vertical
@@ -1102,7 +1103,7 @@ final class ChangesPanelViewController: NSViewController {
 
         stagedCountLabel = NSTextField(labelWithString: "0 staged")
         stagedCountLabel.font = NSFont.systemFont(ofSize: 11)
-        stagedCountLabel.textColor = AppTheme.mutedText
+        stagedCountLabel.textColor = AppTheme.secondaryText
         stagedCountLabel.translatesAutoresizingMaskIntoConstraints = false
         commitContainer.addSubview(stagedCountLabel)
 
@@ -1243,8 +1244,12 @@ final class ChangesPanelViewController: NSViewController {
 
     private func applyThemeColors() {
         view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
-        emptyLabel?.textColor = AppTheme.mutedText
-        worktreesHeaderLabel?.textColor = AppTheme.mutedText
+        emptyLabel?.textColor = AppTheme.secondaryText
+        andRunLabel?.textColor = AppTheme.secondaryText
+        activityLabel?.textColor = AppTheme.secondaryText
+        detailLabel?.textColor = AppTheme.secondaryText
+        handoffNoteLabel?.textColor = AppTheme.secondaryText
+        worktreesHeaderLabel?.textColor = AppTheme.secondaryText
         worktreesScrollView?.backgroundColor = AppTheme.sidebarBackground
         worktreesTableView?.backgroundColor = AppTheme.sidebarBackground
         branchBar?.layer?.backgroundColor = AppTheme.headerBackground.cgColor
@@ -1260,12 +1265,12 @@ final class ChangesPanelViewController: NSViewController {
         committedHeader?.applyTheme()
         checksHeader?.applyTheme()
         prHeader?.applyTheme()
-        cleanLabel?.textColor = AppTheme.mutedText
+        cleanLabel?.textColor = AppTheme.secondaryText
         commitContainer?.layer?.backgroundColor = AppTheme.headerBackground.cgColor
         commitMessageTextView?.backgroundColor = AppTheme.windowBackground
         commitMessageTextView?.textColor = AppTheme.primaryText
         commitMessageTextView?.insertionPointColor = AppTheme.cursor
-        stagedCountLabel?.textColor = AppTheme.mutedText
+        stagedCountLabel?.textColor = AppTheme.secondaryText
         worktreesTableView?.reloadData()
         uncommittedTableView?.reloadData()
         committedTableView?.reloadData()
@@ -1586,7 +1591,7 @@ final class ChangesPanelViewController: NSViewController {
     private func updateAgentChoiceStyles() {
         for (agent, btn) in agentChoiceButtons {
             let selected = agent == selectedAgent
-            let color = selected ? AppTheme.accent : AppTheme.mutedText
+            let color = selected ? AppTheme.accent : AppTheme.secondaryText
             var attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 11, weight: selected ? .medium : .regular),
                 .foregroundColor: color
@@ -1637,24 +1642,24 @@ final class ChangesPanelViewController: NSViewController {
 
         if let headline = VerifySummary.headline(s) {
             checksHeaderStatusLabel.stringValue = headline.text
-            checksHeaderStatusLabel.textColor = headline.tone == .neutral ? AppTheme.mutedText : headline.tone.ink
+            checksHeaderStatusLabel.textColor = headline.tone == .neutral ? AppTheme.secondaryText : headline.tone.ink
         } else {
             switch s.status {
             case .idle:
                 checksHeaderStatusLabel.stringValue = "not run yet"
-                checksHeaderStatusLabel.textColor = AppTheme.mutedText
+                checksHeaderStatusLabel.textColor = AppTheme.secondaryText
             case .checking:
                 checksHeaderStatusLabel.stringValue = "checking\u{2026}"
-                checksHeaderStatusLabel.textColor = AppTheme.mutedText
+                checksHeaderStatusLabel.textColor = AppTheme.secondaryText
             case .untrusted:
                 checksHeaderStatusLabel.stringValue = "needs your OK"
                 checksHeaderStatusLabel.textColor = AppTheme.warning
             case .declined:
                 checksHeaderStatusLabel.stringValue = "off"
-                checksHeaderStatusLabel.textColor = AppTheme.mutedText
+                checksHeaderStatusLabel.textColor = AppTheme.secondaryText
             case .running:
                 checksHeaderStatusLabel.stringValue = "running\u{2026}"
-                checksHeaderStatusLabel.textColor = AppTheme.mutedText
+                checksHeaderStatusLabel.textColor = AppTheme.secondaryText
             default:
                 checksHeaderStatusLabel.stringValue = "can't run"
                 checksHeaderStatusLabel.textColor = AppTheme.error
@@ -1690,7 +1695,7 @@ final class ChangesPanelViewController: NSViewController {
             if !statusText.isEmpty {
                 let lbl = NSTextField(wrappingLabelWithString: statusText)
                 lbl.font = NSFont.systemFont(ofSize: 11)
-                lbl.textColor = s.status == .error ? AppTheme.error : AppTheme.mutedText
+                lbl.textColor = s.status == .error ? AppTheme.error : AppTheme.secondaryText
                 checksBodyStack.addArrangedSubview(lbl)
                 lbl.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -20).isActive = true
             }
@@ -1699,7 +1704,7 @@ final class ChangesPanelViewController: NSViewController {
         if !s.note.isEmpty {
             let note = NSTextField(wrappingLabelWithString: s.note)
             note.font = NSFont.systemFont(ofSize: 11)
-            note.textColor = AppTheme.mutedText
+            note.textColor = AppTheme.secondaryText
             checksBodyStack.addArrangedSubview(note)
             note.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -20).isActive = true
         }
@@ -1708,7 +1713,7 @@ final class ChangesPanelViewController: NSViewController {
         if s.status == .idle && !s.runs.isEmpty {
             let runsLabel = NSTextField(wrappingLabelWithString: s.runs.joined(separator: " \u{00B7} "))
             runsLabel.font = NSFont.systemFont(ofSize: 11)
-            runsLabel.textColor = AppTheme.mutedText
+            runsLabel.textColor = AppTheme.secondaryText
             checksBodyStack.addArrangedSubview(runsLabel)
             runsLabel.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -20).isActive = true
         }
@@ -1744,7 +1749,7 @@ final class ChangesPanelViewController: NSViewController {
             let link = NSButton(title: sourceText, target: self, action: #selector(openChecksSourceClicked))
             link.isBordered = false
             link.font = NSFont.systemFont(ofSize: 11)
-            link.contentTintColor = AppTheme.mutedText
+            link.contentTintColor = AppTheme.secondaryText
             link.toolTip = "Open \(s.definedIn)"
             rowViews.append(link)
         }
@@ -1793,7 +1798,7 @@ final class ChangesPanelViewController: NSViewController {
             prHeaderStatusLabel.textColor = AppTheme.error
         } else if !model.hint.isEmpty {
             prHeaderStatusLabel.stringValue = "needs gh"
-            prHeaderStatusLabel.textColor = AppTheme.mutedText
+            prHeaderStatusLabel.textColor = AppTheme.secondaryText
         } else if st == .pullRequest, let pr = model.pr {
             switch pr.displayState {
             case "merged":
@@ -1814,7 +1819,7 @@ final class ChangesPanelViewController: NSViewController {
                     prHeaderStatusLabel.textColor = AppTheme.success
                 } else {
                     prHeaderStatusLabel.stringValue = pr.displayState == "draft" ? "Draft" : "Open"
-                    prHeaderStatusLabel.textColor = AppTheme.mutedText
+                    prHeaderStatusLabel.textColor = AppTheme.secondaryText
                 }
             }
         } else {
@@ -1829,7 +1834,7 @@ final class ChangesPanelViewController: NSViewController {
         if !model.hint.isEmpty {
             let lbl = NSTextField(wrappingLabelWithString: model.hint)
             lbl.font = NSFont.systemFont(ofSize: 12)
-            lbl.textColor = AppTheme.mutedText
+            lbl.textColor = AppTheme.secondaryText
             prBodyStack.addArrangedSubview(lbl)
             lbl.widthAnchor.constraint(equalTo: prBodyStack.widthAnchor, constant: -24).isActive = true
         }
@@ -1845,7 +1850,7 @@ final class ChangesPanelViewController: NSViewController {
         if st == .none {
             let lbl = NSTextField(wrappingLabelWithString: "No pull request for this branch yet.")
             lbl.font = NSFont.systemFont(ofSize: 11)
-            lbl.textColor = AppTheme.mutedText
+            lbl.textColor = AppTheme.secondaryText
             prBodyStack.addArrangedSubview(lbl)
         }
         if st == .pullRequest, let pr = model.pr {
@@ -1864,14 +1869,14 @@ final class ChangesPanelViewController: NSViewController {
             stateWord.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
             stateWord.textColor = pr.displayState == "merged" ? Theme.shared.palette.mauve
                 : pr.displayState == "closed" ? AppTheme.error
-                : pr.displayState == "draft" ? AppTheme.mutedText : AppTheme.success
+                : pr.displayState == "draft" ? AppTheme.secondaryText : AppTheme.success
             statusItems.append(stateWord)
 
             if pr.isOpen {
                 if pr.checks.isEmpty {
                     let none = NSTextField(labelWithString: "No checks")
                     none.font = NSFont.systemFont(ofSize: 11)
-                    none.textColor = AppTheme.mutedText
+                    none.textColor = AppTheme.secondaryText
                     statusItems.append(none)
                 } else {
                     if model.passed > 0 {
@@ -1890,7 +1895,7 @@ final class ChangesPanelViewController: NSViewController {
                     switch pr.reviewDecision {
                     case "APPROVED": (text, color) = ("Approved", AppTheme.success)
                     case "CHANGES_REQUESTED": (text, color) = ("Changes requested", AppTheme.error)
-                    default: (text, color) = ("Review required", AppTheme.mutedText)
+                    default: (text, color) = ("Review required", AppTheme.secondaryText)
                     }
                     let rev = NSTextField(labelWithString: text)
                     rev.font = NSFont.systemFont(ofSize: 11)
@@ -2553,14 +2558,15 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
 
         let stateLbl = NSTextField(labelWithString: stateText(rowData))
         stateLbl.font = NSFont.systemFont(ofSize: 11)
-        stateLbl.textColor = stateColor(rowData.agentState)
+        stateLbl.textColor = (rowData.agentState == .ready || rowData.agentState == .working || rowData.agentState == .done)
+            ? stateColor(rowData.agentState) : AppTheme.secondaryText
         stateLbl.setContentHuggingPriority(.required, for: .horizontal)
         stateLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
         stateLbl.translatesAutoresizingMaskIntoConstraints = false
 
         let detail = NSTextField(labelWithString: detailText(rowData))
         detail.font = NSFont.systemFont(ofSize: 10)
-        detail.textColor = rowData.item.conflicted > 0 ? AppTheme.error : AppTheme.mutedText
+        detail.textColor = rowData.item.conflicted > 0 ? AppTheme.error : AppTheme.secondaryText
         detail.lineBreakMode = .byTruncatingTail
         detail.translatesAutoresizingMaskIntoConstraints = false
 
@@ -2649,7 +2655,7 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
         if !directory.isEmpty {
             attr.append(NSAttributedString(string: "  \(directory)", attributes: [
                 .font: NSFont.systemFont(ofSize: 10),
-                .foregroundColor: AppTheme.mutedText,
+                .foregroundColor: AppTheme.secondaryText,
                 .paragraphStyle: para
             ]))
         }

@@ -393,7 +393,7 @@ final class QueuePanelTests: XCTestCase {
         let shown = texts(vc.view)
         XCTAssertTrue(shown.contains(QueuePanelViewController.sandboxNotice), "\(shown)")
         XCTAssertEqual(QueuePanelViewController.sandboxNotice,
-                       "Sandbox gap: Until the Mac has a sandbox, queue workers run unsandboxed in their own worktree.")
+                       "Queue workers on the Mac run without a sandbox, each in its own worktree.")
         for s in ["Start runner", "Plan work with an agent", "Proposed plan", "Needs you", "Needs review",
                   "Tracks", "Parser", "Open tab", "Loose items", "Past runs (1)"].map({ $0 }) {
             XCTAssertTrue(shown.contains { $0.caseInsensitiveCompare(s) == .orderedSame || $0.hasSuffix(s) }, "\(s) in \(shown)")
@@ -561,7 +561,7 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(vc.drawerItem?["spec"]?.stringValue, "Do the thing.")
         let shown = texts(vc.view)
         for s in ["\u{2190} Back", "Do the thing.", "Checks failed: tests", "claude: Changes requested", "Missing a test.",
-                  "Which?", "lead (answer): The first.", "Status: Review"].map({ $0 }) {
+                  "Which?", "lead (answer): The first.", "Status", "Review"].map({ $0 }) {
             XCTAssertTrue(shown.contains { $0 == s || $0.hasPrefix(s) }, "\(s) in \(shown)")
         }
         let actions = vc.drawerActions(vc.drawerItem ?? [:]).map(\.title)
@@ -735,6 +735,80 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(d.asked.count, askedBefore, "clock tick must not poll cortlandd")
         let secondStatus = m.view["loose"]?.arrayValue?.first?.objectValue?["status"]?.stringValue
         XCTAssertEqual(secondStatus, "Revising (round 2) · 6m")
+    }
+
+    func testNamedTextAndButtonSizesFollowWidth() {
+        XCTAssertEqual(QueueTextStyle.title.size(wide: false), 13)
+        XCTAssertEqual(QueueTextStyle.title.size(wide: true), 14)
+        XCTAssertEqual(QueueTextStyle.body.size(wide: false), 12)
+        XCTAssertEqual(QueueTextStyle.body.size(wide: true), 13)
+        XCTAssertEqual(QueueTextStyle.secondary.size(wide: false), 11)
+        XCTAssertEqual(QueueTextStyle.secondary.size(wide: true), 12)
+        XCTAssertEqual(QueueTextStyle.heading.size(wide: false), 11)
+        XCTAssertEqual(QueueTextStyle.heading.size(wide: true), 12)
+        XCTAssertEqual(QueueTextStyle.heading.defaultWeight, .semibold)
+
+        // QueueActionButton keeps its regular/13pt size across disable, re-enable and retitle.
+        let wideBtn = QueueActionButton("Accept", primary: true, fontSize: 13, controlSize: .regular) {}
+        XCTAssertEqual(wideBtn.controlSize, .regular)
+        XCTAssertEqual(wideBtn.font?.pointSize, 13)
+        wideBtn.isEnabled = false
+        XCTAssertEqual(wideBtn.controlSize, .regular)
+        XCTAssertEqual(wideBtn.font?.pointSize, 13)
+        wideBtn.title = "Accepted"
+        XCTAssertEqual(wideBtn.controlSize, .regular)
+        XCTAssertEqual(wideBtn.font?.pointSize, 13)
+        wideBtn.isEnabled = true
+        XCTAssertEqual(wideBtn.controlSize, .regular)
+        XCTAssertEqual(wideBtn.font?.pointSize, 13)
+
+        // A narrow full tab uses sidebar sizes; a wide full tab uses full-tab sizes.
+        let d = FakeDaemon()
+        d.replies["queue_list"] = listReply(items: [["id": "q1", "state": "draft", "title": "Draft item"]])
+        d.replies["queue_status"] = ["ok": true, "result": ["running": false, "sandboxed": false]]
+        let m = model(d)
+        let vc = QueuePanelViewController(model: m, inTab: true)
+        vc.view.frame = NSRect(x: 0, y: 0, width: 320, height: 600)
+        m.follow(directory: "/r/repo", paneId: "")
+        m.refresh()
+        XCTAssertEqual(button(vc.view, "Start runner")?.controlSize, .small)
+        XCTAssertEqual(button(vc.view, "Start runner")?.font?.pointSize, 12)
+
+        vc.view.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        vc.rebuild()
+        XCTAssertEqual(button(vc.view, "Start runner")?.controlSize, .regular)
+        XCTAssertEqual(button(vc.view, "Start runner")?.font?.pointSize, 13)
+    }
+
+    func testDrawerFormatsFinishedDateAndFallsBackWhenUnparseable() {
+        let tz = TimeZone(secondsFromGMT: 0)!
+        let locale = Locale(identifier: "en_US_POSIX")
+        let formatted = QueuePanelViewController.formatFinishedDate("2026-12-19T13:15:45Z", timeZone: tz, locale: locale)
+        XCTAssertNotEqual(formatted, "2026-12-19T13:15:45Z")
+        XCTAssertTrue(formatted.contains("2026"), formatted)
+        XCTAssertTrue(formatted.contains("19"), formatted)
+
+        // Fractional seconds also parse.
+        let frac = QueuePanelViewController.formatFinishedDate("2026-12-19T13:15:45.500Z", timeZone: tz, locale: locale)
+        XCTAssertEqual(frac, formatted)
+
+        // Unparseable strings fall back verbatim; empty stays empty.
+        XCTAssertEqual(QueuePanelViewController.formatFinishedDate("not-a-date", timeZone: tz, locale: locale), "not-a-date")
+        XCTAssertEqual(QueuePanelViewController.formatFinishedDate("", timeZone: tz, locale: locale), "")
+
+        // Drawer displays the formatted date in its metadata grid.
+        let d = FakeDaemon()
+        let rawFinished = "2026-12-19T13:15:45Z"
+        let (vc, _) = panel(d, items: [["id": "q1", "state": "done", "title": "Finished item", "finished": rawFinished]])
+        d.replies["queue_show"] = ["ok": true, "result": ["item": [
+            "id": "q1", "state": "done", "title": "Finished item", "finished": rawFinished,
+        ] as [String: Any]]]
+        vc.openDrawer("q1", readOnly: true)
+        let shown = texts(vc.view)
+        let expectedLocal = QueuePanelViewController.formatFinishedDate(rawFinished)
+        XCTAssertTrue(shown.contains("Finished"), "\(shown)")
+        XCTAssertTrue(shown.contains(expectedLocal), "expected \(expectedLocal) in \(shown)")
+        XCTAssertFalse(shown.contains(rawFinished), "raw ISO string should be formatted in \(shown)")
     }
 
     private func pump() {

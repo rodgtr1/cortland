@@ -24,7 +24,7 @@ protocol QueuePanelDelegate: AnyObject {
 final class QueuePanelViewController: NSViewController {
     typealias Object = [String: JSONValue]
 
-    static let sandboxNotice = "Sandbox gap: Until the Mac has a sandbox, queue workers run unsandboxed in their own worktree."
+    static let sandboxNotice = "Queue workers on the Mac run without a sandbox, each in its own worktree."
 
     struct ProposalState {
         var mode: String
@@ -251,10 +251,27 @@ final class QueuePanelViewController: NSViewController {
                 drawerWidthConstraint?.isActive = false
                 drawerLeadingConstraint?.isActive = true
             }
-            rebuildDrawer()
+            rebuildDrawer(wide: wide)
         } else {
             drawerOverlay.isHidden = true
         }
+    }
+
+    private func queueButton(
+        _ title: String,
+        primary: Bool = false,
+        danger: Bool = false,
+        wide: Bool,
+        onClick: @escaping () -> Void
+    ) -> QueueActionButton {
+        QueueActionButton(
+            title,
+            primary: primary,
+            danger: danger,
+            fontSize: QueueTextStyle.body.size(wide: wide),
+            controlSize: wide ? .regular : .small,
+            onClick: onClick
+        )
     }
 
     private func makeFullWidth(_ view: NSView) -> NSView {
@@ -264,12 +281,12 @@ final class QueuePanelViewController: NSViewController {
 
     private func panelViews(wide: Bool) -> [NSView] {
         var out: [NSView] = []
-        if !notice.isEmpty { out.append(QueueUI.label(notice, color: AppTheme.secondaryText)) }
+        if !notice.isEmpty { out.append(QueueUI.label(notice, style: .body, wide: wide, color: AppTheme.secondaryText)) }
         if !model.error.isEmpty {
-            out.append(QueueUI.label(model.error, color: AppTheme.secondaryText))
+            out.append(QueueUI.label(model.error, style: .body, wide: wide, color: AppTheme.secondaryText))
             return out
         }
-        if !model.loaded { return out + [QueueUI.label("Loading the queue\u{2026}", color: AppTheme.secondaryText)] }
+        if !model.loaded { return out + [QueueUI.label("Loading the queue\u{2026}", style: .body, wide: wide, color: AppTheme.secondaryText)] }
 
         if wide {
             out.append(makeFullWidth(wideHeaderBar()))
@@ -277,13 +294,13 @@ final class QueuePanelViewController: NSViewController {
 
         // The Mac has no sandbox yet: said wherever the queue is.
         if model.unsandboxed {
-            let gap = QueueUI.label(Self.sandboxNotice, size: 11, color: AppTheme.warning)
+            let gap = QueueUI.label(Self.sandboxNotice, style: .secondary, wide: wide, color: AppTheme.warning)
             gap.identifier = NSUserInterfaceItemIdentifier("queueSandboxNotice")
             out.append(makeFullWidth(QueueUI.callout(gap, tone: AppTheme.warning)))
         }
-        for e in model.errors { out.append(QueueUI.label(e, size: 11, color: AppTheme.error)) }
+        for e in model.errors { out.append(QueueUI.label(e, style: .secondary, wide: wide, color: AppTheme.error)) }
         if model.isEmpty {
-            out.append(emptyState())
+            out.append(emptyState(wide: wide))
             return out
         }
         if !wide {
@@ -292,12 +309,13 @@ final class QueuePanelViewController: NSViewController {
         }
         if !model.proposals.isEmpty {
             out.append(QueueUI.heading(model.proposals.count == 1 ? "Proposed plan" : "Proposed plans",
+                                       wide: wide,
                                        tip: "Plans an agent proposed: nothing is added until you click Add."))
             for p in model.proposals { out.append(makeFullWidth(proposalCard(p, wide: wide))) }
         }
         let needs = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !needs.isEmpty {
-            out.append(QueueUI.heading("Needs you"))
+            out.append(QueueUI.heading("Needs you", wide: wide))
             if wide {
                 let cards = needs.map { needsCard($0, wide: true) }
                 let grid = QueueFlowView(views: cards, hSpacing: 12, vSpacing: 12, fixedItemWidth: 340)
@@ -308,7 +326,7 @@ final class QueuePanelViewController: NSViewController {
         }
         let tracks = (model.view["tracks"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !tracks.isEmpty {
-            out.append(QueueUI.heading("Tracks", tip: "A track is a stack drawn as a line: a station per phase, in the order they run."))
+            out.append(QueueUI.heading("Tracks", wide: wide, tip: "A track is a stack drawn as a line: a station per phase, in the order they run."))
             for (idx, t) in tracks.enumerated() {
                 if wide && idx > 0 { out.append(QueueDivider()) }
                 out.append(makeFullWidth(wide ? wideTrackView(t) : trackView(t)))
@@ -316,25 +334,31 @@ final class QueuePanelViewController: NSViewController {
         }
         let loose = (model.view["loose"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !loose.isEmpty {
-            out.append(QueueUI.heading("Loose items", tip: "Items in no stack."))
+            out.append(QueueUI.heading("Loose items", wide: wide, tip: "Items in no stack."))
             for s in loose {
-                out.append(stationRow(s, depth: 0))
+                out.append(stationRow(s, depth: 0, wide: wide))
                 for f in (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) {
-                    out.append(stationRow(f, depth: f["depth"]?.intValue ?? 1))
+                    out.append(stationRow(f, depth: f["depth"]?.intValue ?? 1, wide: wide))
                 }
             }
         }
         if wide && (!tracks.isEmpty || !loose.isEmpty) {
-            out.append(makeFullWidth(trackLegend()))
+            out.append(makeFullWidth(trackLegend(wide: wide)))
         }
         let past = (model.view["past"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !past.isEmpty {
-            let toggle = QueueActionButton("\(pastOpen ? "▾" : "▸") Past runs (\(past.count))") { [weak self] in
+            let toggleTitle = "\(pastOpen ? "▾" : "▸") Past runs (\(past.count))"
+            let toggle = QueueActionButton(toggleTitle) { [weak self] in
                 self?.togglePast()
             }
             toggle.isBordered = false
+            toggle.alignment = .left
+            toggle.attributedTitle = NSAttributedString(string: toggleTitle, attributes: [
+                .font: QueueTextStyle.title.font(wide: wide, weight: .semibold),
+                .foregroundColor: AppTheme.primaryText,
+            ])
             out.append(toggle)
-            if pastOpen { for run in past { out.append(pastRow(run)) } }
+            if pastOpen { for run in past { out.append(pastRow(run, wide: wide)) } }
         }
         return out
     }
@@ -343,7 +367,7 @@ final class QueuePanelViewController: NSViewController {
         let title = QueueUI.label("Queue", size: 20, weight: .semibold, color: AppTheme.primaryText, wraps: false)
         var subText = model.repoName
         if !model.defaultBranch.isEmpty { subText += subText.isEmpty ? model.defaultBranch : " · \(model.defaultBranch)" }
-        let sub = QueueUI.label(subText, size: 13, color: AppTheme.secondaryText, wraps: false)
+        let sub = QueueUI.label(subText, style: .body, wide: true, color: AppTheme.secondaryText, wraps: false)
         let left = QueueUI.hstack([title, sub], spacing: 10)
         left.alignment = .firstBaseline
 
@@ -355,13 +379,13 @@ final class QueuePanelViewController: NSViewController {
         if !on && startable > 0 { runInfo = "Runner paused · \(startable) ready" }
 
         var rightItems: [NSView] = [
-            QueueActionButton(on ? "Pause runner" : "Start runner", primary: !on) { [weak self] in self?.toggleRunner() },
-            QueueUI.label(runInfo, size: 12, color: AppTheme.secondaryText, wraps: false),
-            QueueActionButton("Plan work with an agent") { [weak self] in self?.planWithAgent() },
-            QueueActionButton("+ Add", primary: on) { [weak self] in self?.addItem() },
+            queueButton(on ? "Pause runner" : "Start runner", primary: !on, wide: true) { [weak self] in self?.toggleRunner() },
+            QueueUI.label(runInfo, style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: false),
+            queueButton("Plan work with an agent", wide: true) { [weak self] in self?.planWithAgent() },
+            queueButton("+ Add", primary: on, wide: true) { [weak self] in self?.addItem() },
         ]
         if model.status["has_checks"]?.boolValue == false {
-            rightItems.insert(QueueUI.label("No checks set up", size: 11, color: AppTheme.mutedText, wraps: false), at: 0)
+            rightItems.insert(QueueUI.label("No checks set up", style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: false), at: 0)
         }
         let right = QueueUI.hstack(rightItems, spacing: 8)
 
@@ -386,13 +410,13 @@ final class QueuePanelViewController: NSViewController {
         return row
     }
 
-    private func emptyState() -> NSView {
+    private func emptyState(wide: Bool) -> NSView {
         QueueUI.vstack([
-            QueueUI.label("Nothing queued yet.", weight: .semibold),
-            QueueActionButton("Plan work with an agent", primary: true) { [weak self] in self?.planWithAgent() },
-            QueueActionButton("+ Add item") { [weak self] in self?.addItem() },
+            QueueUI.label("Nothing queued yet.", style: .title, wide: wide, weight: .semibold),
+            queueButton("Plan work with an agent", primary: true, wide: wide) { [weak self] in self?.planWithAgent() },
+            queueButton("+ Add item", wide: wide) { [weak self] in self?.addItem() },
             QueueUI.label("Or ask an agent in any pane to \u{201C}add it to my queue\u{201D}, or drop a .md into "
-                + ".cortland/queue.", size: 11, color: AppTheme.secondaryText),
+                + ".cortland/queue.", style: .secondary, wide: wide, color: AppTheme.secondaryText),
         ], spacing: 6)
     }
 
@@ -408,23 +432,23 @@ final class QueuePanelViewController: NSViewController {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let topBtns = QueueUI.hstack([
-            QueueActionButton(on ? "Pause runner" : "Start runner", primary: !on) { [weak self] in self?.toggleRunner() },
+            queueButton(on ? "Pause runner" : "Start runner", primary: !on, wide: false) { [weak self] in self?.toggleRunner() },
             spacer,
-            QueueActionButton("+ Add") { [weak self] in self?.addItem() },
+            queueButton("+ Add", wide: false) { [weak self] in self?.addItem() },
         ], spacing: 6)
 
-        let planBtn = QueueActionButton("Plan work with an agent") { [weak self] in self?.planWithAgent() }
+        let planBtn = queueButton("Plan work with an agent", wide: false) { [weak self] in self?.planWithAgent() }
 
         let statusDot = QueueDotView(dot: "filled", role: on ? "running" : "draft", size: 7)
         let statusRow = QueueUI.hstack([
             statusDot,
-            QueueUI.label(line, size: 11, color: AppTheme.secondaryText, wraps: false),
+            QueueUI.label(line, style: .secondary, wide: false, color: AppTheme.secondaryText, wraps: false),
         ], spacing: 6)
 
         var views: [NSView] = [topBtns, planBtn, statusRow]
-        if !why.isEmpty { views.append(QueueUI.label(why, size: 11, color: AppTheme.secondaryText)) }
+        if !why.isEmpty { views.append(QueueUI.label(why, style: .secondary, wide: false, color: AppTheme.secondaryText)) }
         if model.status["has_checks"]?.boolValue == false {
-            views.append(QueueUI.label("No checks set up", size: 11, color: AppTheme.mutedText))
+            views.append(QueueUI.label("No checks set up", style: .secondary, wide: false, color: AppTheme.secondaryText))
         }
         let stack = QueueUI.vstack(views, spacing: 8)
         topBtns.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -542,11 +566,11 @@ final class QueuePanelViewController: NSViewController {
         let phaseCountText = phases.count == 1 ? "1 item" : "\(phases.count) phases"
         let fromText = paneOpen ? "from \(p["pane_label"]?.stringValue ?? "an agent")" : "its agent's pane is closed"
         let eyebrow = NSMutableAttributedString(string: "Proposed plan", attributes: [
-            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .font: QueueTextStyle.secondary.font(wide: wide, weight: .medium),
             .foregroundColor: AppTheme.accent,
         ])
         eyebrow.append(NSAttributedString(string: " · \(phaseCountText) · \(fromText)", attributes: [
-            .font: NSFont.systemFont(ofSize: 12, weight: .regular),
+            .font: QueueTextStyle.secondary.font(wide: wide, weight: .regular),
             .foregroundColor: AppTheme.secondaryText,
         ]))
         let eyebrowLabel = NSTextField(labelWithAttributedString: eyebrow)
@@ -557,9 +581,9 @@ final class QueuePanelViewController: NSViewController {
         // Title + subtitle + intro.
         views.append(QueueUI.label(p["title"]?.stringValue ?? id, size: wide ? 18 : 15, weight: .semibold))
         views.append(QueueUI.label("Nothing is queued until you click Add. Choose who works and who reviews each phase, and how hands-off it runs.",
-                                   size: 12, color: AppTheme.secondaryText))
+                                   style: .body, wide: wide, color: AppTheme.secondaryText))
         if let intro = p["intro"]?.stringValue, !intro.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            views.append(QueueUI.label(intro.trimmingCharacters(in: .whitespacesAndNewlines), size: 12.5, color: AppTheme.primaryText))
+            views.append(QueueUI.label(intro.trimmingCharacters(in: .whitespacesAndNewlines), style: .body, wide: wide, color: AppTheme.primaryText))
         }
 
         // Track diagram preview of phases.
@@ -576,7 +600,8 @@ final class QueuePanelViewController: NSViewController {
                     status: status,
                     showConnector: idx < phases.count - 1,
                     connectorDone: false,
-                    fixes: []
+                    fixes: [],
+                    wide: wide
                 )
                 return stView
             }
@@ -585,11 +610,11 @@ final class QueuePanelViewController: NSViewController {
         }
 
         // How hands-off chips + live detail.
-        views.append(QueueUI.label("How hands-off", size: 12, weight: .semibold, color: AppTheme.secondaryText, wraps: false))
+        views.append(QueueUI.label("How hands-off", style: .heading, wide: wide, color: AppTheme.secondaryText, wraps: false))
         let modeChips = modes.map { m -> NSView in
             let key = m["key"]?.stringValue ?? ""
             let label = m["label"]?.stringValue ?? key
-            return QueuePillButton(label, selected: state.mode == key, tip: m["detail"]?.stringValue) { [weak self] in
+            return QueuePillButton(label, selected: state.mode == key, wide: wide, tip: m["detail"]?.stringValue) { [weak self] in
                 guard let self else { return }
                 var s = self.ensureProposalState(p)
                 s.mode = key
@@ -600,7 +625,7 @@ final class QueuePanelViewController: NSViewController {
         }
         views.append(makeFullWidth(QueueFlowView(views: modeChips, hSpacing: 6, vSpacing: 6)))
         if let detail = modes.first(where: { $0["key"]?.stringValue == state.mode })?["detail"]?.stringValue, !detail.isEmpty {
-            views.append(QueueUI.label(detail, size: 12, color: AppTheme.secondaryText))
+            views.append(QueueUI.label(detail, style: .secondary, wide: wide, color: AppTheme.secondaryText))
         }
 
         // Review + Sandbox pickers.
@@ -611,7 +636,7 @@ final class QueuePanelViewController: NSViewController {
             ("off", "off", "No agent review"),
         ]
         let reviewChips = reviewOpts.map { val, text, tip -> NSView in
-            QueuePillButton(text, selected: state.review == val, tip: tip) { [weak self] in
+            QueuePillButton(text, selected: state.review == val, wide: wide, tip: tip) { [weak self] in
                 guard let self else { return }
                 var s = self.ensureProposalState(p)
                 s.review = val
@@ -620,21 +645,21 @@ final class QueuePanelViewController: NSViewController {
             }
         }
         let reviewCol = QueueUI.vstack([
-            QueueUI.label("Review", size: 12, weight: .semibold, color: AppTheme.secondaryText, wraps: false),
+            QueueUI.label("Review", style: .heading, wide: wide, color: AppTheme.secondaryText, wraps: false),
             QueueFlowView(views: reviewChips, hSpacing: 6, vSpacing: 6),
         ], spacing: 6)
 
         if !model.unsandboxed {
             let suggestedNoSandbox = phases.contains { $0["suggested"]?.objectValue?["sandbox"]?.boolValue == false }
             let sandboxChips: [NSView] = [
-                QueuePillButton("on", selected: state.sandbox, tip: "Workers write only their worktree") { [weak self] in
+                QueuePillButton("on", selected: state.sandbox, wide: wide, tip: "Workers write only their worktree") { [weak self] in
                     guard let self else { return }
                     var s = self.ensureProposalState(p)
                     s.sandbox = true
                     self.proposalStates[id] = s
                     self.rebuild()
                 },
-                QueuePillButton("off", selected: !state.sandbox, fromAgent: suggestedNoSandbox, tip: "Workers run with your full access") { [weak self] in
+                QueuePillButton("off", selected: !state.sandbox, fromAgent: suggestedNoSandbox, wide: wide, tip: "Workers run with your full access") { [weak self] in
                     guard let self else { return }
                     var s = self.ensureProposalState(p)
                     s.sandbox = false
@@ -643,7 +668,7 @@ final class QueuePanelViewController: NSViewController {
                 },
             ]
             let sandboxCol = QueueUI.vstack([
-                QueueUI.label("Sandbox", size: 12, weight: .semibold, color: AppTheme.secondaryText, wraps: false),
+                QueueUI.label("Sandbox", style: .heading, wide: wide, color: AppTheme.secondaryText, wraps: false),
                 QueueFlowView(views: sandboxChips, hSpacing: 6, vSpacing: 6),
             ], spacing: 6)
             views.append(makeFullWidth(twoColumnOrStacked(left: reviewCol, right: sandboxCol, wide: wide)))
@@ -655,19 +680,19 @@ final class QueuePanelViewController: NSViewController {
         for (idx, ph) in phases.enumerated() {
             views.append(QueueDivider())
             let sug = ph["suggested"]?.objectValue ?? [:]
-            views.append(QueueUI.label(ph["label"]?.stringValue ?? "Phase \(idx + 1)", size: 14, weight: .semibold))
+            views.append(QueueUI.label(ph["label"]?.stringValue ?? "Phase \(idx + 1)", style: .title, wide: wide, weight: .semibold))
             if let body = ph["body"]?.stringValue, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                views.append(QueueUI.label(body.trimmingCharacters(in: .whitespacesAndNewlines), size: 12.5, color: AppTheme.primaryText))
+                views.append(QueueUI.label(body.trimmingCharacters(in: .whitespacesAndNewlines), style: .body, wide: wide, color: AppTheme.primaryText))
             }
             let rawDone = ph["done_when"]?.stringValue ?? ""
             if !rawDone.isEmpty {
                 let doneText = rawDone == "verify" ? "the checks pass and the work is committed" : rawDone
                 let attr = NSMutableAttributedString(string: "Done when: ", attributes: [
-                    .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                    .font: QueueTextStyle.body.font(wide: wide, weight: .medium),
                     .foregroundColor: AppTheme.primaryText,
                 ])
                 attr.append(NSAttributedString(string: doneText, attributes: [
-                    .font: NSFont.systemFont(ofSize: 12),
+                    .font: QueueTextStyle.body.font(wide: wide),
                     .foregroundColor: AppTheme.secondaryText,
                 ]))
                 let f = NSTextField(wrappingLabelWithString: "")
@@ -679,11 +704,11 @@ final class QueuePanelViewController: NSViewController {
             let paths = (ph["paths"]?.arrayValue ?? []).compactMap(\.stringValue)
             if !paths.isEmpty {
                 let attr = NSMutableAttributedString(string: "Plans to change: ", attributes: [
-                    .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                    .font: QueueTextStyle.body.font(wide: wide, weight: .medium),
                     .foregroundColor: AppTheme.primaryText,
                 ])
                 attr.append(NSAttributedString(string: paths.joined(separator: ", "), attributes: [
-                    .font: NSFont.systemFont(ofSize: 12),
+                    .font: QueueTextStyle.body.font(wide: wide),
                     .foregroundColor: AppTheme.secondaryText,
                 ]))
                 let f = NSTextField(wrappingLabelWithString: "")
@@ -694,7 +719,7 @@ final class QueuePanelViewController: NSViewController {
             }
             if ph["after_mode"]?.stringValue == "merged" {
                 views.append(QueueUI.label("Starts once what it's after is merged, whichever hands-off mode you choose.",
-                                           size: 12, color: AppTheme.secondaryText))
+                                           style: .secondary, wide: wide, color: AppTheme.secondaryText))
             }
 
             // Worker picker for this phase.
@@ -708,6 +733,7 @@ final class QueuePanelViewController: NSViewController {
                     selected: curWorker == opt.value,
                     fromAgent: sugWorker != nil && !sugWorker!.isEmpty && opt.value == sugWorker,
                     unlisted: opt.unlisted,
+                    wide: wide,
                     tip: opt.tip
                 ) { [weak self] in
                     guard let self else { return }
@@ -717,7 +743,7 @@ final class QueuePanelViewController: NSViewController {
                     self.rebuild()
                 }
             }
-            let wTitle = pickerHeader("Worker", suggestedMatched: !curWorker.isEmpty && curWorker == sugWorker)
+            let wTitle = pickerHeader("Worker", suggestedMatched: !curWorker.isEmpty && curWorker == sugWorker, wide: wide)
             let workerCol = QueueUI.vstack([wTitle, QueueFlowView(views: wChips, hSpacing: 6, vSpacing: 6)], spacing: 6)
 
             // Reviewer picker for this phase.
@@ -734,6 +760,7 @@ final class QueuePanelViewController: NSViewController {
                     selected: curRev == opt.value,
                     fromAgent: sugRev != nil && !sugRev!.isEmpty && opt.value == sugRev,
                     unlisted: opt.unlisted,
+                    wide: wide,
                     tip: opt.tip
                 ) { [weak self] in
                     guard let self else { return }
@@ -743,7 +770,7 @@ final class QueuePanelViewController: NSViewController {
                     self.rebuild()
                 }
             }
-            let rTitle = pickerHeader("Reviewer", suggestedMatched: !curRev.isEmpty && curRev == sugRev)
+            let rTitle = pickerHeader("Reviewer", suggestedMatched: !curRev.isEmpty && curRev == sugRev, wide: wide)
             let reviewerCol = QueueUI.vstack([rTitle, QueueFlowView(views: rChips, hSpacing: 6, vSpacing: 6)], spacing: 6)
             reviewerCol.alphaValue = state.review == "off" ? 0.45 : 1.0
 
@@ -752,12 +779,12 @@ final class QueuePanelViewController: NSViewController {
 
         // Bottom actions.
         let addTitle = state.mode == "overnight" ? "Add and mark ready" : "Add to queue"
-        let change = QueueActionButton("Change\u{2026}") { [weak self] in self?.changeProposal(id) }
+        let change = queueButton("Change\u{2026}", wide: wide) { [weak self] in self?.changeProposal(id) }
         change.isEnabled = paneOpen
         if !paneOpen { change.toolTip = "The pane that proposed it is closed" }
-        let discard = QueueActionButton("Discard", danger: true) { [weak self] in self?.discardProposal(id) }
+        let discard = queueButton("Discard", danger: true, wide: wide) { [weak self] in self?.discardProposal(id) }
         views.append(makeFullWidth(QueueUI.buttons([
-            QueueActionButton(addTitle, primary: true) { [weak self] in self?.addProposal(id) },
+            queueButton(addTitle, primary: true, wide: wide) { [weak self] in self?.addProposal(id) },
             change,
             discard,
         ])))
@@ -771,14 +798,14 @@ final class QueuePanelViewController: NSViewController {
         return QueueUI.card(stack, tone: AppTheme.accent, padding: wide ? 18 : 12, cornerRadius: 12)
     }
 
-    private func pickerHeader(_ name: String, suggestedMatched: Bool) -> NSTextField {
+    private func pickerHeader(_ name: String, suggestedMatched: Bool, wide: Bool) -> NSTextField {
         let attr = NSMutableAttributedString(string: name, attributes: [
-            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .font: QueueTextStyle.heading.font(wide: wide),
             .foregroundColor: AppTheme.secondaryText,
         ])
         if suggestedMatched {
             attr.append(NSAttributedString(string: "  \u{2726} suggested by the agent", attributes: [
-                .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+                .font: QueueTextStyle.secondary.font(wide: wide, weight: .medium),
                 .foregroundColor: AppTheme.accent,
             ]))
         }
@@ -895,12 +922,12 @@ final class QueuePanelViewController: NSViewController {
         let kindText = c["kind"]?.stringValue ?? ""
         let whereText = c["where"]?.stringValue ?? ""
         let headerAttr = NSMutableAttributedString(string: kindText, attributes: [
-            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .font: QueueTextStyle.secondary.font(wide: wide, weight: .semibold),
             .foregroundColor: roleColor,
         ])
         if !whereText.isEmpty {
             headerAttr.append(NSAttributedString(string: " · \(whereText)", attributes: [
-                .font: NSFont.systemFont(ofSize: 11.5),
+                .font: QueueTextStyle.secondary.font(wide: wide),
                 .foregroundColor: AppTheme.secondaryText,
             ]))
         }
@@ -916,8 +943,17 @@ final class QueuePanelViewController: NSViewController {
         }
         titleButton.isBordered = false
         titleButton.alignment = .left
-        titleButton.font = NSFont.systemFont(ofSize: wide ? 14 : 13, weight: .semibold)
-        views.append(titleButton)
+        titleButton.lineBreakMode = .byTruncatingTail
+        titleButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleButton.toolTip = title.count > 40 ? title : nil
+        let titlePara = NSMutableParagraphStyle()
+        titlePara.lineBreakMode = .byTruncatingTail
+        titleButton.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: QueueTextStyle.title.font(wide: wide, weight: .semibold),
+            .foregroundColor: AppTheme.primaryText,
+            .paragraphStyle: titlePara,
+        ])
+        views.append(makeFullWidth(titleButton))
 
         var meta = c["meta"]?.stringValue ?? ""
         let next = c["next"]?.objectValue ?? [:]
@@ -925,12 +961,12 @@ final class QueuePanelViewController: NSViewController {
         let running = next["tone"]?.stringValue == "run" && !headline.isEmpty
         // Work under way (CI running) gets its own row, after the rest of the meta line.
         if running && meta.hasSuffix(" · \(headline)") { meta.removeLast(headline.count + 3) }
-        if !meta.isEmpty { views.append(QueueUI.label(meta, size: 11.5, color: AppTheme.secondaryText)) }
+        if !meta.isEmpty { views.append(QueueUI.label(meta, style: .secondary, wide: wide, color: AppTheme.secondaryText)) }
         if running {
             let color = QueueDotView.color(role: "running")
             views.append(QueueUI.hstack([
                 QueueDotView(dot: "filled", role: "running", size: 8, pulses: true),
-                QueueUI.label(headline, size: 11.5, weight: .medium, color: color, wraps: false),
+                QueueUI.label(headline, style: .secondary, wide: wide, weight: .medium, color: color, wraps: false),
             ], spacing: 5))
         }
         if let s = c["signoff"]?.stringValue, !s.isEmpty {
@@ -938,27 +974,27 @@ final class QueuePanelViewController: NSViewController {
             let approved = verdict == "accept" || verdict == "approve"
             let calloutTone: NSColor = approved ? AppTheme.success : AppTheme.warning
             let heading = QueueUI.label(approved ? "\u{2713} Agent approved it" : "Reviewer note",
-                                        size: 12, weight: .semibold, color: calloutTone, wraps: false)
-            let body = QueueUI.label(s, size: 12, color: AppTheme.primaryText)
+                                        style: .heading, wide: wide, color: calloutTone, wraps: false)
+            let body = QueueUI.label(s, style: .body, wide: wide, color: AppTheme.primaryText)
             views.append(makeFullWidth(QueueUI.callout(QueueUI.vstack([heading, body], spacing: 4), tone: calloutTone)))
         }
         if let w = c["weakened"]?.stringValue, !w.isEmpty {
-            views.append(QueueUI.label("\u{26A0} \(w)", size: 12, color: AppTheme.warning))
+            views.append(QueueUI.label("\u{26A0} \(w)", style: .secondary, wide: wide, color: AppTheme.warning))
         }
         if let n = c["lead_note"]?.stringValue, !n.isEmpty {
-            views.append(QueueUI.label("Lead: \(n)", size: 12))
+            views.append(QueueUI.label("Lead: \(n)", style: .body, wide: wide))
         }
-        let actions = needsActions(c)
+        let actions = needsActions(c, wide: wide)
         if !actions.isEmpty {
             views.append(makeFullWidth(QueueUI.buttons(actions)))
         }
         if role == "stack_held" {
             for d in (c["drafts"]?.arrayValue ?? []).compactMap(\.objectValue) {
                 let did = d["id"]?.stringValue ?? ""
-                views.append(QueueUI.label("\(did) · \(d["fix_label"]?.stringValue ?? "") · \(d["timing"]?.stringValue ?? "")", size: 12))
+                views.append(QueueUI.label("\(did) · \(d["fix_label"]?.stringValue ?? "") · \(d["timing"]?.stringValue ?? "")", style: .secondary, wide: wide))
                 views.append(QueueUI.hstack([
-                    QueueActionButton("Mark ready") { [weak self] in self?.act("queue_ready", did) },
-                    QueueActionButton("Drop") { [weak self] in self?.act("queue_drop", did) },
+                    queueButton("Mark ready", wide: wide) { [weak self] in self?.act("queue_ready", did) },
+                    queueButton("Drop", wide: wide) { [weak self] in self?.act("queue_drop", did) },
                 ]))
             }
         }
@@ -970,7 +1006,7 @@ final class QueuePanelViewController: NSViewController {
     }
 
     /// The card's buttons, by its role (docs/queue.md's list by state).
-    func needsActions(_ c: Object) -> [NSView] {
+    func needsActions(_ c: Object, wide: Bool = false) -> [NSView] {
         let id = c["id"]?.stringValue ?? ""
         switch c["role"]?.stringValue ?? "" {
         case "stack_ready":
@@ -981,7 +1017,7 @@ final class QueuePanelViewController: NSViewController {
             let label = next["label"]?.stringValue ?? ""
             switch action {
             case "open_pr", "push_to_pr", "preview_push":
-                let b = QueueActionButton(label.isEmpty ? "Open PR" : label, primary: true) { [weak self] in
+                let b = queueButton(label.isEmpty ? "Open PR" : label, primary: true, wide: wide) { [weak self] in
                     var r: [String: Any] = ["action": "queue_stack_pr", "id": id]
                     if let e = next["expect_commit"]?.stringValue ?? ready["commit"]?.stringValue { r["expect_commit"] = e }
                     if let e = next["expect_base"]?.stringValue ?? ready["base"]?.stringValue { r["expect_base"] = e }
@@ -990,62 +1026,62 @@ final class QueuePanelViewController: NSViewController {
                 b.isEnabled = next.isEmpty || next["enabled"]?.boolValue != false
                 out.append(b)
             case "fix_conflicts":
-                out.append(QueueActionButton(label.isEmpty ? "Fix conflicts" : label, primary: true) { [weak self] in
+                out.append(queueButton(label.isEmpty ? "Fix conflicts" : label, primary: true, wide: wide) { [weak self] in
                     self?.act("queue_fix_conflicts", id)
                 })
             case "repair_pr":
-                out.append(QueueActionButton("Repair PR", primary: true) { [weak self] in self?.act("queue_repair_pr", id) })
+                out.append(queueButton("Repair PR", primary: true, wide: wide) { [weak self] in self?.act("queue_repair_pr", id) })
             default:
                 break
             }
             if let url = next["view_url"]?.stringValue, let u = URL(string: url) {
-                out.append(QueueActionButton("View PR") { [weak self] in self?.openURL(u) })
+                out.append(queueButton("View PR", wide: wide) { [weak self] in self?.openURL(u) })
             }
             if let branch = ready["branch"]?.stringValue, !branch.isEmpty {
-                out.append(QueueActionButton("Copy branch") { [weak self] in
+                out.append(queueButton("Copy branch", wide: wide) { [weak self] in
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(branch, forType: .string)
                     self?.say("Copied \(branch)", false)
                 })
             }
-            out.append(QueueActionButton("Open diff") { [weak self] in self?.stackDiff(id) })
-            out.append(QueueActionButton("Dismiss") { [weak self] in self?.act("queue_stack_dismiss", id) })
+            out.append(queueButton("Open diff", wide: wide) { [weak self] in self?.stackDiff(id) })
+            out.append(queueButton("Dismiss", wide: wide) { [weak self] in self?.act("queue_stack_dismiss", id) })
             return out
         case "stack_held":
             return []
         case "review":
             var out: [NSView] = [
-                QueueActionButton("Accept", primary: true) { [weak self] in self?.act("queue_accept", id) },
-                QueueActionButton("Send back\u{2026}") { [weak self] in self?.sendBack(id) },
+                queueButton("Accept", primary: true, wide: wide) { [weak self] in self?.act("queue_accept", id) },
+                queueButton("Send back\u{2026}", wide: wide) { [weak self] in self?.sendBack(id) },
             ]
             if c["checks_explain"]?.objectValue?["recheck"]?.objectValue?["safe"]?.boolValue == true {
-                out.append(QueueActionButton("Recheck") { [weak self] in self?.act("queue_recheck", id) })
+                out.append(queueButton("Recheck", wide: wide) { [weak self] in self?.act("queue_recheck", id) })
             }
             if let wt = c["worktree"]?.stringValue, !wt.isEmpty {
                 let base = c["base"]?.stringValue ?? ""
-                out.append(QueueActionButton("Open diff") { [weak self] in self?.delegate?.queuePanel(openDiff: wt, base: base) })
+                out.append(queueButton("Open diff", wide: wide) { [weak self] in self?.delegate?.queuePanel(openDiff: wt, base: base) })
             }
             if !(c["reviewer"]?.stringValue ?? "").isEmpty && (c["verdict"]?.stringValue ?? "").isEmpty {
-                out.append(QueueActionButton("Decide") { [weak self] in self?.act("queue_decide", id) })
+                out.append(queueButton("Decide", wide: wide) { [weak self] in self?.act("queue_decide", id) })
             }
             return out
         case "blocked":
             var out: [NSView] = []
             if let pane = c["pane"]?.stringValue, let uuid = UUID(uuidString: pane) {
-                out.append(QueueActionButton("Answer\u{2026}", primary: true) { [weak self] in self?.answer(id, pane: pane) })
-                out.append(QueueActionButton("Ask an agent") { [weak self] in self?.act("queue_ask_agent", id) })
-                out.append(QueueActionButton("Go to pane") { [weak self] in self?.delegate?.queuePanel(goToPane: uuid) })
+                out.append(queueButton("Answer\u{2026}", primary: true, wide: wide) { [weak self] in self?.answer(id, pane: pane) })
+                out.append(queueButton("Ask an agent", wide: wide) { [weak self] in self?.act("queue_ask_agent", id) })
+                out.append(queueButton("Go to pane", wide: wide) { [weak self] in self?.delegate?.queuePanel(goToPane: uuid) })
             }
-            out.append(QueueActionButton("Retry") { [weak self] in self?.act("queue_retry", id) })
+            out.append(queueButton("Retry", wide: wide) { [weak self] in self?.act("queue_retry", id) })
             return out
         case "stale":
             return [
-                QueueActionButton("Retry", primary: true) { [weak self] in self?.act("queue_retry", id) },
-                QueueActionButton("Drop") { [weak self] in self?.act("queue_drop", id) },
+                queueButton("Retry", primary: true, wide: wide) { [weak self] in self?.act("queue_retry", id) },
+                queueButton("Drop", wide: wide) { [weak self] in self?.act("queue_drop", id) },
             ]
         default:
             if c["kind"]?.stringValue == "Unsent" {
-                return [QueueActionButton("Clear") { [weak self] in self?.act("queue_unsent_clear", id) }]
+                return [queueButton("Clear", wide: wide) { [weak self] in self?.act("queue_unsent_clear", id) }]
             }
             return []
         }
@@ -1066,18 +1102,18 @@ final class QueuePanelViewController: NSViewController {
 
         let progress = QueueProgressBar(progress: t["progress"]?.doubleValue ?? 0)
         var leftItems: [NSView] = [
-            QueueUI.label(title, size: 13.5, weight: .semibold, wraps: true),
-            QueueUI.label(subParts.joined(separator: " · "), size: 11.5, color: AppTheme.secondaryText, wraps: true),
+            QueueUI.label(title, style: .title, wide: true, weight: .semibold, wraps: true),
+            QueueUI.label(subParts.joined(separator: " · "), style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true),
             progress,
         ]
         let stations = (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue)
         let hasDraft = stations.contains { $0["state"]?.stringValue == "draft" }
         var leftButtons: [NSView] = []
         if hasDraft {
-            leftButtons.append(QueueActionButton("Mark track ready") { [weak self] in self?.act("queue_ready", sid) })
+            leftButtons.append(queueButton("Mark track ready", wide: true) { [weak self] in self?.act("queue_ready", sid) })
         }
         if !model.stackWorkerPanes(sid).isEmpty {
-            let openTab = QueueActionButton("Open tab") { [weak self] in self?.openStackTab(sid, title: title) }
+            let openTab = queueButton("Open tab", wide: true) { [weak self] in self?.openStackTab(sid, title: title) }
             openTab.toolTip = "This stack's workers together in one tab, \u{201C}Queue · \(title)\u{201D}"
             leftButtons.append(openTab)
         }
@@ -1102,9 +1138,9 @@ final class QueuePanelViewController: NSViewController {
             }
             var actionBtn: NSView?
             if s["state"]?.stringValue == "draft" {
-                actionBtn = QueueActionButton("Mark ready") { [weak self] in self?.act("queue_ready", sid2) }
+                actionBtn = queueButton("Mark ready", wide: true) { [weak self] in self?.act("queue_ready", sid2) }
             } else if s["state"]?.stringValue == "ready" && s["unready"]?.boolValue == true {
-                actionBtn = QueueActionButton("Move to draft") { [weak self] in self?.act("queue_unready", sid2) }
+                actionBtn = queueButton("Move to draft", wide: true) { [weak self] in self?.act("queue_unready", sid2) }
             }
             return QueueMetroStationView(
                 dot: s["dot"]?.stringValue ?? "ring",
@@ -1115,6 +1151,7 @@ final class QueuePanelViewController: NSViewController {
                 connectorDone: s["role"]?.stringValue == "done",
                 fixes: fixTuples,
                 actionButton: actionBtn,
+                wide: true,
                 onClick: { [weak self] in self?.openDrawer(sid2) }
             )
         }
@@ -1163,7 +1200,7 @@ final class QueuePanelViewController: NSViewController {
         toggle.isBordered = false
         toggle.alignment = .left
         toggle.attributedTitle = NSAttributedString(string: titleText, attributes: [
-            .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+            .font: QueueTextStyle.title.font(wide: false, weight: .semibold),
             .foregroundColor: AppTheme.primaryText,
         ])
         toggle.lineBreakMode = .byTruncatingTail
@@ -1190,32 +1227,35 @@ final class QueuePanelViewController: NSViewController {
                 dotItems.append(seg)
             }
             if expanded {
-                rows.append(stationRow(s, depth: 0))
+                rows.append(stationRow(s, depth: 0, wide: false))
                 for f in (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) {
-                    rows.append(stationRow(f, depth: f["depth"]?.intValue ?? 1))
+                    rows.append(stationRow(f, depth: f["depth"]?.intValue ?? 1, wide: false))
                 }
             }
         }
         let dotRow = QueueUI.hstack(dotItems, spacing: 2)
         dotRow.identifier = NSUserInterfaceItemIdentifier("queueTrackDots-\(sid)")
 
-        var summaryRight: [NSView] = [QueueUI.label(count, size: 11, color: AppTheme.secondaryText, wraps: false)]
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        summaryRight.append(spacer)
+        let metaRow = QueueUI.hstack([
+            dotRow,
+            QueueUI.label(count, style: .secondary, wide: false, color: AppTheme.secondaryText, wraps: false),
+        ], spacing: 6)
+        var trackButtons: [NSView] = []
         if hasDraft {
-            summaryRight.append(QueueActionButton("Mark ready") { [weak self] in self?.act("queue_ready", sid) })
+            trackButtons.append(queueButton("Mark ready", wide: false) { [weak self] in self?.act("queue_ready", sid) })
         }
         if hasWorkers {
-            let openTab = QueueActionButton("Open tab") { [weak self] in self?.openStackTab(sid, title: title) }
+            let openTab = queueButton("Open tab", wide: false) { [weak self] in self?.openStackTab(sid, title: title) }
             openTab.toolTip = "This stack's workers together in one tab, \u{201C}Queue · \(title)\u{201D}"
-            summaryRight.append(openTab)
+            trackButtons.append(openTab)
         }
-        let metaRow = QueueUI.hstack([dotRow] + summaryRight, spacing: 6)
-        return QueueUI.vstack([toggle, metaRow] + rows, spacing: 4)
+        var items: [NSView] = [toggle, metaRow]
+        if !trackButtons.isEmpty { items.append(QueueUI.buttons(trackButtons)) }
+        items.append(contentsOf: rows)
+        return QueueUI.vstack(items, spacing: 5)
     }
 
-    private func trackLegend() -> NSView {
+    private func trackLegend(wide: Bool) -> NSView {
         let items: [(String, String, String)] = [
             ("filled", "done", "done"),
             ("halo", "review", "review"),
@@ -1226,26 +1266,26 @@ final class QueuePanelViewController: NSViewController {
         ]
         let chips: [NSView] = items.map { dot, role, name in
             QueueUI.hstack([
-                QueueDotView(dot: dot, role: role, size: 9),
-                QueueUI.label(name, size: 11, color: AppTheme.secondaryText, wraps: false),
+                QueueDotView(dot: dot, role: role, size: wide ? 11 : 9),
+                QueueUI.label(name, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false),
             ], spacing: 5)
         }
         return QueueFlowView(views: chips, hSpacing: 14, vSpacing: 6)
     }
 
-    private func stationRow(_ s: Object, depth: Int) -> NSView {
+    private func stationRow(_ s: Object, depth: Int, wide: Bool) -> NSView {
         let id = s["id"]?.stringValue ?? ""
         let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: depth > 0 ? 8 : 10)
         let text = QueueUI.vstack([
-            QueueUI.label(s["label"]?.stringValue ?? id, size: 12, wraps: false),
-            QueueUI.label(s["timing"]?.stringValue ?? s["status"]?.stringValue ?? "", size: 11, color: AppTheme.secondaryText,
+            QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wide: wide, wraps: false),
+            QueueUI.label(s["timing"]?.stringValue ?? s["status"]?.stringValue ?? "", style: .secondary, wide: wide, color: AppTheme.secondaryText,
                           wraps: false),
         ], spacing: 1)
         var parts: [NSView] = [dot, text]
         if s["state"]?.stringValue == "draft" {
-            parts.append(QueueActionButton("Mark ready") { [weak self] in self?.act("queue_ready", id) })
+            parts.append(queueButton("Mark ready", wide: wide) { [weak self] in self?.act("queue_ready", id) })
         } else if s["state"]?.stringValue == "ready" && s["unready"]?.boolValue == true {
-            parts.append(QueueActionButton("Move to draft") { [weak self] in self?.act("queue_unready", id) })
+            parts.append(queueButton("Move to draft", wide: wide) { [weak self] in self?.act("queue_unready", id) })
         }
         let row = QueueClickRow(views: parts)
         row.orientation = .horizontal
@@ -1257,7 +1297,7 @@ final class QueuePanelViewController: NSViewController {
         return row
     }
 
-    private func pastRow(_ run: Object) -> NSView {
+    private func pastRow(_ run: Object, wide: Bool) -> NSView {
         let finished = String((run["finished"]?.stringValue ?? "").prefix(10))
         var line = run["title"]?.stringValue ?? ""
         if run["kind"]?.stringValue == "stack" {
@@ -1266,13 +1306,19 @@ final class QueuePanelViewController: NSViewController {
             if dropped > 0 { line += ", \(dropped) dropped" }
         }
         if !finished.isEmpty { line += " · \(finished)" }
-        var views: [NSView] = [QueueUI.label(line, size: 12, wraps: false)]
+        var views: [NSView] = [QueueUI.label(line, style: .body, wide: wide, wraps: false)]
         for s in (run["stations"]?.arrayValue ?? []).compactMap(\.objectValue) {
             let id = s["id"]?.stringValue ?? ""
-            let b = QueueActionButton("\(s["label"]?.stringValue ?? id) · \(s["status"]?.stringValue ?? "")") { [weak self] in
+            let labelText = "\(s["label"]?.stringValue ?? id) · \(s["status"]?.stringValue ?? "")"
+            let b = QueueActionButton(labelText) { [weak self] in
                 self?.openDrawer(id, readOnly: true)
             }
             b.isBordered = false
+            b.alignment = .left
+            b.attributedTitle = NSAttributedString(string: labelText, attributes: [
+                .font: QueueTextStyle.secondary.font(wide: wide),
+                .foregroundColor: AppTheme.secondaryText,
+            ])
             views.append(b)
         }
         return QueueUI.vstack(views, spacing: 2)
@@ -1306,22 +1352,22 @@ final class QueuePanelViewController: NSViewController {
         rebuild()
     }
 
-    private func rebuildDrawer() {
+    private func rebuildDrawer(wide: Bool) {
         let it = drawerItem ?? [:]
         let id = drawerId ?? ""
 
         // Pinned non-scrolling top bar: id · where, Edit spec (for Draft/Ready), and Back / Close.
         for sub in drawerTopBar.subviews { sub.removeFromSuperview() }
-        let backBtn = QueueActionButton("\u{2190} Back") { [weak self] in self?.closeDrawer() }
+        let backBtn = queueButton("\u{2190} Back", wide: wide) { [weak self] in self?.closeDrawer() }
         backBtn.identifier = NSUserInterfaceItemIdentifier("queueDrawerClose")
         let place = drawerStation(id)?["where"]?.stringValue ?? ""
-        let idLabel = QueueUI.label(place.isEmpty ? id : "\(id) · \(place)", size: 11.5, weight: .semibold, color: AppTheme.secondaryText, wraps: false)
+        let idLabel = QueueUI.label(place.isEmpty ? id : "\(id) · \(place)", style: .secondary, wide: wide, weight: .semibold, color: AppTheme.secondaryText, wraps: false)
         var rightBtns: [NSView] = []
         let st = it["state"]?.stringValue ?? ""
         if !drawerReadOnly, (st == "draft" || st == "ready"), let file = it["file"]?.stringValue, !file.isEmpty {
-            rightBtns.append(QueueActionButton("Edit spec") { [weak self] in self?.delegate?.queuePanel(openFile: file) })
+            rightBtns.append(queueButton("Edit spec", wide: wide) { [weak self] in self?.delegate?.queuePanel(openFile: file) })
         }
-        let closeX = QueueActionButton("\u{2715}") { [weak self] in self?.closeDrawer() }
+        let closeX = queueButton("\u{2715}", wide: wide) { [weak self] in self?.closeDrawer() }
         closeX.toolTip = "Close (Esc)"
         rightBtns.append(closeX)
 
@@ -1341,8 +1387,8 @@ final class QueuePanelViewController: NSViewController {
 
         // Scrollable drawer body.
         drawerContent.removeFromSuperview()
-        let bodyViews = drawerBodyViews(it, id: id)
-        drawerContent = QueueUI.vstack(bodyViews, spacing: 10)
+        let bodyViews = drawerBodyViews(it, id: id, wide: wide)
+        drawerContent = QueueUI.vstack(bodyViews, spacing: wide ? 16 : 14)
         drawerContent.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 16, right: 14)
         drawerContent.translatesAutoresizingMaskIntoConstraints = false
         drawerDocument.addSubview(drawerContent)
@@ -1355,6 +1401,31 @@ final class QueuePanelViewController: NSViewController {
         for sub in bodyViews where sub is QueueFlowView || sub.identifier?.rawValue.hasPrefix("queueFullWidth") == true {
             sub.widthAnchor.constraint(equalTo: drawerContent.widthAnchor, constant: -28).isActive = true
         }
+    }
+
+    /// Formats a stored UTC timestamp like `2026-12-19T13:15:45Z` as a local
+    /// medium date and short time, falling back to the raw string if it does not parse.
+    static func formatFinishedDate(
+        _ raw: String,
+        timeZone: TimeZone = .current,
+        locale: Locale = .current
+    ) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        var date = iso.date(from: trimmed)
+        if date == nil {
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            date = iso.date(from: trimmed)
+        }
+        guard let parsed = date else { return raw }
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = timeZone
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter.string(from: parsed)
     }
 
     /// The drawer's actions, by the item's state; none read only.
@@ -1410,17 +1481,54 @@ final class QueuePanelViewController: NSViewController {
         return stations.first { $0["id"]?.stringValue == id }
     }
 
-    private func drawerBodyViews(_ it: Object, id: String) -> [NSView] {
+    private func drawerSection(_ title: String, content: [NSView], wide: Bool) -> NSView {
+        let stack = QueueUI.vstack([QueueUI.heading(title, wide: wide)] + content, spacing: 5)
+        for sub in content {
+            sub.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        return makeFullWidth(stack)
+    }
+
+    private func drawerBodyViews(_ it: Object, id: String, wide: Bool) -> [NSView] {
         var views: [NSView] = []
-        if !notice.isEmpty { views.append(QueueUI.label(notice, color: AppTheme.secondaryText)) }
-        views.append(QueueUI.label(it["title"]?.stringValue ?? id, size: 15, weight: .semibold))
+        if !notice.isEmpty { views.append(makeFullWidth(QueueUI.label(notice, style: .body, wide: wide, color: AppTheme.secondaryText))) }
+
+        let station = drawerStation(id)
+        let dotStyle = station?["dot"]?.stringValue ?? "ring"
+        let dotRole = station?["role"]?.stringValue ?? (it["state"]?.stringValue ?? "")
+        let dotSize: CGFloat = wide ? 12 : 10
+        let statusDot = QueueDotView(dot: dotStyle, role: dotRole, size: dotSize)
+        let dotWrap = NSView()
+        dotWrap.translatesAutoresizingMaskIntoConstraints = false
+        dotWrap.addSubview(statusDot)
+        NSLayoutConstraint.activate([
+            statusDot.leadingAnchor.constraint(equalTo: dotWrap.leadingAnchor),
+            statusDot.trailingAnchor.constraint(equalTo: dotWrap.trailingAnchor),
+            statusDot.topAnchor.constraint(equalTo: dotWrap.topAnchor, constant: wide ? 5 : 4),
+            statusDot.bottomAnchor.constraint(equalTo: dotWrap.bottomAnchor),
+        ])
+        let titleLabel = QueueUI.label(it["title"]?.stringValue ?? id, size: wide ? 17 : 15, weight: .semibold)
+        let titleRow = NSStackView(views: [dotWrap, titleLabel])
+        titleRow.orientation = .horizontal
+        titleRow.alignment = .top
+        titleRow.spacing = 8
+        views.append(makeFullWidth(titleRow))
+
+        var rows: [[NSView]] = []
+        var keyLabels: [NSTextField] = []
         func field(_ name: String, _ value: String) {
             guard !value.isEmpty else { return }
-            views.append(QueueUI.label("\(name): \(value)", size: 11.5, color: AppTheme.secondaryText))
+            let key = QueueUI.label(name, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false)
+            key.setContentHuggingPriority(.required, for: .horizontal)
+            key.setContentCompressionResistancePriority(.required, for: .horizontal)
+            keyLabels.append(key)
+            let val = QueueUI.label(value, style: .secondary, wide: wide, color: AppTheme.primaryText, wraps: true)
+            val.isSelectable = true
+            rows.append([key, val])
         }
         field("Id", id)
         field("Stack", it["stack"]?.stringValue ?? "")
-        field("Status", drawerStation(id)?["status"]?.stringValue ?? it["state"]?.stringValue ?? "")
+        field("Status", station?["status"]?.stringValue ?? it["state"]?.stringValue ?? "")
         let workerText = it["worker"]?.stringValue ?? ""
         field("Worker", workerText.isEmpty ? model.defaultWorker : workerText)
         let reviewerText = it["review_by"]?.stringValue ?? it["reviewer"]?.stringValue ?? ""
@@ -1432,15 +1540,30 @@ final class QueuePanelViewController: NSViewController {
         field("After", (it["after"]?.arrayValue ?? []).compactMap(\.stringValue).joined(separator: ", "))
         field("Reason", it["reason"]?.stringValue ?? "")
         field("Accepted by", it["accepted_by"]?.stringValue ?? "")
-        field("Finished", it["finished"]?.stringValue ?? "")
+        field("Finished", Self.formatFinishedDate(it["finished"]?.stringValue ?? ""))
         field("PR", it["pr_url"]?.stringValue ?? "")
+
+        if !rows.isEmpty {
+            let grid = NSGridView(views: rows)
+            grid.translatesAutoresizingMaskIntoConstraints = false
+            grid.columnSpacing = 10
+            grid.rowSpacing = 5
+            grid.rowAlignment = .firstBaseline
+            grid.yPlacement = .top
+            let keyWidth = ceil(keyLabels.map { $0.intrinsicContentSize.width }.max() ?? 70)
+            grid.column(at: 0).width = keyWidth
+            grid.column(at: 0).xPlacement = .leading
+            grid.column(at: 1).xPlacement = .fill
+            views.append(makeFullWidth(grid))
+        }
+
         let actions = drawerActions(it)
         let state = it["state"]?.stringValue ?? ""
         let canChangeLead = !drawerReadOnly && !state.isEmpty && state != "done" && state != "dropped"
         if !actions.isEmpty || canChangeLead {
-            var btns: [NSView] = actions.map { QueueActionButton($0.title, onClick: $0.run) }
+            var btns: [NSView] = actions.map { queueButton($0.title, wide: wide, onClick: $0.run) }
             if canChangeLead {
-                let more = QueueActionButton("\u{22EF}") {}
+                let more = queueButton("\u{22EF}", wide: wide) {}
                 more.toolTip = "More actions (Change lead\u{2026})"
                 more.onClick = { [weak self, weak more] in
                     guard let self, let more else { return }
@@ -1451,50 +1574,54 @@ final class QueuePanelViewController: NSViewController {
             views.append(makeFullWidth(QueueUI.buttons(btns)))
         }
         if let q = it["question"]?.stringValue, !q.isEmpty {
-            views.append(QueueUI.heading("Question"))
-            views.append(QueueUI.label(q, size: 12))
+            views.append(drawerSection("Question", content: [QueueUI.label(q, style: .body, wide: wide)], wide: wide))
         }
         let explain = it["checks_explain"]?.objectValue ?? [:]
         if !(it["checks"]?.stringValue ?? "").isEmpty || !explain.isEmpty {
-            views.append(QueueUI.heading("Checks"))
-            views.append(QueueUI.label(explain["headline"]?.stringValue ?? "Checks: \(it["checks"]?.stringValue ?? "")", size: 12))
+            var checkItems: [NSView] = [
+                QueueUI.label(explain["headline"]?.stringValue ?? "Checks: \(it["checks"]?.stringValue ?? "")", style: .body, wide: wide),
+            ]
             for c in (it["checks_results"]?.arrayValue ?? []).compactMap(\.objectValue) {
-                views.append(QueueUI.label("\(c["name"]?.stringValue ?? "") · \(c["state"]?.stringValue ?? "")", size: 11,
-                                           color: AppTheme.secondaryText))
+                checkItems.append(QueueUI.label("\(c["name"]?.stringValue ?? "") · \(c["state"]?.stringValue ?? "")",
+                                                style: .secondary, wide: wide, color: AppTheme.secondaryText))
             }
+            views.append(drawerSection("Checks", content: checkItems, wide: wide))
         }
         if let w = it["weakened_text"]?.stringValue, !w.isEmpty {
-            views.append(QueueUI.heading("Tests"))
-            views.append(QueueUI.label("\u{26A0} \(w)", size: 12, color: AppTheme.warning))
+            views.append(drawerSection("Tests", content: [QueueUI.label("\u{26A0} \(w)", style: .body, wide: wide, color: AppTheme.warning)], wide: wide))
         }
         if let v = it["verdict_label"]?.stringValue, !v.isEmpty {
-            views.append(QueueUI.heading("Reviewer"))
             let modelName = it["review_model"]?.stringValue ?? ""
-            views.append(QueueUI.label("\(modelName.isEmpty ? "Agent" : modelName): \(v)", size: 12, weight: .semibold))
-            if let t = it["verdict_text"]?.stringValue, !t.isEmpty { views.append(QueueUI.label(t, size: 12)) }
+            var revItems: [NSView] = [
+                QueueUI.label("\(modelName.isEmpty ? "Agent" : modelName): \(v)", style: .body, wide: wide, weight: .semibold),
+            ]
+            if let t = it["verdict_text"]?.stringValue, !t.isEmpty {
+                revItems.append(QueueUI.label(t, style: .body, wide: wide))
+            }
+            views.append(drawerSection("Reviewer", content: revItems, wide: wide))
         }
         let answers = (it["answers"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !answers.isEmpty {
-            views.append(QueueUI.heading("Answers"))
-            for a in answers {
-                views.append(QueueUI.label("\(a["by"]?.stringValue ?? "") (\(a["kind"]?.stringValue ?? "")): \(a["text"]?.stringValue ?? "")",
-                                           size: 12))
+            let ansItems = answers.map { a in
+                QueueUI.label("\(a["by"]?.stringValue ?? "") (\(a["kind"]?.stringValue ?? "")): \(a["text"]?.stringValue ?? "")",
+                              style: .body, wide: wide)
             }
+            views.append(drawerSection("Answers", content: ansItems, wide: wide))
         }
         if let pane = it["pane"]?.stringValue, let uuid = UUID(uuidString: pane) {
             let warnings = RiskCenter.shared.warnings(paneID: uuid)
             if !warnings.isEmpty {
-                views.append(QueueUI.heading("Risk warnings"))
-                for w in warnings { views.append(QueueUI.label("\u{26A0} \(w.finding.message)", size: 11, color: AppTheme.warning)) }
+                let warnItems = warnings.map { w in
+                    QueueUI.label("\u{26A0} \(w.finding.message)", style: .secondary, wide: wide, color: AppTheme.warning)
+                }
+                views.append(drawerSection("Risk warnings", content: warnItems, wide: wide))
             }
         }
         if let spec = it["spec"]?.stringValue, !spec.isEmpty {
-            views.append(QueueUI.heading("Spec"))
-            views.append(QueueUI.label(spec, size: 12))
+            views.append(drawerSection("Spec", content: [QueueUI.label(spec, style: .body, wide: wide)], wide: wide))
         }
         if let report = it["report"]?.stringValue, !report.isEmpty {
-            views.append(QueueUI.heading("Report"))
-            views.append(QueueUI.label(report, size: 12))
+            views.append(drawerSection("Report", content: [QueueUI.label(report, style: .body, wide: wide)], wide: wide))
         }
         return views
     }

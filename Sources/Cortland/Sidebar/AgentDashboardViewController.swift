@@ -157,12 +157,12 @@ final class AgentDashboardViewController: NSViewController {
     private var riskPanel: RiskWarningsPanel?
 
     /// Red when they failed or can't run, amber while running, sent back or
-    /// waiting for approval, else muted.
+    /// waiting for approval, else secondary.
     static func checksColor(_ checks: HeadlessChecksState) -> NSColor {
         switch checks.state {
         case "failed", "error": return AppTheme.error
         case "running", "fixing", "approval": return AppTheme.warning
-        default: return AppTheme.mutedText
+        default: return AppTheme.secondaryText
         }
     }
 
@@ -251,8 +251,8 @@ final class AgentDashboardViewController: NSViewController {
         view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
         scrollView?.backgroundColor = AppTheme.sidebarBackground
         tableView?.backgroundColor = AppTheme.sidebarBackground
-        emptyLabel?.textColor = AppTheme.mutedText
-        approvalsHeader?.textColor = AppTheme.mutedText
+        emptyLabel?.textColor = AppTheme.secondaryText
+        approvalsHeader?.textColor = AppTheme.secondaryText
         footerDivider?.layer?.backgroundColor = AppTheme.divider.cgColor
         footerLabel?.textColor = AppTheme.primaryText
         // Cells bake theme colors in; rebuild them where they are.
@@ -302,7 +302,7 @@ final class AgentDashboardViewController: NSViewController {
     private func setupViews() {
         approvalsHeader = NSTextField(labelWithString: "PENDING APPROVALS")
         approvalsHeader.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        approvalsHeader.textColor = AppTheme.mutedText
+        approvalsHeader.textColor = AppTheme.secondaryText
 
         approvalsStack = NSStackView()
         approvalsStack.orientation = .vertical
@@ -342,7 +342,7 @@ final class AgentDashboardViewController: NSViewController {
 
         emptyLabel = NSTextField(labelWithString: "No agent activity.\nAgents in panes appear here.")
         emptyLabel.font = NSFont.systemFont(ofSize: 12)
-        emptyLabel.textColor = AppTheme.mutedText
+        emptyLabel.textColor = AppTheme.secondaryText
         emptyLabel.alignment = .center
         emptyLabel.maximumNumberOfLines = 0
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1120,7 +1120,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         let titleRow = NSView()
         let titleLabel = label(rowData.title, font: fonts.title, color: AppTheme.primaryText)
         titleLabel.toolTip = rowData.title
-        let running = label(Self.runningText(rowData), font: fonts.running, color: AppTheme.mutedText)
+        let running = label(Self.runningText(rowData), font: fonts.running, color: AppTheme.secondaryText)
         running.tag = Self.runningLabelTag
         running.setContentCompressionResistancePriority(.required, for: .horizontal)
         running.setContentHuggingPriority(.required, for: .horizontal)
@@ -1143,7 +1143,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
             let view: NSView
             switch line {
             case .status:
-                let status = label(Self.statusText(rowData), font: fonts.line, color: tone)
+                let status = label(Self.statusText(rowData), font: fonts.line, color: rowData.bucket == .quiet ? AppTheme.secondaryText : tone)
                 status.tag = Self.detailLabelTag
                 view = status
             case .placeAndUsage:
@@ -1151,21 +1151,21 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 usage.toolTip = rowData.usage.map(Self.telemetryTooltip)
                 view = usage
             case .reply:
-                view = label("“\(rowData.lastReply ?? "")”", font: fonts.reply, color: AppTheme.mutedText)
+                view = label("“\(rowData.lastReply ?? "")”", font: fonts.reply, color: AppTheme.secondaryText)
             case .files:
                 let count = rowData.files.count
                 let files = label(
                     count == 1 ? "1 file changed" : "\(count) files changed",
                     font: NSFont.systemFont(ofSize: 11),
-                    color: AppTheme.mutedText
+                    color: AppTheme.secondaryText
                 )
                 // Its checks: "1 check failed" in red, "checks running" in
-                // amber, "checks passed" in the line's own muted colour.
+                // amber, "checks passed" in the line's own secondary colour.
                 if let checks = rowData.checks {
                     let font = NSFont.systemFont(ofSize: 11)
-                    let text = NSMutableAttributedString(string: files.stringValue, attributes: [.font: font, .foregroundColor: AppTheme.mutedText])
+                    let text = NSMutableAttributedString(string: files.stringValue, attributes: [.font: font, .foregroundColor: AppTheme.secondaryText])
                     text.append(NSAttributedString(string: "  \u{00B7}  ", attributes: [.font: font, .foregroundColor: AppTheme.mutedText]))
-                    let color = checks.state == .failed ? AppTheme.error : checks.state == .running ? AppTheme.warning : AppTheme.mutedText
+                    let color = checks.state == .failed ? AppTheme.error : checks.state == .running ? AppTheme.warning : AppTheme.secondaryText
                     text.append(NSAttributedString(string: VerifySummary.paneText(checks), attributes: [.font: font, .foregroundColor: color]))
                     files.attributedStringValue = text
                 }
@@ -1191,7 +1191,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 guard let proof = rowData.proof else { continue }
                 let card = proof.level == .card
                 let line = label(Self.proofText(proof), font: NSFont.systemFont(ofSize: 11, weight: card ? .semibold : .regular),
-                                 color: card ? AppTheme.accent : AppTheme.mutedText)
+                                 color: card ? AppTheme.accent : AppTheme.secondaryText)
                 line.toolTip = card ? "Open the proof card" + (proof.why.isEmpty ? "" : ": shown because \(proof.why)")
                     : "Open the proof"
                 line.identifier = NSUserInterfaceItemIdentifier(Self.proofLineIdentifier)
@@ -1373,7 +1373,7 @@ private final class ApprovalCardView: NSView {
         fileLabel.toolTip = approval.path
 
         metaLabel.font = NSFont.systemFont(ofSize: 11)
-        metaLabel.textColor = AppTheme.mutedText
+        metaLabel.textColor = AppTheme.secondaryText
         metaLabel.lineBreakMode = .byTruncatingTail
         refreshElapsed()
 
@@ -1390,7 +1390,7 @@ private final class ApprovalCardView: NSView {
         if approval.isAlwaysAsk {
             let alwaysAskLabel = NSTextField(labelWithString: "always asks")
             alwaysAskLabel.font = NSFont.systemFont(ofSize: 11)
-            alwaysAskLabel.textColor = AppTheme.mutedText
+            alwaysAskLabel.textColor = AppTheme.secondaryText
             alwaysAskLabel.toolTip = "This path matches an always_ask rule, so it prompts every time — a remembered grant can't cover it."
             rememberControl = alwaysAskLabel
         } else {

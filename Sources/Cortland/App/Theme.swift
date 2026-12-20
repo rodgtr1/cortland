@@ -67,7 +67,7 @@ struct PaletteThemeColors: ThemeColors {
     var activeTabBackground: NSColor { p.surface0 }
     var inactiveTabBackground: NSColor { p.crust }
     var activeTabText: NSColor { p.text }
-    var inactiveTabText: NSColor { mutedText }
+    var inactiveTabText: NSColor { p.isLight ? p.subtext0 : p.overlay2 }
     var activeTabBorder: NSColor { p.blue }
 
     var terminalBackground: NSColor { p.base }

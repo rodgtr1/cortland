@@ -55,10 +55,11 @@ enum AppTheme {
         _ button: NSButton,
         primary: Bool = false,
         danger: Bool = false,
-        fontSize: CGFloat = 12
+        fontSize: CGFloat = 12,
+        controlSize: NSControl.ControlSize = .small
     ) {
         button.bezelStyle = .rounded
-        button.controlSize = .small
+        button.controlSize = controlSize
         button.refusesFirstResponder = true
         let weight: NSFont.Weight = primary ? .medium : .regular
         button.font = NSFont.systemFont(ofSize: fontSize, weight: weight)
