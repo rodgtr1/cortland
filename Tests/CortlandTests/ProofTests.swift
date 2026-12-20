@@ -365,11 +365,12 @@ final class ProofTests: XCTestCase {
     }
 
     func testEveryTextThatAsksForProofSaysWhatGoodProofIs() throws {
-        for line in ["Prove the outcome, not that you did the work.", "screenshot steps with an expect",
-                     "show the new value and where it came from", "Every claim in the summary needs a part.",
-                     "Searching the source, git status, or --stat alone doesn't show it works."] {
-            XCTAssertTrue(Proof.guidance.contains(line), line)
-        }
+        let rules = ["Prove the outcome, not that you did the work: run what you changed and show what it does now.",
+                     "If people use it in a browser, use screenshot steps with an expect.",
+                     "If you changed a value, config or copy, show the new value and where it came from.",
+                     "Every claim in the summary needs a part that supports it.",
+                     "Searching the source (grep), git status or git diff --stat alone doesn't prove that anything works."]
+        XCTAssertEqual(Proof.guidance, rules.joined(separator: " "))
         let t = task()
         XCTAssertTrue(TaskBoard.brief(task: t, worker: t.workers[0]).contains(Proof.guidance))
         let queued = task(queue: "q7")
@@ -386,7 +387,8 @@ final class ProofTests: XCTestCase {
         let skill = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent(".claude/skills/cortland-panes/SKILL.md")
         let text = try String(contentsOf: skill, encoding: .utf8).replacingOccurrences(of: "`", with: "")
-        XCTAssertTrue(text.contains(Proof.guidance))
+        // The skill lists the same rules as bullets.
+        for rule in rules { XCTAssertTrue(text.contains("- " + rule), rule) }
     }
 
     func testChecklistItemsCarryWhatRan() throws {

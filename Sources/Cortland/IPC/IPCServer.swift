@@ -354,6 +354,8 @@ nonisolated struct IPCWorkerEvent: Codable, Sendable, Equatable {
     var state: String? = nil
     var task: String? = nil
     var worker: String? = nil
+    /// Who sent `text`, as its envelope names them. Set whenever `text` is.
+    var from: String? = nil
     /// What the worker said, or how its program ended, in full.
     var text: String? = nil
     /// The envelope waiting to be typed into the lead's pane for this event.
@@ -361,7 +363,7 @@ nonisolated struct IPCWorkerEvent: Codable, Sendable, Equatable {
     var envelope: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case type, name, at, state, task, worker, text
+        case type, name, at, state, task, worker, from, text
         case paneID = "pane_id"
         case exitCode = "exit_code"
     }

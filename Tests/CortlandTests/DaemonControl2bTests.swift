@@ -648,6 +648,7 @@ while not stop_flag.is_set():
             let got = events(try answer())
             XCTAssertEqual(got.map { $0["type"] as? String }, [type])
             XCTAssertEqual(got.first?["text"] as? String, request["text"])
+            XCTAssertTrue((got.first?["from"] as? String)?.hasPrefix("\(panes.taskId).1") == true, "\(got)")
             XCTAssertEqual(got.first?["worker"] as? String, "\(panes.taskId).1")
             XCTAssertNil(got.first?["envelope"])
         }

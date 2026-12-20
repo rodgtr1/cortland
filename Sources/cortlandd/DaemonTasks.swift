@@ -1001,7 +1001,10 @@ extension DaemonServer {
         ]
         if let exitCode { ev["exit_code"] = .number(Double(exitCode)) }
         if let state { ev["state"] = .string(state) }
-        if let text { ev["text"] = .string(AgentMail.clean(text)) }
+        if let text {
+            ev["from"] = ev["name"]
+            ev["text"] = .string(AgentMail.clean(text))
+        }
         if let ref = taskOfWorker(paneId: child), let worker = tasks[ref.id]?.workers[ref.index] {
             ev["task"] = .string(ref.id)
             ev["worker"] = .string(worker.id)
