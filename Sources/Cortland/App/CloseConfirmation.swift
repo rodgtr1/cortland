@@ -123,10 +123,9 @@ struct CloseConfirmation: Equatable {
     /// Confirmation for closing a pane, tab, or window from the UI.
     ///
     /// `confirmSessionClose` is `behavior.confirm_close`, and gates the *session*
-    /// half only: keyboard closes (⌘W / ⇧⌘W) pass it, a mouse X passes false so
-    /// clicking the X stays prompt-free for sessions (commit 0811e51 — a click on
-    /// the X isn't a stray keystroke). Unsaved editor edits prompt on every path:
-    /// they're silent data loss, not a session the user can restart.
+    /// half only for both keyboard closes (⌘W / ⇧⌘W) and mouse closes (the tab
+    /// or pane X). Unsaved editor edits prompt on every path: they're silent
+    /// data loss, not a session the user can restart.
     ///
     /// `terminalPaneCount` is how many of the panes hold a shell, so a pane with
     /// nothing running (a clean editor) needs no confirmation at all.
