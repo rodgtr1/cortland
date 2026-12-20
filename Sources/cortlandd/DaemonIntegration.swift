@@ -277,22 +277,7 @@ enum QI {
 
     /// Files the worker saved to show its work (links neither followed nor counted).
     static func evidenceCount(_ qdir: String, _ id: String) -> Int {
-        guard Queue.isItemId(id) else { return 0 }
-        let folder = Queue.evidenceDir(qdir, id)
-        var isDir: ObjCBool = false
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: folder),
-              attrs[.type] as? FileAttributeType != .typeSymbolicLink,
-              FileManager.default.fileExists(atPath: folder, isDirectory: &isDir), isDir.boolValue,
-              let walk = FileManager.default.enumerator(at: URL(fileURLWithPath: folder),
-                                                        includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        else { return 0 }
-        var n = 0
-        for case let url as URL in walk where n < 10000 {
-            let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            if v?.isSymbolicLink == true || v?.isRegularFile != true { continue }
-            n += 1
-        }
-        return n
+        Queue.evidenceFiles(qdir, id).count
     }
 
     // MARK: - Lookups

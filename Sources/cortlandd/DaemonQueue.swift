@@ -591,6 +591,8 @@ extension DaemonServer {
             var o = annotated(it, body: true)
             let report = (qdir as NSString).appendingPathComponent("reports/\(it.id).md")
             if let text = try? String(contentsOfFile: report, encoding: .utf8), !text.isEmpty { o["report"] = .string(text) }
+            let evidence = Queue.evidence(qdir, it.id)
+            if !evidence.isEmpty { o["evidence"] = .array(evidence.map(\.json)) }
             // The last checks, one entry each; every run of them; each review's verdict.
             if let data = FileManager.default.contents(atPath: Queue.checksResultsPath(qdir, it.id)),
                let checks = try? JSONDecoder().decode(JSONValue.self, from: data), checks.arrayValue != nil {

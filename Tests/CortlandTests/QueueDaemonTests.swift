@@ -324,6 +324,20 @@ while True:
         XCTAssertEqual(shown["worker"] as? String, "codex")
         XCTAssertEqual(try ctlError(["queue", "show", "qzzzz"], in: repo), "No queue item qzzzz in \(rootPath)")
         XCTAssertEqual(try ctlError(["queue", "show", "nope"], in: repo), "queue show needs an item id (q…)")
+        // Evidence: left out while there's none; each file once there is.
+        XCTAssertNil(shown["evidence"])
+        let evidence = Queue.evidenceDir(Queue.queueDir(repo.path), b)
+        try FileManager.default.createDirectory(atPath: evidence + "/logs", withIntermediateDirectories: true)
+        try "png".write(toFile: evidence + "/shot.png", atomically: true, encoding: .utf8)
+        try "ok".write(toFile: evidence + "/logs/test.log", atomically: true, encoding: .utf8)
+        let withEvidence = try XCTUnwrap(try ctlJSON(["queue", "show", b], in: repo) as? [String: Any])
+        let files = try XCTUnwrap(withEvidence["evidence"] as? [[String: Any]], "\(withEvidence)")
+        XCTAssertEqual(files.map { $0["name"] as? String }, ["logs/test.log", "shot.png"])
+        XCTAssertEqual(files.map { $0["kind"] as? String }, ["text", "image"])
+        XCTAssertEqual(files.map { $0["size"] as? Int }, [2, 3])
+        XCTAssertEqual(files.map { ($0["path"] as? String).map { ($0 as NSString).resolvingSymlinksInPath } },
+                       [rootPath + "/.cortland/queue/reports/\(b)/logs/test.log", rootPath + "/.cortland/queue/reports/\(b)/shot.png"])
+        try FileManager.default.removeItem(atPath: evidence)
 
         // unready: back to draft before it starts; ready: back again.
         let held = try XCTUnwrap(try ctlJSON(["queue", "unready", b], in: repo) as? [String: Any])

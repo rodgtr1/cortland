@@ -65,6 +65,8 @@ final class QueuePanelViewController: NSViewController {
     /// The item the drawer shows, and whether it's read only (a past run).
     private(set) var drawerId: String?
     private(set) var drawerReadOnly = false
+    /// Set when the drawer opens to show evidence: it scrolls there once it has it.
+    private var drawerScrollsToEvidence = false
     private(set) var drawerItem: Object?
     /// Per-proposal choices (hands-off mode, review, sandbox, per-phase worker & reviewer).
     private var proposalStates: [String: ProposalState] = [:]
@@ -1050,10 +1052,11 @@ final class QueuePanelViewController: NSViewController {
                 })
             }
             out.append(queueButton("Open diff", wide: wide) { [weak self] in self?.stackDiff(id) })
+            if let b = evidenceButton(c, wide: wide) { out.append(b) }
             out.append(queueButton("Dismiss", wide: wide) { [weak self] in self?.act("queue_stack_dismiss", id) })
             return out
         case "stack_held":
-            return []
+            return evidenceButton(c, wide: wide).map { [$0] } ?? []
         case "review":
             var out: [NSView] = [
                 queueButton("Accept", primary: true, wide: wide) { [weak self] in self?.act("queue_accept", id) },
@@ -1090,6 +1093,14 @@ final class QueuePanelViewController: NSViewController {
             }
             return []
         }
+    }
+
+    /// "Evidence" on a stack's card that has some: opens its latest phase with evidence, at its Evidence.
+    private func evidenceButton(_ c: Object, wide: Bool) -> NSView? {
+        guard let target = needsCardEvidenceId(c), !target.isEmpty else { return nil }
+        let b = queueButton("Evidence", wide: wide) { [weak self] in self?.openDrawer(target, toEvidence: true) }
+        b.identifier = NSUserInterfaceItemIdentifier("queueEvidenceButton")
+        return b
     }
 
     // MARK: - Tracks and stations
@@ -1372,10 +1383,11 @@ final class QueuePanelViewController: NSViewController {
 
     /// Opens an item's drawer: what the list has at once, queue_show's whole
     /// record once it's back. `readOnly`: from Past runs, no actions.
-    func openDrawer(_ id: String, readOnly: Bool = false) {
+    func openDrawer(_ id: String, readOnly: Bool = false, toEvidence: Bool = false) {
         guard !id.isEmpty else { return }
         drawerId = id
         drawerReadOnly = readOnly
+        drawerScrollsToEvidence = toEvidence
         drawerItem = model.itemsById[id]
         rebuild()
         model.show(id) { [weak self] item, _ in
@@ -1387,6 +1399,7 @@ final class QueuePanelViewController: NSViewController {
 
     func closeDrawer() {
         drawerId = nil
+        drawerScrollsToEvidence = false
         drawerItem = nil
         rebuild()
     }
@@ -1440,6 +1453,7 @@ final class QueuePanelViewController: NSViewController {
         for sub in bodyViews where sub is QueueFlowView || sub.identifier?.rawValue.hasPrefix("queueFullWidth") == true {
             sub.widthAnchor.constraint(equalTo: drawerContent.widthAnchor, constant: -28).isActive = true
         }
+        scrollDrawerToEvidence()
     }
 
     /// Formats a stored UTC timestamp like `2026-12-19T13:15:45Z` as a local
@@ -1662,7 +1676,80 @@ final class QueuePanelViewController: NSViewController {
         if let report = it["report"]?.stringValue, !report.isEmpty {
             views.append(drawerSection("Report", content: [QueueUI.label(report, style: .body, wide: wide)], wide: wide))
         }
+        let evidence = (it["evidence"]?.arrayValue ?? []).compactMap(\.objectValue)
+        if !evidence.isEmpty {
+            views.append(evidenceSection(evidence, wide: wide))
+        }
         return views
+    }
+
+    /// The drawer's Evidence: images as thumbnails in a wrapping row, every other file a line.
+    private func evidenceSection(_ files: [Object], wide: Bool) -> NSView {
+        var content: [NSView] = []
+        var thumbs: [NSView] = []
+        var lines: [NSView] = []
+        for f in files {
+            let path = f["path"]?.stringValue ?? ""
+            let name = f["name"]?.stringValue ?? (path as NSString).lastPathComponent
+            let kind = f["kind"]?.stringValue ?? "file"
+            if kind == "image" {
+                let thumb = QueueEvidenceThumb(path: path, name: name, wide: wide)
+                thumb.onClick = { [weak self] in self?.openEvidence(path, kind: kind) }
+                thumbs.append(thumb)
+            } else {
+                let line = QueueActionButton(name) { [weak self] in self?.openEvidence(path, kind: kind) }
+                line.identifier = NSUserInterfaceItemIdentifier("queueEvidenceFile")
+                line.isBordered = false
+                line.alignment = .left
+                line.toolTip = path
+                line.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                let para = NSMutableParagraphStyle()
+                para.lineBreakMode = .byTruncatingMiddle
+                line.attributedTitle = NSAttributedString(string: name, attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: QueueTextStyle.body.size(wide: wide), weight: .regular),
+                    .foregroundColor: AppTheme.accent,
+                    .paragraphStyle: para,
+                ])
+                lines.append(line)
+            }
+        }
+        if !thumbs.isEmpty { content.append(QueueFlowView(views: thumbs, hSpacing: 10, vSpacing: 10)) }
+        content += lines
+        let section = drawerSection("Evidence", content: content, wide: wide)
+        section.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-queueDrawerEvidence")
+        return section
+    }
+
+    /// Text and images open in Cortland's editor; videos and anything else in the Mac's default app.
+    func openEvidence(_ path: String, kind: String) {
+        if kind == "text" || kind == "image" {
+            delegate?.queuePanel(openFile: path)
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        }
+    }
+
+    /// The item whose evidence a stack's card opens: its latest phase that has some.
+    func needsCardEvidenceId(_ c: Object) -> String? {
+        let role = c["role"]?.stringValue ?? ""
+        guard role == "stack_ready" || role == "stack_held" else { return nil }
+        let phases = (c[role == "stack_ready" ? "ready" : "held"]?.objectValue?["phases"]?.arrayValue ?? []).compactMap(\.objectValue)
+        return phases.last { ($0["evidence"]?.intValue ?? 0) > 0 }?["id"]?.stringValue
+    }
+
+    /// Once the drawer has its Evidence, scrolls the drawer so the section is at the top.
+    private func scrollDrawerToEvidence() {
+        guard drawerScrollsToEvidence,
+              let section = drawerContent.arrangedSubviews.first(where: { $0.identifier?.rawValue == "queueFullWidth-queueDrawerEvidence" })
+        else { return }
+        drawerScrollsToEvidence = false
+        // Twice: a wrapping row learns its height in the first pass.
+        drawerOverlay.layoutSubtreeIfNeeded()
+        drawerOverlay.layoutSubtreeIfNeeded()
+        let top = section.convert(section.bounds, to: drawerDocument).minY
+        let maxY = max(0, drawerDocument.frame.height - drawerScroll.contentView.bounds.height)
+        drawerScroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(0, top - 8), maxY)))
+        drawerScroll.reflectScrolledClipView(drawerScroll.contentView)
     }
 
     // MARK: - Actions

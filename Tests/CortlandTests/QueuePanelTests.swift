@@ -606,6 +606,135 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertTrue(shown.contains { $0.contains("weakened tests: an agent may accept them") }, "\(shown)")
     }
 
+    // MARK: - Evidence in the drawer
+
+    /// A small PNG of one color.
+    private func png(_ path: String, _ color: NSColor, size: NSSize = NSSize(width: 640, height: 400)) throws {
+        let image = NSImage(size: size, flipped: false) { r in
+            color.setFill()
+            r.fill()
+            NSColor.white.setFill()
+            NSRect(x: r.midX - 60, y: r.midY - 30, width: 120, height: 60).fill()
+            return true
+        }
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation)))
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
+    }
+
+    private func evidenceItem(_ id: String, spec: String = "Show the evidence.") throws -> [String: Any] {
+        let folder = dir + "/reports/\(id)"
+        try png(folder + "/before.png", .systemBlue)
+        try png(folder + "/after.png", .systemGreen)
+        try "ok\n".write(toFile: folder + "/test-output.log", atomically: true, encoding: .utf8)
+        try FileManager.default.createDirectory(atPath: folder + "/notes", withIntermediateDirectories: true)
+        try "{}".write(toFile: folder + "/notes/result.json", atomically: true, encoding: .utf8)
+        let files: [[String: Any]] = [
+            ["path": folder + "/after.png", "name": "after.png", "kind": "image", "size": 1],
+            ["path": folder + "/before.png", "name": "before.png", "kind": "image", "size": 1],
+            ["path": folder + "/notes/result.json", "name": "notes/result.json", "kind": "text", "size": 2],
+            ["path": folder + "/test-output.log", "name": "test-output.log", "kind": "text", "size": 3],
+        ]
+        return ["id": id, "state": "done", "title": "Show evidence", "spec": spec, "report": "Done.", "evidence": files]
+    }
+
+    private func views<T: NSView>(_ v: NSView, _ type: T.Type) -> [T] {
+        ((v as? T).map { [$0] } ?? []) + v.subviews.flatMap { views($0, type) }
+    }
+
+    func testTheDrawerShowsEvidenceAsThumbnailsAndFileLinesAndOpensThem() throws {
+        let d = FakeDaemon()
+        let (vc, spy) = panel(d, items: [["id": "q1", "state": "done", "title": "Show evidence"]])
+        vc.view.frame = NSRect(x: 0, y: 0, width: 420, height: 800)
+        let it = try evidenceItem("q1")
+        d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
+        vc.openDrawer("q1", readOnly: true)
+        vc.view.layoutSubtreeIfNeeded()
+        let shown = texts(vc.view)
+        XCTAssertTrue(shown.contains("EVIDENCE"), "\(shown)")
+        // Right after Report.
+        let report = try XCTUnwrap(shown.firstIndex(of: "REPORT")), evidence = try XCTUnwrap(shown.firstIndex(of: "EVIDENCE"))
+        XCTAssertEqual(shown[report + 2], "EVIDENCE", "\(shown[report...])")
+        XCTAssertGreaterThan(evidence, report)
+
+        let thumbs = views(vc.view, QueueEvidenceThumb.self)
+        XCTAssertEqual(thumbs.map(\.path), [dir + "/reports/q1/after.png", dir + "/reports/q1/before.png"])
+        XCTAssertEqual(thumbs.first?.toolTip, dir + "/reports/q1/after.png")
+        XCTAssertEqual(thumbs.first?.frame.width, 120)
+        XCTAssertTrue(shown.contains("after.png") && shown.contains("before.png"), "\(shown)")
+        // Loaded off the main thread, scaled down.
+        let deadline = Date() + 5
+        while thumbs.contains(where: { $0.thumbnail == nil }) && Date() < deadline { pump() }
+        for t in thumbs {
+            let image = try XCTUnwrap(t.thumbnail, "\(t.path) never loaded")
+            XCTAssertLessThanOrEqual(max(image.width, image.height), 480)
+        }
+
+        let lines = views(vc.view, NSButton.self).filter { $0.identifier?.rawValue == "queueEvidenceFile" }
+        XCTAssertEqual(lines.map(\.title), ["notes/result.json", "test-output.log"])
+        let font = try XCTUnwrap(lines.first?.attributedTitle.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        XCTAssertTrue(font.isFixedPitch)
+        XCTAssertEqual(font.pointSize, QueueTextStyle.body.size(wide: false))
+        XCTAssertEqual(lines.first?.attributedTitle.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, AppTheme.accent)
+
+        // Text and images open in the editor.
+        lines.last?.performClick(nil)
+        thumbs.first?.mouseUp(with: try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
+                                                                         windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)))
+        XCTAssertEqual(spy.files, [dir + "/reports/q1/test-output.log", dir + "/reports/q1/after.png"])
+    }
+
+    func testTheDrawerHasNoEvidenceSectionWithoutEvidence() {
+        let d = FakeDaemon()
+        let (vc, _) = panel(d, items: [["id": "q1", "state": "done", "title": "Plain"]])
+        d.replies["queue_show"] = ["ok": true, "result": ["item": ["id": "q1", "state": "done", "title": "Plain", "report": "Done."]]]
+        vc.openDrawer("q1")
+        let shown = texts(vc.view)
+        XCTAssertTrue(shown.contains("REPORT"), "\(shown)")
+        XCTAssertFalse(shown.contains("EVIDENCE"), "\(shown)")
+        XCTAssertTrue(views(vc.view, QueueEvidenceThumb.self).isEmpty)
+        d.replies["queue_show"] = ["ok": true, "result": ["item": ["id": "q1", "state": "done", "title": "Plain", "evidence": [] as [Any]]]]
+        vc.openDrawer("q1")
+        XCTAssertFalse(texts(vc.view).contains("EVIDENCE"))
+    }
+
+    func testACardsEvidenceButtonOpensTheLatestPhaseWithEvidenceAtItsEvidence() throws {
+        let d = FakeDaemon()
+        let phases: [[String: Any]] = [["id": "q1", "evidence": 0], ["id": "q2", "evidence": 4], ["id": "q3", "evidence": 0]]
+        let (vc, _) = panel(d, items: [["id": "q1", "state": "done", "title": "One", "stack": "s1"],
+                                       ["id": "q2", "state": "done", "title": "Two", "stack": "s1"],
+                                       ["id": "q3", "state": "done", "title": "Three", "stack": "s1"]],
+                            stacks: [["id": "s1", "title": "Parser", "items": ["q1", "q2", "q3"],
+                                      "ready": ["branch": "queue/s1", "commit": "abc", "base": "def", "phases": phases, "evidence": 4]]])
+        vc.view.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+        let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        let card = try XCTUnwrap(needs.first { $0["role"]?.stringValue == "stack_ready" })
+        XCTAssertTrue(card["meta"]?.stringValue?.contains("4 evidence files") == true, "\(card)")
+        XCTAssertEqual(vc.needsCardEvidenceId(card), "q2")
+        let titles = vc.needsActions(card).compactMap { ($0 as? NSButton)?.title }
+        XCTAssertEqual(titles, ["Open PR", "Copy branch", "Open diff", "Evidence", "Dismiss"])
+        XCTAssertNotNil(button(vc.view, "Evidence"), "on the card")
+
+        let long = Array(repeating: "A long spec line that pushes Evidence below the fold.", count: 40).joined(separator: "\n")
+        d.replies["queue_show"] = ["ok": true, "result": ["item": try evidenceItem("q2", spec: long)]]
+        button(vc.view, "Evidence")?.performClick(nil)
+        XCTAssertEqual(vc.drawerId, "q2")
+        let heading = try XCTUnwrap(views(vc.view, NSTextField.self).first { $0.stringValue == "EVIDENCE" })
+        let scroll = try XCTUnwrap(heading.enclosingScrollView)
+        XCTAssertGreaterThan(scroll.contentView.bounds.minY, 100, "scrolled down to Evidence")
+        let visible = heading.convert(heading.bounds, to: scroll.contentView)
+        XCTAssertTrue(scroll.contentView.bounds.contains(visible), "\(visible) in \(scroll.contentView.bounds)")
+
+        // No evidence: no button; a held stack has it too.
+        let none: Object = ["id": .string("s1"), "role": .string("stack_ready"),
+                            "ready": .object(["phases": .array([.object(["id": .string("q1"), "evidence": .number(0)])])])]
+        XCTAssertNil(vc.needsCardEvidenceId(none))
+        XCTAssertFalse(vc.needsActions(none).contains { ($0 as? NSButton)?.title == "Evidence" })
+        let held: Object = ["id": .string("s1"), "role": .string("stack_held"),
+                            "held": .object(["phases": .array([.object(["id": .string("q3"), "evidence": .number(1)])])])]
+        XCTAssertEqual(vc.needsActions(held).compactMap { ($0 as? NSButton)?.title }, ["Evidence"])
+    }
+
     // MARK: - The rail, the sidebar and ⌃⇧Q
 
     func testControlShiftQTogglesTheQueuePanel() {
