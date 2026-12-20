@@ -6,8 +6,9 @@ on:
     branches: [main]
     # A docs-only change can't break the build or the tests.
     paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  # Every pull request, including one stacked on another branch, which a push
+  # run no longer covers.
   pull_request:
-    branches: [main]
     paths-ignore: ["**.md", "docs/**", "LICENSE"]
 
 permissions:
