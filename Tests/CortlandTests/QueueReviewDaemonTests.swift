@@ -780,7 +780,10 @@ while True:
         let it = item(repo, id)
         let fid = try XCTUnwrap(it.followups.first)
         XCTAssertNotEqual(item(repo, fid).state, .draft, "marked ready (and the runner, on, may start it)")
-        XCTAssertTrue(task(repo, it)?.log.contains { $0.text.contains("Follow-ups: \(fid) (marked ready).") } ?? false)
+        // The task's log is saved after the review history.
+        try waitUntil("the log names \(fid) as marked ready") {
+            self.task(repo, it)?.log.contains { $0.text.contains("Follow-ups: \(fid) (marked ready).") } ?? false
+        }
     }
 
     func testAcceptModeAcceptsIt() throws {

@@ -44,7 +44,7 @@ final class HeadlessChecksRowTests: XCTestCase {
         XCTAssertEqual(row.headlessChecks?.text, "still failing after 2 tries")
         XCTAssertEqual(D.checksColor(row.headlessChecks!), AppTheme.error)
         XCTAssertEqual(D.checksColor(HeadlessChecksState(checks("fixing"))!), AppTheme.warning)
-        XCTAssertEqual(D.checksColor(HeadlessChecksState(checks("passed"))!), AppTheme.mutedText)
+        XCTAssertEqual(D.checksColor(HeadlessChecksState(checks("passed"))!), AppTheme.secondaryText)
         XCTAssertGreaterThan(D.rowHeight(row), D.rowHeight(rows([worker(.done, nil)])[0]), "one more line")
     }
 

@@ -60,7 +60,7 @@ final class ThemeContrastTests: XCTestCase {
         let palette = ResolvedPalette(ThemeDefinition.catppuccinMocha.palette, appearance: .dark)
         let colors = PaletteThemeColors(p: palette)
         XCTAssertEqual(colors.secondaryText, palette.overlay0)
-        XCTAssertEqual(colors.inactiveTabText, palette.overlay0)
+        XCTAssertEqual(colors.inactiveTabText, palette.overlay2)
         // Black stays surface1, white stays subtext1 in dark themes.
         let ansi = palette.ansi16
         XCTAssertEqual(UInt16((palette.surface1.usingColorSpace(.sRGB)!.redComponent * 65535).rounded()), ansi[0].red)

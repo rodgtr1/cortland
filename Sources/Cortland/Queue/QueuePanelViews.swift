@@ -4,12 +4,42 @@ import CortlandDaemonProtocol
 
 // Small views the queue panel and full-tab queue view are built from.
 
+/// Named text styles for the Queue view, scaling cleanly between the narrow
+/// sidebar and the wide full-tab layout.
+enum QueueTextStyle {
+    case title
+    case body
+    case secondary
+    case heading
+
+    func size(wide: Bool) -> CGFloat {
+        switch self {
+        case .title: return wide ? 14 : 13
+        case .body: return wide ? 13 : 12
+        case .secondary: return wide ? 12 : 11
+        case .heading: return wide ? 12 : 11
+        }
+    }
+
+    var defaultWeight: NSFont.Weight {
+        switch self {
+        case .heading: return .semibold
+        default: return .regular
+        }
+    }
+
+    func font(wide: Bool, weight: NSFont.Weight? = nil) -> NSFont {
+        NSFont.systemFont(ofSize: size(wide: wide), weight: weight ?? defaultWeight)
+    }
+}
+
 /// The app's action button. It runs a closure, or a target and action.
 final class QueueActionButton: NSButton {
     var onClick: (() -> Void)?
     private var isPrimary = false
     private var isDanger = false
     private var fontSize: CGFloat = 12
+    private var buttonControlSize: NSControl.ControlSize = .small
     private var isRestyling = false
 
     override var isEnabled: Bool { didSet { restyle() } }
@@ -17,17 +47,30 @@ final class QueueActionButton: NSButton {
 
     /// Colors live in the attributed title, so a new title or state needs them again.
     private func restyle() {
-        guard isPrimary || isDanger, !isRestyling else { return }
+        guard !isRestyling else { return }
         isRestyling = true
         defer { isRestyling = false }
-        if isEnabled {
-            AppTheme.styleButton(self, primary: isPrimary, danger: isDanger, fontSize: fontSize)
-        } else {
-            bezelColor = nil
-            attributedTitle = NSAttributedString(string: title, attributes: [
-                .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
-                .foregroundColor: AppTheme.mutedText,
-            ])
+        if isPrimary || isDanger {
+            if isEnabled {
+                AppTheme.styleButton(
+                    self,
+                    primary: isPrimary,
+                    danger: isDanger,
+                    fontSize: fontSize,
+                    controlSize: buttonControlSize
+                )
+            } else {
+                bezelColor = nil
+                controlSize = buttonControlSize
+                font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+                attributedTitle = NSAttributedString(string: title, attributes: [
+                    .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
+                    .foregroundColor: AppTheme.mutedText,
+                ])
+            }
+        } else if isBordered {
+            controlSize = buttonControlSize
+            font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
         }
     }
 
@@ -47,22 +90,26 @@ final class QueueActionButton: NSButton {
     }
 
     convenience init(_ title: String, primary: Bool = false, danger: Bool = false, fontSize: CGFloat = 12,
-                     target: AnyObject?, action: Selector?) {
+                     controlSize: NSControl.ControlSize = .small, target: AnyObject?, action: Selector?) {
         self.init(title: title, target: target, action: action)
         self.isPrimary = primary
         self.isDanger = danger
         self.fontSize = fontSize
-        AppTheme.styleButton(self, primary: primary, danger: danger, fontSize: fontSize)
+        self.buttonControlSize = controlSize
+        AppTheme.styleButton(self, primary: primary, danger: danger, fontSize: fontSize, controlSize: controlSize)
     }
 
-    convenience init(_ title: String, primary: Bool = false, danger: Bool = false, onClick: @escaping () -> Void) {
+    convenience init(_ title: String, primary: Bool = false, danger: Bool = false, fontSize: CGFloat = 12,
+                     controlSize: NSControl.ControlSize = .small, onClick: @escaping () -> Void) {
         self.init(title: title, target: nil, action: nil)
         self.onClick = onClick
         self.isPrimary = primary
         self.isDanger = danger
+        self.fontSize = fontSize
+        self.buttonControlSize = controlSize
         target = self
         action = #selector(clicked)
-        AppTheme.styleButton(self, primary: primary, danger: danger)
+        AppTheme.styleButton(self, primary: primary, danger: danger, fontSize: fontSize, controlSize: controlSize)
         setAccessibilityLabel(title)
     }
 
@@ -88,6 +135,7 @@ final class QueuePillButton: NSView {
         selected: Bool = false,
         fromAgent: Bool = false,
         unlisted: Bool = false,
+        wide: Bool = false,
         tip: String? = nil,
         onClick: @escaping () -> Void
     ) {
@@ -102,13 +150,13 @@ final class QueuePillButton: NSView {
 
         let attr = NSMutableAttributedString(string: text, attributes: [
             .font: unlisted
-                ? NSFont.monospacedSystemFont(ofSize: 11.5, weight: selected ? .semibold : .regular)
-                : NSFont.systemFont(ofSize: 12, weight: selected ? .semibold : .regular),
+                ? NSFont.monospacedSystemFont(ofSize: QueueTextStyle.secondary.size(wide: wide), weight: selected ? .semibold : .regular)
+                : QueueTextStyle.body.font(wide: wide, weight: selected ? .semibold : .regular),
             .foregroundColor: selected ? AppTheme.primaryText : AppTheme.secondaryText,
         ])
         if fromAgent {
             attr.append(NSAttributedString(string: " \u{2726}", attributes: [
-                .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+                .font: QueueTextStyle.secondary.font(wide: wide, weight: .medium),
                 .foregroundColor: AppTheme.accent,
             ]))
         }
@@ -427,6 +475,7 @@ final class QueueMetroStationView: NSView {
         connectorDone: Bool,
         fixes: [(dot: String, role: String, label: String, status: String, onClick: (() -> Void)?)],
         actionButton: NSView? = nil,
+        wide: Bool = true,
         onClick: (() -> Void)? = nil
     ) {
         self.onClick = onClick
@@ -456,7 +505,7 @@ final class QueueMetroStationView: NSView {
             lineView.heightAnchor.constraint(equalToConstant: 1.5),
         ])
 
-        let titleField = QueueUI.label(label, size: 12.5, weight: .medium, color: AppTheme.primaryText, wraps: true)
+        let titleField = QueueUI.label(label, style: .body, wide: wide, weight: .medium, color: AppTheme.primaryText, wraps: true)
         titleField.isSelectable = false
         let statusColor: NSColor = {
             switch role {
@@ -467,7 +516,7 @@ final class QueueMetroStationView: NSView {
             default: return AppTheme.secondaryText
             }
         }()
-        let statusField = QueueUI.label(status, size: 11, color: statusColor, wraps: true)
+        let statusField = QueueUI.label(status, style: .secondary, wide: wide, color: statusColor, wraps: true)
         statusField.isSelectable = false
 
         var stackItems: [NSView] = [rail, titleField, statusField]
@@ -476,9 +525,9 @@ final class QueueMetroStationView: NSView {
         for fix in fixes {
             let fDot = QueueDotView(dot: fix.dot, role: fix.role, size: 8)
             fDot.onClick = fix.onClick
-            let fTitle = QueueUI.label(fix.label, size: 11.5, weight: .regular, color: AppTheme.primaryText, wraps: true)
+            let fTitle = QueueUI.label(fix.label, style: .body, wide: wide, weight: .regular, color: AppTheme.primaryText, wraps: true)
             fTitle.isSelectable = false
-            let fStatus = QueueUI.label(fix.status, size: 10.5, color: QueueDotView.color(role: fix.role), wraps: true)
+            let fStatus = QueueUI.label(fix.status, style: .secondary, wide: wide, color: QueueDotView.color(role: fix.role), wraps: true)
             fStatus.isSelectable = false
             let fText = QueueUI.vstack([fTitle, fStatus], spacing: 1)
             let fRow = QueueClickRow(views: [fDot, fText])
@@ -512,7 +561,13 @@ final class QueueMetroStationView: NSView {
 }
 
 enum QueueUI {
-    static func label(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
+    static func label(_ text: String, style: QueueTextStyle = .body, wide: Bool = false,
+                      weight: NSFont.Weight? = nil, color: NSColor = AppTheme.primaryText,
+                      wraps: Bool = true) -> NSTextField {
+        label(text, size: style.size(wide: wide), weight: weight ?? style.defaultWeight, color: color, wraps: wraps)
+    }
+
+    static func label(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular,
                       color: NSColor = AppTheme.primaryText, wraps: Bool = true) -> NSTextField {
         let l = wraps ? NSTextField(wrappingLabelWithString: text) : NSTextField(labelWithString: text)
         l.font = NSFont.systemFont(ofSize: size, weight: weight)
@@ -524,8 +579,8 @@ enum QueueUI {
         return l
     }
 
-    static func heading(_ text: String, tip: String = "") -> NSTextField {
-        let l = label(text.uppercased(), size: 10.5, weight: .semibold, color: AppTheme.secondaryText, wraps: false)
+    static func heading(_ text: String, wide: Bool = false, tip: String = "") -> NSTextField {
+        let l = label(text.uppercased(), style: .heading, wide: wide, color: AppTheme.secondaryText, wraps: false)
         if !tip.isEmpty { l.toolTip = tip }
         return l
     }
