@@ -250,7 +250,7 @@ final class ChangesPanelViewController: NSViewController {
     private var topStack: NSStackView!
     private var createFormView: NSView!
     private var branchInput: NSTextField!
-    private var createButton: NSButton!
+    private var createButton: QueueActionButton!
     private var agentChoiceButtons: [WorktreeAgent: NSButton] = [:]
 
     private var messageStack: NSStackView!
@@ -316,7 +316,7 @@ final class ChangesPanelViewController: NSViewController {
     private var commitScrollView: NSScrollView!
     private var commitMessageTextView: CommitMessageTextView!
     private var stagedCountLabel: NSTextField!
-    private var commitButton: NSButton!
+    private var commitButton: QueueActionButton!
     private var finishButton: NSButton!
 
     private var themeObserver: ThemeObserver?
@@ -623,10 +623,7 @@ final class ChangesPanelViewController: NSViewController {
         branchInput.delegate = self
         branchInput.translatesAutoresizingMaskIntoConstraints = false
 
-        createButton = NSButton(title: "Create", target: self, action: #selector(createWorktreeSubmitted))
-        createButton.bezelStyle = .rounded
-        createButton.controlSize = .small
-        createButton.bezelColor = AppTheme.accent
+        createButton = QueueActionButton("Create", primary: true) { [weak self] in self?.createWorktreeSubmitted() }
         createButton.isEnabled = false
         createButton.translatesAutoresizingMaskIntoConstraints = false
 
@@ -691,9 +688,7 @@ final class ChangesPanelViewController: NSViewController {
         }
 
         removeOfferButton = NSButton(title: "", target: self, action: #selector(removeOfferClicked))
-        removeOfferButton.bezelStyle = .rounded
-        removeOfferButton.controlSize = .small
-        removeOfferButton.font = NSFont.systemFont(ofSize: 11)
+        AppTheme.styleButton(removeOfferButton)
 
         messageStack = NSStackView(views: [activityRow, messageLabel, detailLabel, removeOfferButton])
         messageStack.orientation = .vertical
@@ -1111,16 +1106,12 @@ final class ChangesPanelViewController: NSViewController {
         stagedCountLabel.translatesAutoresizingMaskIntoConstraints = false
         commitContainer.addSubview(stagedCountLabel)
 
-        commitButton = NSButton(title: "Commit", target: self, action: #selector(commitClicked))
-        commitButton.bezelStyle = .rounded
-        commitButton.controlSize = .small
-        commitButton.bezelColor = AppTheme.accent
+        commitButton = QueueActionButton("Commit", primary: true) { [weak self] in self?.commitClicked() }
         commitButton.isEnabled = false
         commitButton.translatesAutoresizingMaskIntoConstraints = false
 
         finishButton = NSButton(title: "Finish \u{25BE}", target: self, action: #selector(finishClicked))
-        finishButton.bezelStyle = .rounded
-        finishButton.controlSize = .small
+        AppTheme.styleButton(finishButton)
         finishButton.isHidden = true
         finishButton.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1153,8 +1144,7 @@ final class ChangesPanelViewController: NSViewController {
     }
 
     private func makeSmallButton(title: String, action: Selector, primary: Bool = false) -> NSButton {
-        let b = NSButton(title: title, target: self, action: action)
-        AppTheme.styleButton(b, primary: primary, fontSize: 12)
+        let b = QueueActionButton(title, primary: primary, target: self, action: action)
         b.translatesAutoresizingMaskIntoConstraints = false
         return b
     }
@@ -1283,6 +1273,8 @@ final class ChangesPanelViewController: NSViewController {
         rebuildPullRequestSection()
         renderWorktreeMessages()
         updateAgentChoiceStyles()
+        updateCommitControls()
+        updateCreateFormEnabled()
     }
 
     // MARK: - Model -> View sync

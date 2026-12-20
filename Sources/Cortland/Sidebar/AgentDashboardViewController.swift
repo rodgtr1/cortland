@@ -1406,8 +1406,7 @@ private final class ApprovalCardView: NSView {
         let rejectButton = NSButton(title: "Reject", target: self, action: #selector(rejectClicked))
         AppTheme.styleButton(rejectButton)
 
-        let approveButton = NSButton(title: "Approve", target: self, action: #selector(approveClicked))
-        AppTheme.styleButton(approveButton, primary: true)
+        let approveButton = QueueActionButton("Approve", primary: true, target: self, action: #selector(approveClicked))
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)

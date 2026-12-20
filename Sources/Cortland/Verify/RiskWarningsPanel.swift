@@ -81,6 +81,7 @@ final class RiskWarningsPanel: NSObject, NSWindowDelegate {
         note.textColor = .secondaryLabelColor
         let closeButton = NSButton(title: "Close", target: self, action: #selector(closeClicked))
         closeButton.keyEquivalent = "\u{1b}"
+        AppTheme.styleButton(closeButton)
 
         for v in [scroll, errorLabel, note, closeButton] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
@@ -156,11 +157,13 @@ final class RiskWarningsPanel: NSObject, NSWindowDelegate {
         text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let show = NSButton(title: "Show change", target: self, action: #selector(showChangeClicked(_:)))
-        show.bezelStyle = .rounded
+        AppTheme.styleButton(show)
         show.tag = tag
         show.isHidden = !Self.showsChange(w)
 
         let ignore = NSPopUpButton(frame: .zero, pullsDown: true)
+        ignore.controlSize = .small
+        ignore.font = NSFont.systemFont(ofSize: 12)
         ignore.addItem(withTitle: "Ignore")
         for (title, scope) in [("Ignore this one", RiskScope.warning), ("Ignore this rule in this file", .file),
                                ("Ignore this rule in this project", .project)] {

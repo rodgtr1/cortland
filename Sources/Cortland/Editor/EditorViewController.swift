@@ -1128,9 +1128,7 @@ class EditorViewController: NSViewController {
         let reload = NSButton(title: "Reload", target: self, action: #selector(reloadTapped))
         let keep = NSButton(title: "Keep Mine", target: self, action: #selector(keepTapped))
         for button in [reload, keep] {
-            button.bezelStyle = .rounded
-            button.controlSize = .small
-            button.font = NSFont.systemFont(ofSize: 11)
+            AppTheme.styleButton(button)
             button.translatesAutoresizingMaskIntoConstraints = false
         }
         reload.keyEquivalent = ""

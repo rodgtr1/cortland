@@ -507,10 +507,7 @@ final class UncommittedChangesViewController: NSViewController {
 
     private func makeScopeBarButton(title: String, action: Selector) -> NSButton {
         let button = NSButton(title: title, target: self, action: action)
-        button.bezelStyle = .rounded
-        button.controlSize = .small
-        button.font = NSFont.systemFont(ofSize: 11)
-        button.refusesFirstResponder = true
+        AppTheme.styleButton(button)
         button.setContentCompressionResistancePriority(.required, for: .horizontal)
         button.translatesAutoresizingMaskIntoConstraints = false
         return button
@@ -1464,9 +1461,7 @@ final class UncommittedChangesViewController: NSViewController {
 
         let title = "Show \(remaining.formatted()) more \(remaining == 1 ? "line" : "lines")"
         let button = NSButton(title: title, target: self, action: #selector(showFullDiffClicked(_:)))
-        button.bezelStyle = .rounded
-        button.controlSize = .small
-        button.refusesFirstResponder = true
+        AppTheme.styleButton(button)
         button.identifier = NSUserInterfaceItemIdentifier(path)
         button.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1920,8 +1915,7 @@ final class UncommittedChangesViewController: NSViewController {
 
     private func makeResolveButton(_ title: String, absolutePath: String, index: Int, choice: MergeConflictResolution) -> NSButton {
         let button = ConflictResolveButton(title: title, target: self, action: #selector(resolveClicked(_:)))
-        button.bezelStyle = .rounded
-        button.controlSize = .small
+        AppTheme.styleButton(button)
         button.filePath = absolutePath
         button.conflictIndex = index
         button.resolution = choice
@@ -1940,8 +1934,7 @@ final class UncommittedChangesViewController: NSViewController {
         row.addArrangedSubview(label)
 
         let stage = ConflictResolveButton(title: "Stage (mark resolved)", target: self, action: #selector(stageResolvedClicked(_:)))
-        stage.bezelStyle = .rounded
-        stage.controlSize = .small
+        AppTheme.styleButton(stage)
         stage.filePath = relativePath
         row.addArrangedSubview(stage)
 
@@ -2458,20 +2451,14 @@ final class UncommittedChangesViewController: NSViewController {
         count.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         count.translatesAutoresizingMaskIntoConstraints = false
 
-        let primary = NSButton(title: "", target: self, action: #selector(reviewPrimaryClicked))
-        primary.bezelStyle = .rounded
-        primary.controlSize = .small
+        let primary = QueueActionButton("", primary: true, target: self, action: #selector(reviewPrimaryClicked))
         primary.toolTip = "⌘↩"
-        primary.refusesFirstResponder = true
         primary.lineBreakMode = .byTruncatingMiddle
         primary.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         primary.translatesAutoresizingMaskIntoConstraints = false
 
-        let discard = NSButton(title: "Discard", target: self, action: #selector(reviewDiscardClicked))
-        discard.bezelStyle = .rounded
-        discard.controlSize = .small
+        let discard = QueueActionButton("Discard", danger: true, target: self, action: #selector(reviewDiscardClicked))
         discard.toolTip = "Remove all comments"
-        discard.refusesFirstResponder = true
         discard.setContentCompressionResistancePriority(.required, for: .horizontal)
         discard.translatesAutoresizingMaskIntoConstraints = false
 
