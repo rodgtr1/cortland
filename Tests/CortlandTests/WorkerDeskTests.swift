@@ -790,6 +790,55 @@ final class WorkerDeskTests: XCTestCase {
         XCTAssertTrue(terminal.hasUnsentInput)
     }
 
+    func testShiftedPunctuationInClaudesKeyboardModeSendsPlainText() throws {
+        let (terminal, view) = try runningKittyCat()
+        defer { terminal.terminateProcess() }
+        view.getTerminal().resize(cols: 80, rows: 24)
+        // On macOS, NSEvent.charactersIgnoringModifiers still applies Shift, so
+        // `plain` matches `characters` for shifted punctuation.
+        let shiftedKeys: [(String, UInt16)] = [
+            ("?", 44), ("!", 18), (":", 41), ("\"", 39), ("<", 43), (">", 47),
+        ]
+        for (char, code) in shiftedKeys {
+            try press(view, char, plain: char, code: code, .shift)
+        }
+        waitUntil("cat echoes every shifted punctuation key as plain text") {
+            let line = view.getTerminal().getLine(row: 0)?.translateToString(trimRight: true) ?? ""
+            return line == "?!:\"<>"
+        }
+        XCTAssertTrue(terminal.hasUnsentInput)
+    }
+
+    func testShiftedPunctuationInReportAllKeysModeNormalizesCsiU() throws {
+        let terminal = try runningCat(["/bin/sh", "-c", #"stty raw -echo; printf '\033[>13u'; exec cat -v"#])
+        defer { terminal.terminateProcess() }
+        let view = try terminalView(of: terminal)
+        view.getTerminal().resize(cols: 80, rows: 24)
+        waitUntil("report-all-keys mode is on") { view.getTerminal().keyboardEnhancementFlags.rawValue == 13 }
+        try press(view, "?", plain: "?", code: 44, .shift)
+        type(view, "\n")
+        waitUntil("cat -v echoes normalized CSI 47:63;2u") {
+            let line = view.getTerminal().getLine(row: 0)?.translateToString(trimRight: true) ?? ""
+            return line == "^[[47:63;2u"
+        }
+    }
+
+    func testKittyKeyboardFixNormalizesMalformedShiftedPunctuationOnly() {
+        func fix(_ s: String) -> String {
+            String(decoding: KittyKeyboardFix.normalizeShiftedPunctuation(Array(s.utf8)[...]), as: UTF8.self)
+        }
+        XCTAssertEqual(fix("\u{1B}[63:63:47;2u"), "\u{1B}[47:63;2u")
+        XCTAssertEqual(fix("\u{1B}[63:63:47;2:2u"), "\u{1B}[47:63;2:2u")
+        XCTAssertEqual(fix("\u{1B}[63:63:47;2;63u"), "\u{1B}[47:63;2;63u")
+        XCTAssertEqual(fix("\u{1B}[63:63:47;6u"), "\u{1B}[47:63;6u")
+        XCTAssertEqual(fix("\u{1B}[33:33:49;2u"), "\u{1B}[49:33;2u")
+        // Unchanged cases
+        XCTAssertEqual(fix("\u{1B}[97:65;2u"), "\u{1B}[97:65;2u")
+        XCTAssertEqual(fix("\u{1B}[228::39;1u"), "\u{1B}[228::39;1u")
+        XCTAssertEqual(fix("\u{1B}[27u"), "\u{1B}[27u")
+        XCTAssertEqual(fix("?"), "?")
+    }
+
     func testAFilteredProgrammaticSendDoesNotSwallowTheNextKeystroke() throws {
         let terminal = try runningCat()
         defer { terminal.terminateProcess() }

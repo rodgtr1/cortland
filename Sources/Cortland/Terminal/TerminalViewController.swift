@@ -484,10 +484,28 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
         // program's queries: the user didn't type them, so
         // they must not count as "the user is working" (that flipped a finished
         // agent back to Working whenever its tab was activated).
-        if !isEmulatorSending, !MouseReportClassifier.isTerminalGeneratedReport(data) {
-            onInput?(data)
+        let outgoing = isEmulatorSending ? data : KittyKeyboardFix.normalizeShiftedPunctuation(data)
+        if !isEmulatorSending, !MouseReportClassifier.isTerminalGeneratedReport(outgoing) {
+            onInput?(outgoing)
         }
-        pty.send(data)
+        pty.send(outgoing)
+    }
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        let flags = getTerminal().keyboardEnhancementFlags
+        if !flags.isEmpty, !flags.contains(.reportAllKeys),
+           let text = (string as? String) ?? (string as? NSAttributedString)?.string,
+           !text.isEmpty,
+           !text.unicodeScalars.contains(where: { $0.value < 0x20 || (0x7F...0x9F).contains($0.value) }) {
+            // SwiftTerm's KittyKeyboardEncoder breaks out of the plain-text fast
+            // path whenever `.reportAlternates` and Shift are active, even without
+            // `.reportAllKeys`. Per the Kitty keyboard protocol, plain and
+            // Shift-only text keys stay plain UTF-8 unless `.reportAllKeys` is on.
+            unmarkText()
+            send(txt: text)
+            return
+        }
+        super.insertText(string, replacementRange: replacementRange)
     }
 
     // MARK: - Replay
