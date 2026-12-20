@@ -50,7 +50,7 @@ Cortland to Applications. To build it yourself, see [Quick Start](#quick-start).
 
 **Terminal**: SwiftTerm-powered emulation, auto-detected shell, cwd + git
 branch in the tab title, Catppuccin Mocha/Latte themes (or drop in your own
-JSON palette), tabs, up to 16 panes per tab, and full session restore
+JSON palette), tabs, up to 16 panes per tab, and optional session restore
 (tabs/panes/cwd) across restarts. Agents [keep running when you
 quit](#agents-keep-running-when-you-quit).
 
