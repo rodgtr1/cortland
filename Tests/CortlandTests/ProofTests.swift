@@ -377,12 +377,10 @@ final class ProofTests: XCTestCase {
         XCTAssertFalse(TaskBoard.brief(task: queued, worker: queued.workers[0]).contains(Proof.guidance),
                        "the queue takes no proof")
         XCTAssertTrue(Proof.askText.contains(Proof.guidance))
-        XCTAssertTrue(Proof.paneAskText.contains(Proof.guidance))
+        XCTAssertTrue(Proof.askText.contains("only time"))
         // Typed into a terminal, which takes at most 1024 bytes of a line.
-        for mail in [Proof.askText, Proof.paneAskText] {
-            for line in AgentMail.wrap(from: "", mail, attributes: [("kind", "proof")]).split(separator: "\n") {
-                XCTAssertLessThan(line.utf8.count, 1024)
-            }
+        for line in AgentMail.wrap(from: "", Proof.askText, attributes: [("kind", "proof")]).split(separator: "\n") {
+            XCTAssertLessThan(line.utf8.count, 1024)
         }
         let skill = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent(".claude/skills/cortland-panes/SKILL.md")
@@ -578,15 +576,12 @@ final class ProofTests: XCTestCase {
         XCTAssertEqual(row.title, "Proof ready")
         XCTAssertEqual(row.root, "/r")
         XCTAssertTrue(row.text.contains("Restyled the header"))
-    }
-
-    func testAPaneIsAskedOnlyForInterfaceChangesWithoutProof() {
-        XCTAssertTrue(ProofInbox.asksPane(turnFiles: ["src/App.tsx"], config: Proof.Config(), hasProof: false))
-        XCTAssertFalse(ProofInbox.asksPane(turnFiles: ["src/App.tsx"], config: Proof.Config(), hasProof: true))
-        XCTAssertFalse(ProofInbox.asksPane(turnFiles: ["lib/feed.py"], config: Proof.Config(), hasProof: false))
-        XCTAssertFalse(ProofInbox.asksPane(turnFiles: ["src/App.tsx"], config: Proof.Config(never: ["src/**"]), hasProof: false))
-        XCTAssertTrue(Proof.paneAskText.contains("once per turn"))
-        XCTAssertTrue(Proof.askText.contains("only time"))
+        let wanted = Proof.toJSON(try parse(#"{"summary": "Fixed RSS dates", "parts": [{"asked": "a"}], "want": "card"}"#))
+        let wantedRow = try XCTUnwrap(ProofInbox.row(task: nil, worker: nil, paneProof: wanted, paneDone: true,
+                                                     turnFiles: ["lib/feed.py"], root: "/r", risky: false,
+                                                     checksText: "", config: Proof.Config()))
+        XCTAssertEqual(wantedRow.level, .card)
+        XCTAssertEqual(wantedRow.title, "Proof ready")
     }
 
     // MARK: - Steps and CDP messages

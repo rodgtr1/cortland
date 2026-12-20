@@ -1743,12 +1743,6 @@ extension Proof {
         + "without expect is shown, not trusted. List every part of the request, including ones you couldn't "
         + "prove.\n" + guidance + " This is the only time Cortland asks."
 
-    /// The mail that asks a plain pane once a turn, when it changed interface files.
-    public static let paneAskText =
-        "You changed interface files this turn and sent no proof. " + askText.replacingOccurrences(
-            of: "You changed files and sent no proof. ", with: "").replacingOccurrences(
-            of: " This is the only time Cortland asks.", with: " Cortland asks once per turn.")
-
     /// Why `cortland-ctl proof` is refused from a queue item's worker or reviewer.
     public static let queueRefusalText =
         "proof isn't for queue items: the queue runs the repository's checks when you report, and its reviewer and "

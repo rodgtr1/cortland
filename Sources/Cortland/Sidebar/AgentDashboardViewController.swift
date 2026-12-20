@@ -461,12 +461,6 @@ final class AgentDashboardViewController: NSViewController {
                     currentState: pane.agentState,
                     currentTurnStartedAt: pane.terminalViewController?.turnSnapshotRequestedAt
                 )
-                // A pane on no task that changed interface files is asked once a turn for proof.
-                if pane.agentState == .done, result.turnStartedAt == pane.terminalViewController?.turnSnapshotRequestedAt {
-                    ProofCenter.shared.askPaneIfDue(paneID: paneID, turnStartedAt: result.turnStartedAt,
-                                                    turnFiles: result.files.map(\.path),
-                                                    root: result.repositoryRoot ?? pane.currentDirectory)
-                }
                 self.reload()
             }
         }
