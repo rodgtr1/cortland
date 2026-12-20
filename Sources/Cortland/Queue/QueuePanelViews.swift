@@ -473,7 +473,7 @@ final class QueueMetroStationView: NSView {
         status: String,
         showConnector: Bool,
         connectorDone: Bool,
-        fixes: [(dot: String, role: String, label: String, status: String, onClick: (() -> Void)?)],
+        fixes: [(id: String, dot: String, role: String, label: String, status: String, onClick: (() -> Void)?)],
         actionButton: NSView? = nil,
         wide: Bool = true,
         onClick: (() -> Void)? = nil
@@ -536,6 +536,7 @@ final class QueueMetroStationView: NSView {
             fRow.spacing = 6
             fRow.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 0, right: 0)
             fRow.onClick = fix.onClick
+            fRow.identifier = NSUserInterfaceItemIdentifier("queueStation-\(fix.id)")
             stackItems.append(fRow)
         }
 

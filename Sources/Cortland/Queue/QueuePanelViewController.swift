@@ -334,11 +334,16 @@ final class QueuePanelViewController: NSViewController {
         }
         let loose = (model.view["loose"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !loose.isEmpty {
-            out.append(QueueUI.heading("Loose items", wide: wide, tip: "Items in no stack."))
-            for s in loose {
-                out.append(stationRow(s, depth: 0, wide: wide))
-                for f in (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) {
-                    out.append(stationRow(f, depth: f["depth"]?.intValue ?? 1, wide: wide))
+            if wide {
+                if !tracks.isEmpty { out.append(QueueDivider()) }
+                out.append(makeFullWidth(wideLooseView(loose)))
+            } else {
+                out.append(QueueUI.heading("Loose items", tip: "Items in no stack."))
+                for s in loose {
+                    out.append(stationRow(s, depth: 0))
+                    for f in (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) {
+                        out.append(stationRow(f, depth: f["depth"]?.intValue ?? 1))
+                    }
                 }
             }
         }
@@ -1121,41 +1126,72 @@ final class QueuePanelViewController: NSViewController {
             leftItems.append(QueueUI.buttons(leftButtons))
         }
         let leftCol = QueueUI.vstack(leftItems, spacing: 6)
-        leftCol.translatesAutoresizingMaskIntoConstraints = false
         progress.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
 
-        let stationViews: [NSView] = stations.enumerated().map { idx, s in
-            let sid2 = s["id"]?.stringValue ?? ""
-            let fixTuples = (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue).map { f in
-                let fid = f["id"]?.stringValue ?? ""
-                return (
-                    dot: f["dot"]?.stringValue ?? "ring",
-                    role: f["role"]?.stringValue ?? "",
-                    label: f["label"]?.stringValue ?? fid,
-                    status: f["timing"]?.stringValue ?? f["status"]?.stringValue ?? "",
-                    onClick: { [weak self] in self?.openDrawer(fid) } as (() -> Void)?
-                )
-            }
-            var actionBtn: NSView?
-            if s["state"]?.stringValue == "draft" {
-                actionBtn = queueButton("Mark ready", wide: true) { [weak self] in self?.act("queue_ready", sid2) }
-            } else if s["state"]?.stringValue == "ready" && s["unready"]?.boolValue == true {
-                actionBtn = queueButton("Move to draft", wide: true) { [weak self] in self?.act("queue_unready", sid2) }
-            }
-            return QueueMetroStationView(
-                dot: s["dot"]?.stringValue ?? "ring",
-                role: s["role"]?.stringValue ?? "",
-                label: s["label"]?.stringValue ?? sid2,
-                status: s["timing"]?.stringValue ?? s["status"]?.stringValue ?? "",
-                showConnector: idx < stations.count - 1,
-                connectorDone: s["role"]?.stringValue == "done",
-                fixes: fixTuples,
-                actionButton: actionBtn,
-                wide: true,
-                onClick: { [weak self] in self?.openDrawer(sid2) }
+        return wideRow(leftCol, stations: stations.enumerated().map { idx, s in
+            metroStation(s, showConnector: idx < stations.count - 1)
+        })
+    }
+
+    /// The loose items in the full tab, laid out as a track's row: no
+    /// connectors or progress bar, since they have no order.
+    private func wideLooseView(_ loose: [Object]) -> NSView {
+        let items = loose.flatMap { [$0] + ($0["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) }
+        let open = items.filter { !["done", "dropped"].contains($0["state"]?.stringValue ?? "") }.count
+        let title = QueueUI.label("Loose items", style: .title, wide: true, weight: .semibold, wraps: true)
+        title.toolTip = "Items in no stack."
+        let leftCol = QueueUI.vstack([
+            title,
+            QueueUI.label("\(open) open", style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true),
+        ], spacing: 6)
+        return wideRow(leftCol, stations: loose.map { metroStation($0, showConnector: false) })
+    }
+
+    /// A phase or loose item in the full tab, with its button and fixes under it.
+    private func metroStation(_ s: Object, showConnector: Bool) -> NSView {
+        let id = s["id"]?.stringValue ?? ""
+        let fixTuples = (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue).map { f in
+            let fid = f["id"]?.stringValue ?? ""
+            return (
+                id: fid,
+                dot: f["dot"]?.stringValue ?? "ring",
+                role: f["role"]?.stringValue ?? "",
+                label: f["label"]?.stringValue ?? fid,
+                status: f["timing"]?.stringValue ?? f["status"]?.stringValue ?? "",
+                onClick: { [weak self] in self?.openDrawer(fid) } as (() -> Void)?
             )
         }
+        let station = QueueMetroStationView(
+            dot: s["dot"]?.stringValue ?? "ring",
+            role: s["role"]?.stringValue ?? "",
+            label: s["label"]?.stringValue ?? id,
+            status: s["timing"]?.stringValue ?? s["status"]?.stringValue ?? "",
+            showConnector: showConnector,
+            connectorDone: s["role"]?.stringValue == "done",
+            fixes: fixTuples,
+            actionButton: stationButton(s, wide: true),
+            wide: true,
+            onClick: { [weak self] in self?.openDrawer(id) }
+        )
+        station.identifier = NSUserInterfaceItemIdentifier("queueStation-\(id)")
+        return station
+    }
 
+    /// "Mark ready" or "Move to draft", when the item's state allows one.
+    private func stationButton(_ s: Object, wide: Bool) -> NSView? {
+        let id = s["id"]?.stringValue ?? ""
+        if s["state"]?.stringValue == "draft" {
+            return queueButton("Mark ready", wide: wide) { [weak self] in self?.act("queue_ready", id) }
+        }
+        if s["state"]?.stringValue == "ready" && s["unready"]?.boolValue == true {
+            return queueButton("Move to draft", wide: wide) { [weak self] in self?.act("queue_unready", id) }
+        }
+        return nil
+    }
+
+    /// The full tab's row: a title column, and stations wrapping beside it.
+    private func wideRow(_ leftCol: NSView, stations stationViews: [NSView]) -> NSView {
+        leftCol.translatesAutoresizingMaskIntoConstraints = false
         let rightFlow = QueueFlowView(views: stationViews, hSpacing: 14, vSpacing: 16, fixedItemWidth: 190)
 
         let row = NSView()
@@ -1227,9 +1263,9 @@ final class QueuePanelViewController: NSViewController {
                 dotItems.append(seg)
             }
             if expanded {
-                rows.append(stationRow(s, depth: 0, wide: false))
+                rows.append(stationRow(s, depth: 0))
                 for f in (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) {
-                    rows.append(stationRow(f, depth: f["depth"]?.intValue ?? 1, wide: false))
+                    rows.append(stationRow(f, depth: f["depth"]?.intValue ?? 1))
                 }
             }
         }
@@ -1273,24 +1309,27 @@ final class QueuePanelViewController: NSViewController {
         return QueueFlowView(views: chips, hSpacing: 14, vSpacing: 6)
     }
 
-    private func stationRow(_ s: Object, depth: Int, wide: Bool) -> NSView {
+    private func stationRow(_ s: Object, depth: Int) -> NSView {
         let id = s["id"]?.stringValue ?? ""
-        let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: depth > 0 ? 8 : 10)
+        let dotSize: CGFloat = depth > 0 ? 8 : 10
+        let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: dotSize)
         let text = QueueUI.vstack([
-            QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wide: wide, wraps: false),
-            QueueUI.label(s["timing"]?.stringValue ?? s["status"]?.stringValue ?? "", style: .secondary, wide: wide, color: AppTheme.secondaryText,
+            QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wraps: false),
+            QueueUI.label(s["timing"]?.stringValue ?? s["status"]?.stringValue ?? "", style: .secondary, color: AppTheme.secondaryText,
                           wraps: false),
         ], spacing: 1)
-        var parts: [NSView] = [dot, text]
-        if s["state"]?.stringValue == "draft" {
-            parts.append(queueButton("Mark ready", wide: wide) { [weak self] in self?.act("queue_ready", id) })
-        } else if s["state"]?.stringValue == "ready" && s["unready"]?.boolValue == true {
-            parts.append(queueButton("Move to draft", wide: wide) { [weak self] in self?.act("queue_unready", id) })
+        let line = QueueUI.hstack([dot, text], spacing: 6)
+        var parts: [NSView] = [line]
+        if let button = stationButton(s, wide: false) {
+            // On its own line under the status, in line with the text.
+            let buttonLine = QueueUI.hstack([button])
+            buttonLine.edgeInsets = NSEdgeInsets(top: 0, left: dotSize + line.spacing, bottom: 0, right: 0)
+            parts.append(buttonLine)
         }
         let row = QueueClickRow(views: parts)
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 6
+        row.orientation = .vertical
+        row.alignment = .leading
+        row.spacing = 5
         row.edgeInsets = NSEdgeInsets(top: 0, left: CGFloat(depth) * 14, bottom: 0, right: 0)
         row.onClick = { [weak self] in self?.openDrawer(id) }
         row.identifier = NSUserInterfaceItemIdentifier("queueStation-\(id)")
@@ -1436,10 +1475,10 @@ final class QueuePanelViewController: NSViewController {
         func add(_ title: String, _ action: String) { out.append((title, { [weak self] in self?.act(action, id) })) }
         switch it["state"]?.stringValue ?? "" {
         case "draft":
-            add("Ready", "queue_ready")
+            add("Mark ready", "queue_ready")
             add("Drop", "queue_drop")
         case "ready":
-            if it["unready"]?.boolValue == true { add("Unready", "queue_unready") }
+            if it["unready"]?.boolValue == true { add("Move to draft", "queue_unready") }
             add("Drop", "queue_drop")
         case "running", "checking":
             break

@@ -576,9 +576,9 @@ final class QueuePanelTests: XCTestCase {
         vc.setLead("q1")
         XCTAssertEqual(d.asked.last as NSDictionary?,
                        ["action": "queue_set_lead", "id": "q1", "pane": "none", "cwd": "/r/repo"] as NSDictionary)
-        XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("draft")]).map(\.title), ["Ready", "Drop"])
+        XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("draft")]).map(\.title), ["Mark ready", "Drop"])
         XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("ready"), "unready": .bool(true)]).map(\.title),
-                       ["Unready", "Drop"])
+                       ["Move to draft", "Drop"])
         XCTAssertEqual(vc.drawerActions(["id": .string("q2"), "state": .string("stale")]).map(\.title), ["Retry", "Drop"])
         vc.closeDrawer()
         XCTAssertNil(vc.drawerId)
@@ -707,6 +707,102 @@ final class QueuePanelTests: XCTestCase {
         let drawerShown = texts(vc.view)
         XCTAssertTrue(drawerShown.contains("Edit spec"), "\(drawerShown)")
         XCTAssertTrue(drawerShown.contains("\u{2190} Back"), "\(drawerShown)")
+    }
+
+    // MARK: - Loose items' layout
+
+    private func find(_ v: NSView, _ match: (NSView) -> Bool) -> NSView? {
+        if match(v) { return v }
+        for s in v.subviews { if let m = find(s, match) { return m } }
+        return nil
+    }
+
+    /// Loose items: a draft, a ready one that can go back, a running one with an open and a done fix.
+    private func loosePanel(_ d: FakeDaemon, width: CGFloat) -> QueuePanelViewController {
+        d.replies["queue_list"] = listReply(items: [
+            ["id": "q0", "state": "draft", "title": "Phase", "stack": "s1"],
+            ["id": "q1", "state": "draft", "title": "Remember the width of the sidebar for each window after a restart"],
+            ["id": "q2", "state": "ready", "title": "Short one", "unready": true],
+            ["id": "q3", "state": "running", "title": "Parent"],
+            ["id": "q4", "state": "draft", "title": "Open fix", "fix_of": "q3"],
+            ["id": "q5", "state": "done", "title": "Done fix", "fix_of": "q3"],
+        ], stacks: [["id": "s1", "title": "Parser", "items": ["q0"]]])
+        d.replies["queue_status"] = ["ok": true, "result": ["running": true, "sandboxed": true]]
+        let m = model(d)
+        let vc = QueuePanelViewController(model: m, inTab: true)
+        vc.view.frame = NSRect(x: 0, y: 0, width: width, height: 700)
+        m.follow(directory: "/r/repo", paneId: "")
+        m.refresh()
+        // A flow view learns its height in one pass and its parent uses it in the next.
+        for _ in 0..<3 { vc.view.layoutSubtreeIfNeeded() }
+        return vc
+    }
+
+    /// The item's title, status and button as drawn, in its row's coordinates, y growing down.
+    private func stationFrames(_ vc: QueuePanelViewController, _ id: String, button title: String) throws
+        -> (title: NSRect, status: NSRect, button: NSRect) {
+        let row = try XCTUnwrap(find(vc.view) { $0.identifier?.rawValue == "queueStation-\(id)" }, id)
+        let item = try XCTUnwrap(((vc.model.view["loose"]?.arrayValue ?? []).compactMap(\.objectValue))
+            .first { $0["id"]?.stringValue == id })
+        func frame(_ v: NSView) -> NSRect {
+            var r = row.convert(v.alignmentRect(forFrame: v.frame), from: v.superview)
+            if !row.isFlipped { r.origin.y = row.bounds.height - r.maxY }
+            return r
+        }
+        func field(_ key: String) throws -> NSRect {
+            let text = try XCTUnwrap(item[key]?.stringValue)
+            return frame(try XCTUnwrap(find(row) { ($0 as? NSTextField)?.stringValue == text }, text))
+        }
+        return (try field("label"), try field("status"), frame(try XCTUnwrap(button(row, title), title)))
+    }
+
+    func testLooseItemsInTheFullTabPutTheButtonBelowTheStatus() throws {
+        let d = FakeDaemon()
+        let vc = loosePanel(d, width: 1000)
+        for (id, title) in [("q1", "Mark ready"), ("q2", "Move to draft")] {
+            let f = try stationFrames(vc, id, button: title)
+            XCTAssertGreaterThanOrEqual(f.status.minY, f.title.maxY, id)
+            XCTAssertGreaterThanOrEqual(f.button.minY, f.status.maxY, id)
+            XCTAssertEqual(f.button.minX, f.title.minX, accuracy: 0.5, id)
+        }
+        let long = try stationFrames(vc, "q1", button: "Mark ready").title
+        let short = try stationFrames(vc, "q2", button: "Move to draft").title
+        XCTAssertGreaterThan(long.height, short.height * 1.5, "a long title wraps")
+
+        // The left column names them, and counts open items and fixes only.
+        let shown = texts(vc.view)
+        XCTAssertTrue(shown.contains("Loose items"), "\(shown)")
+        XCTAssertTrue(shown.contains("4 open"), "\(shown)")
+        XCTAssertFalse(shown.contains("LOOSE ITEMS"), "\(shown)")
+        XCTAssertNotNil(find(vc.view) { $0.identifier?.rawValue == "queueStation-q4" }, "its fix is still under it")
+    }
+
+    func testLooseItemsInTheSidebarPutTheButtonOnItsOwnLineInLineWithTheTitle() throws {
+        let vc = loosePanel(FakeDaemon(), width: 280)
+        for (id, title) in [("q1", "Mark ready"), ("q2", "Move to draft")] {
+            let f = try stationFrames(vc, id, button: title)
+            XCTAssertGreaterThanOrEqual(f.status.minY, f.title.maxY, id)
+            XCTAssertGreaterThanOrEqual(f.button.minY, f.status.maxY, id)
+            XCTAssertEqual(f.button.minX, f.title.minX, accuracy: 0.5, id)
+        }
+    }
+
+    func testClickingALooseItemOpensItsDetailsAndItsButtonDoesNot() throws {
+        for width: CGFloat in [1000, 280] {
+            let d = FakeDaemon()
+            let vc = loosePanel(d, width: width)
+            d.asked = []
+            let row = try XCTUnwrap(find(vc.view) { $0.identifier?.rawValue == "queueStation-q1" })
+            button(row, "Mark ready")?.performClick(nil)
+            XCTAssertEqual(d.asked.first?["action"] as? String, "queue_ready")
+            XCTAssertEqual(d.asked.first?["id"] as? String, "q1")
+            XCTAssertNil(vc.drawerId)
+            let again = try XCTUnwrap(find(vc.view) { $0.identifier?.rawValue == "queueStation-q1" })
+            let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
+                                                         windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+            again.mouseUp(with: click)
+            XCTAssertEqual(vc.drawerId, "q1")
+        }
     }
 
     func testRunningClockTicksInMemoryAndShowsRevisionRoundAfterSendBack() {
