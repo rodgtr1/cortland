@@ -276,6 +276,57 @@ extension Queue {
         (dir as NSString).appendingPathComponent("reports/\(id)")
     }
 
+    /// One file in an item's evidence folder: `name` relative to the folder, `path` absolute.
+    public struct EvidenceFile: Equatable, Sendable {
+        public let path: String
+        public let name: String
+        public let kind: String
+        public let size: Int
+
+        public var json: JSONValue {
+            .object(["path": .string(path), "name": .string(name), "kind": .string(kind), "size": .number(Double(size))])
+        }
+    }
+
+    /// image, video, text or file, by the name's extension (case ignored).
+    public static func evidenceKind(_ name: String) -> String {
+        switch (name as NSString).pathExtension.lowercased() {
+        case "png", "jpg", "jpeg", "gif", "webp": return "image"
+        case "mp4", "webm", "mkv", "mov", "avi": return "video"
+        case "txt", "md", "log", "json", "jsonl", "csv", "diff", "patch", "yaml", "yml", "toml", "xml", "svg": return "text"
+        default: return "file"
+        }
+    }
+
+    /// Every regular file in the item's evidence folder and its subfolders, sorted
+    /// by name (at most 10000 looked at). Links are neither followed nor listed, and
+    /// a folder that is itself a link has nothing.
+    public static func evidenceFiles(_ dir: String, _ id: String) -> [EvidenceFile] {
+        guard isItemId(id) else { return [] }
+        let folder = evidenceDir(dir, id)
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard let attrs = try? fm.attributesOfItem(atPath: folder),
+              attrs[.type] as? FileAttributeType != .typeSymbolicLink,
+              fm.fileExists(atPath: folder, isDirectory: &isDir), isDir.boolValue,
+              let walk = fm.enumerator(atPath: folder)
+        else { return [] }
+        var files: [EvidenceFile] = []
+        while files.count < 10000, let rel = walk.nextObject() as? String {
+            // fileAttributes describes the entry itself: a link is a link, never what it points to.
+            guard walk.fileAttributes?[.type] as? FileAttributeType == .typeRegular else { continue }
+            let size = (walk.fileAttributes?[.size] as? NSNumber)?.intValue ?? 0
+            files.append(EvidenceFile(path: (folder as NSString).appendingPathComponent(rel), name: rel,
+                                      kind: evidenceKind(rel), size: size))
+        }
+        return files.sorted { $0.name < $1.name }
+    }
+
+    /// The evidence queue_show sends: the first `max` of evidenceFiles.
+    public static func evidence(_ dir: String, _ id: String, max: Int = 200) -> [EvidenceFile] {
+        Array(evidenceFiles(dir, id).prefix(max))
+    }
+
     /// "Sort results by updated_at!" → "sort-results-by-updated-at", at most
     /// 40 characters, "item" when nothing is left.
     public static func slug(_ title: String) -> String {

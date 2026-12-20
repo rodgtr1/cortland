@@ -335,6 +335,24 @@ sys.exit(1)
 
     // MARK: - Open PR and Update PR
 
+    func testTheCardsEvidenceCountAgreesWithQueueShowsList() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let folder = Queue.evidenceDir(Queue.queueDir(repo.path), a.id)
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: folder + "/sub", withIntermediateDirectories: true)
+        for name in ["a.png", "b.txt", "sub/c.log"] { try "x".write(toFile: folder + "/" + name, atomically: true, encoding: .utf8) }
+        try fm.createSymbolicLink(atPath: folder + "/link.txt", withDestinationPath: folder + "/b.txt")
+        let ready = try XCTUnwrap(try card(repo, a.id, refresh: true)?["ready"] as? [String: Any])
+        let shown = try XCTUnwrap(try ctlJSON(["queue", "show", a.id], in: repo) as? [String: Any])
+        let files = try XCTUnwrap(shown["evidence"] as? [[String: Any]], "\(shown)")
+        XCTAssertEqual(files.map { $0["name"] as? String }, ["a.png", "b.txt", "sub/c.log"])
+        XCTAssertEqual(ready["evidence"] as? Int, files.count)
+        let phases = ready["phases"] as? [[String: Any]] ?? []
+        XCTAssertEqual(phases.first { $0["id"] as? String == a.id }?["evidence"] as? Int, files.count, "\(phases)")
+    }
+
     func testOpenPrPushesTheAcceptedCommitCreatesItsPrAndPushToPrOnlyGoesForward() throws {
         try startDaemon()
         let repo = try makeRepo()

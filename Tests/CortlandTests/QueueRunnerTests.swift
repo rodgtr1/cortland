@@ -26,6 +26,76 @@ final class QueueRunnerTests: XCTestCase {
         return it
     }
 
+    // MARK: - Evidence
+
+    private func write(_ path: String, _ text: String = "x") throws {
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try text.write(toFile: path, atomically: true, encoding: .utf8)
+    }
+
+    func testEvidenceListsEveryFileSortedWithItsKindAndSize() throws {
+        let q = dir.path
+        let folder = Queue.evidenceDir(q, "qaaaa")
+        try write(folder + "/b.png")
+        try write(folder + "/a.log", "hello")
+        try write(folder + "/sub/c.MP4")
+        try write(folder + "/sub/deeper/d.Json")
+        try write(folder + "/e.bin")
+        let files = Queue.evidence(q, "qaaaa")
+        XCTAssertEqual(files.map(\.name), ["a.log", "b.png", "e.bin", "sub/c.MP4", "sub/deeper/d.Json"])
+        XCTAssertEqual(files.map(\.path), files.map { folder + "/" + $0.name })
+        XCTAssertEqual(files.map(\.kind), ["text", "image", "file", "video", "text"])
+        XCTAssertEqual(files.first?.size, 5)
+        XCTAssertEqual(files.first?.json, .object(["path": .string(folder + "/a.log"), "name": .string("a.log"),
+                                                   "kind": .string("text"), "size": .number(5)]))
+    }
+
+    func testEvidenceKindsByExtension() {
+        for e in ["png", "jpg", "JPEG", "gif", "webp"] { XCTAssertEqual(Queue.evidenceKind("x.\(e)"), "image", e) }
+        for e in ["mp4", "webm", "mkv", "MOV", "avi"] { XCTAssertEqual(Queue.evidenceKind("x.\(e)"), "video", e) }
+        for e in ["txt", "md", "log", "json", "jsonl", "csv", "diff", "patch", "yaml", "yml", "toml", "xml", "SVG"] {
+            XCTAssertEqual(Queue.evidenceKind("x.\(e)"), "text", e)
+        }
+        for n in ["x.pdf", "x", "x.tar.gz", ".png.bak"] { XCTAssertEqual(Queue.evidenceKind(n), "file", n) }
+    }
+
+    func testEvidenceStopsAt200AndTheCountDoesNot() throws {
+        let q = dir.path
+        let folder = Queue.evidenceDir(q, "qaaaa")
+        for i in 0..<205 { try write(folder + String(format: "/f%03d.txt", i)) }
+        let files = Queue.evidence(q, "qaaaa")
+        XCTAssertEqual(files.count, 200)
+        XCTAssertEqual(files.last?.name, "f199.txt")
+        XCTAssertEqual(Queue.evidenceFiles(q, "qaaaa").count, 205)
+    }
+
+    func testEvidenceSkipsLinksAndALinkedFolderListsNothing() throws {
+        let q = dir.path
+        let outside = dir.appendingPathComponent("outside").path
+        try write(outside + "/secret.txt")
+        let folder = Queue.evidenceDir(q, "qaaaa")
+        try write(folder + "/real.txt")
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: folder + "/link.txt", withDestinationPath: outside + "/secret.txt")
+        try fm.createSymbolicLink(atPath: folder + "/linkdir", withDestinationPath: outside)
+        XCTAssertEqual(Queue.evidence(q, "qaaaa").map(\.name), ["real.txt"])
+        // A folder that is itself a link: nothing.
+        try fm.createDirectory(atPath: q + "/reports", withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: Queue.evidenceDir(q, "qbbbb"), withDestinationPath: outside)
+        XCTAssertEqual(Queue.evidence(q, "qbbbb"), [])
+        XCTAssertEqual(Queue.evidenceFiles(q, "qbbbb").count, 0)
+    }
+
+    func testEvidenceIsEmptyForAMissingFolderOrABadId() throws {
+        let q = dir.path
+        XCTAssertEqual(Queue.evidence(q, "qcccc"), [])
+        try write(q + "/reports/x/a.txt")
+        XCTAssertEqual(Queue.evidence(q, "x"), [], "not an item id")
+        XCTAssertEqual(Queue.evidence(q, "../reports/x"), [])
+        try write(q + "/reports/qdddd", "a file, not a folder")
+        XCTAssertEqual(Queue.evidence(q, "qdddd"), [])
+    }
+
     // MARK: - Picking
 
     func testPickNextTakesTheFirstReadyItemInPanelOrderFromTheDefaultBranch() {

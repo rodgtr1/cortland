@@ -561,6 +561,81 @@ final class QueueMetroStationView: NSView {
     }
 }
 
+/// An evidence image in the drawer: a 120 by 80 thumbnail, cropped to fill, with
+/// its name under it. The image loads off the main thread, scaled down.
+final class QueueEvidenceThumb: NSView {
+    let path: String
+    var onClick: (() -> Void)?
+    /// The scaled-down image, once loaded.
+    private(set) var thumbnail: CGImage?
+    private let imageBox = NSView()
+
+    init(path: String, name: String, wide: Bool) {
+        self.path = path
+        super.init(frame: .zero)
+        identifier = NSUserInterfaceItemIdentifier("queueEvidenceImage")
+        toolTip = path
+        imageBox.translatesAutoresizingMaskIntoConstraints = false
+        imageBox.wantsLayer = true
+        imageBox.layer?.cornerRadius = 6
+        imageBox.layer?.masksToBounds = true
+        imageBox.layer?.borderWidth = 1
+        imageBox.layer?.borderColor = AppTheme.border.cgColor
+        imageBox.layer?.backgroundColor = AppTheme.buttonBackground.cgColor
+        imageBox.layer?.contentsGravity = .resizeAspectFill
+        let caption = QueueUI.label(name, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false)
+        caption.lineBreakMode = .byTruncatingMiddle
+        caption.toolTip = path
+        caption.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(imageBox)
+        addSubview(caption)
+        let width = imageBox.widthAnchor.constraint(equalToConstant: 120)
+        width.priority = NSLayoutConstraint.Priority(999)
+        NSLayoutConstraint.activate([
+            width,
+            imageBox.heightAnchor.constraint(equalToConstant: 80),
+            imageBox.topAnchor.constraint(equalTo: topAnchor),
+            imageBox.leadingAnchor.constraint(equalTo: leadingAnchor),
+            imageBox.trailingAnchor.constraint(equalTo: trailingAnchor),
+            caption.topAnchor.constraint(equalTo: imageBox.bottomAnchor, constant: 4),
+            caption.leadingAnchor.constraint(equalTo: leadingAnchor),
+            caption.trailingAnchor.constraint(equalTo: trailingAnchor),
+            caption.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        load()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// At most 480 pixels on its longer side: enough to fill 120 by 80 at 2x once cropped.
+    private func load() {
+        let url = URL(fileURLWithPath: path) as CFURL
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let options = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 480,
+            ] as CFDictionary
+            guard let source = CGImageSourceCreateWithURL(url, nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.thumbnail = image
+                self.imageBox.layer?.contents = image
+            }
+        }
+    }
+
+    // The whole thumbnail, caption included, is one click target.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        frame.contains(point) ? self : nil
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if let onClick { onClick() } else { super.mouseUp(with: event) }
+    }
+}
+
 enum QueueUI {
     static func label(_ text: String, style: QueueTextStyle = .body, wide: Bool = false,
                       weight: NSFont.Weight? = nil, color: NSColor = AppTheme.primaryText,
