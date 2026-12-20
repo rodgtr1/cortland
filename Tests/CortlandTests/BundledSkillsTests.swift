@@ -97,6 +97,18 @@ final class BundledSkillsTests: XCTestCase {
         }
     }
 
+    /// Agents see only the description until they open the skill, and Claude
+    /// Code cuts it short when the person has many skills.
+    func testPanesSkillDescriptionOpensWithAskingForProof() throws {
+        let file = Self.repoRoot.appendingPathComponent(".claude/skills/cortland-panes/SKILL.md")
+        let prefix = "description: "
+        let line = try XCTUnwrap(contents(of: file).components(separatedBy: "\n").first { $0.hasPrefix(prefix) })
+        let start = line.dropFirst(prefix.count).prefix(150)
+        for s in ["\"prove it\"", "\"show me it works\""] {
+            XCTAssertTrue(start.contains(s), s)
+        }
+    }
+
     /// Planners, leads and drafters load cortland-queue; workers and reviewers
     /// have their briefs (Queue.workerPart, Queue.reviewerPart).
     func testQueueSkillIsForPlannersLeadsAndDraftersOnly() throws {
