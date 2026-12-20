@@ -445,6 +445,19 @@ public enum QueuePanel {
                 card["integration"] = .object(integ)
                 card["next"] = .object(next)
             }
+            // The latest phase an agent approved: its verdict, cut to three
+            // lines, in the review card's callout.
+            let approved = (ready["phases"]?.arrayValue ?? []).compactMap(\.objectValue).last {
+                QueueVerdict(name: str($0, "verdict")) == .accept
+                    && !str($0, "verdict_text").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            if let approved {
+                let lines = str(approved, "verdict_text").split(whereSeparator: \.isNewline).filter {
+                    !$0.trimmingCharacters(in: .whitespaces).isEmpty
+                }
+                card["signoff"] = .string(lines.prefix(3).joined(separator: "\n"))
+                card["verdict"] = .string(QueueVerdict.accept.rawValue)
+            }
             sortedNeeds.append(.object(card))
             counts[onPr ? "pr_open" : "stack_ready", default: 0] += 1
         }

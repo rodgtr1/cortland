@@ -838,6 +838,189 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertTrue(drawerShown.contains("\u{2190} Back"), "\(drawerShown)")
     }
 
+    // MARK: - Sections, one main action, the key, the sandbox line, messages
+
+    /// A review card, a stack whose PR is open, a track and a loose item, as the full tab or the sidebar.
+    private func structurePanel(_ d: FakeDaemon, wide: Bool, sandboxed: Bool = false,
+                                verdict: String = "accept") -> QueuePanelViewController {
+        d.replies["queue_list"] = listReply(items: [
+            ["id": "q1", "state": "review", "title": "Needs review", "verdict": "accept", "verdict_text": "Looks right."],
+            ["id": "q2", "state": "done", "title": "Accepted one", "stack": "s1"],
+            ["id": "q3", "state": "running", "title": "Phase", "stack": "s2"],
+            ["id": "q4", "state": "draft", "title": "Loose draft"],
+        ], stacks: [
+            ["id": "s1", "title": "Layout", "items": ["q2"],
+             "ready": ["branch": "queue/s1", "commit": "abc", "base": "main",
+                       "phases": [["id": "q2", "title": "Accepted one", "verdict": verdict,
+                                   "verdict_text": "One.\n\nTwo.\nThree.\nFour."]]],
+             "integration": ["status": "published", "next_action": "none",
+                             "pr": ["url": "https://github.com/o/r/pull/12", "number": 12, "base": "main", "state": "OPEN"]]],
+            ["id": "s2", "title": "Parser", "items": ["q3"]],
+        ])
+        d.replies["queue_status"] = ["ok": true, "result": ["running": true, "sandboxed": sandboxed, "gh": true]]
+        let m = model(d)
+        let vc = QueuePanelViewController(model: m, inTab: wide)
+        vc.view.frame = NSRect(x: 0, y: 0, width: wide ? 1000 : 300, height: 900)
+        m.follow(directory: "/r/repo", paneId: "")
+        m.refresh()
+        for _ in 0..<3 { vc.view.layoutSubtreeIfNeeded() }
+        return vc
+    }
+
+    private func all(_ v: NSView, _ match: (NSView) -> Bool) -> [NSView] {
+        (match(v) ? [v] : []) + v.subviews.flatMap { all($0, match) }
+    }
+
+    func testSectionHeadingsHaveARuleUnderThemAndMoreRoomBeforeThem() {
+        for wide in [false, true] {
+            let vc = structurePanel(FakeDaemon(), wide: wide)
+            let content = vc.content
+            let views = content.arrangedSubviews
+            let heads = views.filter { $0.identifier?.rawValue.hasPrefix("queueFullWidth-section-") == true }
+            let names = heads.compactMap { (($0 as? NSStackView)?.arrangedSubviews.first as? NSTextField)?.stringValue }
+            XCTAssertEqual(names, wide ? ["NEEDS YOU", "TRACKS"] : ["NEEDS YOU", "TRACKS", "LOOSE ITEMS"], "wide: \(wide)")
+            let itemGap = QueuePanelViewController.itemGap(wide: wide)
+            let sectionGap = QueuePanelViewController.sectionGap(wide: wide)
+            XCTAssertEqual(content.spacing, itemGap)
+            XCTAssertGreaterThanOrEqual(sectionGap, 2 * itemGap - 4, "roughly twice the space inside a section")
+            for head in heads {
+                let parts = (head as? NSStackView)?.arrangedSubviews ?? []
+                XCTAssertEqual(parts.count, 2)
+                XCTAssertTrue(parts.last is QueueDivider, "a rule under the heading's text")
+                XCTAssertEqual(parts.last?.frame.width ?? 0, head.frame.width, accuracy: 0.5, "the rule spans the section")
+                XCTAssertGreaterThan(head.frame.width, 200)
+                let before = views[views.firstIndex(of: head)! - 1]
+                XCTAssertEqual(content.customSpacing(after: before), sectionGap, "wide: \(wide)")
+            }
+        }
+    }
+
+    func testEachCardHasAtMostOnePrimaryAndAnOpenPRsIsViewPR() {
+        let d = FakeDaemon()
+        let pane = UUID()
+        let (vc, _) = panel(d, items: [
+            ["id": "q1", "state": "review", "title": "R", "worktree": "/w/q1", "base": "main", "reviewer": "claude"],
+            ["id": "q2", "state": "blocked", "title": "B", "pane": pane.uuidString],
+            ["id": "q3", "state": "blocked", "title": "B2"],
+            ["id": "q4", "state": "stale", "title": "S"],
+            ["id": "q5", "state": "done", "title": "Open", "stack": "s1"],
+            ["id": "q6", "state": "done", "title": "Ready", "stack": "s2"],
+        ], stacks: [
+            ["id": "s1", "title": "On a PR", "items": ["q5"], "ready": ["branch": "queue/s1", "commit": "abc", "base": "main"],
+             "integration": ["status": "published", "next_action": "none",
+                             "pr": ["url": "https://github.com/o/r/pull/12", "number": 12, "base": "main", "state": "OPEN"]]],
+            ["id": "s2", "title": "No PR yet", "items": ["q6"], "ready": ["branch": "queue/s2", "commit": "def", "base": "main"]],
+        ], status: ["sandboxed": false, "gh": true])
+        let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        func primaries(_ id: String) -> [String] {
+            let card = needs.first { $0["id"]?.stringValue == id } ?? [:]
+            return vc.needsActions(card).compactMap { $0 as? QueueActionButton }.filter(\.isPrimary).map(\.title)
+        }
+        XCTAssertEqual(primaries("q1"), ["Accept"])
+        XCTAssertEqual(primaries("q2"), ["Answer\u{2026}"])
+        XCTAssertEqual(primaries("q3"), ["Retry"], "no pane to answer in: Retry is its next step")
+        XCTAssertEqual(primaries("q4"), ["Retry"])
+        XCTAssertEqual(primaries("s1"), ["View PR"], "its PR is open: nothing else to do")
+        XCTAssertEqual(primaries("s2"), ["Open PR"])
+        // Every card as drawn has at most one.
+        for card in all(vc.content, { $0.layer?.cornerRadius == 12 }) {
+            let p = all(card) { ($0 as? QueueActionButton)?.isPrimary == true }
+            XCTAssertLessThanOrEqual(p.count, 1, "\(texts(card))")
+        }
+    }
+
+    func testAnAcceptedCardShowsTheAgentsVerdictCutToThreeLines() throws {
+        let vc = structurePanel(FakeDaemon(), wide: false)
+        let card = try XCTUnwrap((vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+            .first { $0["id"]?.stringValue == "s1" })
+        XCTAssertEqual(card["signoff"]?.stringValue, "One.\nTwo.\nThree.")
+        XCTAssertEqual(card["verdict"]?.stringValue, "accept")
+        let body = try XCTUnwrap(find(vc.content) { ($0 as? NSTextField)?.stringValue == "One.\nTwo.\nThree." } as? NSTextField)
+        XCTAssertEqual(body.maximumNumberOfLines, 3)
+        let callouts = all(vc.content) { ($0 as? NSTextField)?.stringValue == "\u{2713} Agent approved it" }
+        XCTAssertEqual(callouts.count, 2, "the review card's and the accepted card's")
+
+        for verdict in ["send_back", ""] {
+            let other = structurePanel(FakeDaemon(), wide: false, verdict: verdict)
+            let c = (other.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue).first { $0["id"]?.stringValue == "s1" }
+            XCTAssertNil(c?["signoff"], verdict)
+            XCTAssertEqual(all(other.content) { ($0 as? NSTextField)?.stringValue == "\u{2713} Agent approved it" }.count, 1,
+                           "only the review card's: \(verdict)")
+        }
+    }
+
+    func testTheKeyIsAFootnoteUnderARuleWithSmallerDots() throws {
+        let vc = structurePanel(FakeDaemon(), wide: true)
+        let views = vc.content.arrangedSubviews
+        let key = try XCTUnwrap(views.first { $0.identifier?.rawValue == "queueFullWidth-key" } as? NSStackView)
+        XCTAssertTrue(key.arrangedSubviews.first is QueueDivider)
+        XCTAssertEqual(key.arrangedSubviews.first?.frame.width ?? 0, key.frame.width, accuracy: 0.5)
+        let before = views[views.firstIndex(of: key)! - 1]
+        XCTAssertEqual(vc.content.customSpacing(after: before), QueuePanelViewController.sectionGap(wide: true))
+        XCTAssertGreaterThan(QueuePanelViewController.sectionGap(wide: true), vc.content.spacing, "more than between tracks")
+        let dots = all(key) { $0 is QueueDotView }
+        XCTAssertEqual(dots.count, 6)
+        for dot in dots { XCTAssertEqual(dot.frame.width, 9) }
+        let names = all(key) { $0 is NSTextField }.compactMap { $0 as? NSTextField }
+        for n in names { XCTAssertEqual(n.font?.pointSize, QueueTextStyle.secondary.size(wide: true)) }
+        XCTAssertNil(find(structurePanel(FakeDaemon(), wide: false).content) { $0.identifier?.rawValue == "queueFullWidth-key" },
+                     "the sidebar has no key, as before")
+    }
+
+    func testTheSandboxNoticeIsOneQuietLine() throws {
+        for wide in [false, true] {
+            let vc = structurePanel(FakeDaemon(), wide: wide)
+            let notice = try XCTUnwrap(find(vc.content) { $0.identifier?.rawValue == "queueSandboxNotice" } as? NSTextField)
+            XCTAssertEqual(notice.stringValue, QueuePanelViewController.sandboxNotice)
+            XCTAssertFalse(notice.cell?.wraps ?? true, "one line")
+            XCTAssertEqual(notice.textColor, AppTheme.secondaryText)
+            XCTAssertEqual(notice.font?.pointSize, QueueTextStyle.secondary.size(wide: wide))
+            var up = notice.superview
+            while let v = up, v !== vc.content {
+                XCTAssertEqual(v.layer?.borderWidth ?? 0, 0, "not in a callout")
+                up = v.superview
+            }
+            if wide {
+                let views = vc.content.arrangedSubviews
+                XCTAssertEqual(views.firstIndex(of: notice), 1, "right under the header")
+            } else {
+                let runner = try XCTUnwrap(notice.superview as? NSStackView)
+                let i = try XCTUnwrap(runner.arrangedSubviews.firstIndex(of: notice))
+                XCTAssertTrue(texts(runner.arrangedSubviews[i - 1]).contains { $0.contains("running") }, "under the runner's status")
+            }
+            XCTAssertNil(find(structurePanel(FakeDaemon(), wide: wide, sandboxed: true).content) {
+                $0.identifier?.rawValue == "queueSandboxNotice"
+            })
+        }
+    }
+
+    func testAMessageGoesAfterItsDelayAndAnErrorStays() {
+        let vc = structurePanel(FakeDaemon(), wide: false)
+        vc.noticeLifetime = 0.1
+        vc.say("Copied queue/s1", false)
+        XCTAssertEqual(vc.notice, "Copied queue/s1")
+        XCTAssertTrue(texts(vc.content).contains("Copied queue/s1"))
+        RunLoop.main.run(until: Date() + 0.3)
+        XCTAssertEqual(vc.notice, "")
+        XCTAssertFalse(texts(vc.content).contains("Copied queue/s1"))
+
+        // An error after a message: the message's timer doesn't take it.
+        vc.say("Added q1 to the queue.", false)
+        vc.say("It failed", true)
+        RunLoop.main.run(until: Date() + 0.3)
+        XCTAssertEqual(vc.notice, "It failed")
+        XCTAssertTrue(texts(vc.content).contains("It failed"))
+        // A newer message has its own time.
+        vc.noticeLifetime = 0.2
+        vc.say("First", false)
+        RunLoop.main.run(until: Date() + 0.1)
+        vc.say("Second", false)
+        RunLoop.main.run(until: Date() + 0.15)
+        XCTAssertEqual(vc.notice, "Second", "the first's timer leaves the second")
+        RunLoop.main.run(until: Date() + 0.2)
+        XCTAssertEqual(vc.notice, "")
+    }
+
     // MARK: - Loose items' layout
 
     private func find(_ v: NSView, _ match: (NSView) -> Bool) -> NSView? {

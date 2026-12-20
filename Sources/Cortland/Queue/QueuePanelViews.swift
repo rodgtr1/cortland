@@ -36,7 +36,7 @@ enum QueueTextStyle {
 /// The app's action button. It runs a closure, or a target and action.
 final class QueueActionButton: NSButton {
     var onClick: (() -> Void)?
-    private var isPrimary = false
+    private(set) var isPrimary = false
     private var isDanger = false
     private var fontSize: CGFloat = 12
     private var buttonControlSize: NSControl.ControlSize = .small
