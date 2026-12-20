@@ -6,9 +6,10 @@
 
 - **The work queue (⌃⇧Q).** Write down tasks, one at a time or as a stack, and Cortland runs each in its own worktree, runs your checks, has another agent review it, and brings it back for you to accept or send back. It opens the pull request when you ask and tracks its CI. The panel opens in the sidebar or as a full tab. `[queue] enabled = false` turns it off.
 - **Plan work for the queue with an agent**, or say "add it to my queue" in a conversation. Agents propose, and you decide what runs. `cortland-ctl queue` does the same from a script.
-- **Proof cards.** A delegated worker shows that its work does what you asked. Cortland runs its commands and takes its website screenshots itself, and says which parts it verified. An agent you work with directly sends proof when you ask: say "prove it".
+- **Proof cards.** A delegated worker shows that its work does what you asked. Cortland runs its commands and takes its website screenshots itself, and says which parts it verified. Claude Code, when you work with it directly, sends proof when you ask: say "prove it". Codex gets this in a later update.
 - **The risky change alarm** warns you when an agent's changes include a leaked key, an edited git hook or CI file, a new install script, or weakened tests. `[alarm] enabled = false` turns it off.
 - **Headless workers.** `cortland-ctl task spawn --headless` runs a worker with no pane. It has a row in the Agents panel: click it to look in, or keep it as a tab.
+- **Evidence in the queue.** A queue item's details show the screenshots, logs and other files its worker saved to show its work.
 - **Guided first run.** A short checklist finds your agents and connects them. **Show First-Run Setup** in the command palette opens it again.
 - **`Cortland doctor`** and Preferences → About → Copy diagnostics give a report that's safe to paste into an issue.
 - **Remove an agent's hooks** from Preferences → Agents, with a preview of what changes.
@@ -23,6 +24,7 @@
 - **Session Recall goes to a session that's still running** instead of resuming a copy.
 - **The quit dialog** says which agents are working, idle, or need you.
 - **Stop All Sessions** is now End All Sessions.
+- **The Queue is easier to read**: sections have room, each card has one main button, and loose items are laid out like tracks.
 
 ### Removed
 
