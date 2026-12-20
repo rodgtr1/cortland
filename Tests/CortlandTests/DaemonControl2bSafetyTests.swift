@@ -71,7 +71,10 @@ def send_ipc(obj):
     s.connect(sock_path)
     s.sendall((json.dumps(obj) + "\n").encode("utf-8"))
     if obj.get("action") != "wait_children":  # as cortland-ctl: a half-closed wait reads as hung up
-        s.shutdown(socket.SHUT_WR)
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:  # cortlandd has already answered and closed (ENOTCONN)
+            pass
     chunks = []
     while True:
         b = s.recv(65536)
