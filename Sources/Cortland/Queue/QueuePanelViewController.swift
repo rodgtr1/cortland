@@ -72,6 +72,9 @@ final class QueuePanelViewController: NSViewController {
     private var proposalStates: [String: ProposalState] = [:]
     /// The last message shown at the top (a failure, or what was done).
     private(set) var notice = ""
+    /// How long a message that isn't an error stays; an error stays until the next one.
+    var noticeLifetime: TimeInterval = 5
+    private var noticeCount = 0
     private var lastRenderedWide: Bool?
     private var themeObserver: ThemeObserver?
 
@@ -191,9 +194,8 @@ final class QueuePanelViewController: NSViewController {
             self?.onHeaderInfoChanged?()
             self?.rebuild()
         }
-        say = { [weak self] text, _ in
-            self?.notice = text
-            self?.rebuild()
+        say = { [weak self] text, isError in
+            self?.showNotice(text, isError: isError)
         }
         rebuild()
     }
@@ -212,6 +214,32 @@ final class QueuePanelViewController: NSViewController {
 
     // MARK: - Showing
 
+    /// Shows a message at the top; one that isn't an error goes after `noticeLifetime`.
+    func showNotice(_ text: String, isError: Bool) {
+        noticeCount += 1
+        notice = text
+        rebuild()
+        guard !isError, !text.isEmpty else { return }
+        let shown = noticeCount
+        DispatchQueue.main.asyncAfter(deadline: .now() + noticeLifetime) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.noticeCount == shown else { return }
+                self.notice = ""
+                self.rebuild()
+            }
+        }
+    }
+
+    /// The space between the things in a section, and before each section.
+    static func itemGap(wide: Bool) -> CGFloat { wide ? 14 : 12 }
+    static func sectionGap(wide: Bool) -> CGFloat { wide ? 30 : 24 }
+
+    /// A section's start: its heading, the tracks' key, or Past runs.
+    static func startsSection(_ v: NSView) -> Bool {
+        let id = v.identifier?.rawValue ?? ""
+        return id.hasPrefix("queueFullWidth-section-") || id == "queueFullWidth-key" || id == "queuePastRuns"
+    }
+
     func setActive(_ on: Bool) { model.active = on }
 
     func follow(directory: String, paneId: String) { model.follow(directory: directory, paneId: paneId) }
@@ -224,7 +252,10 @@ final class QueuePanelViewController: NSViewController {
         // Main panel body.
         content.removeFromSuperview()
         let views = panelViews(wide: wide)
-        content = QueueUI.vstack(views, spacing: wide ? 18 : 14)
+        content = QueueUI.vstack(views, spacing: Self.itemGap(wide: wide))
+        for (i, sub) in views.enumerated() where i > 0 && Self.startsSection(sub) {
+            content.setCustomSpacing(Self.sectionGap(wide: wide), after: views[i - 1])
+        }
         content.edgeInsets = wide
             ? NSEdgeInsets(top: 18, left: 24, bottom: 24, right: 24)
             : NSEdgeInsets(top: 12, left: 12, bottom: 16, right: 12)
@@ -290,15 +321,13 @@ final class QueuePanelViewController: NSViewController {
         }
         if !model.loaded { return out + [QueueUI.label("Loading the queue\u{2026}", style: .body, wide: wide, color: AppTheme.secondaryText)] }
 
+        // The Mac has no sandbox yet: said wherever the queue is, in a line
+        // under the header (full tab) or the runner's status (sidebar).
         if wide {
             out.append(makeFullWidth(wideHeaderBar()))
-        }
-
-        // The Mac has no sandbox yet: said wherever the queue is.
-        if model.unsandboxed {
-            let gap = QueueUI.label(Self.sandboxNotice, style: .secondary, wide: wide, color: AppTheme.warning)
-            gap.identifier = NSUserInterfaceItemIdentifier("queueSandboxNotice")
-            out.append(makeFullWidth(QueueUI.callout(gap, tone: AppTheme.warning)))
+            if model.unsandboxed { out.append(sandboxNoticeLine(wide: true)) }
+        } else if model.unsandboxed && model.isEmpty {
+            out.append(sandboxNoticeLine(wide: false))
         }
         for e in model.errors { out.append(QueueUI.label(e, style: .secondary, wide: wide, color: AppTheme.error)) }
         if model.isEmpty {
@@ -310,14 +339,14 @@ final class QueuePanelViewController: NSViewController {
             out.append(QueueDivider())
         }
         if !model.proposals.isEmpty {
-            out.append(QueueUI.heading(model.proposals.count == 1 ? "Proposed plan" : "Proposed plans",
-                                       wide: wide,
-                                       tip: "Plans an agent proposed: nothing is added until you click Add."))
+            out.append(sectionHead(model.proposals.count == 1 ? "Proposed plan" : "Proposed plans",
+                                   wide: wide,
+                                   tip: "Plans an agent proposed: nothing is added until you click Add."))
             for p in model.proposals { out.append(makeFullWidth(proposalCard(p, wide: wide))) }
         }
         let needs = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !needs.isEmpty {
-            out.append(QueueUI.heading("Needs you", wide: wide))
+            out.append(sectionHead("Needs you", wide: wide))
             if wide {
                 let cards = needs.map { needsCard($0, wide: true) }
                 let grid = QueueFlowView(views: cards, hSpacing: 12, vSpacing: 12, fixedItemWidth: 340)
@@ -328,7 +357,7 @@ final class QueuePanelViewController: NSViewController {
         }
         let tracks = (model.view["tracks"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !tracks.isEmpty {
-            out.append(QueueUI.heading("Tracks", wide: wide, tip: "A track is a stack drawn as a line: a station per phase, in the order they run."))
+            out.append(sectionHead("Tracks", wide: wide, tip: "A track is a stack drawn as a line: a station per phase, in the order they run."))
             for (idx, t) in tracks.enumerated() {
                 if wide && idx > 0 { out.append(QueueDivider()) }
                 out.append(makeFullWidth(wide ? wideTrackView(t) : trackView(t)))
@@ -340,7 +369,7 @@ final class QueuePanelViewController: NSViewController {
                 if !tracks.isEmpty { out.append(QueueDivider()) }
                 out.append(makeFullWidth(wideLooseView(loose)))
             } else {
-                out.append(QueueUI.heading("Loose items", tip: "Items in no stack."))
+                out.append(sectionHead("Loose items", wide: false, tip: "Items in no stack."))
                 for s in loose {
                     out.append(stationRow(s, depth: 0))
                     for f in (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) {
@@ -350,7 +379,11 @@ final class QueuePanelViewController: NSViewController {
             }
         }
         if wide && (!tracks.isEmpty || !loose.isEmpty) {
-            out.append(makeFullWidth(trackLegend(wide: wide)))
+            // The key, a footnote under a rule.
+            let key = QueueUI.vstack([QueueDivider(), trackLegend(wide: wide)], spacing: 12)
+            for v in key.arrangedSubviews { v.widthAnchor.constraint(equalTo: key.widthAnchor).isActive = true }
+            key.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-key")
+            out.append(key)
         }
         let past = (model.view["past"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !past.isEmpty {
@@ -364,10 +397,27 @@ final class QueuePanelViewController: NSViewController {
                 .font: QueueTextStyle.title.font(wide: wide, weight: .semibold),
                 .foregroundColor: AppTheme.primaryText,
             ])
+            toggle.identifier = NSUserInterfaceItemIdentifier("queuePastRuns")
             out.append(toggle)
             if pastOpen { for run in past { out.append(pastRow(run, wide: wide)) } }
         }
         return out
+    }
+
+    /// A section's heading with a rule under it.
+    private func sectionHead(_ text: String, wide: Bool, tip: String = "") -> NSView {
+        let rule = QueueDivider()
+        let head = QueueUI.vstack([QueueUI.heading(text, wide: wide, tip: tip), rule], spacing: wide ? 8 : 6)
+        rule.widthAnchor.constraint(equalTo: head.widthAnchor).isActive = true
+        head.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-section-\(text)")
+        return head
+    }
+
+    /// "Queue workers on the Mac run without a sandbox, …" in one quiet line.
+    private func sandboxNoticeLine(wide: Bool) -> NSTextField {
+        let line = QueueUI.label(Self.sandboxNotice, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false)
+        line.identifier = NSUserInterfaceItemIdentifier("queueSandboxNotice")
+        return line
     }
 
     private func wideHeaderBar() -> NSView {
@@ -453,6 +503,7 @@ final class QueuePanelViewController: NSViewController {
         ], spacing: 6)
 
         var views: [NSView] = [topBtns, planBtn, statusRow]
+        if model.unsandboxed { views.append(sandboxNoticeLine(wide: false)) }
         if !why.isEmpty { views.append(QueueUI.label(why, style: .secondary, wide: false, color: AppTheme.secondaryText)) }
         if model.status["has_checks"]?.boolValue == false {
             views.append(QueueUI.label("No checks set up", style: .secondary, wide: false, color: AppTheme.secondaryText))
@@ -983,6 +1034,10 @@ final class QueuePanelViewController: NSViewController {
             let heading = QueueUI.label(approved ? "\u{2713} Agent approved it" : "Reviewer note",
                                         style: .heading, wide: wide, color: calloutTone, wraps: false)
             let body = QueueUI.label(s, style: .body, wide: wide, color: AppTheme.primaryText)
+            if role == "stack_ready" {
+                body.maximumNumberOfLines = 3
+                body.cell?.truncatesLastVisibleLine = true
+            }
             views.append(makeFullWidth(QueueUI.callout(QueueUI.vstack([heading, body], spacing: 4), tone: calloutTone)))
         }
         if let w = c["weakened"]?.stringValue, !w.isEmpty {
@@ -1042,7 +1097,8 @@ final class QueuePanelViewController: NSViewController {
                 break
             }
             if let url = next["view_url"]?.stringValue, let u = URL(string: url) {
-                out.append(queueButton("View PR", wide: wide) { [weak self] in self?.openURL(u) })
+                // The next step when its PR is open and nothing else is to do.
+                out.append(queueButton("View PR", primary: out.isEmpty, wide: wide) { [weak self] in self?.openURL(u) })
             }
             if let branch = ready["branch"]?.stringValue, !branch.isEmpty {
                 out.append(queueButton("Copy branch", wide: wide) { [weak self] in
@@ -1080,7 +1136,7 @@ final class QueuePanelViewController: NSViewController {
                 out.append(queueButton("Ask an agent", wide: wide) { [weak self] in self?.act("queue_ask_agent", id) })
                 out.append(queueButton("Go to pane", wide: wide) { [weak self] in self?.delegate?.queuePanel(goToPane: uuid) })
             }
-            out.append(queueButton("Retry", wide: wide) { [weak self] in self?.act("queue_retry", id) })
+            out.append(queueButton("Retry", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_retry", id) })
             return out
         case "stale":
             return [
@@ -1313,7 +1369,7 @@ final class QueuePanelViewController: NSViewController {
         ]
         let chips: [NSView] = items.map { dot, role, name in
             QueueUI.hstack([
-                QueueDotView(dot: dot, role: role, size: wide ? 11 : 9),
+                QueueDotView(dot: dot, role: role, size: wide ? 9 : 8),
                 QueueUI.label(name, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false),
             ], spacing: 5)
         }
