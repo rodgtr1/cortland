@@ -5,8 +5,8 @@ import Foundation
 import XCTest
 @testable import Cortland
 
-/// The window's side of proof: a pane's row, the cards kept after their
-/// pane closed until dismissed, and asking a pane on no task once a turn.
+/// The window's side of proof: a pane's row, and the cards kept after their
+/// pane closed until dismissed.
 @MainActor
 final class ProofCenterTests: XCTestCase {
     private func proof(_ summary: String, want: Bool = false) throws -> JSONObject {
@@ -59,26 +59,19 @@ final class ProofCenterTests: XCTestCase {
         XCTAssertNil(center.cards[pane], "a new turn closes the card: its proof was for the one before")
     }
 
-    func testAPaneOnNoTaskIsAskedOncePerTurn() {
+    func testAPlainPaneGetsACardWhenItWantsOneAndNoRowWithoutProof() throws {
         let center = ProofCenter()
         let pane = UUID()
-        var sent: [String] = []
-        center.environment.sendToAgent = { _, text in sent.append(text); return true }
-        let turn = Date()
-        XCTAssertTrue(center.askPaneIfDue(paneID: pane, turnStartedAt: turn, turnFiles: ["src/App.tsx"], root: ""))
-        XCTAssertFalse(center.askPaneIfDue(paneID: pane, turnStartedAt: turn, turnFiles: ["src/App.tsx"], root: ""))
-        XCTAssertTrue(center.askPaneIfDue(paneID: pane, turnStartedAt: turn + 60, turnFiles: ["src/App.tsx"], root: ""),
-                      "the next turn is asked again")
-        XCTAssertFalse(center.askPaneIfDue(paneID: pane, turnStartedAt: turn + 120, turnFiles: ["lib/a.py"], root: ""))
-        XCTAssertEqual(sent.count, 2)
-        XCTAssertTrue(sent[0].contains("kind=\"proof\""))
-        XCTAssertTrue(sent[0].contains("once per turn"))
-
-        // A task's worker is asked by cortlandd, never here.
-        var t = TaskBoard.Task(id: "t1", title: "", request: "r", leadPane: UUID(), file: "", created: Date())
-        t.workers = [TaskBoard.Worker(id: "t1.1", paneID: pane, role: "", part: "", doneWhen: "", command: "", status: "reported")]
-        center.environment.tasks = { [t] }
-        XCTAssertFalse(center.askPaneIfDue(paneID: pane, turnStartedAt: turn + 180, turnFiles: ["src/App.tsx"], root: ""))
+        // No proof sent: no row, even after interface changes.
+        XCTAssertNil(center.row(paneID: pane, paneDone: true, turnFiles: ["src/App.tsx"], root: "",
+                                risky: false, checksText: ""))
+        // Sent proof with want: "card": gets a card even without interface changes.
+        let sent = try proof("Fixed RSS dates", want: true)
+        center.environment.paneProofs = { [pane: sent] }
+        let row = try XCTUnwrap(center.row(paneID: pane, paneDone: true, turnFiles: ["lib/feed.py"], root: "",
+                                           risky: false, checksText: ""))
+        XCTAssertEqual(row.level, .card)
+        XCTAssertEqual(row.title, "Proof ready")
     }
 
     // MARK: - The open card

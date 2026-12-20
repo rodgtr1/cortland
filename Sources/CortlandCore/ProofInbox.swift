@@ -71,11 +71,4 @@ public enum ProofInbox {
         }
         return row
     }
-
-    /// Whether a pane on no task should be asked for proof now: its turn is
-    /// over, it changed files that call for a card, and it sent none. Asked
-    /// once per turn (the caller remembers the turn).
-    public static func asksPane(turnFiles: [String], config: Proof.Config, hasProof: Bool) -> Bool {
-        !hasProof && !Proof.cardsOff(turnFiles, config) && !Proof.cardFiles(turnFiles, config).isEmpty
-    }
 }

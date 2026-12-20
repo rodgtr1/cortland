@@ -6,9 +6,8 @@ import CortlandProof
 
 /// The window's side of proof (mac-parity 6b; cortland-linux Automation's
 /// addProof and ProofCard): how loudly each finished agent's work shows in
-/// the Agents panel (ProofInbox), the proof cards, the cards kept after
-/// their pane closed (until dismissed), and asking a pane on no task once a
-/// turn for proof when it changed interface files.
+/// the Agents panel (ProofInbox), the proof cards, and the cards kept after
+/// their pane closed (until dismissed).
 @MainActor
 final class ProofCenter {
     static let shared = ProofCenter()
@@ -57,8 +56,6 @@ final class ProofCenter {
     private(set) var drafts: [UUID: String] = [:]
     /// The files each pane's proof is about, for the card's setup hint.
     private var changed: [UUID: [String]] = [:]
-    /// Panes on no task asked for proof, and the turn (its start) they were asked in.
-    private var askedTurn: [UUID: Date] = [:]
     /// `[proof]` settings by checkout, read again when the file changes.
     private var configs: [String: (stamp: Date?, config: Proof.Config)] = [:]
 
@@ -121,7 +118,6 @@ final class ProofCenter {
                 card.close()
             }
         }
-        askedTurn = askedTurn.filter { live.contains($0.key) }
         changed = changed.filter { live.contains($0.key) || isKept($0.key) || cards[$0.key] != nil }
     }
 
@@ -130,21 +126,6 @@ final class ProofCenter {
         cards[paneID]?.close()
         drafts[paneID] = nil
         NotificationCenter.default.post(name: .paneProofsChanged, object: nil)
-    }
-
-    // MARK: - Asking a pane once a turn
-
-    /// A pane on no task finished a turn (`turnStartedAt`) that changed
-    /// `turnFiles`: asked once for proof when they call for a card and it
-    /// sent none. Returns whether it was asked.
-    @discardableResult
-    func askPaneIfDue(paneID: UUID, turnStartedAt: Date?, turnFiles: [String], root: String) -> Bool {
-        guard let turn = turnStartedAt, askedTurn[paneID] != turn else { return false }
-        if environment.tasks().contains(where: { $0.workerIndex(pane: paneID) != nil }) { return false }
-        let hasProof = environment.paneProofs()[paneID] != nil
-        guard ProofInbox.asksPane(turnFiles: turnFiles, config: config(root), hasProof: hasProof) else { return false }
-        askedTurn[paneID] = turn
-        return environment.sendToAgent(paneID, AgentMail.wrap(from: "", Proof.paneAskText, attributes: [("kind", "proof")]))
     }
 
     // MARK: - Cards
