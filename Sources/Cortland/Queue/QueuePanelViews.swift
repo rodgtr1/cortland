@@ -4,25 +4,55 @@ import CortlandDaemonProtocol
 
 // Small views the queue panel and full-tab queue view are built from.
 
-/// A button that runs a closure.
+/// The app's action button. It runs a closure, or a target and action.
 final class QueueActionButton: NSButton {
     var onClick: (() -> Void)?
     private var isPrimary = false
     private var isDanger = false
+    private var fontSize: CGFloat = 12
+    private var isRestyling = false
 
-    override var isEnabled: Bool {
-        didSet {
-            guard isPrimary || isDanger else { return }
-            if isEnabled {
-                AppTheme.styleButton(self, primary: isPrimary, danger: isDanger)
-            } else {
-                bezelColor = nil
-                attributedTitle = NSAttributedString(string: title, attributes: [
-                    .font: NSFont.systemFont(ofSize: 12, weight: .regular),
-                    .foregroundColor: AppTheme.mutedText,
-                ])
-            }
+    override var isEnabled: Bool { didSet { restyle() } }
+    override var title: String { didSet { restyle() } }
+
+    /// Colors live in the attributed title, so a new title or state needs them again.
+    private func restyle() {
+        guard isPrimary || isDanger, !isRestyling else { return }
+        isRestyling = true
+        defer { isRestyling = false }
+        if isEnabled {
+            AppTheme.styleButton(self, primary: isPrimary, danger: isDanger, fontSize: fontSize)
+        } else {
+            bezelColor = nil
+            attributedTitle = NSAttributedString(string: title, attributes: [
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
+                .foregroundColor: AppTheme.mutedText,
+            ])
         }
+    }
+
+    /// AppKit drops `bezelColor` when the window isn't key, which leaves the
+    /// title's color on plain gray. An enabled primary draws its own fill.
+    override func draw(_ dirtyRect: NSRect) {
+        guard isPrimary, isEnabled, let cell = cell as? NSButtonCell else {
+            super.draw(dirtyRect)
+            return
+        }
+        // The accent the title's color was picked for, so the two always match.
+        let accent = bezelColor ?? AppTheme.accent
+        let fill = isHighlighted ? accent.blended(withFraction: 0.2, of: .black) : accent
+        (fill ?? accent).setFill()
+        NSBezierPath(roundedRect: alignmentRect(forFrame: bounds), xRadius: 5, yRadius: 5).fill()
+        cell.drawInterior(withFrame: bounds, in: self)
+    }
+
+    convenience init(_ title: String, primary: Bool = false, danger: Bool = false, fontSize: CGFloat = 12,
+                     target: AnyObject?, action: Selector?) {
+        self.init(title: title, target: target, action: action)
+        self.isPrimary = primary
+        self.isDanger = danger
+        self.fontSize = fontSize
+        AppTheme.styleButton(self, primary: primary, danger: danger, fontSize: fontSize)
     }
 
     convenience init(_ title: String, primary: Bool = false, danger: Bool = false, onClick: @escaping () -> Void) {

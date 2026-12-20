@@ -328,16 +328,13 @@ final class ChangesCommentEditor: NSViewController {
         scrollView.documentView = textView
         self.textView = textView
 
-        let comment = NSButton(title: "Comment", target: self, action: #selector(saveClicked))
-        comment.bezelStyle = .rounded
-        comment.controlSize = .small
+        let comment = QueueActionButton("Comment", primary: true, target: self, action: #selector(saveClicked))
         comment.keyEquivalent = "\r"
         comment.keyEquivalentModifierMask = [.command]
         comment.toolTip = "Comment (⌘↩)"
 
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelClicked))
-        cancel.bezelStyle = .rounded
-        cancel.controlSize = .small
+        AppTheme.styleButton(cancel)
         cancel.keyEquivalent = "\u{1b}"
 
         let buttons = NSStackView()
@@ -345,9 +342,7 @@ final class ChangesCommentEditor: NSViewController {
         buttons.spacing = 8
         buttons.translatesAutoresizingMaskIntoConstraints = false
         if canDelete {
-            let delete = NSButton(title: "Delete", target: self, action: #selector(deleteClicked))
-            delete.bezelStyle = .rounded
-            delete.controlSize = .small
+            let delete = QueueActionButton("Delete", danger: true, target: self, action: #selector(deleteClicked))
             buttons.addArrangedSubview(delete)
         }
         let spacer = NSView()

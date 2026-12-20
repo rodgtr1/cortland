@@ -491,8 +491,7 @@ final class ChecksView: NSView {
     }
 
     private func button(_ title: String, action: Selector, primary: Bool = false, tip: String) -> NSButton {
-        let b = NSButton(title: title, target: self, action: action)
-        AppTheme.styleButton(b, primary: primary, fontSize: fontSize)
+        let b = QueueActionButton(title, primary: primary, fontSize: fontSize, target: self, action: action)
         b.toolTip = tip
         if primary { b.keyEquivalent = "" }
         b.setContentCompressionResistancePriority(.required, for: .horizontal)

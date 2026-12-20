@@ -221,14 +221,11 @@ final class EditorSelectionPromptEditor: NSViewController, NSTextFieldDelegate {
         field.translatesAutoresizingMaskIntoConstraints = false
         self.field = field
 
-        let primary = NSButton(title: "", target: self, action: #selector(primaryClicked))
-        primary.bezelStyle = .rounded
-        primary.controlSize = .small
+        let primary = QueueActionButton("", primary: true, target: self, action: #selector(primaryClicked))
         self.primary = primary
 
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelClicked))
-        cancel.bezelStyle = .rounded
-        cancel.controlSize = .small
+        AppTheme.styleButton(cancel)
         cancel.keyEquivalent = "\u{1b}"
 
         let buttons = NSStackView()

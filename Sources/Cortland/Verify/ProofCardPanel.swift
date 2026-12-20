@@ -21,7 +21,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
     private let list = NSStackView()
     private let messageLabel = NSTextField(wrappingLabelWithString: "")
     let noteField = NSTextField()
-    let mergeButton = NSButton(title: "Merge it", target: nil, action: nil)
+    let mergeButton = QueueActionButton("Merge it", primary: true, target: nil, action: nil)
     private let tryButton = NSButton(title: "Try it", target: nil, action: nil)
     let againButton = NSButton(title: "Run again", target: nil, action: nil)
     private let sendBackButton = NSButton(title: "Send it back", target: nil, action: nil)
@@ -115,6 +115,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         dismissButton.action = #selector(dismissClicked)
         let closeButton = NSButton(title: "Close", target: self, action: #selector(closeClicked))
         closeButton.keyEquivalent = "\u{1b}"
+        for b in [tryButton, againButton, sendBackButton, dismissButton, closeButton] { AppTheme.styleButton(b) }
         let buttons = NSStackView(views: [mergeButton, tryButton, againButton, noteField, sendBackButton, dismissButton, closeButton])
         buttons.orientation = .horizontal
         buttons.spacing = 8
