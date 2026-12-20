@@ -67,7 +67,10 @@ def send_ipc(obj):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(sock_path)
     s.sendall((json.dumps(obj) + "\n").encode())
-    s.shutdown(socket.SHUT_WR)
+    try:
+        s.shutdown(socket.SHUT_WR)
+    except OSError:  # cortlandd has already answered and closed (ENOTCONN)
+        pass
     data = b""
     while b"\n" not in data:
         b = s.recv(65536)

@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # Branches run through their pull request: a push run too would be a second one.
   push:
+    branches: [main]
     # A docs-only change can't break the build or the tests.
     paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
