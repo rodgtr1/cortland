@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.0.0 (2026-12-20)
+
+### New features
+
+- **The work queue (⌃⇧Q).** Write down tasks, one at a time or as a stack, and Cortland runs each in its own worktree, runs your checks, has another agent review it, and brings it back for you to accept or send back. It opens the pull request when you ask and tracks its CI. The panel opens in the sidebar or as a full tab. `[queue] enabled = false` turns it off.
+- **Plan work for the queue with an agent**, or say "add it to my queue" in a conversation. Agents propose, and you decide what runs. `cortland-ctl queue` does the same from a script.
+- **Proof cards.** A delegated worker shows that its work does what you asked. Cortland runs its commands and takes its website screenshots itself, and says which parts it verified. An agent you work with directly sends proof when you ask: say "prove it".
+- **The risky change alarm** warns you when an agent's changes include a leaked key, an edited git hook or CI file, a new install script, or weakened tests. `[alarm] enabled = false` turns it off.
+- **Headless workers.** `cortland-ctl task spawn --headless` runs a worker with no pane. It has a row in the Agents panel: click it to look in, or keep it as a tab.
+- **Guided first run.** A short checklist finds your agents and connects them. **Show First-Run Setup** in the command palette opens it again.
+- **`Cortland doctor`** and Preferences → About → Copy diagnostics give a report that's safe to paste into an issue.
+- **Remove an agent's hooks** from Preferences → Agents, with a preview of what changes.
+- **Accept or reject the oldest waiting edit** from the keyboard, with ⇧⌘↩ and ⇧⌘⌫.
+- **The editor opens images** as pictures.
+- **Later updates can keep your sessions running.** From 1.0 on, a new version's `cortlandd` takes over the running sessions. Sessions started in 0.14.0 or earlier can't be handed over.
+
+### Changed
+
+- **`restore_session` is now off by default.** Sessions still running come back either way. Set it to `true` to reopen every tab and split.
+- **Checks don't run again** when no file or command has changed since they last passed.
+- **Session Recall goes to a session that's still running** instead of resuming a copy.
+- **The quit dialog** says which agents are working, idle, or need you.
+- **Stop All Sessions** is now End All Sessions.
+
+### Removed
+
+- **`cortland-mcp`.** Use `cortland-ctl` instead.
+- **The commit message generator.**
+
+### Fixes
+
+- **Shifted punctuation** types correctly in programs that use the Kitty keyboard protocol.
+- **Closing a tab or pane with its X** respects `confirm_close`.
+- **Reports, questions and messages from workers** reach the lead agent once.
+- **Messages from other agents** wait while an agent is asking you something, instead of answering it.
+- **An agent running inside another agent's pane** no longer changes that pane's status.
+- **Editing a file marked skip-worktree or assume-unchanged** no longer reuses an old passing check.
+- **Tabs with splits** come back split when their sessions are reopened after `cortlandd` stops.
+- **A changes pane whose folder was removed** says so, instead of showing git's error.
+
 ## 0.14.0 (2026-12-08)
 
 ### New features
