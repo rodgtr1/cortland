@@ -50,12 +50,12 @@ Cortland to Applications. To build it yourself, see [Quick Start](#quick-start).
 
 **Terminal**: SwiftTerm-powered emulation, auto-detected shell, cwd + git
 branch in the tab title, Catppuccin Mocha/Latte themes (or drop in your own
-JSON palette), tabs, up to 16 panes per tab, and full session restore
+JSON palette), tabs, up to 16 panes per tab, and optional session restore
 (tabs/panes/cwd) across restarts. Agents [keep running when you
 quit](#agents-keep-running-when-you-quit).
 
 **Sidebar**: Files (with git status and a hidden-file toggle), Agents, Search,
-and Changes (worktrees, uncommitted and branch changes, per-project checks,
+Queue, and Changes (worktrees, uncommitted and branch changes, per-project checks,
 pull requests, commit box, and merge/remove actions).
 
 **Agent orchestration**: an Agents dashboard with live state per tab and a
@@ -80,6 +80,21 @@ does not expose auto-applied edits to Cortland's path-specific diff desk.
 One action spins up an isolated
 git worktree, optionally launching an agent straight into it, so parallel
 agents never fight over the same working tree.
+
+**Work queue**: write down tasks, one at a time or as a stack, in the Queue
+panel (`⌃⇧Q`). Cortland runs each in its own worktree, runs your checks, has
+another agent review it, and brings it back for you to accept or send back. It
+opens the pull request when you ask and tracks its CI. You can plan the work
+with an agent, or say "add it to my queue" in a conversation; agents propose,
+and you decide what runs. `cortland-ctl queue` does the same from a script, and
+`enabled = false` under `[queue]` turns it off. See the
+[work queue docs](https://cortland.app/docs/features/work-queue/).
+
+**Proof cards**: a delegated worker shows that its work does what you asked.
+Cortland runs the commands and takes the website screenshots itself, and the
+card says which parts it verified and which are only the agent's word. An agent
+you work with directly sends proof when you ask: say "prove it". See the
+[proof card docs](https://cortland.app/docs/features/proof-cards/).
 
 **Session Recall**: `⌃⇧S` opens a searchable list of every Claude Code and
 Codex session on the machine, across all repos, newest first: each row shows
@@ -571,7 +586,7 @@ allow_hyperlinks = true
 clipboard_write = true       # let programs copy to the clipboard (OSC 52)
 mouse_autohide = true
 audible_bell = false
-restore_session = true
+restore_session = false      # true: reopen every tab and split at launch
 confirm_close = true         # ask before Cmd+W / Shift+Cmd+W closes a tab or pane
 
 [sessions]
