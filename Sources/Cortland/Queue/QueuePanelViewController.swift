@@ -1018,7 +1018,9 @@ final class QueuePanelViewController: NSViewController {
         let headline = next["headline"]?.stringValue ?? ""
         let running = next["tone"]?.stringValue == "run" && !headline.isEmpty
         // Work under way (CI running) gets its own row, after the rest of the meta line.
-        if running && meta.hasSuffix(" · \(headline)") { meta.removeLast(headline.count + 3) }
+        // So does CI that GitHub stopped: what happened, then what it means.
+        let rerun = next["action"]?.stringValue == "rerun_ci"
+        if (running || rerun) && meta.hasSuffix(" · \(headline)") { meta.removeLast(headline.count + 3) }
         if !meta.isEmpty { views.append(QueueUI.label(meta, style: .secondary, wide: wide, color: AppTheme.secondaryText)) }
         if running {
             let color = QueueDotView.color(role: "running")
@@ -1026,6 +1028,14 @@ final class QueuePanelViewController: NSViewController {
                 QueueDotView(dot: "filled", role: "running", size: 8, pulses: true),
                 QueueUI.label(headline, style: .secondary, wide: wide, weight: .medium, color: color, wraps: false),
             ], spacing: 5))
+        }
+        if rerun {
+            var lines = [QueueUI.label(headline, style: .body, wide: wide, weight: .semibold, color: AppTheme.warning)]
+            if let n = next["note"]?.stringValue { lines.append(QueueUI.label(n, style: .body, wide: wide)) }
+            if let p = next["problem"]?.stringValue {
+                lines.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
+            }
+            views.append(QueueUI.vstack(lines, spacing: 4))
         }
         if let s = c["signoff"]?.stringValue, !s.isEmpty {
             let verdict = c["verdict"]?.stringValue ?? ""
@@ -1122,6 +1132,10 @@ final class QueuePanelViewController: NSViewController {
                 })
             case "repair_pr":
                 out.append(queueButton("Repair PR", primary: true, wide: wide) { [weak self] in self?.act("queue_repair_pr", id) })
+            case "rerun_ci":
+                let b = queueButton("Re-run CI", primary: true, wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
+                b.isEnabled = next["enabled"]?.boolValue != false
+                out.append(b)
             default:
                 break
             }

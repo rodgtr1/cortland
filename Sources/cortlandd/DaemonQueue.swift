@@ -232,6 +232,9 @@ extension DaemonServer {
             return queueFixConflicts(client: client, root: root, sid: id)
         case "queue_repair_pr":
             return queueRepairPr(client: client, root: root, sid: id)
+        // Re-run CI on a card (DaemonRerun.swift).
+        case "queue_rerun_ci":
+            return queueRerunCi(client: client, root: root, sid: id)
 
         // The landed-work audit (docs/queue.md, "Landed work"): reads only.
         case "queue_audit":

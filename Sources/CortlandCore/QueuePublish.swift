@@ -64,7 +64,9 @@ public struct QueueRemotePr: Equatable, Sendable {
     public var crossRepository = false
     /// none | pending | pass | fail (empty: GitHub didn't say).
     public var checks = ""
-    /// [{name, state (pending | pass | skipped | fail), summary, url?}], failed first.
+    /// [{name, state (pending | pass | skipped | fail), summary, url?,
+    /// stopped?, runner?, rerun_error?}], failed first, those GitHub stopped
+    /// (QueueRerun.swift) after the rest.
     public var checkList: [JSONValue] = []
     public var mergeable = ""
     public var mergeState = ""
@@ -337,7 +339,7 @@ extension Queue {
     /// gh's statusCheckRollup as a check list (a check that ran again only as
     /// it last did, failed ones first), and what they come to.
     public static func prChecksFrom(_ rollup: [JSONValue]) -> (checks: [JSONValue], state: String) {
-        struct Check { var name = "", state = "", summary = "", url = "", started = "" }
+        struct Check { var name = "", state = "", summary = "", url = "", started = "", stopped = false }
         var checks: [Check] = []
         var at: [String: Int] = [:]
         for v in rollup {
@@ -355,6 +357,8 @@ extension Queue {
             if !ended || end == "STALE" {
                 c.state = "pending"
                 c.summary = str("status").uppercased() == "IN_PROGRESS" ? "running" : "waiting"
+                // Re-run and still queued, it has no start yet: newer than any that has.
+                if !ended && (c.started.isEmpty || c.started.hasPrefix("0001-")) { c.started = "9999" }
             } else if end == "SUCCESS" || end == "NEUTRAL" {
                 c.state = "pass"
                 c.summary = "passed"
@@ -363,6 +367,7 @@ extension Queue {
                 c.summary = "skipped"
             } else {
                 c.state = "fail"
+                c.stopped = !status && (end == "CANCELLED" || end == "STARTUP_FAILURE")
                 switch end {
                 case "TIMED_OUT": c.summary = "timed out"
                 case "CANCELLED": c.summary = "cancelled"
@@ -382,10 +387,12 @@ extension Queue {
         var out: [JSONValue] = []
         var seen: Set<String> = []
         for want in ["fail", "pending", "pass", "skipped"] {
-            for c in checks where c.state == want {
+            let these = checks.filter { $0.state == want }
+            for c in these.filter({ !$0.stopped }) + these.filter({ $0.stopped }) {
                 seen.insert(c.state)
                 var o: [String: JSONValue] = ["name": .string(c.name), "state": .string(c.state), "summary": .string(c.summary)]
                 if !c.url.isEmpty { o["url"] = .string(c.url) }
+                if c.stopped { o["stopped"] = .string("cancelled") }
                 out.append(.object(o))
             }
         }
