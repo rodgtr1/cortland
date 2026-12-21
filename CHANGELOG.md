@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **"Prove it" sends a proof card in Codex too**, when you work with it directly, as it does in Claude Code.
+
 ## 1.0.0 (2026-12-20)
 
 ### New features

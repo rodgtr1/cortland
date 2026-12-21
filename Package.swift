@@ -147,7 +147,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "CortlandAgentStatus",
-            dependencies: ["CortlandIPCCore"],
+            dependencies: ["CortlandIPCCore", "CortlandProof"],
             path: "Sources/cortland-agent-status",
             swiftSettings: [
                 .unsafeFlags(["-swift-version", "6"])
