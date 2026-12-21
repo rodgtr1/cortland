@@ -848,7 +848,7 @@ final class QueueTests: XCTestCase {
         XCTAssertNil(Queue.toJSON(it)["lead_asked"])
         XCTAssertTrue(Queue.agentMay("queue_add") && Queue.agentMay("queue_list") && Queue.agentMay("queue_show"))
         XCTAssertFalse(Queue.agentMay("queue_ready") || Queue.agentMay("queue_drop") || Queue.agentMay("queue_order")
-            || Queue.agentMay("queue_unready") || Queue.agentMay("queue_template"))
+            || Queue.agentMay("queue_unready") || Queue.agentMay("queue_template") || Queue.agentMay("queue_rerun_ci"))
     }
 
     // MARK: - Files

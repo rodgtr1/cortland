@@ -62,7 +62,8 @@ final class QueuePublishDaemonTests: XCTestCase {
 
     /// GitHub as far as the queue asks it: `pr view` and `pr create` from
     /// prs.json (a PR's head commit is origin's, unless `frozen`), `run view`
-    /// prints joblog. Every call is logged; anything else fails.
+    /// prints joblog, `api` a recorded answer (the path's file), `run rerun`
+    /// succeeds unless there's a refusal for that run. Every call is logged; anything else fails.
     private static let fakeGh = #"""
 #!/usr/bin/python3
 import json, os, subprocess, sys
@@ -110,6 +111,21 @@ if args[:2] == ["pr", "create"]:
 if args[:2] == ["run", "view"]:
     with open(os.path.join(D, "joblog")) as f:
         sys.stdout.write(f.read())
+    sys.exit(0)
+if args[:1] == ["api"]:
+    answer = os.path.join(D, args[3].replace("/", "_"))
+    if os.path.exists(answer):
+        with open(answer) as f:
+            sys.stdout.write(f.read())
+        sys.exit(0)
+    sys.stderr.write("gh: Resource not accessible by personal access token (HTTP 403)\n")
+    sys.exit(1)
+if args[:2] == ["run", "rerun"]:
+    refusal = os.path.join(D, "refusal-" + args[2])
+    if os.path.exists(refusal):
+        with open(refusal) as f:
+            sys.stderr.write(f.read())
+        sys.exit(1)
     sys.exit(0)
 sys.stderr.write("fake gh: not supported: %s\n" % args)
 sys.exit(1)
@@ -731,6 +747,112 @@ sys.exit(1)
         let again = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": a.id])
         XCTAssertEqual((again["result"] as? [String: Any])?["id"] as? String, fid, "\(again)")
         XCTAssertFalse(ghCalls().contains { $0.contains("merge") })
+    }
+
+    // MARK: - Checks GitHub never ran
+
+    private func ghFile(_ name: String, _ text: String) throws {
+        try text.write(to: ghDir.appendingPathComponent(name), atomically: true, encoding: .utf8)
+    }
+
+    private func checkRun(_ name: String, _ conclusion: String, run: Int, job: Int, started: String = "2026-12-21T10:00:00Z") -> [String: Any] {
+        ["__typename": "CheckRun", "name": name, "workflowName": "CI", "status": conclusion.isEmpty ? "QUEUED" : "COMPLETED",
+         "conclusion": conclusion, "startedAt": started, "detailsUrl": "https://github.com/o/r/actions/runs/\(run)/job/\(job)"]
+    }
+
+    private func nextStep(_ repo: URL, _ id: String) throws -> [String: Any] {
+        let view = try ctlJSON(["queue", "integration", id, "--refresh", "--json"], in: repo) as? [[String: Any]]
+        return try XCTUnwrap(view?.first?["next"] as? [String: Any])
+    }
+
+    /// An accepted item with its PR open, and `checks` on it.
+    private func openPr(_ repo: URL, checks: [[String: Any]]) throws -> String {
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let opened = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        try editPrs { $0[0]["statusCheckRollup"] = checks }
+        return a.id
+    }
+
+    private func reruns() -> [[String]] { ghCalls().filter { $0.prefix(2) == ["run", "rerun"] } }
+
+    func testNoRunnerIsSaidOnceLookedUpAndReRunOnlyWhenAsked() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let job = "repos_o_r_actions_jobs_42", notes = "repos_o_r_check-runs_42_annotations"
+        try ghFile(job, QueueRerunTests.job())
+        try ghFile(notes, QueueRerunTests.notAcquired)
+        let id = try openPr(repo, checks: [checkRun("test", "CANCELLED", run: 7, job: 42)])
+
+        for _ in 0..<3 {
+            let next = try nextStep(repo, id)
+            XCTAssertEqual(next["headline"] as? String, "GitHub couldn't find a macOS runner", "\(next)")
+            XCTAssertEqual(next["action"] as? String, "rerun_ci")
+        }
+        let text = try ctl(["queue", "integration", id], in: repo).out
+        XCTAssertTrue(text.contains("GitHub couldn't find a macOS runner"), text)
+        XCTAssertTrue(text.contains("Your tests never started. Nothing is wrong with the code."), text)
+        XCTAssertEqual(ghCalls().filter { $0.first == "api" }.count, 2, "its job and annotations, once")
+        XCTAssertEqual(reruns(), [], "never by itself")
+
+        // Nothing failed, so there's nothing to repair.
+        let repair = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": id])
+        XCTAssertEqual(repair["ok"] as? Bool, false, "\(repair)")
+
+        // GitHub agrees, and still answers with the old result for a while.
+        let r = try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])
+        XCTAssertEqual(r["ok"] as? Bool, true, "\(r)")
+        XCTAssertEqual(reruns(), [["run", "rerun", "7", "--failed", "-R", "github.com/o/r"]])
+        XCTAssertEqual(try nextStep(repo, id)["headline"] as? String, "CI running")
+        // Asked again meanwhile, nothing is re-run twice.
+        let again = try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])
+        XCTAssertEqual((again["result"] as? [String: Any])?["ci"] as? String, "pending", "\(again)")
+        XCTAssertEqual(reruns().count, 1)
+
+        try editPrs { prs in
+            prs[0]["statusCheckRollup"] = [self.checkRun("test", "CANCELLED", run: 7, job: 42),
+                                           self.checkRun("test", "SUCCESS", run: 7, job: 43, started: "2026-12-21T11:00:00Z")]
+        }
+        XCTAssertTrue((try nextStep(repo, id)["headline"] as? String ?? "").hasPrefix("All checks passed"))
+    }
+
+    func testAReasonThatCantBeReadAndARefusedReRunAreSaid() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        try ghFile("repos_o_r_actions_jobs_42", QueueRerunTests.job())  // its annotations answer 403
+        try ghFile("refusal-7", "failed to rerun: run 7 cannot be rerun; This workflow run cannot be retried\n")
+        let id = try openPr(repo, checks: [checkRun("test", "CANCELLED", run: 7, job: 42)])
+        XCTAssertEqual(try nextStep(repo, id)["headline"] as? String, "CI was cancelled · test")
+
+        let r = try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])
+        XCTAssertEqual(r["error"] as? String, "Re-run CI failed: This workflow run cannot be retried", "\(r)")
+        let next = try nextStep(repo, id)
+        XCTAssertEqual(next["headline"] as? String, "CI was cancelled · test")
+        XCTAssertEqual(next["problem"] as? String, "Re-run CI failed: This workflow run cannot be retried")
+        XCTAssertEqual(next["action"] as? String, "rerun_ci")
+        XCTAssertTrue(try ctl(["queue", "integration", id], in: repo).out.contains("This workflow run cannot be retried"))
+    }
+
+    func testAFailedCheckBesideACancelledOneIsRepairedAlone() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        try ghFile("repos_o_r_actions_jobs_42", QueueRerunTests.job())
+        try ghFile("repos_o_r_check-runs_42_annotations", QueueRerunTests.notAcquired)
+        try ghFile("joblog", "error: expected 2, got 3\n")
+        let id = try openPr(repo, checks: [checkRun("mac", "CANCELLED", run: 7, job: 42), checkRun("lint", "FAILURE", run: 7, job: 41)])
+        let next = try nextStep(repo, id)
+        XCTAssertEqual(next["headline"] as? String, "CI failed · lint")
+        XCTAssertEqual(next["action"] as? String, "repair_pr")
+
+        let rerun = try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])
+        XCTAssertEqual(rerun["ok"] as? Bool, false, "\(rerun)")
+        XCTAssertEqual(reruns(), [])
+        let repaired = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": id])
+        let out = try XCTUnwrap(repaired["result"] as? [String: Any], "\(repaired)")
+        XCTAssertEqual(out["failed_checks"] as? [String], ["lint"])
+        let fix = item(repo, try XCTUnwrap(out["id"] as? String))
+        XCTAssertTrue(fix.body.contains("- lint: failed"), fix.body)
+        XCTAssertFalse(fix.body.contains("- mac"), fix.body)
     }
 
     // MARK: - queue integration and queue audit

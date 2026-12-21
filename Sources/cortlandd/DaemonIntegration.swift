@@ -25,6 +25,12 @@ final class IntegrationCache: @unchecked Sendable {
     var candidateRuns: [String: [String: JSONValue]] = [:]
     /// When a PR in this repository was last seen to have merged, by root.
     var prMergedAt: [String: Int64] = [:]
+    /// Why GitHub stopped a job, by its check's URL: asked once each.
+    var stopReasons: [String: QueueStopReason] = [:]
+    /// Held while one is asked about, so two lookups at once don't both ask.
+    let stopReasonLock = NSLock()
+    /// What came of Re-run CI: root + "\n" + PR URL → each job, by its check's URL.
+    var reruns: [String: [String: QueueRerun]] = [:]
     /// Of every wait between two lookups (tests: less, or 0: no rounds).
     var prPace: Double = Double(ProcessInfo.processInfo.environment["CORTLANDD_PR_PACE"] ?? "") ?? 1
     /// The environment gh runs in (its PATH finds it): the window's, as checks get.
@@ -318,6 +324,7 @@ enum QI {
             var p = QueueRemotePr()
             if v.ok {
                 p = Queue.remotePrFromJSON(Data(v.out.utf8), at: at)
+                p.checkList = withStopReasons(root, p, cache: cache)
             } else {
                 p.asked = true
                 p.at = at
@@ -330,8 +337,18 @@ enum QI {
                 p.failures = p.ok ? 0 : old.failures + 1
                 // GitHub may still answer for the commit before the one origin has.
                 let onOrigin = cache.heads[root]?.heads[p.headRefName] ?? ""
+                // Or with a job's old result, just after Re-run CI.
+                let key = prKey(root, url)
+                for (job, r) in cache.reruns[key] ?? [:] where r.error.isEmpty && at - r.at > Queue.rerunSettlingMs {
+                    cache.reruns[key]?[job] = nil
+                    changed = true
+                }
+                let reruns = cache.reruns[key] ?? [:]
+                let rerun = p.checkList.contains {
+                    Queue.isStopped($0) && reruns[$0.objectValue?["url"]?.stringValue ?? ""]?.error.isEmpty == true
+                }
                 let young = (p.checkList.isEmpty && at - p.headSince < prSettlingMs)
-                    || (!onOrigin.isEmpty && onOrigin != p.headRefOid)
+                    || (!onOrigin.isEmpty && onOrigin != p.headRefOid) || rerun
                 p.dueAt = at + Int64(Double(Queue.prRefreshMs(p, young: young, jitter: Double.random(in: 0..<1))) * cache.prPace)
                 if p.ok && p.state == "MERGED" && !(old.ok && old.state == "MERGED") { cache.prMergedAt[root] = at }
                 changed = changed || !old.asked || old.ok != p.ok || old.error != p.error || old.state != p.state
@@ -471,7 +488,8 @@ enum QI {
             f.now = now
             f.contains = contains
             if !u.prUrl.isEmpty {
-                f.pr = cache.locked { cache.prs[prKey(root, u.prUrl)] } ?? QueueRemotePr()
+                let key = prKey(root, u.prUrl)
+                f.pr = cache.locked { Queue.withReruns(cache.prs[key] ?? QueueRemotePr(), cache.reruns[key] ?? [:]) }
                 f.freshMs = Queue.prFreshMs
             }
             // Where Open PR would aim, from git's record of origin (no network).

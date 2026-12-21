@@ -145,26 +145,18 @@ extension QI {
         return u
     }
 
-    /// The failing checks of `pr`, the first few with the end of their log.
+    /// The checks of `pr` that ran and failed, the first few with the end of their log.
     static func failedChecks(_ root: String, _ pr: QueueRemotePr, cache: IntegrationCache) -> [JSONValue] {
         let maxFailed = 10, maxLogs = 3, logBytes = 256 * 1024
-        func match(_ s: String, _ pattern: String) -> [String]? {
-            guard let re = try? NSRegularExpression(pattern: pattern),
-                  let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) else { return nil }
-            return (1..<m.numberOfRanges).map { Range(m.range(at: $0), in: s).map { String(s[$0]) } ?? "" }
-        }
-        let of = match(pr.url, "\\Ahttps://([A-Za-z0-9.-]+)/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/\\d+/?\\z")
         var out: [JSONValue] = []
         var logs = 0
         let started = Date()
         for v in pr.checkList {
             var c = v.objectValue ?? [:]
-            if c["state"]?.stringValue != "fail" || out.count >= maxFailed { continue }
-            let m = match(c["url"]?.stringValue ?? "",
-                          "\\Ahttps://([A-Za-z0-9.-]+)/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/actions/runs/\\d+/job/(\\d+)")
-            if let of, let m, m[0] == of[0], m[1] == of[1], logs < maxLogs, Date().timeIntervalSince(started) < 20 {
+            if c["state"]?.stringValue != "fail" || Queue.isStopped(v) || out.count >= maxFailed { continue }
+            if let job = actionsJob(v, of: pr), logs < maxLogs, Date().timeIntervalSince(started) < 20 {
                 logs += 1
-                let host = m[0], repo = m[1], id = m[2]
+                let host = job.host, repo = job.repo, id = job.id
                 var log = gh(root, ["run", "view", "--job", id, "--log-failed", "-R", host + "/" + repo], cache: cache,
                              timeoutMs: 10_000, keepBytes: logBytes)
                 // Refused while the run's other jobs go on: this one's own log.
@@ -1032,7 +1024,10 @@ extension DaemonServer {
             if pr.headRefOid != rd.commit { return no("GitHub hasn't caught up with the last push to \(name). Try again in a moment") }
             f.checks = pr.checks
             f.target = pr.baseRefName.isEmpty ? f.def : pr.baseRefName
-            if f.checks == "fail" { f.failed = QI.failedChecks(root, pr, cache: cache) }
+            if f.checks == "fail" {
+                f.failed = QI.failedChecks(root, pr, cache: cache)
+                if f.failed.isEmpty { return no("GitHub cancelled \(name)'s checks, and none of them failed. Re-run CI instead") }
+            }
             return f
         }) { [weak self] f in
             guard let self else { return }

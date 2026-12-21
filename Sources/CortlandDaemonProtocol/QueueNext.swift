@@ -24,6 +24,21 @@ public enum QueueNext {
         }
     }
 
+    /// What happened to checks GitHub cancelled or couldn't start, when none
+    /// failed: a headline, and what more there is to say.
+    private static func stoppedText(_ stopped: [[String: JSONValue]]) -> (headline: String, note: String) {
+        let noRunner = stopped.filter { str($0, "stopped") == "no_runner" }
+        let others = stopped.filter { str($0, "stopped") != "no_runner" }.map { str($0, "name") }
+        if noRunner.isEmpty {
+            return ("CI was cancelled · \(others[0])" + (others.count > 1 ? " +\(others.count - 1)" : ""), "")
+        }
+        let systems = Set(noRunner.map { str($0, "runner") })
+        let system = systems.count == 1 ? systems.first! : ""
+        return ("GitHub couldn't find a \(system.isEmpty ? "" : system + " ")runner",
+                others.isEmpty ? "Your tests never started. Nothing is wrong with the code."
+                    : "Also cancelled: \(others.joined(separator: ", "))")
+    }
+
     /// {status, headline, tone, reason, pr?, onto?, remains, action, label,
     /// enabled, note?, problem?, view_url?, expect_commit?, expect_base?, ci?,
     /// merge?}. `action` is the one thing to do, never more.
@@ -68,6 +83,7 @@ public enum QueueNext {
 
         var headline = "", tone = "", action = "", label = "", note = ""
         var enabled = false
+        var rerunProblem = ""
         switch status {
         case "in_progress":
             headline = "In progress"
@@ -159,17 +175,26 @@ public enum QueueNext {
                 action = "fix_conflicts"
                 label = "Fix conflicts"
             } else if ciState == "fail" {
-                let failed = (ci["checks"]?.arrayValue ?? []).compactMap { $0.objectValue }.filter { str($0, "state") == "fail" }
-                    .map { str($0, "name") }
-                headline = "CI failed · \(failed.first ?? "")"
-                if failed.count > 1 { headline += " +\(failed.count - 1)" }
+                let failing = (ci["checks"]?.arrayValue ?? []).compactMap { $0.objectValue }.filter { str($0, "state") == "fail" }
+                // Those GitHub cancelled or couldn't start say nothing of the code: one that failed comes first.
+                let stopped = failing.filter { !str($0, "stopped").isEmpty }
+                let failed = failing.filter { str($0, "stopped").isEmpty }.map { str($0, "name") }
                 tone = "blocked"
-                action = "repair_pr"
-                label = "Repair PR"
                 enabled = gh
-                if github == "BEHIND" {
-                    note = "\(into) has moved since this run and may have fixed it already: try updating \(prLabel)'s branch "
-                        + "from \(into) first"
+                if failed.isEmpty && !stopped.isEmpty {
+                    (headline, note) = stoppedText(stopped)
+                    action = "rerun_ci"
+                    label = "Re-run CI"
+                    rerunProblem = stopped.map { str($0, "rerun_error") }.first { !$0.isEmpty } ?? ""
+                } else {
+                    headline = "CI failed · \(failed.first ?? "")"
+                    if failed.count > 1 { headline += " +\(failed.count - 1)" }
+                    action = "repair_pr"
+                    label = "Repair PR"
+                    if github == "BEHIND" {
+                        note = "\(into) has moved since this run and may have fixed it already: try updating \(prLabel)'s branch "
+                            + "from \(into) first"
+                    }
                 }
             } else if ciState == "pending" {
                 headline = "CI running"
@@ -180,8 +205,8 @@ public enum QueueNext {
                 headline = "All checks passed · \(why)"
             }
         }
-        if ["open_pr", "push_to_pr", "preview_push", "repair_pr"].contains(action) && !gh {
-            note = "\(label) needs the GitHub CLI (gh) on cortlandd's PATH"
+        if ["open_pr", "push_to_pr", "preview_push", "repair_pr", "rerun_ci"].contains(action) && !gh {
+            note = (action == "rerun_ci" && !note.isEmpty ? note + " " : "") + "\(label) needs the GitHub CLI (gh) on cortlandd's PATH"
         }
         if v["publishing"]?.boolValue == true {
             action = "publishing"
@@ -191,6 +216,7 @@ public enum QueueNext {
         } else if enabled && action != "view_pr" && !str(v, "publish_error").isEmpty {
             out["problem"] = .string("The last try failed: \(str(v, "publish_error"))")
         }
+        if action == "rerun_ci" { out["problem"] = rerunProblem.isEmpty ? nil : .string("Re-run CI failed: \(rerunProblem)") }
         if ["open_pr", "push_to_pr", "preview_push"].contains(action) {
             let commit = str(obj(v, "accepted"), "commit")
             if !commit.isEmpty { out["expect_commit"] = .string(commit) }
@@ -279,6 +305,7 @@ public enum QueueNext {
             nextText = "\(str(n, "label")), from its card in the Queue panel (cortland-ctl doesn't publish)"
         case "fix_conflicts": nextText = "Fix conflicts, from its card in the Queue panel (nothing is pushed)"
         case "repair_pr": nextText = "Repair PR, from its card in the Queue panel (nothing is pushed)"
+        case "rerun_ci": nextText = "Re-run CI, from its card in the Queue panel (cortland-ctl doesn't re-run it)"
         case "refresh": nextText = "Refresh: cortland-ctl queue integration \(str(v, "unit")) --refresh"
         case "view_pr": nextText = "nothing to do (View PR: \(str(pr, "url")))"
         case "publishing": nextText = "wait: its PR is being opened or updated now"
