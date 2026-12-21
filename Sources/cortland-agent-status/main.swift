@@ -1,5 +1,6 @@
 import Foundation
 import CortlandIPCCore
+import CortlandProof
 
 // Invoked by an agent's status hooks (Claude Code, Codex, Pi, agy) to tell Cortland
 // what the agent is doing: busy on a prompt, waiting on the user, done, gone.
@@ -96,4 +97,24 @@ func reportOverSocket(_ status: AgentStatusReport.Status) -> Bool {
 
 if !reportOverTTY(status) {
     _ = reportOverSocket(status)
+}
+
+/// Cortland's answer about the task of the pane this hook runs in (it finds the
+/// pane from the process), or nil when there is none within 2 seconds.
+func callerTaskStatus() -> [String: Any]? {
+    guard case .matched(let line) = CortlandIPCClient().waitForLine(
+        ["action": "task_status"], timeoutMS: 2000, matches: { _ in true }
+    ) else { return nil }
+    return (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
+}
+
+// After the report, so the pane is busy at once. An agent that has stopped
+// listening must not end this with a signal.
+if let note = ProofPromptHook.output(
+    payload: payload,
+    paneID: ProcessInfo.processInfo.environment["CORTLAND_PANE_ID"],
+    taskStatus: callerTaskStatus
+) {
+    signal(SIGPIPE, SIG_IGN)
+    try? FileHandle.standardOutput.write(contentsOf: note)
 }

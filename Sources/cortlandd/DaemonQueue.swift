@@ -943,10 +943,18 @@ extension DaemonServer {
             }
             if dryRun { return ipcOk(["title": .string(plan.stack.title), "phases": .number(Double(plan.items.count))]) }
             if case .failure(let e) = Queue.createStack(qdir, plan.stack) { return ipcFail(e.message) }
+            // All or nothing: a phase that can't be saved takes back the files made here.
+            var made = [Queue.stackPath(qdir, plan.stack.id)]
             for it in plan.items {
-                if case .failure(let e) = Queue.createItem(qdir, it) { return ipcFail(e.message) }
-                if yours && it.state == .ready { queueTrust(root: root, item: it) }
+                if case .failure(let e) = Queue.createItem(qdir, it) {
+                    for path in made where unlink(path) != 0 {
+                        DaemonLog.write("queue: couldn't remove \(path) of a stack that wasn't added: \(String(cString: strerror(errno)))")
+                    }
+                    return ipcFail(e.message)
+                }
+                made.append(Queue.itemPath(qdir, it.id))
             }
+            for it in plan.items where yours && it.state == .ready { queueTrust(root: root, item: it) }
             var out: [String: JSONValue] = [
                 "stack": .string(plan.stack.id), "items": .array(plan.items.map { .string($0.id) }),
                 "state": .string(plan.items[0].state.rawValue), "dir": .string(qdir),
