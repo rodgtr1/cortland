@@ -6,6 +6,15 @@ import Foundation
 // agent to open there with what's wrong. What it commits is noticed here, and
 // Update PR accepts it (queue_stack_pr, DaemonPublish.swift).
 
+/// A branch with a fix started, as last looked at: its commit's mark, and the
+/// open pane of the fix's agent.
+struct QueueFixWatch {
+    var unit = ""
+    var item = QueueItem()
+    var mark = ""
+    var pane = ""
+}
+
 extension QI {
     /// A unit's branch's tip and its commits on top of the accepted one, when
     /// you started a fix there. Counted along the branch: a merge is one.
@@ -230,9 +239,9 @@ extension DaemonServer {
         let hasChecks = queueRepoHasChecks(root), qdir = Queue.queueDir(root)
         // The unit as the queue has it now, and what's in the way of a fix.
         func look(_ def: String) -> (unit: QI.FixableUnit, item: QueueItem, error: String) {
-            let u = QI.fixableUnit(root, sid, def: def, mark: \.mergeTarget)
+            let u = QI.fixableUnit(root, sid, def: def)
             let it = QI.itemOf(qdir, u.rd.commitOf) ?? QueueItem()
-            var error = u.open == nil ? u.error : QI.heldText(sid, u.rd)
+            var error = u.error
             if error.isEmpty && queueRunner(root).publishes[sid]?.working == true {
                 error = "Nothing was started: \(sid)'s pull request is being opened or updated now"
             }
@@ -317,8 +326,8 @@ extension DaemonServer {
         return ""  // packed: no commit since
     }
 
-    /// The branches with a fix started, watched for new commits until their
-    /// card is gone.
+    /// The branches with a fix started, watched for new commits, and for its
+    /// agent's pane opening or closing, until their card is gone.
     func queueWatchFixes(_ root: String) {
         let run = queueRunner(root), qdir = Queue.queueDir(root)
         let items = Queue.loadItems(qdir)
@@ -327,7 +336,10 @@ extension DaemonServer {
             let unit = Queue.unitIdOf(it, items)
             let gone = Queue.isStackId(unit) ? QI.stackOf(qdir, unit)?.dismissed == it.branch
                 : items.contains { $0.id == unit && $0.prDismissed == it.branch && $0.prDismissedCommit == it.acceptedCommit }
-            if !gone { run.fixBranches[it.branch] = queueBranchMark(root, it.branch) }
+            if !gone {
+                run.fixBranches[it.branch] = QueueFixWatch(unit: unit, item: it, mark: queueBranchMark(root, it.branch),
+                                                           pane: queueFixPane(unit, it))
+            }
         }
         queueFixWatchNext(root)
     }
@@ -340,7 +352,9 @@ extension DaemonServer {
             guard let self else { return }
             run.fixWatching = false
             guard self.queueEnabled else { return }
-            if run.fixBranches.contains(where: { self.queueBranchMark(root, $0.key) != $0.value }) {
+            if run.fixBranches.contains(where: { branch, was in
+                self.queueBranchMark(root, branch) != was.mark || self.queueFixPane(was.unit, was.item) != was.pane
+            }) {
                 self.queueWatchFixes(root)
                 self.queueChanged(root)
             } else {

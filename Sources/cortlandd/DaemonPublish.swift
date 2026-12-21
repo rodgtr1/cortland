@@ -4,8 +4,8 @@ import Foundation
 
 // Publishing (docs/queue.md, "Stack ready" and what follows it), as the Linux
 // cortlandd has it (tools/daemon/daemonqueue_rpc.cpp): a Stack ready or
-// Ready for PR card's Dismiss, Open diff and Open PR / Update PR; Fix
-// conflicts and Repair PR, which add a fix item; and the landed-work audit.
+// Ready for PR card's Dismiss, Open diff and Open PR / Update PR; and the
+// landed-work audit.
 // Open PR pushes only the accepted commit, only forward, leased on what
 // origin had, and creates the PR unless one is open. Cortland never merges.
 
@@ -103,15 +103,14 @@ extension QI {
             + "; every fix is accepted or dropped first"
     }
 
-    /// A unit as the queue's files have it, for Fix conflicts and Repair PR.
+    /// A unit as the queue's files have it, for Fix with an agent and Re-run CI.
     struct FixableUnit {
         var error = "", title = ""
         var prUrl = "", prBranch = ""
         var rd = QueueStackReady()
-        var open: QueueItem?
     }
 
-    static func fixableUnit(_ root: String, _ sid: String, def: String, mark: KeyPath<QueueItem, String>) -> FixableUnit {
+    static func fixableUnit(_ root: String, _ sid: String, def: String) -> FixableUnit {
         var u = FixableUnit()
         let qdir = Queue.queueDir(root)
         let all = Queue.loadItems(qdir)
@@ -138,8 +137,6 @@ extension QI {
                 u.rd = Queue.looseReady(it, items: all, defaultBranch: def)
             }
         }
-        u.open = all.first { u.rd.openFixes.contains($0.id) && !$0[keyPath: mark].isEmpty }
-        if u.open != nil { return u }
         if u.rd.held { u.error = heldText(sid, u.rd) }
         else if !u.rd.ready { u.error = "Nothing was done: \(sid) has no accepted work ready for a PR" }
         return u
@@ -198,7 +195,8 @@ extension QI {
         if !t.error.isEmpty { return failWith("Nothing was pushed: \(t.error)") }
         if t.files.isEmpty { return [:] }
         var out = failWith("Nothing was pushed: it conflicts with \(onto) in "
-            + "\(t.files.count == 1 ? "1 file" : "\(t.files.count) files"). Fix conflicts adds a fix item that resolves it.")
+            + "\(t.files.count == 1 ? "1 file" : "\(t.files.count) files"). Fix with an agent, on its card, "
+            + "opens an agent to resolve it with you.")
         out["code"] = .string("conflict")
         out["conflict_files"] = .array(t.files.map { .string($0) })
         out["target_branch"] = .string(onto)
@@ -700,10 +698,17 @@ extension DaemonServer {
         return out
     }
 
-    /// The integration view with what Open PR is doing for it, or why it failed.
+    /// The integration view with the open pane of its fix's agent, and what
+    /// Open PR is doing for it, or why it failed.
     func withPublish(_ root: String, _ integration: [String: JSONValue]) -> [String: JSONValue] {
-        guard let p = queueRunners[root]?.publishes[integration["unit"]?.stringValue ?? ""] else { return integration }
         var v = integration
+        let unit = integration["unit"]?.stringValue ?? "", accepted = integration["accepted"]?.objectValue ?? [:]
+        if queueRunners[root]?.fixBranches[accepted["branch"]?.stringValue ?? ""] != nil,
+           let it = QI.itemOf(Queue.queueDir(root), accepted["item"]?.stringValue ?? "") {
+            let pane = queueFixPane(unit, it)
+            if !pane.isEmpty { v["fix_pane"] = .string(pane) }
+        }
+        guard let p = queueRunners[root]?.publishes[unit] else { return v }
         if p.working {
             v["publishing"] = .bool(true)
         } else if [integration["accepted"]?.objectValue?["commit"], integration["fix"]?.objectValue?["tip"]].contains(.string(p.commit)) {
@@ -952,169 +957,5 @@ extension DaemonServer {
         queueChanged(root)
         queueTick(root)  // what comes after it starts from the new commit
         return ""
-    }
-
-    // MARK: - Fix conflicts and Repair PR
-
-    /// Fix conflicts: a fix item that merges the target in and settles the
-    /// files in conflict, when the accepted work conflicts with it now.
-    func queueFixConflicts(client: ControlClient, root: String, sid: String) {
-        let reply: ([String: JSONValue]) -> Void = { [weak self] o in if !client.closed { self?.replyControl(client, o) } }
-        guard Queue.isStackId(sid) || Queue.isItemId(sid) else {
-            return reply(ipcFail("queue_fix_conflicts needs a stack id (s…) or an item id (q…)"))
-        }
-        struct Found {
-            var unit = QI.FixableUnit()
-            var def = "", onto = ""
-            var conflicts = QueueTargetConflicts()
-        }
-        let cache = queueBG()
-        inBackground({ () -> Found in
-            var f = Found()
-            f.def = QI.defaultBranch(root)
-            f.unit = QI.fixableUnit(root, sid, def: f.def, mark: \.mergeTarget)
-            if !f.unit.error.isEmpty || f.unit.open != nil { return f }
-            let rd = f.unit.rd
-            f.unit.error = QI.pinnedHolds(root, branch: rd.branch, commit: rd.commit, of: rd.commitOf, accepted: rd.accepted)
-            if !f.unit.error.isEmpty { return f }
-            // With where Open PR or Update PR would put it.
-            let found = QI.findConflicts(root, rd, def: f.def, cache: cache)
-            (f.onto, f.conflicts, f.unit.error) = (found.onto, found.conflicts, found.error)
-            if !f.conflicts.error.isEmpty { f.unit.error = "Nothing was added: \(f.conflicts.error)" }
-            return f
-        }) { [weak self] f in
-            guard let self else { return }
-            if !f.unit.error.isEmpty { return reply(ipcFail(f.unit.error)) }
-            // Against the queue as it is now, and added in the same step.
-            let now = QI.fixableUnit(root, sid, def: f.def, mark: \.mergeTarget)
-            if let open = now.open {
-                return reply(ipcOk(["unit": .string(sid), "id": .string(open.id), "state": .string(open.state.rawValue),
-                                    "created": .bool(false), "existing": .bool(true)]))
-            }
-            if !now.error.isEmpty { return reply(ipcFail(now.error)) }
-            if f.unit.open != nil || now.rd.commit != f.unit.rd.commit {
-                return reply(ipcFail("Nothing was added: \(sid) changed meanwhile. Try again."))
-            }
-            if self.queueRunner(root).publishes[sid]?.working == true {
-                var busy = ipcFail("Nothing was added: \(sid)'s pull request is being opened or updated now")
-                busy["code"] = .string("publishing")
-                return reply(busy)
-            }
-            let target = f.conflicts.target
-            var out: [String: JSONValue] = ["unit": .string(sid), "conflict": .bool(!f.conflicts.files.isEmpty),
-                                            "created": .bool(false), "target_branch": .string(f.onto),
-                                            "target_commit": .string(target)]
-            if f.conflicts.files.isEmpty {
-                self.queueChanged(root)  // the card says so too
-                return reply(ipcOk(out))
-            }
-            var add: [String: JSONValue] = [
-                "text": .string(Queue.conflictFixSpec(title: now.title, targetBranch: f.onto, target: target,
-                                                      head: now.rd.commit, files: f.conflicts.files)),
-                "title": .string("Resolve conflicts with \(f.onto)"), "fix_of": .string(now.rd.commitOf),
-                "ready": .bool(true)]
-            // Without checks, ready needs a sentence to report against.
-            if !self.queueRepoHasChecks(root) {
-                add["done_when"] = .string("\(f.onto) at \(QI.shortSha(target)) is merged in with every conflict resolved, "
-                    + "and the work is committed.")
-            }
-            let added = self.queueAddMarked(root, add) { $0.mergeTarget = target }
-            guard added["ok"]?.boolValue == true, let item = added["result"]?.objectValue else { return reply(added) }
-            for k in ["id", "state"] { out[k] = item[k] }
-            out["created"] = .bool(true)
-            out["fix_of"] = .string(now.rd.commitOf)
-            out["conflict_files"] = .array(f.conflicts.files.map { .string($0) })
-            reply(ipcOk(out))
-        }
-    }
-
-    /// Repair PR: a fix item for what made the PR's checks fail on GitHub.
-    func queueRepairPr(client: ControlClient, root: String, sid: String) {
-        let reply: ([String: JSONValue]) -> Void = { [weak self] o in if !client.closed { self?.replyControl(client, o) } }
-        guard Queue.isStackId(sid) || Queue.isItemId(sid) else {
-            return reply(ipcFail("queue_repair_pr needs a stack id (s…) or an item id (q…)"))
-        }
-        struct Found {
-            var unit = QI.FixableUnit()
-            var def = "", checks = "", target = ""
-            var failed: [JSONValue] = []
-        }
-        let cache = queueBG()
-        inBackground({ () -> Found in
-            var f = Found()
-            f.def = QI.defaultBranch(root)
-            f.unit = QI.fixableUnit(root, sid, def: f.def, mark: \.prRepair)
-            if !f.unit.error.isEmpty || f.unit.open != nil { return f }
-            let rd = f.unit.rd
-            func no(_ why: String) -> Found {
-                f.unit.error = "Nothing was added: " + why
-                return f
-            }
-            if f.unit.prUrl.isEmpty { return no("\(sid) has no pull request") }
-            f.unit.error = QI.pinnedHolds(root, branch: rd.branch, commit: rd.commit, of: rd.commitOf, accepted: rd.accepted)
-            if !f.unit.error.isEmpty { return f }
-            let found = QI.findFailedChecks(root, f.unit, def: f.def, cache: cache)
-            if !found.error.isEmpty { return no(found.error) }
-            (f.checks, f.target, f.failed) = (found.checks, found.target, found.failed)
-            return f
-        }) { [weak self] f in
-            guard let self else { return }
-            if !f.unit.error.isEmpty {
-                if !f.unit.prUrl.isEmpty { self.queueChanged(root) }  // the card says what was found
-                return reply(ipcFail(f.unit.error))
-            }
-            let now = QI.fixableUnit(root, sid, def: f.def, mark: \.prRepair)
-            if let open = now.open {
-                return reply(ipcOk(["unit": .string(sid), "id": .string(open.id), "state": .string(open.state.rawValue),
-                                    "created": .bool(false), "existing": .bool(true)]))
-            }
-            if !now.error.isEmpty { return reply(ipcFail(now.error)) }
-            if f.unit.open != nil || now.rd.commit != f.unit.rd.commit || now.prUrl != f.unit.prUrl {
-                return reply(ipcFail("Nothing was added: \(sid) changed meanwhile. Try again."))
-            }
-            if self.queueRunner(root).publishes[sid]?.working == true {
-                var busy = ipcFail("Nothing was added: \(sid)'s pull request is being opened or updated now")
-                busy["code"] = .string("publishing")
-                return reply(busy)
-            }
-            var out: [String: JSONValue] = ["unit": .string(sid), "failing": .bool(!f.failed.isEmpty), "ci": .string(f.checks),
-                                            "created": .bool(false)]
-            if f.failed.isEmpty {
-                self.queueChanged(root)  // the card says so too
-                return reply(ipcOk(out))
-            }
-            let commit = now.rd.commit
-            let first = f.failed.first?.objectValue?["name"]?.stringValue ?? ""
-            var add: [String: JSONValue] = [
-                "text": .string(Queue.repairPrSpec(title: now.title, prUrl: now.prUrl, branch: now.prBranch, commit: commit,
-                                                   target: f.target, failed: f.failed)),
-                "title": .string("Repair CI: \(first)"), "fix_of": .string(now.rd.commitOf), "ready": .bool(true)]
-            if !self.queueRepoHasChecks(root) {
-                add["done_when"] = .string("What made \(first) fail on GitHub is fixed, or shown not to be from this work, and "
-                    + "the work is committed.")
-            }
-            let added = self.queueAddMarked(root, add) { $0.prRepair = commit }
-            guard added["ok"]?.boolValue == true, let item = added["result"]?.objectValue else { return reply(added) }
-            for k in ["id", "state"] { out[k] = item[k] }
-            out["created"] = .bool(true)
-            out["fix_of"] = .string(now.rd.commitOf)
-            out["commit"] = .string(commit)
-            out["failed_checks"] = .array(f.failed.map { $0.objectValue?["name"] ?? .string("") })
-            reply(ipcOk(out))
-        }
-    }
-
-    /// A fix item Cortland adds for you (ready), with `mark` set on it.
-    private func queueAddMarked(_ root: String, _ req: [String: JSONValue], mark: (inout QueueItem) -> Void) -> [String: JSONValue] {
-        let added = queueAdd(root: root, req: req, agent: false, adder: "")
-        guard added["ok"]?.boolValue == true, let id = added["result"]?.objectValue?["id"]?.stringValue else { return added }
-        let qdir = Queue.queueDir(root)
-        if var it = QI.itemOf(qdir, id) {
-            mark(&it)
-            if case .failure(let e) = Queue.saveItem(qdir, it) { return ipcFail(e.message) }
-        }
-        queueChanged(root)
-        queueTick(root)
-        return added
     }
 }

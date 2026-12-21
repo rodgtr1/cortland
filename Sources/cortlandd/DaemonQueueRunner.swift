@@ -136,9 +136,9 @@ final class QueueRunner {
     var prAgainOlderThan: Int64 = -1
     var prNextMs: Int64 = 0
     /// Fixes being started, by unit; and the branches with one started, each
-    /// with its commit's mark as last looked at (DaemonStartFix.swift).
+    /// as last looked at (DaemonStartFix.swift).
     var fixStarting: Set<String> = []
-    var fixBranches: [String: String] = [:]
+    var fixBranches: [String: QueueFixWatch] = [:]
     var fixWatching = false
     /// Merge checks under way, by unit (DaemonCandidate.swift).
     var candidates: [String: QueueCandidateRun] = [:]

@@ -157,8 +157,10 @@ public enum QueueNext {
             action = "none"
         }
         let merge = obj(v, "candidate")
-        if str(merge, "action") == "fix_conflicts" && ["open_pr", "push_to_pr", "preview_push"].contains(action) {
-            action = "fix_conflicts"
+        if str(merge, "action") == "start_fix" && ["open_pr", "push_to_pr", "preview_push"].contains(action) {
+            headline = str(merge, "headline")
+            tone = "blocked"
+            action = "start_fix"
             label = str(merge, "label")
             enabled = true
             note = ""
@@ -175,8 +177,8 @@ public enum QueueNext {
             if conflict {
                 headline = tried == "conflict" ? str(merge, "headline") : "Conflict with \(into)"
                 tone = "blocked"
-                action = "fix_conflicts"
-                label = "Fix conflicts"
+                action = "start_fix"
+                label = "Fix with an agent"
             } else if ciState == "fail" {
                 let failing = (ci["checks"]?.arrayValue ?? []).compactMap { $0.objectValue }.filter { str($0, "state") == "fail" }
                 // Those GitHub cancelled or couldn't start say nothing of the code: one that failed comes first.
@@ -192,8 +194,8 @@ public enum QueueNext {
                 } else {
                     headline = "CI failed · \(failed.first ?? "")"
                     if failed.count > 1 { headline += " +\(failed.count - 1)" }
-                    action = "repair_pr"
-                    label = "Repair PR"
+                    action = "start_fix"
+                    label = "Fix with an agent"
                     if github == "BEHIND" {
                         note = "\(into) has moved since this run and may have fixed it already: try updating \(prLabel)'s branch "
                             + "from \(into) first"
@@ -208,7 +210,14 @@ public enum QueueNext {
                 headline = "All checks passed · \(why)"
             }
         }
-        if ["open_pr", "push_to_pr", "preview_push", "repair_pr", "rerun_ci"].contains(action) && !gh {
+        if action == "start_fix" && !str(v, "fix_pane").isEmpty {
+            action = "go_to_agent"
+            label = "Go to agent"
+            enabled = true
+            out["pane"] = .string(str(v, "fix_pane"))
+        }
+        // A conflict needs no gh to be fixed.
+        if (["open_pr", "push_to_pr", "preview_push", "rerun_ci"].contains(action) || (action == "start_fix" && !enabled)) && !gh {
             note = (action == "rerun_ci" && !note.isEmpty ? note + " " : "") + "\(label) needs the GitHub CLI (gh) on cortlandd's PATH"
         }
         if v["publishing"]?.boolValue == true {
@@ -298,7 +307,7 @@ public enum QueueNext {
             case "check": line("", "\(str(m, "label")): cortland-ctl queue check-merge \(unit)")
             case "cancel": line("", "\(str(m, "label")): cortland-ctl queue check-merge \(unit) --cancel")
             case "refresh": line("", "Refresh: cortland-ctl queue integration \(unit) --refresh")
-            case "fix_conflicts": line("", "\(str(m, "label")): from its card in the Queue panel")
+            case "start_fix": line("", "\(str(m, "label")): from its card in the Queue panel")
             default: break
             }
         }
@@ -307,8 +316,8 @@ public enum QueueNext {
         switch action {
         case "open_pr", "push_to_pr", "preview_push":
             nextText = "\(str(n, "label")), from its card in the Queue panel (cortland-ctl doesn't publish)"
-        case "fix_conflicts": nextText = "Fix conflicts, from its card in the Queue panel (nothing is pushed)"
-        case "repair_pr": nextText = "Repair PR, from its card in the Queue panel (nothing is pushed)"
+        case "start_fix": nextText = "Fix with an agent, from its card in the Queue panel (nothing is pushed)"
+        case "go_to_agent": nextText = "Go to agent, from its card in the Queue panel: its fix is under way in pane \(str(n, "pane"))"
         case "rerun_ci": nextText = "Re-run CI, from its card in the Queue panel (cortland-ctl doesn't re-run it)"
         case "refresh": nextText = "Refresh: cortland-ctl queue integration \(str(v, "unit")) --refresh"
         case "view_pr": nextText = "nothing to do (View PR: \(str(pr, "url")))"

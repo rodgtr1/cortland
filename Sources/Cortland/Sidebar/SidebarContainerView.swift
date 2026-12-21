@@ -34,7 +34,7 @@ protocol SidebarContainerDelegate: AnyObject {
     func sidebarContainer(_ container: SidebarContainerView, queueAttentionChanged count: Int)
     /// A queue stack's workers together in one tab titled `title`.
     func sidebarContainer(_ container: SidebarContainerView, didRequestStackTab title: String, panes: [UUID]) -> Bool
-    /// A new tab in `directory` running `argv` (the queue's "Plan work with an agent").
+    /// A new tab in `directory` running `argv` (the queue's "Plan work with an agent" and "Fix with an agent").
     func sidebarContainer(_ container: SidebarContainerView, didRequestAgentIn directory: String, argv: [String], title: String)
     /// Opens the full-tab Queue view for `repositoryPath`.
     func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String)

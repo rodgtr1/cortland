@@ -8,7 +8,7 @@ protocol QueuePanelDelegate: AnyObject {
     func queuePanel(openFile path: String)
     func queuePanel(openDiff worktree: String, base: String)
     func queuePanel(goToPane paneID: UUID)
-    /// A new tab in `directory` running `argv` ("Plan work with an agent").
+    /// A new tab in `directory` running `argv` ("Plan work with an agent", "Fix with an agent").
     func queuePanel(openAgentIn directory: String, argv: [String], title: String)
     /// A stack's workers together in one tab, `Queue · <stack title>`.
     func queuePanel(openStackTab title: String, panes: [UUID]) -> Bool
@@ -73,6 +73,8 @@ final class QueuePanelViewController: NSViewController {
     private var proposalStates: [String: ProposalState] = [:]
     /// The last message shown at the top (a failure, or what was done).
     private(set) var notice = ""
+    /// Fixes cortlandd was asked to start and hasn't answered for, by unit.
+    private var startingFix: Set<String> = []
     /// How long a message that isn't an error stays; an error stays until the next one.
     var noticeLifetime: TimeInterval = 5
     private var noticeCount = 0
@@ -1126,12 +1128,17 @@ final class QueuePanelViewController: NSViewController {
                 }
                 b.isEnabled = next.isEmpty || next["enabled"]?.boolValue != false
                 out.append(b)
-            case "fix_conflicts":
-                out.append(queueButton(label.isEmpty ? "Fix conflicts" : label, primary: true, wide: wide) { [weak self] in
-                    self?.act("queue_fix_conflicts", id)
-                })
-            case "repair_pr":
-                out.append(queueButton("Repair PR", primary: true, wide: wide) { [weak self] in self?.act("queue_repair_pr", id) })
+            case "start_fix":
+                let title = c["title"]?.stringValue ?? id
+                let b = queueButton("Fix with an agent", primary: true, wide: wide) { [weak self] in self?.startFix(id, title: title) }
+                b.isEnabled = next["enabled"]?.boolValue != false && !startingFix.contains(id)
+                out.append(b)
+            case "go_to_agent":
+                if let uuid = UUID(uuidString: next["pane"]?.stringValue ?? "") {
+                    out.append(queueButton("Go to agent", primary: true, wide: wide) { [weak self] in
+                        self?.delegate?.queuePanel(goToPane: uuid)
+                    })
+                }
             case "rerun_ci":
                 let b = queueButton("Re-run CI", primary: true, wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
                 b.isEnabled = next["enabled"]?.boolValue != false
@@ -1898,6 +1905,25 @@ final class QueuePanelViewController: NSViewController {
         let dir = model.root.isEmpty ? model.directory : model.root
         guard dir.hasPrefix("/") else { return say("Focus a pane in a git repository first.", true) }
         delegate?.queuePanel(openAgentIn: dir, argv: model.planAgentArgv(), title: "Plan work")
+    }
+
+    /// Fix with an agent: opens the agent cortlandd answers with in a new tab,
+    /// or goes to the one that's open already.
+    func startFix(_ id: String, title: String) {
+        guard startingFix.insert(id).inserted else { return }
+        say("Opening an agent on its branch\u{2026}", false)
+        model.request(["action": "queue_start_fix", "id": id]) { [weak self] ok, res, error in
+            guard let self else { return }
+            self.startingFix.remove(id)
+            if !ok { return self.say(error, true) }
+            self.say("", false)
+            if let pane = UUID(uuidString: res["pane"]?.stringValue ?? "") {
+                self.delegate?.queuePanel(goToPane: pane)
+            } else {
+                self.delegate?.queuePanel(openAgentIn: res["worktree"]?.stringValue ?? "",
+                                          argv: (res["argv"]?.arrayValue ?? []).compactMap(\.stringValue), title: "Fix · \(title)")
+            }
+        }
     }
 
     func sendBack(_ id: String) {

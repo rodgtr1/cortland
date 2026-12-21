@@ -79,8 +79,8 @@ extension DaemonServer {
                 f.error = "Nothing was re-run: " + why
                 return f
             }
-            let unit = QI.fixableUnit(root, sid, def: QI.defaultBranch(root), mark: \.prRepair)
-            f.error = unit.open == nil ? unit.error : QI.heldText(sid, unit.rd)
+            let unit = QI.fixableUnit(root, sid, def: QI.defaultBranch(root))
+            f.error = unit.error
             if !f.error.isEmpty { return f }
             if unit.prUrl.isEmpty { return no("\(sid) has no pull request") }
             f.prUrl = unit.prUrl
@@ -95,7 +95,7 @@ extension DaemonServer {
             f.checks = pr.checks
             let failing = pr.checkList.filter { $0.objectValue?["state"]?.stringValue == "fail" }
             if let failed = failing.first(where: { !Queue.isStopped($0) }) {
-                return no("\(failed.objectValue?["name"]?.stringValue ?? "a check") ran and failed. Repair PR is for that")
+                return no("\(failed.objectValue?["name"]?.stringValue ?? "a check") ran and failed. Fix with an agent is for that")
             }
             if failing.isEmpty { return f }  // passed or running by now
             var urls: [String: [String]] = [:]  // run → its stopped checks

@@ -246,10 +246,10 @@ final class QueuePublishTests: XCTestCase {
         f.target = "bbbbbbb2"
         XCTAssertEqual(state(f), "unchecked/check")
         XCTAssertEqual(Queue.candidateView(f)["outdated"]?.objectValue?["moved"]?.stringValue, "target")
-        // A conflict: Fix conflicts, with each file's line.
+        // A conflict: Fix with an agent, with each file's line.
         f.trial.clean = false
         f.trial.files = [.object(["path": .string("a.txt"), "why": .string("both changed the same lines")])]
-        XCTAssertEqual(state(f), "conflict/fix_conflicts")
+        XCTAssertEqual(state(f), "conflict/start_fix")
         XCTAssertEqual(Queue.candidateView(f)["files"]?.arrayValue?.first?.objectValue?["line"]?.stringValue,
                        "a.txt: both changed the same lines")
         f.hasOrigin = false
@@ -261,25 +261,7 @@ final class QueuePublishTests: XCTestCase {
         XCTAssertEqual(state(f), "checking/cancel")
     }
 
-    func testFixSpecsSayWhatToDo() {
-        let spec = Queue.conflictFixSpec(title: "Parser", targetBranch: "main", target: sha("a"), head: sha("b"),
-                                         files: ["src/a.swift", "README.md"])
-        XCTAssertTrue(spec.contains("src/a.swift"), spec)
-        XCTAssertTrue(spec.contains("main"), spec)
-        let repair = Queue.repairPrSpec(title: "Parser", prUrl: "https://github.com/o/r/pull/7", branch: "queue/qa",
-                                        commit: sha("c"), target: "release", failed: [.object(["name": .string("build"), "summary": .string("failed"),
-                                                                            "log": .string("error: boom")])])
-        XCTAssertTrue(repair.contains("build"), repair)
-        XCTAssertTrue(repair.contains("error: boom"), repair)
-        XCTAssertTrue(repair.contains("https://github.com/o/r/pull/7"), repair)
-        // Whether the PR's target already fixed it comes before any diagnosis.
-        let first = repair.range(of: "1. First see whether `origin/release` already fixed it")
-        let diagnose = repair.range(of: "2. Find the cause")
-        XCTAssertNotNil(first, repair)
-        XCTAssertNotNil(diagnose, repair)
-        if let first, let diagnose {
-            XCTAssertTrue(repair[first.lowerBound..<diagnose.lowerBound].contains("stop here"), repair)
-        }
+    func testAFailedLogIsCutToItsEnd() {
         let long = (1...500).map { "line \($0)" }.joined(separator: "\n")
         let excerpt = Queue.failedLogExcerpt(long)
         XCTAssertTrue(excerpt.contains("line 500"))
@@ -363,18 +345,18 @@ final class QueuePublishTests: XCTestCase {
         XCTAssertEqual(n["headline"]?.stringValue, "CI running")
         XCTAssertEqual(n["tone"]?.stringValue, "run")
         XCTAssertEqual(n["action"]?.stringValue, "view_pr")
-        // CI failed: Repair PR, with a note only when the target moved since.
+        // CI failed: Fix with an agent, with a note only when the target moved since.
         ciPr["base"] = .string("release")
         ciPr["ci"] = .object(["state": .string("fail"), "checks": .array([
             .object(["name": .string("build"), "state": .string("fail")])])])
         ciPr["merge_state"] = .string("BLOCKED")
         n = QueueNext.nextStep(view("published", "none", ["pr": .object(ciPr), "outstanding": .array([])]))
-        XCTAssertEqual(n["action"]?.stringValue, "repair_pr")
+        XCTAssertEqual(n["action"]?.stringValue, "start_fix")
         XCTAssertNil(n["note"])
         ciPr["merge_state"] = .string("BEHIND")
         let behind = view("published", "none", ["pr": .object(ciPr), "outstanding": .array([])])
         n = QueueNext.nextStep(behind)
-        XCTAssertEqual(n["action"]?.stringValue, "repair_pr")
+        XCTAssertEqual(n["action"]?.stringValue, "start_fix")
         XCTAssertEqual(n["enabled"]?.boolValue, true)
         let note = "release has moved since this run and may have fixed it already: try updating PR #7's branch from release first"
         XCTAssertEqual(n["note"]?.stringValue, note)

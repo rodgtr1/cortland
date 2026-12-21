@@ -5,7 +5,7 @@ import XCTest
 @testable import CortlandCore
 
 /// A fix's commits on a pull request's branch: how the queue keeps them, the
-/// next step and the card. Starting one, and accepting what it commits, are in
+/// next step and the card, Fix with an agent included. Starting one, and accepting what it commits, are in
 /// QueuePublishDaemonTests.
 @MainActor
 final class QueueStartFixTests: XCTestCase {
@@ -115,6 +115,131 @@ final class QueueStartFixTests: XCTestCase {
         }
     }
 
+    // MARK: - Fix with an agent
+
+    /// A PR with everything accepted, in conflict with main or with a failed check.
+    private func broken(conflict: Bool, fixPane: String = "") throws -> [String: JSONValue] {
+        var v = try view(remote: accepted, commits: 0)
+        if conflict {
+            var c = QueueCandidateFacts()
+            (c.branch, c.head, c.branchTip) = ("queue/q2222", accepted, accepted)
+            (c.targetBranch, c.target, c.targetHere) = ("main", String(repeating: "d", count: 40), true)
+            c.trial.ok = true
+            c.trial.files = [.object(["path": .string("a.txt"), "why": .string("both changed the same lines")])]
+            v["candidate"] = .object(Queue.candidateView(c))
+        } else {
+            var pr = v["pr"]?.objectValue ?? [:]
+            pr["head"] = .string(accepted)
+            pr["ci"] = .object(["state": .string("fail"), "checks": .array([
+                .object(["name": .string("build-and-test"), "state": .string("fail"), "summary": .string("failed")])])])
+            v["pr"] = .object(pr)
+        }
+        if !fixPane.isEmpty { v["fix_pane"] = .string(fixPane) }
+        return v
+    }
+
+    func testTheNextStepIsFixWithAnAgentThenItsPane() throws {
+        for (conflict, headline) in [(true, "Conflict with main · 1 file"), (false, "CI failed · build-and-test")] {
+            var next = QueueNext.nextStep(try broken(conflict: conflict))
+            XCTAssertEqual(next["headline"]?.stringValue, headline)
+            XCTAssertEqual(next["action"]?.stringValue, "start_fix")
+            XCTAssertEqual(next["label"]?.stringValue, "Fix with an agent")
+            XCTAssertEqual(next["enabled"]?.boolValue, true)
+            // Only GitHub's checks need gh.
+            XCTAssertEqual(QueueNext.nextStep(try broken(conflict: conflict), gh: false)["enabled"]?.boolValue, conflict)
+            let open = try broken(conflict: conflict, fixPane: "p1")
+            next = QueueNext.nextStep(open)
+            XCTAssertEqual(next["headline"]?.stringValue, headline)
+            XCTAssertEqual(next["action"]?.stringValue, "go_to_agent")
+            XCTAssertEqual(next["label"]?.stringValue, "Go to agent")
+            XCTAssertEqual(next["pane"]?.stringValue, "p1")
+            XCTAssertTrue(QueueNext.integrationText(open).contains("Next:      Go to agent, from its card"))
+        }
+        // Before there's a PR, the card says the conflict too.
+        var v = try broken(conflict: true)
+        (v["status"], v["next_action"], v["pr"]) = (.string("not_published"), .string("open_pr"), nil)
+        XCTAssertEqual(QueueNext.nextStep(v)["headline"]?.stringValue, "Conflict with main · 1 file")
+        XCTAssertEqual(QueueNext.nextStep(v)["action"]?.stringValue, "start_fix")
+        // Commits ready win over its open pane.
+        var ready = try view(remote: accepted)
+        ready["fix_pane"] = .string("p1")
+        XCTAssertEqual(QueueNext.nextStep(ready)["label"]?.stringValue, "Update PR")
+    }
+
+    private final class Spy: QueuePanelDelegate {
+        var panes: [UUID] = []
+        var agents: [(directory: String, argv: [String], title: String)] = []
+        func queuePanel(openFile path: String) {}
+        func queuePanel(openDiff worktree: String, base: String) {}
+        func queuePanel(goToPane paneID: UUID) { panes.append(paneID) }
+        func queuePanel(openAgentIn directory: String, argv: [String], title: String) { agents.append((directory, argv, title)) }
+        func queuePanel(openStackTab title: String, panes: [UUID]) -> Bool { false }
+    }
+
+    private func button(_ vc: NSViewController, _ title: String) -> NSButton? {
+        SidebarPanelFixtures.all(vc.view, NSButton.self).first { $0.title == title }
+    }
+
+    /// The card for a conflict and for a failed check, each saved as a PNG in
+    /// the temporary folder; the click opens the agent, or goes to its pane.
+    func testTheCardOpensTheAgentOrGoesToIt() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-startfix")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let pane = UUID()
+        for (name, conflict, headline) in [("conflict", true, "Conflict with main · 1 file"),
+                                           ("failed-check", false, "CI failed · build-and-test")] {
+            for wide in [false, true] {
+                var asked: [[String: Any]] = []
+                let spy = Spy()
+                startReply = ["ok": true, "result": ["existing": false, "worktree": "/r/wt", "argv": ["claude", "Fix it"]] as [String: Any]]
+                let vc = try panel(try broken(conflict: conflict), wide: wide) { asked.append($0) }
+                vc.delegate = spy
+                let labels = SidebarPanelFixtures.all(vc.view, NSTextField.self).filter { !$0.isHiddenOrHasHiddenAncestor }
+                XCTAssertTrue(labels.contains { $0.stringValue.contains(headline) }, "\(labels.map(\.stringValue))")
+                for old in ["Fix conflicts", "Repair PR", "Re-run CI", "Go to agent"] { XCTAssertNil(button(vc, old)) }
+                try save(vc.view, to: folder.appendingPathComponent("\(name)-\(wide ? "tab" : "sidebar").png"))
+                try XCTUnwrap(button(vc, "Fix with an agent")).performClick(nil)
+                XCTAssertEqual(asked.last { $0["action"] as? String == "queue_start_fix" }?["id"] as? String, "q2222")
+                XCTAssertEqual(spy.agents.map(\.directory), ["/r/wt"])
+                XCTAssertEqual(spy.agents.first?.argv, ["claude", "Fix it"])
+                XCTAssertEqual(spy.agents.first?.title, "Fix · Parse the header")
+                XCTAssertEqual(spy.panes, [])
+
+                // Open already, though the card hadn't heard: its pane.
+                startReply = ["ok": true, "result": ["existing": true, "pane": pane.uuidString.lowercased()] as [String: Any]]
+                vc.startFix("q2222", title: "Parse the header")
+                XCTAssertEqual(spy.panes, [pane])
+                XCTAssertEqual(spy.agents.count, 1)
+                // Refused: said, and offered again.
+                startReply = ["ok": false, "error": "Nothing was started: no"]
+                vc.startFix("q2222", title: "Parse the header")
+                XCTAssertEqual(vc.notice, "Nothing was started: no")
+                XCTAssertEqual(button(vc, "Fix with an agent")?.isEnabled, true)
+                // Not answered yet: a second click asks nothing.
+                startReply = nil
+                vc.startFix("q2222", title: "Parse the header")
+                XCTAssertEqual(button(vc, "Fix with an agent")?.isEnabled, false)
+                let before = asked.count
+                vc.startFix("q2222", title: "Parse the header")
+                XCTAssertEqual(asked.count, before)
+            }
+        }
+        for wide in [false, true] {
+            var asked: [[String: Any]] = []
+            let spy = Spy()
+            let vc = try panel(try broken(conflict: false, fixPane: pane.uuidString.lowercased()), wide: wide) { asked.append($0) }
+            vc.delegate = spy
+            XCTAssertNil(button(vc, "Fix with an agent"))
+            try save(vc.view, to: folder.appendingPathComponent("go-to-agent-\(wide ? "tab" : "sidebar").png"))
+            try XCTUnwrap(button(vc, "Go to agent")).performClick(nil)
+            XCTAssertEqual(spy.panes, [pane])
+            XCTAssertFalse(asked.contains { $0["action"] as? String == "queue_start_fix" })
+        }
+    }
+
+    /// What cortlandd answers queue_start_fix with; nil for not yet.
+    private var startReply: [String: Any]?
+
     private func save(_ view: NSView, to file: URL) throws {
         view.wantsLayer = true
         view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
@@ -136,7 +261,7 @@ final class QueueStartFixTests: XCTestCase {
         let row: [String: Any] = ["id": "q2222", "state": "done", "title": "Parse the header"]
         let details: [String: Any] = ["id": "q2222", "state": "done", "title": "Parse the header", "branch": "queue/q2222", "base": "main",
                                       "accepted_by": "you", "reviewed_commit": accepted, "pr_url": "https://github.com/o/r/pull/7"]
-        let model = QueuePanelModel(send: { request, reply in
+        let model = QueuePanelModel(send: { [unowned self] request, reply in
             MainActor.assumeIsolated {
                 asked(request)
                 switch request["action"] as? String {
@@ -144,6 +269,7 @@ final class QueueStartFixTests: XCTestCase {
                     reply(["ok": true, "result": ["root": "/r/repo", "items": [row], "stacks": [shown], "proposals": [],
                                                   "errors": []] as [String: Any]])
                 case "queue_status": reply(["ok": true, "result": ["running": true, "sandboxed": true, "gh": true]])
+                case "queue_start_fix": if let r = self.startReply { reply(r) }
                 case "queue_show": reply(["ok": true, "result": ["item": details]])
                 default: reply(["ok": true, "result": [:] as [String: Any]])
                 }

@@ -8,9 +8,9 @@ import XCTest
 /// section 7, phase 6), with origin a bare repository on disk and a fake gh
 /// on cortlandd's PATH (no network): Open PR and Update PR from a Ready for
 /// PR card (never a merge), an open fix holding it, the conflict check before
-/// a push with Fix conflicts, queue check-merge, following the PR until it
-/// merges (a squash merge releasing an after_mode: merged item), Repair PR
-/// when CI fails, and queue integration and queue audit.
+/// a push, queue check-merge, following the PR until it merges (a squash merge
+/// releasing an after_mode: merged item), Fix with an agent for a conflict or
+/// failed CI, and queue integration and queue audit.
 final class QueuePublishDaemonTests: XCTestCase {
     private var root: URL!
     private var socketPath: String!
@@ -309,6 +309,10 @@ sys.exit(1)
         return it
     }
 
+    private func itemFile(_ repo: URL, _ id: String) -> String {
+        (try? String(contentsOfFile: (Queue.queueDir(repo.path) as NSString).appendingPathComponent(id + ".md"), encoding: .utf8)) ?? ""
+    }
+
     private func save(_ repo: URL, _ it: QueueItem) {
         guard case .success = Queue.saveItem(Queue.queueDir(repo.path), it) else { return XCTFail("couldn't save \(it.id)") }
     }
@@ -489,7 +493,7 @@ sys.exit(1)
 
     // MARK: - Conflicts
 
-    func testAConflictWithMainIsRefusedBeforeAnyPushAndFixConflictsAddsItsFix() throws {
+    func testAConflictWithMainIsRefusedBeforeAnyPushAndOffersFixWithAnAgent() throws {
         try startDaemon()
         let repo = try makeRepo()
         let a = try acceptedLoose(repo, title: "Readme", file: "README.txt", text: "ours\n")
@@ -498,42 +502,29 @@ sys.exit(1)
         let r = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
         XCTAssertEqual(r["ok"] as? Bool, false)
         XCTAssertEqual(r["code"] as? String, "conflict", "\(r)")
+        XCTAssertTrue(error(r).contains("Fix with an agent"), "\(r)")
         XCTAssertEqual(r["conflict_files"] as? [String], ["README.txt"])
         XCTAssertEqual(r["target_branch"] as? String, "main")
         XCTAssertEqual(r["target_commit"] as? String, theirs)
         XCTAssertEqual(try originHead(a.branch), "", "nothing was pushed")
 
-        // The card says so: Fix conflicts is the next step.
+        // The card says so: Fix with an agent is the next step.
         let view = try XCTUnwrap(try card(repo, a.id, refresh: true)?["integration"] as? [String: Any])
         let candidate = try XCTUnwrap(view["candidate"] as? [String: Any])
         XCTAssertEqual(candidate["state"] as? String, "conflict")
-        XCTAssertEqual(candidate["action"] as? String, "fix_conflicts")
+        XCTAssertEqual(candidate["action"] as? String, "start_fix")
+        let next = try nextStep(repo, a.id)
+        XCTAssertEqual(next["headline"] as? String, "Conflict with main · 1 file")
+        XCTAssertEqual(next["action"] as? String, "start_fix")
         let text = try ctl(["queue", "integration", a.id], in: repo)
         XCTAssertEqual(text.code, 0, text.err)
         XCTAssertTrue(text.out.contains("README.txt"), text.out)
+        XCTAssertTrue(text.out.contains("Next:      Fix with an agent, from its card in the Queue panel"), text.out)
 
         // check-merge has nothing to run: exit 1 on a conflict.
         let check = try ctl(["queue", "check-merge", a.id], in: repo)
         XCTAssertEqual(check.code, 1, check.out + check.err)
 
-        // Fix conflicts: a ready fix item that merges main in, marked with its commit.
-        let fixed = try control(["action": "queue_fix_conflicts", "cwd": repo.path, "id": a.id])
-        XCTAssertEqual(fixed["ok"] as? Bool, true, "\(fixed)")
-        let out = fixed["result"] as? [String: Any] ?? [:]
-        XCTAssertEqual(out["created"] as? Bool, true)
-        XCTAssertEqual(out["conflict_files"] as? [String], ["README.txt"])
-        let fid = try XCTUnwrap(out["id"] as? String)
-        let fix = item(repo, fid)
-        XCTAssertEqual(fix.mergeTarget, theirs)
-        XCTAssertEqual(fix.fixOf, a.id)
-        XCTAssertEqual(fix.state, .ready)
-        XCTAssertEqual(fix.title, "Resolve conflicts with main")
-        XCTAssertTrue(fix.body.contains("README.txt"), fix.body)
-
-        // Asked again: the same fix, not another.
-        let again = try control(["action": "queue_fix_conflicts", "cwd": repo.path, "id": a.id])
-        XCTAssertEqual((again["result"] as? [String: Any])?["existing"] as? Bool, true, "\(again)")
-        XCTAssertEqual((again["result"] as? [String: Any])?["id"] as? String, fid)
     }
 
     func testCheckMergeRunsTheChecksOnTheCombinationAndARefreshedPassIsReady() throws {
@@ -704,48 +695,6 @@ sys.exit(1)
         }
         let views = try list(repo)["integration"] as? [[String: Any]] ?? []
         XCTAssertEqual(views.first { $0["unit"] as? String == a.id }?["status"] as? String, "merged")
-        XCTAssertFalse(ghCalls().contains { $0.contains("merge") })
-    }
-
-    func testRepairPrAddsAFixWithTheFailedJobsLog() throws {
-        try startDaemon()
-        let repo = try makeRepo()
-        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
-        let opened = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
-        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
-
-        // Nothing failing: nothing added.
-        let fine = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": a.id])
-        XCTAssertEqual(fine["ok"] as? Bool, true, "\(fine)")
-        XCTAssertEqual((fine["result"] as? [String: Any])?["created"] as? Bool, false)
-
-        try "Run tests\nerror: expected 2, got 3\nProcess completed with exit code 1.\n"
-            .write(to: ghDir.appendingPathComponent("joblog"), atomically: true, encoding: .utf8)
-        try editPrs { prs in
-            prs[0]["statusCheckRollup"] = [[
-                "__typename": "CheckRun", "name": "build", "workflowName": "CI", "status": "COMPLETED",
-                "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/7/job/42",
-            ]]
-        }
-        let view = try ctlJSON(["queue", "integration", a.id, "--refresh", "--json"], in: repo) as? [[String: Any]]
-        let next = try XCTUnwrap(view?.first?["next"] as? [String: Any])
-        XCTAssertEqual(next["action"] as? String, "repair_pr", "\(next)")
-
-        let repaired = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": a.id])
-        XCTAssertEqual(repaired["ok"] as? Bool, true, "\(repaired)")
-        let out = repaired["result"] as? [String: Any] ?? [:]
-        XCTAssertEqual(out["created"] as? Bool, true)
-        XCTAssertEqual(out["failed_checks"] as? [String], ["build"])
-        let fid = try XCTUnwrap(out["id"] as? String)
-        let fix = item(repo, fid)
-        XCTAssertEqual(fix.prRepair, a.commit)
-        XCTAssertEqual(fix.fixOf, a.id)
-        XCTAssertEqual(fix.title, "Repair CI: build")
-        XCTAssertTrue(fix.body.contains("expected 2, got 3"), fix.body)
-        XCTAssertTrue(fix.body.contains("`origin/main` already fixed it"), fix.body)
-        XCTAssertTrue(ghCalls().contains { $0.prefix(4) == ["run", "view", "--job", "42"] })
-        let again = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": a.id])
-        XCTAssertEqual((again["result"] as? [String: Any])?["id"] as? String, fid, "\(again)")
         XCTAssertFalse(ghCalls().contains { $0.contains("merge") })
     }
 
@@ -1016,6 +965,110 @@ sys.exit(1)
         XCTAssertEqual(out["existing"] as? Bool, true, "\(r)")
         XCTAssertEqual(out["pane"] as? String, pane)
         XCTAssertNil(out["argv"])
+        // It has a commit ready, so the card offers that, not the pane.
+        XCTAssertEqual(try nextStep(repo, f.id)["action"] as? String, "push_to_pr")
+    }
+
+    func testTheCardGoesToTheAgentWhileItsPaneIsOpen() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let f = try startedFix(repo)
+        XCTAssertEqual(try nextStep(repo, f.id)["action"] as? String, "start_fix", "started, but no pane is open")
+        let fd = try DaemonSocket.connect(controlSocketPath)
+        defer { Darwin.close(fd) }
+        let ask = Data("{\"action\":\"events\",\"backlog\":false}\n".utf8)
+        _ = ask.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        /// The card hears of it by itself, with no request made.
+        func heard() -> Bool {
+            var text = "", chunk = [UInt8](repeating: 0, count: 65_536)
+            let deadline = Date() + 8
+            while Date() < deadline, !text.contains("\"queue\"") {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                guard poll(&pfd, 1, 100) > 0 else { continue }
+                let n = Darwin.read(fd, &chunk, chunk.count)
+                if n <= 0 { break }
+                text += String(decoding: chunk[..<n], as: UTF8.self)
+            }
+            return text.contains("\"queue\"")
+        }
+        let brief = Queue.fixBrief(unit: f.id, title: "t", prUrl: "", branch: f.branch, commit: f.commit, target: "main",
+                                   targetCommit: "", files: [], failed: [], hasCI: true, hasChecks: true)
+        let stop = root.appendingPathComponent("stop")
+        let pane = try spawnPane(["-c", "import os, time\nwhile not os.path.exists('\(stop.path)'): time.sleep(0.1)"],
+                                 argv: ["claude", brief], cwd: f.dir)
+        XCTAssertTrue(heard())
+        let next = try nextStep(repo, f.id)
+        XCTAssertEqual(next["headline"] as? String, "CI failed · build")
+        XCTAssertEqual(next["action"] as? String, "go_to_agent")
+        XCTAssertEqual(next["label"] as? String, "Go to agent")
+        XCTAssertEqual(next["pane"] as? String, pane)
+        XCTAssertEqual((try integration(repo, f.id))["fix_pane"] as? String, pane)
+        // Its pane closed: a fix can be started again.
+        try "".write(to: stop, atomically: true, encoding: .utf8)
+        XCTAssertTrue(heard())
+        XCTAssertEqual(try nextStep(repo, f.id)["action"] as? String, "start_fix")
+    }
+
+    // MARK: - Fix conflicts and Repair PR, which Fix with an agent replaced
+
+    func testAnOlderWindowsButtonsNameTheNewOneAndAddNothing() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Readme", file: "README.txt", text: "ours\n")
+        try pushToOriginMain(file: "README.txt", text: "theirs\n")
+        for (action, was) in [("queue_fix_conflicts", "Fix conflicts"), ("queue_repair_pr", "Repair PR")] {
+            let no = error(try control(["action": action, "cwd": repo.path, "id": a.id]))
+            XCTAssertEqual(no, "Nothing was added: Fix with an agent replaced \(was). Restart Cortland to get the new button")
+        }
+        XCTAssertEqual(try list(repo)["items"].map { ($0 as? [[String: Any]])?.count }, 1)
+    }
+
+    /// Items those buttons added before they went, in review: still held for,
+    /// accepted and published. QueueReviewDaemonTests has one run.
+    func testAFixItemTheOldButtonsMadeIsAcceptedAndPublished() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Readme", file: "README.txt", text: "ours\n")
+        XCTAssertEqual(try updatePr(repo, a.id, a.commit)["ok"] as? Bool, true)
+        let theirs = try pushToOriginMain(file: "README.txt", text: "theirs\n")
+        try fetch(repo)
+        var from = a.commit
+        for (id, field, mark) in [("qmmmm", "merge_target", theirs), ("qrrrr", "pr_repair", "")] {
+            let mark = mark.isEmpty ? from : mark, branch = "queue/\(id)-fix"
+            try git(repo, ["checkout", "-q", "-b", branch, from])
+            if field == "merge_target" { try git(repo, ["merge", "-q", "-s", "ours", "-m", "Merge main", theirs]) }
+            else { try git(repo, ["commit", "-q", "--allow-empty", "-m", "Repair it"]) }
+            let tip = try git(repo, ["rev-parse", "HEAD"])
+            try git(repo, ["checkout", "-q", "main"])
+            let file = """
+            ---
+            title: An older fix
+            state: review
+            created: 2026-12-20T10:00:00.000Z
+            fix_of: \(a.id)
+            \(field): \(mark)
+            branch: \(branch)
+            base: \(a.branch)
+            base_commit: \(from)
+            ---
+            Fix it.
+
+            """
+            try file.write(toFile: (Queue.queueDir(repo.path) as NSString).appendingPathComponent(id + ".md"),
+                           atomically: true, encoding: .utf8)
+            XCTAssertEqual(field == "merge_target" ? item(repo, id).mergeTarget : item(repo, id).prRepair, mark)
+            XCTAssertTrue(error(try startFix(repo, a.id)).contains(id), "it's open, so no other fix starts")
+
+            let accepted = try control(["action": "queue_accept", "cwd": repo.path, "id": id])
+            XCTAssertEqual(accepted["ok"] as? Bool, true, "\(accepted)")
+            XCTAssertEqual(item(repo, id).state, .done)
+            XCTAssertEqual(item(repo, id).acceptedCommit, tip)
+            XCTAssertTrue(itemFile(repo, id).contains("\(field): \(mark)\n"), "kept when it's saved")
+            let pushed = try updatePr(repo, a.id, tip)
+            XCTAssertEqual(pushed["ok"] as? Bool, true, "\(pushed)")
+            XCTAssertEqual(try originHead(a.branch), tip)
+            from = tip
+        }
     }
 
     func testUpdatePrRefusesAFixItCantAccept() throws {
@@ -1160,9 +1213,8 @@ sys.exit(1)
         XCTAssertEqual(ghCalls().filter { $0.first == "api" }.count, 2, "its job and annotations, once")
         XCTAssertEqual(reruns(), [], "never by itself")
 
-        // Nothing failed, so there's nothing to repair.
-        let repair = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": id])
-        XCTAssertEqual(repair["ok"] as? Bool, false, "\(repair)")
+        // Nothing failed, so there's nothing to fix.
+        XCTAssertTrue(error(try startFix(repo, id)).contains("Re-run CI instead"))
 
         // GitHub agrees, and still answers with the old result for a while.
         let r = try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])
@@ -1198,7 +1250,7 @@ sys.exit(1)
         XCTAssertTrue(try ctl(["queue", "integration", id], in: repo).out.contains("This workflow run cannot be retried"))
     }
 
-    func testAFailedCheckBesideACancelledOneIsRepairedAlone() throws {
+    func testAFailedCheckBesideACancelledOneIsFixedAlone() throws {
         try startDaemon()
         let repo = try makeRepo()
         try ghFile("repos_o_r_actions_jobs_42", QueueRerunTests.job())
@@ -1207,17 +1259,17 @@ sys.exit(1)
         let id = try openPr(repo, checks: [checkRun("mac", "CANCELLED", run: 7, job: 42), checkRun("lint", "FAILURE", run: 7, job: 41)])
         let next = try nextStep(repo, id)
         XCTAssertEqual(next["headline"] as? String, "CI failed · lint")
-        XCTAssertEqual(next["action"] as? String, "repair_pr")
+        XCTAssertEqual(next["action"] as? String, "start_fix")
 
         let rerun = try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])
-        XCTAssertEqual(rerun["ok"] as? Bool, false, "\(rerun)")
+        XCTAssertTrue(error(rerun).contains("Fix with an agent is for that"), "\(rerun)")
         XCTAssertEqual(reruns(), [])
-        let repaired = try control(["action": "queue_repair_pr", "cwd": repo.path, "id": id])
-        let out = try XCTUnwrap(repaired["result"] as? [String: Any], "\(repaired)")
+        let started = try startFix(repo, id)
+        let out = try XCTUnwrap(started["result"] as? [String: Any], "\(started)")
         XCTAssertEqual(out["failed_checks"] as? [String], ["lint"])
-        let fix = item(repo, try XCTUnwrap(out["id"] as? String))
-        XCTAssertTrue(fix.body.contains("- lint: failed"), fix.body)
-        XCTAssertFalse(fix.body.contains("- mac"), fix.body)
+        let brief = out["brief"] as? String ?? ""
+        XCTAssertTrue(brief.contains("- lint: failed"), brief)
+        XCTAssertFalse(brief.contains("- mac"), brief)
     }
 
     // MARK: - queue integration and queue audit

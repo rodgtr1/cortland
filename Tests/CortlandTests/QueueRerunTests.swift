@@ -102,10 +102,10 @@ final class QueueRerunTests: XCTestCase {
         let p = pr([check("mac", "CANCELLED", id: 1), check("lint", "FAILURE", id: 2)],
                    [1: QueueStopReason(noRunner: true, system: "macOS")])
         XCTAssertEqual(next(p)["headline"], "CI failed · lint")
-        XCTAssertEqual(next(p)["action"], "repair_pr")
+        XCTAssertEqual(next(p)["action"], "start_fix")
         XCTAssertEqual(p.checkList.first?.objectValue?["name"]?.stringValue, "lint")
         for conclusion in ["TIMED_OUT", "ACTION_REQUIRED"] {
-            XCTAssertEqual(next(pr([check("mac", conclusion, id: 1)]))["action"], "repair_pr", conclusion)
+            XCTAssertEqual(next(pr([check("mac", conclusion, id: 1)]))["action"], "start_fix", conclusion)
         }
     }
 
@@ -184,7 +184,7 @@ final class QueueRerunTests: XCTestCase {
                         XCTAssertGreaterThanOrEqual(l.frame.height + 1, needs, "\(size): \(l.stringValue)")
                     }
                     let buttons = SidebarPanelFixtures.all(vc.view, NSButton.self)
-                    XCTAssertFalse(buttons.contains { $0.title == "Repair PR" })
+                    XCTAssertFalse(buttons.contains { $0.title == "Fix with an agent" })
                     let rerun = try XCTUnwrap(buttons.first { $0.title == "Re-run CI" })
                     if size == 13 { try save(vc.view, to: folder.appendingPathComponent("\(name)-\(wide ? "tab" : "sidebar").png")) }
                     XCTAssertFalse(asked.contains { $0["action"] as? String == "queue_rerun_ci" }, "only when it's clicked")
