@@ -312,13 +312,25 @@ extension QI {
         var preview = false
         var expect = QueueExpect()
         var expectBase = ""
+        /// `commitOf` had a fix started on its branch.
+        var fixStarted = false
+        /// Update PR accepts that fix: `commit` is its tip, on top of this accepted commit.
+        var fixFrom = ""
+        var worktree = ""
     }
 
     static func publish(_ p: PublishPlan, cache: IntegrationCache) -> [String: JSONValue] {
         let root = p.root, branch = p.branch
         if !branchExists(root, branch) { return failWith("The branch \(branch) is gone") }
         if !hasGh(cache) { return failWith("Open PR needs the GitHub CLI (gh)") }
-        let pinned = pinnedHolds(root, branch: branch, commit: p.commit, of: p.commitOf, accepted: p.accepted)
+        func fixRefused() -> String { fixRefusal(root, branch: branch, from: p.fixFrom, tip: p.commit, worktree: p.worktree) }
+        var pinned = p.fixFrom.isEmpty
+            ? pinnedHolds(root, branch: branch, commit: p.commit, of: p.commitOf, accepted: p.accepted) : fixRefused()
+        if !pinned.isEmpty, p.fixStarted, p.fixFrom.isEmpty, !p.commit.isEmpty,
+           git(root, ["merge-base", "--is-ancestor", p.commit, "refs/heads/" + branch]).ok {
+            pinned = "Nothing was pushed: \(branch) has new commits from your fix since the card was shown. Look at the card "
+                + "again: \(p.recUrl.isEmpty ? "Open PR" : "Update PR") there accepts them."
+        }
         if !pinned.isEmpty { return failWith(pinned) }
         // Where it goes, asking origin itself.
         var asked = ""
@@ -338,8 +350,18 @@ extension QI {
             return failWith("Nothing was pushed: the PR would go onto \(onto.onto) now, not \(p.expectBase) as shown. Refresh "
                 + "and check where it goes.")
         }
-        let stopped = { publishStopped(p.qdir, p.sid, def: p.def, commit: p.commit) }
-        let conflicts = { conflictRefusal(root, commit: p.commit, onto: onto.onto, cache: cache) }
+        let stopped = { () -> String in
+            let stop = publishStopped(p.qdir, p.sid, def: p.def, commit: p.fixFrom.isEmpty ? p.commit : p.fixFrom)
+            return stop.isEmpty && !p.fixFrom.isEmpty ? fixRefused() : stop
+        }
+        let conflicts = { () -> [String: JSONValue] in
+            var no = conflictRefusal(root, commit: p.commit, onto: onto.onto, cache: cache)
+            if !p.fixFrom.isEmpty, no["code"]?.stringValue == "conflict", let target = no["target_commit"]?.stringValue {
+                no["error"] = .string("Nothing was pushed or accepted: with your fix it still conflicts with \(onto.onto). Have "
+                    + "\(target) merged into \(branch), then try again.")
+            }
+            return no
+        }
         var out: [String: JSONValue] = ["branch": .string(branch), "base": .string(onto.onto)]
         if !onto.note.isEmpty { out["note"] = .string(onto.note) }
         if !p.recUrl.isEmpty {
@@ -684,7 +706,7 @@ extension DaemonServer {
         var v = integration
         if p.working {
             v["publishing"] = .bool(true)
-        } else if p.commit == integration["accepted"]?.objectValue?["commit"]?.stringValue {
+        } else if [integration["accepted"]?.objectValue?["commit"], integration["fix"]?.objectValue?["tip"]].contains(.string(p.commit)) {
             // Something else was accepted since: that failure says nothing of it.
             v["publish_error"] = .string(p.error)
         }
@@ -796,7 +818,12 @@ extension DaemonServer {
             }
         }
         // What it publishes: the accepted commit, pinned now.
-        let commit = rd.commit
+        let accepted = rd.commit
+        let of = all.first { $0.id == rd.commitOf } ?? QueueItem()
+        // The card showed a fix's commits: this accepts them, if they're still
+        // what the branch has (QI.fixRefusal), once they're pushed.
+        let accepting = !of.fixStarted.isEmpty && !accepted.isEmpty && !expectCommit.isEmpty && expectCommit != accepted
+        let commit = accepting ? expectCommit : accepted
         if !expectCommit.isEmpty && expectCommit != commit {
             return fail("Nothing was pushed: the commit to publish changed since the preview (\(expectCommit.prefix(7)) then, "
                 + "\(commit.isEmpty ? "none" : String(commit.prefix(7))) now). Preview again.")
@@ -810,7 +837,11 @@ extension DaemonServer {
         plan.def = def
         plan.owner = Queue.baseOwner(base, items: all, stack: { QI.stackOf(qdir, $0) })
         plan.title = Queue.stackPrTitle(st)
-        plan.body = Queue.stackPrBody(st, ready: rd, items: all)
+        plan.body = Queue.stackPrBody(st, ready: rd, items: all.map {
+            var it = $0
+            if accepting && it.id == of.id { Queue.acceptFix(&it, tip: commit) }
+            return it
+        })
         plan.recUrl = recUrl
         plan.recBranch = recBranch
         plan.recPublished = loose?.publishedCommit ?? st.publishedCommit
@@ -820,14 +851,24 @@ extension DaemonServer {
         plan.preview = preview
         plan.expect = expect
         plan.expectBase = expectBase
+        plan.fixStarted = !of.fixStarted.isEmpty
+        plan.fixFrom = accepting ? accepted : ""
+        plan.worktree = of.worktree
         if !preview {
             queueRunner(root).publishes[sid] = QueuePublishRun(working: true, commit: commit)
             queueChanged(root)
         }
         let cache = queueBG()
         let isLoose = loose != nil
-        inBackground({ QI.publish(plan, cache: cache) }) { [weak self] res in
+        inBackground({ () -> [String: JSONValue] in
+            var res = QI.publish(plan, cache: cache)
+            if accepting && res["error"] == nil {
+                res["fix_commits"] = .number(Double(QI.countCommits(root, from: accepted, to: commit)))
+            }
+            return res
+        }) { [weak self] res in
             guard let self else { return }
+            var res = res
             _ = held  // the branch is held until this is done
             let conflict = res["code"]?.stringValue == "conflict"
             if conflict && preview { self.queueChanged(root) }
@@ -839,12 +880,18 @@ extension DaemonServer {
                 if !e.isEmpty && !conflict && client.closed { run.publishes[sid] = QueuePublishRun(commit: commit, error: e) }
                 if !e.isEmpty { self.queueChanged(root) }
             }
+            // Pushed: now the fix is accepted.
+            if accepting && !preview && res["error"] == nil {
+                let e = self.queueAcceptFix(root, of.id, commits: res["fix_commits"]?.intValue ?? 0, from: accepted, to: commit)
+                if e.isEmpty { res["accepted_commit"] = .string(commit) }
+                else { res["error"] = .string("The fix was pushed, but it isn't recorded as accepted: \(e)") }
+            }
             // The PR it opened is kept on the stack (or loose item), with its
             // head branch on origin and the branch whose commit that head has.
             let url = res["url"]?.stringValue ?? ""
             let head = res["pr_branch"]?.stringValue ?? ""
             let published = res["published"]?.stringValue ?? ""
-            if res["error"] == nil && res["preview"]?.boolValue != true && !url.isEmpty && !head.isEmpty {
+            if (res["error"] == nil || accepting) && res["preview"]?.boolValue != true && !url.isEmpty && !head.isEmpty {
                 let pushed = head == branch ? "" : branch
                 let stamp = Queue.now()
                 if isLoose, var it = QI.itemOf(qdir, sid) {
@@ -891,6 +938,22 @@ extension DaemonServer {
         }
     }
 
+    /// A fix's commits, `from` (accepted) to `to`, accepted by you. "" or why not.
+    private func queueAcceptFix(_ root: String, _ id: String, commits: Int, from: String, to: String) -> String {
+        let qdir = Queue.queueDir(root)
+        guard var it = QI.itemOf(qdir, id), it.state == .done, it.acceptedCommit == from else {
+            return "\(id) changed while it was being pushed"
+        }
+        Queue.acceptFix(&it, tip: to)
+        if case .failure(let e) = Queue.saveItem(qdir, it) { return e.message }
+        let text = Queue.recordFixAccepted(qdir, id, commits: commits, from: from, to: to)
+        logToTask(it.task, from: "you", to: "", kind: "accepted", text: text)
+        queueWatchFixes(root)
+        queueChanged(root)
+        queueTick(root)  // what comes after it starts from the new commit
+        return ""
+    }
+
     // MARK: - Fix conflicts and Repair PR
 
     /// Fix conflicts: a fix item that merges the target in and settles the
@@ -914,19 +977,9 @@ extension DaemonServer {
             let rd = f.unit.rd
             f.unit.error = QI.pinnedHolds(root, branch: rd.branch, commit: rd.commit, of: rd.commitOf, accepted: rd.accepted)
             if !f.unit.error.isEmpty { return f }
-            // Where Open PR or Update PR would put it.
-            let qdir = Queue.queueDir(root)
-            let owner = Queue.baseOwner(rd.base, items: Queue.loadItems(qdir), stack: { QI.stackOf(qdir, $0) })
-            var asked = ""
-            let onto = Queue.prOnto(rd.base, defaultBranch: f.def, owner: owner,
-                                    facts: QI.baseFacts(root, branch: rd.branch, base: rd.base, def: f.def, owner: owner,
-                                                        refs: nil, error: &asked))
-            f.onto = onto.onto
-            if f.onto.isEmpty {
-                f.unit.error = asked.isEmpty ? onto.waits : asked
-                return f
-            }
-            f.conflicts = QI.targetConflicts(root, head: rd.commit, branch: f.onto, cache: cache)
+            // With where Open PR or Update PR would put it.
+            let found = QI.findConflicts(root, rd, def: f.def, cache: cache)
+            (f.onto, f.conflicts, f.unit.error) = (found.onto, found.conflicts, found.error)
             if !f.conflicts.error.isEmpty { f.unit.error = "Nothing was added: \(f.conflicts.error)" }
             return f
         }) { [weak self] f in
@@ -1000,34 +1053,9 @@ extension DaemonServer {
             if f.unit.prUrl.isEmpty { return no("\(sid) has no pull request") }
             f.unit.error = QI.pinnedHolds(root, branch: rd.branch, commit: rd.commit, of: rd.commitOf, accepted: rd.accepted)
             if !f.unit.error.isEmpty { return f }
-            // As origin and GitHub have it now.
-            QI.integrationLookUp(root, IntegrationLookups(heads: true, prUrls: [f.unit.prUrl]), cache: cache)
-            let (pr, heads) = cache.locked {
-                (cache.prs[QI.prKey(root, f.unit.prUrl)] ?? QueueRemotePr(), cache.heads[root] ?? QueueRemoteHeads())
-            }
-            let name = "PR #\(Queue.prNumber(f.unit.prUrl))"
-            if !pr.ok { return no("couldn't ask GitHub about \(name): \(pr.error)") }
-            if !heads.ok { return no("couldn't ask origin for \(f.unit.prBranch): \(heads.error)") }
-            if !pr.isOpen { return no("\(name) is \(pr.state.lowercased()), not open") }
-            if pr.crossRepository || pr.headRefName != f.unit.prBranch {
-                return no("\(name)'s head is no longer \(f.unit.prBranch) on origin")
-            }
-            // A repair starts from the accepted work, so that must be all there is on the PR.
-            let head = heads.heads[f.unit.prBranch] ?? ""
-            if head != rd.commit {
-                if !head.isEmpty && QI.git(root, ["merge-base", "--is-ancestor", head, rd.commit]).ok {
-                    return no("\(name) doesn't have everything accepted yet. Update PR first, and GitHub checks that")
-                }
-                return no("origin's \(f.unit.prBranch) is at \(QI.shortSha(head)), not at the accepted \(QI.shortSha(rd.commit)): "
-                    + "someone else pushed to it. Look at \(name) yourself")
-            }
-            if pr.headRefOid != rd.commit { return no("GitHub hasn't caught up with the last push to \(name). Try again in a moment") }
-            f.checks = pr.checks
-            f.target = pr.baseRefName.isEmpty ? f.def : pr.baseRefName
-            if f.checks == "fail" {
-                f.failed = QI.failedChecks(root, pr, cache: cache)
-                if f.failed.isEmpty { return no("GitHub cancelled \(name)'s checks, and none of them failed. Re-run CI instead") }
-            }
+            let found = QI.findFailedChecks(root, f.unit, def: f.def, cache: cache)
+            if !found.error.isEmpty { return no(found.error) }
+            (f.checks, f.target, f.failed) = (found.checks, found.target, found.failed)
             return f
         }) { [weak self] f in
             guard let self else { return }

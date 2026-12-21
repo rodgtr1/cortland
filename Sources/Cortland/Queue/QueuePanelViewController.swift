@@ -1711,6 +1711,9 @@ final class QueuePanelViewController: NSViewController {
         field("After", (it["after"]?.arrayValue ?? []).compactMap(\.stringValue).joined(separator: ", "))
         field("Reason", it["reason"]?.stringValue ?? "")
         field("Accepted by", it["accepted_by"]?.stringValue ?? "")
+        if let from = it["reviewed_commit"]?.stringValue, !from.isEmpty {
+            field("Not reviewed", "commits after \(from.prefix(7)), from a fix you accepted")
+        }
         field("Finished", Self.formatFinishedDate(it["finished"]?.stringValue ?? ""))
         field("PR", it["pr_url"]?.stringValue ?? "")
 

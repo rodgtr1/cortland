@@ -135,6 +135,11 @@ final class QueueRunner {
     var prAgain = false
     var prAgainOlderThan: Int64 = -1
     var prNextMs: Int64 = 0
+    /// Fixes being started, by unit; and the branches with one started, each
+    /// with its commit's mark as last looked at (DaemonStartFix.swift).
+    var fixStarting: Set<String> = []
+    var fixBranches: [String: String] = [:]
+    var fixWatching = false
     /// Merge checks under way, by unit (DaemonCandidate.swift).
     var candidates: [String: QueueCandidateRun] = [:]
 
@@ -213,6 +218,7 @@ extension DaemonServer {
             self.queueSweepGoneReviewers(root)
             // A question asked of a lead before this cortlandd, whose pane is gone: yours.
             self.queueRecoverLeadQuestions(root)
+            self.queueWatchFixes(root)
             self.queueTick(root)
         }
     }

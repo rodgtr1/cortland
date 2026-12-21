@@ -166,10 +166,8 @@ extension Queue {
         return kept.joined(separator: "\n")
     }
 
-    /// What Repair PR asks of the worker. `target`: the branch the PR goes
-    /// onto. `failed`: [{name, summary, url?, log?}].
-    public static func repairPrSpec(title: String, prUrl: String, branch: String, commit: String, target: String,
-                                    failed: [JSONValue]) -> String {
+    /// The checks that failed on a PR, as a list: [{name, summary, url?, log?}].
+    static func failedChecksList(_ failed: [JSONValue]) -> String {
         var list = ""
         for v in failed {
             let c = v.objectValue ?? [:]
@@ -179,6 +177,14 @@ extension Queue {
             for l in jstr(c, "log").components(separatedBy: "\n") { list += "      " + l + "\n" }
             list += "\n"
         }
+        return list
+    }
+
+    /// What Repair PR asks of the worker. `target`: the branch the PR goes
+    /// onto. `failed`: [{name, summary, url?, log?}].
+    public static func repairPrSpec(title: String, prUrl: String, branch: String, commit: String, target: String,
+                                    failed: [JSONValue]) -> String {
+        let list = failedChecksList(failed)
         return "Make the checks that failed on GitHub pass for \"\(title)\".\n\n"
             + "Its pull request, \(prUrl) (branch `\(branch)`), is at `\(commit)`, which is the accepted work and what this branch starts "
             + "from. There, these checks failed:\n\n\(list)\n"

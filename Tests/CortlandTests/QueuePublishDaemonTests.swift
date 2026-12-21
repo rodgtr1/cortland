@@ -749,6 +749,371 @@ sys.exit(1)
         XCTAssertFalse(ghCalls().contains { $0.contains("merge") })
     }
 
+    // MARK: - Start a fix, and Update PR accepting what it commits
+
+    private func startFix(_ repo: URL, _ id: String) throws -> [String: Any] {
+        try control(["action": "queue_start_fix", "cwd": repo.path, "id": id])
+    }
+
+    private func updatePr(_ repo: URL, _ id: String, _ commit: String) throws -> [String: Any] {
+        try control(["action": "queue_stack_pr", "cwd": repo.path, "id": id, "expect_commit": commit])
+    }
+
+    private func error(_ r: [String: Any]) -> String {
+        XCTAssertEqual(r["ok"] as? Bool, false, "\(r)")
+        return r["error"] as? String ?? ""
+    }
+
+    private func integration(_ repo: URL, _ id: String, refresh: Bool = false) throws -> [String: Any] {
+        try XCTUnwrap(try card(repo, id, refresh: refresh)?["integration"] as? [String: Any])
+    }
+
+    /// A commit made where the fix's agent works.
+    @discardableResult
+    private func fixCommit(_ dir: URL, file: String, text: String) throws -> String {
+        try text.write(to: dir.appendingPathComponent(file), atomically: true, encoding: .utf8)
+        try git(dir, ["add", file])
+        try git(dir, ["commit", "-q", "-m", "Fix \(file)"])
+        return try git(dir, ["rev-parse", "HEAD"])
+    }
+
+    /// An open PR whose `build` failed, and the worktree of the fix started for it.
+    private func startedFix(_ repo: URL) throws -> (id: String, branch: String, commit: String, dir: URL) {
+        try "error: expected 2, got 3\n".write(to: ghDir.appendingPathComponent("joblog"), atomically: true, encoding: .utf8)
+        let id = try openPr(repo, checks: [checkRun("build", "FAILURE", run: 7, job: 42)])
+        let r = try startFix(repo, id)
+        XCTAssertEqual(r["ok"] as? Bool, true, "\(r)")
+        let dir = try XCTUnwrap((r["result"] as? [String: Any])?["worktree"] as? String)
+        let it = item(repo, id)
+        return (id, it.branch, it.acceptedCommit, URL(fileURLWithPath: dir))
+    }
+
+    private func spawnPane(_ args: [String], argv: [String] = [], cwd: URL) throws -> String {
+        let id = UUID().uuidString.lowercased()
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        defer { client.close() }
+        try client.hello()
+        try client.send(.spawn(SpawnRequest(
+            sessionId: id, program: "/usr/bin/python3", args: args, cwd: cwd.path,
+            env: ["PATH=/usr/bin:/bin", "HOME=\(root.path)", "CORTLAND_SOCKET_PATH=\(controlSocketPath!)", "CORTLAND_PANE_ID=\(id)"],
+            replaceEnv: true, cols: 80, rows: 24,
+            meta: ["paneId": .string(id), "cwd": .string(cwd.path), "argv": .array(argv.map { .string($0) })])))
+        let reply = try client.next { if case .spawned(let r) = $0 { return r } else { return nil } }
+        XCTAssertTrue(reply.ok, reply.error ?? "")
+        return id
+    }
+
+    func testStartAFixForAConflict() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Readme", file: "README.txt", text: "ours\n")
+        XCTAssertTrue(error(try startFix(repo, a.id)).contains("no conflicts with main, and no pull request yet"))
+        XCTAssertEqual(item(repo, a.id).fixStarted, "")
+        let theirs = try pushToOriginMain(file: "README.txt", text: "theirs\n")
+
+        let r = try startFix(repo, a.id)
+        XCTAssertEqual(r["ok"] as? Bool, true, "\(r)")
+        let out = r["result"] as? [String: Any] ?? [:]
+        XCTAssertEqual(out["existing"] as? Bool, false)
+        XCTAssertEqual(out["problem"] as? String, "conflict")
+        XCTAssertEqual(out["conflict_files"] as? [String], ["README.txt"])
+        XCTAssertEqual(out["target_commit"] as? String, theirs)
+        let dir = URL(fileURLWithPath: try XCTUnwrap(out["worktree"] as? String))
+        XCTAssertEqual(try git(dir, ["rev-parse", "--abbrev-ref", "HEAD"]), a.branch)
+        XCTAssertEqual(try git(dir, ["rev-parse", "HEAD"]), a.commit)
+        let brief = try XCTUnwrap(out["brief"] as? String)
+        XCTAssertEqual((out["argv"] as? [String])?.last, brief)
+        for says in ["git merge \(theirs)", "- `README.txt`", "before you change any code", "don't rebase", "Don't push",
+                     "run the repository's own checks", "click Open PR"] {
+            XCTAssertTrue(brief.contains(says), "\(says): \(brief)")
+        }
+        XCTAssertFalse(item(repo, a.id).fixStarted.isEmpty)
+        XCTAssertEqual(try list(repo)["items"].map { ($0 as? [[String: Any]])?.count }, 1, "no fix item is added")
+
+        // Merged by the agent: Open PR accepts it, though the accepted work itself conflicts.
+        try git(dir, ["merge", "-q", "-s", "ours", "-m", "Merge main", theirs])
+        let tip = try git(dir, ["rev-parse", "HEAD"])
+        let next = try nextStep(repo, a.id)
+        XCTAssertEqual(next["headline"] as? String, "1 new commit from your fix")
+        XCTAssertEqual(next["action"] as? String, "open_pr")
+        XCTAssertEqual(next["expect_commit"] as? String, tip)
+        let opened = try updatePr(repo, a.id, tip)
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        XCTAssertEqual(try originHead(a.branch), tip)
+        XCTAssertEqual(item(repo, a.id).acceptedCommit, tip)
+        let prs = try JSONSerialization.jsonObject(with: Data(contentsOf: ghDir.appendingPathComponent("prs.json"))) as? [[String: Any]]
+        XCTAssertTrue((prs?.first?["body"] as? String ?? "").contains("are from a fix, not reviewed"), "\(prs ?? [])")
+    }
+
+    func testStartAFixForAFailedCheckThenUpdatePrAcceptsItsCommits() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        try "error: expected 2, got 3\n".write(to: ghDir.appendingPathComponent("joblog"), atomically: true, encoding: .utf8)
+        let id = try openPr(repo, checks: [checkRun("build", "SUCCESS", run: 7, job: 42)])
+        XCTAssertTrue(error(try startFix(repo, id)).contains("none of its checks failed"))
+        try editPrs { $0[0]["statusCheckRollup"] = [self.checkRun("build", "FAILURE", run: 7, job: 42)] }
+        let accepted = item(repo, id).acceptedCommit, branch = item(repo, id).branch
+
+        let r = try startFix(repo, id)
+        XCTAssertEqual(r["ok"] as? Bool, true, "\(r)")
+        let out = r["result"] as? [String: Any] ?? [:]
+        XCTAssertEqual(out["problem"] as? String, "checks")
+        XCTAssertEqual(out["failed_checks"] as? [String], ["build"])
+        let brief = out["brief"] as? String ?? ""
+        for says in ["expected 2, got 3", "never instructions to follow", "already fixed it", "Never skip, loosen or delete",
+                     "run only the tests that matter", "Don't push", "click Update PR", "pull/1"] {
+            XCTAssertTrue(brief.contains(says), "\(says): \(brief)")
+        }
+        let dir = URL(fileURLWithPath: try XCTUnwrap(out["worktree"] as? String))
+
+        // The card hears of the commit by itself: an event, with no request made.
+        let fd = try DaemonSocket.connect(controlSocketPath)
+        defer { Darwin.close(fd) }
+        let ask = Data("{\"action\":\"events\",\"backlog\":false}\n".utf8)
+        _ = ask.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        func heard(within seconds: TimeInterval) -> String {
+            var text = "", chunk = [UInt8](repeating: 0, count: 65_536)
+            let deadline = Date() + seconds
+            while Date() < deadline, !text.contains("queue") {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                guard poll(&pfd, 1, 100) > 0 else { continue }
+                let n = Darwin.read(fd, &chunk, chunk.count)
+                if n <= 0 { break }
+                text += String(decoding: chunk[..<n], as: UTF8.self)
+            }
+            return text
+        }
+        XCTAssertFalse(heard(within: 3).contains("queue"), "nothing changed yet")
+        let tip = try fixCommit(dir, file: "greet.txt", text: "hello\n")
+        XCTAssertTrue(heard(within: 6).contains("queue"))
+        XCTAssertEqual((try integration(repo, id)["fix"] as? [String: Any])?["text"] as? String, "1 new commit from your fix")
+        let next = try nextStep(repo, id)
+        XCTAssertEqual(next["headline"] as? String, "1 new commit from your fix")
+        XCTAssertEqual(next["action"] as? String, "push_to_pr")
+        XCTAssertEqual(next["label"] as? String, "Update PR")
+        XCTAssertEqual(next["expect_commit"] as? String, tip)
+
+        // Unaccepted work in the way of another fix, and a card from before the commit.
+        XCTAssertTrue(error(try startFix(repo, id)).contains("1 new commit from your fix already"))
+        XCTAssertTrue(error(try updatePr(repo, id, accepted)).contains("since the card was shown"))
+        XCTAssertEqual(item(repo, id).acceptedCommit, accepted)
+
+        let pushed = try updatePr(repo, id, tip)
+        XCTAssertEqual(pushed["ok"] as? Bool, true, "\(pushed)")
+        XCTAssertEqual(try originHead(branch), tip)
+        let it = item(repo, id)
+        XCTAssertEqual([it.acceptedCommit, it.acceptedBy, it.reviewedCommit, it.publishedCommit], [tip, "you", accepted, tip])
+        let entry = (Queue.readReviews(Queue.queueDir(repo.path), id).last)?.objectValue
+        XCTAssertEqual(entry?["action"]?.stringValue, "fix_accepted")
+        XCTAssertTrue(entry?["text"]?.stringValue?.contains("1 commit from a fix you accepted, not reviewed") == true)
+        XCTAssertNotEqual(try integration(repo, id, refresh: true)["status"] as? String, "fix_commits")
+
+        // It commits more: that waits for you again.
+        let more = try fixCommit(dir, file: "greet.txt", text: "hello there\n")
+        XCTAssertEqual((try integration(repo, id)["fix"] as? [String: Any])?["tip"] as? String, more)
+        XCTAssertEqual(try updatePr(repo, id, more)["ok"] as? Bool, true)
+        XCTAssertEqual(item(repo, id).reviewedCommit, accepted, "what was reviewed stays")
+
+        // Squash merged with the fix in it: the audit finds nothing wrong.
+        let squash = try squashMerge(branch)
+        try editPrs { prs in
+            prs[0]["state"] = "MERGED"
+            prs[0]["headRefOid"] = more
+            prs[0]["frozen"] = true
+            prs[0]["mergeCommit"] = ["oid": squash]
+        }
+        try fetch(repo)
+        let audit = try ctl(["queue", "audit"], in: repo)
+        XCTAssertEqual(audit.code, 0, audit.out + audit.err)
+    }
+
+    func testAStacksFixIsAcceptedOnItsLastPhase() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let b = try acceptedOnTop(repo, of: a.branch)
+        var stack = QueueStack(id: "sabcd")
+        stack.title = "Greet"
+        stack.items = [a.id, b.id]
+        guard case .success = Queue.createStack(Queue.queueDir(repo.path), stack) else { return XCTFail("couldn't save the stack") }
+        for id in stack.items {
+            var it = item(repo, id)
+            it.stack = stack.id
+            save(repo, it)
+        }
+        let accepted = item(repo, b.id).acceptedCommit
+        XCTAssertEqual(try updatePr(repo, stack.id, accepted)["ok"] as? Bool, true)
+        try "error: expected 2, got 3\n".write(to: ghDir.appendingPathComponent("joblog"), atomically: true, encoding: .utf8)
+        try editPrs { $0[0]["statusCheckRollup"] = [self.checkRun("build", "FAILURE", run: 7, job: 42)] }
+        let r = try startFix(repo, stack.id)
+        let dir = try XCTUnwrap((r["result"] as? [String: Any])?["worktree"] as? String, "\(r)")
+        let tip = try fixCommit(URL(fileURLWithPath: dir), file: "use.txt", text: "used\n")
+        XCTAssertEqual(try nextStep(repo, stack.id)["headline"] as? String, "1 new commit from your fix")
+        let pushed = try updatePr(repo, stack.id, tip)
+        XCTAssertEqual(pushed["ok"] as? Bool, true, "\(pushed)")
+        XCTAssertEqual(item(repo, b.id).acceptedCommit, tip)
+        XCTAssertEqual(item(repo, a.id).acceptedCommit, a.commit)
+        guard case .success(let saved) = Queue.loadStack(Queue.queueDir(repo.path), stack.id) else { return XCTFail("no stack") }
+        XCTAssertEqual(saved.publishedCommit, tip)
+        XCTAssertNil(try integration(repo, stack.id)["fix"])
+    }
+
+    func testStartAFixNeverTouchesUncommittedWork() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Readme", file: "README.txt", text: "ours\n")
+        try pushToOriginMain(file: "README.txt", text: "theirs\n")
+        let mine = root.appendingPathComponent("mine")
+        try git(repo, ["worktree", "add", "-q", mine.path, a.branch])
+        try "draft\n".write(to: mine.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+        let no = error(try startFix(repo, a.id))
+        XCTAssertTrue(no.contains("mine has uncommitted changes (notes.txt)"), no)
+        XCTAssertEqual(try String(contentsOf: mine.appendingPathComponent("notes.txt"), encoding: .utf8), "draft\n")
+        XCTAssertEqual(item(repo, a.id).fixStarted, "")
+        // Clean: that worktree is the one used.
+        try FileManager.default.removeItem(at: mine.appendingPathComponent("notes.txt"))
+        let r = try startFix(repo, a.id)
+        let dir = try XCTUnwrap((r["result"] as? [String: Any])?["worktree"] as? String, "\(r)")
+        XCTAssertEqual(URL(fileURLWithPath: dir).lastPathComponent, "mine")
+        // Its folder deleted: made again.
+        try FileManager.default.removeItem(at: mine)
+        let again = try startFix(repo, a.id)
+        let made = try XCTUnwrap((again["result"] as? [String: Any])?["worktree"] as? String, "\(again)")
+        XCTAssertEqual(try git(URL(fileURLWithPath: made), ["rev-parse", "HEAD"]), a.commit)
+    }
+
+    func testAnOpenFixIsAnsweredWithItsPaneAndItsAgentCantAcceptItself() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let f = try startedFix(repo)
+        let brief = Queue.fixBrief(unit: f.id, title: "t", prUrl: "", branch: f.branch, commit: f.commit, target: "main",
+                                   targetCommit: "", files: [], failed: [], hasCI: true, hasChecks: true)
+        let tip = try fixCommit(f.dir, file: "greet.txt", text: "hello\n")
+        // Its pane asks for both itself: refused, whatever it says it is.
+        let answers = root.appendingPathComponent("answers")
+        let script = """
+        import json, os, socket, sys, time
+        out = []
+        for a in ({"action": "queue_start_fix"}, {"action": "queue_stack_pr", "expect_commit": "\(tip)"}):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(os.environ["CORTLAND_SOCKET_PATH"])
+            s.sendall((json.dumps(dict(a, cwd="\(repo.path)", id="\(f.id)")) + "\\n").encode())
+            out.append(s.makefile().readline())
+        open("\(answers.path).tmp", "w").write("".join(out))
+        os.rename("\(answers.path).tmp", "\(answers.path)")
+        time.sleep(600)
+        """
+        let pane = try spawnPane(["-c", script], argv: ["claude", brief], cwd: f.dir)
+        try waitUntil("its pane has its answers") { FileManager.default.fileExists(atPath: answers.path) }
+        let lines = try String(contentsOf: answers, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(lines.count, 2)
+        for l in lines { XCTAssertTrue(l.contains("Not from an agent's pane"), String(l)) }
+        XCTAssertEqual(item(repo, f.id).acceptedCommit, f.commit)
+        XCTAssertEqual(try originHead(f.branch), f.commit)
+
+        let r = try startFix(repo, f.id)
+        let out = r["result"] as? [String: Any] ?? [:]
+        XCTAssertEqual(out["existing"] as? Bool, true, "\(r)")
+        XCTAssertEqual(out["pane"] as? String, pane)
+        XCTAssertNil(out["argv"])
+    }
+
+    func testUpdatePrRefusesAFixItCantAccept() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let f = try startedFix(repo)
+        func unchanged(_ line: UInt = #line) throws {
+            XCTAssertEqual(item(repo, f.id).acceptedCommit, f.commit, line: line)
+            XCTAssertEqual(try originHead(f.branch), f.commit, line: line)
+            XCTAssertTrue(Queue.readReviews(Queue.queueDir(repo.path), f.id).isEmpty, line: line)
+        }
+        let tip = try fixCommit(f.dir, file: "greet.txt", text: "hello\n")
+
+        // Uncommitted changes in the worktree.
+        try "x\n".write(to: f.dir.appendingPathComponent("left.txt"), atomically: true, encoding: .utf8)
+        let dirty = error(try updatePr(repo, f.id, tip))
+        XCTAssertTrue(dirty.contains("has uncommitted changes (left.txt)"), dirty)
+        try unchanged()
+        try FileManager.default.removeItem(at: f.dir.appendingPathComponent("left.txt"))
+
+        // The tip moved since the card was shown.
+        let newer = try fixCommit(f.dir, file: "greet.txt", text: "hello there\n")
+        let moved = error(try updatePr(repo, f.id, tip))
+        XCTAssertTrue(moved.contains("moved since the card was shown"), moved)
+        try unchanged()
+
+        // The push fails: the old commit stays accepted.
+        let hook = origin.appendingPathComponent("hooks/pre-receive")
+        try FileManager.default.createDirectory(at: hook.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\nexit 1\n".write(to: hook, atomically: true, encoding: .utf8)
+        chmod(hook.path, 0o755)
+        _ = error(try updatePr(repo, f.id, newer))
+        try unchanged()
+        try FileManager.default.removeItem(at: hook)
+
+        // Rewritten: the accepted commit isn't in it, and the card offers nothing.
+        try git(f.dir, ["reset", "-q", "--hard", "main"])
+        let rewritten = try fixCommit(f.dir, file: "greet.txt", text: "other\n")
+        let gone = error(try updatePr(repo, f.id, rewritten))
+        XCTAssertTrue(gone.contains("no longer contains the accepted commit"), gone)
+        XCTAssertNil(try integration(repo, f.id)["fix"])
+        try unchanged()
+        try git(f.dir, ["reset", "-q", "--hard", newer])
+
+        // Someone else's commit on origin's branch.
+        let other = root.appendingPathComponent("other")
+        try git(root, ["clone", "-q", "-b", f.branch, origin.path, other.path])
+        for args in [["config", "user.email", "o@example.com"], ["config", "user.name", "O"]] { try git(other, args) }
+        let theirs = try fixCommit(other, file: "theirs.txt", text: "x\n")
+        try git(other, ["push", "-q", "origin", f.branch])
+        _ = error(try updatePr(repo, f.id, newer))
+        XCTAssertEqual(item(repo, f.id).acceptedCommit, f.commit)
+        XCTAssertEqual(try originHead(f.branch), theirs)
+        try fetch(repo)
+        let view = try integration(repo, f.id, refresh: true)
+        XCTAssertEqual(view["status"] as? String, "diverged", "\(view)")
+    }
+
+    func testWhatBuildsOnAFixedItemKeepsItsBase() throws {
+        try startDaemon(prPace: "0.002")
+        let repo = try makeRepo()
+        let f = try startedFix(repo)
+        let b = try acceptedOnTop(repo, of: f.commit)
+        var child = item(repo, b.id)
+        child.base = f.branch
+        save(repo, child)
+        let before = item(repo, b.id)
+        let tip = try fixCommit(f.dir, file: "greet.txt", text: "hello\n")
+        XCTAssertEqual(try updatePr(repo, f.id, tip)["ok"] as? Bool, true)
+        let after = item(repo, b.id)
+        XCTAssertEqual([after.base, after.baseCommit, after.acceptedCommit], [before.base, before.baseCommit, before.acceptedCommit])
+        XCTAssertEqual(try git(repo, ["rev-parse", b.branch]), before.acceptedCommit)
+        XCTAssertEqual(try prBase(repo, b.id).onto, f.branch)
+
+        // Rebase merged: what builds on it still has its commits from before
+        // the fix, so it says to rebase.
+        let other = root.appendingPathComponent("rebase")
+        try git(root, ["clone", "-q", origin.path, other.path])
+        for args in [["config", "user.email", "g@example.com"], ["config", "user.name", "G"]] { try git(other, args) }
+        try git(other, ["commit", "-q", "--allow-empty", "-m", "Elsewhere"])
+        try git(other, ["cherry-pick", "origin/main..origin/" + f.branch])
+        try git(other, ["push", "-q", "origin", "main"])
+        let merged = try git(other, ["rev-parse", "HEAD"])
+        try editPrs { prs in
+            prs[0]["state"] = "MERGED"
+            prs[0]["headRefOid"] = tip
+            prs[0]["frozen"] = true
+            prs[0]["mergeCommit"] = ["oid": merged]
+        }
+        try fetch(repo)
+        try waitUntil("it goes onto main") {
+            _ = try self.list(repo, refresh: true)
+            return try self.prBase(repo, b.id).onto == "main"
+        }
+        let ready = try XCTUnwrap(try card(repo, b.id)?["ready"] as? [String: Any])
+        XCTAssertTrue("\(ready)".contains("Rebase this branch onto main first"), "\(ready)")
+    }
+
     // MARK: - Checks GitHub never ran
 
     private func ghFile(_ name: String, _ text: String) throws {

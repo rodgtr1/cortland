@@ -218,7 +218,12 @@ enum QI {
                     let lines = c.out.split(separator: "\n")
                     return c.ok && !lines.isEmpty && lines.allSatisfy { $0.hasPrefix("-") }
                 }
-                if f.merged { f.onBranch = git(root, ["merge-base", "--is-ancestor", base, branch]).ok }
+                if f.merged {
+                    // A fix may have moved the base since the branch started from it.
+                    f.onBranch = [base, owner.reviewedCommit].contains {
+                        !$0.isEmpty && git(root, ["merge-base", "--is-ancestor", $0, branch]).ok
+                    }
+                }
             }
         }
         if f.merged { return f }
@@ -502,6 +507,7 @@ enum QI {
             f.onto = Queue.prOnto(u.base, defaultBranch: def, owner: owner,
                                   facts: baseFacts(root, branch: branch, base: u.base, def: def, owner: owner, refs: refs,
                                                    error: &ignored))
+            (f.fixTip, f.fixCommits) = fixCommits(root, u, items: items, refs: refs, contains: contains)
             var view = Queue.integration(u, items: items, facts: f)
             addCandidate(root, refs: refs, heads: heads, now: now, results: results, cache: cache, view: &view)
             out.append(view)
@@ -831,6 +837,7 @@ extension DaemonServer {
             it.prDismissedCommit = rd.commit
             if case .failure(let e) = Queue.saveItem(qdir, it) { error = e.message }
         }
+        queueWatchFixes(root)
         DaemonLog.write(error.isEmpty ? "queue \(root): \(unit)'s PR was merged: its card is done"
                                       : "queue \(root): \(unit)'s merged PR wasn't recorded: \(error)")
     }

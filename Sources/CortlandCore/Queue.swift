@@ -179,6 +179,12 @@ public struct QueueItem: Equatable, Sendable {
     public var timedOut = ""
     public var mergeTarget = ""
     public var prRepair = ""
+    /// When you started a fix on its branch, at the accepted commit: what's
+    /// committed there since is yours to accept with Update PR.
+    public var fixStarted = ""
+    /// The commit accepted before you first accepted a fix's commits on top
+    /// of it: nobody reviewed what's between it and `acceptedCommit`.
+    public var reviewedCommit = ""
 
     public var body = ""  // the spec, verbatim
     public var fields: [QueueField] = []  // front matter as parsed, in file order
@@ -370,6 +376,8 @@ public enum Queue {
             it.reviewRound = 0
             it.acceptedBy = ""
             it.acceptedCommit = ""
+            it.fixStarted = ""
+            it.reviewedCommit = ""
             it.leadAsked = ""
             it.leadNote = ""
             it.leadDelivered = ""
@@ -452,7 +460,7 @@ public enum Queue {
         "lead_delivered", "unsent", "unsent_pane", "unsent_note", "worker_conversation", "worker_workspace",
         "reviewer_conversation", "reviewer_workspace", "auto_resumes", "review_restarted", "commit_rounds",
         "uncommitted", "commit_note", "running_since", "ran_secs", "timed_out", "checks_wait_ms", "base_commit",
-        "paths", "tests", "merge_target", "pr_repair",
+        "paths", "tests", "merge_target", "pr_repair", "fix_started", "reviewed_commit",
     ]
     private static let stackKeys = [
         "title", "items", "dismissed", "pr_url", "pr_branch", "pr_pushed", "published_commit", "published_at", "lead",
@@ -469,7 +477,8 @@ public enum Queue {
             "created": \.created, "task": \.task, "worker_id": \.workerId, "branch": \.branch, "base": \.base,
             "base_commit": \.baseCommit, "worktree": \.worktree, "started": \.started, "reported": \.reported,
             "checks": \.checks, "reason": \.reason, "commit_note": \.commitNote, "fix_of": \.fixOf,
-            "merge_target": \.mergeTarget, "pr_repair": \.prRepair, "checked": \.checked,
+            "merge_target": \.mergeTarget, "pr_repair": \.prRepair, "fix_started": \.fixStarted,
+            "reviewed_commit": \.reviewedCommit, "checked": \.checked,
             "checks_detail": \.checksDetail, "finished": \.finished, "worktree_note": \.worktreeNote,
             "review_by": \.reviewBy, "reviewer": \.reviewer, "review_model": \.reviewModel,
             "weakened_tests": \.weakenedTests, "weakened_scanned": \.weakenedScanned,
@@ -996,7 +1005,8 @@ public enum Queue {
             || !it.verdictText.isEmpty || !it.followups.isEmpty || !it.reviewHead.isEmpty || !it.reviewTree.isEmpty
             || !it.acceptedBy.isEmpty || !it.acceptedCommit.isEmpty || !it.leadAsked.isEmpty || !it.leadNote.isEmpty
             || !it.leadDelivered.isEmpty || !it.unsent.isEmpty || !it.fixes.isEmpty || !it.fixOf.isEmpty
-            || !it.mergeTarget.isEmpty || !it.prRepair.isEmpty || !it.workerConversation.isEmpty
+            || !it.mergeTarget.isEmpty || !it.prRepair.isEmpty || !it.fixStarted.isEmpty || !it.reviewedCommit.isEmpty
+            || !it.workerConversation.isEmpty
             || !it.workerWorkspace.isEmpty || !it.reviewerConversation.isEmpty || !it.reviewerWorkspace.isEmpty
             || it.autoResumes != 0 || it.reviewRestarted || !it.runningSince.isEmpty || it.ranSecs != 0
             || !it.timedOut.isEmpty || it.checksWaitMs != 0
@@ -1328,6 +1338,8 @@ public enum Queue {
         if it.state == .blocked { put("blocked_kind", blockedKind(it)) }
         put("merge_target", it.mergeTarget)
         put("pr_repair", it.prRepair)
+        put("fix_started", it.fixStarted)
+        put("reviewed_commit", it.reviewedCommit)
         put("review_by", it.reviewBy)
         put("review", it.review)
         put("weakened_tests", it.weakenedTests)

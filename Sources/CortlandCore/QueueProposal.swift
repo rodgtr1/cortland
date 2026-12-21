@@ -217,12 +217,15 @@ extension Queue {
             + "and propose a plan with cortland-ctl queue propose (not queue add), so I can preview it in the queue panel."
     }
 
-    /// The planning agent's argv: [queue] worker's command (claude when
-    /// unset) with the brief as its first prompt.
-    public static func planAgentArgv(_ worker: String) -> [String] {
+    /// The planning agent's argv.
+    public static func planAgentArgv(_ worker: String) -> [String] { agentArgv(worker, brief: planBrief()) }
+
+    /// An agent you work with, from the queue: [queue] worker's command
+    /// (claude when unset) with the brief as its first prompt.
+    public static func agentArgv(_ worker: String, brief: String) -> [String] {
         var argv = splitCommand(worker.trimmingCharacters(in: .whitespacesAndNewlines))
         if argv.isEmpty { argv = ["claude"] }
-        argv.append(planBrief())
+        argv.append(brief)
         return argv
     }
 }

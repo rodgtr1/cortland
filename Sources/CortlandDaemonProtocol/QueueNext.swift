@@ -102,6 +102,9 @@ public enum QueueNext {
         case "outstanding":
             headline = next == "open_new_pr" ? "\(prLabel) merged without \(accepted(missing))" : "\(prLabel) is missing \(accepted(missing))"
             tone = next == "open_new_pr" ? "blocked" : "needs"
+        case "fix_commits":
+            headline = str(obj(v, "fix"), "text")
+            tone = "needs"
         case "merged":
             headline = "Merged"
             tone = "done"
@@ -218,7 +221,8 @@ public enum QueueNext {
         }
         if action == "rerun_ci" { out["problem"] = rerunProblem.isEmpty ? nil : .string("Re-run CI failed: \(rerunProblem)") }
         if ["open_pr", "push_to_pr", "preview_push"].contains(action) {
-            let commit = str(obj(v, "accepted"), "commit")
+            // A fix's commits: the tip it's shown with is what gets accepted.
+            let commit = status == "fix_commits" ? str(obj(v, "fix"), "tip") : str(obj(v, "accepted"), "commit")
             if !commit.isEmpty { out["expect_commit"] = .string(commit) }
             if !onto.isEmpty { out["expect_base"] = .string(onto) }
         }
