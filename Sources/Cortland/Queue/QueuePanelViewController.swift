@@ -58,6 +58,7 @@ final class QueuePanelViewController: NSViewController {
     private var drawerContent = NSStackView()
     private var drawerLeadingConstraint: NSLayoutConstraint?
     private var drawerWidthConstraint: NSLayoutConstraint?
+    private lazy var drawerTopBarHeight = drawerTopBar.heightAnchor.constraint(equalToConstant: 0)
 
     private(set) var pastOpen = false
     /// Stack IDs expanded in the narrow sidebar (collapsed by default).
@@ -79,7 +80,7 @@ final class QueuePanelViewController: NSViewController {
     private var themeObserver: ThemeObserver?
 
     private var isWide: Bool {
-        if view.bounds.width > 0 { return view.bounds.width >= 620 }
+        if view.bounds.width > 0 { return view.bounds.width >= SidebarText.size(620) }
         return inTab
     }
 
@@ -166,7 +167,7 @@ final class QueuePanelViewController: NSViewController {
             drawerTopBar.topAnchor.constraint(equalTo: drawerOverlay.topAnchor),
             drawerTopBar.leadingAnchor.constraint(equalTo: drawerOverlay.leadingAnchor, constant: 1),
             drawerTopBar.trailingAnchor.constraint(equalTo: drawerOverlay.trailingAnchor),
-            drawerTopBar.heightAnchor.constraint(equalToConstant: 38),
+            drawerTopBarHeight,
 
             topBarDivider.topAnchor.constraint(equalTo: drawerTopBar.bottomAnchor),
             topBarDivider.leadingAnchor.constraint(equalTo: drawerOverlay.leadingAnchor, constant: 1),
@@ -248,6 +249,7 @@ final class QueuePanelViewController: NSViewController {
     func rebuild() {
         let wide = isWide
         lastRenderedWide = wide
+        drawerTopBarHeight.constant = SidebarText.size(38)
 
         // Main panel body.
         content.removeFromSuperview()
@@ -301,8 +303,9 @@ final class QueuePanelViewController: NSViewController {
             title,
             primary: primary,
             danger: danger,
-            fontSize: QueueTextStyle.body.size(wide: wide),
+            fontSize: wide ? 13 : 12,
             controlSize: wide ? .regular : .small,
+            inSidebar: true,
             onClick: onClick
         )
     }
@@ -349,7 +352,7 @@ final class QueuePanelViewController: NSViewController {
             out.append(sectionHead("Needs you", wide: wide))
             if wide {
                 let cards = needs.map { needsCard($0, wide: true) }
-                let grid = QueueFlowView(views: cards, hSpacing: 12, vSpacing: 12, fixedItemWidth: 340)
+                let grid = QueueFlowView(views: cards, hSpacing: 12, vSpacing: 12, fixedItemWidth: SidebarText.size(340))
                 out.append(makeFullWidth(grid))
             } else {
                 for c in needs { out.append(makeFullWidth(needsCard(c, wide: false))) }
@@ -421,7 +424,7 @@ final class QueuePanelViewController: NSViewController {
     }
 
     private func wideHeaderBar() -> NSView {
-        let title = QueueUI.label("Queue", size: 20, weight: .semibold, color: AppTheme.primaryText, wraps: false)
+        let title = QueueUI.label("Queue", size: SidebarText.size(20), weight: .semibold, color: AppTheme.primaryText, wraps: false)
         var subText = model.repoName
         if !model.defaultBranch.isEmpty { subText += subText.isEmpty ? model.defaultBranch : " · \(model.defaultBranch)" }
         let sub = QueueUI.label(subText, style: .body, wide: true, color: AppTheme.secondaryText, wraps: false)
@@ -637,7 +640,7 @@ final class QueuePanelViewController: NSViewController {
         views.append(QueueUI.hstack([dot, eyebrowLabel], spacing: 6))
 
         // Title + subtitle + intro.
-        views.append(QueueUI.label(p["title"]?.stringValue ?? id, size: wide ? 18 : 15, weight: .semibold))
+        views.append(QueueUI.label(p["title"]?.stringValue ?? id, size: SidebarText.size(wide ? 18 : 15), weight: .semibold))
         views.append(QueueUI.label("Nothing is queued until you click Add. Choose who works and who reviews each phase, and how hands-off it runs.",
                                    style: .body, wide: wide, color: AppTheme.secondaryText))
         if let intro = p["intro"]?.stringValue, !intro.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1259,7 +1262,7 @@ final class QueuePanelViewController: NSViewController {
     /// The full tab's row: a title column, and stations wrapping beside it.
     private func wideRow(_ leftCol: NSView, stations stationViews: [NSView]) -> NSView {
         leftCol.translatesAutoresizingMaskIntoConstraints = false
-        let rightFlow = QueueFlowView(views: stationViews, hSpacing: 14, vSpacing: 16, fixedItemWidth: 190)
+        let rightFlow = QueueFlowView(views: stationViews, hSpacing: 14, vSpacing: 16, fixedItemWidth: SidebarText.size(190))
 
         let row = NSView()
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -1268,7 +1271,7 @@ final class QueuePanelViewController: NSViewController {
         NSLayoutConstraint.activate([
             leftCol.topAnchor.constraint(equalTo: row.topAnchor, constant: 4),
             leftCol.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-            leftCol.widthAnchor.constraint(equalToConstant: 210),
+            leftCol.widthAnchor.constraint(equalToConstant: SidebarText.size(210)),
             leftCol.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor, constant: -4),
 
             rightFlow.topAnchor.constraint(equalTo: row.topAnchor, constant: 4),
@@ -1390,7 +1393,7 @@ final class QueuePanelViewController: NSViewController {
         if let button = stationButton(s, wide: false) {
             // On its own line under the status, in line with the text.
             let buttonLine = QueueUI.hstack([button])
-            buttonLine.edgeInsets = NSEdgeInsets(top: 0, left: dotSize + line.spacing, bottom: 0, right: 0)
+            buttonLine.edgeInsets = NSEdgeInsets(top: 0, left: SidebarText.size(dotSize) + line.spacing, bottom: 0, right: 0)
             parts.append(buttonLine)
         }
         let row = QueueClickRow(views: parts)
@@ -1613,10 +1616,10 @@ final class QueuePanelViewController: NSViewController {
         NSLayoutConstraint.activate([
             statusDot.leadingAnchor.constraint(equalTo: dotWrap.leadingAnchor),
             statusDot.trailingAnchor.constraint(equalTo: dotWrap.trailingAnchor),
-            statusDot.topAnchor.constraint(equalTo: dotWrap.topAnchor, constant: wide ? 5 : 4),
+            statusDot.topAnchor.constraint(equalTo: dotWrap.topAnchor, constant: SidebarText.size(wide ? 5 : 4)),
             statusDot.bottomAnchor.constraint(equalTo: dotWrap.bottomAnchor),
         ])
-        let titleLabel = QueueUI.label(it["title"]?.stringValue ?? id, size: wide ? 17 : 15, weight: .semibold)
+        let titleLabel = QueueUI.label(it["title"]?.stringValue ?? id, size: SidebarText.size(wide ? 17 : 15), weight: .semibold)
         let titleRow = NSStackView(views: [dotWrap, titleLabel])
         titleRow.orientation = .horizontal
         titleRow.alignment = .top

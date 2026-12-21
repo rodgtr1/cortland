@@ -74,6 +74,8 @@ private final class SectionHeaderView: NSView {
     private let arrowLabel = NSTextField(labelWithString: "\u{25BE}")
     private let titleLabel = NSTextField(labelWithString: "")
     let trailingStack = NSStackView()
+    private lazy var height = heightAnchor.constraint(equalToConstant: 0)
+    private lazy var arrowWidth = arrowLabel.widthAnchor.constraint(equalToConstant: 0)
 
     var isOpen: Bool = true {
         didSet { arrowLabel.stringValue = isOpen ? "\u{25BE}" : "\u{25B8}" }
@@ -92,11 +94,9 @@ private final class SectionHeaderView: NSView {
         divider.translatesAutoresizingMaskIntoConstraints = false
         addSubview(divider)
 
-        arrowLabel.font = NSFont.systemFont(ofSize: 11)
         arrowLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(arrowLabel)
 
-        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -111,7 +111,7 @@ private final class SectionHeaderView: NSView {
         addSubview(trailingStack)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 28),
+            height,
             divider.topAnchor.constraint(equalTo: topAnchor),
             divider.leadingAnchor.constraint(equalTo: leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -119,7 +119,7 @@ private final class SectionHeaderView: NSView {
 
             arrowLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             arrowLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            arrowLabel.widthAnchor.constraint(equalToConstant: 12),
+            arrowWidth,
 
             titleLabel.leadingAnchor.constraint(equalTo: arrowLabel.trailingAnchor, constant: 4),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -143,6 +143,10 @@ private final class SectionHeaderView: NSView {
         divider.layer?.backgroundColor = AppTheme.divider.cgColor
         arrowLabel.textColor = AppTheme.mutedText
         titleLabel.textColor = AppTheme.primaryText
+        arrowLabel.font = SidebarText.font(11)
+        titleLabel.font = SidebarText.font(11, weight: .semibold)
+        height.constant = SidebarText.size(28)
+        arrowWidth.constant = SidebarText.size(12)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -321,8 +325,11 @@ final class ChangesPanelViewController: NSViewController {
     private var finishButton: NSButton!
 
     private var themeObserver: ThemeObserver?
-    private let fileRowHeight: CGFloat = 24
-    private let worktreeRowHeight: CGFloat = 42
+    private var fileRowHeight: CGFloat { SidebarText.size(24) }
+    private var worktreeRowHeight: CGFloat { SidebarText.size(42) }
+    private lazy var branchInputHeight = branchInput.heightAnchor.constraint(equalToConstant: 0)
+    private var branchButtonsHeight: NSLayoutConstraint!
+    private lazy var commitMessageHeight = commitScrollView.heightAnchor.constraint(equalToConstant: 0)
 
     // MARK: - Lifecycle
 
@@ -337,6 +344,7 @@ final class ChangesPanelViewController: NSViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         setupUI()
+        applyTextSizes()
         setupBindings()
         themeObserver = ThemeObserver { [weak self] in self?.applyThemeColors() }
     }
@@ -557,7 +565,6 @@ final class ChangesPanelViewController: NSViewController {
 
     private func setupUI() {
         emptyLabel = NSTextField(wrappingLabelWithString: "The focused pane isn't in a git repository.")
-        emptyLabel.font = NSFont.systemFont(ofSize: 12)
         emptyLabel.textColor = AppTheme.secondaryText
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(emptyLabel)
@@ -620,16 +627,14 @@ final class ChangesPanelViewController: NSViewController {
 
         branchInput = NSTextField()
         branchInput.placeholderString = "New branch, e.g. feature/login"
-        branchInput.font = NSFont.systemFont(ofSize: 12)
         branchInput.delegate = self
         branchInput.translatesAutoresizingMaskIntoConstraints = false
 
-        createButton = QueueActionButton("Create", primary: true) { [weak self] in self?.createWorktreeSubmitted() }
+        createButton = QueueActionButton("Create", primary: true, inSidebar: true) { [weak self] in self?.createWorktreeSubmitted() }
         createButton.isEnabled = false
         createButton.translatesAutoresizingMaskIntoConstraints = false
 
         andRunLabel = NSTextField(labelWithString: "and run")
-        andRunLabel.font = NSFont.systemFont(ofSize: 11)
         andRunLabel.textColor = AppTheme.secondaryText
 
         let agentRow = NSStackView()
@@ -642,7 +647,7 @@ final class ChangesPanelViewController: NSViewController {
         for agent in WorktreeAgent.allCases {
             let btn = NSButton(title: agent.rawValue, target: self, action: #selector(agentChoiceClicked(_:)))
             btn.isBordered = false
-            btn.font = NSFont.systemFont(ofSize: 11)
+            btn.font = SidebarText.font(11)
             btn.tag = WorktreeAgent.allCases.firstIndex(of: agent) ?? 0
             agentChoiceButtons[agent] = btn
             agentRow.addArrangedSubview(btn)
@@ -655,7 +660,7 @@ final class ChangesPanelViewController: NSViewController {
             branchInput.topAnchor.constraint(equalTo: createFormView.topAnchor, constant: 8),
             branchInput.leadingAnchor.constraint(equalTo: createFormView.leadingAnchor, constant: 12),
             branchInput.trailingAnchor.constraint(equalTo: createFormView.trailingAnchor, constant: -12),
-            branchInput.heightAnchor.constraint(equalToConstant: 24),
+            branchInputHeight,
 
             agentRow.topAnchor.constraint(equalTo: branchInput.bottomAnchor, constant: 6),
             agentRow.leadingAnchor.constraint(equalTo: createFormView.leadingAnchor, constant: 12),
@@ -670,7 +675,6 @@ final class ChangesPanelViewController: NSViewController {
         activitySpinner.controlSize = .small
         activitySpinner.isDisplayedWhenStopped = false
         activityLabel = NSTextField(labelWithString: "")
-        activityLabel.font = NSFont.systemFont(ofSize: 11)
         activityLabel.textColor = AppTheme.secondaryText
         activityLabel.lineBreakMode = .byTruncatingTail
         activityRow = NSStackView(views: [activitySpinner, activityLabel])
@@ -678,9 +682,7 @@ final class ChangesPanelViewController: NSViewController {
         activityRow.spacing = 6
 
         messageLabel = NSTextField(wrappingLabelWithString: "")
-        messageLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         detailLabel = NSTextField(wrappingLabelWithString: "")
-        detailLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .regular)
         detailLabel.textColor = AppTheme.secondaryText
         detailLabel.maximumNumberOfLines = 10
         detailLabel.isSelectable = false
@@ -689,7 +691,6 @@ final class ChangesPanelViewController: NSViewController {
         }
 
         removeOfferButton = NSButton(title: "", target: self, action: #selector(removeOfferClicked))
-        AppTheme.styleButton(removeOfferButton)
 
         messageStack = NSStackView(views: [activityRow, messageLabel, detailLabel, removeOfferButton])
         messageStack.orientation = .vertical
@@ -701,7 +702,6 @@ final class ChangesPanelViewController: NSViewController {
 
         // (2) WORKTREES header + list
         worktreesHeaderLabel = NSTextField(labelWithString: "WORKTREES")
-        worktreesHeaderLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
         worktreesHeaderLabel.textColor = AppTheme.secondaryText
         let wtHeaderContainer = NSView()
         wtHeaderContainer.translatesAutoresizingMaskIntoConstraints = false
@@ -763,7 +763,6 @@ final class ChangesPanelViewController: NSViewController {
         branchBar.addSubview(branchBarDivider)
 
         branchLabel = NSTextField(labelWithString: "")
-        branchLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         branchLabel.textColor = AppTheme.accent
         branchLabel.lineBreakMode = .byTruncatingMiddle
         branchLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -782,9 +781,9 @@ final class ChangesPanelViewController: NSViewController {
         buttonRow.setContentCompressionResistancePriority(.required, for: .horizontal)
         buttonRow.translatesAutoresizingMaskIntoConstraints = false
         branchBar.addSubview(buttonRow)
+        branchButtonsHeight = buttonRow.heightAnchor.constraint(equalToConstant: 0)
 
         gitErrorLabel = NSTextField(labelWithString: "")
-        gitErrorLabel.font = NSFont.systemFont(ofSize: 11)
         gitErrorLabel.textColor = AppTheme.error
         gitErrorLabel.lineBreakMode = .byTruncatingTail
         gitErrorLabel.isHidden = true
@@ -803,7 +802,7 @@ final class ChangesPanelViewController: NSViewController {
 
             buttonRow.topAnchor.constraint(equalTo: branchBar.topAnchor, constant: 6),
             buttonRow.trailingAnchor.constraint(equalTo: branchBar.trailingAnchor, constant: -10),
-            buttonRow.heightAnchor.constraint(equalToConstant: 24),
+            branchButtonsHeight,
 
             gitErrorLabel.topAnchor.constraint(equalTo: buttonRow.bottomAnchor, constant: 4),
             gitErrorLabel.leadingAnchor.constraint(equalTo: branchBar.leadingAnchor, constant: 12),
@@ -892,7 +891,6 @@ final class ChangesPanelViewController: NSViewController {
         bodyStack.addArrangedSubview(uncommittedTableView)
 
         cleanLabel = NSTextField(labelWithString: "Nothing to commit")
-        cleanLabel.font = NSFont.systemFont(ofSize: 12)
         cleanLabel.textColor = AppTheme.secondaryText
         let cleanContainer = NSView()
         cleanContainer.translatesAutoresizingMaskIntoConstraints = false
@@ -919,7 +917,6 @@ final class ChangesPanelViewController: NSViewController {
             self.rebuildChecksSection()
         }
         checksHeaderStatusLabel = NSTextField(labelWithString: "")
-        checksHeaderStatusLabel.font = NSFont.systemFont(ofSize: 11)
         checksHeaderStatusLabel.textColor = AppTheme.secondaryText
         checksHeader.trailingStack.addArrangedSubview(checksHeaderStatusLabel)
         checksSectionContainer.addArrangedSubview(checksHeader)
@@ -954,7 +951,6 @@ final class ChangesPanelViewController: NSViewController {
         }
         prHeaderOpenButton = makeSmallButton(title: "Open PR\u{2026}", action: #selector(openPRClicked))
         prHeaderStatusLabel = NSTextField(labelWithString: "")
-        prHeaderStatusLabel.font = NSFont.systemFont(ofSize: 11)
         prHeader.trailingStack.addArrangedSubview(prHeaderOpenButton)
         prHeader.trailingStack.addArrangedSubview(prHeaderStatusLabel)
         prSectionContainer.addArrangedSubview(prHeader)
@@ -969,7 +965,6 @@ final class ChangesPanelViewController: NSViewController {
 
         // Handoff note
         handoffNoteLabel = NSTextField(wrappingLabelWithString: "")
-        handoffNoteLabel.font = NSFont.systemFont(ofSize: 11)
         handoffNoteLabel.textColor = AppTheme.secondaryText
         handoffNoteLabel.isHidden = true
         let handoffContainer = NSStackView(views: [handoffNoteLabel])
@@ -1040,9 +1035,6 @@ final class ChangesPanelViewController: NSViewController {
 
     private func addFileColumns(to table: NSTableView, includeAction: Bool) {
         let statusCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Status"))
-        statusCol.width = 26
-        statusCol.minWidth = 26
-        statusCol.maxWidth = 26
         table.addTableColumn(statusCol)
 
         let fileCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("File"))
@@ -1053,9 +1045,6 @@ final class ChangesPanelViewController: NSViewController {
 
         if includeAction {
             let actCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Action"))
-            actCol.width = 30
-            actCol.minWidth = 30
-            actCol.maxWidth = 30
             table.addTableColumn(actCol)
         }
     }
@@ -1086,7 +1075,6 @@ final class ChangesPanelViewController: NSViewController {
         }
         commitMessageTextView.isEditable = true
         commitMessageTextView.isRichText = false
-        commitMessageTextView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         commitMessageTextView.backgroundColor = AppTheme.windowBackground
         commitMessageTextView.textColor = AppTheme.primaryText
         commitMessageTextView.insertionPointColor = AppTheme.cursor
@@ -1102,17 +1090,15 @@ final class ChangesPanelViewController: NSViewController {
         commitContainer.addSubview(commitScrollView)
 
         stagedCountLabel = NSTextField(labelWithString: "0 staged")
-        stagedCountLabel.font = NSFont.systemFont(ofSize: 11)
         stagedCountLabel.textColor = AppTheme.secondaryText
         stagedCountLabel.translatesAutoresizingMaskIntoConstraints = false
         commitContainer.addSubview(stagedCountLabel)
 
-        commitButton = QueueActionButton("Commit", primary: true) { [weak self] in self?.commitClicked() }
+        commitButton = QueueActionButton("Commit", primary: true, inSidebar: true) { [weak self] in self?.commitClicked() }
         commitButton.isEnabled = false
         commitButton.translatesAutoresizingMaskIntoConstraints = false
 
         finishButton = NSButton(title: "Finish \u{25BE}", target: self, action: #selector(finishClicked))
-        AppTheme.styleButton(finishButton)
         finishButton.isHidden = true
         finishButton.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1132,7 +1118,7 @@ final class ChangesPanelViewController: NSViewController {
             commitScrollView.topAnchor.constraint(equalTo: commitContainer.topAnchor, constant: 10),
             commitScrollView.leadingAnchor.constraint(equalTo: commitContainer.leadingAnchor, constant: 12),
             commitScrollView.trailingAnchor.constraint(equalTo: commitContainer.trailingAnchor, constant: -12),
-            commitScrollView.heightAnchor.constraint(equalToConstant: 64),
+            commitMessageHeight,
 
             stagedCountLabel.leadingAnchor.constraint(equalTo: commitScrollView.leadingAnchor),
             stagedCountLabel.topAnchor.constraint(equalTo: commitScrollView.bottomAnchor, constant: 6),
@@ -1145,7 +1131,7 @@ final class ChangesPanelViewController: NSViewController {
     }
 
     private func makeSmallButton(title: String, action: Selector, primary: Bool = false) -> NSButton {
-        let b = QueueActionButton(title, primary: primary, target: self, action: action)
+        let b = QueueActionButton(title, primary: primary, inSidebar: true, target: self, action: action)
         b.translatesAutoresizingMaskIntoConstraints = false
         return b
     }
@@ -1271,15 +1257,56 @@ final class ChangesPanelViewController: NSViewController {
         commitMessageTextView?.textColor = AppTheme.primaryText
         commitMessageTextView?.insertionPointColor = AppTheme.cursor
         stagedCountLabel?.textColor = AppTheme.secondaryText
+        applyTextSizes()
         worktreesTableView?.reloadData()
-        uncommittedTableView?.reloadData()
-        committedTableView?.reloadData()
+        updateWorktreesHeight()
+        updateUncommittedSection()
+        updateCommittedSection()
         rebuildChecksSection()
         rebuildPullRequestSection()
         renderWorktreeMessages()
         updateAgentChoiceStyles()
         updateCommitControls()
         updateCreateFormEnabled()
+    }
+
+    /// The sizes of what's built once; rows and rebuilt sections take theirs as they're made.
+    private func applyTextSizes() {
+        emptyLabel.font = SidebarText.font(12)
+        branchInput.font = SidebarText.font(12)
+        andRunLabel.font = SidebarText.font(11)
+        activityLabel.font = SidebarText.font(11)
+        messageLabel.font = SidebarText.font(11, weight: .semibold)
+        detailLabel.font = SidebarText.mono(10, weight: .regular)
+        worktreesHeaderLabel.font = SidebarText.font(10, weight: .semibold)
+        branchLabel.font = SidebarText.font(13, weight: .semibold)
+        gitErrorLabel.font = SidebarText.font(11)
+        cleanLabel.font = SidebarText.font(12)
+        checksHeaderStatusLabel.font = SidebarText.font(11)
+        prHeaderStatusLabel.font = SidebarText.font(11)
+        handoffNoteLabel.font = SidebarText.font(11)
+        commitMessageTextView.font = SidebarText.mono(12, weight: .regular)
+        stagedCountLabel.font = SidebarText.font(11)
+        branchInputHeight.constant = SidebarText.size(24)
+        branchButtonsHeight.constant = SidebarText.size(24)
+        commitMessageHeight.constant = SidebarText.size(64)
+        for button in [createButton, pullButton, pushButton, moreButton, stageToggleAllButton, prHeaderOpenButton, commitButton] {
+            (button as? QueueActionButton)?.restyle()
+        }
+        for button in [removeOfferButton, finishButton] {
+            guard let button else { continue }
+            AppTheme.styleButton(button, fontSize: SidebarText.size(12), controlSize: SidebarText.controlSize(.small, text: 12))
+        }
+        for table in [uncommittedTableView, committedTableView] as [NSTableView?] {
+            for column in table?.tableColumns ?? [] {
+                let base: CGFloat = column.identifier.rawValue == "Status" ? 26 : 30
+                guard column.identifier.rawValue != "File" else { continue }
+                column.minWidth = 0
+                column.maxWidth = SidebarText.size(base)
+                column.width = SidebarText.size(base)
+                column.minWidth = SidebarText.size(base)
+            }
+        }
     }
 
     // MARK: - Model -> View sync
@@ -1593,7 +1620,7 @@ final class ChangesPanelViewController: NSViewController {
             let selected = agent == selectedAgent
             let color = selected ? AppTheme.accent : AppTheme.secondaryText
             var attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11, weight: selected ? .medium : .regular),
+                .font: SidebarText.font(11, weight: selected ? .medium : .regular),
                 .foregroundColor: color
             ]
             if selected {
@@ -1677,6 +1704,7 @@ final class ChangesPanelViewController: NSViewController {
                 let pill = CheckPillView(
                     check: check,
                     interactive: false,
+                    inSidebar: true,
                     tip: check.command + "\nThe changes pane shows its output."
                 )
                 pill.alphaValue = s.stale ? 0.7 : 1
@@ -1694,7 +1722,7 @@ final class ChangesPanelViewController: NSViewController {
             }
             if !statusText.isEmpty {
                 let lbl = NSTextField(wrappingLabelWithString: statusText)
-                lbl.font = NSFont.systemFont(ofSize: 11)
+                lbl.font = SidebarText.font(11)
                 lbl.textColor = s.status == .error ? AppTheme.error : AppTheme.secondaryText
                 checksBodyStack.addArrangedSubview(lbl)
                 lbl.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -20).isActive = true
@@ -1703,7 +1731,7 @@ final class ChangesPanelViewController: NSViewController {
 
         if !s.note.isEmpty {
             let note = NSTextField(wrappingLabelWithString: s.note)
-            note.font = NSFont.systemFont(ofSize: 11)
+            note.font = SidebarText.font(11)
             note.textColor = AppTheme.secondaryText
             checksBodyStack.addArrangedSubview(note)
             note.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -20).isActive = true
@@ -1712,7 +1740,7 @@ final class ChangesPanelViewController: NSViewController {
         // What Run checks runs (before results name them)
         if s.status == .idle && !s.runs.isEmpty {
             let runsLabel = NSTextField(wrappingLabelWithString: s.runs.joined(separator: " \u{00B7} "))
-            runsLabel.font = NSFont.systemFont(ofSize: 11)
+            runsLabel.font = SidebarText.font(11)
             runsLabel.textColor = AppTheme.secondaryText
             checksBodyStack.addArrangedSubview(runsLabel)
             runsLabel.widthAnchor.constraint(equalTo: checksBodyStack.widthAnchor, constant: -20).isActive = true
@@ -1748,7 +1776,7 @@ final class ChangesPanelViewController: NSViewController {
             }
             let link = NSButton(title: sourceText, target: self, action: #selector(openChecksSourceClicked))
             link.isBordered = false
-            link.font = NSFont.systemFont(ofSize: 11)
+            link.font = SidebarText.font(11)
             link.contentTintColor = AppTheme.secondaryText
             link.toolTip = "Open \(s.definedIn)"
             rowViews.append(link)
@@ -1833,14 +1861,14 @@ final class ChangesPanelViewController: NSViewController {
 
         if !model.hint.isEmpty {
             let lbl = NSTextField(wrappingLabelWithString: model.hint)
-            lbl.font = NSFont.systemFont(ofSize: 12)
+            lbl.font = SidebarText.font(12)
             lbl.textColor = AppTheme.secondaryText
             prBodyStack.addArrangedSubview(lbl)
             lbl.widthAnchor.constraint(equalTo: prBodyStack.widthAnchor, constant: -24).isActive = true
         }
         if st == .error {
             let lbl = NSTextField(labelWithString: model.error)
-            lbl.font = NSFont.systemFont(ofSize: 11)
+            lbl.font = SidebarText.font(11)
             lbl.textColor = AppTheme.error
             lbl.lineBreakMode = .byTruncatingTail
             lbl.toolTip = model.error
@@ -1849,14 +1877,14 @@ final class ChangesPanelViewController: NSViewController {
         }
         if st == .none {
             let lbl = NSTextField(wrappingLabelWithString: "No pull request for this branch yet.")
-            lbl.font = NSFont.systemFont(ofSize: 11)
+            lbl.font = SidebarText.font(11)
             lbl.textColor = AppTheme.secondaryText
             prBodyStack.addArrangedSubview(lbl)
         }
         if st == .pullRequest, let pr = model.pr {
             let titleBtn = NSButton(title: "#\(pr.number) \(pr.title)", target: self, action: #selector(openPRInBrowserClicked))
             titleBtn.isBordered = false
-            titleBtn.font = NSFont.systemFont(ofSize: 12)
+            titleBtn.font = SidebarText.font(12)
             titleBtn.contentTintColor = AppTheme.primaryText
             titleBtn.alignment = .left
             titleBtn.lineBreakMode = .byTruncatingTail
@@ -1866,7 +1894,7 @@ final class ChangesPanelViewController: NSViewController {
 
             var statusItems: [NSView] = []
             let stateWord = NSTextField(labelWithString: pr.displayState.capitalized)
-            stateWord.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            stateWord.font = SidebarText.font(11, weight: .semibold)
             stateWord.textColor = pr.displayState == "merged" ? Theme.shared.palette.mauve
                 : pr.displayState == "closed" ? AppTheme.error
                 : pr.displayState == "draft" ? AppTheme.secondaryText : AppTheme.success
@@ -1875,18 +1903,18 @@ final class ChangesPanelViewController: NSViewController {
             if pr.isOpen {
                 if pr.checks.isEmpty {
                     let none = NSTextField(labelWithString: "No checks")
-                    none.font = NSFont.systemFont(ofSize: 11)
+                    none.font = SidebarText.font(11)
                     none.textColor = AppTheme.secondaryText
                     statusItems.append(none)
                 } else {
                     if model.passed > 0 {
-                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .passed), label: "\(model.passed)", interactive: false, tip: nil))
+                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .passed), label: "\(model.passed)", interactive: false, inSidebar: true, tip: nil))
                     }
                     if model.failed > 0 {
-                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .failed), label: "\(model.failed)", interactive: false, tip: nil))
+                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .failed), label: "\(model.failed)", interactive: false, inSidebar: true, tip: nil))
                     }
                     if model.pending > 0 {
-                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .running), label: "\(model.pending)", interactive: false, tip: nil))
+                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .running), label: "\(model.pending)", interactive: false, inSidebar: true, tip: nil))
                     }
                 }
                 if !pr.reviewDecision.isEmpty {
@@ -1898,7 +1926,7 @@ final class ChangesPanelViewController: NSViewController {
                     default: (text, color) = ("Review required", AppTheme.secondaryText)
                     }
                     let rev = NSTextField(labelWithString: text)
-                    rev.font = NSFont.systemFont(ofSize: 11)
+                    rev.font = SidebarText.font(11)
                     rev.textColor = color
                     statusItems.append(rev)
                 }
@@ -2545,19 +2573,19 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
 
         let hasActivity = (rowData.agentState != nil && rowData.agentState != .idle) || changedCount(rowData) > 0
         let dot = NSTextField(labelWithString: hasActivity ? "\u{25CF}" : "\u{25CB}")
-        dot.font = NSFont.systemFont(ofSize: 9)
+        dot.font = SidebarText.font(9)
         dot.textColor = rowData.item.conflicted > 0 ? AppTheme.error : stateColor(rowData.agentState)
         dot.translatesAutoresizingMaskIntoConstraints = false
 
         let name = NSTextField(labelWithString: rowData.displayName)
-        name.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        name.font = SidebarText.font(12, weight: .medium)
         name.textColor = AppTheme.primaryText
         name.lineBreakMode = .byTruncatingMiddle
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         name.translatesAutoresizingMaskIntoConstraints = false
 
         let stateLbl = NSTextField(labelWithString: stateText(rowData))
-        stateLbl.font = NSFont.systemFont(ofSize: 11)
+        stateLbl.font = SidebarText.font(11)
         stateLbl.textColor = (rowData.agentState == .ready || rowData.agentState == .working || rowData.agentState == .done)
             ? stateColor(rowData.agentState) : AppTheme.secondaryText
         stateLbl.setContentHuggingPriority(.required, for: .horizontal)
@@ -2565,7 +2593,7 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
         stateLbl.translatesAutoresizingMaskIntoConstraints = false
 
         let detail = NSTextField(labelWithString: detailText(rowData))
-        detail.font = NSFont.systemFont(ofSize: 10)
+        detail.font = SidebarText.font(10)
         detail.textColor = rowData.item.conflicted > 0 ? AppTheme.error : AppTheme.secondaryText
         detail.lineBreakMode = .byTruncatingTail
         detail.translatesAutoresizingMaskIntoConstraints = false
@@ -2578,7 +2606,7 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
         NSLayoutConstraint.activate([
             dot.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 12),
             dot.centerYAnchor.constraint(equalTo: name.centerYAnchor),
-            dot.widthAnchor.constraint(equalToConstant: 12),
+            dot.widthAnchor.constraint(equalToConstant: SidebarText.size(12)),
 
             name.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 4),
             name.topAnchor.constraint(equalTo: cell.topAnchor, constant: 5),
@@ -2599,7 +2627,7 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
         switch id {
         case "Status":
             let label = NSTextField(labelWithString: file.displayStatus.rawValue)
-            label.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            label.font = SidebarText.font(11, weight: .semibold)
             label.textColor = file.displayStatus.color
             label.alignment = .center
             return centeredInRow(label)
@@ -2616,7 +2644,7 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
                 action: #selector(rowStageToggleClicked(_:))
             )
             btn.isBordered = false
-            btn.font = NSFont.systemFont(ofSize: 13)
+            btn.font = SidebarText.font(13)
             btn.contentTintColor = AppTheme.secondaryText
             btn.tag = row
             btn.toolTip = file.isStaged ? "Unstage" : "Stage"
@@ -2648,18 +2676,21 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
         let para = NSMutableParagraphStyle()
         para.lineBreakMode = .byTruncatingTail
         let attr = NSMutableAttributedString(string: filename, attributes: [
-            .font: NSFont.systemFont(ofSize: 12),
+            .font: SidebarText.font(12),
             .foregroundColor: AppTheme.primaryText,
             .paragraphStyle: para
         ])
         if !directory.isEmpty {
             attr.append(NSAttributedString(string: "  \(directory)", attributes: [
-                .font: NSFont.systemFont(ofSize: 10),
+                .font: SidebarText.font(10),
                 .foregroundColor: AppTheme.secondaryText,
                 .paragraphStyle: para
             ]))
         }
-        let label = NSTextField(labelWithAttributedString: attr)
+        // One line is as tall as the label's own font, not the text's.
+        let label = NSTextField(labelWithString: "")
+        label.font = SidebarText.font(13)
+        label.attributedStringValue = attr
         label.lineBreakMode = .byTruncatingTail
         label.usesSingleLineMode = true
         label.maximumNumberOfLines = 1
@@ -2673,7 +2704,7 @@ extension ChangesPanelViewController: NSTableViewDataSource, NSTableViewDelegate
         switch id {
         case "Status":
             let label = NSTextField(labelWithString: file.status.rawValue)
-            label.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            label.font = SidebarText.font(11, weight: .semibold)
             label.textColor = file.status.color
             label.alignment = .center
             return label

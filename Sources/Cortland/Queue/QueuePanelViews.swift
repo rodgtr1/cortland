@@ -12,7 +12,9 @@ enum QueueTextStyle {
     case secondary
     case heading
 
-    func size(wide: Bool) -> CGFloat {
+    func size(wide: Bool) -> CGFloat { SidebarText.size(baseSize(wide: wide)) }
+
+    private func baseSize(wide: Bool) -> CGFloat {
         switch self {
         case .title: return wide ? 14 : 13
         case .body: return wide ? 13 : 12
@@ -40,13 +42,18 @@ final class QueueActionButton: NSButton {
     private var isDanger = false
     private var fontSize: CGFloat = 12
     private var buttonControlSize: NSControl.ControlSize = .small
+    /// In a sidebar panel: its sizes follow `[sidebar] font_size`.
+    private var inSidebar = false
+    private var textSize: CGFloat { inSidebar ? SidebarText.size(fontSize) : fontSize }
+    private var bezelSize: NSControl.ControlSize { inSidebar ? SidebarText.controlSize(buttonControlSize, text: fontSize) : buttonControlSize }
     private var isRestyling = false
 
     override var isEnabled: Bool { didSet { restyle() } }
     override var title: String { didSet { restyle() } }
 
-    /// Colors live in the attributed title, so a new title or state needs them again.
-    private func restyle() {
+    /// Colors live in the attributed title, so a new title or state needs them again,
+    /// and so does a new sidebar text size.
+    func restyle() {
         guard !isRestyling else { return }
         isRestyling = true
         defer { isRestyling = false }
@@ -56,21 +63,21 @@ final class QueueActionButton: NSButton {
                     self,
                     primary: isPrimary,
                     danger: isDanger,
-                    fontSize: fontSize,
-                    controlSize: buttonControlSize
+                    fontSize: textSize,
+                    controlSize: bezelSize
                 )
             } else {
                 bezelColor = nil
-                controlSize = buttonControlSize
-                font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+                controlSize = bezelSize
+                font = NSFont.systemFont(ofSize: textSize, weight: .regular)
                 attributedTitle = NSAttributedString(string: title, attributes: [
-                    .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
+                    .font: NSFont.systemFont(ofSize: textSize, weight: .regular),
                     .foregroundColor: AppTheme.mutedText,
                 ])
             }
         } else if isBordered {
-            controlSize = buttonControlSize
-            font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+            controlSize = bezelSize
+            font = NSFont.systemFont(ofSize: textSize, weight: .regular)
         }
     }
 
@@ -90,26 +97,28 @@ final class QueueActionButton: NSButton {
     }
 
     convenience init(_ title: String, primary: Bool = false, danger: Bool = false, fontSize: CGFloat = 12,
-                     controlSize: NSControl.ControlSize = .small, target: AnyObject?, action: Selector?) {
+                     controlSize: NSControl.ControlSize = .small, inSidebar: Bool = false, target: AnyObject?, action: Selector?) {
         self.init(title: title, target: target, action: action)
         self.isPrimary = primary
         self.isDanger = danger
         self.fontSize = fontSize
         self.buttonControlSize = controlSize
-        AppTheme.styleButton(self, primary: primary, danger: danger, fontSize: fontSize, controlSize: controlSize)
+        self.inSidebar = inSidebar
+        AppTheme.styleButton(self, primary: primary, danger: danger, fontSize: textSize, controlSize: bezelSize)
     }
 
     convenience init(_ title: String, primary: Bool = false, danger: Bool = false, fontSize: CGFloat = 12,
-                     controlSize: NSControl.ControlSize = .small, onClick: @escaping () -> Void) {
+                     controlSize: NSControl.ControlSize = .small, inSidebar: Bool = false, onClick: @escaping () -> Void) {
         self.init(title: title, target: nil, action: nil)
         self.onClick = onClick
         self.isPrimary = primary
         self.isDanger = danger
         self.fontSize = fontSize
         self.buttonControlSize = controlSize
+        self.inSidebar = inSidebar
         target = self
         action = #selector(clicked)
-        AppTheme.styleButton(self, primary: primary, danger: danger, fontSize: fontSize, controlSize: controlSize)
+        AppTheme.styleButton(self, primary: primary, danger: danger, fontSize: textSize, controlSize: bezelSize)
         setAccessibilityLabel(title)
     }
 
@@ -206,7 +215,7 @@ final class QueuePillButton: NSView {
 
     override func layout() {
         super.layout()
-        layer?.cornerRadius = min(bounds.height / 2, 13)
+        layer?.cornerRadius = min(bounds.height / 2, SidebarText.size(13))
     }
 
     override func updateTrackingAreas() {
@@ -370,7 +379,9 @@ final class QueueDotView: NSView {
     let pulses: Bool
     var onClick: (() -> Void)?
 
+    /// `size` is the dot's at 13 point text; it grows with the text beside it.
     init(dot: String, role: String, size: CGFloat = 12, pulses: Bool = false) {
+        let size = SidebarText.size(size)
         self.dot = dot
         self.role = role
         self.pulses = pulses
@@ -496,7 +507,7 @@ final class QueueMetroStationView: NSView {
         rail.addSubview(dotView)
         rail.addSubview(lineView)
         NSLayoutConstraint.activate([
-            rail.heightAnchor.constraint(equalToConstant: 14),
+            rail.heightAnchor.constraint(equalToConstant: SidebarText.size(14)),
             dotView.leadingAnchor.constraint(equalTo: rail.leadingAnchor),
             dotView.centerYAnchor.constraint(equalTo: rail.centerYAnchor),
             lineView.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 6),

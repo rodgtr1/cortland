@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New features
+
+- **Sidebar text size.** `[sidebar] font_size` (10 to 24, default 13), or Preferences → Editor → Sidebar Text Size, sizes the text in the Files, Search, Agents, Changes and Queue panels. It applies right away.
+
 ## 1.0.0 (2026-12-20)
 
 ### New features

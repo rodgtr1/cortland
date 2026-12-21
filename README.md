@@ -609,6 +609,9 @@ font_size = 13
 show_hidden_files = false
 live_reload = true           # follow files an agent rewrites; ask before dropping unsaved edits
 markdown_read_mode = false   # true opens .md rendered; ⇧⌘M toggles either way
+
+[sidebar]
+font_size = 13               # text in the sidebar panels, 10-24
 ```
 
 Drop custom theme palettes (same JSON schema as the built-ins) into

@@ -98,7 +98,7 @@ class SidebarContainerView: NSView {
     /// `[queue] enabled`: the Queue panel and its badge only while on.
     private(set) var queueEnabled = false
 
-    private let headerHeight: CGFloat = 32
+    private var headerHeightConstraint: NSLayoutConstraint!
     private var headerView: NSView!
     private var titleLabel: NSTextField!
     private var repoNameLabel: NSTextField!
@@ -146,6 +146,17 @@ class SidebarContainerView: NSView {
         addWorktreeButton?.contentTintColor = AppTheme.mutedText
         refreshChangesButton?.contentTintColor = AppTheme.mutedText
         expandQueueButton?.contentTintColor = AppTheme.mutedText
+        applyTextSizes()
+    }
+
+    private func applyTextSizes() {
+        titleLabel.font = SidebarText.font(11, weight: .semibold)
+        repoNameLabel.font = SidebarText.font(11)
+        headerHeightConstraint.constant = SidebarText.size(32)
+        for button in [addWorktreeButton, refreshChangesButton, expandQueueButton] {
+            button?.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: SidebarText.size(13), weight: .regular)
+            button?.constraints.forEach { if $0.firstItem === button { $0.constant = SidebarText.size(20) } }
+        }
     }
 
     private func setupHeader() {
@@ -155,7 +166,6 @@ class SidebarContainerView: NSView {
         addSubview(headerView)
 
         titleLabel = NSTextField(labelWithString: "FILES")
-        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         titleLabel.textColor = AppTheme.primaryText
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -164,7 +174,6 @@ class SidebarContainerView: NSView {
         headerView.addSubview(titleLabel)
 
         repoNameLabel = NSTextField(labelWithString: "")
-        repoNameLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         repoNameLabel.textColor = AppTheme.mutedText
         repoNameLabel.lineBreakMode = .byTruncatingTail
         repoNameLabel.isHidden = true
@@ -190,11 +199,13 @@ class SidebarContainerView: NSView {
         expandQueueButton.isHidden = true
         headerView.addSubview(expandQueueButton)
 
+        headerHeightConstraint = headerView.heightAnchor.constraint(equalToConstant: 0)
+        applyTextSizes()
         NSLayoutConstraint.activate([
             headerView.topAnchor.constraint(equalTo: topAnchor),
             headerView.leadingAnchor.constraint(equalTo: leadingAnchor),
             headerView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            headerView.heightAnchor.constraint(equalToConstant: headerHeight),
+            headerHeightConstraint,
 
             titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
             titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 12),

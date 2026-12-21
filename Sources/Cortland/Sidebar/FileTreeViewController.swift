@@ -670,7 +670,8 @@ extension FileTreeViewController: NSOutlineViewDelegate {
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
         guard let node = item as? FileTreeNode else { return nil }
 
-        let identifier = NSUserInterfaceItemIdentifier("FileCell")
+        // Cells made at one text size aren't reused at another.
+        let identifier = NSUserInterfaceItemIdentifier("FileCell-\(SidebarText.fontSize)")
         var view = outlineView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView
 
         if view == nil {
@@ -681,11 +682,12 @@ extension FileTreeViewController: NSOutlineViewDelegate {
             textField.isEditable = false
             textField.isBordered = false
             textField.backgroundColor = .clear
-            textField.font = NSFont.systemFont(ofSize: 13)
+            textField.font = SidebarText.font(13)
             textField.lineBreakMode = .byTruncatingTail
             textField.translatesAutoresizingMaskIntoConstraints = false
 
             let imageView = NSImageView()
+            imageView.imageScaling = .scaleProportionallyUpOrDown
             imageView.translatesAutoresizingMaskIntoConstraints = false
 
             view?.addSubview(imageView)
@@ -696,8 +698,8 @@ extension FileTreeViewController: NSOutlineViewDelegate {
             NSLayoutConstraint.activate([
                 imageView.leadingAnchor.constraint(equalTo: view!.leadingAnchor, constant: 4),
                 imageView.centerYAnchor.constraint(equalTo: view!.centerYAnchor),
-                imageView.widthAnchor.constraint(equalToConstant: 16),
-                imageView.heightAnchor.constraint(equalToConstant: 16),
+                imageView.widthAnchor.constraint(equalToConstant: SidebarText.size(16)),
+                imageView.heightAnchor.constraint(equalToConstant: SidebarText.size(16)),
 
                 textField.leadingAnchor.constraint(equalTo: imageView.trailingAnchor, constant: 4),
                 textField.trailingAnchor.constraint(equalTo: view!.trailingAnchor, constant: -4),
@@ -725,7 +727,7 @@ extension FileTreeViewController: NSOutlineViewDelegate {
     }
 
     func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
-        return 22
+        return SidebarText.size(22)
     }
 
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {

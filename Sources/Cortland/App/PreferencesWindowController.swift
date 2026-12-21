@@ -45,6 +45,8 @@ class PreferencesWindowController: NSWindowController {
     private var editorFontSizeLabel: NSTextField!
     private var diffFontSizeSlider: NSSlider!
     private var diffFontSizeLabel: NSTextField!
+    private var sidebarFontSizeSlider: NSSlider!
+    private var sidebarFontSizeLabel: NSTextField!
     private var wordWrapCheckbox: NSButton!
     private var liveReloadCheckbox: NSButton!
     private var markdownReadModeCheckbox: NSButton!
@@ -132,7 +134,7 @@ class PreferencesWindowController: NSWindowController {
             repaintBackgrounds(in: paneView)
             recolorLabels(in: paneView, color: AppTheme.primaryText)
         }
-        [opacityLabel, fontSizeLabel, editorFontSizeLabel, diffFontSizeLabel, shellIntegrationStatusLabel].forEach {
+        [opacityLabel, fontSizeLabel, editorFontSizeLabel, diffFontSizeLabel, sidebarFontSizeLabel, shellIntegrationStatusLabel].forEach {
             $0?.textColor = AppTheme.secondaryText
         }
         agentFactsLabels.values.forEach { $0.textColor = AppTheme.secondaryText }
@@ -767,6 +769,16 @@ class PreferencesWindowController: NSWindowController {
 
         diffFontSizeLabel = Self.valueLabel("13pt")
 
+        sidebarFontSizeSlider = NSSlider()
+        sidebarFontSizeSlider.minValue = SidebarConfig.minFontSize
+        sidebarFontSizeSlider.maxValue = SidebarConfig.maxFontSize
+        sidebarFontSizeSlider.numberOfTickMarks = 15
+        sidebarFontSizeSlider.allowsTickMarkValuesOnly = true
+        sidebarFontSizeSlider.target = self
+        sidebarFontSizeSlider.action = #selector(sidebarFontSizeChanged(_:))
+
+        sidebarFontSizeLabel = Self.valueLabel("13pt")
+
         wordWrapCheckbox = NSButton(checkboxWithTitle: "Wrap long lines", target: self, action: #selector(wordWrapChanged(_:)))
         wordWrapCheckbox.font = NSFont.systemFont(ofSize: 13)
 
@@ -799,6 +811,8 @@ class PreferencesWindowController: NSWindowController {
         form.sliderRow(editorFontSizeSlider, valueLabel: editorFontSizeLabel, gapAbove: 10)
         form.fieldLabel("Diff Font Size:", gapAbove: 24)
         form.sliderRow(diffFontSizeSlider, valueLabel: diffFontSizeLabel, gapAbove: 10)
+        form.fieldLabel("Sidebar Text Size:", gapAbove: 24)
+        form.sliderRow(sidebarFontSizeSlider, valueLabel: sidebarFontSizeLabel, gapAbove: 10)
         form.checkbox(wordWrapCheckbox, gapAbove: 24)
         form.checkbox(showHiddenFilesCheckbox, gapAbove: 12)
         form.checkbox(liveReloadCheckbox, gapAbove: 12)
@@ -1055,6 +1069,8 @@ class PreferencesWindowController: NSWindowController {
         // Unset follows the editor, so show the size the diff actually uses.
         diffFontSizeSlider.doubleValue = Double(config.diff.fontSize ?? editorConfig.fontSize)
         updateDiffFontSizeLabel()
+        sidebarFontSizeSlider.doubleValue = config.sidebarFontSize
+        updateSidebarFontSizeLabel()
         wordWrapCheckbox.state = editorConfig.wordWrap ? .on : .off
         showHiddenFilesCheckbox.state = editorConfig.showHiddenFiles ? .on : .off
         liveReloadCheckbox.state = editorConfig.liveReload ? .on : .off
@@ -1314,6 +1330,13 @@ class PreferencesWindowController: NSWindowController {
         let size = Int(sender.doubleValue)
         mutateConfig { $0.diff.fontSize = size }
         updateDiffFontSizeLabel()
+        mainWindowController?.applyRuntimeConfig(config)
+    }
+
+    @objc private func sidebarFontSizeChanged(_ sender: NSSlider) {
+        let size = sender.doubleValue
+        mutateConfig { $0.sidebar = SidebarConfig(fontSize: size) }
+        updateSidebarFontSizeLabel()
         mainWindowController?.applyRuntimeConfig(config)
     }
 
@@ -1736,6 +1759,10 @@ class PreferencesWindowController: NSWindowController {
 
     private func updateDiffFontSizeLabel() {
         diffFontSizeLabel.stringValue = "\(Int(diffFontSizeSlider.doubleValue))pt"
+    }
+
+    private func updateSidebarFontSizeLabel() {
+        sidebarFontSizeLabel.stringValue = String(format: "%gpt", sidebarFontSizeSlider.doubleValue)
     }
 
     private func applyOpacityChange() {

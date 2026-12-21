@@ -177,6 +177,7 @@ final class AgentDashboardViewController: NSViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         setupViews()
+        applyTextSizes()
         themeObserver = ThemeObserver { [weak self] in self?.applyThemeColors() }
 
         NotificationCenter.default.addObserver(
@@ -255,15 +256,24 @@ final class AgentDashboardViewController: NSViewController {
         approvalsHeader?.textColor = AppTheme.secondaryText
         footerDivider?.layer?.backgroundColor = AppTheme.divider.cgColor
         footerLabel?.textColor = AppTheme.primaryText
-        // Cells bake theme colors in; rebuild them where they are.
+        applyTextSizes()
+        // Cells bake theme colors and text sizes in; rebuild them where they are.
         if let tableView, !rows.isEmpty {
-            tableView.reloadData(forRowIndexes: IndexSet(integersIn: 0..<rows.count), columnIndexes: IndexSet(integer: 0))
+            let all = IndexSet(integersIn: 0..<rows.count)
+            tableView.reloadData(forRowIndexes: all, columnIndexes: IndexSet(integer: 0))
+            tableView.noteHeightOfRows(withIndexesChanged: all)
         }
         // Cards bake theme colors in at construction; rebuild them. (Loses an
         // expanded diff on theme switch, a rare, low-cost event.)
         for card in approvalCards.values { card.removeFromSuperview() }
         approvalCards.removeAll()
         reloadApprovals()
+    }
+
+    private func applyTextSizes() {
+        approvalsHeader.font = SidebarText.font(10, weight: .semibold)
+        emptyLabel.font = SidebarText.font(12)
+        footerLabel.font = SidebarText.monoDigits(11, weight: .medium)
     }
 
     deinit {
@@ -301,7 +311,6 @@ final class AgentDashboardViewController: NSViewController {
 
     private func setupViews() {
         approvalsHeader = NSTextField(labelWithString: "PENDING APPROVALS")
-        approvalsHeader.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
         approvalsHeader.textColor = AppTheme.secondaryText
 
         approvalsStack = NSStackView()
@@ -341,7 +350,6 @@ final class AgentDashboardViewController: NSViewController {
         scrollView.documentView = tableView
 
         emptyLabel = NSTextField(labelWithString: "No agent activity.\nAgents in panes appear here.")
-        emptyLabel.font = NSFont.systemFont(ofSize: 12)
         emptyLabel.textColor = AppTheme.secondaryText
         emptyLabel.alignment = .center
         emptyLabel.maximumNumberOfLines = 0
@@ -358,7 +366,6 @@ final class AgentDashboardViewController: NSViewController {
         footerDivider.translatesAutoresizingMaskIntoConstraints = false
 
         footerLabel = NSTextField(labelWithString: "")
-        footerLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         footerLabel.textColor = AppTheme.primaryText
         footerLabel.lineBreakMode = .byTruncatingTail
         footerLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -982,12 +989,12 @@ extension AgentDashboardViewController: NSTableViewDataSource {
 extension AgentDashboardViewController: NSTableViewDelegate {
     /// The fonts of a row's lines; a worker row's are a size smaller.
     private static func fonts(nested: Bool) -> (title: NSFont, line: NSFont, reply: NSFont, running: NSFont) {
-        let line = NSFont.systemFont(ofSize: nested ? 10 : 11)
+        let line = SidebarText.font(nested ? 10 : 11)
         return (
-            NSFont.systemFont(ofSize: nested ? 12 : 13, weight: .medium),
+            SidebarText.font(nested ? 12 : 13, weight: .medium),
             line,
             NSFontManager.shared.convert(line, toHaveTrait: .italicFontMask),
-            NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+            SidebarText.monoDigits(10, weight: .regular)
         )
     }
 
@@ -1026,7 +1033,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
             switch line {
             case .status, .placeAndUsage: height += spacing + lineHeight(fonts.line)
             case .reply: height += spacing + lineHeight(fonts.reply)
-            case .files, .headlessChecks, .risk, .proof: height += spacing + lineHeight(NSFont.systemFont(ofSize: 11))
+            case .files, .headlessChecks, .risk, .proof: height += spacing + lineHeight(SidebarText.font(11))
             case .contextBar: height += contextBarGap(nested: nested) + contextBarHeight(nested: nested)
             }
         }
@@ -1034,16 +1041,16 @@ extension AgentDashboardViewController: NSTableViewDelegate {
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        guard row < rows.count else { return 42 }
+        guard row < rows.count else { return SidebarText.size(42) }
         return Self.rowHeight(rows[row])
     }
 
     /// Where a group's tree line runs: down the middle of a top row's dot.
-    private static let treeX: CGFloat = {
+    private static var treeX: CGFloat {
         let dot = NSTextField(labelWithString: "●")
-        dot.font = NSFont.systemFont(ofSize: 10)
+        dot.font = SidebarText.font(10)
         return 10 + (dot.intrinsicContentSize.width / 2).rounded(.down)
-    }()
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard row < rows.count else { return nil }
@@ -1074,14 +1081,15 @@ extension AgentDashboardViewController: NSTableViewDelegate {
 
         // A hollow dot: a worker with no pane.
         let dot = NSTextField(labelWithString: Self.dotText(rowData))
-        dot.font = NSFont.systemFont(ofSize: nested ? 9 : 10)
+        dot.font = SidebarText.font(nested ? 9 : 10)
         dot.textColor = tone
         dot.translatesAutoresizingMaskIntoConstraints = false
         dot.setContentHuggingPriority(.required, for: .horizontal)
         cell.addSubview(dot)
         NSLayoutConstraint.activate([
             dot.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: nested ? 26 : 10),
-            dot.topAnchor.constraint(equalTo: cell.topAnchor, constant: nested ? 4 : 7)
+            // Level with the title, whose top is at 3 or 5.
+            dot.topAnchor.constraint(equalTo: cell.topAnchor, constant: nested ? 3 + SidebarText.size(1) : 5 + SidebarText.size(2))
         ])
         addTreeLines(to: cell, row: rowData, dot: dot)
 
@@ -1150,13 +1158,13 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 let count = rowData.files.count
                 let files = label(
                     count == 1 ? "1 file changed" : "\(count) files changed",
-                    font: NSFont.systemFont(ofSize: 11),
+                    font: SidebarText.font(11),
                     color: AppTheme.secondaryText
                 )
                 // Its checks: "1 check failed" in red, "checks running" in
                 // amber, "checks passed" in the line's own secondary colour.
                 if let checks = rowData.checks {
-                    let font = NSFont.systemFont(ofSize: 11)
+                    let font = SidebarText.font(11)
                     let text = NSMutableAttributedString(string: files.stringValue, attributes: [.font: font, .foregroundColor: AppTheme.secondaryText])
                     text.append(NSAttributedString(string: "  \u{00B7}  ", attributes: [.font: font, .foregroundColor: AppTheme.mutedText]))
                     let color = checks.state == .failed ? AppTheme.error : checks.state == .running ? AppTheme.warning : AppTheme.secondaryText
@@ -1168,7 +1176,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 view = files
             case .headlessChecks:
                 guard let checks = rowData.headlessChecks else { continue }
-                let line = label(checks.text, font: NSFont.systemFont(ofSize: 11), color: Self.checksColor(checks))
+                let line = label(checks.text, font: SidebarText.font(11), color: Self.checksColor(checks))
                 line.toolTip = checks.state == "approval"
                     ? "Answer the question about this repository's .cortland/verify.toml"
                     : checks.reason.isEmpty ? nil : checks.reason
@@ -1176,7 +1184,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 view = line
             case .risk:
                 guard let risk = rowData.risk else { continue }
-                let line = label(Self.riskText(risk), font: NSFont.systemFont(ofSize: 11),
+                let line = label(Self.riskText(risk), font: SidebarText.font(11),
                                  color: risk.counts ? AppTheme.error : AppTheme.warning)
                 line.toolTip = "Risky changes: show them, and ignore the ones you expected"
                 line.identifier = NSUserInterfaceItemIdentifier(Self.riskLineIdentifier)
@@ -1184,7 +1192,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
             case .proof:
                 guard let proof = rowData.proof else { continue }
                 let card = proof.level == .card
-                let line = label(Self.proofText(proof), font: NSFont.systemFont(ofSize: 11, weight: card ? .semibold : .regular),
+                let line = label(Self.proofText(proof), font: SidebarText.font(11, weight: card ? .semibold : .regular),
                                  color: card ? AppTheme.accent : AppTheme.secondaryText)
                 line.toolTip = card ? "Open the proof card" + (proof.why.isEmpty ? "" : ": shown because \(proof.why)")
                     : "Open the proof"
@@ -1361,12 +1369,12 @@ private final class ApprovalCardView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
 
         let fileLabel = NSTextField(labelWithString: (approval.path as NSString).lastPathComponent)
-        fileLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        fileLabel.font = SidebarText.mono(12, weight: .semibold)
         fileLabel.textColor = AppTheme.primaryText
         fileLabel.lineBreakMode = .byTruncatingMiddle
         fileLabel.toolTip = approval.path
 
-        metaLabel.font = NSFont.systemFont(ofSize: 11)
+        metaLabel.font = SidebarText.font(11)
         metaLabel.textColor = AppTheme.secondaryText
         metaLabel.lineBreakMode = .byTruncatingTail
         refreshElapsed()
@@ -1374,8 +1382,8 @@ private final class ApprovalCardView: NSView {
         diffButton.target = self
         diffButton.action = #selector(toggleDiff)
         diffButton.bezelStyle = .inline
-        diffButton.controlSize = .small
-        diffButton.font = NSFont.systemFont(ofSize: 11)
+        diffButton.controlSize = SidebarText.controlSize(.small, text: 11)
+        diffButton.font = SidebarText.font(11)
 
         // `always_ask` outranks every "remember" grant in policy, so on such a
         // card every scope but "Just this once" would be a silent no-op. Drop the
@@ -1383,7 +1391,7 @@ private final class ApprovalCardView: NSView {
         let rememberControl: NSView
         if approval.isAlwaysAsk {
             let alwaysAskLabel = NSTextField(labelWithString: "always asks")
-            alwaysAskLabel.font = NSFont.systemFont(ofSize: 11)
+            alwaysAskLabel.font = SidebarText.font(11)
             alwaysAskLabel.textColor = AppTheme.secondaryText
             alwaysAskLabel.toolTip = "This path matches an always_ask rule, so it prompts every time — a remembered grant can't cover it."
             rememberControl = alwaysAskLabel
@@ -1391,16 +1399,16 @@ private final class ApprovalCardView: NSView {
             for entry in Self.rememberScopes {
                 rememberPopup.addItem(withTitle: entry.title)
             }
-            rememberPopup.controlSize = .small
-            rememberPopup.font = NSFont.systemFont(ofSize: 11)
+            rememberPopup.controlSize = SidebarText.controlSize(.small, text: 11)
+            rememberPopup.font = SidebarText.font(11)
             rememberPopup.toolTip = "Whether to keep approving similar edits for the rest of this session"
             rememberControl = rememberPopup
         }
 
         let rejectButton = NSButton(title: "Reject", target: self, action: #selector(rejectClicked))
-        AppTheme.styleButton(rejectButton)
+        AppTheme.styleButton(rejectButton, fontSize: SidebarText.size(12), controlSize: SidebarText.controlSize(.small, text: 12))
 
-        let approveButton = QueueActionButton("Approve", primary: true, target: self, action: #selector(approveClicked))
+        let approveButton = QueueActionButton("Approve", primary: true, inSidebar: true, target: self, action: #selector(approveClicked))
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
