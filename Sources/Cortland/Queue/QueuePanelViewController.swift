@@ -1049,6 +1049,7 @@ final class QueuePanelViewController: NSViewController {
         if let n = c["lead_note"]?.stringValue, !n.isEmpty {
             views.append(QueueUI.label("Lead: \(n)", style: .body, wide: wide))
         }
+        if role == "blocked" { views += draftViews(QueueDraft(c["draft"]?.objectValue), wide: wide) }
         let actions = needsActions(c, wide: wide)
         if !actions.isEmpty {
             views.append(makeFullWidth(QueueUI.buttons(actions)))
@@ -1068,6 +1069,34 @@ final class QueuePanelViewController: NSViewController {
             sub.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         return QueueUI.card(stack, tone: role == "blocked" || role == "stale" ? AppTheme.warning : nil, padding: wide ? 14 : 10, cornerRadius: 12)
+    }
+
+    /// A question's draft on its card: the newest reply, then who's asked now
+    /// or closed without one.
+    private func draftViews(_ d: QueueDraft, wide: Bool) -> [NSView] {
+        func capital(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
+        var out: [NSView] = []
+        if !d.text.isEmpty {
+            let tone = AppTheme.accent
+            var parts: [NSView] = [
+                QueueUI.label("Drafted by \(d.author): edit it, then send", style: .heading, wide: wide, color: tone),
+                QueueUI.label(d.text, style: .body, wide: wide),
+            ]
+            if !d.why.isEmpty {
+                parts.append(QueueUI.label("Why: \(d.why)", style: .secondary, wide: wide, color: AppTheme.secondaryText))
+            }
+            out.append(makeFullWidth(QueueUI.callout(QueueUI.vstack(parts, spacing: 4), tone: tone)))
+        } else if !d.yours.isEmpty {
+            out.append(QueueUI.label("\(capital(d.author)) says it's yours to decide: \(d.yours)", style: .body, wide: wide))
+        }
+        if d.isAsking {
+            out.append(QueueUI.label("Asked \(d.asked) to draft an answer", style: .secondary, wide: wide, weight: .medium,
+                                     color: QueueDotView.color(role: "running")))
+        } else if d.isGone {
+            out.append(QueueUI.label("\(capital(d.asked))'s pane closed with no draft", style: .secondary, wide: wide,
+                                     color: AppTheme.warning))
+        }
+        return out
     }
 
     /// The card's buttons, by its role (docs/queue.md's list by state).
@@ -1136,7 +1165,13 @@ final class QueuePanelViewController: NSViewController {
             var out: [NSView] = []
             if let pane = c["pane"]?.stringValue, let uuid = UUID(uuidString: pane) {
                 out.append(queueButton("Answer\u{2026}", primary: true, wide: wide) { [weak self] in self?.answer(id, pane: pane) })
-                out.append(queueButton("Ask an agent", wide: wide) { [weak self] in self?.act("queue_ask_agent", id) })
+                let draft = QueueDraft(c["draft"]?.objectValue)
+                if !draft.isAsking {
+                    let another = draft.hasReply
+                    out.append(queueButton(another ? "Get a second opinion" : "Ask an agent", wide: wide) { [weak self] in
+                        self?.askAgent(id, another: another)
+                    })
+                }
                 out.append(queueButton("Go to pane", wide: wide) { [weak self] in self?.delegate?.queuePanel(goToPane: uuid) })
             }
             out.append(queueButton("Retry", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_retry", id) })
@@ -1845,9 +1880,17 @@ final class QueuePanelViewController: NSViewController {
         }
     }
 
+    func askAgent(_ id: String, another: Bool) {
+        model.askAgent(id, another: another) { [weak self] error in
+            if !error.isEmpty { self?.say(error, true) }
+        }
+    }
+
+    /// Asks for the answer to the item's question, starting from the newest draft of one.
     func answer(_ id: String, pane: String) {
-        guard let text = askText("Answer \(id)", "Your answer goes to its worker.", ""), !text.isEmpty else { return }
-        model.message(paneId: pane, text: text) { [weak self] ok, error in
+        let draft = model.draft(id)
+        guard let text = askText("Answer \(id)", "Your answer goes to its worker.", draft.text), !text.isEmpty else { return }
+        model.message(paneId: pane, text: text, draftOf: draft.text.isEmpty ? "" : id, draftBy: draft.by) { [weak self] ok, error in
             self?.say(ok ? "Sent to the worker." : error, !ok)
         }
     }
@@ -1972,13 +2015,21 @@ final class QueuePanelViewController: NSViewController {
         alert.informativeText = message
         alert.addButton(withTitle: "Send")
         alert.addButton(withTitle: "Cancel")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 80))
-        field.stringValue = initial
-        field.lineBreakMode = .byWordWrapping
-        field.usesSingleLineMode = false
+        let field = answerField(initial)
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }
         return field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The box to type in, taller when the text it starts with needs it.
+    static func answerField(_ initial: String) -> NSTextField {
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 80))
+        field.stringValue = initial
+        field.lineBreakMode = .byWordWrapping
+        field.usesSingleLineMode = false
+        let needs = field.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 320, height: 10_000)).height ?? 0
+        field.frame.size.height = min(max(80, ceil(needs)), 400)
+        return field
     }
 }

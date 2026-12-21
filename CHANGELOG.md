@@ -6,6 +6,10 @@
 
 - **Sidebar text size.** `[sidebar] font_size` (10 to 24, default 13), or Preferences → Editor → Sidebar Text Size, sizes the text in the Files, Search, Agents, Changes and Queue panels. It applies right away.
 
+### Fixes
+
+- **The Queue shows the draft that Ask an agent gets.** A question's card says who was asked, then shows the draft and why, and **Answer…** opens with it filled in for you to edit and send. **Get a second opinion** asks another agent.
+
 ## 1.0.0 (2026-12-20)
 
 ### New features
