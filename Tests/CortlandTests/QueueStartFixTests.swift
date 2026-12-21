@@ -102,16 +102,25 @@ final class QueueStartFixTests: XCTestCase {
             let labels = SidebarPanelFixtures.all(vc.view, NSTextField.self).filter { !$0.isHiddenOrHasHiddenAncestor }
             XCTAssertTrue(labels.contains { $0.stringValue.contains("1 new commit from your fix") }, "\(labels.map(\.stringValue))")
             let update = try XCTUnwrap(SidebarPanelFixtures.all(vc.view, NSButton.self).first { $0.title == "Update PR" })
-            let rep = try XCTUnwrap(vc.view.bitmapImageRepForCachingDisplay(in: vc.view.bounds))
-            vc.view.wantsLayer = true
-            vc.view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
-            vc.view.effectiveAppearance.performAsCurrentDrawingAppearance { vc.view.cacheDisplay(in: vc.view.bounds, to: rep) }
-            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-                .write(to: folder.appendingPathComponent("fix-commits-\(wide ? "tab" : "sidebar").png"))
+            try save(vc.view, to: folder.appendingPathComponent("fix-commits-\(wide ? "tab" : "sidebar").png"))
             update.performClick(nil)
             let sent = try XCTUnwrap(asked.first { $0["action"] as? String == "queue_stack_pr" })
             XCTAssertEqual(sent["expect_commit"] as? String, tip)
+            // Accepted: its details say what nobody reviewed.
+            vc.openDrawer("q2222")
+            vc.view.layoutSubtreeIfNeeded()
+            let details = SidebarPanelFixtures.all(vc.view, NSTextField.self).map(\.stringValue)
+            XCTAssertTrue(details.contains("commits after aaaaaaa, from a fix you accepted"), "\(details)")
+            try save(vc.view, to: folder.appendingPathComponent("fix-accepted-details-\(wide ? "tab" : "sidebar").png"))
         }
+    }
+
+    private func save(_ view: NSView, to file: URL) throws {
+        view.wantsLayer = true
+        view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: rep) }
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: file)
     }
 
     private var windows: [NSWindow] = []
@@ -125,6 +134,8 @@ final class QueueStartFixTests: XCTestCase {
         ]
         let shown = try JSONSerialization.jsonObject(with: JSONEncoder().encode(JSONValue.object(stack)))
         let row: [String: Any] = ["id": "q2222", "state": "done", "title": "Parse the header"]
+        let details: [String: Any] = ["id": "q2222", "state": "done", "title": "Parse the header", "branch": "queue/q2222", "base": "main",
+                                      "accepted_by": "you", "reviewed_commit": accepted, "pr_url": "https://github.com/o/r/pull/7"]
         let model = QueuePanelModel(send: { request, reply in
             MainActor.assumeIsolated {
                 asked(request)
@@ -133,6 +144,7 @@ final class QueueStartFixTests: XCTestCase {
                     reply(["ok": true, "result": ["root": "/r/repo", "items": [row], "stacks": [shown], "proposals": [],
                                                   "errors": []] as [String: Any]])
                 case "queue_status": reply(["ok": true, "result": ["running": true, "sandboxed": true, "gh": true]])
+                case "queue_show": reply(["ok": true, "result": ["item": details]])
                 default: reply(["ok": true, "result": [:] as [String: Any]])
                 }
             }
