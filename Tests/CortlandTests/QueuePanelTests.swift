@@ -960,6 +960,8 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertGreaterThan(QueuePanelViewController.sectionGap(wide: true), vc.content.spacing, "more than between tracks")
         let dots = all(key) { $0 is QueueDotView }
         XCTAssertEqual(dots.count, 6)
+        XCTAssertEqual(all(key) { $0 is QueueFixLinesView }.count, 1)
+        XCTAssertEqual(texts(key).last, "fix")
         for dot in dots { XCTAssertEqual(dot.frame.width, 9) }
         let names = all(key) { $0 is NSTextField }.compactMap { $0 as? NSTextField }
         for n in names { XCTAssertEqual(n.font?.pointSize, QueueTextStyle.secondary.size(wide: true)) }
@@ -1096,6 +1098,56 @@ final class QueuePanelTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(f.status.minY, f.title.maxY, id)
             XCTAssertGreaterThanOrEqual(f.button.minY, f.status.maxY, id)
             XCTAssertEqual(f.button.minX, f.title.minX, accuracy: 0.5, id)
+        }
+    }
+
+    // MARK: - Fix lines
+
+    func testFixLinesConnectEachFixToWhatItFixes() {
+        XCTAssertEqual(QueueFixLines.rows([]), [])
+        XCTAssertEqual(QueueFixLines.rows([1]), [QueueFixLines(depth: 1)])
+        XCTAssertEqual(QueueFixLines.rows([1, 2, 1]), [
+            QueueFixLines(depth: 1, more: true, child: true),
+            QueueFixLines(depth: 2, through: [1]),
+            QueueFixLines(depth: 1),
+        ])
+        XCTAssertEqual(QueueFixLines.rows([1, 2, 3, 4]).map(\.depth), [1, 2, 3, 3], "three deep at most")
+    }
+
+    func testFixesHangOnLinesInTheFullTabAndTheSidebar() throws {
+        for wide in [true, false] {
+            let d = FakeDaemon()
+            d.replies["queue_list"] = listReply(items: [
+                ["id": "q1", "state": "done", "title": "Separate lock waits from execution timeouts", "stack": "s1"],
+                ["id": "q2", "state": "draft", "title": "Coordinate heavy verification", "stack": "s1"],
+                ["id": "q3", "state": "done", "title": "First fix with a title long enough to wrap", "stack": "s1", "fix_of": "q1"],
+                ["id": "q4", "state": "running", "title": "Fix of the fix", "stack": "s1", "fix_of": "q3"],
+                ["id": "q5", "state": "draft", "title": "Second fix", "stack": "s1", "fix_of": "q1"],
+                ["id": "q6", "state": "running", "title": "Loose parent"],
+                ["id": "q7", "state": "draft", "title": "Loose fix", "fix_of": "q6"],
+            ], stacks: [["id": "s1", "title": "Reliability", "items": ["q1", "q3", "q4", "q5", "q2"]]])
+            d.replies["queue_status"] = ["ok": true, "result": ["running": true, "sandboxed": true]]
+            let m = model(d)
+            let vc = QueuePanelViewController(model: m, inTab: wide)
+            vc.view.frame = NSRect(x: 0, y: 0, width: wide ? 1000 : 300, height: 800)
+            m.follow(directory: "/r/repo", paneId: "")
+            m.refresh()
+            if !wide { button(vc.view, "\u{25B8} Reliability")?.performClick(nil) }
+            for _ in 0..<3 { vc.view.layoutSubtreeIfNeeded() }
+            func row(_ id: String) throws -> NSView {
+                try XCTUnwrap(find(vc.view) { $0.identifier?.rawValue == "queueStation-\(id)" }, "\(id) wide: \(wide)")
+            }
+            func lines(_ id: String) throws -> QueueFixLines {
+                try XCTUnwrap(find(try row(id)) { $0 is QueueFixLinesView } as? QueueFixLinesView, id).lines
+            }
+            XCTAssertEqual(try lines("q3"), QueueFixLines(depth: 1, more: true, child: true))
+            XCTAssertEqual(try lines("q4"), QueueFixLines(depth: 2, through: [1]))
+            XCTAssertEqual(try lines("q5"), QueueFixLines(depth: 1))
+            XCTAssertEqual(try lines("q7"), QueueFixLines(depth: 1))
+            // The rows touch, so a line that runs on has no break.
+            let a = try row("q3"), b = try row("q4")
+            let fa = a.convert(a.bounds, to: vc.view), fb = b.convert(b.bounds, to: vc.view)
+            XCTAssertEqual(vc.view.isFlipped ? fa.maxY : fa.minY, vc.view.isFlipped ? fb.minY : fb.maxY, accuracy: 0.5)
         }
     }
 

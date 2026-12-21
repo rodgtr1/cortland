@@ -451,6 +451,19 @@ final class QueueClickRow: NSStackView {
     override func mouseUp(with event: NSEvent) {
         if let onClick { onClick() } else { super.mouseUp(with: event) }
     }
+
+    /// Indents a fix's row to its depth and draws the lines to what it fixes.
+    func addFixLines(_ lines: QueueFixLines, dot: NSView, dotSize: CGFloat, x0: CGFloat, step: CGFloat) {
+        edgeInsets = NSEdgeInsets(top: 6, left: x0 + CGFloat(lines.depth) * step - dotSize / 2, bottom: 0, right: 0)
+        let view = QueueFixLinesView(lines, x0: x0, step: step, dot: dot)
+        addSubview(view, positioned: .below, relativeTo: nil)
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: topAnchor),
+            view.bottomAnchor.constraint(equalTo: bottomAnchor),
+            view.leadingAnchor.constraint(equalTo: leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+    }
 }
 
 /// A clickable card/box wrapper.
@@ -458,6 +471,90 @@ final class QueueClickBox: NSView {
     var onClick: (() -> Void)?
     override func mouseUp(with event: NSEvent) {
         if let onClick { onClick() } else { super.mouseUp(with: event) }
+    }
+}
+
+/// Which dashed lines a fix's row draws, so a fix always connects to what it fixes.
+struct QueueFixLines: Equatable {
+    /// 1 for a fix of the phase, 2 for a fix of that fix; 3 at most.
+    var depth: Int
+    /// Another fix at this depth follows: the line runs on past this row.
+    var more = false
+    /// Shallower depths whose lines run past this row.
+    var through: [Int] = []
+    /// The next row is a fix of this one: a line starts at this row's dot.
+    var child = false
+
+    /// The lines for a flattened list of fixes, from their depths.
+    static func rows(_ fixDepths: [Int]) -> [QueueFixLines] {
+        let depths = fixDepths.map { min(3, max(1, $0)) }
+        func goesOn(_ i: Int, _ depth: Int) -> Bool {
+            depths[(i + 1)...].first { $0 <= depth } == depth
+        }
+        return depths.indices.map { i in
+            QueueFixLines(depth: depths[i], more: goesOn(i, depths[i]), through: (1..<depths[i]).filter { goesOn(i, $0) },
+                          child: i + 1 < depths.count && depths[i + 1] > depths[i])
+        }
+    }
+}
+
+/// The dashed lines beside a fix's row, or with no `dot`, the key's sample corner.
+final class QueueFixLinesView: NSView {
+    let lines: QueueFixLines
+    private let x0: CGFloat
+    private let step: CGFloat
+    private weak var dot: NSView?
+
+    /// `x0`: the middle of the phase's dot. `step`: from one depth to the next.
+    init(_ lines: QueueFixLines, x0: CGFloat, step: CGFloat, dot: NSView?) {
+        self.lines = lines
+        self.x0 = x0
+        self.step = step
+        self.dot = dot
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+    // Clicks go to the row.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let gap: CGFloat = dot == nil ? 0 : 6  // room left around the dot
+        let dotY = dot.map { convert($0.bounds, from: $0).midY } ?? bounds.height - 1
+        func x(_ depth: Int) -> CGFloat { x0 + CGFloat(depth - 1) * step }
+        AppTheme.mutedText.setStroke()
+        func stroke(_ path: NSBezierPath) {
+            path.lineWidth = 1.5
+            path.setLineDash([3, 3], count: 2, phase: 0)
+            path.stroke()
+        }
+        func down(_ depth: Int, from y: CGFloat) {
+            let path = NSBezierPath()
+            path.move(to: NSPoint(x: x(depth), y: y))
+            path.line(to: NSPoint(x: x(depth), y: bounds.height))
+            stroke(path)
+        }
+        for depth in lines.through { down(depth, from: 0) }
+        if lines.more { down(lines.depth, from: 0) }
+        if lines.child { down(lines.depth + 1, from: dotY + gap) }
+
+        let left = x(lines.depth), right = left + step - gap
+        let radius = min(8, right - left, dotY)
+        let corner = NSBezierPath()
+        // With a line running on, only the turn off it.
+        corner.move(to: NSPoint(x: left, y: lines.more ? dotY - radius : 0))
+        corner.line(to: NSPoint(x: left, y: dotY - radius))
+        corner.appendArc(from: NSPoint(x: left, y: dotY), to: NSPoint(x: left + radius, y: dotY), radius: radius)
+        corner.line(to: NSPoint(x: right, y: dotY))
+        stroke(corner)
     }
 }
 
@@ -473,7 +570,7 @@ final class QueueMetroStationView: NSView {
         status: String,
         showConnector: Bool,
         connectorDone: Bool,
-        fixes: [(id: String, dot: String, role: String, label: String, status: String, onClick: (() -> Void)?)],
+        fixes: [(id: String, dot: String, role: String, label: String, status: String, depth: Int, onClick: (() -> Void)?)],
         actionButton: NSView? = nil,
         wide: Bool = true,
         onClick: (() -> Void)? = nil
@@ -522,7 +619,8 @@ final class QueueMetroStationView: NSView {
         var stackItems: [NSView] = [rail, titleField, statusField]
         if let actionButton { stackItems.append(actionButton) }
 
-        for fix in fixes {
+        var fixRows: [NSView] = []
+        for (fix, lines) in zip(fixes, QueueFixLines.rows(fixes.map(\.depth))) {
             let fDot = QueueDotView(dot: fix.dot, role: fix.role, size: 8)
             fDot.onClick = fix.onClick
             let fTitle = QueueUI.label(fix.label, style: .body, wide: wide, weight: .regular, color: AppTheme.primaryText, wraps: true)
@@ -530,15 +628,20 @@ final class QueueMetroStationView: NSView {
             let fStatus = QueueUI.label(fix.status, style: .secondary, wide: wide, color: QueueDotView.color(role: fix.role), wraps: true)
             fStatus.isSelectable = false
             let fText = QueueUI.vstack([fTitle, fStatus], spacing: 1)
-            let fRow = QueueClickRow(views: [fDot, fText])
+            // Level with the title's first line.
+            let dotBox = QueueUI.vstack([fDot])
+            dotBox.edgeInsets = NSEdgeInsets(top: 4.5, left: 0, bottom: 0, right: 0)
+            let fRow = QueueClickRow(views: [dotBox, fText])
             fRow.orientation = .horizontal
             fRow.alignment = .top
             fRow.spacing = 6
-            fRow.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 0, right: 0)
+            fRow.addFixLines(lines, dot: fDot, dotSize: 8, x0: 5.5, step: 18)
             fRow.onClick = fix.onClick
             fRow.identifier = NSUserInterfaceItemIdentifier("queueStation-\(fix.id)")
-            stackItems.append(fRow)
+            fixRows.append(fRow)
         }
+        // No space between the rows, so their lines meet.
+        if !fixRows.isEmpty { stackItems.append(QueueUI.vstack(fixRows, spacing: 0)) }
 
         let col = QueueUI.vstack(stackItems, spacing: 4)
         col.translatesAutoresizingMaskIntoConstraints = false
