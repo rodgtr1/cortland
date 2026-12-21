@@ -8,5 +8,5 @@
 - Keep Unix socket paths short: the limit is 103 bytes.
 - `.claude/skills/cortland-panes`, `delegate` and `cortland-queue` ship in the app, and their text is the Linux repo's `src/agents/`, byte for byte. Change both repos together. `BundledSkillsTests` compares them only when `../cortland-linux` is beside the checkout, so CI and worktrees skip it.
 - If a build rewrites `Package.resolved` and you didn't change a dependency, restore it before you commit.
-- If someone using Cortland would notice the change, add a line for it under Unreleased in `CHANGELOG.md`.
-- To cut a release, follow `docs/release.md`, and rename Unreleased in `CHANGELOG.md` to the version and date, with a new empty Unreleased above it. Tag and publish only when asked, and never move a published tag.
+- If someone using Cortland would notice the change, end the commit's message with a line that starts `Changelog: ` and says what changed for them, in one or two plain sentences. It goes before any trailers such as `Co-Authored-By:`, with a blank line between them. Don't edit `CHANGELOG.md` outside a release.
+- To cut a release, follow `docs/release.md`; `CHANGELOG.md` is written then, as it describes. Tag and publish only when asked, and never move a published tag.

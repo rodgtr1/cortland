@@ -44,19 +44,30 @@ build number will never see the release as an update.
 
 ### 2. Write the release notes
 
-Every release has notes. Write `docs/release-notes/<version>.md`, e.g.
-`docs/release-notes/0.7.0.md`, before building, and commit it with the
-version bump.
+Every release has notes. Before building, write the version's section of
+`CHANGELOG.md`, then `docs/release-notes/<version>.md`, e.g.
+`docs/release-notes/0.7.0.md`, and commit both with the version bump.
 
-List what changed since the last tag:
+Start the section from anything already under "Unreleased" and the `Changelog:`
+lines in the commits since the last tag. This prints them, wrapped lines
+included:
+
+```sh
+git log --format='%B%n' v<previous>..HEAD | awk '/^Changelog: /{p=1} !NF{p=0} p'
+```
+
+Then read the whole log for noticeable changes that have no line:
 
 ```sh
 git log --format='%h %s%n%b' v<previous>..HEAD
 ```
 
-Write for the people who install it, not for the repo: a one-line summary,
-then New and Fixes. Leave out CI, tests, and internal refactors. Copy the
-shape of the previous version's file.
+Group the entries as earlier versions do, head the section
+`## <version> (<YYYY-MM-DD>)`, and leave an empty `## Unreleased` above it.
+
+The release notes are the shorter version. Write for the people who install it,
+not for the repo: a one-line summary, then New and Fixes. Leave out CI, tests,
+and internal refactors. Copy the shape of the previous version's file.
 
 The one file feeds both places people read it:
 
