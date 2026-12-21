@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When a stack can't be fully saved to the queue, such as on a full disk, none of it is added. Before, the phases already saved stayed and could start, and adding the plan again made a second stack.
+
 ## 1.0.0 (2026-12-20)
 
 ### New features

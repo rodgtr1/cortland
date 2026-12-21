@@ -97,12 +97,19 @@ while True:
 
     // MARK: - Helpers
 
-    private func startDaemon(config: String = "[verify]\ncommands = [\"true\"]\n") throws {
+    /// `smallFiles`: cortlandd can't write a file past 64 blocks (32 or 64 KB),
+    /// so saving a longer one fails partway, as on a full disk.
+    private func startDaemon(config: String = "[verify]\ncommands = [\"true\"]\n", smallFiles: Bool = false) throws {
         try ("[approval]\nmode = \"ask\"\n" + config).write(toFile: configPath, atomically: true, encoding: .utf8)
         let p = Process()
         p.executableURL = Self.binaryDirectory.appendingPathComponent("cortlandd")
         p.arguments = ["--socket", socketPath, "--control-socket", controlSocketPath, "--config", configPath,
                        "--idle-timeout", "60000"]
+        if smallFiles {
+            // SIGXFSZ ignored, so the write fails instead of killing cortlandd.
+            p.arguments = ["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" \"$@\"", p.executableURL!.path] + p.arguments!
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        }
         p.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin"]
         p.currentDirectoryURL = root
         p.standardError = FileHandle.nullDevice
@@ -447,6 +454,111 @@ while True:
         try waitUntil("discard's event") { queueEvents() == 2 }
         XCTAssertEqual(try proposals(repo).count, 0)
         XCTAssertEqual(try items(repo).count, 0)
+    }
+
+    // MARK: - A stack that can't be fully saved
+
+    /// Its third phase is too long for a cortlandd started with smallFiles.
+    private static let longPlan = "---\ntitle: Long\nstack: true\nworker: codex\n---\nShared.\n\n## One\nFirst.\n\n"
+        + "## Two\nSecond.\n\n## Three\n" + String(repeating: "A long line of the spec.\n", count: 4000)
+
+    private var trustFile: String { root.appendingPathComponent("config/queue-trust.json").path }
+
+    /// Every file in the repository's queue folder, with its contents.
+    private func queueFiles(_ repo: URL) throws -> [String: Data] {
+        let dir = URL(fileURLWithPath: Queue.queueDir(repo.path))
+        var out: [String: Data] = [:]
+        for case let name as String in try XCTUnwrap(FileManager.default.enumerator(atPath: dir.path)) {
+            let url = dir.appendingPathComponent(name)
+            if try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true { out[name] = try Data(contentsOf: url) }
+        }
+        return out
+    }
+
+    /// The save's own error, for an item file of the queue.
+    private func assertSaveFailed(_ error: String, _ repo: URL, file: StaticString = #filePath, line: UInt = #line) {
+        let prefix = "Couldn't write \(Queue.queueDir(real(repo)))/"
+        XCTAssertTrue(error.hasPrefix(prefix) && error.hasSuffix(".md"), error, file: file, line: line)
+        XCTAssertTrue(Queue.isItemId(String(error.dropFirst(prefix.count).dropLast(3))), error, file: file, line: line)
+    }
+
+    func testAStackWhoseLaterPhaseCantBeSavedLeavesNothing() throws {
+        try startDaemon(smallFiles: true)
+        let repo = try makeRepo()
+        // Already in the queue, drafts: an item and a stack.
+        try ctlJSON(["queue", "add", "Fix the README typo."], in: repo)
+        XCTAssertEqual(try ctl(["queue", "add", "--file", "-"], in: repo, stdin: "---\ntitle: P\nstack: true\n---\n## A\nx\n## B\ny\n").code, 0)
+        let before = try queueFiles(repo)
+        XCTAssertEqual(before.count, 4, "\(before.keys)")
+
+        let r = try ctl(["queue", "add", "--ready", "--file", "-"], in: repo, stdin: Self.longPlan)
+        XCTAssertEqual(r.code, 1, r.out)
+        assertSaveFailed(r.err.trimmingCharacters(in: .whitespacesAndNewlines), repo)
+        XCTAssertEqual(try queueFiles(repo), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: trustFile), "a phase was trusted")
+
+        // The same plan with a short third phase is added, and trusted.
+        let short = try XCTUnwrap(Self.longPlan.components(separatedBy: "## Three\n").first) + "## Three\nThird.\n"
+        let ok = try ctl(["queue", "add", "--ready", "--file", "-"], in: repo, stdin: short)
+        XCTAssertEqual(ok.code, 0, ok.err)
+        let out = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(ok.out.utf8)) as? [String: Any])
+        let trusted = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: trustFile)))
+            as? [String: [String: String]])
+        XCTAssertEqual(Set(trusted.values.flatMap(\.keys)), Set(try XCTUnwrap(out["items"] as? [String])))
+    }
+
+    func testAFileThatCantBeRemovedIsLoggedAndTheErrorStaysTheSaves() throws {
+        try startDaemon(smallFiles: true)
+        let repo = try makeRepo()
+        let dir = Queue.queueDir(repo.path)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        // Items can be made in the folder, not removed from it (stacks are in one of their own).
+        let chmod = try Process.run(URL(fileURLWithPath: "/bin/chmod"), arguments: ["+a", "everyone deny delete_child", dir])
+        chmod.waitUntilExit()
+        XCTAssertEqual(chmod.terminationStatus, 0)
+        defer {
+            let undo = try? Process.run(URL(fileURLWithPath: "/bin/chmod"), arguments: ["-N", dir])
+            undo?.waitUntilExit()
+        }
+        let r = try ctl(["queue", "add", "--ready", "--file", "-"], in: repo, stdin: Self.longPlan)
+        XCTAssertEqual(r.code, 1, r.out)
+        assertSaveFailed(r.err.trimmingCharacters(in: .whitespacesAndNewlines), repo)
+        let log = try String(contentsOf: root.appendingPathComponent("Library/Logs/Cortland/cortlandd.log"), encoding: .utf8)
+        XCTAssertEqual(log.components(separatedBy: "queue: couldn't remove \(Queue.queueDir(real(repo)))/").count - 1, 2, log)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir + "/stacks"), [], "the stack still goes")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: trustFile), "a phase was trusted")
+    }
+
+    func testAProposalWhoseAddCantBeSavedStaysAndAddsOneStackLater() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let proposed = try ctl(["queue", "propose", "-"], in: repo, stdin: Self.longPlan)
+        XCTAssertEqual(proposed.code, 0, proposed.err)
+        let p = try XCTUnwrap((try JSONSerialization.jsonObject(with: Data(proposed.out.utf8)) as? [String: Any])?["proposal"] as? String)
+        let before = try queueFiles(repo)
+        XCTAssertEqual(before.count, 1, "\(before.keys)")
+
+        func restart(smallFiles: Bool) throws {
+            let running = try XCTUnwrap(processes.last)
+            running.terminate()
+            running.waitUntilExit()
+            try startDaemon(smallFiles: smallFiles)
+        }
+        try restart(smallFiles: true)
+        assertSaveFailed(try ctlError(["queue", "proposal", "add", p, "--ready"], in: repo), repo)
+        XCTAssertEqual(try queueFiles(repo), before, "only the proposal, unchanged")
+        XCTAssertEqual(try proposals(repo).compactMap { $0["id"] as? String }, [p])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: trustFile), "a phase was trusted")
+
+        // Saving works again.
+        try restart(smallFiles: false)
+        let out = try XCTUnwrap(try ctlJSON(["queue", "proposal", "add", p], in: repo) as? [String: Any])
+        let stack = try XCTUnwrap(out["stack"] as? String), ids = try XCTUnwrap(out["items"] as? [String])
+        XCTAssertEqual(ids.count, 3)
+        let dir = Queue.queueDir(repo.path)
+        let expected = [Queue.stackPath(dir, stack)] + ids.map { Queue.itemPath(dir, $0) }
+        XCTAssertEqual(Set(try queueFiles(repo).keys), Set(expected.map { String($0.dropFirst(dir.count + 1)) }))
+        XCTAssertEqual(try proposals(repo).count, 0)
     }
 
     // MARK: - The panel's model, on the real cortlandd
