@@ -371,10 +371,7 @@ final class QueuePanelViewController: NSViewController {
             } else {
                 out.append(sectionHead("Loose items", wide: false, tip: "Items in no stack."))
                 for s in loose {
-                    out.append(stationRow(s, depth: 0))
-                    for f in (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) {
-                        out.append(stationRow(f, depth: f["depth"]?.intValue ?? 1))
-                    }
+                    out.append(stationWithFixes(s))
                 }
             }
         }
@@ -1225,6 +1222,7 @@ final class QueuePanelViewController: NSViewController {
                 role: f["role"]?.stringValue ?? "",
                 label: f["label"]?.stringValue ?? fid,
                 status: f["timing"]?.stringValue ?? f["status"]?.stringValue ?? "",
+                depth: f["depth"]?.intValue ?? 1,
                 onClick: { [weak self] in self?.openDrawer(fid) } as (() -> Void)?
             )
         }
@@ -1330,10 +1328,7 @@ final class QueuePanelViewController: NSViewController {
                 dotItems.append(seg)
             }
             if expanded {
-                rows.append(stationRow(s, depth: 0))
-                for f in (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) {
-                    rows.append(stationRow(f, depth: f["depth"]?.intValue ?? 1))
-                }
+                rows.append(stationWithFixes(s))
             }
         }
         let dotRow = QueueUI.hstack(dotItems, spacing: 2)
@@ -1367,18 +1362,33 @@ final class QueuePanelViewController: NSViewController {
             ("ring", "waiting", "ready / waiting"),
             ("dashed", "draft", "draft"),
         ]
-        let chips: [NSView] = items.map { dot, role, name in
+        var chips: [NSView] = items.map { dot, role, name in
             QueueUI.hstack([
                 QueueDotView(dot: dot, role: role, size: wide ? 9 : 8),
                 QueueUI.label(name, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false),
             ], spacing: 5)
         }
+        let corner = QueueFixLinesView(QueueFixLines(depth: 1), x0: 1, step: 12, dot: nil)
+        corner.widthAnchor.constraint(equalToConstant: 13).isActive = true
+        corner.heightAnchor.constraint(equalToConstant: 12).isActive = true
+        chips.append(QueueUI.hstack([
+            corner, QueueUI.label("fix", style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false),
+        ], spacing: 5))
         return QueueFlowView(views: chips, hSpacing: 14, vSpacing: 6)
     }
 
-    private func stationRow(_ s: Object, depth: Int) -> NSView {
+    /// The sidebar's row for a phase or loose item, with its fixes on dashed lines under it.
+    private func stationWithFixes(_ s: Object) -> NSView {
+        let fixes = (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue)
+        if fixes.isEmpty { return stationRow(s) }
+        let lines = QueueFixLines.rows(fixes.map { $0["depth"]?.intValue ?? 1 })
+        // No space between the rows, so their lines meet.
+        return QueueUI.vstack([stationRow(s)] + zip(fixes, lines).map { stationRow($0, lines: $1) }, spacing: 0)
+    }
+
+    private func stationRow(_ s: Object, lines: QueueFixLines? = nil) -> NSView {
         let id = s["id"]?.stringValue ?? ""
-        let dotSize: CGFloat = depth > 0 ? 8 : 10
+        let dotSize: CGFloat = lines == nil ? 10 : 8
         let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: dotSize)
         let text = QueueUI.vstack([
             QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wraps: false),
@@ -1397,7 +1407,7 @@ final class QueuePanelViewController: NSViewController {
         row.orientation = .vertical
         row.alignment = .leading
         row.spacing = 5
-        row.edgeInsets = NSEdgeInsets(top: 0, left: CGFloat(depth) * 14, bottom: 0, right: 0)
+        if let lines { row.addFixLines(lines, dot: dot, dotSize: dotSize, x0: 5, step: 14) }
         row.onClick = { [weak self] in self?.openDrawer(id) }
         row.identifier = NSUserInterfaceItemIdentifier("queueStation-\(id)")
         return row

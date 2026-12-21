@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **"Prove it" sends a proof card in Codex too**, when you work with it directly, as it does in Claude Code.
+- **The Queue draws a dashed line from an item to its fixes**, and from a fix to its own fixes. The key in the full tab shows it.
 
 ## 1.0.0 (2026-12-20)
 
