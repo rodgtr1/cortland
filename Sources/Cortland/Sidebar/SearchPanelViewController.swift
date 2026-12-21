@@ -61,6 +61,7 @@ class SearchPanelViewController: NSViewController {
     // Data
     private var searchMatches: [SearchMatch] = []
     private var searchFileResults: [SearchFileResult] = []
+    private var searchFieldHeight: NSLayoutConstraint!
     private var currentWorkingDirectory: String = FileManager.default.currentDirectoryPath
 
     override func loadView() {
@@ -76,6 +77,7 @@ class SearchPanelViewController: NSViewController {
         setupUI()
         setupTableView()
         layoutViews()
+        applyTextSizes()
         themeObserver = ThemeObserver { [weak self] in self?.applyThemeColors() }
     }
 
@@ -85,7 +87,16 @@ class SearchPanelViewController: NSViewController {
         tableView?.backgroundColor = AppTheme.sidebarBackground
         scrollView?.backgroundColor = AppTheme.sidebarBackground
         scrollView?.contentView.backgroundColor = AppTheme.sidebarBackground
+        applyTextSizes()
         tableView?.reloadData()
+    }
+
+    private func applyTextSizes() {
+        searchField.font = SidebarText.font(13)
+        searchField.controlSize = SidebarText.controlSize(.regular, text: 13)
+        // AppKit's field doesn't get smaller with its text.
+        searchFieldHeight.constant = max(22, SidebarText.size(22))
+        statusLabel.font = SidebarText.font(11)
     }
 
     private func setupUI() {
@@ -100,7 +111,6 @@ class SearchPanelViewController: NSViewController {
         // Status label
         statusLabel = NSTextField(labelWithString: "Type to search files")
         statusLabel.textColor = AppTheme.mutedText
-        statusLabel.font = NSFont.systemFont(ofSize: 11)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         // Table view
@@ -140,12 +150,13 @@ class SearchPanelViewController: NSViewController {
     }
 
     private func layoutViews() {
+        searchFieldHeight = searchField.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             // Search field
             searchField.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
             searchField.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
             searchField.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            searchField.heightAnchor.constraint(equalToConstant: 22),
+            searchFieldHeight,
 
             // Status label
             statusLabel.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 8),
@@ -537,7 +548,7 @@ extension SearchPanelViewController: NSTableViewDelegate {
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        return 64
+        return SidebarText.size(64)
     }
 }
 
@@ -563,25 +574,25 @@ class SearchResultCellView: NSTableCellView {
         layer?.backgroundColor = NSColor.clear.cgColor
 
         fileLabel = NSTextField(labelWithString: "")
-        fileLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        fileLabel.font = SidebarText.font(12, weight: .medium)
         fileLabel.textColor = AppTheme.primaryText
         fileLabel.lineBreakMode = .byTruncatingTail
         fileLabel.translatesAutoresizingMaskIntoConstraints = false
 
         pathLabel = NSTextField(labelWithString: "")
-        pathLabel.font = NSFont.systemFont(ofSize: 10)
+        pathLabel.font = SidebarText.font(10)
         pathLabel.textColor = AppTheme.mutedText
         pathLabel.lineBreakMode = .byTruncatingMiddle
         pathLabel.translatesAutoresizingMaskIntoConstraints = false
 
         lineLabel = NSTextField(labelWithString: "")
-        lineLabel.font = NSFont.systemFont(ofSize: 10)
+        lineLabel.font = SidebarText.font(10)
         lineLabel.textColor = AppTheme.error
         lineLabel.translatesAutoresizingMaskIntoConstraints = false
         lineLabel.alignment = .right
 
         textLabel = NSTextField(labelWithString: "")
-        textLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        textLabel.font = SidebarText.mono(11, weight: .regular)
         textLabel.textColor = AppTheme.secondaryText
         textLabel.translatesAutoresizingMaskIntoConstraints = false
         textLabel.lineBreakMode = .byTruncatingTail
@@ -598,7 +609,7 @@ class SearchResultCellView: NSTableCellView {
 
             lineLabel.firstBaselineAnchor.constraint(equalTo: fileLabel.firstBaselineAnchor),
             lineLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            lineLabel.widthAnchor.constraint(equalToConstant: 40),
+            lineLabel.widthAnchor.constraint(equalToConstant: SidebarText.size(40)),
 
             pathLabel.topAnchor.constraint(equalTo: fileLabel.bottomAnchor, constant: 3),
             pathLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),

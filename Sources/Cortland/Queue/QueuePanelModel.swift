@@ -10,6 +10,43 @@ extension Notification.Name {
     static let queueChanged = Notification.Name("CortlandQueueChanged")
 }
 
+/// What Ask an agent came to for the question an item waits on: queue_show's
+/// `draft` object, as its card shows it.
+struct QueueDraft {
+    typealias Object = [String: JSONValue]
+
+    private let object: Object
+    init(_ object: Object?) { self.object = object ?? [:] }
+
+    private var state: String { object["state"]?.stringValue ?? "" }
+    var isAsking: Bool { state == "asking" }
+    /// The pane asked closed with no draft.
+    var isGone: Bool { state == "gone" }
+    /// Who was asked last.
+    var asked: String { Self.name(object["by"]?.stringValue) }
+
+    /// Every reply in, oldest first.
+    var replies: [JSONValue] {
+        var out = object["earlier"]?.arrayValue ?? []
+        if state == "in" { out.append(.object(object.filter { ["by", "text", "why", "yours", "at"].contains($0.key) })) }
+        return out
+    }
+    private var newest: Object { replies.last?.objectValue ?? [:] }
+    var hasReply: Bool { !replies.isEmpty }
+    /// Whose the newest reply is: `by` as cortlandd has it, `author` as the card says it.
+    var by: String { newest["by"]?.stringValue ?? "" }
+    var author: String { Self.name(by) }
+    /// The newest reply's answer and why, or why it's the person's to decide.
+    var text: String { newest["text"]?.stringValue ?? "" }
+    var why: String { newest["why"]?.stringValue ?? "" }
+    var yours: String { newest["yours"]?.stringValue ?? "" }
+
+    static func name(_ by: String?) -> String {
+        guard let by, !by.isEmpty else { return "an agent" }
+        return by == "lead" ? "the lead" : by
+    }
+}
+
 /// The queue panel's data (docs/queue.md in the Linux repository, "Queue
 /// panel"; src/queuemodel.{h,cpp} there): one repository's items, shaped for
 /// the tracks view by QueuePanel.view, its runner's status and the plans
@@ -93,20 +130,28 @@ final class QueuePanelModel {
     /// (matching Linux's QueueModel::m_clock) — zero daemon polling, and runs
     /// only while `active` and at least one item is running/checking/reviewing.
     nonisolated(unsafe) private var clockTimer: Timer?
-    nonisolated(unsafe) private var observer: NSObjectProtocol?
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+    /// Items whose Ask an agent cortlandd hasn't answered yet.
+    private var askingAgent: Set<String> = []
 
     init(send: @escaping Send = QueuePanelModel.liveSend, observeEvents: Bool = true) {
         self.send = send
         guard observeEvents else { return }
-        observer = NotificationCenter.default.addObserver(forName: .queueChanged, object: nil, queue: .main) { [weak self] n in
+        observers.append(NotificationCenter.default.addObserver(forName: .queueChanged, object: nil, queue: .main) { [weak self] n in
             let changed = n.object as? String ?? ""
             MainActor.assumeIsolated { self?.queueEvent(root: changed) }
+        })
+        // No queue event says that the pane asked for a draft closed without one.
+        for name in [Notification.Name.workerDeskChanged, .paneDidClose, .terminalProcessDidExit] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.paneEvent() }
+            })
         }
     }
 
     deinit {
         clockTimer?.invalidate()
-        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observers.forEach(NotificationCenter.default.removeObserver)
     }
 
     var repoName: String { (root as NSString).lastPathComponent }
@@ -132,6 +177,11 @@ final class QueuePanelModel {
         if changed.isEmpty || root.isEmpty || changed == root { scheduleRefresh() }
     }
 
+    /// A pane or a task changed: a draft being waited for may never come.
+    private func paneEvent() {
+        if itemsById.keys.contains(where: { draft($0).isAsking }) { scheduleRefresh() }
+    }
+
     func scheduleRefresh() {
         dirty = true
         guard active || counting, !pendingRefresh else { return }
@@ -154,7 +204,8 @@ final class QueuePanelModel {
         return r
     }
 
-    /// queue_list and queue_status together; the view is reshaped once both are back.
+    /// queue_list and queue_status together, then the drafts of the questions
+    /// listed; the view is reshaped once all are back.
     func refresh() {
         dirty = false
         guard askDirectory.hasPrefix("/") else {
@@ -169,14 +220,40 @@ final class QueuePanelModel {
         func landed() {
             waiting -= 1
             guard waiting == 0, mine == generation else { return }
-            apply(list: list, status: stat)
+            loadDrafts(list) { [weak self] drafts in
+                guard let self, mine == self.generation else { return }
+                self.apply(list: list, status: stat, drafts: drafts)
+            }
         }
         send(base("queue_list")) { list = $0; landed() }
         send(base("queue_status")) { stat = $0; landed() }
     }
 
+    /// The draft of each question that's the person's, by item id: only
+    /// queue_show has it. One read for another question than the list's is left out.
+    private func loadDrafts(_ list: [String: Any]?, done: @escaping @MainActor ([String: Object]) -> Void) {
+        let items = (Self.json(list ?? [:])["result"]?.objectValue?["items"]?.arrayValue ?? []).compactMap(\.objectValue)
+        let questions = items.filter {
+            $0["blocked_kind"]?.stringValue == "question" && ($0["lead_asked"]?.stringValue ?? "").isEmpty
+        }
+        guard !questions.isEmpty else { return done([:]) }
+        var drafts: [String: Object] = [:]
+        var waiting = questions.count
+        for q in questions {
+            let id = q["id"]?.stringValue ?? ""
+            var r = base("queue_show")
+            r["id"] = id
+            send(r) { answer in
+                let item = Self.json(answer ?? [:])["result"]?.objectValue?["item"]?.objectValue ?? [:]
+                if let d = item["draft"]?.objectValue, item["reason"] == q["reason"] { drafts[id] = d }
+                waiting -= 1
+                if waiting == 0 { done(drafts) }
+            }
+        }
+    }
+
     /// What a refresh brought: Internal for tests.
-    func apply(list: [String: Any]?, status stat: [String: Any]?) {
+    func apply(list: [String: Any]?, status stat: [String: Any]?, drafts: [String: Object] = [:]) {
         loaded = true
         let reply = Self.json(list ?? [:])
         guard reply["ok"]?.boolValue == true else {
@@ -207,7 +284,13 @@ final class QueuePanelModel {
         proposals = (res["proposals"]?.arrayValue ?? []).compactMap(\.objectValue)
         let statusReply = Self.json(stat ?? [:])
         status = statusReply["ok"]?.boolValue == true ? statusReply["result"]?.objectValue ?? [:] : [:]
-        lastItems = res["items"]?.arrayValue ?? []
+        lastItems = (res["items"]?.arrayValue ?? []).map { v in
+            guard var o = v.objectValue, let id = o["id"]?.stringValue else { return v }
+            // While cortlandd hasn't answered the ask, what it said before doesn't count.
+            let was = askingAgent.contains(id) && itemsById[id]?["reason"] == o["reason"] ? itemsById[id]?["draft"] : nil
+            if let d = was ?? drafts[id].map(JSONValue.object) { o["draft"] = d }
+            return .object(o)
+        }
         lastStacks = res["stacks"]?.arrayValue ?? []
         itemsById = [:]
         for v in lastItems {
@@ -280,9 +363,49 @@ final class QueuePanelModel {
         }
     }
 
-    /// A message to a worker's pane: a blocked item's answer.
-    func message(paneId: String, text: String, done: (@MainActor (Bool, String) -> Void)? = nil) {
-        send(["action": "pane_message", "pane_id": paneId, "text": text]) { answer in
+    /// What Ask an agent came to for the item's question.
+    func draft(_ id: String) -> QueueDraft { QueueDraft(itemsById[id]?["draft"]?.objectValue) }
+
+    /// Ask an agent, or (`another`) Get a second opinion: the card says it's
+    /// asked from the click on. `done` gets the error, "" for none.
+    func askAgent(_ id: String, another: Bool, done: @escaping @MainActor (String) -> Void) {
+        guard askingAgent.insert(id).inserted else { return }
+        setAsking(id, by: "")
+        var r: [String: Any] = ["action": "queue_ask_agent", "id": id]
+        if another { r["another"] = true }
+        request(r) { [weak self] ok, res, error in
+            guard let self else { return }
+            self.askingAgent.remove(id)
+            // A refresh under way may have been read before the ask: a new one replaces it.
+            self.generation += 1
+            if ok { self.setAsking(id, by: res["asked"]?.stringValue ?? "") }
+            self.scheduleRefresh()
+            done(error)
+        }
+    }
+
+    private func setAsking(_ id: String, by: String) {
+        guard var item = itemsById[id] else { return }
+        var d: Object = ["state": .string("asking"), "by": .string(by)]
+        let replies = draft(id).replies
+        if !replies.isEmpty { d["earlier"] = .array(replies) }
+        item["draft"] = .object(d)
+        itemsById[id] = item
+        lastItems = lastItems.map { $0.objectValue?["id"]?.stringValue == id ? .object(item) : $0 }
+        reshape()
+        onChange?()
+    }
+
+    /// A message to a worker's pane: a blocked item's answer. `draftOf` and
+    /// `draftBy`: the item whose draft was in the box, and whose draft it was.
+    func message(paneId: String, text: String, draftOf: String = "", draftBy: String = "",
+                 done: (@MainActor (Bool, String) -> Void)? = nil) {
+        var r: [String: Any] = ["action": "pane_message", "pane_id": paneId, "text": text]
+        if !draftOf.isEmpty {
+            r["queue_draft"] = draftOf
+            r["queue_draft_by"] = draftBy
+        }
+        send(r) { answer in
             let o = Self.json(answer ?? [:])
             done?(o["ok"]?.boolValue == true, o["error"]?.stringValue ?? "")
         }

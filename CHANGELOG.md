@@ -2,9 +2,16 @@
 
 ## Unreleased
 
+### New features
+
+- **Sidebar text size.** `[sidebar] font_size` (10 to 24, default 13), or Preferences → Editor → Sidebar Text Size, sizes the text in the Files, Search, Agents, Changes and Queue panels. It applies right away.
 - **"Prove it" sends a proof card in Codex too**, when you work with it directly, as it does in Claude Code.
-- When a stack can't be fully saved to the queue, such as on a full disk, none of it is added. Before, the phases already saved stayed and could start, and adding the plan again made a second stack.
 - **The Queue draws a dashed line from an item to its fixes**, and from a fix to its own fixes. The key in the full tab shows it.
+
+### Fixes
+
+- **The Queue shows the draft that Ask an agent gets.** A question's card says who was asked, then shows the draft and why, and **Answer…** opens with it filled in for you to edit and send. **Get a second opinion** asks another agent.
+- When a stack can't be fully saved to the queue, such as on a full disk, none of it is added. Before, the phases already saved stayed and could start, and adding the plan again made a second stack.
 
 ## 1.0.0 (2026-12-20)
 

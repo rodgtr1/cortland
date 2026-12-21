@@ -212,6 +212,7 @@ class MainWindowController: NSWindowController {
 
         let config = Config.load()
         Theme.shared.loadFromConfig(config)
+        SidebarText.loadFromConfig(config)
         Log.debug("✅ Config loaded", category: "app")
 
         let window = MainWindow(
@@ -714,6 +715,7 @@ class MainWindowController: NSWindowController {
 
     func applyRuntimeConfig(_ newConfig: Config) {
         config = newConfig
+        SidebarText.loadFromConfig(newConfig)
         applyQueueEnabled()
         window?.alphaValue = 1.0
         configureWindowBackgroundEffect()

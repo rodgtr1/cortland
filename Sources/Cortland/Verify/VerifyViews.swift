@@ -146,17 +146,18 @@ final class CheckPillView: NSView {
     var onClick: (() -> Void)?
     private let glyphLabel = NSTextField(labelWithString: "")
     private let textLabel = NSTextField(labelWithString: "")
-    private let fontSize: CGFloat
     private var tone: VerifySummary.Tone = .neutral
     private var isOpen = false
     private var isHovered = false
     private var tracking: NSTrackingArea?
 
     /// `label` replaces the check's own name and time (the collapsed "All 2
-    /// checks passed" pill); `chevron` follows the text.
+    /// checks passed" pill); `chevron` follows the text. In a sidebar panel
+    /// its sizes follow `[sidebar] font_size`.
     init(check: Verify.CheckResult, label: String? = nil, chevron: String = "", open: Bool = false,
-         interactive: Bool, fontSize: CGFloat = 11, tip: String?) {
-        self.fontSize = fontSize
+         interactive: Bool, inSidebar: Bool = false, tip: String?) {
+        let fontSize: CGFloat = 11
+        func size(_ base: CGFloat) -> CGFloat { inSidebar ? SidebarText.size(base) : base }
         super.init(frame: .zero)
         wantsLayer = true
         tone = VerifySummary.tone(check.state)
@@ -165,11 +166,11 @@ final class CheckPillView: NSView {
         if !interactive { onClick = nil }
 
         glyphLabel.stringValue = VerifySummary.glyph(check.state)
-        glyphLabel.font = NSFont.systemFont(ofSize: check.state == .running ? fontSize - 2 : fontSize, weight: .bold)
+        glyphLabel.font = NSFont.systemFont(ofSize: size(check.state == .running ? fontSize - 2 : fontSize), weight: .bold)
         glyphLabel.wantsLayer = true
         let text = NSMutableAttributedString(
             string: label ?? check.name,
-            attributes: [.font: NSFont.systemFont(ofSize: fontSize, weight: .medium)]
+            attributes: [.font: NSFont.systemFont(ofSize: size(fontSize), weight: .medium)]
         )
         let tinted = tone != .neutral
         let ink = tinted ? tone.ink : AppTheme.secondaryText
@@ -177,13 +178,13 @@ final class CheckPillView: NSView {
         let time = label == nil ? VerifySummary.duration(check) : ""
         if !time.isEmpty {
             text.append(NSAttributedString(string: " " + time, attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: fontSize - 1, weight: .regular),
+                .font: NSFont.monospacedDigitSystemFont(ofSize: size(fontSize - 1), weight: .regular),
                 .foregroundColor: tinted ? ink.withAlphaComponent(0.8) : AppTheme.mutedText,
             ]))
         }
         if !chevron.isEmpty {
             text.append(NSAttributedString(string: " " + chevron, attributes: [
-                .font: NSFont.systemFont(ofSize: (fontSize * 0.75).rounded()),
+                .font: NSFont.systemFont(ofSize: size((fontSize * 0.75).rounded())),
                 .foregroundColor: tinted ? ink : AppTheme.mutedText,
             ]))
         }
@@ -192,14 +193,14 @@ final class CheckPillView: NSView {
 
         let row = NSStackView(views: [glyphLabel, textLabel])
         row.orientation = .horizontal
-        row.spacing = (fontSize * 0.4).rounded()
+        row.spacing = size((fontSize * 0.4).rounded())
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
-        let height = (fontSize * 1.9).rounded()
+        let height = size((fontSize * 1.9).rounded())
         NSLayoutConstraint.activate([
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: (fontSize * 0.8).rounded()),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(fontSize * 0.8).rounded()),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: size((fontSize * 0.8).rounded())),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -size((fontSize * 0.8).rounded())),
             heightAnchor.constraint(equalToConstant: height),
         ])
         layer?.cornerRadius = height / 2

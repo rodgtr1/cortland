@@ -11,6 +11,8 @@ public struct Config: Codable {
     public var shell: ShellConfig
     public var diff: DiffConfig
     public var editor: EditorConfig?  // Make optional for backwards compatibility
+    /// `[sidebar]`: the sidebar panels' text. Optional for backwards compatibility.
+    public var sidebar: SidebarConfig?
     public var approval: ApprovalConfig?  // Make optional for backwards compatibility
     public var telemetry: TelemetryConfig?  // Make optional for backwards compatibility
     public var notifications: NotificationsConfig?  // Make optional for backwards compatibility
@@ -41,7 +43,7 @@ public struct Config: Codable {
     // Only the real config sections are (de)coded; `loadDidFail` is transient
     // and its default keeps synthesized Codable happy without persisting it.
     enum CodingKeys: String, CodingKey {
-        case theme, font, cursor, window, behavior, shell, diff, editor, approval, telemetry, notifications, arcade, handoff, changes
+        case theme, font, cursor, window, behavior, shell, diff, editor, sidebar, approval, telemetry, notifications, arcade, handoff, changes
         case sessionTitles = "session_titles"
         case skills
         case sessions
@@ -60,6 +62,7 @@ public struct Config: Codable {
         self.shell = ShellConfig()
         self.diff = DiffConfig()
         self.editor = EditorConfig()
+        self.sidebar = SidebarConfig()
         self.approval = ApprovalConfig()
         self.telemetry = TelemetryConfig()
         self.notifications = NotificationsConfig()
@@ -71,6 +74,11 @@ public struct Config: Codable {
         self.sessions = SessionsConfig()
         self.alarm = AlarmConfig()
         self.queue = QueueConfig()
+    }
+
+    /// `[sidebar] font_size`, within its limits; 13 when the file doesn't say.
+    var sidebarFontSize: Double {
+        min(max(sidebar?.fontSize ?? SidebarConfig.defaultFontSize, SidebarConfig.minFontSize), SidebarConfig.maxFontSize)
     }
 
     /// `[queue] enabled`; on when the file doesn't say.
@@ -222,6 +230,11 @@ font_size = 13
 font_family = ""
 # show_hidden_files: true | false — show hidden/gitignored files (dimmed).
 show_hidden_files = false
+
+[sidebar]
+# font_size: points for the text in the sidebar panels (Files, Search, Git,
+#   Agents, Worktrees); their smaller text and rows follow in proportion.
+font_size = 13
 
 [approval]
 # mode: permission intent for Claude/Codex sessions launched in Cortland panes.
@@ -782,6 +795,38 @@ public struct EditorConfig: Codable {
         self.fontFamily = try container.decodeIfPresent(String.self, forKey: .fontFamily) ?? ""
         self.liveReload = try container.decodeIfPresent(Bool.self, forKey: .liveReload) ?? true
         self.markdownReadMode = try container.decodeIfPresent(Bool.self, forKey: .markdownReadMode) ?? false
+    }
+}
+
+// MARK: - Sidebar Configuration
+/// `[sidebar]`: the same keys as the Linux build. `Config.sidebarFontSize` is
+/// the size to use; this is the number as written.
+nonisolated public struct SidebarConfig: Codable, Equatable, Sendable {
+    public static let defaultFontSize = 13.0
+    public static let minFontSize = 10.0
+    public static let maxFontSize = 24.0
+
+    /// Points for the panels' main text; a whole number or not.
+    public var fontSize: Double
+
+    enum CodingKeys: String, CodingKey {
+        case fontSize = "font_size"
+    }
+
+    public init(fontSize: Double = SidebarConfig.defaultFontSize) {
+        self.fontSize = fontSize
+    }
+
+    /// A size that isn't a number is left at the default rather than failing
+    /// the whole config, as on Linux.
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let n = try? c.decodeIfPresent(Double.self, forKey: .fontSize) {
+            fontSize = n
+        } else if let n = try? c.decodeIfPresent(Int.self, forKey: .fontSize) {
+            fontSize = Double(n)
+        }
     }
 }
 
