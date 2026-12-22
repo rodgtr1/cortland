@@ -950,6 +950,7 @@ extension DaemonServer {
             return "\(id) changed while it was being pushed"
         }
         Queue.acceptFix(&it, tip: to)
+        it.fixStarted = ""  // a later commit is no longer the fix's
         if case .failure(let e) = Queue.saveItem(qdir, it) { return e.message }
         let text = Queue.recordFixAccepted(qdir, id, commits: commits, from: from, to: to)
         logToTask(it.task, from: "you", to: "", kind: "accepted", text: text)
