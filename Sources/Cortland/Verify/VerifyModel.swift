@@ -903,10 +903,14 @@ final class VerifyModel {
                 if let pane = r.pane { autoRounds[pane] = nil }
                 r.note = ""
             }
-        } else if r.trigger == .turn, let pane = r.pane, r.settings.autoSend,
-                  r.checks.contains(where: { Verify.repairable($0) }) {
+        } else if r.trigger == .turn, let pane = r.pane, r.settings.autoSend {
             let rounds = autoRounds[pane] ?? 0
-            if Verify.shouldAutoSend(r.settings, roundsSoFar: rounds) {
+            if changedUnder {
+                // They're about neither version: nothing to fix, and no round used up.
+                r.note = "The files changed while the checks ran, so their results are stale; nothing was sent to the agent. Run them again."
+            } else if !r.checks.contains(where: { Verify.repairable($0) }) {
+                // Nothing in the code to fix.
+            } else if Verify.shouldAutoSend(r.settings, roundsSoFar: rounds) {
                 autoRounds[pane] = rounds + 1
                 deliver(r, automatic: true)
             } else {

@@ -423,6 +423,29 @@ final class VerifyChecksTests: XCTestCase {
         XCTAssertTrue(rig.model.state(for: repo.path).note.contains("automatic round"))
     }
 
+    func testFailuresOnFilesThatChangedMidRunAreNotAutoSent() throws {
+        let repo = try makeRepo("auto-stale")
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust.json").path, repo: repo)
+        // Writes into the checkout the first time only, and always fails.
+        rig.global = VerifyConfig(commands: [.command("test -f made.txt || echo x > made.txt; false")],
+                                  autoSend: true, maxAutoRounds: 1)
+        rig.model.turnFinished(pane: rig.pane, root: repo.path)
+        settle(rig.model, repo.path)
+        let s = rig.model.state(for: repo.path)
+        XCTAssertTrue(s.evidence.inputsChanged)
+        XCTAssertTrue(rig.sent.isEmpty)
+        XCTAssertEqual(rig.model.autoRounds(pane: rig.pane), 0)
+        XCTAssertEqual(s.note, "The files changed while the checks ran, so their results are stale; nothing was sent to the agent. Run them again.")
+        XCTAssertEqual(rig.model.paneChecks[rig.pane], VerifyModel.PaneChecks(state: .failed, failed: 1))
+
+        // The files stay put now, so the same failure is sent.
+        rig.model.turnFinished(pane: rig.pane, root: repo.path)
+        settle(rig.model, repo.path)
+        XCTAssertFalse(rig.model.state(for: repo.path).evidence.inputsChanged)
+        XCTAssertEqual(rig.sent.count, 1)
+        XCTAssertEqual(rig.model.autoRounds(pane: rig.pane), 1)
+    }
+
     func testTimeoutKillsTheWholeGroup() throws {
         let repo = try makeRepo("group")
         let marker = temp.appendingPathComponent("marker").path
