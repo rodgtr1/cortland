@@ -153,6 +153,22 @@ final class AgentHookReconcileTests: XCTestCase {
         XCTAssertTrue(try hookCommands(event: "SessionStart").contains { $0.hasSuffix("cortland-telemetry") })
     }
 
+    func testACurrentInstallWithoutStopFailureGetsIt() throws {
+        try writeOldClaudeIntegration()
+        XCTAssertEqual(reconcile([.claude])[.claude], .reconciled)
+        XCTAssertEqual(reconcile([.claude])[.claude], .upToDate)
+
+        // An install from before StopFailure joined the contract, current otherwise.
+        var settings = try settingsJSON()
+        var hooks = try XCTUnwrap(settings["hooks"] as? [String: Any])
+        hooks.removeValue(forKey: "StopFailure")
+        settings["hooks"] = hooks
+        try JSONSerialization.data(withJSONObject: settings).write(to: settingsURL)
+
+        XCTAssertEqual(reconcile([.claude])[.claude], .reconciled)
+        XCTAssertTrue(try hookCommands(event: "StopFailure").contains { $0.hasSuffix("cortland-agent-status done") })
+    }
+
     func testTheUsersOwnContentSurvives() throws {
         try writeOldClaudeIntegration()
 

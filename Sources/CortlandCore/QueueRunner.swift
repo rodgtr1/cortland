@@ -571,7 +571,7 @@ extension Queue {
     /// after it when the message wraps; empty when there's none.
     public static func apiErrorLine(_ screen: String) -> String {
         let lines = screen.components(separatedBy: "\n")
-        guard let i = lines.lastIndex(where: { $0.range(of: #"^\W*API Error\b"#, options: [.regularExpression, .caseInsensitive]) != nil })
+        guard let i = lines.lastIndex(where: { $0.range(of: #"^\W*API Error:"#, options: [.regularExpression, .caseInsensitive]) != nil })
         else { return "" }
         var text = simplified(lines[i].replacingOccurrences(of: #"^[^A-Za-z]+"#, with: "", options: .regularExpression))
         if i + 1 < lines.count {

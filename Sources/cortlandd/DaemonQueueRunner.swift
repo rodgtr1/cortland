@@ -859,7 +859,7 @@ extension DaemonServer {
                 _ = Queue.saveItem(Queue.queueDir(root), item)
                 logToTask(item.task, from: "Cortland", to: "you", kind: "note",
                           text: "\(item.workerId)'s turn ended on an API error (\"\(apiError)\"). Answer it to try again, "
-                            + "or open it with Go to pane.")
+                            + "or open it from its card.")
                 queueNeedsYou(root, item, pane: pane)
             }
             queueChanged(root)

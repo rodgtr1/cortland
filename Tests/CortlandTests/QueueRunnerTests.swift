@@ -245,6 +245,7 @@ final class QueueRunnerTests: XCTestCase {
         XCTAssertEqual(Queue.apiErrorLine(screen),
                        "API Error: Can't reach the API server \u{2014} check your internet or DNS (ENOTFOUND)")
         XCTAssertEqual(Queue.apiErrorLine("all tests passed\nthe API error handling looks right\n"), "")
+        XCTAssertEqual(Queue.apiErrorLine("// API Error handling\nfunc retry() {}\n"), "", "a heading, not Claude's error")
         var it = QueueItem(id: "q1")
         it.state = .blocked
         it.reason = "\(Queue.apiErrorReason) in pane ab12: API Error: 500"

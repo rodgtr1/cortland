@@ -136,6 +136,10 @@ final class CtlCatchUpTests: XCTestCase {
         XCTAssertEqual(AgentStatusReport.claudeStatus(
             requested: .done, payload: ["transcript_path": "x", "terminationReason": "COMPLETED"], hasBackgroundShell: check), .done)
         XCTAssertEqual(AgentStatusReport.claudeStatus(requested: .ready, payload: stop, hasBackgroundShell: check), .ready)
+        // A turn ended by an API error is done, background shell or not.
+        let failure: [String: Any] = ["hook_event_name": "StopFailure", "transcript_path": "/u/.claude/projects/p/s.jsonl",
+                                      "error": "server_error"]
+        XCTAssertEqual(AgentStatusReport.claudeStatus(requested: .done, payload: failure, hasBackgroundShell: check), .done)
         XCTAssertFalse(asked)
     }
 

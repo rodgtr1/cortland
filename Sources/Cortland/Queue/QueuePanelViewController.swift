@@ -1297,6 +1297,7 @@ final class QueuePanelViewController: NSViewController {
             wide: true,
             onClick: { [weak self] in self?.openDrawer(id) }
         )
+        station.onDoubleClick = { [weak self] in self?.openItem(id) }
         station.identifier = NSUserInterfaceItemIdentifier("queueStation-\(id)")
         return station
     }

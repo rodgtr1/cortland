@@ -457,13 +457,37 @@ final class QueueFlippedView: NSView {
 }
 
 /// A clickable row (a station, a past run): a closure on click.
+/// A row's click and double-click. A single click opens the drawer, which
+/// covers the row, so with a double-click to tell apart it waits out the
+/// double-click interval first.
+struct QueueClicks {
+    private var pending: DispatchWorkItem?
+
+    /// False when it isn't a click it handles.
+    mutating func mouseUp(_ event: NSEvent, single: (() -> Void)?, double: (() -> Void)?) -> Bool {
+        guard let double else {
+            single?()
+            return single != nil
+        }
+        pending?.cancel()
+        pending = nil
+        if event.clickCount >= 2 {
+            double()
+        } else if let single {
+            let work = DispatchWorkItem(block: single)
+            pending = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: work)
+        }
+        return true
+    }
+}
+
 final class QueueClickRow: NSStackView {
     var onClick: (() -> Void)?
-    /// After the first click's onClick.
     var onDoubleClick: (() -> Void)?
+    private var clicks = QueueClicks()
     override func mouseUp(with event: NSEvent) {
-        if event.clickCount == 2, let onDoubleClick { return onDoubleClick() }
-        if let onClick { onClick() } else { super.mouseUp(with: event) }
+        if !clicks.mouseUp(event, single: onClick, double: onDoubleClick) { super.mouseUp(with: event) }
     }
 
     /// Indents a fix's row to its depth and draws the lines to what it fixes.
@@ -576,6 +600,8 @@ final class QueueFixLinesView: NSView {
 /// Proposal Preview track diagram.
 final class QueueMetroStationView: NSView {
     var onClick: (() -> Void)?
+    var onDoubleClick: (() -> Void)?
+    private var clicks = QueueClicks()
 
     init(
         dot: String,
@@ -674,7 +700,7 @@ final class QueueMetroStationView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func mouseUp(with event: NSEvent) {
-        if let onClick { onClick() } else { super.mouseUp(with: event) }
+        if !clicks.mouseUp(event, single: onClick, double: onDoubleClick) { super.mouseUp(with: event) }
     }
 }
 

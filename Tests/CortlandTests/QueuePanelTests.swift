@@ -1171,9 +1171,23 @@ final class QueuePanelTests: XCTestCase {
             XCTAssertEqual(d.asked.first?["id"] as? String, "q1")
             XCTAssertNil(vc.drawerId)
             let again = try XCTUnwrap(find(vc.view) { $0.identifier?.rawValue == "queueStation-q1" })
-            let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
-                                                         windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
-            again.mouseUp(with: click)
+            func up(_ count: Int) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
+                                                 windowNumber: 0, context: nil, eventNumber: 0, clickCount: count, pressure: 0))
+            }
+            func waitOutDoubleClick() {
+                RunLoop.main.run(until: Date().addingTimeInterval(NSEvent.doubleClickInterval + 0.2))
+            }
+            // A double-click opens the item (nothing runs here), not its details.
+            again.mouseUp(with: try up(1))
+            again.mouseUp(with: try up(2))
+            waitOutDoubleClick()
+            XCTAssertNil(vc.drawerId)
+            XCTAssertTrue(vc.notice.hasPrefix("No worker of"), vc.notice)
+            // A single click opens its details, once the double-click interval is past.
+            again.mouseUp(with: try up(1))
+            XCTAssertNil(vc.drawerId)
+            waitOutDoubleClick()
             XCTAssertEqual(vc.drawerId, "q1")
         }
     }

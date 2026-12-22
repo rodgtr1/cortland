@@ -97,6 +97,9 @@ nonisolated enum AgentIntegrationInstaller {
             // "Needs input" until the next PreToolUse or Stop. (Checking the
             // Failure variant covers both — install adds the pair together.)
             guard settings.contains("PostToolUseFailure") else { return .available }
+            // A pre-StopFailure install leaves a turn ended by an API error
+            // reading "working"; prompt a reinstall so the hook gets added.
+            guard settings.contains("StopFailure") else { return .available }
             // A pre-edit-gate install lacks the diff-review feeder, so the
             // approval desk never gets any mail; prompt a reinstall to add it.
             guard settings.contains("edit-gate") else { return .available }
