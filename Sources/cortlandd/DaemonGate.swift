@@ -15,11 +15,21 @@ struct GateCall {
     var queueRoot = ""
     /// False once nobody waits for the answer (a --wait client went away).
     var alive: () -> Bool = { true }
+    /// `verify --wait` from the pane itself: the pane waits while this is in line.
+    var waiter: ControlClient?
     /// The checks' answer (a whole response), and how long the permit took.
     var done: ([String: JSONValue], Int) -> Void = { _, _ in }
     /// Runs something else than the pane's checks under the permit: `answer`
     /// gets what `done` would. nil: the pane's checks.
     var launch: ((_ answer: @escaping ([String: JSONValue]) -> Void) -> Void)?
+}
+
+/// A pane's wait for its permit, as far as it's not yet out of its item's
+/// running time.
+struct CheckWait {
+    var since: Date
+    /// When its caller was last seen waiting.
+    var seen: Date
 }
 
 struct GateTicket {
@@ -60,7 +70,8 @@ extension DaemonServer {
     /// once its repository's permit is free. Without `wait` the client hears
     /// at once whether they run or wait (and why); with it, the result, with
     /// `checks_wait_ms`.
-    func gatedVerifyRun(_ client: ControlClient, session s: Session, wait: Bool, full askedFull: Bool = false) {
+    func gatedVerifyRun(_ client: ControlClient, session s: Session, callerPane: String?, wait: Bool,
+                        full askedFull: Bool = false) {
         let fd = client.fd
         let pane = s.paneId
         var label = senderLabel(paneId: pane)
@@ -69,6 +80,7 @@ extension DaemonServer {
         call.pane = pane
         // Without --wait the run was asked for, whoever stays to hear about it.
         if wait {
+            if callerPane == pane { call.waiter = client }
             call.alive = { [weak self] in
                 guard let c = self?.controlClients[fd] else { return false }
                 return !c.closed
@@ -154,6 +166,10 @@ extension DaemonServer {
         gateTickets[e.ticket, default: GateTicket()].calls.append(call)
         let reason = checkGate.reason(e.ticket, nowMs: t)
         entered?(e.granted, reason)
+        if !e.granted, call.waiter != nil, checkWaits[call.pane] == nil {
+            let date = Date()
+            checkWaits[call.pane] = CheckWait(since: date, seen: date)
+        }
         // Granted now (new, or joining checks that run): they start. A call
         // joining a waiting ticket starts with it.
         if e.granted {
@@ -176,6 +192,7 @@ extension DaemonServer {
         gateTickets[id, default: GateTicket()].started = true
         let calls = gateTickets[id]?.calls ?? []
         gateTickets[id]?.calls = []
+        gateWaitsEnded(calls)
         var pending: [GateCall] = []
         for c in calls where c.alive() {
             guard c.launch != nil || findSession(paneId: c.pane) != nil else {
@@ -251,9 +268,38 @@ extension DaemonServer {
         for id in expired {
             let ticket = gateTickets.removeValue(forKey: id) ?? GateTicket()
             let reason = why[id] ?? "gave up waiting for heavy checks"
+            gateWaitsEnded(ticket.calls)
             for c in ticket.calls { c.done(ipcFail(reason), waited[id] ?? 0) }
         }
         gateGranted(granted)
+    }
+
+    /// Calls that left the line: their panes' waits are over.
+    private func gateWaitsEnded(_ calls: [GateCall]) {
+        for c in calls {
+            guard let waiter = c.waiter, let wait = checkWaits.removeValue(forKey: c.pane) else { continue }
+            queueSkipCheckWait(c.pane, from: wait.since, to: Self.stillWaits(waiter) ? Date() : wait.seen)
+        }
+    }
+
+    private static func stillWaits(_ client: ControlClient) -> Bool { !client.closed && !isPeerHungUp(client.fd) }
+
+    /// From the queue's clock: a wait whose caller went (its verify was
+    /// stopped) ended when it was last seen.
+    func gateLookAtWaits() {
+        let date = Date()
+        for (pane, wait) in checkWaits {
+            let waits = gateTickets.contains { id, ticket in
+                checkGate.ticket(id)?.granted == false
+                    && ticket.calls.contains { $0.pane == pane && $0.waiter.map(Self.stillWaits) == true }
+            }
+            if waits {
+                checkWaits[pane]?.seen = date
+            } else {
+                checkWaits[pane] = nil
+                queueSkipCheckWait(pane, from: wait.since, to: wait.seen)
+            }
+        }
     }
 
     /// A queue item's calls aren't wanted any more (dropped, retried, a newer

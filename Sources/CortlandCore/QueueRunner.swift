@@ -504,7 +504,8 @@ extension Queue {
     }
 
     /// Why a running item must stop now: past its timeout in this run's
-    /// running time (not checks, review or blocked). Empty when it may go on.
+    /// running time (not checks, review or blocked, nor its worker's wait for
+    /// its turn to run checks: skipCheckWait). Empty when it may go on.
     public static func timeoutReason(_ it: QueueItem, now: Date, defaultTimeout: String) -> String {
         guard it.state == .running else { return "" }
         let timeout = timeoutLimit(it, defaultTimeout: defaultTimeout)

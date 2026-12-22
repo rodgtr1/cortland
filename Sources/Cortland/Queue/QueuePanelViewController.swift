@@ -1204,10 +1204,12 @@ final class QueuePanelViewController: NSViewController {
         case "stack_held":
             return evidenceButton(c, wide: wide).map { [$0] } ?? []
         case "review":
-            var out: [NSView] = [
-                queueButton("Accept", primary: true, wide: wide) { [weak self] in self?.act("queue_accept", id) },
-                queueButton("Send back\u{2026}", wide: wide) { [weak self] in self?.sendBack(id) },
-            ]
+            var out: [NSView] = []
+            if timedOut(c) {
+                out.append(queueButton("Resume", primary: true, wide: wide) { [weak self] in self?.act("queue_resume", id) })
+            }
+            out.append(queueButton("Accept", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_accept", id) })
+            out.append(queueButton("Send back\u{2026}", wide: wide) { [weak self] in self?.sendBack(id) })
             if c["checks_explain"]?.objectValue?["recheck"]?.objectValue?["safe"]?.boolValue == true {
                 out.append(queueButton("Recheck", wide: wide) { [weak self] in self?.act("queue_recheck", id) })
             }
@@ -1246,6 +1248,9 @@ final class QueuePanelViewController: NSViewController {
             return []
         }
     }
+
+    /// Its worker was stopped at the queue's time limit, and Resume carries it on.
+    private func timedOut(_ it: Object) -> Bool { !(it["timed_out"]?.stringValue ?? "").isEmpty }
 
     /// "Evidence" on a stack's card that has some: opens its latest phase with evidence, at its Evidence.
     private func evidenceButton(_ c: Object, wide: Bool) -> NSView? {
@@ -1664,6 +1669,7 @@ final class QueuePanelViewController: NSViewController {
         case "running", "checking":
             break
         case "review":
+            if timedOut(it) { add("Resume", "queue_resume") }
             add("Accept", "queue_accept")
             out.append(("Send back\u{2026}", { [weak self] in self?.sendBack(id) }))
             add("Recheck", "queue_recheck")

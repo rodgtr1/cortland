@@ -506,6 +506,46 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(d.asked.count, before, "cancelled: nothing sent")
     }
 
+    func testATimedOutReviewItemHasResumeOnItsCardAndInItsDrawer() throws {
+        let d = FakeDaemon()
+        let timedOut: [String: Any] = ["id": "q1", "state": "review", "title": "Slow", "timed_out": "1h",
+                                       "reason": "timed out after 1h: the worker was stopped"]
+        let other: [String: Any] = ["id": "q2", "state": "review", "title": "Reported", "checks": "pass"]
+        let (vc, _) = panel(d, items: [timedOut, other])
+        let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        func buttons(_ id: String) throws -> [QueueActionButton] {
+            let card = try XCTUnwrap(needs.first { $0["id"]?.stringValue == id })
+            return vc.needsActions(card).compactMap { $0 as? QueueActionButton }
+        }
+        let resume: NSDictionary = ["action": "queue_resume", "id": "q1", "cwd": "/r/repo"]
+        XCTAssertEqual(try buttons("q1").map(\.title), ["Resume", "Accept", "Send back\u{2026}"])
+        XCTAssertEqual(try buttons("q1").filter(\.isPrimary).map(\.title), ["Resume"])
+        XCTAssertEqual(try buttons("q2").map(\.title), ["Accept", "Send back\u{2026}"])
+        XCTAssertEqual(try buttons("q2").filter(\.isPrimary).map(\.title), ["Accept"])
+
+        // On the card: it sends queue_resume, and a refusal says why.
+        let refusal = "q1's task t1 couldn't be read back: retry it instead"
+        d.replies["queue_resume"] = ["ok": false, "error": refusal]
+        d.asked = []
+        try XCTUnwrap(button(vc.view, "Resume")).performClick(nil)
+        XCTAssertEqual(d.asked.first as NSDictionary?, resume)
+        XCTAssertEqual(vc.notice, refusal)
+
+        // In the drawer.
+        d.replies["queue_resume"] = ["ok": true, "result": ["id": "q1", "state": "running", "resumed": true]]
+        d.replies["queue_show"] = ["ok": true, "result": ["item": timedOut]]
+        vc.openDrawer("q1")
+        XCTAssertEqual(vc.drawerActions(vc.drawerItem ?? [:]).map(\.title),
+                       ["Resume", "Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop"])
+        d.asked = []
+        try XCTUnwrap(vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Resume" }).run()
+        XCTAssertEqual(d.asked.first as NSDictionary?, resume)
+        d.replies["queue_show"] = ["ok": true, "result": ["item": other]]
+        vc.openDrawer("q2")
+        XCTAssertEqual(vc.drawerActions(vc.drawerItem ?? [:]).map(\.title),
+                       ["Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop"])
+    }
+
     func testAStackReadyCardPublishesWithWhatItShowed() {
         let d = FakeDaemon()
         let (vc, spy) = panel(d, items: [["id": "q1", "state": "done", "title": "One", "stack": "s1"]],

@@ -98,6 +98,7 @@ extension DaemonServer {
         }
 
         flushDirtyTasks()  // the new daemon may read tasks from their files
+        queueSaveCheckWaits()
         let approvals = parkedApprovals.filter { controlClients[$0.clientFd].map { !$0.closed } == true }
         try HandoffIO.writeFrame(fd, .state, json: serializeHandoffState(approvals: approvals))
         for approval in approvals { try HandoffIO.sendFds(fd, [approval.clientFd]) }

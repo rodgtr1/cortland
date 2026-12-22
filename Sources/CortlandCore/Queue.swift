@@ -295,6 +295,19 @@ public enum Queue {
         return secs
     }
 
+    /// Leaves the worker's wait for its turn to run heavy checks (`from` to
+    /// `to`) out of this run's running time: the current stretch starts that
+    /// much later. Only what's in the current stretch, as blocked time is out already.
+    public static func skipCheckWait(_ it: inout QueueItem, from: Date, to: Date) {
+        guard it.state == .running else { return }
+        var since = clockTime(it.runningSince)
+        if since == nil, it.runningSince.isEmpty, it.ranSecs == 0 { since = clockTime(it.started) }
+        guard let since else { return }
+        let waited = to.timeIntervalSince(max(from, since))
+        guard waited > 0 else { return }
+        it.runningSince = now(ms: true, at: since + waited)
+    }
+
     /// Moves the item along `event`, keeping its fields in step (Linux's queue::apply).
     @discardableResult
     public static func apply(_ it: inout QueueItem, _ e: QueueEvent, error: inout String, reason: String = "",
