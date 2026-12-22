@@ -465,6 +465,9 @@ nonisolated enum AgentIntegrationInstaller {
         // verified.
         ("PostToolUse", "busy"),
         ("PostToolUseFailure", "busy"), // a failed tool still means Claude resumes
+        // A turn that ends on an API error (no network, a 5xx) fires this in
+        // place of Stop. Without it the pane reads working until it's touched.
+        ("StopFailure", "done"),
         ("SessionEnd", "idle")          // clears the tab from the agents panel
     ]
 

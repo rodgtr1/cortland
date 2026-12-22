@@ -275,6 +275,7 @@ public enum QueuePanel {
                 case "sandbox": return "Blocked · sandbox denied"
                 case "limit": return "Blocked · usage limit"
                 case "idle": return "Blocked · idle without reporting"
+                case "api_error": return "Blocked · API error"
                 default: break
                 }
                 if !str(o, "lead_asked").isEmpty {

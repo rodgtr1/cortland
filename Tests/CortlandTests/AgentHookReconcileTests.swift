@@ -149,6 +149,7 @@ final class AgentHookReconcileTests: XCTestCase {
         XCTAssertTrue(try hookCommands(event: "PostToolUse").contains { $0.hasSuffix("cortland-agent-status busy") })
         XCTAssertTrue(try hookCommands(event: "PostToolUseFailure").contains { $0.hasSuffix("cortland-agent-status busy") })
         XCTAssertTrue(try hookCommands(event: "SessionEnd").contains { $0.hasSuffix("cortland-agent-status idle") })
+        XCTAssertTrue(try hookCommands(event: "StopFailure").contains { $0.hasSuffix("cortland-agent-status done") })
         XCTAssertTrue(try hookCommands(event: "SessionStart").contains { $0.hasSuffix("cortland-telemetry") })
     }
 

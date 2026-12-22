@@ -806,7 +806,7 @@ extension DaemonServer {
             case "working":
                 queueWorkerActive(root, workerId: w.id, itemId: item.id)
                 let kind = Queue.blockedKind(item)
-                if (kind == "prompt" || kind == "idle"), Queue.apply(&item, .answer) {
+                if (kind == "prompt" || kind == "idle" || kind == "api_error"), Queue.apply(&item, .answer) {
                     _ = Queue.saveItem(qdir, item)
                     queueChanged(root)
                 }
@@ -846,6 +846,20 @@ extension DaemonServer {
             queueSaveRunner(root)
             if Queue.apply(&item, .ask, reason: "\(Queue.limitReason): \(limit)") {
                 _ = Queue.saveItem(Queue.queueDir(root), item)
+                queueNeedsYou(root, item, pane: pane)
+            }
+            queueChanged(root)
+            return
+        }
+        // Its turn ended on an API error (no network, a 5xx): it waits for a
+        // message to try again, so it's yours now rather than after the idle clock.
+        let apiError = Queue.apiErrorLine(screen)
+        if !apiError.isEmpty {
+            if Queue.apply(&item, .ask, reason: "\(Queue.apiErrorReason) in pane \(shortIdOf(paneId: pane)): \(apiError)") {
+                _ = Queue.saveItem(Queue.queueDir(root), item)
+                logToTask(item.task, from: "Cortland", to: "you", kind: "note",
+                          text: "\(item.workerId)'s turn ended on an API error (\"\(apiError)\"). Answer it to try again, "
+                            + "or open it with Go to pane.")
                 queueNeedsYou(root, item, pane: pane)
             }
             queueChanged(root)

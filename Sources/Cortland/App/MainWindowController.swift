@@ -1323,7 +1323,13 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     func sidebarContainer(_ container: SidebarContainerView, didRequestFocusPane paneID: UUID) {
-        guard let index = tabs.firstIndex(where: { $0.panes.contains(where: { $0.id == paneID }) }) else { return }
+        guard let index = tabs.firstIndex(where: { $0.panes.contains(where: { $0.id == paneID }) }) else {
+            // A headless worker has no tab: show it in the agent view, as its Agents inbox row does.
+            if let worker = automationCoordinator?.headless[paneID] {
+                tabController.showAgentView(worker, title: worker.name.isEmpty ? (worker.branch ?? "Worker") : worker.name)
+            }
+            return
+        }
         let tabID = tabs[index].id
         switchToTab(index: index)
         automationSplitController(forTab: tabID)?.focusPane(id: paneID)
