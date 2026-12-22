@@ -140,7 +140,7 @@ final class QueueDraftTests: XCTestCase {
         for wide in [false, true] {
             let vc = panel(d, wide: wide)
             XCTAssertEqual(draftLines(vc), [])
-            XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Ask an agent", "Go to pane", "Retry"])
+            XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Ask an agent", "Open", "Retry"])
             XCTAssertEqual(try answer(vc, "Blue."), "")
             XCTAssertEqual(d.asked("pane_message").last as NSDictionary?,
                            ["action": "pane_message", "pane_id": Self.pane, "text": "Blue."] as NSDictionary)
@@ -155,7 +155,7 @@ final class QueueDraftTests: XCTestCase {
         XCTAssertEqual(d.asked("queue_ask_agent").last as NSDictionary?,
                        ["action": "queue_ask_agent", "id": "q2", "cwd": "/r/repo"] as NSDictionary)
         XCTAssertEqual(draftLines(vc), ["Asked an agent to draft an answer"])
-        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Go to pane", "Retry"])
+        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Open", "Retry"])
         vc.askAgent("q2", another: false)
         XCTAssertEqual(d.asked("queue_ask_agent").count, 1)
         // A refresh meanwhile, read before the ask took, doesn't bring the button back.
@@ -166,7 +166,7 @@ final class QueueDraftTests: XCTestCase {
         XCTAssertEqual(draftLines(vc), ["Asked claude to draft an answer"])
         settle(vc)
         XCTAssertEqual(draftLines(vc), ["Asked claude to draft an answer"])
-        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Go to pane", "Retry"])
+        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Open", "Retry"])
         XCTAssertEqual(try answer(vc, nil), "")
         XCTAssertEqual(d.asked("pane_message").count, 0)
         XCTAssertEqual(said, [])
@@ -204,7 +204,7 @@ final class QueueDraftTests: XCTestCase {
             let vc = panel(d, wide: wide)
             XCTAssertEqual(draftLines(vc), ["Drafted by claude: edit it, then send", "Why: The mockup in the spec is green."])
             XCTAssertTrue(labels(vc).contains("Green, as the spec's mockup shows."))
-            XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Get a second opinion", "Go to pane", "Retry"])
+            XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Get a second opinion", "Open", "Retry"])
             let before = d.asked("pane_message").count
             XCTAssertEqual(try answer(vc, nil), "Green, as the spec's mockup shows.")
             XCTAssertEqual(d.asked("pane_message").count, before, "nothing goes until it's sent")
@@ -220,7 +220,7 @@ final class QueueDraftTests: XCTestCase {
         d.draft = ["state": "in", "by": "lead", "yours": "It's a brand choice."]
         let vc = panel(d)
         XCTAssertEqual(draftLines(vc), ["The lead says it's yours to decide: It's a brand choice."])
-        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Get a second opinion", "Go to pane", "Retry"])
+        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Get a second opinion", "Open", "Retry"])
         XCTAssertEqual(try answer(vc, "Blue."), "")
         XCTAssertEqual(d.asked("pane_message").last as NSDictionary?,
                        ["action": "pane_message", "pane_id": Self.pane, "text": "Blue."] as NSDictionary)
@@ -231,7 +231,7 @@ final class QueueDraftTests: XCTestCase {
         d.draft = ["state": "gone", "by": "claude"]
         let vc = panel(d)
         XCTAssertEqual(draftLines(vc), ["Claude's pane closed with no draft"])
-        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Ask an agent", "Go to pane", "Retry"])
+        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Ask an agent", "Open", "Retry"])
         XCTAssertEqual(try answer(vc, nil), "")
     }
 
@@ -264,13 +264,13 @@ final class QueueDraftTests: XCTestCase {
         XCTAssertEqual(draftLines(vc), kept + ["Asked codex to draft an answer"])
         settle(vc)
         XCTAssertEqual(draftLines(vc), kept + ["Asked codex to draft an answer"])
-        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Go to pane", "Retry"])
+        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Open", "Retry"])
 
         // It ends with no draft: the newest earlier one still fills the box.
         d.draft = ["state": "gone", "by": "codex", "earlier": earlier]
         vc.model.refresh()
         XCTAssertEqual(draftLines(vc), kept + ["Codex's pane closed with no draft"])
-        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Get a second opinion", "Go to pane", "Retry"])
+        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Get a second opinion", "Open", "Retry"])
         XCTAssertEqual(try answer(vc, "Green."), "Green, as the spec's mockup shows.")
         XCTAssertEqual(d.asked("pane_message").last?["queue_draft_by"] as? String, "claude")
 
