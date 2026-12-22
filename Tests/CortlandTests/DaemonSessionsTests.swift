@@ -24,6 +24,7 @@ final class SessionsConfigTests: XCTestCase {
             .sessions?.keepRunningOnQuit, true)
         var old = Config()
         old.sessions = nil
+        try FileManager.default.removeItem(atPath: path)
         old.save(to: path)
         XCTAssertFalse(try String(contentsOfFile: path, encoding: .utf8).contains("[sessions]"))
         let loaded = Config.load(from: path)

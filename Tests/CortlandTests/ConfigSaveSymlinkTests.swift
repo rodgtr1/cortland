@@ -16,7 +16,7 @@ final class ConfigSaveSymlinkTests: XCTestCase {
         // Real file in the "dotfiles repo", and a relative symlink into "config"
         // (mirroring stow's `config.toml -> ../dotfiles/config.toml`).
         let realFile = dotfiles.appendingPathComponent("config.toml")
-        try "font = { size = 13 }".write(to: realFile, atomically: true, encoding: .utf8)
+        Config().save(to: realFile.path)
         let linkFile = configDir.appendingPathComponent("config.toml")
         try fm.createSymbolicLink(atPath: linkFile.path, withDestinationPath: "../dotfiles/config.toml")
 

@@ -2151,7 +2151,7 @@ extension MainWindowController {
 
     /// Keeps the keyboard toggle and the preferences setting in sync. Persists
     /// through a fresh load rather than this window's snapshot so the
-    /// whole-file write can't revert external edits made since the last
+    /// save can't revert external edits made since the last
     /// ConfigWatcher reload (same read-modify-write as Preferences'
     /// mutateConfig). When the on-disk file is broken, the toggle still
     /// applies to this window but save() refuses, so the user's file isn't
