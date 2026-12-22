@@ -33,7 +33,7 @@ final class TerminalEventCoordinator {
     private var sawLeftMouseDrag = false
 
     func register(_ controller: TerminalViewController) {
-        panes.removeAll { $0.controller == nil || $0.controller === controller }
+        panes = Self.panes(panes, without: { $0.controller == nil || $0.controller === controller })
         panes.append(WeakPane(controller: controller))
         if monitor == nil {
             monitor = NSEvent.addLocalMonitorForEvents(
@@ -57,7 +57,7 @@ final class TerminalEventCoordinator {
     }
 
     private func removePanes(where shouldRemove: (WeakPane) -> Bool) {
-        panes.removeAll(where: shouldRemove)
+        panes = Self.panes(panes, without: shouldRemove)
         if panes.isEmpty, let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
@@ -101,8 +101,20 @@ final class TerminalEventCoordinator {
             if current == nil { break }
         }
         if pruneNeeded {
-            panes.removeAll { $0.controller == nil }
+            panes = Self.panes(panes, without: { $0.controller == nil })
         }
         return current
+    }
+
+    /// Filters a copy, never `panes` in place. Reading or copying a weak entry
+    /// can free another pane, whose deinit unregisters and so changes `panes`.
+    /// Inside `panes.removeAll(where:)` that change is a second access to the
+    /// array and traps. Here no access to `panes` is open while the filter
+    /// runs, and an entry it keeps for a freed pane just reads nil from then on.
+    private static func panes(
+        _ panes: [WeakPane],
+        without shouldRemove: (WeakPane) -> Bool
+    ) -> [WeakPane] {
+        panes.filter { !shouldRemove($0) }
     }
 }
