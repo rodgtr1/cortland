@@ -75,6 +75,18 @@ final class QueuePanelViewController: NSViewController {
     private(set) var notice = ""
     /// Fixes cortlandd was asked to start and hasn't answered for, by unit.
     private var startingFix: Set<String> = []
+    /// What Preview update found for a unit whose PR someone else pushed to:
+    /// Update PR then sends `expect`, so it pushes only onto what was shown.
+    private struct PushPreview {
+        var stack: String
+        var expect: [String: String]
+        var note: String
+    }
+    private var pushPreview: PushPreview?
+    /// Units whose preview cortlandd hasn't answered yet.
+    private var previewing: Set<String> = []
+    /// Why a unit's preview failed, said on its card.
+    private var previewProblems: [String: String] = [:]
     /// How long a message that isn't an error stays; an error stays until the next one.
     var noticeLifetime: TimeInterval = 5
     private var noticeCount = 0
@@ -195,6 +207,7 @@ final class QueuePanelViewController: NSViewController {
         }
         model.onChange = { [weak self] in
             self?.onHeaderInfoChanged?()
+            self?.settlePreview()
             self?.rebuild()
         }
         say = { [weak self] text, isError in
@@ -1059,6 +1072,15 @@ final class QueuePanelViewController: NSViewController {
             views.append(QueueUI.label("Lead: \(n)", style: .body, wide: wide))
         }
         if role == "blocked" { views += draftViews(QueueDraft(c["draft"]?.objectValue), wide: wide) }
+        if role == "stack_ready" {
+            let id = c["id"]?.stringValue ?? ""
+            if let p = pushPreview, p.stack == id {
+                views.append(QueueUI.label(p.note, style: .body, wide: wide))
+            }
+            if let p = previewProblems[id] {
+                views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
+            }
+        }
         let actions = needsActions(c, wide: wide)
         if !actions.isEmpty {
             views.append(makeFullWidth(QueueUI.buttons(actions)))
@@ -1118,15 +1140,25 @@ final class QueuePanelViewController: NSViewController {
             let ready = c["ready"]?.objectValue ?? [:]
             let action = next["action"]?.stringValue ?? "open_pr"
             let label = next["label"]?.stringValue ?? ""
+            let preview = pushPreview?.stack == id ? pushPreview : nil
             switch action {
+            case _ where preview != nil:
+                out.append(queueButton("Update PR", primary: true, wide: wide) { [weak self] in
+                    self?.publish(["action": "queue_stack_pr", "id": id].merging(preview?.expect ?? [:]) { $1 })
+                })
+                out.append(queueButton("Cancel", wide: wide) { [weak self] in
+                    self?.pushPreview = nil
+                    self?.rebuild()
+                })
             case "open_pr", "push_to_pr", "preview_push":
                 let b = queueButton(label.isEmpty ? "Open PR" : label, primary: true, wide: wide) { [weak self] in
-                    var r: [String: Any] = ["action": "queue_stack_pr", "id": id]
-                    if let e = next["expect_commit"]?.stringValue ?? ready["commit"]?.stringValue { r["expect_commit"] = e }
-                    if let e = next["expect_base"]?.stringValue ?? ready["base"]?.stringValue { r["expect_base"] = e }
-                    self?.publish(r)
+                    var expect: [String: String] = [:]
+                    if let e = next["expect_commit"]?.stringValue ?? ready["commit"]?.stringValue { expect["expect_commit"] = e }
+                    if let e = next["expect_base"]?.stringValue ?? ready["base"]?.stringValue { expect["expect_base"] = e }
+                    if action == "preview_push" { self?.previewPush(id, expect: expect); return }
+                    self?.publish(["action": "queue_stack_pr", "id": id].merging(expect) { $1 })
                 }
-                b.isEnabled = next.isEmpty || next["enabled"]?.boolValue != false
+                b.isEnabled = (next.isEmpty || next["enabled"]?.boolValue != false) && !previewing.contains(id)
                 out.append(b)
             case "start_fix":
                 let title = c["title"]?.stringValue ?? id
@@ -2034,7 +2066,50 @@ final class QueuePanelViewController: NSViewController {
         assignLead(id, pane: lead)
     }
 
+    /// Preview update: cortlandd checks everything and pushes nothing. The
+    /// card then says what it found, with Update PR and Cancel.
+    private func previewPush(_ id: String, expect: [String: String]) {
+        guard previewing.insert(id).inserted else { return }
+        previewProblems[id] = nil
+        rebuild()
+        let r: [String: Any] = ["action": "queue_stack_pr", "id": id, "preview": true]
+        model.request(r.merging(expect) { $1 }) { [weak self] ok, res, error in
+            guard let self else { return }
+            self.previewing.remove(id)
+            if ok {
+                func text(_ key: String) -> String { res[key]?.stringValue ?? "" }
+                let remote = text("remote_head"), found = text("foreign_note")
+                self.pushPreview = PushPreview(
+                    stack: id, expect: expect.merging(["expect_remote": remote]) { $1 },
+                    note: found.isEmpty ? "Update PR would move \(text("pr_branch")) from \(remote.prefix(7)) to "
+                        + "\(text("commit").prefix(7))." : found)
+            } else {
+                self.previewProblems[id] = error
+            }
+            self.settlePreview()
+            self.rebuild()
+        }
+    }
+
+    /// A preview is over once its unit has no ready card (a fix holds it) or the
+    /// card has another commit to publish; a failed one's problem, once the
+    /// card's next step is another.
+    private func settlePreview() {
+        var next: [String: Object] = [:]
+        for c in (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue) where c["role"]?.stringValue == "stack_ready" {
+            next[c["id"]?.stringValue ?? ""] = c["next"]?.objectValue ?? [:]
+        }
+        previewProblems = previewProblems.filter { next[$0.key]?["action"]?.stringValue == "preview_push" }
+        guard let p = pushPreview else { return }
+        let commit = next[p.stack]?["expect_commit"]?.stringValue
+        if next[p.stack] == nil || (commit != nil && commit != p.expect["expect_commit"]) { pushPreview = nil }
+    }
+
     func publish(_ r: [String: Any]) {
+        if let id = r["id"] as? String {
+            if pushPreview?.stack == id { pushPreview = nil }
+            previewProblems[id] = nil
+        }
         say("Pushing the branch and opening its pull request\u{2026}", false)
         model.request(r) { [weak self] ok, res, error in
             guard let self else { return }
