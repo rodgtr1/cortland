@@ -310,8 +310,9 @@ worktree_auto_approve = false
 #
 # enabled: master switch. When false, nothing fires regardless of the toggles.
 enabled = false
-# needs_input: an agent is waiting for you (state -> ready). Fires the moment
-#   Cortland is inactive, ignoring background_grace_seconds.
+# needs_input: an agent is waiting for you (state -> ready), or a queue item
+#   needs you. Fires the moment Cortland is inactive, ignoring
+#   background_grace_seconds.
 needs_input = false
 # finished: an agent finished its run (state -> done).
 finished = false
@@ -609,7 +610,8 @@ nonisolated public struct NotificationsConfig: Codable, Sendable {
     /// per-trigger toggles below.
     public var enabled: Bool
 
-    /// An agent transitioned to `ready` (waiting for the user). Fires the instant
+    /// An agent transitioned to `ready` (waiting for the user), or a queue item
+    /// needs them. Fires the instant
     /// Cortland is inactive, without waiting out the background grace period.
     public var needsInput: Bool
 

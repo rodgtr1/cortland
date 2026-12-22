@@ -1,3 +1,5 @@
+import CortlandDaemonProtocol
+import CortlandIPCCore
 import Foundation
 
 /// The four attention events Cortland can mirror to a system notification. Kept
@@ -5,7 +7,8 @@ import Foundation
 /// decisions stay pure and unit-testable, separate from the
 /// `UNUserNotificationCenter` plumbing in `NotificationCoordinator`.
 enum NotificationTrigger: String, CaseIterable, Sendable {
-    /// An agent transitioned to `.ready` — it is waiting on the user.
+    /// An agent transitioned to `.ready` (it is waiting on the user), or a queue
+    /// item needs them (`QueueNeed`).
     case needsInput
     /// An agent transitioned to `.done` — it finished its run.
     case finished
@@ -97,5 +100,34 @@ extension NotificationsConfig {
             guard let backgroundedFor, backgroundedFor >= grace else { return .suppress }
             return .deliver
         }
+    }
+}
+
+/// A queue item that needs the person: the `needs` of cortlandd's `queue`
+/// event, as its notification says it.
+struct QueueNeed {
+    let title: String
+    let body: String
+    /// The worker's pane when `needs` has one, else `queue:<id>`.
+    let identifier: String
+
+    init?(_ needs: [String: JSONValue]) {
+        guard let id = needs["id"]?.stringValue, !id.isEmpty else { return nil }
+        let kind = needs["kind"]?.stringValue, state = needs["state"]?.stringValue
+        if kind == "question" {
+            title = "Queue: \(id) asks you"
+        } else if kind == "review" {
+            title = "Queue: \(id) is yours to review"
+        } else if kind == "reviewer_prompt" {
+            title = "Queue: \(id)'s reviewer waits at a prompt"
+        } else if state == "stale" {
+            title = "Queue: \(id) is stale"
+        } else if state == "review" {
+            title = "Queue: \(id) was stopped"
+        } else {
+            title = "Queue: \(id) needs you"
+        }
+        body = (needs["title"]?.stringValue ?? "") + "\n" + (needs["reason"]?.stringValue ?? "")
+        identifier = needs["pane"]?.stringValue.flatMap(UUID.init(uuidString:))?.uuidString ?? "queue:\(id)"
     }
 }

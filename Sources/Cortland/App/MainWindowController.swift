@@ -2571,6 +2571,22 @@ extension MainWindowController: NotificationCoordinatorHost {
         automationSplitController(forTab: tabID)?.focusPane(id: paneID)
     }
 
+    /// A worker that's gone by now has no pane to show: the queue opens. The
+    /// Queue panel follows the active pane's repository, so another one's queue
+    /// opens in a tab.
+    func showQueueItemFromNotification(paneID: UUID?, root: String) {
+        if let paneID, notificationTabTitle(forPane: paneID) != nil || automationCoordinator?.headless[paneID] != nil {
+            automationRaiseAttention(paneID: paneID, approvals: false)
+            return
+        }
+        automationRaiseAttention(paneID: nil, approvals: false)
+        if root.isEmpty || Verify.cleanPath(sidebarContainerView.queueModel.root) == Verify.cleanPath(root) {
+            showPanel(.queue)
+        } else {
+            openQueueInNewTab(repositoryPath: root)
+        }
+    }
+
     /// Check (and if never asked, request) notification permission, reporting
     /// the effective status back so Preferences can point the user at System
     /// Settings when Cortland is blocked there. Invoked from Preferences when a
