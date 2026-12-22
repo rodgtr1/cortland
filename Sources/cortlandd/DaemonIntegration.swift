@@ -126,6 +126,10 @@ enum QI {
         BGProcess.git(root, args, timeoutMs: timeoutMs)
     }
 
+    /// How long Open PR's and Update PR's pushes may take: a pre-push hook can
+    /// run a test suite, so as long as the Git panel's push. Tests shorten it.
+    static let pushTimeoutMs = Int(ProcessInfo.processInfo.environment["CORTLANDD_PUSH_TIMEOUT_MS"] ?? "") ?? 30 * 60_000
+
     static func gh(_ root: String, _ args: [String], cache: IntegrationCache, timeoutMs: Int = 60_000,
                    keepBytes: Int = 0) -> BGRun {
         BGProcess.gh(root, args, env: cache.locked { cache.env }, timeoutMs: timeoutMs, keepBytes: keepBytes)
