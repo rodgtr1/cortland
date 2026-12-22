@@ -311,6 +311,42 @@ final class ProofTests: XCTestCase {
         for v in [works, risky] { XCTAssertFalse(v.text.contains("\u{2014}") || v.text.contains("\u{2013}")) }
     }
 
+    /// What a lead reads of proof is "verified" only with a checklist, while
+    /// the card without one still says "Works as far as shown.".
+    func testProofResultsVerifiedOnlyWithAChecklist() throws {
+        var p = try parse(#"""
+        {"summary": "Fixed the feed", "parts": [
+          {"asked": "dates in RFC 822", "kind": "command", "run": "./feed show 1",
+           "expect": {"contains": ["Tue, 01 Dec 2026"]}},
+          {"asked": "a --json flag", "kind": "command", "run": "./feed --json",
+           "expect": {"exit": 0, "contains": ["{}"]}}]}
+        """#)
+        _ = Proof.prepareCommands(&p, Proof.Config())
+        Proof.applyRan(&p, [Proof.Ran(state: "passed", exitCode: 0, output: "date: Tue, 01 Dec 2026 10:00:00 +0000"),
+                            Proof.Ran(state: "passed", exitCode: 0, output: "{}")])
+        XCTAssertEqual(p.parts.map(Proof.evidence), [.verified, .verified])
+        func card() -> String {
+            ProofCard.verdict(checks: ProofCard.Checks(state: "passed"), risk: ProofCard.Risk(),
+                              tally: ProofCard.tally(p), coverage: ProofCard.coverage(p), proofSent: true).text
+        }
+
+        XCTAssertTrue(p.asked.isEmpty)
+        var r = Proof.results(p)
+        XCTAssertEqual(r["coverage"]?.stringValue, "unknown")
+        XCTAssertEqual(r["outcome"]?.stringValue, "needs_a_look")
+        XCTAssertEqual(r["counts"]?.objectValue?["verified"]?.doubleValue, 2)
+        XCTAssertEqual(r["parts"]?.arrayValue?.map { $0.objectValue?["outcome"]?.stringValue }, ["verified", "verified"])
+        XCTAssertEqual(card(), "Works as far as shown. Checks passed, no risky changes found, both parts verified.")
+
+        p.asked = ["dates in RFC 822", "a --json flag"]
+        p.askedFrom = "request"
+        r = Proof.results(p)
+        XCTAssertEqual(r["coverage"]?.stringValue, "known")
+        XCTAssertEqual(r["outcome"]?.stringValue, "verified")
+        XCTAssertEqual(r["counts"]?.objectValue?["missing"]?.doubleValue, 0)
+        XCTAssertEqual(card(), "Works. Checks passed, no risky changes found, both parts verified.")
+    }
+
     func testHeldExpectationsFoldOverTheOutput() throws {
         func item(_ expect: String, output: String) throws -> ProofCard.Item {
             var p = try parse(#"{"summary": "s", "parts": [{"asked": "a", "kind": "command", "run": "sh check.sh", "expect": \#(expect)}]}"#)
