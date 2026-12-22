@@ -1886,19 +1886,19 @@ extension MainWindowController: SidebarContainerDelegate {
         controller.window?.makeKeyAndOrderFront(nil)
     }
 
+    /// Opens config.toml as the Linux app does: in the built-in editor when
+    /// that's how files open, else in a new tab running $EDITOR. Never typed
+    /// into the active pane, which may be an agent's prompt.
     func openConfigFile() {
-        // Get EDITOR from environment or default to nvim
-        let editor = ProcessInfo.processInfo.environment["EDITOR"] ?? "nvim"
-        let configPath = "~/.config/cortland/config.toml"
-        let command = "\(editor) \(configPath)"
-
-        Log.debug("📝 Opening config file with command: \(command)", category: "app")
-
-        // Make sure window is focused
         window?.makeKeyAndOrderFront(nil)
-
-        // Send command to terminal
-        runCommandInActiveTerminal(command)
+        let url = URL(fileURLWithPath: ("~/.config/cortland/config.toml" as NSString).expandingTildeInPath)
+        if config.editor?.fileOpenMode == "builtin" {
+            openEditorPane(for: url)
+            return
+        }
+        // The tab's shell has the person's $EDITOR, which the app may not; the path rides as $0.
+        createNewTab(workingDirectory: url.deletingLastPathComponent().path,
+                     command: ["/bin/sh", "-c", "exec ${EDITOR:-nvim} \"$0\"", url.path])
     }
 
     func closeCurrentTab() {
