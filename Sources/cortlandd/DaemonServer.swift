@@ -642,6 +642,12 @@ final class DaemonServer {
             usleep(10_000)
             reapDying()
         }
+        // The next cortlandd needn't wait for the push too.
+        if lockFd >= 0 {
+            close(lockFd)
+            lockFd = -1
+        }
+        background.publishing.wait()
     }
 
     // MARK: - Clients
