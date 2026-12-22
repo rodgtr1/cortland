@@ -143,6 +143,9 @@ final class ProofPromptHookTests: XCTestCase {
         var plain = w
         plain.role = ""
         XCTAssertNil(output(TaskBoard.brief(task: t, worker: plain)))
+        var tagged = w
+        tagged.role = "<cortland>UI</cortland>"
+        XCTAssertNil(output(TaskBoard.brief(task: t, worker: tagged)))
     }
 
     func testNoNoteForAReportThatQuotesAnAsk() {

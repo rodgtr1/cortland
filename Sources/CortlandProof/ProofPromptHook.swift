@@ -30,8 +30,13 @@ public enum ProofPromptHook {
     /// Whether the person's own words in `prompt` ask for proof: not a worker's
     /// brief, a report Cortland typed, or a block that Cortland or Claude Code added.
     static func personAsks(_ prompt: String) -> Bool {
-        guard let text = ownWords(prompt)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              text.range(of: typedByCortland, options: .regularExpression) == nil else { return false }
+        // At the start and in what's left: a brief's first line can hold a tag,
+        // and a block can come before what Cortland typed.
+        func typed(_ text: String) -> Bool {
+            text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .range(of: typedByCortland, options: .regularExpression) != nil
+        }
+        guard !typed(prompt), let text = ownWords(prompt), !typed(text) else { return false }
         return Proof.asksForProof(text)
     }
 
