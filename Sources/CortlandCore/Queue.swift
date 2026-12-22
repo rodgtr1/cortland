@@ -563,6 +563,54 @@ public enum Queue {
         s.replacingOccurrences(of: "(^|\\s+)#(\\s.*)?$", with: "", options: .regularExpression)
     }
 
+    /// Where the quoted text that opens at `from` ends, just past its closing
+    /// quote; nil when `from` isn't a quote or it never closes.
+    private static func quotedEnd(_ v: [Unicode.Scalar], _ from: Int) -> Int? {
+        guard from < v.count, v[from] == "\"" || v[from] == "'" else { return nil }
+        let q = v[from]
+        var i = from + 1
+        while i < v.count {
+            if q == "\"" && v[i] == "\\" {
+                i += 2
+                continue
+            }
+            if v[i] != q {
+                i += 1
+                continue
+            }
+            if q == "'" && i + 1 < v.count && v[i + 1] == q {
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        return nil
+    }
+
+    /// The first place in a list at or after `from` where `found` holds, outside
+    /// its quoted entries (a quote only opens one at the entry's start); its
+    /// count when there's none.
+    private static func findUnquoted(_ v: [Unicode.Scalar], from: Int, where found: (Int) -> Bool) -> Int {
+        var entryStart = true
+        var i = from
+        while i < v.count {
+            if entryStart, let end = quotedEnd(v, i) {
+                i = end
+                if i >= v.count { break }
+            }
+            if found(i) { return i }
+            entryStart = v[i] == "," || (entryStart && v[i].properties.isWhitespace)
+            i += 1
+        }
+        return v.count
+    }
+
+    private static func text<S: Sequence>(_ scalars: S) -> String where S.Element == Unicode.Scalar {
+        var out = String.UnicodeScalarView()
+        out.append(contentsOf: scalars)
+        return String(out)
+    }
+
     /// The value of a field's text: what follows "key:" with a trailing " # …"
     /// comment removed, and an indented "- x" list under the key read as [x, …].
     static func valueOf(_ raw: String) -> String {
@@ -571,25 +619,16 @@ public enum Queue {
         var v = first.firstIndex(of: ":").map { trimmed(String(first[first.index(after: $0)...])) } ?? ""
         if v.hasPrefix("\"") || v.hasPrefix("'") {
             // A quoted value ends at its closing quote; a comment may follow.
-            let chars = Array(v)
-            let q = chars[0]
-            var i = 1
-            while i < chars.count {
-                if q == "\"" && chars[i] == "\\" {
-                    i += 2
-                    continue
-                }
-                if chars[i] != q {
-                    i += 1
-                    continue
-                }
-                if q == "'" && i + 1 < chars.count && chars[i + 1] == q {
-                    i += 2
-                    continue
-                }
-                v = String(chars[...i])
-                break
+            let chars = Array(v.unicodeScalars)
+            if let end = quotedEnd(chars, 0) { v = text(chars[..<end]) }
+        } else if v.hasPrefix("[") {
+            // A list: a '#' inside a quoted entry isn't a comment.
+            let chars = Array(v.unicodeScalars)
+            let end = findUnquoted(chars, from: 1) { i in
+                chars[i] == "#" && chars[i - 1].properties.isWhitespace
+                    && (i + 1 == chars.count || chars[i + 1].properties.isWhitespace)
             }
+            v = text(chars[..<end])
         } else {
             v = removeComment(v)
         }
@@ -610,7 +649,17 @@ public enum Queue {
     static func listOf(_ value: String) -> [String] {
         var v = trimmed(value)
         if v.hasPrefix("[") && v.hasSuffix("]") && v.count >= 2 { v = String(v.dropFirst().dropLast()) }
-        return v.components(separatedBy: ",").map(unquote).filter { !$0.isEmpty }
+        let chars = Array(v.unicodeScalars)
+        var out: [String] = []
+        var from = 0
+        while from <= chars.count {
+            // A comma inside a quoted entry is part of it.
+            let end = findUnquoted(chars, from: from) { chars[$0] == "," }
+            let entry = unquote(text(chars[from..<end]))
+            if !entry.isEmpty { out.append(entry) }
+            from = end + 1
+        }
+        return out
     }
 
     static func formatString(_ input: String) -> String {
@@ -618,11 +667,22 @@ public enum Queue {
         if s.isEmpty { return s }
         let risky = "(^[\\[\\]{}#&*!|>'\"%@,`-])|(:\\s)|(:$)|(\\s#)|(^\\s)|(\\s$)"
         guard s.range(of: risky, options: .regularExpression) != nil else { return s }
-        return "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        return quoted(s)
+    }
+
+    private static func quoted(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
     static func formatList(_ l: [String]) -> String {
-        l.isEmpty ? "" : "[" + l.map(formatString).joined(separator: ", ") + "]"
+        if l.isEmpty { return "" }
+        let parts = l.map { s in
+            let entry = formatString(s)
+            // A comma would end the entry, unless it's quoted.
+            let bare = entry.unicodeScalars.contains(",") && !entry.hasPrefix("\"")
+            return bare ? quoted(entry) : entry
+        }
+        return "[" + parts.joined(separator: ", ") + "]"
     }
 
     static func isFalse(_ v: String) -> Bool { ["false", "no", "off", "0"].contains(trimmed(v).lowercased()) }

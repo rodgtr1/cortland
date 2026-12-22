@@ -185,6 +185,21 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(Queue.renderItem(again), out)
     }
 
+    /// The Linux app's list_quotedEntriesKeepCommasAndHashes.
+    func testQuotedListEntriesKeepCommasAndHashes() throws {
+        var it = QueueItem(id: "qabcd")
+        it.sandboxAllow = ["/data/a,b", "/data/c # d"]
+        it.tests = ["adds(1, 2)", "it's, \"quoted\""]
+        let back = try XCTUnwrap(parse(Queue.renderItem(it)))
+        XCTAssertEqual(back.sandboxAllow, it.sandboxAllow)
+        XCTAssertEqual(back.tests, it.tests)
+        // By hand: bare entries, a comment, and quotes that open nothing.
+        let hand = try XCTUnwrap(parse("---\ntests: [a, 'b, c' , don't, \"d]   # why, though\n---\n"))
+        XCTAssertEqual(hand.tests, ["a", "b, c", "don't", "\"d"])
+        let indented = try XCTUnwrap(parse("---\ntests:\n  - \"adds(1, 2)\"\n  - 'c # d'\n  - e # why\n---\n"))
+        XCTAssertEqual(indented.tests, ["adds(1, 2)", "c # d", "e"])
+    }
+
     func testANewItemRoundTripsAndDefaultsArentWritten() throws {
         var it = QueueItem(id: "qabcd")
         it.title = "- starts with a dash"
