@@ -20,20 +20,20 @@ concurrency:
 
 jobs:
   build-and-test:
-    # macos-26 (and macos-latest, which is the same image) often waits 15
-    # minutes and gets no runner. macos-15 has more machines, and Xcode 26
-    # for Swift 6.2 beside its default Xcode 16.
-    runs-on: macos-15
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    # A Mac of the maintainer's runs CI (arm64, the Xcode Cortland ships
+    # with): hosted Apple silicon runners often wait 15 minutes and get no
+    # machine. Only this repository's own branches run on it, never a fork's
+    # pull request, since a self-hosted runner runs the code it's given.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/cache@v6
         with:
-          path: .build
-          # The image and Xcode are in the key: a .build from another compiler can't be reused.
-          key: ${{ runner.os }}-macos-15-xcode-26.3-spm-${{ hashFiles('Package.resolved') }}
+          # Keep .build between runs, on this machine; the next step clears the rest.
+          clean: false
+
+      - name: Clean
+        run: git clean -ffdx -e .build
 
       - name: Toolchain
         run: swift --version
@@ -41,5 +41,31 @@ jobs:
       - name: Build
         run: swift build
 
+      # The runner shares the Mac with a running Cortland, and the tests start
+      # their own cortlandd. As .cortland/test does locally, they run where
+      # they can write only to temporary folders, can't reach the real
+      # Cortland's sockets, and can't signal anything but themselves.
       - name: Test
-        run: swift test
+        run: |
+          set -euo pipefail
+          swift build --build-tests
+          bundle=$(ls -d "$(swift build --show-bin-path)"/*.xctest)
+          profile="$RUNNER_TEMP/test.sb"
+          cat > "$profile" <<'SB'
+          (version 1)
+          (allow default)
+          (deny file-write*)
+          (allow file-write* (subpath "/dev") (subpath "/private/var/folders")
+            (regex #"^/private/tmp/cortland"))
+          (deny network-outbound (subpath (param "CONFIG")) (subpath (param "SUPPORT")))
+          (deny signal)
+          (allow signal (target self) (target same-sandbox) (target children))
+          SB
+          box=(sandbox-exec -D "CONFIG=$HOME/.config/cortland" -D "SUPPORT=$HOME/Library/Application Support/Cortland" -f "$profile")
+          # Prove the sandbox works before trusting it with anything.
+          canary="$PWD/.sandbox-canary"
+          touch "$canary"
+          "${box[@]}" /bin/rm -f "$canary" 2>/dev/null || true
+          [ -e "$canary" ] || { echo "The sandbox is not working: no tests were run." >&2; exit 1; }
+          rm -f "$canary"
+          env -u CORTLAND_SOCKET_PATH -u CORTLAND_DAEMON_SOCKET -u CORTLAND_PANE_ID "${box[@]}" "$(xcrun -f xctest)" "$bundle"
