@@ -1389,15 +1389,64 @@ sys.exit(1)
         XCTAssertEqual(next["headline"] as? String, "CI failed · lint")
         XCTAssertEqual(next["action"] as? String, "start_fix")
 
-        let rerun = try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])
-        XCTAssertTrue(error(rerun).contains("Fix with an agent is for that"), "\(rerun)")
-        XCTAssertEqual(reruns(), [])
         let started = try startFix(repo, id)
         let out = try XCTUnwrap(started["result"] as? [String: Any], "\(started)")
         XCTAssertEqual(out["failed_checks"] as? [String], ["lint"])
         let brief = out["brief"] as? String ?? ""
         XCTAssertTrue(brief.contains("- lint: failed"), brief)
         XCTAssertFalse(brief.contains("- mac"), brief)
+    }
+
+    /// Beside one that was cancelled in the same run, and one in another run GitHub won't re-run.
+    func testAFailedCheckIsReRunWhenAskedAndTheCardSaysWhatCameOfIt() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        try ghFile("refusal-8", "failed to rerun: run 8 cannot be rerun; This workflow run cannot be retried\n")
+        let lint = checkRun("lint", "FAILURE", run: 7, job: 41), mac = checkRun("mac", "CANCELLED", run: 7, job: 42)
+        let id = try openPr(repo, checks: [lint, mac, checkRun("docs", "FAILURE", run: 8, job: 51)])
+        let rerun = ["action": "queue_rerun_ci", "cwd": repo.path, "id": id]
+        XCTAssertEqual((try nextStep(repo, id)["also"] as? [String: Any])?["action"] as? String, "rerun_ci")
+        XCTAssertEqual(reruns(), [], "never by itself")
+
+        let r = try control(rerun)
+        XCTAssertEqual(r["error"] as? String, "Re-run CI failed: This workflow run cannot be retried", "\(r)")
+        XCTAssertEqual(reruns(), [["run", "rerun", "7", "--failed", "-R", "github.com/o/r"],
+                                  ["run", "rerun", "8", "--failed", "-R", "github.com/o/r"]])
+        let next = try nextStep(repo, id)
+        XCTAssertEqual(next["headline"] as? String, "CI failed · docs")
+        XCTAssertEqual((next["also"] as? [String: Any])?["problem"] as? String,
+                       "Re-run CI failed: This workflow run cannot be retried")
+
+        // Only the refused one is asked for again. GitHub agrees now, and still answers with the old results.
+        try FileManager.default.removeItem(at: ghDir.appendingPathComponent("refusal-8"))
+        XCTAssertEqual(try control(rerun)["ok"] as? Bool, true)
+        XCTAssertEqual(reruns().map { $0[2] }, ["7", "8", "8"])
+        XCTAssertEqual(try nextStep(repo, id)["headline"] as? String, "CI running")
+        let again = try control(rerun)
+        XCTAssertEqual((again["result"] as? [String: Any])?["ci"] as? String, "pending", "\(again)")
+        XCTAssertEqual(reruns().count, 3)
+    }
+
+    func testAPrWhoseFailedCheckWasReRunIsLookedUpAgainSoon() throws {
+        try startDaemon(prPace: "0.05")
+        let repo = try makeRepo()
+        let id = try openPr(repo, checks: [checkRun("lint", "FAILURE", run: 7, job: 41)])
+        XCTAssertEqual(try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])["ok"] as? Bool, true)
+        // Within a paced minute (3 s here), not after five (14 s).
+        func lookups() -> Int { ghCalls().filter { $0.prefix(2) == ["pr", "view"] }.count }
+        let before = lookups()
+        try waitUntil("it's looked up again soon", timeout: 12) { lookups() >= before + 2 }
+    }
+
+    func testAFailedCheckActionsDidntRunNamesBothChoices() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        var elsewhere = checkRun("lint", "FAILURE", run: 7, job: 41)
+        elsewhere["detailsUrl"] = "https://ci.example.com/7"
+        let id = try openPr(repo, checks: [elsewhere])
+        let r = try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])
+        XCTAssertTrue(error(r).contains("Re-run them where they ran, or choose Fix with an agent"), "\(r)")
+        XCTAssertEqual(reruns(), [])
     }
 
     // MARK: - queue integration and queue audit

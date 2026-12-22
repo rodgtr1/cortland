@@ -1052,6 +1052,9 @@ final class QueuePanelViewController: NSViewController {
             }
             views.append(QueueUI.vstack(lines, spacing: 4))
         }
+        if let p = next["also"]?.objectValue?["problem"]?.stringValue {
+            views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
+        }
         if let s = c["signoff"]?.stringValue, !s.isEmpty {
             let verdict = c["verdict"]?.stringValue ?? ""
             let approved = verdict == "accept" || verdict == "approve"
@@ -1165,6 +1168,11 @@ final class QueuePanelViewController: NSViewController {
                 let b = queueButton("Fix with an agent", primary: true, wide: wide) { [weak self] in self?.startFix(id, title: title) }
                 b.isEnabled = next["enabled"]?.boolValue != false && !startingFix.contains(id)
                 out.append(b)
+                if let also = next["also"]?.objectValue, also["action"]?.stringValue == "rerun_ci" {
+                    let r = queueButton("Re-run CI", wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
+                    r.isEnabled = also["enabled"]?.boolValue != false
+                    out.append(r)
+                }
             case "go_to_agent":
                 if let uuid = UUID(uuidString: next["pane"]?.stringValue ?? "") {
                     out.append(queueButton("Go to agent", primary: true, wide: wide) { [weak self] in

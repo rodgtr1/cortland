@@ -75,7 +75,7 @@ extension Queue {
         if reruns.isEmpty { return pr }
         var pr = pr
         pr.checkList = pr.checkList.map { v in
-            guard isStopped(v), var c = v.objectValue, let r = reruns[jstr(c, "url")] else { return v }
+            guard var c = v.objectValue, jstr(c, "state") == "fail", let r = reruns[jstr(c, "url")] else { return v }
             if r.error.isEmpty {
                 for k in ["stopped", "runner"] { c[k] = nil }
                 c["state"] = .string("pending")

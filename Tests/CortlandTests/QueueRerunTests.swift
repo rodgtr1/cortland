@@ -4,7 +4,7 @@ import XCTest
 @testable import Cortland
 @testable import CortlandCore
 
-/// A PR whose checks GitHub cancelled or never started: what its recorded
+/// A PR whose checks failed, or that GitHub cancelled or never started: what its recorded
 /// answers come to, the next step, and the card. Re-run CI itself is in
 /// QueuePublishDaemonTests.
 @MainActor
@@ -134,6 +134,31 @@ final class QueueRerunTests: XCTestCase {
         XCTAssertEqual(Queue.withReruns(again, [url(42): QueueRerun(at: 1)]), again)
     }
 
+    func testAFailedCheckOffersTheFixThenAReRun() {
+        let failed = pr([check("test", "FAILURE", id: 42)])
+        func also(_ p: QueueRemotePr, gh: Bool = true) -> [String: JSONValue]? {
+            QueueNext.nextStep(view(p), gh: gh)["also"]?.objectValue
+        }
+        XCTAssertEqual(next(failed)["action"], "start_fix")
+        XCTAssertEqual(also(failed), ["action": .string("rerun_ci"), "label": .string("Re-run CI"), "enabled": .bool(true)])
+        XCTAssertEqual(also(failed, gh: false)?["enabled"], .bool(false))
+        XCTAssertTrue(QueueNext.integrationText(view(failed))
+            .contains("Next:      Fix with an agent or Re-run CI, from its card in the Queue panel"))
+        XCTAssertNil(also(pr([check("test", "CANCELLED", id: 42)])), "a stopped check has only Re-run CI")
+
+        let waiting = Queue.withReruns(failed, [url(42): QueueRerun(at: 1)])
+        XCTAssertEqual(next(waiting)["headline"], "CI running")
+        XCTAssertNil(also(waiting))
+        let refused = Queue.withReruns(failed, [url(42): QueueRerun(at: 1, error: "This workflow run cannot be retried")])
+        XCTAssertEqual(refused.checkList.first?.objectValue?["rerun_error"], .string("This workflow run cannot be retried"))
+        XCTAssertEqual(next(refused)["headline"], "CI failed · test")
+        XCTAssertEqual(also(refused)?["problem"], .string("Re-run CI failed: This workflow run cannot be retried"))
+        XCTAssertTrue(QueueNext.integrationText(view(refused)).contains("Re-run CI failed: This workflow run cannot be retried"))
+        // A check that passed keeps its result.
+        let passed = pr([check("test", "SUCCESS", id: 42)])
+        XCTAssertEqual(Queue.withReruns(passed, [url(42): QueueRerun(at: 1)]), passed)
+    }
+
     func testRefusalIsGitHubsMessage() {
         for text in ["failed to rerun: run 7 cannot be rerun; This workflow run cannot be retried\n",
                      "failed to rerun: HTTP 403: This workflow run cannot be retried (https://api.github.com/repos/o/r/actions/runs/7)\n",
@@ -192,6 +217,33 @@ final class QueueRerunTests: XCTestCase {
                     XCTAssertEqual(asked.filter { $0["action"] as? String == "queue_rerun_ci" } as NSArray,
                                    [["action": "queue_rerun_ci", "id": "sabcd", "cwd": "/r/repo"]] as NSArray)
                 }
+            }
+        }
+    }
+
+    /// A failed check's card, saved the same way: the fix first, then Re-run CI, and why GitHub refused.
+    func testAFailedChecksCardOffersTheFixThenReRunCI() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-rerun")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { setSize(13) }
+        setSize(13)
+        let failed = pr([check("test", "FAILURE", id: 42)])
+        let refused = Queue.withReruns(failed, [url(42): QueueRerun(at: 1, error: "This workflow run cannot be retried")])
+        for (name, p) in [("failed", failed), ("failed-rerun-refused", refused)] {
+            for wide in [false, true] {
+                var asked: [[String: Any]] = []
+                let vc = try panel(view(p), wide: wide) { asked.append($0) }
+                let buttons = SidebarPanelFixtures.all(vc.view, NSButton.self)
+                let titles = buttons.map(\.title)
+                let fix = try XCTUnwrap(titles.firstIndex(of: "Fix with an agent"))
+                XCTAssertEqual(titles[fix + 1], "Re-run CI", "\(titles)")
+                let says = SidebarPanelFixtures.all(vc.view, NSTextField.self).map(\.stringValue)
+                XCTAssertEqual(says.contains("Re-run CI failed: This workflow run cannot be retried"), name != "failed", "\(says)")
+                try save(vc.view, to: folder.appendingPathComponent("\(name)-\(wide ? "tab" : "sidebar").png"))
+                buttons[fix + 1].performClick(nil)
+                XCTAssertEqual(asked.filter { $0["action"] as? String == "queue_rerun_ci" } as NSArray,
+                               [["action": "queue_rerun_ci", "id": "sabcd", "cwd": "/r/repo"]] as NSArray)
+                XCTAssertFalse(asked.contains { $0["action"] as? String == "queue_start_fix" })
             }
         }
     }
