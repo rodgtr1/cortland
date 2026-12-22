@@ -1694,7 +1694,10 @@ extension Proof {
             })
             parts.append(.object(o))
         }
-        let outcome = anyFailed ? "failed" : anyPending ? "pending" : allVerified && missing == 0 ? "verified" : "needs_a_look"
+        // With no checklist nothing says the parts are everything asked, so all
+        // of them verified is still only "as far as shown": needs_a_look.
+        let outcome = anyFailed ? "failed" : anyPending ? "pending"
+            : allVerified && missing == 0 && !p.asked.isEmpty ? "verified" : "needs_a_look"
         var out: JSONObject = [
             "summary": .string(p.summary),
             "outcome": .string(outcome),

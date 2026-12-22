@@ -283,7 +283,9 @@ while True:
         XCTAssertEqual(parts[1]["cut"] as? Bool, true)
         XCTAssertLessThanOrEqual((parts[1]["output"] as? String ?? "").utf8.count, Proof.maxCommandOutput + 200)
         XCTAssertEqual(parts[1]["outcome"] as? String, "verified", "TAIL is in the tail Cortland kept")
-        XCTAssertEqual(shown["outcome"] as? String, "verified", "\(shown)")
+        // The request has no checklist, so verified parts aren't a verified whole.
+        XCTAssertEqual(shown["coverage"] as? String, "unknown", "\(shown)")
+        XCTAssertEqual(shown["outcome"] as? String, "needs_a_look", "\(shown)")
 
         // Kept in the task file, with what Cortland ran.
         try waitUntil("the task file has the proof", timeout: 20) {
