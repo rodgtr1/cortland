@@ -111,6 +111,11 @@ elif mode == "report":
 elif mode == "ask":
     state["reply"] = ipc({"action": "task_ask", "text": "Which colour should the button be?"})
     save()
+elif mode == "verify":
+    # The second item's worker gets in line behind the first's checks.
+    while "second" in os.getcwd() and not os.path.exists(os.path.join(root, "checking")): time.sleep(0.05)
+    state["reply"] = ipc({"action": "verify_run", "wait": True})
+    save()
 elif mode == "done":
     status("done")
 elif mode == "limit":
@@ -127,15 +132,15 @@ while True:
         try? mode.write(to: root.appendingPathComponent("mode"), atomically: true, encoding: .utf8)
     }
 
-    private func writeConfig(_ queue: String) throws {
+    private func writeConfig(_ queue: String, check: String = "true") throws {
         // No agent review here (QueueReviewDaemonTests has it): a reviewer would be a real CLI.
-        try ("[approval]\nmode = \"ask\"\n[verify]\ncommands = [\"true\"]\n[queue]\nworker = \"\(worker!) --session-id 1234abcd-5678\"\n"
+        try ("[approval]\nmode = \"ask\"\n[verify]\ncommands = ['\(check)']\n[queue]\nworker = \"\(worker!) --session-id 1234abcd-5678\"\n"
             + "review = \"off\"\n" + queue).write(toFile: configPath, atomically: true, encoding: .utf8)
     }
 
     @discardableResult
-    private func startDaemon(queue: String = "", build: String = "one", takeover: Bool = false) throws -> Process {
-        if !takeover { try writeConfig(queue) }
+    private func startDaemon(queue: String = "", check: String = "true", build: String = "one", takeover: Bool = false) throws -> Process {
+        if !takeover { try writeConfig(queue, check: check) }
         let p = Process()
         p.executableURL = Self.binaryDirectory.appendingPathComponent("cortlandd")
         p.arguments = ["--socket", socketPath, "--control-socket", controlSocketPath, "--config", configPath,
@@ -527,6 +532,38 @@ while True:
         let again = try ctl(["queue", "resume", id], in: repo)
         XCTAssertEqual(again.code, 1)
         XCTAssertTrue(again.err.contains("still running") || again.err.contains("running"), again.err)
+    }
+
+    func testWaitingForATurnToRunChecksIsNotRunningTimeButRunningThemIs() throws {
+        // The first item's checks hold the only permit until its worker is
+        // stopped; the second's pass at once when their turn comes.
+        try startDaemon(queue: "timeout = \"12s\"\nheavy_checks = 1\n",
+                        check: "case \"$PWD\" in *first*) touch \(root.path)/checking; sleep 120;; esac")
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("verify")
+        let first = try addReady(repo, "First")
+        let second = try addReady(repo, "Second")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let (pane, _) = try waitForRun(repo, second)
+        let started = Date()
+
+        // Time while checks run counts: the first is stopped with its checks still running.
+        try waitForState(repo, first, .review, timeout: 40)
+        XCTAssertEqual(item(repo, first).reason, "timed out after 12s: the worker was stopped")
+
+        // The second waited as long. Past its timeout and a turn of the clock (5 s), it still runs.
+        try waitUntil("the second's checks had their turn") { self.run(pane)?.reply != nil }
+        let result = try XCTUnwrap(run(pane)?.reply?["result"] as? [String: Any])
+        XCTAssertEqual(result["passed"] as? Int, 1, "\(result)")
+        XCTAssertGreaterThan(result["checks_wait_ms"] as? Int ?? 0, 8000)
+        while Date().timeIntervalSince(started) < 18 { usleep(50_000) }
+        XCTAssertEqual(item(repo, second).state, .running, item(repo, second).reason)
+
+        // Its own working time still ends it.
+        try waitForState(repo, second, .review, timeout: 40)
+        XCTAssertEqual(item(repo, second).reason, "timed out after 12s: the worker was stopped")
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 20)
     }
 
     func testAClosedWorkerIsResumedByItselfUpToAutoResumeThenGoesToReview() throws {

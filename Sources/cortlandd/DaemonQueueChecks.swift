@@ -44,6 +44,7 @@ extension DaemonServer {
             // Couldn't look: the checks run as before, and the review and you see why.
             it.uncommitted = ok ? files : []
             it.commitNote = ok ? "" : "couldn't check for uncommitted changes: \(error)"
+            self.queueSkipCheckWait(&it)
             guard Queue.apply(&it, .report) else { return }
             it.reported = Queue.now(ms: true)
             run.reports[id, default: 0] += 1  // a review's snapshot from before this is stale

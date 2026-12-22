@@ -1637,7 +1637,7 @@ extension DaemonServer {
             // checks already running in its worktree. `full` asks for every
             // check; a queue item's own worker otherwise gets one narrow check
             // when its change allows it.
-            gatedVerifyRun(client, session: s, wait: root["wait"]?.boolValue ?? false,
+            gatedVerifyRun(client, session: s, callerPane: callerPaneId, wait: root["wait"]?.boolValue ?? false,
                            full: root["full"]?.boolValue ?? false)
 
         case "new_tab", "pane_focus",

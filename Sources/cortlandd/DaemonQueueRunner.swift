@@ -307,13 +307,17 @@ extension DaemonServer {
             return
         }
         var anyRunning = false
+        gateLookAtWaits()
         let date = Date()
         for root in Array(queueRunners.keys) {
             queueSweepGoneWorkers(root)
             for var it in Queue.loadItems(Queue.queueDir(root)) {
                 guard it.state == .running || it.state == .blocked else { continue }
                 anyRunning = true
-                let why = Queue.timeoutReason(it, now: date, defaultTimeout: queueSettings.timeout)
+                // Its worker may be in line for checks now: that isn't running time.
+                var timed = it
+                if let wait = checkWaits[queueWorkerPane(it)] { Queue.skipCheckWait(&timed, from: wait.since, to: date) }
+                let why = Queue.timeoutReason(timed, now: date, defaultTimeout: queueSettings.timeout)
                 if !why.isEmpty {
                     queueStopWorker(root, &it, reason: why,
                                     timedOutAfter: Queue.timeoutLimit(it, defaultTimeout: queueSettings.timeout))
@@ -325,6 +329,40 @@ extension DaemonServer {
             if !queueRunners[root, default: QueueRunner(root: root)].resumeWaiting.isEmpty { anyRunning = true }
         }
         if !anyRunning { queueClockAt = nil }
+    }
+
+    // MARK: - Waiting for a turn to run checks
+
+    /// Takes a pane's wait for heavy checks out of its item's running time,
+    /// when it's a queue item's worker.
+    func queueSkipCheckWait(_ pane: String, from: Date, to: Date) {
+        guard let ref = taskOfWorker(paneId: pane), let t = tasks[ref.id], !t.queueRoot.isEmpty else { return }
+        let qdir = Queue.queueDir(t.queueRoot)
+        guard case .success(var it) = Queue.loadItem(qdir, queueTaskItem(t)), it.task == t.id,
+              it.workerId == t.workers[ref.index].id else { return }
+        let before = it.runningSince
+        Queue.skipCheckWait(&it, from: from, to: to)
+        if it.runningSince != before { _ = Queue.saveItem(qdir, it) }
+    }
+
+    /// The same for a wait still going, up to now, before `it` stops running
+    /// (a question, a report): the caller saves it.
+    func queueSkipCheckWait(_ it: inout QueueItem) {
+        let pane = queueWorkerPane(it)
+        guard let wait = checkWaits[pane] else { return }
+        let date = Date()
+        Queue.skipCheckWait(&it, from: wait.since, to: date)
+        checkWaits[pane] = CheckWait(since: date, seen: date)
+    }
+
+    /// Waits so far, saved for the cortlandd taking over.
+    func queueSaveCheckWaits() {
+        gateLookAtWaits()
+        let date = Date()
+        for (pane, wait) in checkWaits {
+            checkWaits[pane] = CheckWait(since: date, seen: date)
+            queueSkipCheckWait(pane, from: wait.since, to: date)
+        }
     }
 
     // MARK: - Ticks
@@ -777,6 +815,7 @@ extension DaemonServer {
             queueReportCommitted(root, item.id, task: t.id, report: lastLog("report"))
         case "question":
             let question = lastLog("question")
+            queueSkipCheckWait(&item)
             // To the item's lead first, else yours (DaemonQueueLead.swift).
             if Queue.apply(&item, .ask, reason: Queue.shortReason(question)) {
                 _ = Queue.saveItem(qdir, item)
@@ -797,6 +836,7 @@ extension DaemonServer {
         case "agent_state":
             switch state {
             case "ready" where item.state == .running:
+                queueSkipCheckWait(&item)
                 if Queue.apply(&item, .ask, reason: "\(Queue.promptReason) in pane \(shortIdOf(paneId: child))") {
                     _ = Queue.saveItem(qdir, item)
                     queueNeedsYou(root, item, pane: child)
@@ -844,6 +884,7 @@ extension DaemonServer {
             run.on = false
             run.paused = "\(item.id)'s worker hit a usage limit (\"\(limit)\"). Start the runner again once it has reset."
             queueSaveRunner(root)
+            queueSkipCheckWait(&item)
             if Queue.apply(&item, .ask, reason: "\(Queue.limitReason): \(limit)") {
                 _ = Queue.saveItem(Queue.queueDir(root), item)
                 queueNeedsYou(root, item, pane: pane)
@@ -878,6 +919,7 @@ extension DaemonServer {
         }
         clock.clear()
         run.idle[item.workerId] = clock
+        queueSkipCheckWait(&item)
         guard Queue.apply(&item, .ask, reason: Queue.idleBlockedReason(shortIdOf(paneId: pane))) else { return }
         _ = Queue.saveItem(Queue.queueDir(root), item)
         logToTask(item.task, from: "Cortland", to: "you", kind: "note",

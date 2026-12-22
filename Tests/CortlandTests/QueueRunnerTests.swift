@@ -193,6 +193,35 @@ final class QueueRunnerTests: XCTestCase {
         XCTAssertEqual(Queue.timeoutReason(it, now: start + 99_999, defaultTimeout: "off"), "")
     }
 
+    func testAWaitForHeavyChecksIsNotRunningTime() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var it = item("qaaaa")
+        Queue.apply(&it, .start, now: start)
+        // 10 minutes of work, then two hours in line for checks: 10 minutes in, still running.
+        Queue.skipCheckWait(&it, from: start + 600, to: start + 600 + 7200)
+        XCTAssertEqual(it.state, .running)
+        XCTAssertEqual(Queue.runSeconds(it, now: start + 7800), 600)
+        XCTAssertEqual(Queue.timeoutReason(it, now: start + 7800, defaultTimeout: "1h"), "")
+        // What it does from there (its checks running included) counts up to the hour.
+        XCTAssertEqual(Queue.timeoutReason(it, now: start + 7800 + 2999, defaultTimeout: "1h"), "")
+        XCTAssertEqual(Queue.timeoutReason(it, now: start + 7800 + 3000, defaultTimeout: "1h"),
+                       "timed out after 1h: the worker was stopped")
+
+        // Blocked for part of a wait: only what's in the current stretch is left out, once.
+        Queue.apply(&it, .ask, reason: "a question", now: start + 7800)
+        XCTAssertEqual(it.ranSecs, 600)
+        Queue.skipCheckWait(&it, from: start + 7800, to: start + 8000)
+        XCTAssertEqual(it.ranSecs, 600)
+        Queue.apply(&it, .answer, now: start + 9000)
+        Queue.skipCheckWait(&it, from: start + 7800, to: start + 9500)
+        XCTAssertEqual(Queue.runSeconds(it, now: start + 9500), 600)
+        XCTAssertEqual(Queue.runSeconds(it, now: start + 9600), 700)
+        // A wait that ended before this stretch changes nothing.
+        let since = it.runningSince
+        Queue.skipCheckWait(&it, from: start + 100, to: start + 200)
+        XCTAssertEqual(it.runningSince, since)
+    }
+
     func testAnAutomaticResumeRestartsTheClock() {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         var it = item("qaaaa")

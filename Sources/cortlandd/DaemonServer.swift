@@ -376,6 +376,9 @@ final class DaemonServer {
     var checkGate = CheckGate()
     /// Each permit's callers, by ticket.
     var gateTickets: [Int: GateTicket] = [:]
+    /// Panes in line for a permit with `verify --wait`: kept out of a queue
+    /// item's running time.
+    var checkWaits: [String: CheckWait] = [:]
     /// The attached window leaves headless sessions' checks to cortlandd, even
     /// one it shows (WindowAttach `headlessChecks`).
     var windowHeadlessChecks = false
