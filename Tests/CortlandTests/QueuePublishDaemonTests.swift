@@ -516,11 +516,23 @@ sys.exit(1)
 
     /// A pre-push hook that takes `seconds`, marking its start; nil for none.
     private func prePush(_ repo: URL, seconds: Int?) throws {
+        try prePush(repo, waiting: seconds.map { "sleep \($0)" })
+    }
+
+    private var hookRelease: URL { root.appendingPathComponent("hook-release") }
+
+    /// A pre-push hook that holds the push until `hookRelease` exists (20 s at
+    /// most, so a failed test leaves no hook behind).
+    private func prePushHeld(_ repo: URL) throws {
+        try prePush(repo, waiting: "i=0; while [ ! -e '\(hookRelease.path)' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done")
+    }
+
+    private func prePush(_ repo: URL, waiting: String?) throws {
         let hook = repo.appendingPathComponent(".git/hooks/pre-push")
         try? FileManager.default.removeItem(at: hook)
-        guard let seconds else { return }
+        guard let waiting else { return }
         try FileManager.default.createDirectory(at: hook.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try "#!/bin/sh\ntouch '\(root.path)/hook-started'\nsleep \(seconds)\n".write(to: hook, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\ntouch '\(root.path)/hook-started'\n\(waiting)\n".write(to: hook, atomically: true, encoding: .utf8)
         chmod(hook.path, 0o755)
     }
 
@@ -555,7 +567,7 @@ sys.exit(1)
             let old = try startDaemon(extra: ["CORTLAND_DAEMON_BUILD_ID": "one"])
             let repo = try makeRepo()
             let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
-            try prePush(repo, seconds: 8)
+            try prePushHeld(repo)
             let fd = try DaemonSocket.connect(controlSocketPath)
             defer { Darwin.close(fd) }
             var data = try JSONSerialization.data(withJSONObject: ["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
@@ -576,12 +588,13 @@ sys.exit(1)
             XCTAssertNotNil(try card(repo, a.id))
             XCTAssertTrue(old.isRunning, "the old one waits for its push")
             XCTAssertEqual(try originHead(a.branch), "")
+            try "".write(to: hookRelease, atomically: true, encoding: .utf8)
             try waitUntil("the old one is done") { !old.isRunning }
             XCTAssertEqual(try originHead(a.branch), a.commit)
 
             new.terminate()
             new.waitUntilExit()
-            for f in ["repo", "origin.git", "hook-started"] { try FileManager.default.removeItem(at: root.appendingPathComponent(f)) }
+            for f in ["repo", "origin.git", "hook-started", "hook-release"] { try FileManager.default.removeItem(at: root.appendingPathComponent(f)) }
             try "[]".write(to: ghDir.appendingPathComponent("prs.json"), atomically: true, encoding: .utf8)
         }
     }

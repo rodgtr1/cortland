@@ -135,10 +135,20 @@ while True:
         "[verify]\ncommands = [{ name = \"t\", run = \"\(checkCommand(sleep: sleep))\" }]\n" + extra
     }
 
-    private func checkCommand(sleep: Double = 0) -> String {
+    /// Checks as verifyTable's, each running until `checksRelease` exists (20 s at most).
+    private func heldVerifyTable() -> String {
+        let hold = "i=0; while [ ! -e \(checksRelease.path) ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done"
+        return "[verify]\ncommands = [{ name = \"t\", run = \"\(checkCommand(waiting: hold))\" }]\n"
+    }
+
+    private var checksRelease: URL { root.appendingPathComponent("checks-release") }
+
+    private func checkCommand(sleep: Double = 0) -> String { checkCommand(waiting: "sleep \(sleep)") }
+
+    private func checkCommand(waiting: String) -> String {
         let runs = root.appendingPathComponent("runs").path
         let pass = root.appendingPathComponent("pass").path
-        return "echo run >> \(runs); sleep \(sleep); test -f \(pass) || { echo BOOM; exit 1; }"
+        return "echo run >> \(runs); \(waiting); test -f \(pass) || { echo BOOM; exit 1; }"
     }
 
     private var runs: Int {
@@ -812,7 +822,7 @@ while True:
     }
 
     func testHeavyChecksInWorktreesOfOneRepositoryTakeTurns() throws {
-        try startDaemon(config: "[queue]\nheavy_checks = 1\n" + verifyTable(sleep: 3))
+        try startDaemon(config: "[queue]\nheavy_checks = 1\n" + heldVerifyTable())
         try "".write(to: root.appendingPathComponent("pass"), atomically: true, encoding: .utf8)
         let repo = try makeRepo()
         let tree = root.appendingPathComponent("wt")
@@ -832,6 +842,9 @@ while True:
         XCTAssertTrue((told["reason"] as? String ?? "").hasPrefix("waiting for heavy checks: 1 of 1 at once in repo running"),
                       "\(told)")
         XCTAssertEqual(runs, 1, "B's checks haven't started")
+        usleep(1_600_000)  // the wait B reports below, 1.5 s or more, is already counting
+        XCTAssertEqual(runs, 1, "B's checks haven't started")
+        try "".write(to: checksRelease, atomically: true, encoding: .utf8)
 
         let ra = try XCTUnwrap(try answer(first)["result"] as? [String: Any])
         let rb = try XCTUnwrap(try answer(second)["result"] as? [String: Any])
@@ -845,11 +858,13 @@ while True:
         let other = try makeRepo("other")
         let (leadC, taskC) = try startLead(in: other)
         let c = try startWorker(lead: leadC, task: taskC)
+        try FileManager.default.removeItem(at: checksRelease)
         try "x\n".write(to: repo.appendingPathComponent("changed.txt"), atomically: true, encoding: .utf8)
         let busy = try post(a, ["action": "verify_run", "wait": true, "full": true])
         try waitUntil("A's checks start again") { self.runs == 3 }
         let free = try XCTUnwrap(try sendControl(["action": "verify_run", "pane_id": c.pane])["result"] as? [String: Any])
         XCTAssertEqual(free["status"] as? String, "running", "\(free)")
+        try "".write(to: checksRelease, atomically: true, encoding: .utf8)
         _ = try answer(busy)
     }
 
