@@ -238,6 +238,20 @@ final class QueueRunnerTests: XCTestCase {
         XCTAssertEqual(Queue.rateLimitLine("all tests passed\n"), "")
     }
 
+    func testAnAPIErrorLineIsFound() {
+        let screen = "  Messages in <cortland from=\"…\"> come from the lead\n\n"
+            + "\u{2237} API Error: Can't reach the API server \u{2014} check your internet or DNS \n  (ENOTFOUND)\n"
+            + "                                        ✔ Update installed\n❯ Send a message to try again\n"
+        XCTAssertEqual(Queue.apiErrorLine(screen),
+                       "API Error: Can't reach the API server \u{2014} check your internet or DNS (ENOTFOUND)")
+        XCTAssertEqual(Queue.apiErrorLine("all tests passed\nthe API error handling looks right\n"), "")
+        XCTAssertEqual(Queue.apiErrorLine("// API Error handling\nfunc retry() {}\n"), "", "a heading, not Claude's error")
+        var it = QueueItem(id: "q1")
+        it.state = .blocked
+        it.reason = "\(Queue.apiErrorReason) in pane ab12: API Error: 500"
+        XCTAssertEqual(Queue.blockedKind(it), "api_error")
+    }
+
     // MARK: - auto_resume: in the worker's own conversation
 
     func testLaunchConversationOfEachAgent() {

@@ -117,6 +117,11 @@ elif mode == "limit":
     print("Claude usage limit reached. Your limit will reset at 5pm.", flush=True)
     time.sleep(0.5)
     status("done")
+elif mode == "apierror":
+    print("\u2237 API Error: Can't reach the API server \u2014 check your internet or DNS", flush=True)
+    print("  (ENOTFOUND)", flush=True)
+    time.sleep(0.5)
+    status("done")
 while True:
     time.sleep(1)
 """#
@@ -477,6 +482,21 @@ while True:
         let state = Queue.loadRunner(Queue.queueDir(repo.path))
         XCTAssertFalse(state.on)
         XCTAssertFalse(state.paused.isEmpty)
+    }
+
+    func testATurnEndedOnAnAPIErrorBlocksTheItemAtOnce() throws {
+        try startDaemon(queue: "idle_timeout = \"1h\"\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("apierror")
+        let id = try addReady(repo, "No network")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitForState(repo, id, .blocked, timeout: 30)
+        let it = item(repo, id)
+        XCTAssertEqual(Queue.blockedKind(it), "api_error", it.reason)
+        XCTAssertTrue(it.reason.contains("Can't reach the API server"), it.reason)
+        XCTAssertTrue(it.reason.contains("(ENOTFOUND)"), it.reason)
+        XCTAssertEqual(try status(repo)["running"] as? Bool, true, "an API error doesn't pause the runner")
     }
 
     func testAnIdleWorkerIsNudgedOnceThenBlocked() throws {

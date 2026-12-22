@@ -1213,7 +1213,7 @@ final class QueuePanelViewController: NSViewController {
             return out
         case "blocked":
             var out: [NSView] = []
-            if let pane = c["pane"]?.stringValue, let uuid = UUID(uuidString: pane) {
+            if let pane = c["pane"]?.stringValue, UUID(uuidString: pane) != nil {
                 out.append(queueButton("Answer\u{2026}", primary: true, wide: wide) { [weak self] in self?.answer(id, pane: pane) })
                 let draft = QueueDraft(c["draft"]?.objectValue)
                 if !draft.isAsking {
@@ -1222,7 +1222,7 @@ final class QueuePanelViewController: NSViewController {
                         self?.askAgent(id, another: another)
                     })
                 }
-                out.append(queueButton("Go to pane", wide: wide) { [weak self] in self?.delegate?.queuePanel(goToPane: uuid) })
+                out.append(queueButton("Open", wide: wide) { [weak self] in self?.openItem(id) })
             }
             out.append(queueButton("Retry", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_retry", id) })
             return out
@@ -1329,6 +1329,7 @@ final class QueuePanelViewController: NSViewController {
             wide: true,
             onClick: { [weak self] in self?.openDrawer(id) }
         )
+        station.onDoubleClick = { [weak self] in self?.openItem(id) }
         station.identifier = NSUserInterfaceItemIdentifier("queueStation-\(id)")
         return station
     }
@@ -1500,6 +1501,7 @@ final class QueuePanelViewController: NSViewController {
         row.spacing = 5
         if let lines { row.addFixLines(lines, dot: dot, dotSize: dotSize, x0: 5, step: 14) }
         row.onClick = { [weak self] in self?.openDrawer(id) }
+        row.onDoubleClick = { [weak self] in self?.openItem(id) }
         row.identifier = NSUserInterfaceItemIdentifier("queueStation-\(id)")
         return row
     }
@@ -1673,11 +1675,8 @@ final class QueuePanelViewController: NSViewController {
             let base = it["base"]?.stringValue ?? ""
             out.append(("Open diff", { [weak self] in self?.delegate?.queuePanel(openDiff: wt, base: base) }))
         }
-        if let pane = it["pane"]?.stringValue, let uuid = UUID(uuidString: pane) {
-            out.append(("Go to pane", { [weak self] in self?.delegate?.queuePanel(goToPane: uuid) }))
-        }
-        if let rpane = it["reviewer_pane"]?.stringValue, let uuid = UUID(uuidString: rpane) {
-            out.append(("Go to reviewer", { [weak self] in self?.delegate?.queuePanel(goToPane: uuid) }))
+        if let id = it["id"]?.stringValue, !itemPanes(it).isEmpty {
+            out.append(("Open", { [weak self] in self?.openItem(id, it) }))
         }
         return out
     }
@@ -2124,6 +2123,23 @@ final class QueuePanelViewController: NSViewController {
             guard let self else { return }
             guard ok, let wt = res["worktree"]?.stringValue else { return self.say(error, true) }
             self.delegate?.queuePanel(openDiff: wt, base: res["base"]?.stringValue ?? "")
+        }
+    }
+
+    /// An item's worker and its reviewer, as many as are running.
+    private func itemPanes(_ it: Object) -> [UUID] {
+        ["pane", "reviewer_pane"].compactMap { it[$0]?.stringValue.flatMap(UUID.init(uuidString:)) }
+    }
+
+    /// Open: the item's worker and reviewer together in one tab, or the tab
+    /// they're already in, as a stack's Open tab does.
+    func openItem(_ id: String, _ item: Object? = nil) {
+        guard let it = item ?? model.itemsById[id] else { return }
+        let panes = itemPanes(it)
+        let title = it["title"]?.stringValue ?? id
+        guard !panes.isEmpty else { return say("No worker of \(title) is running.", true) }
+        if delegate?.queuePanel(openStackTab: "Queue · \(title)", panes: panes) != true {
+            say("No worker of \(title) could be opened.", true)
         }
     }
 

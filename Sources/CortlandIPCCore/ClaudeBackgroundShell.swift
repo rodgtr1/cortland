@@ -70,7 +70,10 @@ extension AgentStatusReport {
     /// exits. `hasBackgroundShell` is asked only for such a Stop.
     public static func claudeStatus(requested: Status, payload: [String: Any],
                                     hasBackgroundShell: () -> Bool) -> Status {
+        // A turn ended by an API error (StopFailure) reads done; if Claude wakes
+        // again, its next hook marks it busy.
         guard requested == .done, payload["terminationReason"] == nil,
+              payload["hook_event_name"] as? String != "StopFailure",
               payload["transcript_path"] != nil, hasBackgroundShell() else { return requested }
         return .busy
     }

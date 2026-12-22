@@ -140,15 +140,17 @@ extension Queue {
     public static let sandboxReason = "sandbox denied"
     public static let limitReason = "usage limit"
     public static let idleReason = "idle without reporting"
+    public static let apiErrorReason = "API error"
 
     /// What a blocked item waits on, from the start of its reason: "prompt",
-    /// "sandbox", "limit", "idle" or "question"; empty unless blocked.
+    /// "sandbox", "limit", "idle", "api_error" or "question"; empty unless blocked.
     public static func blockedKind(_ it: QueueItem) -> String {
         guard it.state == .blocked else { return "" }
         if it.reason.hasPrefix(promptReason) { return "prompt" }
         if it.reason.lowercased().hasPrefix(sandboxReason) { return "sandbox" }
         if it.reason.hasPrefix(limitReason) { return "limit" }
         if it.reason.hasPrefix(idleReason) { return "idle" }
+        if it.reason.hasPrefix(apiErrorReason) { return "api_error" }
         return "question"
     }
 
@@ -562,6 +564,21 @@ extension Queue {
         let from = max(0, last.range.location - 120)
         return String(simplified(ns.substring(with: NSRange(location: from, length: last.range.location + last.range.length - from)))
             .prefix(300))
+    }
+
+    /// The line on a worker's screen where its CLI says its turn ended on an
+    /// API error ("API Error: Can't reach the API server…"), with the line
+    /// after it when the message wraps; empty when there's none.
+    public static func apiErrorLine(_ screen: String) -> String {
+        let lines = screen.components(separatedBy: "\n")
+        guard let i = lines.lastIndex(where: { $0.range(of: #"^\W*API Error:"#, options: [.regularExpression, .caseInsensitive]) != nil })
+        else { return "" }
+        var text = simplified(lines[i].replacingOccurrences(of: #"^[^A-Za-z]+"#, with: "", options: .regularExpression))
+        if i + 1 < lines.count {
+            let next = simplified(lines[i + 1])
+            if next.hasPrefix("(") || (!next.isEmpty && next.first?.isLowercase == true) { text += " " + next }
+        }
+        return String(text.prefix(300))
     }
 
     // MARK: - Resume

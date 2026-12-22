@@ -482,7 +482,7 @@ final class QueuePanelTests: XCTestCase {
             vc.needsActions(needs.first { $0["role"]?.stringValue == role } ?? [:]).compactMap { ($0 as? NSButton)?.title }
         }
         XCTAssertEqual(titles("review"), ["Accept", "Send back\u{2026}", "Open diff", "Decide"])
-        XCTAssertEqual(titles("blocked"), ["Answer\u{2026}", "Ask an agent", "Go to pane", "Retry"])
+        XCTAssertEqual(titles("blocked"), ["Answer\u{2026}", "Ask an agent", "Open", "Retry"])
         XCTAssertEqual(titles("stale"), ["Retry", "Drop"])
 
         d.replies["queue_accept"] = ["ok": true, "result": [:] as [String: Any]]
@@ -497,8 +497,9 @@ final class QueuePanelTests: XCTestCase {
         vc.answer("q2", pane: pane.uuidString)
         XCTAssertEqual(d.asked.last as NSDictionary?,
                        ["action": "pane_message", "pane_id": pane.uuidString, "text": "Use the second"] as NSDictionary)
-        button(vc.view, "Go to pane")?.performClick(nil)
-        XCTAssertEqual(spy.panes, [pane])
+        button(vc.view, "Open")?.performClick(nil)
+        XCTAssertEqual(spy.stackTabs.last?.0, "Queue · B")
+        XCTAssertEqual(spy.stackTabs.last?.1, [pane])
         vc.askText = { _, _, _ in nil }
         let before = d.asked.count
         vc.sendBack("q1")
@@ -537,7 +538,15 @@ final class QueuePanelTests: XCTestCase {
         button(vc.view, "Open tab")?.performClick(nil)
         XCTAssertEqual(spy.stackTabs.first?.0, "Queue · Parser")
         XCTAssertEqual(spy.stackTabs.first?.1, [a, b, r])
-        XCTAssertTrue(vc.drawerActions(vc.model.itemsById["q2"] ?? [:]).map(\.title).contains("Go to reviewer"))
+        // An item's Open: its worker and its reviewer, in one tab.
+        let q2 = vc.drawerActions(vc.model.itemsById["q2"] ?? [:])
+        XCTAssertEqual(q2.filter { $0.title.hasPrefix("Go to") }.count, 0)
+        q2.first { $0.title == "Open" }?.run()
+        XCTAssertEqual(spy.stackTabs.last?.0, "Queue · Two")
+        XCTAssertEqual(spy.stackTabs.last?.1, [b, r])
+        vc.openItem("q9")
+        vc.openItem("q3", ["id": .string("q3"), "title": .string("Three")])
+        XCTAssertEqual(vc.notice, "No worker of Three is running.")
         vc.openStackTab("s9", title: "Nothing")
         XCTAssertEqual(vc.notice, "No worker of Nothing is running.")
     }
@@ -566,7 +575,7 @@ final class QueuePanelTests: XCTestCase {
         }
         let actions = vc.drawerActions(vc.drawerItem ?? [:]).map(\.title)
         XCTAssertEqual(actions, ["Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop",
-                                 "Open spec", "Open diff", "Go to pane"])
+                                 "Open spec", "Open diff", "Open"])
         vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Open diff" }?.run()
         XCTAssertEqual(spy.diffs.first?.0, wt)
         vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Open spec" }?.run()
@@ -1162,9 +1171,23 @@ final class QueuePanelTests: XCTestCase {
             XCTAssertEqual(d.asked.first?["id"] as? String, "q1")
             XCTAssertNil(vc.drawerId)
             let again = try XCTUnwrap(find(vc.view) { $0.identifier?.rawValue == "queueStation-q1" })
-            let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
-                                                         windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
-            again.mouseUp(with: click)
+            func up(_ count: Int) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
+                                                 windowNumber: 0, context: nil, eventNumber: 0, clickCount: count, pressure: 0))
+            }
+            func waitOutDoubleClick() {
+                RunLoop.main.run(until: Date().addingTimeInterval(NSEvent.doubleClickInterval + 0.2))
+            }
+            // A double-click opens the item (nothing runs here), not its details.
+            again.mouseUp(with: try up(1))
+            again.mouseUp(with: try up(2))
+            waitOutDoubleClick()
+            XCTAssertNil(vc.drawerId)
+            XCTAssertTrue(vc.notice.hasPrefix("No worker of"), vc.notice)
+            // A single click opens its details, once the double-click interval is past.
+            again.mouseUp(with: try up(1))
+            XCTAssertNil(vc.drawerId)
+            waitOutDoubleClick()
             XCTAssertEqual(vc.drawerId, "q1")
         }
     }
