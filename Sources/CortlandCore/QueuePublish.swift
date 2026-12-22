@@ -71,6 +71,10 @@ public struct QueueRemotePr: Equatable, Sendable {
     public var checkList: [JSONValue] = []
     public var mergeable = ""
     public var mergeState = ""
+    /// What came of Update branch at this head (QueueRerun.swift): asked for
+    /// and not there yet, or why GitHub refused.
+    public var updating = false
+    public var updateError = ""
     /// For watching it: since when it has had that head, lookups failed in a
     /// row, and when the next one is due.
     public var headSince: Int64 = 0
@@ -112,6 +116,8 @@ public struct QueueIntegrationFacts {
     /// started a fix there (0: none).
     public var fixTip = ""
     public var fixCommits = 0
+    /// Whether commit `head` is `from` with nothing on top but merges of the PR's base.
+    public var onlyBaseMerges: ((_ from: String, _ head: String) -> Bool)?
     public init() {}
 }
 
@@ -528,6 +534,8 @@ extension Queue {
                 if !f.pr.headRefOid.isEmpty { p["head"] = .string(f.pr.headRefOid) }
                 if !f.pr.mergeable.isEmpty { p["mergeable"] = .string(f.pr.mergeable) }
                 if !f.pr.mergeState.isEmpty { p["merge_state"] = .string(f.pr.mergeState) }
+                if f.pr.updating { p["updating"] = .bool(true) }
+                if !f.pr.updateError.isEmpty { p["update_error"] = .string(f.pr.updateError) }
                 if !f.pr.checks.isEmpty { p["ci"] = .object(["state": .string(f.pr.checks), "checks": .array(f.pr.checkList)]) }
             }
             out["pr"] = .object(p)
@@ -731,9 +739,11 @@ extension Queue {
         if remoteHead.isEmpty {
             return set("diverged", "origin has no \(u.prBranch) (\(prName)'s head branch)", "resolve")
         }
-        // One that already has the fix is what Update PR would push.
+        // One that already has the fix is what Update PR would push. And
+        // Update branch, here or on GitHub, only merged the base in.
         let external = !u.publishedCommit.isEmpty && remoteHead != u.publishedCommit
             && !(f.fixCommits > 0 && remoteHead == f.fixTip)
+            && f.onlyBaseMerges?(u.publishedCommit, remoteHead) != true
         if external { out["external_push"] = .bool(true) }
         if f.fixCommits > 0 {
             guard let forward = contains(remoteHead, f.fixTip) else {
@@ -749,6 +759,11 @@ extension Queue {
         if missing.isEmpty {
             if remoteHead == acceptedCommit {
                 return set("published", "\(prName) has \(sha7(acceptedCommit)), everything accepted", "none")
+            }
+            if f.onlyBaseMerges?(acceptedCommit, remoteHead) == true {
+                out["updated_head"] = .string(remoteHead)
+                return set("published", "\(prName) has \(sha7(acceptedCommit)), everything accepted, with \(f.pr.baseRefName) merged "
+                    + "in (\(sha7(remoteHead)))", "none")
             }
             return set("diverged", "origin's \(u.prBranch) is at \(sha7(remoteHead)), with commits that weren't accepted (pushed "
                 + "from elsewhere; accepted: \(sha7(acceptedCommit)))", "resolve")

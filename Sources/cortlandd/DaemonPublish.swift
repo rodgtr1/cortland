@@ -47,8 +47,10 @@ extension QI {
 
     /// What a PR publishes is the accepted commit (`commit`, of item `of`),
     /// never the branch as it is later: checked here as publishing starts.
-    /// Empty when it holds, else why not and what to do.
-    static func pinnedHolds(_ root: String, branch: String, commit: String, of: String, accepted: [String: String]) -> String {
+    /// Empty when it holds, else why not and what to do. `updated`: a tip that
+    /// only has the PR's base merged in, which is fine too.
+    static func pinnedHolds(_ root: String, branch: String, commit: String, of: String, accepted: [String: String],
+                            updated: String = "") -> String {
         if commit.isEmpty {
             return "Nothing was pushed: Cortland has no record of which commit of \(branch) was accepted (\(of) was "
                 + "accepted before accepted commits were kept, or its branch couldn't be read then). Retry \(of) to run it "
@@ -59,7 +61,7 @@ extension QI {
         }
         let tip = git(root, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)^{commit}"]).out
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if tip != commit {
+        if tip != commit && (updated.isEmpty || tip != updated) {
             let added = !tip.isEmpty && git(root, ["merge-base", "--is-ancestor", commit, tip]).ok
             if added {
                 let n = git(root, ["rev-list", "--count", commit + ".." + tip]).out.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -269,6 +271,7 @@ extension QI {
         }
         // Pushed to by someone else since Cortland published it.
         let foreign = !published.isEmpty && remote != published
+            && !onlyBaseMerges(root, from: published, to: remote, base: b, cache: cache)
         if foreign { out["published_commit"] = .string(published) }
         if foreign && preview {
             out["foreign_push"] = .bool(true)
@@ -872,7 +875,10 @@ extension DaemonServer {
             defer { publishing.leave() }
             var res = QI.publish(plan, cache: cache)
             if accepting && res["error"] == nil {
-                res["fix_commits"] = .number(Double(QI.countCommits(root, from: accepted, to: commit)))
+                // Without the merges Update branch made, which the fix was built on.
+                let had = res["remote_head"]?.stringValue ?? "", onto = res["base"]?.stringValue ?? ""
+                let from = QI.onlyBaseMerges(root, from: accepted, to: had, base: onto, cache: cache) ? had : accepted
+                res["fix_commits"] = .number(Double(QI.countCommits(root, from: from, to: commit)))
             }
             return res
         }) { [weak self] res in

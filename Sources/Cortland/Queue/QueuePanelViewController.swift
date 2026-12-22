@@ -1052,8 +1052,10 @@ final class QueuePanelViewController: NSViewController {
             }
             views.append(QueueUI.vstack(lines, spacing: 4))
         }
-        if let p = next["also"]?.objectValue?["problem"]?.stringValue {
-            views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
+        for beside in ["also", "update"] {
+            if let p = next[beside]?.objectValue?["problem"]?.stringValue {
+                views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
+            }
         }
         if let s = c["signoff"]?.stringValue, !s.isEmpty {
             let verdict = c["verdict"]?.stringValue ?? ""
@@ -1186,10 +1188,21 @@ final class QueuePanelViewController: NSViewController {
             default:
                 break
             }
+            var update: [NSView] = []
+            if let o = next["update"]?.objectValue {
+                let b = queueButton(o["label"]?.stringValue ?? "Update branch", wide: wide) { [weak self] in
+                    self?.act("queue_update_branch", id)
+                }
+                b.isEnabled = o["enabled"]?.boolValue != false
+                update = [b]
+            }
+            let onlyView = out.isEmpty
+            if !onlyView { out += update }
             if let url = next["view_url"]?.stringValue, let u = URL(string: url) {
                 // The next step when its PR is open and nothing else is to do.
-                out.append(queueButton("View PR", primary: out.isEmpty, wide: wide) { [weak self] in self?.openURL(u) })
+                out.append(queueButton("View PR", primary: onlyView, wide: wide) { [weak self] in self?.openURL(u) })
             }
+            if onlyView { out += update }
             if let branch = ready["branch"]?.stringValue, !branch.isEmpty {
                 out.append(queueButton("Copy branch", wide: wide) { [weak self] in
                     NSPasteboard.general.clearContents()
@@ -1325,7 +1338,7 @@ final class QueuePanelViewController: NSViewController {
                 dot: f["dot"]?.stringValue ?? "ring",
                 role: f["role"]?.stringValue ?? "",
                 label: f["label"]?.stringValue ?? fid,
-                status: f["timing"]?.stringValue ?? f["status"]?.stringValue ?? "",
+                status: Self.stationStatus(f),
                 depth: f["depth"]?.intValue ?? 1,
                 onClick: { [weak self] in self?.openDrawer(fid) } as (() -> Void)?
             )
@@ -1334,7 +1347,7 @@ final class QueuePanelViewController: NSViewController {
             dot: s["dot"]?.stringValue ?? "ring",
             role: s["role"]?.stringValue ?? "",
             label: s["label"]?.stringValue ?? id,
-            status: s["timing"]?.stringValue ?? s["status"]?.stringValue ?? "",
+            status: Self.stationStatus(s),
             showConnector: showConnector,
             connectorDone: s["role"]?.stringValue == "done",
             fixes: fixTuples,
@@ -1345,6 +1358,12 @@ final class QueuePanelViewController: NSViewController {
         station.onDoubleClick = { [weak self] in self?.openItem(id) }
         station.identifier = NSUserInterfaceItemIdentifier("queueStation-\(id)")
         return station
+    }
+
+    /// The line under a station's label: its PR, if any, then its status. The PR comes first, as the line can be cut.
+    private static func stationStatus(_ s: Object) -> String {
+        [s["pr_label"]?.stringValue ?? "", s["timing"]?.stringValue ?? s["status"]?.stringValue ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// "Mark ready" or "Move to draft", when the item's state allows one.
@@ -1497,8 +1516,7 @@ final class QueuePanelViewController: NSViewController {
         let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: dotSize)
         let text = QueueUI.vstack([
             QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wraps: false),
-            QueueUI.label(s["timing"]?.stringValue ?? s["status"]?.stringValue ?? "", style: .secondary, color: AppTheme.secondaryText,
-                          wraps: false),
+            QueueUI.label(Self.stationStatus(s), style: .secondary, color: AppTheme.secondaryText, wraps: false),
         ], spacing: 1)
         let line = QueueUI.hstack([dot, text], spacing: 6)
         var parts: [NSView] = [line]
@@ -1531,7 +1549,7 @@ final class QueuePanelViewController: NSViewController {
         var views: [NSView] = [QueueUI.label(line, style: .body, wide: wide, wraps: false)]
         for s in (run["stations"]?.arrayValue ?? []).compactMap(\.objectValue) {
             let id = s["id"]?.stringValue ?? ""
-            let labelText = "\(s["label"]?.stringValue ?? id) · \(s["status"]?.stringValue ?? "")"
+            let labelText = "\(s["label"]?.stringValue ?? id) · \(Self.stationStatus(s))"
             let b = QueueActionButton(labelText) { [weak self] in
                 self?.openDrawer(id, readOnly: true)
             }

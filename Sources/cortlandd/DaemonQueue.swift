@@ -238,6 +238,9 @@ extension DaemonServer {
         // Re-run CI on a card (DaemonRerun.swift).
         case "queue_rerun_ci":
             return queueRerunCi(client: client, root: root, sid: id)
+        // Update branch on a card (DaemonUpdateBranch.swift).
+        case "queue_update_branch":
+            return queueUpdateBranch(client: client, root: root, sid: id)
 
         // The landed-work audit (docs/queue.md, "Landed work"): reads only.
         case "queue_audit":

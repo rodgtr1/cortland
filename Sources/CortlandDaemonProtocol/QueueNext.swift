@@ -41,7 +41,8 @@ public enum QueueNext {
 
     /// {status, headline, tone, reason, pr?, onto?, remains, action, label,
     /// enabled, note?, problem?, view_url?, expect_commit?, expect_base?, ci?,
-    /// merge?}. `action` is the one thing to do, never more.
+    /// merge?, also?, update?}. `action` is the one thing to do, never more;
+    /// `update` offers Update branch beside it.
     public static func nextStep(_ v: [String: JSONValue], gh: Bool = true) -> [String: JSONValue] {
         let status = str(v, "status")
         let next = str(v, "next_action")
@@ -168,7 +169,7 @@ public enum QueueNext {
         if status == "published" {
             let into = onto.isEmpty ? str(obj(v, "target"), "branch") : onto
             let head = str(pr, "head"), tried = str(merge, "state")
-            let current = !head.isEmpty && head == str(obj(v, "accepted"), "commit")
+            let current = !head.isEmpty && (head == str(obj(v, "accepted"), "commit") || head == str(v, "updated_head"))
             let ci = current ? obj(pr, "ci") : [:]
             if !ci.isEmpty { out["ci"] = .object(ci) }
             let ciState = str(ci, "state"), github = str(pr, "merge_state")
@@ -235,6 +236,14 @@ public enum QueueNext {
             var also: [String: JSONValue] = ["action": .string("rerun_ci"), "label": .string("Re-run CI"), "enabled": .bool(gh)]
             if !rerunProblem.isEmpty { also["problem"] = .string("Re-run CI failed: \(rerunProblem)") }
             out["also"] = .object(also)
+        }
+        // Not while an agent works on a fix: that couldn't be pushed over GitHub's merge.
+        if status == "published" && str(pr, "merge_state") == "BEHIND" && gh && str(v, "fix_pane").isEmpty && action != "publishing" {
+            let updating = pr["updating"]?.boolValue == true, refused = str(pr, "update_error")
+            var update: [String: JSONValue] = ["action": .string("update_branch"), "enabled": .bool(!updating),
+                                               "label": .string(updating ? "Updating branch\u{2026}" : "Update branch")]
+            if !refused.isEmpty { update["problem"] = .string("Update branch failed: \(refused)") }
+            out["update"] = .object(update)
         }
         if ["open_pr", "push_to_pr", "preview_push"].contains(action) {
             // A fix's commits: the tip it's shown with is what gets accepted.
@@ -341,6 +350,7 @@ public enum QueueNext {
         line("", str(n, "note"))
         line("", str(n, "problem"))
         line("", str(obj(n, "also"), "problem"))
+        line("", str(obj(n, "update"), "problem"))
         let ev = obj(v, "evidence")
         if !ev.isEmpty {
             var e = str(ev, "state")

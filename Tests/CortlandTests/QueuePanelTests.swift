@@ -173,6 +173,44 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(QueuePanel.attention(counts: v["counts"]?.objectValue ?? [:], proposals: 0), 1)
     }
 
+    /// The first line of each card whose stack or item has a PR has its number, and no other line repeats it.
+    func testCardsAndStationsHaveTheirPRsNumber() throws {
+        let url = JSONValue.string("https://github.com/o/r/pull/37")
+        let pr: Object = ["pr_url": url, "pr_number": .number(37), "branch": .string("queue/s1"), "base": .string("main")]
+        func first(_ items: [JSONValue], _ more: Object = [:]) throws -> Object {
+            let st = try XCTUnwrap(stack("s1", "Parser", ["q1", "q2"]).objectValue).merging(more) { $1 }
+            let v = QueuePanel.view(items: items, stacks: [.object(st)], nowMs: 0)
+            return try XCTUnwrap(v["needs"]?.arrayValue?.first?.objectValue)
+        }
+        let accepted = [item("q1", "done", stack: "s1")]
+        func says(_ c: Object) -> [String] { ["kind", "where", "meta"].map { c[$0]?.stringValue ?? "" } }
+
+        XCTAssertEqual(says(try first(accepted, ["ready": .object(pr)])),
+                       ["Stack ready", "PR #37 onto main", "0 phases accepted · PR opened, branch changed since"])
+        let missing: Object = ["status": .string("outstanding"), "next_action": .string("push_to_pr"),
+                               "pr": .object(["url": url, "number": .number(37), "state": .string("OPEN")]),
+                               "outstanding": .array([.object(["id": .string("q1"), "in": .string("no")])])]
+        XCTAssertEqual(says(try first(accepted, ["ready": .object(pr), "integration": .object(missing)])),
+                       ["Stack ready", "PR #37 onto main", "0 phases accepted · PR is missing 1 accepted item"])
+        let draft = Object(dictionaryLiteral: ("id", .string("q2")), ("state", .string("draft")), ("pending", .bool(true)))
+        let held = pr.merging(["fixes": .array([.object(draft)]), "open_fixes": .number(1)]) { $1 }
+        XCTAssertEqual(says(try first(accepted, ["held": .object(held)])),
+                       ["Stack not ready", "PR #37 · a draft fix waits for you",
+                        "0 phases accepted · 0 of 1 fix accepted · its PR stays as it is until then"])
+        // A stack's item, by the PR its stack has recorded.
+        for state in ["review", "blocked", "stale"] {
+            let c = try first([item("q1", state, stack: "s1")], ["pr_url": url])
+            XCTAssertEqual(c["where"]?.stringValue, "PR #37 · Parser", state)
+        }
+        // A loose item, by its own; none, nothing new.
+        let v = QueuePanel.view(items: [item("q1", "review", extra: ["pr_url": url]), item("q2", "review")], stacks: [], nowMs: 0)
+        for (key, field, want) in [("needs", "where", ["PR #37 · Loose item", "Loose item"]), ("loose", "pr_label", ["PR #37", nil])] {
+            XCTAssertEqual(v[key]?.arrayValue?.map { $0.objectValue?[field]?.stringValue }, want, key)
+        }
+        XCTAssertEqual(says(try first(accepted, ["ready": .object(["base": .string("main")])])),
+                       ["Stack ready", "one PR onto main", "0 phases accepted"])
+    }
+
     func testFinishedRunsArePastNewestFirst() {
         let items = [
             item("q1", "done", title: "Old", extra: ["finished": .string("2026-12-01T10:00:00Z")]),

@@ -577,6 +577,7 @@ while True:
         XCTAssertEqual(try from(agent, ["action": "queue_show", "id": id, "cwd": repo.path])["ok"] as? Bool, true)
         let refusal = "Not from an agent's pane: there, the queue only adds drafts, proposes plans and reads (add, propose, list, show, status)"
         for action in ["queue_ready", "queue_unready", "queue_drop", "queue_order", "queue_template", "queue_rerun_ci",
+                       "queue_update_branch",
                        "queue_start_fix", "queue_stack_pr"] {
             let r = try from(agent, ["action": action, "id": id, "ids": [id], "cwd": repo.path])
             XCTAssertEqual(r["error"] as? String, refusal, action)

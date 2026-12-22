@@ -248,6 +248,98 @@ final class QueueRerunTests: XCTestCase {
         }
     }
 
+    /// Update branch is beside the card's other action only when GitHub says the PR is behind, and gone
+    /// without gh. Saved the same way, with GitHub's refusal and while it's under way.
+    func testUpdateBranchIsOfferedOnlyWhenThePrIsBehind() throws {
+        func behind(_ p: QueueRemotePr, state: String = "BEHIND", _ more: [String: JSONValue] = [:]) -> [String: JSONValue] {
+            var v = view(p)
+            var o = v["pr"]?.objectValue ?? [:]
+            o["merge_state"] = .string(state)
+            for (k, x) in more { o[k] = x }
+            v["pr"] = .object(o)
+            return v
+        }
+        let passed = pr([check("test", "SUCCESS", id: 42)]), failed = pr([check("test", "FAILURE", id: 42)])
+        for state in ["CLEAN", "BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", ""] {
+            XCTAssertNil(QueueNext.nextStep(behind(passed, state: state))["update"], state)
+        }
+        XCTAssertNil(QueueNext.nextStep(behind(passed), gh: false)["update"])
+        XCTAssertEqual(QueueNext.nextStep(behind(passed))["update"]?.objectValue?["enabled"], .bool(true))
+        var fixing = behind(failed)
+        fixing["fix_pane"] = .string("p")
+        XCTAssertNil(QueueNext.nextStep(fixing)["update"], "an agent's fix is under way")
+        XCTAssertEqual(Queue.updateRefusal("gh: merge conflict between base and head (HTTP 422)\n"), "merge conflict between base and head")
+
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-rerun")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { setSize(13) }
+        setSize(13)
+        let problem = "Update branch failed: merge conflict between base and head"
+        let cards: [(String, [String: JSONValue], [String])] = [
+            ("behind-ci-passed", behind(passed), ["View PR", "Update branch"]),
+            ("behind-ci-failed", behind(failed), ["Fix with an agent", "Re-run CI", "Update branch", "View PR"]),
+            ("behind-refused", behind(passed, ["update_error": .string("merge conflict between base and head")]), ["View PR", "Update branch"]),
+            ("behind-updating", behind(passed, ["updating": .bool(true)]), ["View PR", "Updating branch\u{2026}"]),
+            ("not-behind", behind(passed, state: "CLEAN"), ["View PR", "Copy branch"]),
+        ]
+        for (name, v, titles) in cards {
+            for wide in [false, true] {
+                var asked: [[String: Any]] = []
+                let vc = try panel(v, wide: wide) { asked.append($0) }
+                let buttons = SidebarPanelFixtures.all(vc.view, NSButton.self)
+                let first = try XCTUnwrap(buttons.firstIndex { $0.title == titles[0] })
+                XCTAssertEqual(buttons[first...].prefix(titles.count).map(\.title), titles, name)
+                let says = SidebarPanelFixtures.all(vc.view, NSTextField.self).map(\.stringValue)
+                XCTAssertEqual(says.contains(problem), name == "behind-refused", "\(says)")
+                try save(vc.view, to: folder.appendingPathComponent("\(name)-\(wide ? "tab" : "sidebar").png"))
+                func sent() -> NSArray { asked.filter { $0["action"] as? String == "queue_update_branch" } as NSArray }
+                XCTAssertEqual(sent().count, 0, "only when it's clicked")
+                XCTAssertEqual(buttons.first { $0.title == "Updating branch\u{2026}" }?.isEnabled ?? false, false)
+                guard let update = buttons.first(where: { $0.title == "Update branch" }) else { continue }
+                update.performClick(nil)
+                XCTAssertEqual(sent(), [["action": "queue_update_branch", "id": "sabcd", "cwd": "/r/repo"]] as NSArray)
+            }
+        }
+    }
+
+    /// The PR's number is on the card's first line, once, whether its CI failed or is running, and on
+    /// each station row of a stack with a PR. Saved the same way.
+    func testThePRsNumberIsOnItsCardAndItsStations() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-rerun")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { setSize(13) }
+        setSize(13)
+        func labels(_ vc: QueuePanelViewController) -> [String] {
+            SidebarPanelFixtures.all(vc.view, NSTextField.self).filter { !$0.isHiddenOrHasHiddenAncestor }.map(\.stringValue)
+        }
+        let cards = [("pr-ci-failed", pr([check("test", "FAILURE", id: 42)]), "1 phase accepted · CI failed · test"),
+                     ("pr-ci-running", pr([check("test", "", id: 42)]), "CI running"),
+                     ("pr-ci-passed", pr([check("test", "SUCCESS", id: 42)]), "1 phase accepted · All checks passed · Ready to merge")]
+        for wide in [false, true] {
+            let layout = wide ? "tab" : "sidebar"
+            for (name, p, says) in cards {
+                let vc = try panel(view(p), wide: wide) { _ in }
+                let shown = labels(vc)
+                XCTAssertTrue(shown.contains("PR #7 open · onto main"), "\(name): \(shown)")
+                XCTAssertTrue(shown.contains(says), "\(name): \(shown)")
+                XCTAssertEqual(shown.filter { $0.contains("#7") }.count, 1, "\(name): \(shown)")
+                try save(vc.view, to: folder.appendingPathComponent("\(name)-\(layout).png"))
+            }
+            // A phase still to do: the stack has stations, and no card for its PR.
+            let draft: [String: Any] = ["id": "q2", "state": "draft", "title": "Parse the body", "stack": "sabcd"]
+            let vc = try panel(view(pr([])), wide: wide, open: draft) { _ in }
+            if !wide {
+                let toggle = SidebarPanelFixtures.all(vc.view, NSButton.self).first { $0.title.hasSuffix(" Parser") }
+                try XCTUnwrap(toggle).performClick(nil)
+                vc.view.layoutSubtreeIfNeeded()
+            }
+            let shown = labels(vc)
+            XCTAssertTrue(shown.contains("PR #7 · Done"), "\(shown)")
+            XCTAssertTrue(shown.contains("PR #7 · Draft"), "\(shown)")
+            try save(vc.view, to: folder.appendingPathComponent("pr-stations-\(layout).png"))
+        }
+    }
+
     private var windows: [NSWindow] = []
 
     private func setSize(_ size: Double) {
@@ -256,21 +348,22 @@ final class QueueRerunTests: XCTestCase {
         SidebarText.loadFromConfig(config)
     }
 
-    private func panel(_ integration: [String: JSONValue], wide: Bool, asked: @escaping ([String: Any]) -> Void) throws
-        -> QueuePanelViewController {
-        let stack: [String: JSONValue] = [
+    private func panel(_ integration: [String: JSONValue], wide: Bool, open: [String: Any]? = nil,
+                       asked: @escaping ([String: Any]) -> Void) throws -> QueuePanelViewController {
+        var stack: [String: JSONValue] = [
             "id": .string("sabcd"), "title": .string("Parser"), "integration": .object(integration),
             "ready": .object(["branch": .string("queue/q1"), "commit": .string("fffffff1"), "base": .string("main"),
                               "phases": .array([.object(["id": .string("q1"), "title": .string("Parse the header")])])]),
         ]
+        if open != nil { stack["ready"] = nil }
         let shown = try JSONSerialization.jsonObject(with: JSONEncoder().encode(JSONValue.object(stack)))
-        let item: [String: Any] = ["id": "q1", "state": "done", "title": "Parse the header", "stack": "sabcd"]
+        let items = [["id": "q1", "state": "done", "title": "Parse the header", "stack": "sabcd"]] + (open.map { [$0] } ?? [])
         let model = QueuePanelModel(send: { request, reply in
             MainActor.assumeIsolated {
                 asked(request)
                 switch request["action"] as? String {
                 case "queue_list":
-                    reply(["ok": true, "result": ["root": "/r/repo", "items": [item], "stacks": [shown], "proposals": [],
+                    reply(["ok": true, "result": ["root": "/r/repo", "items": items, "stacks": [shown], "proposals": [],
                                                   "errors": []] as [String: Any]])
                 case "queue_status": reply(["ok": true, "result": ["running": true, "sandboxed": true, "gh": true]])
                 default: reply(["ok": true, "result": [:] as [String: Any]])
