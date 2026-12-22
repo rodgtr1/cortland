@@ -459,7 +459,10 @@ final class QueueFlippedView: NSView {
 /// A clickable row (a station, a past run): a closure on click.
 final class QueueClickRow: NSStackView {
     var onClick: (() -> Void)?
+    /// After the first click's onClick.
+    var onDoubleClick: (() -> Void)?
     override func mouseUp(with event: NSEvent) {
+        if event.clickCount == 2, let onDoubleClick { return onDoubleClick() }
         if let onClick { onClick() } else { super.mouseUp(with: event) }
     }
 
