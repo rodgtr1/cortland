@@ -14,16 +14,30 @@ struct ConfigFileEdit {
     }
 
     /// Sets the value at `path` (section, then key) to `value`, written as
-    /// TOML. A missing key goes after the last one in its section, and a
-    /// missing section at the end of the file.
+    /// TOML. A list keeps its comments and the items that are still in it. A
+    /// missing key goes after the last one in its section, and a missing
+    /// section at the end of the file.
     mutating func set(_ path: [String], to value: String) {
         let layout = Layout(bytes)
         if let entry = layout.entries.first(where: { $0.path == path }) {
-            bytes.replaceSubrange(entry.value, with: Array(value.utf8))
+            if entry.items != nil, let items = Self.items(of: value) {
+                setItems(items, at: path)
+            } else {
+                bytes.replaceSubrange(entry.value, with: Array(value.utf8))
+            }
             return
         }
         let section = Array(path.dropLast())
-        if let sibling = layout.entries.last(where: { $0.path.dropLast() == path.dropLast() }) {
+        if let empty = layout.entries.first(where: { $0.path == section }) {
+            // `editor = {}`; one with keys in it has a sibling, below.
+            if !layout.entries.contains(where: { $0.path.count > section.count && $0.path.starts(with: section) }) {
+                bytes.replaceSubrange(empty.value, with: Array("{ \(Self.key(path.suffix(1))) = \(value) }".utf8))
+                return
+            }
+        }
+        if let sibling = layout.entries.last(where: {
+            $0.path.count > section.count && $0.path.starts(with: section) && $0.table.count < path.count
+        }) {
             // Relative to the sibling's own table, so `font.size = 13` at the
             // top of the file gets a `font.family` beside it.
             let line = "\(Self.key(path.dropFirst(sibling.table.count))) = \(value)"
@@ -48,6 +62,118 @@ struct ConfigFileEdit {
         let start = bytes[..<entry.start].lastIndex(of: UInt8(ascii: "\n")).map { $0 + 1 } ?? 0
         let end = bytes[entry.value.upperBound...].firstIndex(of: UInt8(ascii: "\n")).map { $0 + 1 } ?? bytes.count
         bytes.removeSubrange(start..<end)
+    }
+
+    /// Makes the list at `path` hold `new`. Items in both stay where they are,
+    /// a changed one is replaced where it was, and comments are never removed.
+    private mutating func setItems(_ new: [String], at path: [String]) {
+        guard let entry = Layout(bytes).entries.first(where: { $0.path == path }), let old = entry.items else { return }
+        let difference = new.map(Self.canonical).difference(from: old.map { Self.canonical(text(in: $0.range)) })
+        var removed: Set<Int> = [], inserted: Set<Int> = []
+        for change in difference {
+            switch change {
+            case .remove(let offset, _, _): removed.insert(offset)
+            case .insert(let offset, _, _): inserted.insert(offset)
+            }
+        }
+        // Each run of old items that a run of new ones takes the place of.
+        var runs: [(old: Range<Int>, new: Range<Int>)] = []
+        var i = 0, j = 0
+        while i < old.count || j < new.count {
+            let start = (i, j)
+            while removed.contains(i) { i += 1 }
+            while inserted.contains(j) { j += 1 }
+            if start != (i, j) { runs.append((start.0..<i, start.1..<j)) }
+            i += 1
+            j += 1
+        }
+        // From the end, so the places still to edit don't move.
+        for run in runs.reversed() {
+            let shared = min(run.old.count, run.new.count)
+            for index in run.old.dropFirst(shared).reversed() { removeItem(old[index]) }
+            let added = Array(new[run.new.dropFirst(shared)])
+            if !added.isEmpty {
+                insertItems(added, before: run.old.lowerBound + shared, of: old, in: entry.value)
+            }
+            for (index, item) in zip(run.old, run.new).reversed() {
+                bytes.replaceSubrange(old[index].range, with: Array(new[item].utf8))
+            }
+        }
+        // No comma after the last item unless there was one.
+        if old.last?.comma == nil, let last = Layout(bytes).entries.first(where: { $0.path == path })?.items?.last,
+           let comma = last.comma {
+            bytes.removeSubrange(comma..<endOfSpaces(from: comma + 1))
+        }
+    }
+
+    /// Removes an item and its comma, and its line if that leaves it empty.
+    private mutating func removeItem(_ item: Layout.Item) {
+        if let comma = item.comma { bytes.removeSubrange(comma..<endOfSpaces(from: comma + 1)) }
+        bytes.removeSubrange(item.range)
+        let start = startOfLine(item.range.lowerBound)
+        guard let newline = bytes[item.range.lowerBound...].firstIndex(of: UInt8(ascii: "\n")),
+              bytes[start..<newline].allSatisfy({ " \t\r".utf8.contains($0) }) else { return }
+        bytes.removeSubrange(start...newline)
+    }
+
+    /// Adds items so they come before `old[index]`, or last. Below an item
+    /// that has a line to itself, they get lines too.
+    private mutating func insertItems(_ items: [String], before index: Int, of old: [Layout.Item], in list: Range<Int>) {
+        if index > 0 {
+            let previous = old[index - 1]
+            let end = previous.range.upperBound
+            let next = index < old.count ? old[index].range.lowerBound : list.upperBound - 1
+            if let indent = indentation(before: previous.range.lowerBound),
+               let newline = bytes[end...].firstIndex(of: UInt8(ascii: "\n")), newline < next, (previous.comma ?? end) < newline {
+                let lines = items.map { indent + $0 }.joined(separator: ",\n") + (previous.comma == nil ? "\n" : ",\n")
+                bytes.insert(contentsOf: Array(lines.utf8), at: newline + 1)
+                if previous.comma == nil { bytes.insert(UInt8(ascii: ","), at: end) }
+            } else {
+                bytes.insert(contentsOf: Array(items.map { ", " + $0 }.joined().utf8), at: end)
+            }
+        } else if let first = old.first {
+            let start = first.range.lowerBound
+            let separator = indentation(before: start).map { ",\n" + $0 } ?? ", "
+            bytes.insert(contentsOf: Array(items.map { $0 + separator }.joined().utf8), at: start)
+        } else {
+            let bracket = list.upperBound - 1
+            if let indent = indentation(before: bracket) {
+                let lines = items.map { "\(indent)  \($0),\n" }.joined()
+                bytes.insert(contentsOf: Array(lines.utf8), at: startOfLine(bracket))
+            } else {
+                bytes.insert(contentsOf: Array(items.joined(separator: ", ").utf8), at: bracket)
+            }
+        }
+    }
+
+    private func text(in range: Range<Int>) -> String {
+        String(decoding: bytes[range], as: UTF8.self)
+    }
+
+    private func startOfLine(_ index: Int) -> Int {
+        bytes[..<index].lastIndex(of: UInt8(ascii: "\n")).map { $0 + 1 } ?? 0
+    }
+
+    private func endOfSpaces(from index: Int) -> Int {
+        bytes[index...].firstIndex { !" \t".utf8.contains($0) } ?? bytes.count
+    }
+
+    /// The spaces before `index`, if nothing else is before it on its line.
+    private func indentation(before index: Int) -> String? {
+        let start = startOfLine(index)
+        guard bytes[start..<index].allSatisfy({ " \t".utf8.contains($0) }) else { return nil }
+        return text(in: start..<index)
+    }
+
+    /// The items of a list written as TOML; nil if it isn't a list.
+    private static func items(of value: String) -> [String]? {
+        let edit = ConfigFileEdit("v = \(value)")
+        return Layout(edit.bytes).entries.last?.items?.map { edit.text(in: $0.range) }
+    }
+
+    /// One spelling per value, so 'a' and "a" compare equal.
+    private static func canonical(_ value: String) -> String {
+        (try? TOMLTable(string: "v = \(value)"))?.convert(options: [.allowUnicodeStrings]) ?? value
     }
 
     /// Adds `line` below the line that `index` is on.
@@ -78,6 +204,14 @@ private struct Layout {
         var value: Range<Int>
         /// Inside `{ … }`.
         var inline: Bool
+        /// What's in it, for a list.
+        var items: [Item]?
+    }
+
+    struct Item {
+        var range: Range<Int>
+        /// Where the comma after it is.
+        var comma: Int?
     }
 
     private(set) var entries: [Entry] = []
@@ -141,7 +275,11 @@ private struct Layout {
             if at("\"") || at("'") {
                 skipString()
                 guard i - start >= 2 else { return nil }
-                path.append(String(decoding: bytes[(start + 1)..<(i - 1)], as: UTF8.self))
+                let written = String(decoding: bytes[start..<i], as: UTF8.self)
+                // TOMLKit reads the escapes in a "quoted" key.
+                let hasEscapes = written.hasPrefix("\"") && written.contains("\\")
+                let decoded = hasEscapes ? (try? TOMLTable(string: "\(written) = 0"))?.keys.first : nil
+                path.append(decoded ?? String(written.dropFirst().dropLast()))
             } else {
                 while i < bytes.count, Self.isBareKeyByte(bytes[i]) { i += 1 }
                 guard i > start else { return nil }
@@ -161,9 +299,15 @@ private struct Layout {
         skip(" \t")
         let path = table.map { $0 + key }
         let valueStart = i
-        guard skipValue(path: path) else { return false }
+        var items: [Item]?
+        if at("[") {
+            guard let read = readItems() else { return false }
+            items = read
+        } else {
+            guard skipValue(path: path) else { return false }
+        }
         if let path, let table {
-            entries.append(Entry(path: path, table: table, start: start, value: valueStart..<i, inline: inline))
+            entries.append(Entry(path: path, table: table, start: start, value: valueStart..<i, inline: inline, items: items))
         }
         return true
     }
@@ -173,14 +317,7 @@ private struct Layout {
         if at("\"") || at("'") {
             skipString()
         } else if at("[") {
-            i += 1
-            while true {
-                skip(" \t\r\n,")
-                guard i < bytes.count else { return false }
-                if at("]") { break }
-                guard skipValue(path: nil) else { return false }
-            }
-            i += 1
+            return readItems() != nil
         } else if at("{") {
             i += 1
             while true {
@@ -197,6 +334,28 @@ private struct Layout {
             return i > start
         }
         return true
+    }
+
+    /// Reads `[a, b]`; nil if it doesn't end.
+    private mutating func readItems() -> [Item]? {
+        var items: [Item] = []
+        i += 1
+        while true {
+            skip(" \t\r\n")
+            guard i < bytes.count else { return nil }
+            if at("]") {
+                i += 1
+                return items
+            }
+            if at(",") {
+                if !items.isEmpty { items[items.count - 1].comma = i }
+                i += 1
+                continue
+            }
+            let start = i
+            guard skipValue(path: nil) else { return nil }
+            items.append(Item(range: start..<i, comma: nil))
+        }
     }
 
     private mutating func skipString() {

@@ -111,7 +111,7 @@ final class ConfigSaveInPlaceTests: XCTestCase {
                        withSize.replacingOccurrences(of: "font_size = 15\n", with: ""))
     }
 
-    func testListsAndStringsAreReplacedWhole() throws {
+    func testListsAndStringsReadBack() throws {
         let saved = try saving(handWritten) {
             $0.shell.args = ["-i", #"a "b" \c]"#]
             $0.font.family = "Fira \"Code\" ü"
@@ -119,8 +119,100 @@ final class ConfigSaveInPlaceTests: XCTestCase {
         let reloaded = Config.load(from: path)
         XCTAssertEqual(reloaded.shell.args, ["-i", #"a "b" \c]"#])
         XCTAssertEqual(reloaded.font.family, "Fira \"Code\" ü")
-        XCTAssertFalse(saved.contains("# login"))
+        XCTAssertTrue(saved.contains("# login"))
         XCTAssertTrue(saved.contains("default_cwd = \"~\"\n\n[diff]"))
+    }
+
+    /// `handWritten` with an `[approval]` whose auto_allow is `list`, after
+    /// Preferences sets the globs to `globs`; the list as it is then.
+    private func savingGlobs(_ globs: [String], over list: String, line: UInt = #line) throws -> String {
+        let start = handWritten + "\n[approval]\nauto_allow = "
+        let end = " # globs\nalways_ask = []\n"
+        let saved = try saving(start + list + end) { $0.approval?.autoAllow = globs }
+        XCTAssertEqual(Config.load(from: path).approval?.autoAllow, globs, line: line)
+        XCTAssertTrue(saved.hasPrefix(start) && saved.hasSuffix(end), saved, line: line)
+        return String(saved.dropFirst(start.count).dropLast(end.count))
+    }
+
+    func testAListKeepsItsComments() throws {
+        let list = """
+        [
+          # code
+          "Sources/**", # the app
+          'docs/**', # words
+
+          # last
+          "*.md" # notes
+        ]
+        """
+        // Added at the end, in the middle and at the start.
+        XCTAssertEqual(try savingGlobs(["Sources/**", "docs/**", "*.md", "a", "b"], over: list),
+                       list.replacingOccurrences(of: "\"*.md\" # notes\n", with: "\"*.md\", # notes\n  \"a\",\n  \"b\"\n"))
+        XCTAssertEqual(try savingGlobs(["Sources/**", "a", "docs/**", "*.md"], over: list),
+                       list.replacingOccurrences(of: "# the app\n", with: "# the app\n  \"a\",\n"))
+        XCTAssertEqual(try savingGlobs(["a", "Sources/**", "docs/**", "*.md"], over: list),
+                       list.replacingOccurrences(of: "\"Sources/**\"", with: "\"a\",\n  \"Sources/**\""))
+        // Changed.
+        XCTAssertEqual(try savingGlobs(["Tests/**", "docs/**", "*.md"], over: list),
+                       list.replacingOccurrences(of: "Sources", with: "Tests"))
+        // Removed: the comments stay.
+        XCTAssertEqual(try savingGlobs(["Sources/**", "*.md"], over: list),
+                       list.replacingOccurrences(of: "'docs/**', ", with: ""))
+        XCTAssertEqual(try savingGlobs(["Sources/**", "docs/**"], over: list),
+                       list.replacingOccurrences(of: "'docs/**', ", with: "'docs/**'").replacingOccurrences(of: "\"*.md\" ", with: " "))
+        let emptied = try savingGlobs([], over: list)
+        for comment in ["# code", "# the app", "# words", "# last", "# notes"] {
+            XCTAssertTrue(emptied.contains(comment), emptied)
+        }
+    }
+
+    func testListsOnOneLineAndEmptyLists() throws {
+        XCTAssertEqual(try savingGlobs(["a", "c"], over: #"["a", "b", "c"]"#), #"["a", "c"]"#)
+        XCTAssertEqual(try savingGlobs(["a"], over: #"["a", "b", "c"]"#), #"["a"]"#)
+        XCTAssertEqual(try savingGlobs(["a", "b"], over: #"["a"]"#), #"["a", "b"]"#)
+        XCTAssertEqual(try savingGlobs(["b", "a"], over: #"["a"]"#), #"["b", "a"]"#)
+        XCTAssertEqual(try savingGlobs(["a", "b"], over: "[]"), #"["a", "b"]"#)
+        XCTAssertEqual(try savingGlobs([], over: #"["a"]"#), "[]")
+        XCTAssertEqual(try savingGlobs(["a"], over: "[\n  # none yet\n]"), "[\n  # none yet\n  \"a\"\n]")
+        XCTAssertEqual(try savingGlobs(["b"], over: "[\n  \"a\",\n  \"b\",\n]"), "[\n  \"b\",\n]")
+    }
+
+    /// Every edit between short lists, in each layout, reads back and keeps
+    /// the comments.
+    func testEveryShortListEditReadsBack() throws {
+        let lists: [[String]] = [[], ["a"], ["b"], ["a", "b"], ["b", "a"], ["a", "a"], ["c", "a", "b"], ["a", "c", "b", "d"]]
+        let layouts: [([String]) -> String] = [
+            { "[" + $0.map { "\"\($0)\"" }.joined(separator: ", ") + "]" },
+            { "[ # top\n" + $0.map { "  \"\($0)\", # one\n" }.joined() + "  # end\n]" },
+            { "[\n" + $0.map { "\"\($0)\"" }.joined(separator: " # x, \"]\n  , ") + " # last\n]" },
+        ]
+        for old in lists {
+            for new in lists {
+                for layout in layouts {
+                    let list = layout(old)
+                    let saved = try savingGlobs(new, over: list)
+                    XCTAssertEqual(saved.filter { $0 == "#" }.count, list.filter { $0 == "#" }.count, "\(list) to \(new): \(saved)")
+                }
+            }
+        }
+    }
+
+    func testAnEmptyInlineTableGetsItsFirstKey() throws {
+        for empty in ["{}", "{ }"] {
+            let text = "editor = \(empty) # mine\n\n" + handWritten
+            let saved = try saving(text) { $0.editor?.showHiddenFiles = true }
+            XCTAssertEqual(saved, "editor = { show_hidden_files = true } # mine\n\n" + handWritten)
+            XCTAssertEqual(Config.load(from: path).editor?.showHiddenFiles, true)
+        }
+    }
+
+    func testAnEscapedKeyIsFoundAndKeepsItsSpelling() throws {
+        let text = handWritten
+            .replacingOccurrences(of: "[font]\nsize = 13", with: #"["f\u006Fnt"]"# + "\n" + #""s\u0069ze" = 13"#)
+        XCTAssertTrue(text.contains(#""s\u0069ze" = 13"#))
+        XCTAssertEqual(try saving(text) { $0.font.size = 17 },
+                       text.replacingOccurrences(of: #""s\u0069ze" = 13"#, with: #""s\u0069ze" = 17"#))
+        XCTAssertEqual(Config.load(from: path).font.size, 17)
     }
 
     func testInlineAndDottedTables() throws {
