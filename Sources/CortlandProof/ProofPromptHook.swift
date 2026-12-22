@@ -28,18 +28,38 @@ public enum ProofPromptHook {
     }
 
     /// Whether the person's own words in `prompt` ask for proof: not a worker's
-    /// brief, a report Cortland typed, or a message in a `<cortland …>` envelope.
+    /// brief, a report Cortland typed, or a block that Cortland or Claude Code added.
     static func personAsks(_ prompt: String) -> Bool {
-        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.range(of: typedByCortland, options: .regularExpression) != nil { return false }
-        let own = text.replacingOccurrences(of: envelope, with: "\n", options: .regularExpression)
-        // An envelope with no end: whose words are whose can't be told.
-        if own.contains("<cortland") { return false }
-        return Proof.asksForProof(own)
+        // At the start and in what's left: a brief's first line can hold a tag,
+        // and a block can come before what Cortland typed.
+        func typed(_ text: String) -> Bool {
+            text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .range(of: typedByCortland, options: .regularExpression) != nil
+        }
+        guard !typed(prompt), let text = ownWords(prompt), !typed(text) else { return false }
+        return Proof.asksForProof(text)
     }
 
-    /// AgentMail.wrap's envelope. Nothing inside can open or close another.
-    private static let envelope = #"<cortland(?: [a-z_]+="[^"]*")*>[\s\S]*?</cortland>"#
+    /// `prompt` with a line break in place of each block that holds others'
+    /// words, so the words around it don't join up. Nil when a block has an end
+    /// and no start, or no end: whose words are whose can't be told.
+    private static func ownWords(_ prompt: String) -> String? {
+        var own = ""
+        var rest = prompt[...]
+        while let tag = rest.range(of: blockTag, options: .regularExpression) {
+            let start = rest[tag]
+            // The first end of its own kind: another kind's tag inside doesn't count.
+            guard !start.hasPrefix("</"),
+                  let end = rest[tag.upperBound...].range(of: "</\(start.dropFirst())>") else { return nil }
+            own += rest[..<tag.lowerBound] + "\n"
+            rest = rest[end.upperBound...]
+        }
+        return own + rest
+    }
+
+    /// The start or end tag of AgentMail.wrap's envelope, or of a block Claude
+    /// Code adds. Only these exact names: `<cortland-panes>` is the person's text.
+    private static let blockTag = #"</?(?:cortland|agent-message|task-notification|system-reminder)(?=[\s>]|$)"#
 
     /// How the prompts that Cortland types with no envelope begin, when they
     /// quote other text: a worker's brief (TaskBoard.brief), a proof card sent

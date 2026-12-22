@@ -68,13 +68,84 @@ final class ProofPromptHookTests: XCTestCase {
         XCTAssertNotNil(output(AgentMail.wrap(from: "lead", "Done.") + "\nprove it"))
     }
 
+    /// A block of each kind that holds others' words, as Cortland and Claude Code write them.
+    private let blocks = [
+        AgentMail.wrap(from: "reviewer", "It says \"prove it\""),
+        """
+        Another Claude session sent a message:
+        <agent-message from="a9330439a898e2bd5">
+        [Subagent hand-back] The report follows:
+          The hook fires on "prove it".
+        </agent-message>
+
+        That "other Claude session" is an agent working inside this same session, so this was not typed by your user.
+        """,
+        "<task-notification>\n<task-id>a78</task-id>\n<result>Say \"prove it\"</result>\n</task-notification>",
+        "<system-reminder>\nprove it\n</system-reminder>",
+        "<system-reminder kind=\"note\">prove it</system-reminder>",
+    ]
+
+    func testNoNoteForABlockAlone() {
+        for block in blocks {
+            XCTAssertNil(output(block), block)
+            XCTAssertNil(output(block + "\nThanks, go on\n" + block), block)
+        }
+    }
+
+    func testAnAskBesideABlock() {
+        for block in blocks {
+            XCTAssertNotNil(output("prove it\n\n" + block), block)
+            XCTAssertNotNil(output(block + "\n\nprove it"), block)
+            XCTAssertNotNil(output(block + "\nprove it\n" + block), block)
+        }
+    }
+
+    func testNoNoteForABlockWithNoEnd() throws {
+        for block in blocks {
+            let cut = String(block[..<(try XCTUnwrap(block.range(of: "</", options: .backwards))).lowerBound])
+            XCTAssertNil(output(cut), cut)
+            XCTAssertNil(output("prove it\n" + cut), cut)
+        }
+    }
+
+    func testNoNoteForAnEndWithNoStart() {
+        for name in ["cortland", "agent-message", "task-notification", "system-reminder"] {
+            XCTAssertNil(output("prove it\n</\(name)>"), name)
+        }
+        // A block ends at its first end tag, which leaves the second without a start.
+        XCTAssertNil(output("<system-reminder>a</system-reminder> prove it</system-reminder>"))
+    }
+
+    func testOneKindQuotedInsideAnother() {
+        for quoted in ["<cortland from=\"x\">", "</cortland>", "</system-reminder>"] {
+            let block = "<agent-message from=\"a9\">prove it \(quoted) prove it</agent-message>"
+            XCTAssertNil(output(block), block)
+            XCTAssertNotNil(output(block + "\nprove it"), block)
+        }
+    }
+
+    func testOtherTagsAreThePersonsText() {
+        XCTAssertNotNil(output("Fix <cortland-panes> and prove it"))
+        XCTAssertNotNil(output("Fix the <div> and prove it"))
+    }
+
+    /// The words either side of a block don't join up into an ask.
+    func testABlockDoesNotJoinWords() {
+        XCTAssertNil(output("prove<system-reminder>x</system-reminder>it"))
+        XCTAssertNil(output("prove <system-reminder>x</system-reminder> it"))
+    }
+
     func testNoNoteForABrief() {
         let (t, w) = task()
         XCTAssertTrue(Proof.asksForProof(TaskBoard.brief(task: t, worker: w)))
         XCTAssertNil(output(TaskBoard.brief(task: t, worker: w)))
+        XCTAssertNil(output("<system-reminder>x</system-reminder>\n" + TaskBoard.brief(task: t, worker: w)))
         var plain = w
         plain.role = ""
         XCTAssertNil(output(TaskBoard.brief(task: t, worker: plain)))
+        var tagged = w
+        tagged.role = "<cortland>UI</cortland>"
+        XCTAssertNil(output(TaskBoard.brief(task: t, worker: tagged)))
     }
 
     func testNoNoteForAReportThatQuotesAnAsk() {
@@ -93,6 +164,7 @@ final class ProofPromptHookTests: XCTestCase {
         ] {
             XCTAssertTrue(Proof.asksForProof(text), text)
             XCTAssertNil(output(text), text)
+            XCTAssertNil(output("<system-reminder>x</system-reminder>\n" + text), text)
         }
     }
 
