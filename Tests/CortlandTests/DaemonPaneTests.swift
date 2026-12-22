@@ -59,9 +59,10 @@ final class DaemonPaneTests: XCTestCase {
         waitUntil("the daemon listens") { (try? DaemonSocket.connect(self.socketPath)).map { Darwin.close($0) } != nil }
     }
 
-    private func waitUntil(_ what: String, timeout: TimeInterval = 20, line: UInt = #line, _ condition: () -> Bool) {
+    private func waitUntil(_ what: String, timeout: TimeInterval = 20, every interval: TimeInterval = 0.02, line: UInt = #line,
+                           _ condition: () -> Bool) {
         let deadline = Date() + timeout
-        while !condition(), Date() < deadline { RunLoop.main.run(until: Date() + 0.02) }
+        while !condition(), Date() < deadline { RunLoop.main.run(until: Date() + interval) }
         XCTAssertTrue(condition(), what, line: line)
     }
 
@@ -116,8 +117,9 @@ final class DaemonPaneTests: XCTestCase {
         return pane
     }
 
-    private func waitForText(_ text: String, in pane: Pane, timeout: TimeInterval = 20, line: UInt = #line) {
-        waitUntil("\(text) appears", timeout: timeout, line: line) { pane.text.contains(text) }
+    private func waitForText(_ text: String, in pane: Pane, timeout: TimeInterval = 20, every interval: TimeInterval = 0.02,
+                             line: UInt = #line) {
+        waitUntil("\(text) appears", timeout: timeout, every: interval, line: line) { pane.text.contains(text) }
         if !pane.text.contains(text) { XCTFail("the pane shows: \(pane.text.debugDescription)", line: line) }
     }
 
@@ -755,7 +757,13 @@ final class DaemonPaneTests: XCTestCase {
             launcher: try XCTUnwrap(DaemonPty.launcher),
             onOutput: { bytes in
                 let at = count % Self.line.count
-                if !pattern[at..<(at + bytes.count)].elementsEqual(bytes) { wrong += 1 }
+                // memcmp: elementsEqual takes most of the test's time in a debug build.
+                let same = pattern[at..<(at + bytes.count)].withUnsafeBytes { expected in
+                    bytes.withUnsafeBytes {
+                        expected.count == $0.count && ($0.isEmpty || memcmp(expected.baseAddress!, $0.baseAddress!, $0.count) == 0)
+                    }
+                }
+                if !same { wrong += 1 }
                 count += bytes.count
             },
             onExit: { exit = .some($0) },
@@ -779,7 +787,8 @@ final class DaemonPaneTests: XCTestCase {
         Thread.sleep(forTimeInterval: 2)
         pane.terminal.send(key: "ctrl-c")
         pane.terminal.send(text: "echo after-''wards\n")
-        waitForText("after-wards", in: pane, timeout: 60)
+        // Reading a pane this full is slow, and holds up the main thread that takes the rest of the flood.
+        waitForText("after-wards", in: pane, timeout: 60, every: 0.5)
         try assertInDaemon(pane)
     }
 

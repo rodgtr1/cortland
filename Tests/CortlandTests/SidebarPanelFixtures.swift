@@ -33,7 +33,8 @@ final class SidebarPanelFixtures {
         window.contentViewController = vc
         window.setContentSize(NSSize(width: width, height: height))
         keep.append(window)
-        settle(vc.view)
+        // Each panel settles once it has its content.
+        vc.view.layoutSubtreeIfNeeded()
     }
 
     func settle(_ view: NSView) {

@@ -599,7 +599,7 @@ while True:
     }
 
     func testATakeoverKeepsTheRunnerAndItsIdleClock() throws {
-        try startDaemon(queue: "idle_timeout = \"8s\"\n", build: "old")
+        try startDaemon(queue: "idle_timeout = \"3s\"\n", build: "old")
         try attachWindow()
         let repo = try makeRepo()
         setMode("done")
@@ -612,6 +612,7 @@ while True:
         // Only the handoff's queue slot knows the nudge was spent: after it, idle as long again blocks.
         try startDaemon(build: "new", takeover: true)
         try attachWindow()
+        XCTAssertEqual(item(repo, id).state, .running, "the old cortlandd didn't block it first")
         XCTAssertEqual((try status(repo))["running"] as? Bool, true)
         try waitForState(repo, id, .blocked, timeout: 30)
         XCTAssertTrue(item(repo, id).reason.hasPrefix(Queue.idleReason), item(repo, id).reason)
