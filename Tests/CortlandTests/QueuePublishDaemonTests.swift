@@ -63,7 +63,7 @@ final class QueuePublishDaemonTests: XCTestCase {
     /// GitHub as far as the queue asks it: `pr view` and `pr create` from
     /// prs.json (a PR's head commit is origin's, unless `frozen`), `run view`
     /// prints joblog, `api` a recorded answer (the path's file), `run rerun`
-    /// succeeds unless there's a refusal for that run. Every call is logged; anything else fails.
+    /// and `update-branch` succeed unless there's a refusal (the merge is updateOnGitHub's). Every call is logged; anything else fails.
     private static let fakeGh = #"""
 #!/usr/bin/python3
 import json, os, subprocess, sys
@@ -111,6 +111,14 @@ if args[:2] == ["pr", "create"]:
 if args[:2] == ["run", "view"]:
     with open(os.path.join(D, "joblog")) as f:
         sys.stdout.write(f.read())
+    sys.exit(0)
+if args[:1] == ["api"] and args[3].endswith("/update-branch"):
+    refusal = os.path.join(D, "refusal-update")
+    if os.path.exists(refusal):
+        with open(refusal) as f:
+            sys.stderr.write(f.read())
+        sys.exit(1)
+    print('{"message":"Updating pull request branch."}')
     sys.exit(0)
 if args[:1] == ["api"]:
     answer = os.path.join(D, args[3].replace("/", "_"))
@@ -1447,6 +1455,187 @@ sys.exit(1)
         let r = try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])
         XCTAssertTrue(error(r).contains("Re-run them where they ran, or choose Fix with an agent"), "\(r)")
         XCTAssertEqual(reruns(), [])
+    }
+
+    // MARK: - Update branch
+
+    /// GitHub's Update branch: origin's main merged into `branch`, in a clone
+    /// of its own. `edit` changes the merge by hand.
+    @discardableResult
+    private func updateOnGitHub(_ branch: String, edit: ((URL) throws -> Void)? = nil) throws -> String {
+        let other = root.appendingPathComponent("update-\(UUID().uuidString.prefix(6))")
+        try git(root, ["clone", "-q", "-b", branch, origin.path, other.path])
+        for args in [["config", "user.email", "g@example.com"], ["config", "user.name", "G"]] { try git(other, args) }
+        try git(other, ["merge", "-q", "--no-ff", "-m", "Merge branch 'main' into \(branch)", "origin/main"])
+        if let edit {
+            try edit(other)
+            try git(other, ["add", "-A"])
+            try git(other, ["commit", "-q", "--amend", "--no-edit"])
+        }
+        try git(other, ["push", "-q", "origin", branch])
+        return try git(other, ["rev-parse", "HEAD"])
+    }
+
+    /// `text` as `file` committed to origin's `branch`, by someone else.
+    private func pushToOrigin(_ branch: String, file: String, text: String) throws {
+        let other = root.appendingPathComponent("push-\(UUID().uuidString.prefix(6))")
+        try git(root, ["clone", "-q", "-b", branch, origin.path, other.path])
+        for args in [["config", "user.email", "o@example.com"], ["config", "user.name", "O"]] { try git(other, args) }
+        try fixCommit(other, file: file, text: text)
+        try git(other, ["push", "-q", "origin", branch])
+    }
+
+    private func updates() -> [[String]] { ghCalls().filter { $0.contains { $0.hasSuffix("/update-branch") } } }
+
+    func testUpdateBranchAsksGitHubAndItsMergeIsNotSomeoneElses() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let id = try openPr(repo, checks: [checkRun("test", "SUCCESS", run: 7, job: 42)])
+        let branch = item(repo, id).branch, accepted = item(repo, id).acceptedCommit
+        let update = ["action": "queue_update_branch", "cwd": repo.path, "id": id]
+        XCTAssertNil(try nextStep(repo, id)["update"])
+        XCTAssertTrue(error(try control(update)).contains("is behind main any more"))
+        XCTAssertEqual(updates(), [], "only when it's behind")
+
+        try pushToOriginMain(file: "other.txt", text: "x\n")
+        try editPrs { $0[0]["mergeStateStatus"] = "BEHIND" }
+        XCTAssertEqual((try nextStep(repo, id)["update"] as? [String: Any])?["enabled"] as? Bool, true)
+        XCTAssertEqual(updates(), [], "never by itself")
+
+        // GitHub refuses: its message is on the card.
+        try ghFile("refusal-update", "gh: merge conflict between base and head (HTTP 422)\n")
+        XCTAssertEqual(try control(update)["error"] as? String, "Update branch failed: merge conflict between base and head")
+        XCTAssertEqual((try nextStep(repo, id)["update"] as? [String: Any])?["problem"] as? String,
+                       "Update branch failed: merge conflict between base and head")
+        try FileManager.default.removeItem(at: ghDir.appendingPathComponent("refusal-update"))
+
+        let r = try control(update)
+        XCTAssertEqual(r["ok"] as? Bool, true, "\(r)")
+        XCTAssertEqual(updates().last, ["api", "--hostname", "github.com", "repos/o/r/pulls/1/update-branch", "-X", "PUT"])
+        XCTAssertEqual((try nextStep(repo, id)["update"] as? [String: Any])?["enabled"] as? Bool, false, "until GitHub's merge is there")
+        XCTAssertTrue(error(try control(update)).contains("already"))
+        XCTAssertEqual(updates().count, 2)
+
+        // Its merge is there, and nobody fetched it here.
+        let head = try updateOnGitHub(branch)
+        try editPrs { $0[0]["mergeStateStatus"] = "CLEAN" }
+        var view = try integration(repo, id, refresh: true)
+        XCTAssertEqual(view["status"] as? String, "published", "\(view)")
+        XCTAssertEqual(view["updated_head"] as? String, head)
+        XCTAssertNil(view["external_push"])
+        let next = try nextStep(repo, id)
+        XCTAssertEqual(next["headline"] as? String, "All checks passed · Ready to merge")
+        XCTAssertNil(next["update"])
+
+        // Main moves on, once more after a second update: still current.
+        try pushToOriginMain(file: "more.txt", text: "x\n")
+        XCTAssertEqual(try integration(repo, id, refresh: true)["status"] as? String, "published")
+        try updateOnGitHub(branch)
+        try pushToOriginMain(file: "last.txt", text: "x\n")
+        view = try integration(repo, id, refresh: true)
+        XCTAssertEqual(view["status"] as? String, "published", "\(view)")
+        XCTAssertEqual(item(repo, id).acceptedCommit, accepted)
+
+        // A failed check there can be re-run.
+        try editPrs { $0[0]["statusCheckRollup"] = [self.checkRun("test", "FAILURE", run: 9, job: 43)] }
+        XCTAssertEqual(try control(["action": "queue_rerun_ci", "cwd": repo.path, "id": id])["ok"] as? Bool, true)
+
+        // Someone's own commit on top of the merges.
+        try pushToOrigin(branch, file: "theirs.txt", text: "x\n")
+        XCTAssertEqual(try integration(repo, id, refresh: true)["status"] as? String, "diverged")
+        XCTAssertTrue(error(try control(update)).contains("isn't at the accepted"))
+    }
+
+    func testAnyOtherCommitOnThePrStillDiverges() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        func status(_ why: String, _ change: (String) throws -> Void) throws {
+            let id = try openPrNamed(repo, "f\(UUID().uuidString.prefix(6)).txt")
+            XCTAssertEqual(try integration(repo, id, refresh: true)["status"] as? String, "published", why)
+            try change(item(repo, id).branch)
+            XCTAssertEqual(try integration(repo, id, refresh: true)["status"] as? String, "diverged", why)
+        }
+        try status("a commit") { try self.pushToOrigin($0, file: "theirs.txt", text: "x\n") }
+        try status("a commit under the merge") {
+            try self.pushToOrigin($0, file: "theirs.txt", text: "x\n")
+            try self.pushToOriginMain(file: "a.txt", text: "x\n")
+            try self.updateOnGitHub($0)
+        }
+        try status("a merge changed by hand") {
+            try self.pushToOriginMain(file: "b.txt", text: "x\n")
+            try self.updateOnGitHub($0) { try "by hand\n".write(to: $0.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8) }
+        }
+        try status("a merge of another branch") { branch in
+            let other = self.root.appendingPathComponent("another-\(UUID().uuidString.prefix(6))")
+            try self.git(self.root, ["clone", "-q", "-b", branch, self.origin.path, other.path])
+            for args in [["config", "user.email", "o@example.com"], ["config", "user.name", "O"], ["checkout", "-q", "-b", "side", "origin/main"]] {
+                try self.git(other, args)
+            }
+            try self.fixCommit(other, file: "side.txt", text: "x\n")
+            try self.git(other, ["checkout", "-q", branch])
+            try self.git(other, ["merge", "-q", "--no-ff", "-m", "Merge side", "side"])
+            try self.git(other, ["push", "-q", "origin", branch])
+        }
+    }
+
+    private func openPrNamed(_ repo: URL, _ file: String) throws -> String {
+        let a = try acceptedLoose(repo, title: file, file: file, text: "hi\n")
+        let opened = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        return a.id
+    }
+
+    func testAFixAfterUpdateBranchStartsFromItAndIsPushed() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        try ghFile("joblog", "error: expected 2, got 3\n")
+        let id = try openPr(repo, checks: [checkRun("build", "FAILURE", run: 7, job: 42)])
+        let branch = item(repo, id).branch, accepted = item(repo, id).acceptedCommit
+        try pushToOriginMain(file: "other.txt", text: "x\n")
+        let head = try updateOnGitHub(branch)
+
+        let r = try startFix(repo, id)
+        XCTAssertEqual(r["ok"] as? Bool, true, "\(r)")
+        let out = r["result"] as? [String: Any] ?? [:]
+        XCTAssertEqual(out["problem"] as? String, "checks")
+        XCTAssertEqual(out["commit"] as? String, head)
+        XCTAssertTrue((out["brief"] as? String ?? "").contains("at `\(head)`, which is the accepted work with `main` merged in on GitHub"))
+        let dir = URL(fileURLWithPath: try XCTUnwrap(out["worktree"] as? String))
+        XCTAssertEqual(try git(dir, ["rev-parse", "HEAD"]), head)
+        // Nothing is fixed yet, and starting again is fine.
+        var view = try integration(repo, id, refresh: true)
+        XCTAssertEqual(view["status"] as? String, "published", "\(view)")
+        XCTAssertNil(view["fix"])
+        XCTAssertEqual(try startFix(repo, id)["ok"] as? Bool, true)
+
+        let tip = try fixCommit(dir, file: "greet.txt", text: "hello\n")
+        view = try integration(repo, id, refresh: true)
+        XCTAssertEqual((view["fix"] as? [String: Any])?["text"] as? String, "1 new commit from your fix", "\(view)")
+        let next = try nextStep(repo, id)
+        XCTAssertEqual(next["action"] as? String, "push_to_pr", "\(next)")
+        XCTAssertEqual(next["expect_commit"] as? String, tip)
+        let pushed = try updatePr(repo, id, tip)
+        XCTAssertEqual(pushed["ok"] as? Bool, true, "\(pushed)")
+        XCTAssertEqual(try originHead(branch), tip)
+        XCTAssertEqual([item(repo, id).acceptedCommit, item(repo, id).publishedCommit], [tip, tip])
+        let entry = Queue.readReviews(Queue.queueDir(repo.path), id).last?.objectValue
+        XCTAssertTrue(entry?["text"]?.stringValue?.contains("1 commit from a fix") == true, "\(String(describing: entry))")
+        XCTAssertNotEqual(tip, accepted)
+        XCTAssertEqual(try integration(repo, id, refresh: true)["status"] as? String, "published")
+    }
+
+    func testAFixIsRefusedOverACommitThatWasntAccepted() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        try ghFile("joblog", "error: expected 2, got 3\n")
+        let id = try openPr(repo, checks: [checkRun("build", "FAILURE", run: 7, job: 42)])
+        let branch = item(repo, id).branch, accepted = item(repo, id).acceptedCommit
+        try pushToOriginMain(file: "other.txt", text: "x\n")
+        try updateOnGitHub(branch)
+        try pushToOrigin(branch, file: "theirs.txt", text: "x\n")
+        XCTAssertTrue(error(try startFix(repo, id)).contains("someone else pushed to it"))
+        XCTAssertEqual(try git(repo, ["rev-parse", branch]), accepted, "the branch stays")
+        XCTAssertEqual(item(repo, id).fixStarted, "")
     }
 
     // MARK: - queue integration and queue audit

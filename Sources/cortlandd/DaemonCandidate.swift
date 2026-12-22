@@ -188,6 +188,10 @@ extension QI {
         let unit = view["unit"]?.stringValue ?? ""
         f.branch = accepted["branch"]?.stringValue ?? ""
         f.branchTip = refs.commits["refs/heads/" + f.branch] ?? ""
+        // Fast-forwarded to what Update branch made, for a fix: nothing of its own.
+        if let updated = view["updated_head"]?.stringValue, atUpdate(root, tip: f.branchTip, accepted: f.head, updated: updated) {
+            f.branchTip = f.head
+        }
         // Where it goes: its PR's base, else where Open PR aims.
         f.targetBranch = pr["base"]?.stringValue ?? ""
         if f.targetBranch.isEmpty { f.targetBranch = view["base"]?.objectValue?["onto"]?.stringValue ?? "" }

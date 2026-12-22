@@ -17,13 +17,19 @@ struct QueueFixWatch {
 
 extension QI {
     /// A unit's branch's tip and its commits on top of the accepted one, when
-    /// you started a fix there. Counted along the branch: a merge is one.
+    /// you started a fix there. Counted along the branch: a merge is one, but
+    /// not those Update branch made on the PR (`prHead`), which it started from.
     static func fixCommits(_ root: String, _ u: QueueIntegrationUnit, items: [QueueItem], refs: QueueRefs,
-                           contains: QueueContains) -> (tip: String, count: Int) {
+                           contains: QueueContains, prHead: String = "",
+                           onlyBaseMerges: ((String, String) -> Bool)? = nil) -> (tip: String, count: Int) {
         let newest = u.order.compactMap { id in items.first { $0.id == id } }.last { $0.state == .done && !$0.branch.isEmpty }
         guard let it = newest, !it.fixStarted.isEmpty, !it.acceptedCommit.isEmpty,
               let tip = refs.commits["refs/heads/" + it.branch], tip != it.acceptedCommit,
               contains(it.acceptedCommit, tip) == true else { return ("", 0) }
+        if onlyBaseMerges?(it.acceptedCommit, prHead) == true {
+            if contains(tip, prHead) == true { return ("", 0) }
+            if contains(prHead, tip) == true { return (tip, countCommits(root, from: prHead, to: tip)) }
+        }
         return (tip, countCommits(root, from: it.acceptedCommit, to: tip))
     }
 
@@ -109,14 +115,16 @@ extension QI {
         var failed: [JSONValue] = []
     }
 
-    static func findFailedChecks(_ root: String, _ unit: FixableUnit, def: String, cache: IntegrationCache) -> FoundChecks {
+    /// `start`: the accepted commit, or that with what Update branch merged in.
+    /// GitHub and origin were just asked.
+    static func findFailedChecks(_ root: String, _ unit: FixableUnit, start: String, def: String,
+                                 cache: IntegrationCache) -> FoundChecks {
         var f = FoundChecks()
         let rd = unit.rd
         func no(_ why: String) -> FoundChecks {
             f.error = why
             return f
         }
-        integrationLookUp(root, IntegrationLookups(heads: true, prUrls: [unit.prUrl]), cache: cache)
         let (pr, heads) = cache.locked {
             (cache.prs[prKey(root, unit.prUrl)] ?? QueueRemotePr(), cache.heads[root] ?? QueueRemoteHeads())
         }
@@ -129,14 +137,14 @@ extension QI {
         }
         // A repair starts from the accepted work, so that must be all there is on the PR.
         let head = heads.heads[unit.prBranch] ?? ""
-        if head != rd.commit {
+        if head != start {
             if !head.isEmpty && git(root, ["merge-base", "--is-ancestor", head, rd.commit]).ok {
                 return no("\(name) doesn't have everything accepted yet. Update PR first, and GitHub checks that")
             }
             return no("origin's \(unit.prBranch) is at \(shortSha(head)), not at the accepted \(shortSha(rd.commit)): "
                 + "someone else pushed to it. Look at \(name) yourself")
         }
-        if pr.headRefOid != rd.commit { return no("GitHub hasn't caught up with the last push to \(name). Try again in a moment") }
+        if pr.headRefOid != start { return no("GitHub hasn't caught up with the last push to \(name). Try again in a moment") }
         f.checks = pr.checks
         f.target = pr.baseRefName.isEmpty ? def : pr.baseRefName
         if f.checks == "fail" {
@@ -149,6 +157,9 @@ extension QI {
     /// What's wrong with a unit's PR, for its fix.
     struct FixProblem {
         var error = "", target = "", targetCommit = ""
+        /// What the fix builds on: the accepted commit, or the PR's head when
+        /// that's it with the base merged in (Update branch); `updatedWith`, that base.
+        var start = "", updatedWith = ""
         var files: [String] = []
         var failed: [JSONValue] = []
         var hasCI = false
@@ -159,14 +170,28 @@ extension QI {
         var p = FixProblem()
         let rd = unit.rd, start = "Nothing was started: "
         let tip = branchCommit(root, "refs/heads/" + rd.branch)
-        if !item.fixStarted.isEmpty, tip != rd.commit, !rd.commit.isEmpty,
+        p.start = rd.commit
+        if !unit.prUrl.isEmpty {
+            integrationLookUp(root, IntegrationLookups(heads: true, prUrls: [unit.prUrl]), cache: cache)
+            let (pr, head) = cache.locked {
+                (cache.prs[prKey(root, unit.prUrl)] ?? QueueRemotePr(), cache.heads[root]?.heads[unit.prBranch] ?? "")
+            }
+            if pr.isOpen, !pr.crossRepository, pr.headRefName == unit.prBranch,
+               onlyBaseMerges(root, from: rd.commit, to: head, base: pr.baseRefName, cache: cache) {
+                (p.start, p.updatedWith) = (head, pr.baseRefName)
+            }
+        }
+        let updated = atUpdate(root, tip: tip, accepted: rd.commit, updated: p.start)
+        if !item.fixStarted.isEmpty, tip != rd.commit, !updated, !rd.commit.isEmpty,
            git(root, ["merge-base", "--is-ancestor", rd.commit, tip]).ok {
-            let n = countCommits(root, from: rd.commit, to: tip)
+            let on = p.start != rd.commit && git(root, ["merge-base", "--is-ancestor", p.start, tip]).ok
+            let n = countCommits(root, from: on ? p.start : rd.commit, to: tip)
             p.error = start + "\(rd.branch) has \(Queue.fixCommitsText(n)) already. \(unit.prUrl.isEmpty ? "Open PR" : "Update PR") "
                 + "accepts \(n == 1 ? "it" : "them")"
             return p
         }
-        p.error = pinnedHolds(root, branch: rd.branch, commit: rd.commit, of: rd.commitOf, accepted: rd.accepted)
+        p.error = pinnedHolds(root, branch: rd.branch, commit: rd.commit, of: rd.commitOf, accepted: rd.accepted,
+                              updated: updated ? tip : "")
             .replacingOccurrences(of: "Nothing was pushed: ", with: start)
         if !p.error.isEmpty { return p }
         let left = uncommitted(root, branch: rd.branch, worktree: item.worktree)
@@ -180,7 +205,6 @@ extension QI {
         if why.isEmpty && !c.conflicts.files.isEmpty {
             (p.target, p.targetCommit, p.files) = (c.onto, c.conflicts.target, c.conflicts.files)
             if !unit.prUrl.isEmpty {
-                integrationLookUp(root, IntegrationLookups(prUrls: [unit.prUrl]), cache: cache)
                 p.hasCI = cache.locked { !(cache.prs[prKey(root, unit.prUrl)]?.checkList ?? []).isEmpty }
             }
             return p
@@ -189,7 +213,7 @@ extension QI {
             p.error = start + (why.isEmpty ? "\(sid) has no conflicts with \(c.onto), and no pull request yet" : why)
             return p
         }
-        let f = findFailedChecks(root, unit, def: def, cache: cache)
+        let f = findFailedChecks(root, unit, start: p.start, def: def, cache: cache)
         if !f.error.isEmpty { p.error = start + f.error }
         else if f.failed.isEmpty {
             p.error = start + (why.isEmpty ? "PR #\(Queue.prNumber(unit.prUrl)) has no conflicts with \(c.onto), and none of its "
@@ -274,10 +298,16 @@ extension DaemonServer {
                         return fail("Nothing was started: couldn't make a worktree on \(rd.branch): \(WorktreeCore.errorMessage(e))")
                     }
                     self.inBackground({ () -> String in
-                        if QI.branchCommit(dir, "HEAD") != rd.commit {
+                        let head = QI.branchCommit(dir, "HEAD")
+                        if head != rd.commit && !QI.atUpdate(root, tip: head, accepted: rd.commit, updated: p.start) {
                             return "\(dir) isn't at the accepted \(QI.shortSha(rd.commit))"
                         }
-                        return QI.uncommitted(root, branch: rd.branch, worktree: dir)
+                        let left = QI.uncommitted(root, branch: rd.branch, worktree: dir)
+                        if !left.isEmpty || head == p.start { return left }
+                        // On top of what Update branch merged in, so Update PR can push the fix.
+                        let ff = QI.git(dir, ["merge", "--quiet", "--ff-only", p.start])
+                        return ff.ok ? "" : "couldn't fast-forward \(rd.branch) to origin's: "
+                            + QI.lastLine(ff.err, "git merge failed")
                     }) { [weak self] why in
                         guard let self else { return }
                         if !why.isEmpty { return fail("Nothing was started: \(why)") }
@@ -292,11 +322,11 @@ extension DaemonServer {
                         self.queueWatchFixes(root)
                         self.queueChanged(root)
                         let brief = Queue.fixBrief(unit: sid, title: now.title, prUrl: now.prUrl, branch: rd.branch,
-                                                   commit: rd.commit, target: p.target, targetCommit: p.targetCommit,
+                                                   commit: p.start, updatedWith: p.updatedWith, target: p.target, targetCommit: p.targetCommit,
                                                    files: p.files, failed: p.failed, hasCI: p.hasCI, hasChecks: hasChecks)
                         var out: [String: JSONValue] = [
                             "unit": .string(sid), "existing": .bool(false), "worktree": .string(dir),
-                            "branch": .string(rd.branch), "commit": .string(rd.commit), "command": .string(self.queueSettings.worker),
+                            "branch": .string(rd.branch), "commit": .string(p.start), "command": .string(self.queueSettings.worker),
                             "argv": .array(Queue.agentArgv(self.queueSettings.worker, brief: brief).map { .string($0) }),
                             "brief": .string(brief), "target_branch": .string(p.target),
                             "problem": .string(p.files.isEmpty ? "checks" : "conflict"),

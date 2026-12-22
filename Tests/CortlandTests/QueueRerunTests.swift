@@ -248,6 +248,60 @@ final class QueueRerunTests: XCTestCase {
         }
     }
 
+    /// Update branch is beside the card's other action only when GitHub says the PR is behind, and gone
+    /// without gh. Saved the same way, with GitHub's refusal and while it's under way.
+    func testUpdateBranchIsOfferedOnlyWhenThePrIsBehind() throws {
+        func behind(_ p: QueueRemotePr, state: String = "BEHIND", _ more: [String: JSONValue] = [:]) -> [String: JSONValue] {
+            var v = view(p)
+            var o = v["pr"]?.objectValue ?? [:]
+            o["merge_state"] = .string(state)
+            for (k, x) in more { o[k] = x }
+            v["pr"] = .object(o)
+            return v
+        }
+        let passed = pr([check("test", "SUCCESS", id: 42)]), failed = pr([check("test", "FAILURE", id: 42)])
+        for state in ["CLEAN", "BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", ""] {
+            XCTAssertNil(QueueNext.nextStep(behind(passed, state: state))["update"], state)
+        }
+        XCTAssertNil(QueueNext.nextStep(behind(passed), gh: false)["update"])
+        XCTAssertEqual(QueueNext.nextStep(behind(passed))["update"]?.objectValue?["enabled"], .bool(true))
+        var fixing = behind(failed)
+        fixing["fix_pane"] = .string("p")
+        XCTAssertNil(QueueNext.nextStep(fixing)["update"], "an agent's fix is under way")
+        XCTAssertEqual(Queue.updateRefusal("gh: merge conflict between base and head (HTTP 422)\n"), "merge conflict between base and head")
+
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-rerun")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { setSize(13) }
+        setSize(13)
+        let problem = "Update branch failed: merge conflict between base and head"
+        let cards: [(String, [String: JSONValue], [String])] = [
+            ("behind-ci-passed", behind(passed), ["View PR", "Update branch"]),
+            ("behind-ci-failed", behind(failed), ["Fix with an agent", "Re-run CI", "Update branch", "View PR"]),
+            ("behind-refused", behind(passed, ["update_error": .string("merge conflict between base and head")]), ["View PR", "Update branch"]),
+            ("behind-updating", behind(passed, ["updating": .bool(true)]), ["View PR", "Updating branch\u{2026}"]),
+            ("not-behind", behind(passed, state: "CLEAN"), ["View PR", "Copy branch"]),
+        ]
+        for (name, v, titles) in cards {
+            for wide in [false, true] {
+                var asked: [[String: Any]] = []
+                let vc = try panel(v, wide: wide) { asked.append($0) }
+                let buttons = SidebarPanelFixtures.all(vc.view, NSButton.self)
+                let first = try XCTUnwrap(buttons.firstIndex { $0.title == titles[0] })
+                XCTAssertEqual(buttons[first...].prefix(titles.count).map(\.title), titles, name)
+                let says = SidebarPanelFixtures.all(vc.view, NSTextField.self).map(\.stringValue)
+                XCTAssertEqual(says.contains(problem), name == "behind-refused", "\(says)")
+                try save(vc.view, to: folder.appendingPathComponent("\(name)-\(wide ? "tab" : "sidebar").png"))
+                func sent() -> NSArray { asked.filter { $0["action"] as? String == "queue_update_branch" } as NSArray }
+                XCTAssertEqual(sent().count, 0, "only when it's clicked")
+                XCTAssertEqual(buttons.first { $0.title == "Updating branch\u{2026}" }?.isEnabled ?? false, false)
+                guard let update = buttons.first(where: { $0.title == "Update branch" }) else { continue }
+                update.performClick(nil)
+                XCTAssertEqual(sent(), [["action": "queue_update_branch", "id": "sabcd", "cwd": "/r/repo"]] as NSArray)
+            }
+        }
+    }
+
     /// The PR's number is on the card's first line, once, whether its CI failed or is running, and on
     /// each station row of a stack with a PR. Saved the same way.
     func testThePRsNumberIsOnItsCardAndItsStations() throws {

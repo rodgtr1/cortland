@@ -17,14 +17,17 @@ extension Queue {
         }
     }
 
-    /// What a fix's agent is told. The problem is the `files` in conflict with
+    /// What a fix's agent is told. `commit` is the accepted work, with the
+    /// branch `updatedWith` merged in by GitHub when there's one. The problem is the `files` in conflict with
     /// `target` at `targetCommit`, else the checks that `failed`.
     /// `hasCI`: GitHub runs checks on the PR; `hasChecks`: Cortland has the
     /// repository's.
-    public static func fixBrief(unit: String, title: String, prUrl: String, branch: String, commit: String, target: String,
+    public static func fixBrief(unit: String, title: String, prUrl: String, branch: String, commit: String, updatedWith: String = "",
+                                target: String,
                                 targetCommit: String, files: [String], failed: [JSONValue], hasCI: Bool, hasChecks: Bool) -> String {
         var out = fixBriefStart(unit) + "\"\(title)\"" + (prUrl.isEmpty ? "" : ", pull request \(prUrl)") + ".\n\n"
-            + "You're in a worktree on its branch `\(branch)`, at `\(commit)`, which is the accepted work.\n\n"
+            + "You're in a worktree on its branch `\(branch)`, at `\(commit)`, which is the accepted work"
+            + (updatedWith.isEmpty ? "" : " with `\(updatedWith)` merged in on GitHub") + ".\n\n"
         var steps = ["Find the cause, and tell me what it is in plain words before you change any code."]
         if !files.isEmpty {
             out += "It doesn't merge into `origin/\(target)` as it was at `\(targetCommit)`. These files conflict:\n\n"

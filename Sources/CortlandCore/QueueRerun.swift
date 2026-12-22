@@ -28,6 +28,19 @@ public struct QueueRerun: Equatable, Sendable {
     }
 }
 
+/// What came of asking GitHub to update the PR's branch when it was at `head`:
+/// `error` is why it refused.
+public struct QueueBranchUpdate: Equatable, Sendable {
+    public var at: Int64
+    public var head: String
+    public var error: String
+    public init(at: Int64, head: String, error: String = "") {
+        self.at = at
+        self.head = head
+        self.error = error
+    }
+}
+
 extension Queue {
     private static func jstr(_ o: [String: JSONValue], _ k: String) -> String { o[k]?.stringValue ?? "" }
 
@@ -90,6 +103,23 @@ extension Queue {
             if !states.contains("fail") { pr.checks = states.contains("pending") ? "pending" : "pass" }
         }
         return pr
+    }
+
+    /// The PR with what came of Update branch, while its head is still the one it was asked at.
+    public static func withBranchUpdate(_ pr: QueueRemotePr, _ update: QueueBranchUpdate?) -> QueueRemotePr {
+        guard let update, update.head == pr.headRefOid else { return pr }
+        var pr = pr
+        pr.updating = update.error.isEmpty
+        pr.updateError = update.error
+        return pr
+    }
+
+    /// GitHub's message in gh api's failure ("gh: <message> (HTTP 422)").
+    public static func updateRefusal(_ output: String) -> String {
+        let line = output.split(separator: "\n").map { trimmed(String($0)) }.first { !$0.isEmpty } ?? ""
+        let why = line.replacingOccurrences(of: "^gh:\\s*", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\\s*\\(HTTP \\d+\\)$", with: "", options: .regularExpression)
+        return why.isEmpty ? "gh failed" : why
     }
 
     /// GitHub's message in gh run rerun's failure ("failed to rerun: run 7

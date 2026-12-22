@@ -1052,8 +1052,10 @@ final class QueuePanelViewController: NSViewController {
             }
             views.append(QueueUI.vstack(lines, spacing: 4))
         }
-        if let p = next["also"]?.objectValue?["problem"]?.stringValue {
-            views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
+        for beside in ["also", "update"] {
+            if let p = next[beside]?.objectValue?["problem"]?.stringValue {
+                views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
+            }
         }
         if let s = c["signoff"]?.stringValue, !s.isEmpty {
             let verdict = c["verdict"]?.stringValue ?? ""
@@ -1186,10 +1188,21 @@ final class QueuePanelViewController: NSViewController {
             default:
                 break
             }
+            var update: [NSView] = []
+            if let o = next["update"]?.objectValue {
+                let b = queueButton(o["label"]?.stringValue ?? "Update branch", wide: wide) { [weak self] in
+                    self?.act("queue_update_branch", id)
+                }
+                b.isEnabled = o["enabled"]?.boolValue != false
+                update = [b]
+            }
+            let onlyView = out.isEmpty
+            if !onlyView { out += update }
             if let url = next["view_url"]?.stringValue, let u = URL(string: url) {
                 // The next step when its PR is open and nothing else is to do.
-                out.append(queueButton("View PR", primary: out.isEmpty, wide: wide) { [weak self] in self?.openURL(u) })
+                out.append(queueButton("View PR", primary: onlyView, wide: wide) { [weak self] in self?.openURL(u) })
             }
+            if onlyView { out += update }
             if let branch = ready["branch"]?.stringValue, !branch.isEmpty {
                 out.append(queueButton("Copy branch", wide: wide) { [weak self] in
                     NSPasteboard.general.clearContents()

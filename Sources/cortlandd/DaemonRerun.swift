@@ -91,7 +91,9 @@ extension DaemonServer {
             let name = "PR #\(Queue.prNumber(unit.prUrl))"
             if !pr.ok { return no("couldn't ask GitHub about \(name): \(pr.error)") }
             if !pr.isOpen { return no("\(name) is \(pr.state.lowercased()), not open") }
-            if pr.headRefOid != unit.rd.commit { return no("\(name) isn't at the accepted \(QI.shortSha(unit.rd.commit))") }
+            if !QI.isCurrent(root, pr, accepted: unit.rd.commit, cache: cache) {
+                return no("\(name) isn't at the accepted \(QI.shortSha(unit.rd.commit))")
+            }
             f.checks = pr.checks
             let failing = pr.checkList.filter { $0.objectValue?["state"]?.stringValue == "fail" }
             if failing.isEmpty { return f }  // passed or running by now

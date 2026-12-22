@@ -31,6 +31,8 @@ final class IntegrationCache: @unchecked Sendable {
     let stopReasonLock = NSLock()
     /// What came of Re-run CI: root + "\n" + PR URL → each job, by its check's URL.
     var reruns: [String: [String: QueueRerun]] = [:]
+    /// What came of Update branch: root + "\n" + PR URL → the last one.
+    var branchUpdates: [String: QueueBranchUpdate] = [:]
     /// Of every wait between two lookups (tests: less, or 0: no rounds).
     var prPace: Double = Double(ProcessInfo.processInfo.environment["CORTLANDD_PR_PACE"] ?? "") ?? 1
     /// The environment gh runs in (its PATH finds it): the window's, as checks get.
@@ -340,6 +342,7 @@ enum QI {
                 let why = Queue.ghFailure(v.err.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? v.out : v.err)
                 p.error = "gh couldn't look it up: \(why.isEmpty ? "gh failed" : why)"
             }
+            if fetchPrBranches(root, p, cache: cache) { changed = true }
             cache.locked {
                 let old = cache.prs[prKey(root, url)] ?? QueueRemotePr()
                 p.headSince = old.headSince != 0 && (!p.ok || old.headRefOid == p.headRefOid) ? old.headSince : at
@@ -356,8 +359,15 @@ enum QI {
                 let rerun = p.checkList.contains {
                     $0.objectValue?["state"]?.stringValue == "fail" && reruns[$0.objectValue?["url"]?.stringValue ?? ""]?.error.isEmpty == true
                 }
+                // Or before Update branch's merge is there.
+                if let u = cache.branchUpdates[key], p.ok,
+                   u.head != p.headRefOid || (u.error.isEmpty && at - u.at > Queue.rerunSettlingMs) {
+                    cache.branchUpdates[key] = nil
+                    changed = true
+                }
+                let updating = cache.branchUpdates[key]?.error.isEmpty == true
                 let young = (p.checkList.isEmpty && at - p.headSince < prSettlingMs)
-                    || (!onOrigin.isEmpty && onOrigin != p.headRefOid) || rerun
+                    || (!onOrigin.isEmpty && onOrigin != p.headRefOid) || rerun || updating
                 p.dueAt = at + Int64(Double(Queue.prRefreshMs(p, young: young, jitter: Double.random(in: 0..<1))) * cache.prPace)
                 if p.ok && p.state == "MERGED" && !(old.ok && old.state == "MERGED") { cache.prMergedAt[root] = at }
                 changed = changed || !old.asked || old.ok != p.ok || old.error != p.error || old.state != p.state
@@ -498,7 +508,10 @@ enum QI {
             f.contains = contains
             if !u.prUrl.isEmpty {
                 let key = prKey(root, u.prUrl)
-                f.pr = cache.locked { Queue.withReruns(cache.prs[key] ?? QueueRemotePr(), cache.reruns[key] ?? [:]) }
+                f.pr = cache.locked {
+                    Queue.withBranchUpdate(Queue.withReruns(cache.prs[key] ?? QueueRemotePr(), cache.reruns[key] ?? [:]),
+                                           cache.branchUpdates[key])
+                }
                 f.freshMs = Queue.prFreshMs
             }
             // Where Open PR would aim, from git's record of origin (no network).
@@ -511,7 +524,13 @@ enum QI {
             f.onto = Queue.prOnto(u.base, defaultBranch: def, owner: owner,
                                   facts: baseFacts(root, branch: branch, base: u.base, def: def, owner: owner, refs: refs,
                                                    error: &ignored))
-            (f.fixTip, f.fixCommits) = fixCommits(root, u, items: items, refs: refs, contains: contains)
+            let prBase = f.pr.baseRefName.isEmpty ? f.onto.onto : f.pr.baseRefName
+            if !u.prUrl.isEmpty {
+                f.onlyBaseMerges = { onlyBaseMerges(root, from: $0, to: $1, base: prBase, cache: cache) }
+            }
+            let onPr = heads.heads[u.prBranch] ?? refs.commits["refs/remotes/origin/" + u.prBranch] ?? ""
+            (f.fixTip, f.fixCommits) = fixCommits(root, u, items: items, refs: refs, contains: contains, prHead: onPr,
+                                                  onlyBaseMerges: f.onlyBaseMerges)
             var view = Queue.integration(u, items: items, facts: f)
             addCandidate(root, refs: refs, heads: heads, now: now, results: results, cache: cache, view: &view)
             out.append(view)
