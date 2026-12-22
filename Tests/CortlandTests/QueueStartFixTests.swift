@@ -197,7 +197,8 @@ final class QueueStartFixTests: XCTestCase {
                 vc.delegate = spy
                 let labels = SidebarPanelFixtures.all(vc.view, NSTextField.self).filter { !$0.isHiddenOrHasHiddenAncestor }
                 XCTAssertTrue(labels.contains { $0.stringValue.contains(headline) }, "\(labels.map(\.stringValue))")
-                for old in ["Fix conflicts", "Repair PR", "Re-run CI", "Go to agent"] { XCTAssertNil(button(vc, old)) }
+                for old in ["Fix conflicts", "Repair PR", "Go to agent"] { XCTAssertNil(button(vc, old)) }
+                XCTAssertEqual(button(vc, "Re-run CI") == nil, conflict, "only for a failed check")
                 try save(vc.view, to: folder.appendingPathComponent("\(name)-\(wide ? "tab" : "sidebar").png"))
                 try XCTUnwrap(button(vc, "Fix with an agent")).performClick(nil)
                 XCTAssertEqual(asked.last { $0["action"] as? String == "queue_start_fix" }?["id"] as? String, "q2222")
@@ -231,6 +232,7 @@ final class QueueStartFixTests: XCTestCase {
             let vc = try panel(try broken(conflict: false, fixPane: pane.uuidString.lowercased()), wide: wide) { asked.append($0) }
             vc.delegate = spy
             XCTAssertNil(button(vc, "Fix with an agent"))
+            XCTAssertNil(button(vc, "Re-run CI"))
             try save(vc.view, to: folder.appendingPathComponent("go-to-agent-\(wide ? "tab" : "sidebar").png"))
             try XCTUnwrap(button(vc, "Go to agent")).performClick(nil)
             XCTAssertEqual(spy.panes, [pane])

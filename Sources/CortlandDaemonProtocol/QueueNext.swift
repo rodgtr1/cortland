@@ -83,7 +83,7 @@ public enum QueueNext {
 
         var headline = "", tone = "", action = "", label = "", note = ""
         var enabled = false
-        var rerunProblem = ""
+        var rerunProblem = "", ciFailed = false
         switch status {
         case "in_progress":
             headline = "In progress"
@@ -186,16 +186,17 @@ public enum QueueNext {
                 let failed = failing.filter { str($0, "stopped").isEmpty }.map { str($0, "name") }
                 tone = "blocked"
                 enabled = gh
+                rerunProblem = failing.map { str($0, "rerun_error") }.first { !$0.isEmpty } ?? ""
                 if failed.isEmpty && !stopped.isEmpty {
                     (headline, note) = stoppedText(stopped)
                     action = "rerun_ci"
                     label = "Re-run CI"
-                    rerunProblem = stopped.map { str($0, "rerun_error") }.first { !$0.isEmpty } ?? ""
                 } else {
                     headline = "CI failed · \(failed.first ?? "")"
                     if failed.count > 1 { headline += " +\(failed.count - 1)" }
                     action = "start_fix"
                     label = "Fix with an agent"
+                    ciFailed = true
                     if github == "BEHIND" {
                         note = "\(into) has moved since this run and may have fixed it already: try updating \(prLabel)'s branch "
                             + "from \(into) first"
@@ -229,6 +230,12 @@ public enum QueueNext {
             out["problem"] = .string("The last try failed: \(str(v, "publish_error"))")
         }
         if action == "rerun_ci" { out["problem"] = rerunProblem.isEmpty ? nil : .string("Re-run CI failed: \(rerunProblem)") }
+        // A check that failed may only be flaky: the person chooses, and the fix comes first.
+        if ciFailed && action == "start_fix" {
+            var also: [String: JSONValue] = ["action": .string("rerun_ci"), "label": .string("Re-run CI"), "enabled": .bool(gh)]
+            if !rerunProblem.isEmpty { also["problem"] = .string("Re-run CI failed: \(rerunProblem)") }
+            out["also"] = .object(also)
+        }
         if ["open_pr", "push_to_pr", "preview_push"].contains(action) {
             // A fix's commits: the tip it's shown with is what gets accepted.
             let commit = status == "fix_commits" ? str(obj(v, "fix"), "tip") : str(obj(v, "accepted"), "commit")
@@ -316,6 +323,8 @@ public enum QueueNext {
         switch action {
         case "open_pr", "push_to_pr", "preview_push":
             nextText = "\(str(n, "label")), from its card in the Queue panel (cortland-ctl doesn't publish)"
+        case "start_fix" where n["also"] != nil:
+            nextText = "Fix with an agent or Re-run CI, from its card in the Queue panel (nothing is pushed)"
         case "start_fix": nextText = "Fix with an agent, from its card in the Queue panel (nothing is pushed)"
         case "go_to_agent": nextText = "Go to agent, from its card in the Queue panel: its fix is under way in pane \(str(n, "pane"))"
         case "rerun_ci": nextText = "Re-run CI, from its card in the Queue panel (cortland-ctl doesn't re-run it)"
@@ -331,6 +340,7 @@ public enum QueueNext {
         line("Next", nextText)
         line("", str(n, "note"))
         line("", str(n, "problem"))
+        line("", str(obj(n, "also"), "problem"))
         let ev = obj(v, "evidence")
         if !ev.isEmpty {
             var e = str(ev, "state")

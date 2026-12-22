@@ -2,8 +2,8 @@ import CortlandCore
 import CortlandDaemonProtocol
 import Foundation
 
-// Checks GitHub cancelled or couldn't start: why, asked once per job, and
-// Re-run CI (CortlandCore's QueueRerun.swift).
+// Checks GitHub cancelled or couldn't start: why, asked once per job. And
+// Re-run CI, for those and the ones that failed (CortlandCore's QueueRerun.swift).
 
 extension QI {
     /// The GitHub Actions job a check's URL names, when it's in `pr`'s repository.
@@ -56,7 +56,7 @@ extension QI {
 }
 
 extension DaemonServer {
-    /// Re-run CI: asks GitHub to run the PR's cancelled jobs again. Only as
+    /// Re-run CI: asks GitHub to run the PR's failed and cancelled jobs again. Only as
     /// the person clicks it (Queue.agentMay refuses an agent's pane).
     func queueRerunCi(client: ControlClient, root: String, sid: String) {
         let reply: ([String: JSONValue]) -> Void = { [weak self] o in if !client.closed { self?.replyControl(client, o) } }
@@ -94,18 +94,18 @@ extension DaemonServer {
             if pr.headRefOid != unit.rd.commit { return no("\(name) isn't at the accepted \(QI.shortSha(unit.rd.commit))") }
             f.checks = pr.checks
             let failing = pr.checkList.filter { $0.objectValue?["state"]?.stringValue == "fail" }
-            if let failed = failing.first(where: { !Queue.isStopped($0) }) {
-                return no("\(failed.objectValue?["name"]?.stringValue ?? "a check") ran and failed. Fix with an agent is for that")
-            }
             if failing.isEmpty { return f }  // passed or running by now
-            var urls: [String: [String]] = [:]  // run → its stopped checks
+            var urls: [String: [String]] = [:]  // run → its failing checks
             var jobs: [QI.ActionsJob] = []
             for c in failing {
                 guard let job = QI.actionsJob(c, of: pr), let url = c.objectValue?["url"]?.stringValue else { continue }
                 if urls[job.run] == nil { jobs.append(job) }
                 urls[job.run, default: []].append(url)
             }
-            if jobs.isEmpty { return no("GitHub Actions didn't run these checks. Re-run them where they ran") }
+            if jobs.isEmpty {
+                return no("GitHub Actions didn't run these checks. Re-run them where they ran"
+                    + (failing.allSatisfy(Queue.isStopped) ? "" : ", or choose Fix with an agent"))
+            }
             for job in jobs {
                 let r = QI.gh(root, ["run", "rerun", job.run, "--failed", "-R", job.host + "/" + job.repo], cache: cache)
                 let why = r.ok ? "" : Queue.rerunRefusal(r.err.isEmpty ? r.out : r.err)

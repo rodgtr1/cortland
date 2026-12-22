@@ -354,7 +354,7 @@ enum QI {
                 }
                 let reruns = cache.reruns[key] ?? [:]
                 let rerun = p.checkList.contains {
-                    Queue.isStopped($0) && reruns[$0.objectValue?["url"]?.stringValue ?? ""]?.error.isEmpty == true
+                    $0.objectValue?["state"]?.stringValue == "fail" && reruns[$0.objectValue?["url"]?.stringValue ?? ""]?.error.isEmpty == true
                 }
                 let young = (p.checkList.isEmpty && at - p.headSince < prSettlingMs)
                     || (!onOrigin.isEmpty && onOrigin != p.headRefOid) || rerun
