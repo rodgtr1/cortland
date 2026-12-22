@@ -428,6 +428,9 @@ keep_running_on_quit = true
         try? defaultConfig.write(to: url, atomically: true, encoding: .utf8)
     }
 
+    /// Writes the values that differ from the file's, and leaves every other
+    /// line as it is: comments, order, and keys this struct doesn't model. A
+    /// file that doesn't exist yet gets the whole struct.
     public func save(to path: String = "~/.config/cortland/config.toml") {
         // Never write defaults back over a file that failed to load — doing so
         // would destroy a config that is merely broken (and recoverable). The
@@ -444,9 +447,28 @@ keep_running_on_quit = true
         let writeURL = Self.resolvingSymlinkForWrite(fileURL)
 
         do {
-            let encoder = TOMLEncoder()
-            let toml = try encoder.encode(self)
-            let tomlString = toml.description
+            let tomlString: String
+            if FileManager.default.fileExists(atPath: expandedPath) {
+                let current = try String(contentsOf: fileURL, encoding: .utf8)
+                let differences = try self.differences(from: current)
+                guard !differences.isEmpty else { return }
+                var edit = ConfigFileEdit(current)
+                for change in differences {
+                    if let value = change.value {
+                        edit.set(change.path, to: value)
+                    } else {
+                        edit.remove(change.path)
+                    }
+                }
+                tomlString = edit.text
+                // Never write a file that wouldn't load back as this config.
+                guard try self.differences(from: tomlString).isEmpty else {
+                    Log.error("Refusing to save config: couldn't change \(differences.map { $0.path.joined(separator: ".") }) in place", category: "config")
+                    return
+                }
+            } else {
+                tomlString = try TOMLEncoder().encode(self)
+            }
 
             // Create directory if needed
             try FileManager.default.createDirectory(at: writeURL.deletingLastPathComponent(),
@@ -456,6 +478,35 @@ keep_running_on_quit = true
         } catch {
             Log.error("Failed to save config: \(error)", category: "config")
         }
+    }
+
+    /// The values that differ from what `text` loads as, written as TOML; nil
+    /// for one that's no longer set. A default the file doesn't mention isn't
+    /// a difference. Throws if `text` doesn't load.
+    private func differences(from text: String) throws -> [(path: [String], value: String?)] {
+        let old = try TOMLDecoder().decode(Config.self, from: TOMLTable(string: text)).writtenValues()
+        let new = try writtenValues()
+        let defaults = try Config().writtenValues()
+        let changed = new.filter { $0.value != (old[$0.key] ?? defaults[$0.key]) }.map { (path: $0.key, value: Optional($0.value)) }
+        let removed = old.keys.filter { new[$0] == nil && old[$0] != defaults[$0] }.map { (path: $0, value: String?.none) }
+        return (changed + removed).sorted { $0.path.lexicographicallyPrecedes($1.path) }
+    }
+
+    /// Every value as TOML text, by its section and key.
+    private func writtenValues() throws -> [[String]: String] {
+        var values: [[String]: String] = [:]
+        func add(_ table: TOMLTable, at path: [String]) {
+            for (key, value) in table {
+                if let section = value.table {
+                    add(section, at: path + [key])
+                } else {
+                    let line = TOMLTable(["v": value]).convert(options: [.allowUnicodeStrings])
+                    values[path + [key]] = String(line.trimmingCharacters(in: .whitespacesAndNewlines).dropFirst("v = ".count))
+                }
+            }
+        }
+        add(try TOMLEncoder().encode(self), at: [])
+        return values
     }
 
     /// If `url` is a symlink (e.g. a dotfile stow-linked into `~/.config`),
