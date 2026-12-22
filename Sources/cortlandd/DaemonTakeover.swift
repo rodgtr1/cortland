@@ -265,6 +265,7 @@ extension DaemonServer {
             usleep(10_000)
             reapDying()
         }
+        background.publishing.wait()
     }
 
     // MARK: - New daemon: take everything over

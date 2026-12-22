@@ -18,6 +18,9 @@ final class BackgroundInbox: @unchecked Sendable {
     fileprivate var kq: Int32 = -1
     fileprivate var registered = false
     let queue = DispatchQueue(label: "cortlandd.background", qos: .utility, attributes: .concurrent)
+    /// Open PR and Update PR under way: a cortlandd that's quitting or has
+    /// handed over waits for them, so git is never cut off mid-push.
+    let publishing = DispatchGroup()
 
     func deliver(_ work: @escaping () -> Void) {
         lock.lock()
@@ -152,7 +155,14 @@ enum BGProcess {
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_OPTIONAL_LOCKS"] = "0"
         return run("/usr/bin/git", ["-c", "core.fsmonitor=false"] + args, dir: dir, env: env, timeoutMs: timeoutMs,
-                   timedOut: "git timed out")
+                   timedOut: "git \(args.first ?? "") timed out after \(durationText(timeoutMs))")
+    }
+
+    /// "30 minutes", "60 s", "500 ms".
+    private static func durationText(_ ms: Int) -> String {
+        if ms >= 120_000 && ms % 60_000 == 0 { return "\(ms / 60_000) minutes" }
+        if ms >= 1000 && ms % 1000 == 0 { return "\(ms / 1000) s" }
+        return "\(ms) ms"
     }
 
     /// The GitHub CLI on `env`'s PATH; empty when there's none.

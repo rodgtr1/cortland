@@ -291,7 +291,8 @@ extension QI {
         let stop = stopped()
         if !stop.isEmpty { return failWith(stop) }
         // Leased on what origin had as checked.
-        let push = git(root, ["push", "--force-with-lease=refs/heads/\(head):\(remote)", "origin", "\(commit):refs/heads/\(head)"])
+        let push = git(root, ["push", "--force-with-lease=refs/heads/\(head):\(remote)", "origin", "\(commit):refs/heads/\(head)"],
+                       timeoutMs: pushTimeoutMs)
         if !push.ok { return failWith("Couldn't push \(branch) to \(head): \(lastLine(push.err, "git push failed"))") }
         out["pushed"] = .bool(true)
         confirmPublished(root, branch: head, commit: commit, out: &out)
@@ -396,7 +397,7 @@ extension QI {
         // what origin had as checked. Both ends named.
         if remote != p.commit {
             let push = git(root, ["push", "--force-with-lease=refs/heads/\(branch):\(remote)", "origin",
-                                  "\(p.commit):refs/heads/\(branch)"])
+                                  "\(p.commit):refs/heads/\(branch)"], timeoutMs: pushTimeoutMs)
             if !push.ok { return failWith("Couldn't push \(branch): \(lastLine(push.err, "git push failed"))") }
             // As push -u would, only when it doesn't already.
             func tracking(_ key: String) -> String {
@@ -865,7 +866,10 @@ extension DaemonServer {
         }
         let cache = queueBG()
         let isLoose = loose != nil
+        let publishing = background.publishing
+        publishing.enter()
         inBackground({ () -> [String: JSONValue] in
+            defer { publishing.leave() }
             var res = QI.publish(plan, cache: cache)
             if accepting && res["error"] == nil {
                 res["fix_commits"] = .number(Double(QI.countCommits(root, from: accepted, to: commit)))
