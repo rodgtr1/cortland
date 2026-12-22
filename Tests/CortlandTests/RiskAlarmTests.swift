@@ -341,6 +341,21 @@ final class RiskAlarmTests: XCTestCase {
         XCTAssertEqual(r.messages, ["possible GitHub token in leak.txt:1"])
     }
 
+    /// A fix's agent commits what it does, in a worktree on the PR's branch:
+    /// that's looked at as anything else is.
+    func testAlarmFindsWhatAFixCommitsInItsWorktree() throws {
+        let main = try makeRepo()
+        let tree = try makeTemp().path + "/fix"
+        try RiskScanTests.git(["worktree", "add", "-q", "-b", "queue/q1", tree], in: main)
+        let r = Rig(repo: tree, alarm: RiskAlarm(store: RiskIgnoreStore(path: try makeTemp().path + "/ignores.json")))
+        try r.turn {
+            try RiskScanTests.write("on: push\n", ".gitlab-ci.yml", in: tree)
+            try RiskScanTests.git(["add", "-A"], in: tree)
+            try RiskScanTests.git(["commit", "-q", "-m", "Fix CI"], in: tree)
+        }
+        XCTAssertEqual(r.messages, ["CI file added: .gitlab-ci.yml"])
+    }
+
     /// What a real pull brought isn't the agent's: no warning for its CI file.
     func testAlarmSkipsWhatWasPulled() throws {
         let r = try rig()

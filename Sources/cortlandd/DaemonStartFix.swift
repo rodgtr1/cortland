@@ -1,0 +1,365 @@
+import CortlandCore
+import CortlandDaemonProtocol
+import Foundation
+
+// Start a fix (queue_start_fix): a worktree on the PR's own branch, and the
+// agent to open there with what's wrong. What it commits is noticed here, and
+// Update PR accepts it (queue_stack_pr, DaemonPublish.swift).
+
+/// A branch with a fix started, as last looked at: its commit's mark, and the
+/// open pane of the fix's agent.
+struct QueueFixWatch {
+    var unit = ""
+    var item = QueueItem()
+    var mark = ""
+    var pane = ""
+}
+
+extension QI {
+    /// A unit's branch's tip and its commits on top of the accepted one, when
+    /// you started a fix there. Counted along the branch: a merge is one.
+    static func fixCommits(_ root: String, _ u: QueueIntegrationUnit, items: [QueueItem], refs: QueueRefs,
+                           contains: QueueContains) -> (tip: String, count: Int) {
+        let newest = u.order.compactMap { id in items.first { $0.id == id } }.last { $0.state == .done && !$0.branch.isEmpty }
+        guard let it = newest, !it.fixStarted.isEmpty, !it.acceptedCommit.isEmpty,
+              let tip = refs.commits["refs/heads/" + it.branch], tip != it.acceptedCommit,
+              contains(it.acceptedCommit, tip) == true else { return ("", 0) }
+        return (tip, countCommits(root, from: it.acceptedCommit, to: tip))
+    }
+
+    static func countCommits(_ root: String, from: String, to: String) -> Int {
+        let g = git(root, ["rev-list", "--first-parent", "--count", from + ".." + to])
+        return Int(g.out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    }
+
+    static func realPath(_ p: String) -> String { ((p as NSString).resolvingSymlinksInPath as NSString).standardizingPath }
+
+    /// Git's record of a worktree on `branch` whose folder is gone, dropped, so
+    /// one can be made again.
+    static func forgetGoneWorktree(_ root: String, branch: String) {
+        let list = git(root, ["worktree", "list", "--porcelain"])
+        guard let path = WorktreeCore.worktreePath(forBranch: branch, inPorcelain: list.out),
+              !FileManager.default.fileExists(atPath: path) else { return }
+        _ = git(root, ["worktree", "remove", path])
+    }
+
+    /// Why `branch`'s checkouts can't be left as they are: uncommitted
+    /// changes, and where. `worktree`: the item's own, looked at too while it's
+    /// on no branch (a rebase under way). Empty when there are none.
+    static func uncommitted(_ root: String, branch: String, worktree: String) -> String {
+        let list = git(root, ["worktree", "list", "--porcelain"])
+        if !list.ok { return "couldn't list the worktrees: \(lastLine(list.err, "git worktree list failed"))" }
+        for w in WorktreeCore.parseWorktrees(porcelain: list.out)
+        where w.branch == branch || (w.isDetached && !worktree.isEmpty && realPath(w.path) == realPath(worktree)) {
+            if !FileManager.default.fileExists(atPath: w.path) { continue }
+            let st = git(w.path, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"])
+            if !st.ok { return "couldn't look at \(w.path): \(lastLine(st.err, "git status failed"))" }
+            let files = Queue.porcelainEntries(st.out).map(\.path)
+            if !files.isEmpty {
+                return "\(w.path) has uncommitted changes (\(Queue.uncommittedList(files))). Commit or remove them first"
+            }
+        }
+        return ""
+    }
+
+    /// Why Update PR can't accept a fix's commits, `from` (accepted) to `tip`
+    /// (as the card showed it), as things are now. Empty when it can.
+    static func fixRefusal(_ root: String, branch: String, from: String, tip: String, worktree: String) -> String {
+        let now = branchCommit(root, "refs/heads/" + branch)
+        if now != tip {
+            return "Nothing was pushed: \(branch) moved since the card was shown (it was at \(shortSha(tip)), it's at "
+                + "\(shortSha(now)) now). Look at the card again."
+        }
+        if !git(root, ["merge-base", "--is-ancestor", from, tip]).ok {
+            return "Nothing was pushed: \(branch) (\(shortSha(tip))) no longer contains the accepted commit \(shortSha(from)): "
+                + "it was rewritten. Have the fix committed on top of \(shortSha(from)) instead."
+        }
+        let left = uncommitted(root, branch: branch, worktree: worktree)
+        return left.isEmpty ? "" : "Nothing was pushed: \(left)."
+    }
+
+    /// The conflicts of a unit's accepted work with where its PR goes, or
+    /// would go. `error`: that isn't known yet.
+    struct FoundConflicts {
+        var error = "", onto = ""
+        var conflicts = QueueTargetConflicts()
+    }
+
+    static func findConflicts(_ root: String, _ rd: QueueStackReady, def: String, cache: IntegrationCache) -> FoundConflicts {
+        var f = FoundConflicts()
+        let qdir = Queue.queueDir(root)
+        let owner = Queue.baseOwner(rd.base, items: Queue.loadItems(qdir), stack: { stackOf(qdir, $0) })
+        var asked = ""
+        let onto = Queue.prOnto(rd.base, defaultBranch: def, owner: owner,
+                                facts: baseFacts(root, branch: rd.branch, base: rd.base, def: def, owner: owner,
+                                                 refs: nil, error: &asked))
+        f.onto = onto.onto
+        if f.onto.isEmpty {
+            f.error = asked.isEmpty ? onto.waits : asked
+            return f
+        }
+        f.conflicts = targetConflicts(root, head: rd.commit, branch: f.onto, cache: cache)
+        return f
+    }
+
+    /// The checks that failed on a unit's PR at the accepted commit, as origin
+    /// and GitHub have it now. `error`: why they can't be fixed from there.
+    struct FoundChecks {
+        var error = "", checks = "", target = ""
+        var failed: [JSONValue] = []
+    }
+
+    static func findFailedChecks(_ root: String, _ unit: FixableUnit, def: String, cache: IntegrationCache) -> FoundChecks {
+        var f = FoundChecks()
+        let rd = unit.rd
+        func no(_ why: String) -> FoundChecks {
+            f.error = why
+            return f
+        }
+        integrationLookUp(root, IntegrationLookups(heads: true, prUrls: [unit.prUrl]), cache: cache)
+        let (pr, heads) = cache.locked {
+            (cache.prs[prKey(root, unit.prUrl)] ?? QueueRemotePr(), cache.heads[root] ?? QueueRemoteHeads())
+        }
+        let name = "PR #\(Queue.prNumber(unit.prUrl))"
+        if !pr.ok { return no("couldn't ask GitHub about \(name): \(pr.error)") }
+        if !heads.ok { return no("couldn't ask origin for \(unit.prBranch): \(heads.error)") }
+        if !pr.isOpen { return no("\(name) is \(pr.state.lowercased()), not open") }
+        if pr.crossRepository || pr.headRefName != unit.prBranch {
+            return no("\(name)'s head is no longer \(unit.prBranch) on origin")
+        }
+        // A repair starts from the accepted work, so that must be all there is on the PR.
+        let head = heads.heads[unit.prBranch] ?? ""
+        if head != rd.commit {
+            if !head.isEmpty && git(root, ["merge-base", "--is-ancestor", head, rd.commit]).ok {
+                return no("\(name) doesn't have everything accepted yet. Update PR first, and GitHub checks that")
+            }
+            return no("origin's \(unit.prBranch) is at \(shortSha(head)), not at the accepted \(shortSha(rd.commit)): "
+                + "someone else pushed to it. Look at \(name) yourself")
+        }
+        if pr.headRefOid != rd.commit { return no("GitHub hasn't caught up with the last push to \(name). Try again in a moment") }
+        f.checks = pr.checks
+        f.target = pr.baseRefName.isEmpty ? def : pr.baseRefName
+        if f.checks == "fail" {
+            f.failed = failedChecks(root, pr, cache: cache)
+            if f.failed.isEmpty { return no("GitHub cancelled \(name)'s checks, and none of them failed. Re-run CI instead") }
+        }
+        return f
+    }
+
+    /// What's wrong with a unit's PR, for its fix.
+    struct FixProblem {
+        var error = "", target = "", targetCommit = ""
+        var files: [String] = []
+        var failed: [JSONValue] = []
+        var hasCI = false
+    }
+
+    static func fixProblem(_ root: String, _ sid: String, _ unit: FixableUnit, item: QueueItem, def: String,
+                           cache: IntegrationCache) -> FixProblem {
+        var p = FixProblem()
+        let rd = unit.rd, start = "Nothing was started: "
+        let tip = branchCommit(root, "refs/heads/" + rd.branch)
+        if !item.fixStarted.isEmpty, tip != rd.commit, !rd.commit.isEmpty,
+           git(root, ["merge-base", "--is-ancestor", rd.commit, tip]).ok {
+            let n = countCommits(root, from: rd.commit, to: tip)
+            p.error = start + "\(rd.branch) has \(Queue.fixCommitsText(n)) already. \(unit.prUrl.isEmpty ? "Open PR" : "Update PR") "
+                + "accepts \(n == 1 ? "it" : "them")"
+            return p
+        }
+        p.error = pinnedHolds(root, branch: rd.branch, commit: rd.commit, of: rd.commitOf, accepted: rd.accepted)
+            .replacingOccurrences(of: "Nothing was pushed: ", with: start)
+        if !p.error.isEmpty { return p }
+        let left = uncommitted(root, branch: rd.branch, worktree: item.worktree)
+        if !left.isEmpty {
+            p.error = start + left
+            return p
+        }
+        // A conflict first: GitHub runs no checks on a PR that has one.
+        let c = findConflicts(root, rd, def: def, cache: cache)
+        let why = c.error.isEmpty ? c.conflicts.error : c.error
+        if why.isEmpty && !c.conflicts.files.isEmpty {
+            (p.target, p.targetCommit, p.files) = (c.onto, c.conflicts.target, c.conflicts.files)
+            if !unit.prUrl.isEmpty {
+                integrationLookUp(root, IntegrationLookups(prUrls: [unit.prUrl]), cache: cache)
+                p.hasCI = cache.locked { !(cache.prs[prKey(root, unit.prUrl)]?.checkList ?? []).isEmpty }
+            }
+            return p
+        }
+        if unit.prUrl.isEmpty {
+            p.error = start + (why.isEmpty ? "\(sid) has no conflicts with \(c.onto), and no pull request yet" : why)
+            return p
+        }
+        let f = findFailedChecks(root, unit, def: def, cache: cache)
+        if !f.error.isEmpty { p.error = start + f.error }
+        else if f.failed.isEmpty {
+            p.error = start + (why.isEmpty ? "PR #\(Queue.prNumber(unit.prUrl)) has no conflicts with \(c.onto), and none of its "
+                + "checks failed" : why)
+        }
+        (p.target, p.failed, p.hasCI) = (f.target, f.failed, true)
+        return p
+    }
+}
+
+extension DaemonServer {
+    static let queueFixWatchMs = 2000
+
+    /// The open pane of the agent `unit`'s fix was started with: launched with
+    /// its brief, else an agent in the fix's worktree (its conversation resumed).
+    func queueFixPane(_ unit: String, _ it: QueueItem) -> String {
+        guard !it.fixStarted.isEmpty else { return "" }
+        let live = orderedSessions().filter { $0.exit == nil }
+        if let s = live.first(where: { Queue.startsFix($0.launchArgv, unit: unit) }) { return s.paneId }
+        guard !it.worktree.isEmpty else { return "" }
+        let dir = QI.realPath(it.worktree)
+        return live.first {
+            guard $0.runsAgent, taskOfWorker(paneId: $0.paneId) == nil else { return false }
+            let cwd = QI.realPath($0.currentCwd)
+            return cwd == dir || cwd.hasPrefix(dir + "/")
+        }?.paneId ?? ""
+    }
+
+    /// Start a fix: finds what's wrong with a stack's or loose item's PR (a
+    /// conflict, else failed checks) and answers with the worktree to open the
+    /// agent in, its argv and its brief; or with the pane it's open in already.
+    func queueStartFix(client: ControlClient, root: String, sid: String) {
+        let reply: ([String: JSONValue]) -> Void = { [weak self] o in if !client.closed { self?.replyControl(client, o) } }
+        guard Queue.isStackId(sid) || Queue.isItemId(sid) else {
+            return reply(ipcFail("queue_start_fix needs a stack id (s…) or an item id (q…)"))
+        }
+        let run = queueRunner(root)
+        guard run.fixStarting.insert(sid).inserted else {
+            return reply(ipcFail("Nothing was started: a fix of \(sid) is being started already"))
+        }
+        let finish: ([String: JSONValue]) -> Void = { o in
+            run.fixStarting.remove(sid)
+            reply(o)
+        }
+        let fail: (String) -> Void = { finish(ipcFail($0)) }
+        let cache = queueBG()
+        let hasChecks = queueRepoHasChecks(root), qdir = Queue.queueDir(root)
+        // The unit as the queue has it now, and what's in the way of a fix.
+        func look(_ def: String) -> (unit: QI.FixableUnit, item: QueueItem, error: String) {
+            let u = QI.fixableUnit(root, sid, def: def)
+            let it = QI.itemOf(qdir, u.rd.commitOf) ?? QueueItem()
+            var error = u.error
+            if error.isEmpty && queueRunner(root).publishes[sid]?.working == true {
+                error = "Nothing was started: \(sid)'s pull request is being opened or updated now"
+            }
+            return (u, it, error)
+        }
+        inBackground({ QI.defaultBranch(root) }) { [weak self] def in
+            guard let self else { return }
+            let (unit, item, error) = look(def)
+            if !error.isEmpty { return fail(error) }
+            let open = self.queueFixPane(sid, item)
+            if !open.isEmpty {
+                return finish(ipcOk(["unit": .string(sid), "existing": .bool(true), "pane": .string(open),
+                                     "worktree": .string(item.worktree), "branch": .string(item.branch)]))
+            }
+            let rd = unit.rd
+            self.inBackground({ () -> QI.FixProblem in
+                let p = QI.fixProblem(root, sid, unit, item: item, def: def, cache: cache)
+                if p.error.isEmpty { QI.forgetGoneWorktree(root, branch: rd.branch) }
+                return p
+            }) { [weak self] p in
+                guard let self else { return }
+                if !p.error.isEmpty {
+                    self.queueChanged(root)  // the card says what was found
+                    return fail(p.error)
+                }
+                self.ensureWorktreeAsync(forBranch: rd.branch, directory: root) { [weak self] made in
+                    guard let self else { return }
+                    guard case .success(let dir) = made else {
+                        guard case .failure(let e) = made else { return }
+                        return fail("Nothing was started: couldn't make a worktree on \(rd.branch): \(WorktreeCore.errorMessage(e))")
+                    }
+                    self.inBackground({ () -> String in
+                        if QI.branchCommit(dir, "HEAD") != rd.commit {
+                            return "\(dir) isn't at the accepted \(QI.shortSha(rd.commit))"
+                        }
+                        return QI.uncommitted(root, branch: rd.branch, worktree: dir)
+                    }) { [weak self] why in
+                        guard let self else { return }
+                        if !why.isEmpty { return fail("Nothing was started: \(why)") }
+                        var (now, it, error) = look(def)
+                        if !error.isEmpty { return fail(error) }
+                        if now.rd.commit != rd.commit || now.rd.commitOf != rd.commitOf || now.prUrl != unit.prUrl {
+                            return fail("Nothing was started: \(sid) changed meanwhile. Try again.")
+                        }
+                        it.fixStarted = Queue.now()
+                        it.worktree = dir
+                        if case .failure(let e) = Queue.saveItem(qdir, it) { return fail(e.message) }
+                        self.queueWatchFixes(root)
+                        self.queueChanged(root)
+                        let brief = Queue.fixBrief(unit: sid, title: now.title, prUrl: now.prUrl, branch: rd.branch,
+                                                   commit: rd.commit, target: p.target, targetCommit: p.targetCommit,
+                                                   files: p.files, failed: p.failed, hasCI: p.hasCI, hasChecks: hasChecks)
+                        var out: [String: JSONValue] = [
+                            "unit": .string(sid), "existing": .bool(false), "worktree": .string(dir),
+                            "branch": .string(rd.branch), "commit": .string(rd.commit), "command": .string(self.queueSettings.worker),
+                            "argv": .array(Queue.agentArgv(self.queueSettings.worker, brief: brief).map { .string($0) }),
+                            "brief": .string(brief), "target_branch": .string(p.target),
+                            "problem": .string(p.files.isEmpty ? "checks" : "conflict"),
+                        ]
+                        if p.files.isEmpty {
+                            out["failed_checks"] = .array(p.failed.map { $0.objectValue?["name"] ?? .string("") })
+                        } else {
+                            out["conflict_files"] = .array(p.files.map { .string($0) })
+                            out["target_commit"] = .string(p.targetCommit)
+                        }
+                        finish(ipcOk(out))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - What a fix commits
+
+    /// Where a branch's commit is kept, as text that changes with it. Read
+    /// without git, as it's looked at every couple of seconds.
+    private func queueBranchMark(_ root: String, _ branch: String) -> String {
+        let git = (root as NSString).appendingPathComponent(".git") as NSString
+        for file in ["refs/heads/" + branch, "reftable/tables.list"] {
+            if let s = try? String(contentsOfFile: git.appendingPathComponent(file), encoding: .utf8) { return s }
+        }
+        return ""  // packed: no commit since
+    }
+
+    /// The branches with a fix started, watched for new commits, and for its
+    /// agent's pane opening or closing, until their card is gone.
+    func queueWatchFixes(_ root: String) {
+        let run = queueRunner(root), qdir = Queue.queueDir(root)
+        let items = Queue.loadItems(qdir)
+        run.fixBranches = [:]
+        for it in items where !it.fixStarted.isEmpty && it.state == .done && !it.branch.isEmpty {
+            let unit = Queue.unitIdOf(it, items)
+            let gone = Queue.isStackId(unit) ? QI.stackOf(qdir, unit)?.dismissed == it.branch
+                : items.contains { $0.id == unit && $0.prDismissed == it.branch && $0.prDismissedCommit == it.acceptedCommit }
+            if !gone {
+                run.fixBranches[it.branch] = QueueFixWatch(unit: unit, item: it, mark: queueBranchMark(root, it.branch),
+                                                           pane: queueFixPane(unit, it))
+            }
+        }
+        queueFixWatchNext(root)
+    }
+
+    private func queueFixWatchNext(_ root: String) {
+        let run = queueRunner(root)
+        if run.fixWatching || run.fixBranches.isEmpty { return }
+        run.fixWatching = true
+        queueAfter(Self.queueFixWatchMs) { [weak self] in
+            guard let self else { return }
+            run.fixWatching = false
+            guard self.queueEnabled else { return }
+            if run.fixBranches.contains(where: { branch, was in
+                self.queueBranchMark(root, branch) != was.mark || self.queueFixPane(was.unit, was.item) != was.pane
+            }) {
+                self.queueWatchFixes(root)
+                self.queueChanged(root)
+            } else {
+                self.queueFixWatchNext(root)
+            }
+        }
+    }
+}

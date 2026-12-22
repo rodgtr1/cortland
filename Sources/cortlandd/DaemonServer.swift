@@ -192,6 +192,9 @@ final class Session {
         return ""
     }
 
+    /// What its pane was opened to run.
+    var launchArgv: [String] { (meta["argv"]?.arrayValue ?? []).compactMap(\.stringValue) }
+
     var isCommandPane: Bool {
         if case .string(let command)? = meta["command"], !command.isEmpty { return true }
         if case .array(let argv)? = meta["argv"], !argv.isEmpty { return true }

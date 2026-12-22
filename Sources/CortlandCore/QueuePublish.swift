@@ -16,6 +16,7 @@ public struct QueueBaseOwner: Equatable, Sendable {
     public var id = ""        // that item (empty: the base is no queue item's branch)
     public var title = ""     // its stack's title, else its own
     public var prBranch = ""  // the branch its stack's (or its own) Open PR pushed
+    public var reviewedCommit = ""  // what was accepted before a fix's commits went on top
     public init() {}
 }
 
@@ -107,6 +108,10 @@ public struct QueueIntegrationFacts {
     public var now: Int64 = 0
     public var freshMs: Int64 = Queue.integrationFreshMs
     public var contains: QueueContains?
+    /// The branch's tip and its commits on top of the accepted one, when you
+    /// started a fix there (0: none).
+    public var fixTip = ""
+    public var fixCommits = 0
     public init() {}
 }
 
@@ -136,6 +141,7 @@ extension Queue {
         guard let owner else { return o }
         o.id = owner.id
         o.title = owner.title
+        o.reviewedCommit = owner.reviewedCommit
         if !owner.stack.isEmpty {
             if let st = stack(owner.stack) {
                 if !trimmed(st.title).isEmpty { o.title = trimmed(st.title) }
@@ -239,6 +245,7 @@ extension Queue {
             let v = verdictLabel(it.verdict)
             if !v.isEmpty { parts.append(it.reviewModel.isEmpty ? "review: \(v)" : "review (\(it.reviewModel)): \(v)") }
             if it.acceptedBy == "agent" { parts.append("accepted by agent") } else if it.acceptedBy == "you" { parts.append("accepted by you") }
+            if !it.reviewedCommit.isEmpty { parts.append("commits since \(sha7(it.reviewedCommit)) are from a fix, not reviewed") }
             out.append(parts.joined(separator: " · "))
             let signoff = trimmed(it.verdictText)
             if !signoff.isEmpty {
@@ -458,9 +465,12 @@ extension Queue {
         return u
     }
 
+    /// "1 new commit from your fix".
+    public static func fixCommitsText(_ n: Int) -> String { n == 1 ? "1 new commit from your fix" : "\(n) new commits from your fix" }
+
     /// The view: {unit, kind, title, status, reason, next_action, accepted,
     /// published, pr, base, target, remote_head, evidence, outstanding,
-    /// items}. Nothing here changes git or publishes.
+    /// items, fix?: {tip, commits, text}}. Nothing here changes git or publishes.
     public static func integration(_ u: QueueIntegrationUnit, items: [QueueItem], facts f: QueueIntegrationFacts) -> [String: JSONValue] {
         let byId = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let fixSet = Set(u.fixes)
@@ -652,12 +662,27 @@ extension Queue {
             return set("in_progress", "Fix \(titled(openFix)) \(fixStands(openFix)): it isn't accepted yet"
                 + (hasPr ? " (\(prName) will need it)" : ""), "wait")
         }
+        let fixText = "\(newest?.branch ?? "") has \(fixCommitsText(f.fixCommits)) (\(sha7(f.fixTip))) on top of the accepted "
+            + "\(sha7(acceptedCommit)), not reviewed"
+        if f.fixCommits > 0 {
+            out["fix"] = .object(["tip": .string(f.fixTip), "commits": .number(Double(f.fixCommits)),
+                                  "text": .string(fixCommitsText(f.fixCommits))])
+        }
         if !hasPr {
             if !f.onto.waits.isEmpty { return set("waiting", f.onto.waits, "wait") }
+            if f.fixCommits > 0 {
+                return set("fix_commits", "\(fixText): Open PR accepts it and publishes it onto "
+                    + "\(f.onto.onto.isEmpty ? f.defaultBranch : f.onto.onto)", "open_pr")
+            }
             return set("not_published", "\(newest?.branch ?? "") (accepted \(sha7(acceptedCommit))) isn't on a PR yet: Open PR "
                 + "publishes it onto \(f.onto.onto.isEmpty ? f.defaultBranch : f.onto.onto)", "open_pr")
         }
         func notKnown(_ state: String, _ who: String, _ error: String, _ at: Int64) -> [String: JSONValue] {
+            // The fix is known without asking anyone, and Update PR asks origin and GitHub itself.
+            if f.fixCommits > 0 && (!f.pr.ok || f.pr.state == "OPEN") {
+                return set("fix_commits", "\(fixText): Update PR checks what \(prName) has, then accepts it and moves \(prName) to it",
+                           "push_to_pr")
+            }
             var reason: String
             if state == "offline" {
                 var why = trimmed(error)
@@ -706,8 +731,21 @@ extension Queue {
         if remoteHead.isEmpty {
             return set("diverged", "origin has no \(u.prBranch) (\(prName)'s head branch)", "resolve")
         }
+        // One that already has the fix is what Update PR would push.
         let external = !u.publishedCommit.isEmpty && remoteHead != u.publishedCommit
+            && !(f.fixCommits > 0 && remoteHead == f.fixTip)
         if external { out["external_push"] = .bool(true) }
+        if f.fixCommits > 0 {
+            guard let forward = contains(remoteHead, f.fixTip) else {
+                return set("unknown", "origin's \(u.prBranch) is at \(sha7(remoteHead)), which this repository doesn't have "
+                    + "(pushed from elsewhere?): fetch origin to tell", "resolve")
+            }
+            if !forward {
+                return set("diverged", "origin's \(u.prBranch) (\(sha7(remoteHead))) has commits your fix (\(sha7(f.fixTip))) "
+                    + "doesn't: pushed from elsewhere", "resolve")
+            }
+            return set("fix_commits", "\(fixText): Update PR accepts it and moves \(prName) to it", "push_to_pr")
+        }
         if missing.isEmpty {
             if remoteHead == acceptedCommit {
                 return set("published", "\(prName) has \(sha7(acceptedCommit)), everything accepted", "none")

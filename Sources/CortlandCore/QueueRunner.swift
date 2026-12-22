@@ -212,6 +212,10 @@ extension Queue {
                     guard let d = lookup(id), d.branch == b.branch, d.state == .done, !d.acceptedCommit.isEmpty,
                           d.acceptedCommit != b.commit else { continue }
                     let accepted = String(d.acceptedCommit.prefix(7)), now = String(b.commit.prefix(7))
+                    if !d.fixStarted.isEmpty {
+                        return (nil, "\(id)'s branch has moved since you started a fix there (accepted \(accepted), at \(now) "
+                            + "now): it waits until you accept the fix's commits with Update PR")
+                    }
                     return (nil, "\(id)'s branch moved since it was accepted (accepted \(accepted), at \(now) now): move it "
                         + "back (git branch -f \(b.branch) \(d.acceptedCommit)), or put the new commits in a fix item and accept that")
                 }

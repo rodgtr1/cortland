@@ -46,7 +46,8 @@ extension DaemonServer {
         // An agent's pane (a task's worker, or running an agent) may add
         // drafts and read, nothing more: a planning agent fills the queue,
         // only you start, accept or send back.
-        let agent = (callerSession?.runsAgent ?? false) || (!caller.isEmpty && taskOfWorker(paneId: caller) != nil)
+        // So is the pane of a fix's agent, whatever its agent says of itself.
+        let agent = (callerSession.map { $0.runsAgent || Queue.startsFix($0.launchArgv) } ?? false) || (!caller.isEmpty && taskOfWorker(paneId: caller) != nil)
         if agent && !Queue.agentMay(action) {
             replyControl(client, ipcFail("Not from an agent's pane: there, the queue only adds drafts, proposes "
                 + "plans and reads (add, propose, list, show, status)"))
@@ -227,11 +228,13 @@ extension DaemonServer {
             }
             return reply(queueCandidateOutput(root, unit: unit))
 
-        // Fix conflicts and Repair PR on a card (DaemonPublish.swift).
-        case "queue_fix_conflicts":
-            return queueFixConflicts(client: client, root: root, sid: id)
-        case "queue_repair_pr":
-            return queueRepairPr(client: client, root: root, sid: id)
+        // Buttons a window from before Fix with an agent still has.
+        case "queue_fix_conflicts", "queue_repair_pr":
+            return fail("Nothing was added: Fix with an agent replaced "
+                + "\(action == "queue_repair_pr" ? "Repair PR" : "Fix conflicts"). Restart Cortland to get the new button")
+        // Start a fix: the worktree, command and brief of its agent (DaemonStartFix.swift).
+        case "queue_start_fix":
+            return queueStartFix(client: client, root: root, sid: id)
         // Re-run CI on a card (DaemonRerun.swift).
         case "queue_rerun_ci":
             return queueRerunCi(client: client, root: root, sid: id)

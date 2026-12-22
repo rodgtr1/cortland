@@ -357,6 +357,67 @@ while True:
         try waitUntil("\(id) has a verdict") { !self.item(repo, id).verdict.isEmpty && !self.reviews(repo, id).isEmpty }
     }
 
+    // MARK: - Items Fix conflicts and Repair PR made
+
+    /// Added ready by those buttons before Fix with an agent replaced them:
+    /// one still runs, told to merge the commit it names, and is accepted.
+    func testAnItemFixConflictsMadeStillRunsAndIsAccepted() throws {
+        try startDaemon(queue: "review = \"off\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let who = ["-c", "user.email=t@example.com", "-c", "user.name=T"]
+        try git(repo, ["checkout", "-q", "-b", "queue/qaaaa-work"])
+        try git(repo, who + ["commit", "-q", "--allow-empty", "-m", "Work"])
+        let work = try git(repo, ["rev-parse", "HEAD"]).out
+        try git(repo, ["checkout", "-q", "main"])
+        try git(repo, who + ["commit", "-q", "--allow-empty", "-m", "Elsewhere"])
+        let target = try git(repo, ["rev-parse", "HEAD"]).out
+        let dir = Queue.queueDir(repo.path) as NSString
+        try FileManager.default.createDirectory(atPath: dir as String, withIntermediateDirectories: true)
+        try """
+        ---
+        title: Work
+        state: done
+        created: 2026-12-20T10:00:00.000Z
+        branch: queue/qaaaa-work
+        accepted_by: you
+        accepted_commit: \(work)
+        ---
+        Work.
+
+        """.write(toFile: dir.appendingPathComponent("qaaaa.md"), atomically: true, encoding: .utf8)
+        try """
+        ---
+        title: Resolve conflicts with main
+        state: ready
+        after: [qaaaa]
+        created: 2026-12-20T11:00:00.000Z
+        fix_of: qaaaa
+        merge_target: \(target)
+        ---
+        Merge that exact commit into this branch.
+
+        """.write(toFile: dir.appendingPathComponent("qmmmm.md"), atomically: true, encoding: .utf8)
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        var pane = ""
+        try waitUntil("its worker runs") {
+            guard let p = self.workerPane(repo, self.item(repo, "qmmmm")), self.run(p) != nil else { return false }
+            pane = p
+            return true
+        }
+        let part = try XCTUnwrap(task(repo, item(repo, "qmmmm"))?.workers.first?.part)
+        XCTAssertTrue(part.contains("merge \(target) into it as the request says"), part)
+        let wt = URL(fileURLWithPath: item(repo, "qmmmm").worktree)
+        XCTAssertEqual(try git(wt, ["rev-parse", "HEAD"]).out, work)
+        try git(wt, who + ["merge", "-q", "--no-ff", "-m", "Merge main", target])
+        try command(pane, ["do": "report"])
+        try waitForState(repo, "qmmmm", .review)
+        XCTAssertEqual(try ctl(["queue", "accept", "qmmmm"], in: repo).code, 0)
+        try waitForState(repo, "qmmmm", .done)
+        XCTAssertEqual(item(repo, "qmmmm").acceptedCommit, try git(wt, ["rev-parse", "HEAD"]).out)
+        XCTAssertEqual(item(repo, "qmmmm").mergeTarget, target)
+    }
+
     // MARK: - Checks after a report
 
     func testUncommittedWorkGoesBackThenARegressionGetsOneRepairRoundThenItsYours() throws {
