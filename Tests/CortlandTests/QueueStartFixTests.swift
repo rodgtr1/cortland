@@ -42,6 +42,7 @@ final class QueueStartFixTests: XCTestCase {
         f.heads.heads = [it.branch: remote]
         f.contains = { a, b in a == b ? true : contains }
         (f.fixTip, f.fixCommits) = (tip, commits)
+        if commits == 0 { f.contains = { a, b in a == b || a == remote } }  // origin's is an ancestor of what's accepted
         return Queue.integration(u, items: [it], facts: f)
     }
 
@@ -237,6 +238,98 @@ final class QueueStartFixTests: XCTestCase {
         }
     }
 
+    // MARK: - Preview update
+
+    /// The PR's branch on origin was pushed to by someone else, and the
+    /// accepted commit has it. Each card is saved as a PNG in the temporary folder.
+    func testPreviewUpdateThenUpdatePrSendsWhatItShowed() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-preview")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let theirs = String(repeating: "c", count: 40)
+        let note = "origin's queue/q2222 is at ccccccc, not aaaaaaa where Cortland published it: someone else pushed to it"
+        for wide in [false, true] {
+            var asked: [[String: Any]] = []
+            let vc = try panel(try view(remote: theirs, commits: 0), wide: wide) { asked.append($0) }
+            func pushes() -> [[String: Any]] { asked.filter { $0["action"] as? String == "queue_stack_pr" } }
+            func says(_ text: String) -> Bool {
+                SidebarPanelFixtures.all(vc.view, NSTextField.self).contains { $0.stringValue.contains(text) }
+            }
+            func snap(_ name: String) throws {
+                vc.view.layoutSubtreeIfNeeded()
+                try save(vc.view, to: folder.appendingPathComponent("\(name)-\(wide ? "tab" : "sidebar").png"))
+            }
+            try snap("before")
+
+            // Refused: the card says why, and offers it again.
+            prReply = ["ok": false, "error": "Can't update PR #7: it's merged, not open"]
+            try XCTUnwrap(button(vc, "Preview update")).performClick(nil)
+            XCTAssertTrue(says("it's merged, not open"))
+            XCTAssertNil(button(vc, "Update PR"))
+            try snap("failed")
+
+            // The preview, asked once while it's under way.
+            prReply = nil
+            try XCTUnwrap(button(vc, "Preview update")).performClick(nil)
+            XCTAssertFalse(says("it's merged, not open"))
+            XCTAssertEqual(button(vc, "Preview update")?.isEnabled, false)
+            XCTAssertEqual(pushes().last?["preview"] as? Bool, true)
+            XCTAssertEqual(pushes().last?["expect_commit"] as? String, accepted)
+            XCTAssertEqual(pushes().last?["expect_base"] as? String, "main")
+            XCTAssertNil(pushes().last?["expect_remote"])
+            let found: [String: Any] = ["preview": true, "pushed": false, "pr_branch": "queue/q2222", "remote_head": theirs,
+                                        "commit": accepted]
+            prAnswer?(["ok": true, "result": found.merging(["foreign_note": note]) { $1 }])
+            XCTAssertTrue(says(note))
+            XCTAssertNil(button(vc, "Preview update"))
+            try snap("previewed")
+
+            // Cancel drops it; with no foreign_note, the card says what would move.
+            try XCTUnwrap(button(vc, "Cancel")).performClick(nil)
+            XCTAssertFalse(says(note))
+            prReply = ["ok": true, "result": found]
+            try XCTUnwrap(button(vc, "Preview update")).performClick(nil)
+            XCTAssertTrue(says("Update PR would move queue/q2222 from ccccccc to aaaaaaa."))
+            XCTAssertTrue(pushes().allSatisfy { $0["preview"] as? Bool == true }, "nothing but previews so far")
+
+            // Update PR sends what it showed, and the preview is over.
+            prReply = nil
+            try XCTUnwrap(button(vc, "Update PR")).performClick(nil)
+            let sent = try XCTUnwrap(pushes().last)
+            XCTAssertNil(sent["preview"])
+            XCTAssertEqual(sent["expect_remote"] as? String, theirs)
+            XCTAssertEqual(sent["expect_commit"] as? String, accepted)
+            XCTAssertEqual(sent["expect_base"] as? String, "main")
+            XCTAssertNil(button(vc, "Update PR"))
+        }
+    }
+
+    func testAPreviewIsOverOnceItsCardIsHeldOrHasAnotherCommit() throws {
+        let theirs = String(repeating: "c", count: 40)
+        let shown = try view(remote: theirs, commits: 0)
+        var held = shown, other = shown
+        held["held"] = .bool(true)
+        other["accepted"] = .object((shown["accepted"]?.objectValue ?? [:]).merging(["commit": .string(tip)]) { $1 })
+        for (now, stays) in [(shown, true), (other, false), (held, false)] {
+            let vc = try panel(shown, wide: false) { _ in }
+            prReply = ["ok": true, "result": ["remote_head": theirs, "commit": accepted, "pr_branch": "queue/q2222"]]
+            try XCTUnwrap(button(vc, "Preview update")).performClick(nil)
+            XCTAssertNotNil(button(vc, "Update PR"))
+            stackNow = try stack(now, held: now["held"] != nil)
+            vc.model.refresh()
+            XCTAssertEqual(button(vc, "Update PR") != nil, stays)
+            // Back as it was: a preview that's over doesn't return.
+            stackNow = try stack(shown)
+            vc.model.refresh()
+            XCTAssertEqual(button(vc, "Update PR") != nil, stays)
+        }
+    }
+
+    /// What cortlandd answers queue_stack_pr with; nil for not yet (`prAnswer` does, later).
+    private var prReply: [String: Any]?
+    private var prAnswer: (([String: Any]) -> Void)?
+    /// The card's stack, as queue_list has it.
+    private var stackNow: Any = [:] as [String: Any]
+
     /// What cortlandd answers queue_start_fix with; nil for not yet.
     private var startReply: [String: Any]?
 
@@ -250,14 +343,19 @@ final class QueueStartFixTests: XCTestCase {
 
     private var windows: [NSWindow] = []
 
-    private func panel(_ integration: [String: JSONValue], wide: Bool, asked: @escaping ([String: Any]) -> Void) throws
-        -> QueuePanelViewController {
-        let stack: [String: JSONValue] = [
+    private func stack(_ integration: [String: JSONValue], held: Bool = false) throws -> Any {
+        var stack: [String: JSONValue] = [
             "id": .string("q2222"), "title": .string("Parse the header"), "loose": .bool(true), "integration": .object(integration),
             "ready": .object(["branch": .string("queue/q2222"), "commit": .string(accepted), "base": .string("main"),
                               "phases": .array([.object(["id": .string("q2222"), "title": .string("Parse the header")])])]),
         ]
-        let shown = try JSONSerialization.jsonObject(with: JSONEncoder().encode(JSONValue.object(stack)))
+        if held { stack["held"] = stack.removeValue(forKey: "ready") }
+        return try JSONSerialization.jsonObject(with: JSONEncoder().encode(JSONValue.object(stack)))
+    }
+
+    private func panel(_ integration: [String: JSONValue], wide: Bool, asked: @escaping ([String: Any]) -> Void) throws
+        -> QueuePanelViewController {
+        stackNow = try stack(integration)
         let row: [String: Any] = ["id": "q2222", "state": "done", "title": "Parse the header"]
         let details: [String: Any] = ["id": "q2222", "state": "done", "title": "Parse the header", "branch": "queue/q2222", "base": "main",
                                       "accepted_by": "you", "reviewed_commit": accepted, "pr_url": "https://github.com/o/r/pull/7"]
@@ -266,10 +364,11 @@ final class QueueStartFixTests: XCTestCase {
                 asked(request)
                 switch request["action"] as? String {
                 case "queue_list":
-                    reply(["ok": true, "result": ["root": "/r/repo", "items": [row], "stacks": [shown], "proposals": [],
+                    reply(["ok": true, "result": ["root": "/r/repo", "items": [row], "stacks": [self.stackNow], "proposals": [],
                                                   "errors": []] as [String: Any]])
                 case "queue_status": reply(["ok": true, "result": ["running": true, "sandboxed": true, "gh": true]])
                 case "queue_start_fix": if let r = self.startReply { reply(r) }
+                case "queue_stack_pr": if let r = self.prReply { reply(r) } else { self.prAnswer = reply }
                 case "queue_show": reply(["ok": true, "result": ["item": details]])
                 default: reply(["ok": true, "result": [:] as [String: Any]])
                 }
