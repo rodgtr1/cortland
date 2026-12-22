@@ -1122,8 +1122,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             closeWorkerPane(paneID)
 
         case "queue":
-            // A queue changed: its panel and the rail's badge refresh.
-            NotificationCenter.default.post(name: .queueChanged, object: event["root"]?.stringValue ?? "")
+            // A queue changed: its panel and the rail's badge refresh, and an
+            // item that needs you is a notification (NotificationCoordinator).
+            NotificationCenter.default.post(name: .queueChanged, object: event["root"]?.stringValue ?? "",
+                                            userInfo: event["needs"]?.objectValue.map { ["needs": $0] })
 
         case "mail_held":
             guard let paneStr = event["paneId"]?.stringValue,

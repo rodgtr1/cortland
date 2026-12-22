@@ -1,4 +1,6 @@
 import AppKit
+import CortlandDaemonProtocol
+import CortlandIPCCore
 @preconcurrency import UserNotifications
 
 /// What `NotificationCoordinator` needs from the app to build and route
@@ -13,20 +15,24 @@ protocol NotificationCoordinatorHost: AnyObject {
     /// Bring Cortland forward and focus the tab + pane. Called ONLY when the user
     /// clicks a notification — the one time activating is the user's intent.
     func focusPaneFromNotification(paneID: UUID)
+
+    /// The same for a queue item's notification: its worker's pane when there
+    /// is one, else the queue of the repository at `root`.
+    func showQueueItemFromNotification(paneID: UUID?, root: String)
 }
 
-/// Mirrors the app's existing attention signals — agent state transitions, the
-/// C2 failed-command mark, and long-running command completions — to native
-/// macOS notifications. A thin, strictly opt-in bridge: it observes the same
-/// `NotificationCenter` events the rest of the app already posts, runs the pure
-/// `NotificationsConfig` gate to decide whether to deliver, and drives
-/// `UNUserNotificationCenter`. All decision logic lives in `NotificationPolicy`
-/// so it can be tested without this plumbing.
+/// Mirrors the app's existing attention signals (agent state transitions, the
+/// C2 failed-command mark, long-running command completions, and queue items
+/// that need the person) to native macOS notifications. A thin, strictly opt-in
+/// bridge: it observes the same `NotificationCenter` events the rest of the app
+/// already posts, runs the pure `NotificationsConfig` gate to decide whether to
+/// deliver, and drives `UNUserNotificationCenter`. All decision logic lives in
+/// `NotificationPolicy` so it can be tested without this plumbing.
 ///
 /// Invariants:
 /// - Never notifies while Cortland is frontmost (`NSApp.isActive`).
 /// - Never activates or steals focus except on a notification click.
-/// - One identifier per pane, so repeats replace rather than stack.
+/// - One identifier per pane (or queue item with no pane), so repeats replace rather than stack.
 /// - Withdraws a pane's notification when its attention resolves (agent resumed,
 ///   command mark cleared) or when the user returns to Cortland.
 /// - Requests authorization lazily (on first enable / first delivery), never at
@@ -39,9 +45,10 @@ final class NotificationCoordinator: NSObject {
     /// The system has an app to show notifications for, and it isn't a test.
     private static var canNotify: Bool { Bundle.main.bundleIdentifier != nil && !TestProcess.isRunning }
 
-    /// The trigger currently showing for each pane, so a resolution event knows
-    /// whether (and what) to withdraw. Keyed by `PaneModel.id`.
-    private(set) var delivered: [UUID: NotificationTrigger] = [:]
+    /// The trigger currently showing for each identifier, so a resolution event
+    /// knows whether (and what) to withdraw. Keyed by `PaneModel.id`'s string, or
+    /// `queue:<id>` for a queue item with no pane.
+    private(set) var delivered: [String: NotificationTrigger] = [:]
 
     /// Last agent state we saw per pane. `.paneAgentStateChanged` fires on every
     /// detection, not just changes, so we diff against this to find real
@@ -114,6 +121,8 @@ final class NotificationCoordinator: NSObject {
                        name: .paneCommandStatusChanged, object: nil)
         nc.addObserver(self, selector: #selector(paneDidClose(_:)),
                        name: .paneDidClose, object: nil)
+        nc.addObserver(self, selector: #selector(queueChanged(_:)),
+                       name: .queueChanged, object: nil)
         nc.addObserver(self, selector: #selector(appDidResignActive),
                        name: NSApplication.didResignActiveNotification, object: nil)
         nc.addObserver(self, selector: #selector(appDidBecomeActive),
@@ -129,7 +138,7 @@ final class NotificationCoordinator: NSObject {
 
         if let trigger = NotificationTrigger.forAgentTransition(from: old, to: newState) {
             attemptDeliver(trigger, paneID: pane.id)
-        } else if let showing = delivered[pane.id], showing.isResolvedByAgentTransition(to: newState) {
+        } else if let showing = delivered[pane.id.uuidString], showing.isResolvedByAgentTransition(to: newState) {
             withdraw(paneID: pane.id)
         }
     }
@@ -146,7 +155,7 @@ final class NotificationCoordinator: NSObject {
                 guard let self, let pane, pane.failedCommandAttention else { return }
                 self.attemptDeliver(.commandFailed, paneID: pane.id, status: self.lastCommandStatus[pane.id])
             }
-        } else if let showing = delivered[pane.id], showing.isResolvedByCommandAttentionClear {
+        } else if let showing = delivered[pane.id.uuidString], showing.isResolvedByCommandAttentionClear {
             withdraw(paneID: pane.id)
         }
     }
@@ -164,6 +173,14 @@ final class NotificationCoordinator: NSObject {
         lastAgentState[pane.id] = nil
         lastCommandStatus[pane.id] = nil
         withdraw(paneID: pane.id)
+    }
+
+    @objc private func queueChanged(_ note: Notification) {
+        guard let needs = note.userInfo?["needs"] as? [String: JSONValue], let need = QueueNeed(needs),
+              shouldDeliver(.needsInput) else { return }
+        delivered[need.identifier] = .needsInput
+        post(identifier: need.identifier, title: need.title, subtitle: "", body: need.body,
+             queueRoot: note.object as? String ?? "")
     }
 
     @objc private func appDidResignActive() {
@@ -184,22 +201,24 @@ final class NotificationCoordinator: NSObject {
         backgroundSince.map { Date().timeIntervalSince($0) }
     }
 
-    private func attemptDeliver(_ trigger: NotificationTrigger, paneID: UUID, status: TerminalCommandStatus? = nil) {
-        let decision = config.shouldDeliver(
+    private func shouldDeliver(_ trigger: NotificationTrigger) -> Bool {
+        config.shouldDeliver(
             trigger,
             appIsActive: NSApp.isActive,
             backgroundedFor: backgroundedFor()
-        )
-        guard decision == .deliver else { return }
+        ) == .deliver
+    }
+
+    private func attemptDeliver(_ trigger: NotificationTrigger, paneID: UUID, status: TerminalCommandStatus? = nil) {
+        guard shouldDeliver(trigger) else { return }
         guard let tabTitle = host?.notificationTabTitle(forPane: paneID) else { return }
 
-        delivered[paneID] = trigger
+        delivered[paneID.uuidString] = trigger
         post(
             identifier: paneID.uuidString,
             title: title(for: trigger, status: status),
             subtitle: tabTitle,
-            body: body(for: trigger, status: status),
-            paneID: paneID
+            body: body(for: trigger, status: status)
         )
     }
 
@@ -238,8 +257,9 @@ final class NotificationCoordinator: NSObject {
     }
 
     /// Schedule (or replace, since the identifier is per-pane) a system
-    /// notification. No sound by default — quiet hours are macOS Focus/DND's job.
-    private func post(identifier: String, title: String, subtitle: String, body: String, paneID: UUID) {
+    /// notification. `queueRoot` is a queue item's repository. No sound by
+    /// default: quiet hours are macOS Focus/DND's job.
+    private func post(identifier: String, title: String, subtitle: String, body: String, queueRoot: String? = nil) {
         guard Self.canNotify else { return }
         let center = UNUserNotificationCenter.current()
         let content = UNMutableNotificationContent()
@@ -247,7 +267,7 @@ final class NotificationCoordinator: NSObject {
         content.subtitle = subtitle
         content.body = body
         content.sound = nil
-        content.userInfo = ["paneID": paneID.uuidString]
+        if let queueRoot { content.userInfo = ["queueRoot": queueRoot] }
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
 
         center.getNotificationSettings { settings in
@@ -269,9 +289,9 @@ final class NotificationCoordinator: NSObject {
     // MARK: - Withdrawal
 
     private func withdraw(paneID: UUID) {
-        guard delivered.removeValue(forKey: paneID) != nil else { return }
-        guard Self.canNotify else { return }
         let id = paneID.uuidString
+        guard delivered.removeValue(forKey: id) != nil else { return }
+        guard Self.canNotify else { return }
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [id])
         center.removeDeliveredNotifications(withIdentifiers: [id])
@@ -279,29 +299,39 @@ final class NotificationCoordinator: NSObject {
 
     private func withdrawAll() {
         guard !delivered.isEmpty else { return }
-        let ids = delivered.keys.map { $0.uuidString }
+        let ids = Array(delivered.keys)
         delivered.removeAll()
         guard Self.canNotify else { return }
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ids)
         center.removeDeliveredNotifications(withIdentifiers: ids)
     }
+
+    // MARK: - Clicks
+
+    /// Shows what the notification is about. Internal for tests.
+    func clicked(identifier: String, queueRoot: String?) {
+        delivered[identifier] = nil
+        let paneID = UUID(uuidString: identifier)
+        if let queueRoot {
+            host?.showQueueItemFromNotification(paneID: paneID, root: queueRoot)
+        } else if let paneID {
+            host?.focusPaneFromNotification(paneID: paneID)
+        }
+    }
 }
 
 // MARK: - UNUserNotificationCenterDelegate
 
 extension NotificationCoordinator: UNUserNotificationCenterDelegate {
-    /// A click: focus the tab + pane (the only time activation is allowed).
+    /// A click: show the pane or the queue (the only time activation is allowed).
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
-        let paneIDString = response.notification.request.content.userInfo["paneID"] as? String
-        if let paneIDString, let paneID = UUID(uuidString: paneIDString) {
-            Task { @MainActor in
-                self.delivered[paneID] = nil
-                self.host?.focusPaneFromNotification(paneID: paneID)
-            }
-        }
+        let request = response.notification.request
+        let identifier = request.identifier
+        let queueRoot = request.content.userInfo["queueRoot"] as? String
+        Task { @MainActor in self.clicked(identifier: identifier, queueRoot: queueRoot) }
         completionHandler()
     }
 

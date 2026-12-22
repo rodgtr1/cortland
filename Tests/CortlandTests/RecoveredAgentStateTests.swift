@@ -8,6 +8,7 @@ final class RecoveredAgentStateTests: XCTestCase {
     private final class Host: NotificationCoordinatorHost {
         func notificationTabTitle(forPane paneID: UUID) -> String? { "tab" }
         func focusPaneFromNotification(paneID: UUID) {}
+        func showQueueItemFromNotification(paneID: UUID?, root: String) {}
     }
 
     private let terminal = TerminalViewController(config: Config())
@@ -40,11 +41,11 @@ final class RecoveredAgentStateTests: XCTestCase {
         for (state, trigger) in [(AgentState.ready, NotificationTrigger.needsInput), (.done, .finished)] {
             let recovered = PaneModel(), live = PaneModel()
             recovered.terminalDidRecoverAgentState(terminal, state: state)
-            XCTAssertNil(coordinator.delivered[recovered.id])
+            XCTAssertNil(coordinator.delivered[recovered.id.uuidString])
             recovered.terminalDidDetectAgentState(terminal, state: state)
-            XCTAssertNil(coordinator.delivered[recovered.id], "it was so already")
+            XCTAssertNil(coordinator.delivered[recovered.id.uuidString], "it was so already")
             live.terminalDidDetectAgentState(terminal, state: state)
-            XCTAssertEqual(coordinator.delivered[live.id], trigger)
+            XCTAssertEqual(coordinator.delivered[live.id.uuidString], trigger)
         }
     }
 }

@@ -7,6 +7,7 @@ extension Notification.Name {
     /// cortlandd's `{kind: "queue", root}` state event: a queue changed
     /// (an item saved, a file dropped in, the runner started or stopped, a
     /// proposal came). `object` is the root, "" for every repository.
+    /// `userInfo["needs"]` is the event's `needs`, when an item needs you.
     static let queueChanged = Notification.Name("CortlandQueueChanged")
 }
 
