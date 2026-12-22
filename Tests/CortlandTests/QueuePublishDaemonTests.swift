@@ -857,7 +857,17 @@ sys.exit(1)
         XCTAssertTrue(entry?["text"]?.stringValue?.contains("1 commit from a fix you accepted, not reviewed") == true)
         XCTAssertNotEqual(try integration(repo, id, refresh: true)["status"] as? String, "fix_commits")
 
-        // It commits more: that waits for you again.
+        // Accepted, the fix is forgotten: a later commit isn't its, and isn't accepted.
+        XCTAssertEqual(it.fixStarted, "")
+        let byHand = try fixCommit(dir, file: "greet.txt", text: "by hand\n")
+        XCTAssertNil(try integration(repo, id, refresh: true)["fix"])
+        XCTAssertTrue(error(try updatePr(repo, id, byHand)).contains("the commit to publish changed"))
+        XCTAssertEqual([item(repo, id).acceptedCommit, item(repo, id).reviewedCommit], [tip, accepted])
+        XCTAssertEqual(try originHead(branch), tip)
+        try git(dir, ["reset", "-q", "--hard", tip])
+
+        // Another fix, started the same way: its commits wait for you again.
+        XCTAssertEqual(try startFix(repo, id)["ok"] as? Bool, true)
         let more = try fixCommit(dir, file: "greet.txt", text: "hello there\n")
         XCTAssertEqual((try integration(repo, id)["fix"] as? [String: Any])?["tip"] as? String, more)
         XCTAssertEqual(try updatePr(repo, id, more)["ok"] as? Bool, true)
