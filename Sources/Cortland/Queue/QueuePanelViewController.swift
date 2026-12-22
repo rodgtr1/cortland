@@ -1320,7 +1320,7 @@ final class QueuePanelViewController: NSViewController {
                 dot: f["dot"]?.stringValue ?? "ring",
                 role: f["role"]?.stringValue ?? "",
                 label: f["label"]?.stringValue ?? fid,
-                status: f["timing"]?.stringValue ?? f["status"]?.stringValue ?? "",
+                status: Self.stationStatus(f),
                 depth: f["depth"]?.intValue ?? 1,
                 onClick: { [weak self] in self?.openDrawer(fid) } as (() -> Void)?
             )
@@ -1329,7 +1329,7 @@ final class QueuePanelViewController: NSViewController {
             dot: s["dot"]?.stringValue ?? "ring",
             role: s["role"]?.stringValue ?? "",
             label: s["label"]?.stringValue ?? id,
-            status: s["timing"]?.stringValue ?? s["status"]?.stringValue ?? "",
+            status: Self.stationStatus(s),
             showConnector: showConnector,
             connectorDone: s["role"]?.stringValue == "done",
             fixes: fixTuples,
@@ -1339,6 +1339,12 @@ final class QueuePanelViewController: NSViewController {
         )
         station.identifier = NSUserInterfaceItemIdentifier("queueStation-\(id)")
         return station
+    }
+
+    /// The line under a station's label: its PR, if any, then its status. The PR comes first, as the line can be cut.
+    private static func stationStatus(_ s: Object) -> String {
+        [s["pr_label"]?.stringValue ?? "", s["timing"]?.stringValue ?? s["status"]?.stringValue ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// "Mark ready" or "Move to draft", when the item's state allows one.
@@ -1491,8 +1497,7 @@ final class QueuePanelViewController: NSViewController {
         let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: dotSize)
         let text = QueueUI.vstack([
             QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wraps: false),
-            QueueUI.label(s["timing"]?.stringValue ?? s["status"]?.stringValue ?? "", style: .secondary, color: AppTheme.secondaryText,
-                          wraps: false),
+            QueueUI.label(Self.stationStatus(s), style: .secondary, color: AppTheme.secondaryText, wraps: false),
         ], spacing: 1)
         let line = QueueUI.hstack([dot, text], spacing: 6)
         var parts: [NSView] = [line]
@@ -1524,7 +1529,7 @@ final class QueuePanelViewController: NSViewController {
         var views: [NSView] = [QueueUI.label(line, style: .body, wide: wide, wraps: false)]
         for s in (run["stations"]?.arrayValue ?? []).compactMap(\.objectValue) {
             let id = s["id"]?.stringValue ?? ""
-            let labelText = "\(s["label"]?.stringValue ?? id) · \(s["status"]?.stringValue ?? "")"
+            let labelText = "\(s["label"]?.stringValue ?? id) · \(Self.stationStatus(s))"
             let b = QueueActionButton(labelText) { [weak self] in
                 self?.openDrawer(id, readOnly: true)
             }

@@ -15,7 +15,8 @@ import Foundation
 //   past:   finished runs, newest first
 //   counts: {review, reviewing, blocked, stale, running, checking, open,
 //           startable, stack_ready, pr_open, stack_held, with_lead, unsent, past}
-// A station is its item plus label, status, role (done | review | blocked |
+// A station is its item plus label, status, pr_label ("PR #7", when its stack or
+// it has a PR), role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed).
 public enum QueuePanel {
     public typealias Object = [String: JSONValue]
@@ -67,6 +68,16 @@ public enum QueuePanel {
         func stackTitle(_ sid: String) -> String {
             let t = str(stackById[sid], "title")
             return t.isEmpty ? sid : t
+        }
+        // "PR #7" for a stack's PR (or a loose item's, whose unit is its id), else empty.
+        func prLabel(_ unit: String) -> String {
+            let st = stackById[unit]
+            let url = str(st, "pr_url").isEmpty ? str(byId[unit], "pr_url") : str(st, "pr_url")
+            let n = st?["integration"]?.objectValue?["pr"]?.objectValue?["number"]?.intValue
+                ?? st?["ready"]?.objectValue?["pr_number"]?.intValue
+                ?? st?["held"]?.objectValue?["pr_number"]?.intValue
+                ?? Queue.prNumber(url)
+            return n > 0 ? "PR #\(n)" : ""
         }
         func isDropped(_ id: String) -> Bool { str(byId[id], "state") == "dropped" }
         // A stack's items as stackReady has them: those it lists, then others naming it.
@@ -311,6 +322,8 @@ public enum QueuePanel {
             s["status"] = .string(statusOf(s))
             s["where"] = .string(str(s, "stack").isEmpty ? "Loose item" : stackTitle(str(s, "stack")))
             s["worker_short"] = .string(workerOf(s))
+            let pr = prLabel(str(s, "stack").isEmpty ? id : str(s, "stack"))
+            if !pr.isEmpty { s["pr_label"] = .string(pr) }
             var label = str(s, "title")
             if let n = numberOf[id], !str(s, "stack").isEmpty { label = "\(n) · \(Queue.withoutPhase(label))" }
             if !str(s, "fix_of").isEmpty && numberOf[id] == nil {
@@ -321,6 +334,13 @@ public enum QueuePanel {
             }
             s["label"] = .string(label)
             return s
+        }
+        // An item's own card: its PR before where it is, as a long stack title can be cut.
+        func itemCard(_ id: String) -> Object {
+            var card = station(id)
+            let pr = str(card, "pr_label")
+            if !pr.isEmpty { card["where"] = .string("\(pr) · \(str(card, "where"))") }
+            return card
         }
         func withFixLabels(_ card: Object) -> Object {
             var card = card
@@ -354,7 +374,7 @@ public enum QueuePanel {
             let ownCard = waitsOnYou && !reviewing && !withLead
             if unsent && !ownCard {
                 counts["unsent", default: 0] += 1
-                var card = station(id)
+                var card = itemCard(id)
                 card["kind"] = .string("Unsent")
                 card["meta"] = .string(str(o, "unsent_note"))
                 card["unsent_pane"] = .string(str(o, "unsent_pane"))
@@ -363,7 +383,7 @@ public enum QueuePanel {
             }
             if !ownCard { continue }
             counts[r, default: 0] += 1
-            var card = station(id)
+            var card = itemCard(id)
             card["kind"] = .string(capitalized(r))
             var meta = ""
             if r == "review" {
@@ -427,18 +447,19 @@ public enum QueuePanel {
             if str(integ, "status") == "merged" { continue }
             let next = integ.isEmpty ? [:] : QueueNext.nextStep(integ, gh: gh)
             let onPr = str(next, "status") == "published"
+            // The card's first line has the PR's number, so the meta line leaves it out.
+            let pr = prLabel(sid)
             if !next.isEmpty {
-                parts.append(str(next, "headline"))
+                let headline = str(next, "headline")
+                parts.append(pr.isEmpty || !headline.hasPrefix(pr + " ") ? headline : "PR" + headline.dropFirst(pr.count))
             } else if !str(ready, "pr_url").isEmpty {
-                let n = ready["pr_number"]?.intValue ?? 0
-                let pr = n > 0 ? "PR #\(n)" : "PR"
-                parts.append(ready["pr_current"]?.boolValue == true ? "\(pr) opened" : "\(pr) opened, branch changed since")
+                parts.append(ready["pr_current"]?.boolValue == true ? "PR opened" : "PR opened, branch changed since")
             }
             let onto = str(next, "onto").isEmpty ? str(ready, "base") : str(next, "onto")
             var card: Object = [
                 "id": .string(sid), "stack": .string(sid), "title": .string(stackTitle(sid)), "role": .string("stack_ready"),
-                "kind": .string(onPr ? "PR open" : loose ? "Ready for PR" : "Stack ready"), "loose": .bool(loose),
-                "where": .string(onPr ? "onto \(onto)" : "one PR onto \(str(ready, "base"))"),
+                "kind": .string(onPr ? "\(pr.isEmpty ? "PR" : pr) open" : loose ? "Ready for PR" : "Stack ready"), "loose": .bool(loose),
+                "where": .string(onPr ? "onto \(onto)" : "\(pr.isEmpty ? "one PR" : pr) onto \(str(ready, "base"))"),
                 "meta": .string(parts.joined(separator: " · ")), "ready": .object(ready), "items": .array(left),
             ]
             if !next.isEmpty {
@@ -489,14 +510,15 @@ public enum QueuePanel {
             if ev > 0 { parts.append(ev == 1 ? "1 evidence file" : "\(ev) evidence files") }
             let prState = str(st["integration"]?.objectValue?["pr"]?.objectValue, "state")
             if !str(held, "pr_url").isEmpty && (prState.isEmpty || prState == "OPEN") {
-                let n = held["pr_number"]?.intValue ?? 0
-                parts.append("\(n > 0 ? "PR #\(n)" : "its PR") stays as it is until then")
+                parts.append("its PR stays as it is until then")
             }
+            let pr = prLabel(sid)
+            let waits = drafts.count == 1 ? "a draft fix waits for you" : "\(drafts.count) draft fixes wait for you"
             sortedNeeds.append(.object([
                 "id": .string(sid), "stack": .string(sid), "title": .string(stackTitle(sid)), "role": .string("stack_held"),
                 "kind": .string(loose ? "Not ready for PR" : "Stack not ready"), "loose": .bool(loose),
                 "pr_state": .string(prState),
-                "where": .string(drafts.count == 1 ? "a draft fix waits for you" : "\(drafts.count) draft fixes wait for you"),
+                "where": .string(pr.isEmpty ? waits : "\(pr) · \(waits)"),
                 "meta": .string(parts.joined(separator: " · ")), "held": .object(held), "drafts": .array(drafts),
             ]))
             counts["stack_held", default: 0] += drafts.count

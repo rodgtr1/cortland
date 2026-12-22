@@ -248,6 +248,44 @@ final class QueueRerunTests: XCTestCase {
         }
     }
 
+    /// The PR's number is on the card's first line, once, whether its CI failed or is running, and on
+    /// each station row of a stack with a PR. Saved the same way.
+    func testThePRsNumberIsOnItsCardAndItsStations() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-rerun")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { setSize(13) }
+        setSize(13)
+        func labels(_ vc: QueuePanelViewController) -> [String] {
+            SidebarPanelFixtures.all(vc.view, NSTextField.self).filter { !$0.isHiddenOrHasHiddenAncestor }.map(\.stringValue)
+        }
+        let cards = [("pr-ci-failed", pr([check("test", "FAILURE", id: 42)]), "1 phase accepted · CI failed · test"),
+                     ("pr-ci-running", pr([check("test", "", id: 42)]), "CI running"),
+                     ("pr-ci-passed", pr([check("test", "SUCCESS", id: 42)]), "1 phase accepted · All checks passed · Ready to merge")]
+        for wide in [false, true] {
+            let layout = wide ? "tab" : "sidebar"
+            for (name, p, says) in cards {
+                let vc = try panel(view(p), wide: wide) { _ in }
+                let shown = labels(vc)
+                XCTAssertTrue(shown.contains("PR #7 open · onto main"), "\(name): \(shown)")
+                XCTAssertTrue(shown.contains(says), "\(name): \(shown)")
+                XCTAssertEqual(shown.filter { $0.contains("#7") }.count, 1, "\(name): \(shown)")
+                try save(vc.view, to: folder.appendingPathComponent("\(name)-\(layout).png"))
+            }
+            // A phase still to do: the stack has stations, and no card for its PR.
+            let draft: [String: Any] = ["id": "q2", "state": "draft", "title": "Parse the body", "stack": "sabcd"]
+            let vc = try panel(view(pr([])), wide: wide, open: draft) { _ in }
+            if !wide {
+                let toggle = SidebarPanelFixtures.all(vc.view, NSButton.self).first { $0.title.hasSuffix(" Parser") }
+                try XCTUnwrap(toggle).performClick(nil)
+                vc.view.layoutSubtreeIfNeeded()
+            }
+            let shown = labels(vc)
+            XCTAssertTrue(shown.contains("PR #7 · Done"), "\(shown)")
+            XCTAssertTrue(shown.contains("PR #7 · Draft"), "\(shown)")
+            try save(vc.view, to: folder.appendingPathComponent("pr-stations-\(layout).png"))
+        }
+    }
+
     private var windows: [NSWindow] = []
 
     private func setSize(_ size: Double) {
@@ -256,21 +294,22 @@ final class QueueRerunTests: XCTestCase {
         SidebarText.loadFromConfig(config)
     }
 
-    private func panel(_ integration: [String: JSONValue], wide: Bool, asked: @escaping ([String: Any]) -> Void) throws
-        -> QueuePanelViewController {
-        let stack: [String: JSONValue] = [
+    private func panel(_ integration: [String: JSONValue], wide: Bool, open: [String: Any]? = nil,
+                       asked: @escaping ([String: Any]) -> Void) throws -> QueuePanelViewController {
+        var stack: [String: JSONValue] = [
             "id": .string("sabcd"), "title": .string("Parser"), "integration": .object(integration),
             "ready": .object(["branch": .string("queue/q1"), "commit": .string("fffffff1"), "base": .string("main"),
                               "phases": .array([.object(["id": .string("q1"), "title": .string("Parse the header")])])]),
         ]
+        if open != nil { stack["ready"] = nil }
         let shown = try JSONSerialization.jsonObject(with: JSONEncoder().encode(JSONValue.object(stack)))
-        let item: [String: Any] = ["id": "q1", "state": "done", "title": "Parse the header", "stack": "sabcd"]
+        let items = [["id": "q1", "state": "done", "title": "Parse the header", "stack": "sabcd"]] + (open.map { [$0] } ?? [])
         let model = QueuePanelModel(send: { request, reply in
             MainActor.assumeIsolated {
                 asked(request)
                 switch request["action"] as? String {
                 case "queue_list":
-                    reply(["ok": true, "result": ["root": "/r/repo", "items": [item], "stacks": [shown], "proposals": [],
+                    reply(["ok": true, "result": ["root": "/r/repo", "items": items, "stacks": [shown], "proposals": [],
                                                   "errors": []] as [String: Any]])
                 case "queue_status": reply(["ok": true, "result": ["running": true, "sandboxed": true, "gh": true]])
                 default: reply(["ok": true, "result": [:] as [String: Any]])
