@@ -33,8 +33,11 @@ final class TerminalEventCoordinator {
     private var sawLeftMouseDrag = false
 
     func register(_ controller: TerminalViewController) {
-        panes = Self.panes(panes, without: { $0.controller == nil || $0.controller === controller })
-        panes.append(WeakPane(controller: controller))
+        // Append to the copy too: growing it copies weak entries, which can
+        // free a pane, so it must not happen inside an access to `panes`.
+        var kept = Self.panes(panes, without: { $0.controller == nil || $0.controller === controller })
+        kept.append(WeakPane(controller: controller))
+        panes = kept
         if monitor == nil {
             monitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.scrollWheel, .leftMouseDown, .leftMouseUp, .leftMouseDragged]
