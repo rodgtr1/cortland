@@ -133,14 +133,15 @@ sys.exit(1)
 
     // MARK: - Helpers
 
-    private func startDaemon(prPace: String = "1") throws {
+    @discardableResult
+    private func startDaemon(prPace: String = "1", extra: [String: String] = [:], takeover: Bool = false) throws -> Process {
         try "[approval]\nmode = \"ask\"\n[verify]\ncommands = [\"true\"]\n".write(toFile: configPath, atomically: true, encoding: .utf8)
         let p = Process()
         p.executableURL = Self.binaryDirectory.appendingPathComponent("cortlandd")
         p.arguments = ["--socket", socketPath, "--control-socket", controlSocketPath, "--config", configPath,
-                       "--idle-timeout", "60000"]
+                       "--idle-timeout", "60000"] + (takeover ? ["--takeover"] : [])
         p.environment = ["HOME": root.path, "PATH": ghDir.appendingPathComponent("bin").path + ":/usr/bin:/bin",
-                         "CORTLANDD_PR_PACE": prPace]
+                         "CORTLANDD_PR_PACE": prPace].merging(extra) { $1 }
         p.currentDirectoryURL = root
         p.standardError = FileHandle.nullDevice
         try p.run()
@@ -148,6 +149,7 @@ sys.exit(1)
         try waitUntil("cortlandd listens") {
             DaemonSocket.isControlSocketAlive(self.socketPath) && DaemonSocket.isControlSocketAlive(self.controlSocketPath)
         }
+        return p
     }
 
     private func waitUntil(_ what: String, timeout: TimeInterval = 20, _ condition: () throws -> Bool) throws {
@@ -466,6 +468,122 @@ sys.exit(1)
 
         // Cortland never merges.
         XCTAssertFalse(ghCalls().contains { $0.contains("merge") }, "\(ghCalls())")
+    }
+
+    func testAForeignPushIsPreviewedThenUpdatePrGoesWithWhatItShowed() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        XCTAssertEqual(try updatePr(repo, a.id, a.commit)["ok"] as? Bool, true)
+
+        // Someone else pushed to the PR's branch, and what's accepted now has it.
+        let elsewhere = root.appendingPathComponent("elsewhere")
+        try git(root, ["clone", "-q", "-b", a.branch, origin.path, elsewhere.path])
+        for args in [["config", "user.email", "o@example.com"], ["config", "user.name", "O"]] { try git(elsewhere, args) }
+        try "theirs\n".write(to: elsewhere.appendingPathComponent("theirs.txt"), atomically: true, encoding: .utf8)
+        try git(elsewhere, ["add", "theirs.txt"])
+        try git(elsewhere, ["commit", "-q", "-m", "Theirs"])
+        try git(elsewhere, ["push", "-q", "origin", a.branch])
+        let theirs = try git(elsewhere, ["rev-parse", "HEAD"])
+        try fetch(repo)
+        try git(repo, ["branch", "-f", a.branch, theirs])
+        let mine = try commit(repo, on: a.branch, file: "greet.txt", text: "hello\n", subject: "On top")
+        var it = item(repo, a.id)
+        it.acceptedCommit = mine
+        save(repo, it)
+
+        let next = try nextStep(repo, a.id)
+        XCTAssertEqual(next["action"] as? String, "preview_push", "\(next)")
+        XCTAssertTrue(error(try updatePr(repo, a.id, mine)).contains("preview the update"))
+        XCTAssertEqual(try originHead(a.branch), theirs)
+
+        // What the card sends: the preview, which pushes nothing.
+        var request: [String: Any] = ["action": "queue_stack_pr", "cwd": repo.path, "id": a.id, "expect_commit": mine,
+                                      "expect_base": "main"]
+        let preview = try control(request.merging(["preview": true]) { $1 })
+        let shown = try XCTUnwrap(preview["result"] as? [String: Any], "\(preview)")
+        XCTAssertEqual(shown["remote_head"] as? String, theirs)
+        XCTAssertTrue((shown["foreign_note"] as? String ?? "").contains("someone else pushed to it"), "\(shown)")
+        XCTAssertEqual(try originHead(a.branch), theirs, "a preview pushes nothing")
+
+        // Then Update PR, with what the preview showed.
+        request["expect_remote"] = shown["remote_head"]
+        let pushed = try control(request)
+        XCTAssertEqual(pushed["ok"] as? Bool, true, "\(pushed)")
+        XCTAssertEqual(try originHead(a.branch), mine)
+        XCTAssertEqual(item(repo, a.id).publishedCommit, mine)
+    }
+
+    /// A pre-push hook that takes `seconds`, marking its start; nil for none.
+    private func prePush(_ repo: URL, seconds: Int?) throws {
+        let hook = repo.appendingPathComponent(".git/hooks/pre-push")
+        try? FileManager.default.removeItem(at: hook)
+        guard let seconds else { return }
+        try FileManager.default.createDirectory(at: hook.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\ntouch '\(root.path)/hook-started'\nsleep \(seconds)\n".write(to: hook, atomically: true, encoding: .utf8)
+        chmod(hook.path, 0o755)
+    }
+
+    func testAPushOverItsLimitFailsSayingHowLongItWaited() throws {
+        try startDaemon(extra: ["CORTLANDD_PUSH_TIMEOUT_MS": "2000"])
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        // Open PR, then Update PR.
+        try prePush(repo, seconds: 6)
+        XCTAssertTrue(error(try updatePr(repo, a.id, a.commit)).contains("git push timed out after 2 s"))
+        XCTAssertEqual(try originHead(a.branch), "")
+        try prePush(repo, seconds: nil)
+        XCTAssertEqual(try updatePr(repo, a.id, a.commit)["ok"] as? Bool, true)
+        XCTAssertEqual(try originHead(a.branch), a.commit)
+
+        let more = try commit(repo, on: a.branch, file: "greet.txt", text: "hello\n", subject: "More")
+        var it = item(repo, a.id)
+        it.acceptedCommit = more
+        save(repo, it)
+        try prePush(repo, seconds: 6)
+        XCTAssertTrue(error(try updatePr(repo, a.id, more)).contains("git push timed out after 2 s"))
+        XCTAssertEqual(try originHead(a.branch), a.commit)
+        try prePush(repo, seconds: nil)
+        XCTAssertEqual(try updatePr(repo, a.id, more)["ok"] as? Bool, true)
+        XCTAssertEqual(try originHead(a.branch), more)
+    }
+
+    /// Quitting, and handing over to a newer build, while a push's hook runs:
+    /// the push finishes, and the next cortlandd doesn't wait for it.
+    func testACortlanddThatStopsMidPushLetsItFinish() throws {
+        for takeover in [false, true] {
+            let old = try startDaemon(extra: ["CORTLAND_DAEMON_BUILD_ID": "one"])
+            let repo = try makeRepo()
+            let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+            try prePush(repo, seconds: 8)
+            let fd = try DaemonSocket.connect(controlSocketPath)
+            defer { Darwin.close(fd) }
+            var data = try JSONSerialization.data(withJSONObject: ["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+            data.append(UInt8(ascii: "\n"))
+            _ = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+            let started = root.appendingPathComponent("hook-started").path
+            try waitUntil("the hook runs") { FileManager.default.fileExists(atPath: started) }
+
+            if !takeover { old.terminate() }
+            let new = try startDaemon(extra: ["CORTLAND_DAEMON_BUILD_ID": "two"], takeover: takeover)
+            try waitUntil("the new one answers") {
+                let fd = try DaemonSocket.connect(self.controlSocketPath)
+                defer { Darwin.close(fd) }
+                var pid: pid_t = 0
+                var length = socklen_t(MemoryLayout<pid_t>.size)
+                return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 && pid == new.processIdentifier
+            }
+            XCTAssertNotNil(try card(repo, a.id))
+            XCTAssertTrue(old.isRunning, "the old one waits for its push")
+            XCTAssertEqual(try originHead(a.branch), "")
+            try waitUntil("the old one is done") { !old.isRunning }
+            XCTAssertEqual(try originHead(a.branch), a.commit)
+
+            new.terminate()
+            new.waitUntilExit()
+            for f in ["repo", "origin.git", "hook-started"] { try FileManager.default.removeItem(at: root.appendingPathComponent(f)) }
+            try "[]".write(to: ghDir.appendingPathComponent("prs.json"), atomically: true, encoding: .utf8)
+        }
     }
 
     func testAnOpenFixHoldsThePrAndANewCommitOnTheBranchIsNeverPublished() throws {
