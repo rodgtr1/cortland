@@ -186,29 +186,29 @@ final class QueuePanelTests: XCTestCase {
         func says(_ c: Object) -> [String] { ["kind", "where", "meta"].map { c[$0]?.stringValue ?? "" } }
 
         XCTAssertEqual(says(try first(accepted, ["ready": .object(pr)])),
-                       ["Stack ready", "PR #37 onto main", "0 phases accepted · PR opened, branch changed since"])
+                       ["Stack ready", "s1 · PR #37 onto main", "0 phases accepted · PR opened, branch changed since"])
         let missing: Object = ["status": .string("outstanding"), "next_action": .string("push_to_pr"),
                                "pr": .object(["url": url, "number": .number(37), "state": .string("OPEN")]),
                                "outstanding": .array([.object(["id": .string("q1"), "in": .string("no")])])]
         XCTAssertEqual(says(try first(accepted, ["ready": .object(pr), "integration": .object(missing)])),
-                       ["Stack ready", "PR #37 onto main", "0 phases accepted · PR is missing 1 accepted item"])
+                       ["Stack ready", "s1 · PR #37 onto main", "0 phases accepted · PR is missing 1 accepted item"])
         let draft = Object(dictionaryLiteral: ("id", .string("q2")), ("state", .string("draft")), ("pending", .bool(true)))
         let held = pr.merging(["fixes": .array([.object(draft)]), "open_fixes": .number(1)]) { $1 }
         XCTAssertEqual(says(try first(accepted, ["held": .object(held)])),
-                       ["Stack not ready", "PR #37 · a draft fix waits for you",
+                       ["Stack not ready", "s1 · PR #37 · a draft fix waits for you",
                         "0 phases accepted · 0 of 1 fix accepted · its PR stays as it is until then"])
         // A stack's item, by the PR its stack has recorded.
         for state in ["review", "blocked", "stale"] {
             let c = try first([item("q1", state, stack: "s1")], ["pr_url": url])
-            XCTAssertEqual(c["where"]?.stringValue, "PR #37 · Parser", state)
+            XCTAssertEqual(c["where"]?.stringValue, "q1 · PR #37 · Parser", state)
         }
         // A loose item, by its own; none, nothing new.
         let v = QueuePanel.view(items: [item("q1", "review", extra: ["pr_url": url]), item("q2", "review")], stacks: [], nowMs: 0)
-        for (key, field, want) in [("needs", "where", ["PR #37 · Loose item", "Loose item"]), ("loose", "pr_label", ["PR #37", nil])] {
+        for (key, field, want) in [("needs", "where", ["q1 · PR #37 · Loose item", "q2 · Loose item"]), ("loose", "pr_label", ["PR #37", nil])] {
             XCTAssertEqual(v[key]?.arrayValue?.map { $0.objectValue?[field]?.stringValue }, want, key)
         }
         XCTAssertEqual(says(try first(accepted, ["ready": .object(["base": .string("main")])])),
-                       ["Stack ready", "one PR onto main", "0 phases accepted"])
+                       ["Stack ready", "s1 · one PR onto main", "0 phases accepted"])
     }
 
     func testFinishedRunsArePastNewestFirst() {
@@ -1102,7 +1102,8 @@ final class QueuePanelTests: XCTestCase {
             return r
         }
         func field(_ key: String) throws -> NSRect {
-            let text = try XCTUnwrap(item[key]?.stringValue)
+            var text = try XCTUnwrap(item[key]?.stringValue)
+            if key == "status" { text = "\(id) · \(text)" }
             return frame(try XCTUnwrap(find(row) { ($0 as? NSTextField)?.stringValue == text }, text))
         }
         return (try field("label"), try field("status"), frame(try XCTUnwrap(button(row, title), title)))
@@ -1136,6 +1137,39 @@ final class QueuePanelTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(f.status.minY, f.title.maxY, id)
             XCTAssertGreaterThanOrEqual(f.button.minY, f.status.maxY, id)
             XCTAssertEqual(f.button.minX, f.title.minX, accuracy: 0.5, id)
+        }
+    }
+
+    /// Ids are on the line under a station's title and on a stack's card, never in a title. Saved as
+    /// queue-ids-<width>.png under the temporary folder.
+    func testStationRowsAndStackCardsShowTheirIds() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-ids")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for width: CGFloat in [1000, 280] {
+            let vc = structurePanel(FakeDaemon(), wide: width == 1000)
+            vc.view.appearance = NSAppearance(named: .darkAqua)
+            vc.view.frame = NSRect(x: 0, y: 0, width: width, height: 900)
+            vc.view.layoutSubtreeIfNeeded()
+            if width == 280 {
+                button(vc.view, "\u{25B8} Parser")?.performClick(nil)
+                vc.view.layoutSubtreeIfNeeded()
+            }
+            let row = try XCTUnwrap(find(vc.view) { $0.identifier?.rawValue == "queueStation-q3" }, "\(width)")
+            let line = try XCTUnwrap(find(row) { ($0 as? NSTextField)?.stringValue.hasPrefix("q3 · ") == true }, "\(texts(row))")
+            XCTAssertFalse(line.isHiddenOrHasHiddenAncestor)
+            XCTAssertGreaterThan(line.frame.width, 0)
+            XCTAssertTrue(texts(row).contains("1 · Phase"), "the title is as it was: \(texts(row))")
+            let shown = texts(vc.view)
+            XCTAssertTrue(shown.contains("PR #12 open · s1 · onto main"), "\(width): \(shown)")
+            XCTAssertTrue(shown.contains("Layout"), "\(width): \(shown)")
+            XCTAssertTrue(shown.contains { $0.hasPrefix("s2 · ") }, "the track, \(width): \(shown)")
+
+            vc.view.wantsLayer = true
+            vc.view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+            let rep = try XCTUnwrap(vc.view.bitmapImageRepForCachingDisplay(in: vc.view.bounds))
+            vc.view.effectiveAppearance.performAsCurrentDrawingAppearance { vc.view.cacheDisplay(in: vc.view.bounds, to: rep) }
+            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                .write(to: folder.appendingPathComponent("queue-ids-\(Int(width)).png"))
         }
     }
 

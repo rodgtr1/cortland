@@ -266,7 +266,7 @@ final class QueueRerunTests: XCTestCase {
             for (name, p, says) in cards {
                 let vc = try panel(view(p), wide: wide) { _ in }
                 let shown = labels(vc)
-                XCTAssertTrue(shown.contains("PR #7 open · onto main"), "\(name): \(shown)")
+                XCTAssertTrue(shown.contains("PR #7 open · sabcd · onto main"), "\(name): \(shown)")
                 XCTAssertTrue(shown.contains(says), "\(name): \(shown)")
                 XCTAssertEqual(shown.filter { $0.contains("#7") }.count, 1, "\(name): \(shown)")
                 try save(vc.view, to: folder.appendingPathComponent("\(name)-\(layout).png"))
@@ -280,8 +280,8 @@ final class QueueRerunTests: XCTestCase {
                 vc.view.layoutSubtreeIfNeeded()
             }
             let shown = labels(vc)
-            XCTAssertTrue(shown.contains("PR #7 · Done"), "\(shown)")
-            XCTAssertTrue(shown.contains("PR #7 · Draft"), "\(shown)")
+            XCTAssertTrue(shown.contains("q1 · PR #7 · Done"), "\(shown)")
+            XCTAssertTrue(shown.contains("q2 · PR #7 · Draft"), "\(shown)")
             try save(vc.view, to: folder.appendingPathComponent("pr-stations-\(layout).png"))
         }
     }

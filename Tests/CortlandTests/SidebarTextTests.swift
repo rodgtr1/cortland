@@ -118,8 +118,8 @@ final class SidebarTextTests: XCTestCase {
             ("Agents", panels.agents().view, ["Sidebar lead": 13, "cortland \u{2387} main": 11, "impl": 12]),
             ("Changes", try panels.changes().view,
              ["WORKTREES": 10, "other": 12, "clean": 11, "M": 11, "Pull": 12, "1 of 2 failed": 11, "Run checks": 12, "0 staged": 11]),
-            ("Queue", panels.queue().view, ["NEEDS YOU": 11, "Accept": 12, "Loose draft": 12, "Draft": 11]),
-            ("Queue tab", panels.queue(inTab: true).view, ["Queue": 20, "Accept": 13, "Loose draft": 13, "Draft": 12]),
+            ("Queue", panels.queue().view, ["NEEDS YOU": 11, "Accept": 12, "Loose draft": 12, "q4 · Draft": 11]),
+            ("Queue tab", panels.queue(inTab: true).view, ["Queue": 20, "Accept": 13, "Loose draft": 13, "q4 · Draft": 12]),
         ]
     }
 

@@ -335,11 +335,11 @@ public enum QueuePanel {
             s["label"] = .string(label)
             return s
         }
-        // An item's own card: its PR before where it is, as a long stack title can be cut.
+        // An item's own card: its id and PR before where it is, as a long stack title can be cut.
         func itemCard(_ id: String) -> Object {
             var card = station(id)
-            let pr = str(card, "pr_label")
-            if !pr.isEmpty { card["where"] = .string("\(pr) · \(str(card, "where"))") }
+            let parts = [id, str(card, "pr_label"), str(card, "where")]
+            card["where"] = .string(parts.filter { !$0.isEmpty }.joined(separator: " · "))
             return card
         }
         func withFixLabels(_ card: Object) -> Object {
@@ -459,7 +459,7 @@ public enum QueuePanel {
             var card: Object = [
                 "id": .string(sid), "stack": .string(sid), "title": .string(stackTitle(sid)), "role": .string("stack_ready"),
                 "kind": .string(onPr ? "\(pr.isEmpty ? "PR" : pr) open" : loose ? "Ready for PR" : "Stack ready"), "loose": .bool(loose),
-                "where": .string(onPr ? "onto \(onto)" : "\(pr.isEmpty ? "one PR" : pr) onto \(str(ready, "base"))"),
+                "where": .string("\(sid) · " + (onPr ? "onto \(onto)" : "\(pr.isEmpty ? "one PR" : pr) onto \(str(ready, "base"))")),
                 "meta": .string(parts.joined(separator: " · ")), "ready": .object(ready), "items": .array(left),
             ]
             if !next.isEmpty {
@@ -518,7 +518,7 @@ public enum QueuePanel {
                 "id": .string(sid), "stack": .string(sid), "title": .string(stackTitle(sid)), "role": .string("stack_held"),
                 "kind": .string(loose ? "Not ready for PR" : "Stack not ready"), "loose": .bool(loose),
                 "pr_state": .string(prState),
-                "where": .string(pr.isEmpty ? waits : "\(pr) · \(waits)"),
+                "where": .string([sid, pr, waits].filter { !$0.isEmpty }.joined(separator: " · ")),
                 "meta": .string(parts.joined(separator: " · ")), "held": .object(held), "drafts": .array(drafts),
             ]))
             counts["stack_held", default: 0] += drafts.count

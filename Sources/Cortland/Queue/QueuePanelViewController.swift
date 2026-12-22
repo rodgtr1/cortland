@@ -1262,7 +1262,7 @@ final class QueuePanelViewController: NSViewController {
         let sid = t["stack"]?.stringValue ?? ""
         let title = t["title"]?.stringValue ?? sid
         let done = t["done"]?.intValue ?? 0, total = t["total"]?.intValue ?? 0
-        var subParts = ["\(done) of \(total) phases done"]
+        var subParts = [sid, "\(done) of \(total) phases done"]
         let fixes = t["fixes_total"]?.intValue ?? 0
         if fixes > 0 { subParts.append("\(t["fixes_done"]?.intValue ?? 0) of \(fixes) fixes done") }
         let worker = t["worker"]?.stringValue ?? ""
@@ -1341,9 +1341,9 @@ final class QueuePanelViewController: NSViewController {
         return station
     }
 
-    /// The line under a station's label: its PR, if any, then its status. The PR comes first, as the line can be cut.
+    /// The line under a station's label: its id, its PR if any, then its status. The status comes last, as the line can be cut.
     private static func stationStatus(_ s: Object) -> String {
-        [s["pr_label"]?.stringValue ?? "", s["timing"]?.stringValue ?? s["status"]?.stringValue ?? ""]
+        [s["id"]?.stringValue ?? "", s["pr_label"]?.stringValue ?? "", s["timing"]?.stringValue ?? s["status"]?.stringValue ?? ""]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
@@ -1389,7 +1389,7 @@ final class QueuePanelViewController: NSViewController {
         let sid = t["stack"]?.stringValue ?? ""
         let title = t["title"]?.stringValue ?? sid
         let done = t["done"]?.intValue ?? 0, total = t["total"]?.intValue ?? 0
-        var count = "\(done)/\(total)"
+        var count = "\(sid) · \(done)/\(total)"
         let fixes = t["fixes_total"]?.intValue ?? 0
         if fixes > 0 { count += " · \(t["fixes_done"]?.intValue ?? 0)/\(fixes) fixes" }
         let expanded = expandedTracks.contains(sid)
@@ -1417,7 +1417,7 @@ final class QueuePanelViewController: NSViewController {
         for (idx, s) in stations.enumerated() {
             let sid2 = s["id"]?.stringValue ?? ""
             let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: 9)
-            dot.toolTip = "\(s["label"]?.stringValue ?? "") · \(s["status"]?.stringValue ?? "")"
+            dot.toolTip = "\(s["label"]?.stringValue ?? "") · \(sid2) · \(s["status"]?.stringValue ?? "")"
             dot.setAccessibilityLabel(dot.toolTip)
             dot.onClick = { [weak self] in self?.openDrawer(sid2) }
             dotItems.append(dot)
@@ -1521,7 +1521,7 @@ final class QueuePanelViewController: NSViewController {
         let finished = String((run["finished"]?.stringValue ?? "").prefix(10))
         var line = run["title"]?.stringValue ?? ""
         if run["kind"]?.stringValue == "stack" {
-            line += " · \(run["done"]?.intValue ?? 0) done"
+            line += " · \(run["stack"]?.stringValue ?? "") · \(run["done"]?.intValue ?? 0) done"
             let dropped = run["dropped"]?.intValue ?? 0
             if dropped > 0 { line += ", \(dropped) dropped" }
         }
