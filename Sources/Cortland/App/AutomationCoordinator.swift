@@ -1661,7 +1661,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             completion(IPCResponse(ok: false, error: "Terminal pane not found"))
             return
         }
-        terminal.send(text: text)
+        terminal.send(pasting: text)
         // TUIs that treat a burst of stdin as a paste (Claude Code, Codex)
         // swallow a carriage return delivered in the same chunk, leaving
         // the text sitting in the input box unsubmitted. Deliver Enter as

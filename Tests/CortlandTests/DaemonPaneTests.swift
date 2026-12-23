@@ -123,6 +123,20 @@ final class DaemonPaneTests: XCTestCase {
         if !pane.text.contains(text) { XCTFail("the pane shows: \(pane.text.debugDescription)", line: line) }
     }
 
+    func testPastesTextWhenTheProgramAskedWithoutTheClipboard() throws {
+        let file = root.appendingPathComponent("typed")
+        let pane = try pane(["/bin/sh", "-c", "stty raw -echo; printf '\\033[?2004hready'; exec cat > '\(file.path)'"])
+        waitForText("ready", in: pane)
+        XCTAssertTrue(pane.view.getTerminal().bracketedPasteMode)
+        let clipboard = NSPasteboard.general.changeCount
+        pane.terminal.send(pasting: "a\u{1B}[201~b")
+        pane.terminal.send(text: "plain")
+        let expected = "\u{1B}[200~a[201~b\u{1B}[201~plain"
+        waitUntil("the program gets it") { (try? String(contentsOf: file, encoding: .utf8)) == expected }
+        XCTAssertEqual(NSPasteboard.general.changeCount, clipboard)
+        XCTAssertFalse(pane.terminal.hasUnsentInput, "the person typed nothing")
+    }
+
     private func assertInDaemon(_ pane: Pane, line: UInt = #line) throws {
         XCTAssertEqual(pane.view.process.shellPid, 0, "SwiftTerm runs nothing", line: line)
         XCTAssertTrue(try sessions().contains { $0.pid == Int(pane.terminal.shellProcessID) }, line: line)

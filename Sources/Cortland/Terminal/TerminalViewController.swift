@@ -2381,6 +2381,14 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         sendProgrammatically(text)
     }
 
+    /// Types `text` as a paste, bracketed when the program asked for it. Not
+    /// the view's own paste, which sends what is on the person's clipboard.
+    func send(pasting text: String) {
+        guard !text.isEmpty else { return }
+        let bytes = TerminalPaste.encode(text, bracketed: terminalView.getTerminal().bracketedPasteMode)
+        sendProgrammatically(String(decoding: bytes, as: UTF8.self))
+    }
+
     /// An agent hook reported this pane's state over the control socket instead
     /// of as an OSC 666 escape in the output stream — the route taken when the
     /// hook process has no controlling terminal to write the escape to (Claude

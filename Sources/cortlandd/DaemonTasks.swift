@@ -787,7 +787,7 @@ extension DaemonServer {
             let m = queue.removeFirst()
             dropTypedEvent(paneId, envelope: m.envelope)
             if m.heldReported { mailOutcome(paneId, m.tag, .delivering, why: "") }
-            let bytes = Data(m.envelope.utf8)
+            let bytes = TerminalPaste.encode(m.envelope, bracketed: session.pasteMode.enabled)
             handleSessionInput(bytes, for: session)
             writeInput(bytes, to: session)
             pendingMailEnters.append(PendingMailEnter(
