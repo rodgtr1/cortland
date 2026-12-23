@@ -174,24 +174,25 @@ public enum ApprovalPolicy {
     }
 
     /// The project of a pane in `directory`: the root of the git checkout
-    /// holding it (a linked worktree's own root), else the folder itself. Nil
-    /// when that is the home folder or a folder above it. Looks for `.git` and
-    /// never runs git, since it's called for each edit.
+    /// holding it (a linked worktree's own root), else the folder itself. The
+    /// home folder and those above it are never a project, even with a `.git`:
+    /// nil for a pane in one. Looks for `.git` and never runs git, since it's
+    /// called for each edit.
     public static func projectRoot(from directory: String, home: String) -> String? {
         guard directory.hasPrefix("/") else { return nil }
         let folder = canonical(directory)
-        var root = folder
+        let home = canonical(home)
+        func isTooWide(_ path: String) -> Bool { path == "/" || isPath(home, withinRoot: path) }
+        if isTooWide(folder) { return nil }
         var current = folder
-        while true {
+        // Every folder above one that is too wide is too wide as well.
+        while !isTooWide(current) {
             if FileManager.default.fileExists(atPath: (current as NSString).appendingPathComponent(".git")) {
-                root = current
-                break
+                return current
             }
-            let parent = (current as NSString).deletingLastPathComponent
-            if parent == current || parent.isEmpty { break }
-            current = parent
+            current = (current as NSString).deletingLastPathComponent
         }
-        return isPath(canonical(home), withinRoot: root) ? nil : root
+        return folder
     }
 
     public static func isAlwaysAsk(path: String, alwaysAsk: [String]) -> Bool {
