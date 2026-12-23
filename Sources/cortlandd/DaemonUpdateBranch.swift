@@ -54,6 +54,15 @@ extension QI {
             && git(root, ["merge-base", "--is-ancestor", tip, updated]).ok)
     }
 
+    /// Whether GitHub is still merging, from an Update branch asked for here
+    /// (forgotten once a lookup sees the PR's head move).
+    static func isUpdating(_ root: String, prUrl: String, cache: IntegrationCache) -> Bool {
+        cache.locked { cache.branchUpdates[prKey(root, prUrl)]?.error.isEmpty == true }
+    }
+
+    /// What `cache.inFlight` holds while `sid`'s Update branch is at work.
+    static func updateKey(_ root: String, _ sid: String) -> String { "update\n" + root + "\n" + sid }
+
     /// Fetches the PR's branch and its base when their commits aren't here, so
     /// a merge GitHub made can be told from someone else's commits. True when
     /// one was fetched.
@@ -81,13 +90,35 @@ extension DaemonServer {
             return reply(ipcFail("queue_update_branch needs a stack id (s…) or an item id (q…)"))
         }
         // One at a time.
-        let busy = "update\n" + root + "\n" + sid
+        let busy = QI.updateKey(root, sid)
         let cache = queueBG()
         guard cache.locked({ cache.inFlight.insert(busy).inserted }) else {
             return reply(ipcFail("Nothing was updated: \(sid)'s branch is being updated already"))
         }
+        let finish: ([String: JSONValue]) -> Void = { o in
+            cache.locked { _ = cache.inFlight.remove(busy) }
+            reply(o)
+        }
+        inBackground({ QI.fixableUnit(root, sid, def: QI.defaultBranch(root)) }) { [weak self] unit in
+            guard let self else { return }
+            if !unit.error.isEmpty { return finish(ipcFail(unit.error)) }
+            func no(_ why: String) { finish(ipcFail("Nothing was updated: " + why)) }
+            if unit.prUrl.isEmpty { return no("\(sid) has no pull request") }
+            // What the card doesn't offer it during, for a window that's behind.
+            let run = self.queueRunner(root)
+            if run.publishes[sid]?.working == true { return no("\(sid)'s pull request is being opened or updated now") }
+            let item = QI.itemOf(Queue.queueDir(root), unit.rd.commitOf)
+            if run.fixStarting.contains(sid) || item.map({ !self.queueFixPane(sid, $0).isEmpty }) == true {
+                return no("a fix of \(sid) is under way, which couldn't be pushed after it")
+            }
+            self.queueAskUpdateBranch(root: root, sid: sid, unit: unit, cache: cache, finish: finish)
+        }
+    }
+
+    private func queueAskUpdateBranch(root: String, sid: String, unit: QI.FixableUnit, cache: IntegrationCache,
+                                      finish: @escaping ([String: JSONValue]) -> Void) {
         struct Found {
-            var error = "", prUrl = ""
+            var error = ""
             var asked = false
         }
         inBackground({ () -> Found in
@@ -96,15 +127,10 @@ extension DaemonServer {
                 f.error = "Nothing was updated: " + why
                 return f
             }
-            let unit = QI.fixableUnit(root, sid, def: QI.defaultBranch(root))
-            f.error = unit.error
-            if !f.error.isEmpty { return f }
-            if unit.prUrl.isEmpty { return no("\(sid) has no pull request") }
-            f.prUrl = unit.prUrl
             // As origin and GitHub have it now.
             let key = QI.prKey(root, unit.prUrl)
             QI.integrationLookUp(root, IntegrationLookups(heads: true, prUrls: [unit.prUrl]), cache: cache)
-            let (pr, earlier) = cache.locked { (cache.prs[key] ?? QueueRemotePr(), cache.branchUpdates[key]) }
+            let pr = cache.locked { cache.prs[key] ?? QueueRemotePr() }
             let number = Queue.prNumber(unit.prUrl), name = "PR #\(number)"
             if !pr.ok { return no("couldn't ask GitHub about \(name): \(pr.error)") }
             if !pr.isOpen { return no("\(name) is \(pr.state.lowercased()), not open") }
@@ -112,7 +138,7 @@ extension DaemonServer {
                 return no("\(name) isn't at the accepted \(QI.shortSha(unit.rd.commit))")
             }
             if pr.mergeState != "BEHIND" { return no("GitHub doesn't say \(name) is behind \(pr.baseRefName) any more") }
-            if earlier?.error.isEmpty == true { return no("GitHub is updating \(name)'s branch already") }
+            if QI.isUpdating(root, prUrl: unit.prUrl, cache: cache) { return no("GitHub is updating \(name)'s branch already") }
             let parts = Queue.normUrl(pr.url).components(separatedBy: "/")  // https://host/owner/repo/pull/7
             guard parts.count == 7, parts[5] == "pull" else { return no("can't tell \(name)'s repository from \(pr.url)") }
             let r = QI.gh(root, ["api", "--hostname", parts[2], "repos/\(parts[3])/\(parts[4])/pulls/\(number)/update-branch",
@@ -122,12 +148,10 @@ extension DaemonServer {
             if r.ok { f.asked = true } else { f.error = "Update branch failed: \(why)" }
             return f
         }) { [weak self] f in
-            cache.locked { _ = cache.inFlight.remove(busy) }
             guard let self else { return }
-            if !f.prUrl.isEmpty { self.queueChanged(root) }  // the card says what came of it
-            if f.asked { self.queueIntegrationLookUp(root, IntegrationLookups(heads: true, prUrls: [f.prUrl])) }
-            if !f.error.isEmpty { return reply(ipcFail(f.error)) }
-            reply(ipcOk(["unit": .string(sid), "updating": .bool(true)]))
+            self.queueChanged(root)  // the card says what came of it
+            if f.asked { self.queueIntegrationLookUp(root, IntegrationLookups(heads: true, prUrls: [unit.prUrl])) }
+            finish(f.error.isEmpty ? ipcOk(["unit": .string(sid), "updating": .bool(true)]) : ipcFail(f.error))
         }
     }
 }

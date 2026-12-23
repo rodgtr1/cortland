@@ -176,9 +176,13 @@ extension QI {
             let (pr, head) = cache.locked {
                 (cache.prs[prKey(root, unit.prUrl)] ?? QueueRemotePr(), cache.heads[root]?.heads[unit.prBranch] ?? "")
             }
-            if pr.isOpen, !pr.crossRepository, pr.headRefName == unit.prBranch,
-               onlyBaseMerges(root, from: rd.commit, to: head, base: pr.baseRefName, cache: cache) {
+            let ours = pr.isOpen && !pr.crossRepository && pr.headRefName == unit.prBranch
+            if ours, onlyBaseMerges(root, from: rd.commit, to: head, base: pr.baseRefName, cache: cache) {
                 (p.start, p.updatedWith) = (head, pr.baseRefName)
+            } else if ours, isUpdating(root, prUrl: unit.prUrl, cache: cache) {
+                // A fix from the commit before GitHub's merge couldn't be pushed.
+                p.error = start + "GitHub is updating PR #\(Queue.prNumber(unit.prUrl))'s branch. Try again once it has"
+                return p
             }
         }
         let updated = atUpdate(root, tip: tip, accepted: rd.commit, updated: p.start)
@@ -268,6 +272,9 @@ extension DaemonServer {
             var error = u.error
             if error.isEmpty && queueRunner(root).publishes[sid]?.working == true {
                 error = "Nothing was started: \(sid)'s pull request is being opened or updated now"
+            }
+            if error.isEmpty && cache.locked({ cache.inFlight.contains(QI.updateKey(root, sid)) }) {
+                error = "Nothing was started: \(sid)'s branch is being updated now"
             }
             return (u, it, error)
         }

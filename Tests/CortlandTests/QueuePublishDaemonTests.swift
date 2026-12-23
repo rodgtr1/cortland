@@ -64,9 +64,10 @@ final class QueuePublishDaemonTests: XCTestCase {
     /// prs.json (a PR's head commit is origin's, unless `frozen`), `run view`
     /// prints joblog, `api` a recorded answer (the path's file), `run rerun`
     /// and `update-branch` succeed unless there's a refusal (the merge is updateOnGitHub's). Every call is logged; anything else fails.
+    /// A `hold-log` or `hold-update` file keeps `run view` or `update-branch` waiting (8 s at most).
     private static let fakeGh = #"""
 #!/usr/bin/python3
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 D = "@STATE@"
 ORIGIN = "@ORIGIN@"
 args = sys.argv[1:]
@@ -108,11 +109,18 @@ if args[:2] == ["pr", "create"]:
     save()
     print(url)
     sys.exit(0)
+def held(name):
+    for _ in range(160):
+        if not os.path.exists(os.path.join(D, "hold-" + name)):
+            return
+        time.sleep(0.05)
 if args[:2] == ["run", "view"]:
+    held("log")
     with open(os.path.join(D, "joblog")) as f:
         sys.stdout.write(f.read())
     sys.exit(0)
 if args[:1] == ["api"] and args[3].endswith("/update-branch"):
+    held("update")
     refusal = os.path.join(D, "refusal-update")
     if os.path.exists(refusal):
         with open(refusal) as f:
@@ -1615,6 +1623,124 @@ sys.exit(1)
         try pushToOrigin(branch, file: "theirs.txt", text: "x\n")
         XCTAssertEqual(try integration(repo, id, refresh: true)["status"] as? String, "diverged")
         XCTAssertTrue(error(try control(update)).contains("isn't at the accepted"))
+    }
+
+    /// `request`'s reply, once `body` has run while it was at work: from when
+    /// `started` is true until `release`.
+    private func during(_ request: [String: Any], _ started: () throws -> Bool, release: () throws -> Void,
+                        _ body: () throws -> Void) throws -> [String: Any] {
+        final class Box: @unchecked Sendable { var reply: Result<[String: Any], Error>? }
+        let box = Box(), done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            box.reply = Result { try self.control(request) }
+            done.signal()
+        }
+        let ran = Result {
+            try waitUntil("it's at work", started)
+            try body()
+        }
+        try release()
+        XCTAssertEqual(done.wait(timeout: .now() + 40), .success)
+        try ran.get()
+        return try XCTUnwrap(box.reply).get()
+    }
+
+    /// The same, held at gh's `hold` ("log" or "update").
+    private func during(_ request: [String: Any], hold: String, _ body: () throws -> Void) throws -> [String: Any] {
+        func calls() -> Int {
+            hold == "update" ? updates().count : ghCalls().filter { $0.prefix(2) == ["run", "view"] }.count
+        }
+        let before = calls()
+        try ghFile("hold-" + hold, "")
+        return try during(request, { calls() > before },
+                          release: { try FileManager.default.removeItem(at: self.ghDir.appendingPathComponent("hold-" + hold)) }, body)
+    }
+
+    func testUpdateBranchIsRefusedWhileThePrIsPublishedOrAFixIsUnderWay() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        try ghFile("joblog", "error: expected 2, got 3\n")
+        let id = try openPr(repo, checks: [checkRun("build", "FAILURE", run: 7, job: 42)])
+        let branch = item(repo, id).branch
+        try pushToOriginMain(file: "other.txt", text: "x\n")
+        try editPrs { $0[0]["mergeStateStatus"] = "BEHIND" }
+        let update = ["action": "queue_update_branch", "cwd": repo.path, "id": id]
+        // Allowed: GitHub is asked, and says no, so the branch stays for the next one.
+        try ghFile("refusal-update", "gh: not now (HTTP 422)\n")
+        func reachesGitHub(_ line: UInt = #line) throws {
+            let before = updates().count
+            XCTAssertEqual(try control(update)["error"] as? String, "Update branch failed: not now", line: line)
+            XCTAssertEqual(updates().count, before + 1, line: line)
+        }
+        func refused(_ why: String, _ line: UInt = #line) throws {
+            let before = updates().count
+            XCTAssertEqual(try control(update)["error"] as? String, "Nothing was updated: " + why, line: line)
+            XCTAssertEqual(updates().count, before, line: line)
+        }
+        let fixing = "a fix of \(id) is under way, which couldn't be pushed after it"
+
+        // Its PR is being updated: the push is held by a hook.
+        let more = try commit(repo, on: branch, file: "greet.txt", text: "hello\n", subject: "More")
+        var it = item(repo, id)
+        it.acceptedCommit = more
+        save(repo, it)
+        try prePushHeld(repo)
+        let pushed = try during(["action": "queue_stack_pr", "cwd": repo.path, "id": id],
+                                { FileManager.default.fileExists(atPath: self.root.appendingPathComponent("hook-started").path) },
+                                release: { try "".write(to: self.hookRelease, atomically: true, encoding: .utf8) }) {
+            try refused("\(id)'s pull request is being opened or updated now")
+        }
+        XCTAssertEqual(pushed["ok"] as? Bool, true, "\(pushed)")
+        XCTAssertEqual(try originHead(branch), more)
+        try reachesGitHub()
+
+        // A fix is being started: held as it reads the failed check's log.
+        let started = try during(["action": "queue_start_fix", "cwd": repo.path, "id": id], hold: "log") { try refused(fixing) }
+        let fix = try XCTUnwrap(started["result"] as? [String: Any], "\(started)")
+        try reachesGitHub()  // started, but no pane is open
+
+        // Its agent is open.
+        let argv = try XCTUnwrap(fix["argv"] as? [String]), dir = try XCTUnwrap(fix["worktree"] as? String)
+        let stop = root.appendingPathComponent("stop")
+        let pane = try spawnPane(["-c", "import os, time\nwhile not os.path.exists('\(stop.path)'): time.sleep(0.1)"],
+                                 argv: argv, cwd: URL(fileURLWithPath: dir))
+        try refused(fixing)
+        XCTAssertEqual((try startFix(repo, id)["result"] as? [String: Any])?["pane"] as? String, pane)
+        try "".write(to: stop, atomically: true, encoding: .utf8)
+        try waitUntil("its pane closed") { try self.control(update)["error"] as? String == "Update branch failed: not now" }
+        try FileManager.default.removeItem(at: ghDir.appendingPathComponent("refusal-update"))
+        XCTAssertEqual(try control(update)["ok"] as? Bool, true)
+    }
+
+    func testAFixIsRefusedWhileItsBranchIsBeingUpdated() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        try ghFile("joblog", "error: expected 2, got 3\n")
+        let id = try openPr(repo, checks: [checkRun("build", "FAILURE", run: 7, job: 42)])
+        try pushToOriginMain(file: "other.txt", text: "x\n")
+        try editPrs { $0[0]["mergeStateStatus"] = "BEHIND" }
+        let update = ["action": "queue_update_branch", "cwd": repo.path, "id": id]
+
+        // GitHub is being asked, then it's merging.
+        let r = try during(update, hold: "update") {
+            XCTAssertEqual(try startFix(repo, id)["error"] as? String, "Nothing was started: \(id)'s branch is being updated now")
+        }
+        XCTAssertEqual(r["ok"] as? Bool, true, "\(r)")
+        XCTAssertEqual(try startFix(repo, id)["error"] as? String,
+                       "Nothing was started: GitHub is updating PR #1's branch. Try again once it has")
+        XCTAssertEqual(try control(update)["error"] as? String, "Nothing was updated: GitHub is updating PR #1's branch already")
+        XCTAssertEqual(item(repo, id).fixStarted, "")
+
+        // Its merge is there: a fix starts from it.
+        let head = try updateOnGitHub(item(repo, id).branch)
+        let fix = try startFix(repo, id)
+        XCTAssertEqual((fix["result"] as? [String: Any])?["commit"] as? String, head, "\(fix)")
+
+        // GitHub refuses another: nothing is being merged, so a fix can start.
+        try pushToOriginMain(file: "more.txt", text: "x\n")
+        try ghFile("refusal-update", "gh: not now (HTTP 422)\n")
+        XCTAssertEqual(try control(update)["error"] as? String, "Update branch failed: not now")
+        XCTAssertEqual(try startFix(repo, id)["ok"] as? Bool, true)
     }
 
     func testAnyOtherCommitOnThePrStillDiverges() throws {
