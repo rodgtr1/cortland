@@ -31,7 +31,7 @@ final class AgentIntegrationRemovalTests: XCTestCase {
             try Data("#!/bin/sh\n".utf8).write(to: url)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         }
-        for name in ["cortland-panes", "cortland-queue", "delegate"] {
+        for name in ["cortland-panes", "cortland-queue", "delegate", "second-opinion"] {
             let dir = root.appendingPathComponent("Cortland Dev.app/Contents/Resources/skills/\(name)")
             try fm.createDirectory(at: dir.appendingPathComponent("agents"), withIntermediateDirectories: true)
             try Data("# \(name)\n".utf8).write(to: dir.appendingPathComponent("SKILL.md"))
@@ -53,7 +53,7 @@ final class AgentIntegrationRemovalTests: XCTestCase {
         let errors = try AgentIntegrationInstaller.install(
             agent, home: home, helperDirectory: helpers,
             bundledSkill: skills["cortland-panes"], bundledQueueSkill: skills["cortland-queue"],
-            bundledDelegateSkill: skills["delegate"]
+            bundledDelegateSkill: skills["delegate"], bundledSecondOpinionSkill: skills["second-opinion"]
         )
         XCTAssertEqual(errors, [])
     }
@@ -140,7 +140,7 @@ final class AgentIntegrationRemovalTests: XCTestCase {
         XCTAssertTrue(p.changes[0].hasPrefix("Remove Cortland's "), p.changes[0])
         XCTAssertTrue(p.changes[0].contains("~/.claude/settings.json"))
         XCTAssertTrue(p.changes[0].contains("PreToolUse"))
-        XCTAssertEqual(p.changes[1], "Delete Cortland's skills from ~/.claude/skills: cortland-panes, cortland-queue, delegate")
+        XCTAssertEqual(p.changes[1], "Delete Cortland's skills from ~/.claude/skills: cortland-panes, cortland-queue, delegate, second-opinion")
         XCTAssertTrue(p.keeps.contains("Your other settings in ~/.claude/settings.json"))
         XCTAssertTrue(p.keeps.last!.hasPrefix("The helpers"))
         // Previewing (and cancelling) writes nothing.
@@ -166,7 +166,7 @@ final class AgentIntegrationRemovalTests: XCTestCase {
         XCTAssertEqual(commands(settings, "PreToolUse"), ["/usr/local/bin/guard"])
         XCTAssertFalse(String(decoding: try Data(contentsOf: claudeSettings), as: UTF8.self).contains("cortland-"))
         XCTAssertFalse(AgentIntegrationInstaller.integrationInstalled(.claude, home: home))
-        for name in ["cortland-panes", "cortland-queue", "delegate"] {
+        for name in ["cortland-panes", "cortland-queue", "delegate", "second-opinion"] {
             XCTAssertFalse(fm.fileExists(atPath: skillDir(.claude, name).path), name)
         }
         // The launch reconcile leaves it alone from now on.
@@ -238,6 +238,7 @@ final class AgentIntegrationRemovalTests: XCTestCase {
         try fm.moveItem(at: skillDir(.claude, "cortland-queue"), to: mine)
         try fm.createSymbolicLink(at: skillDir(.claude, "cortland-queue"), withDestinationURL: mine)
         try fm.removeItem(at: skillDir(.claude, "delegate").appendingPathComponent(InstalledSkillRefresher.managedMarker))
+        try fm.removeItem(at: skillDir(.claude, "second-opinion").appendingPathComponent(InstalledSkillRefresher.managedMarker))
 
         let p = plan(.claude)
         XCTAssertEqual(p.skillDirs, [])
@@ -245,12 +246,14 @@ final class AgentIntegrationRemovalTests: XCTestCase {
         XCTAssertTrue(p.keeps.contains("~/.claude/skills/cortland-panes: it has files Cortland didn't write"), "\(p.keeps)")
         XCTAssertTrue(p.keeps.contains("~/.claude/skills/cortland-queue: a link you made"))
         XCTAssertTrue(p.keeps.contains("~/.claude/skills/delegate: your own copy"))
+        XCTAssertTrue(p.keeps.contains("~/.claude/skills/second-opinion: your own copy"))
 
         XCTAssertNil(remove(.claude))
         XCTAssertTrue(fm.fileExists(atPath: skillDir(.claude, "cortland-panes").appendingPathComponent("NOTES.md").path))
         XCTAssertNotNil(try? fm.destinationOfSymbolicLink(atPath: skillDir(.claude, "cortland-queue").path))
         XCTAssertTrue(fm.fileExists(atPath: mine.appendingPathComponent("SKILL.md").path))
         XCTAssertTrue(fm.fileExists(atPath: skillDir(.claude, "delegate").appendingPathComponent("SKILL.md").path))
+        XCTAssertTrue(fm.fileExists(atPath: skillDir(.claude, "second-opinion").appendingPathComponent("SKILL.md").path))
     }
 
     func testAModifiedSkillFileKeepsTheDirectory() throws {

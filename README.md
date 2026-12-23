@@ -236,7 +236,8 @@ click more than once, and the row says what it did and when. **Remove…**
 first shows what it will change and what stays, then takes out only what
 Cortland wrote: its hook entries, Pi's extension, agy's `cortland` hook set,
 and skill folders that still match the bundled copies. Your own hooks,
-settings, linked or edited skills and an unmarked `delegate` stay; if
+settings, linked or edited skills and an unmarked `delegate` or
+`second-opinion` stay; if
 anything runs a Cortland helper in a way Cortland didn't write, it refuses and
 changes nothing. The first launch shows the same facts in a short setup
 (Welcome, Connect your agents, Start working), which the command palette
@@ -483,6 +484,13 @@ current afterwards is the upgrade path's job.
   accepting. Only runs when you ask; each delegation starts a second agent
   session. Cortland marks the copies it installs and never overwrites or
   removes a `delegate` skill directory you already have.
+- **`second-opinion`** (installed with each agent integration; turn off in
+  Preferences → Agents or with `[skills] second-opinion = false`): say "get a
+  second opinion" and the agent hands its conclusion and the code behind it to
+  another agent (a different model or CLI) in a split pane, reads back its
+  verdict, and weighs each point itself. Only runs when you ask; each review
+  starts a second agent session. Like `delegate`, Cortland never overwrites or
+  removes a `second-opinion` skill directory you already have.
 
 ## Agents Keep Running When You Quit
 

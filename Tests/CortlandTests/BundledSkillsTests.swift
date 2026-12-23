@@ -1,10 +1,11 @@
 import XCTest
 @testable import Cortland
 
-/// The three skills Cortland ships (cortland-panes, delegate, cortland-queue),
-/// matching Linux: their text is Linux's `src/agents/` verbatim, cortland-queue
-/// goes wherever cortland-panes does (install and launch refresh), and
-/// delegate follows `[skills] delegate`.
+/// The skills Cortland ships (cortland-panes, delegate, cortland-queue,
+/// second-opinion), matching Linux: their text is Linux's `src/agents/`
+/// verbatim, cortland-queue goes wherever cortland-panes does (install and
+/// launch refresh), delegate follows `[skills] delegate` and second-opinion
+/// `[skills] second-opinion`.
 ///
 /// Every file test works in a temp directory; the real skills roots are never used.
 @MainActor
@@ -16,10 +17,11 @@ final class BundledSkillsTests: XCTestCase {
     private var bundledPanes: URL!
     private var bundledQueue: URL!
     private var bundledDelegate: URL!
+    private var bundledSecondOpinion: URL!
     private var claudeRoot: URL!
     private var codexRoot: URL!
 
-    private static let skillNames = ["cortland-panes", "delegate", "cortland-queue"]
+    private static let skillNames = ["cortland-panes", "delegate", "cortland-queue", "second-opinion"]
 
     private static var repoRoot: URL {
         URL(fileURLWithPath: #filePath)
@@ -34,6 +36,7 @@ final class BundledSkillsTests: XCTestCase {
         bundledPanes = skills.appendingPathComponent("cortland-panes")
         bundledQueue = skills.appendingPathComponent("cortland-queue")
         bundledDelegate = skills.appendingPathComponent("delegate")
+        bundledSecondOpinion = skills.appendingPathComponent("second-opinion")
         claudeRoot = home.appendingPathComponent(".claude/skills")
         codexRoot = home.appendingPathComponent(".codex/skills")
         for helper in ["cortland-agent-status", "cortland-telemetry"] {
@@ -47,6 +50,8 @@ final class BundledSkillsTests: XCTestCase {
         try write("name: queue\n", to: bundledQueue.appendingPathComponent("agents/openai.yaml"))
         try write("# delegate v2\n", to: bundledDelegate.appendingPathComponent("SKILL.md"))
         try write("name: delegate\n", to: bundledDelegate.appendingPathComponent("agents/openai.yaml"))
+        try write("# second-opinion v2\n", to: bundledSecondOpinion.appendingPathComponent("SKILL.md"))
+        try write("name: second-opinion\n", to: bundledSecondOpinion.appendingPathComponent("agents/openai.yaml"))
     }
 
     override func tearDownWithError() throws {
@@ -137,7 +142,7 @@ final class BundledSkillsTests: XCTestCase {
         }
     }
 
-    func testBuildAppBundlesAllThreeSkills() throws {
+    func testBuildAppBundlesEverySkill() throws {
         let script = try contents(of: Self.repoRoot.appendingPathComponent("build-app.sh"))
         for name in Self.skillNames {
             XCTAssertTrue(script.contains("\".claude/skills/\(name)\""), "build-app.sh copies \(name)")
@@ -154,10 +159,11 @@ final class BundledSkillsTests: XCTestCase {
 
     // MARK: - Install
 
-    func testInstallingAnIntegrationInstallsPanesQueueAndDelegate() throws {
+    func testInstallingAnIntegrationInstallsPanesQueueDelegateAndSecondOpinion() throws {
         try AgentIntegrationInstaller.install(
             .claude, home: home, helperDirectory: helpers,
-            bundledSkill: bundledPanes, bundledQueueSkill: bundledQueue, bundledDelegateSkill: bundledDelegate
+            bundledSkill: bundledPanes, bundledQueueSkill: bundledQueue, bundledDelegateSkill: bundledDelegate,
+            bundledSecondOpinionSkill: bundledSecondOpinion
         )
         XCTAssertEqual(try contents(of: claudeRoot.appendingPathComponent("cortland-panes/SKILL.md")), "# panes v2\n")
         XCTAssertEqual(try contents(of: queue(in: claudeRoot).appendingPathComponent("SKILL.md")), "# queue v2\n")
@@ -165,6 +171,9 @@ final class BundledSkillsTests: XCTestCase {
             try contents(of: queue(in: claudeRoot).appendingPathComponent("agents/openai.yaml")), "name: queue\n"
         )
         XCTAssertEqual(try contents(of: claudeRoot.appendingPathComponent("delegate/SKILL.md")), "# delegate v2\n")
+        let secondOpinion = claudeRoot.appendingPathComponent("second-opinion")
+        XCTAssertEqual(try contents(of: secondOpinion.appendingPathComponent("SKILL.md")), "# second-opinion v2\n")
+        XCTAssertTrue(fm.fileExists(atPath: secondOpinion.appendingPathComponent(InstalledSkillRefresher.managedMarker).path))
         // Only Claude was installed.
         XCTAssertFalse(fm.fileExists(atPath: codexRoot.path))
     }
@@ -284,6 +293,57 @@ final class BundledSkillsTests: XCTestCase {
 
         XCTAssertFalse(fm.fileExists(atPath: claudeRoot.appendingPathComponent("delegate").path))
         XCTAssertTrue(fm.fileExists(atPath: claudeRoot.appendingPathComponent("cortland-panes/SKILL.md").path))
+        XCTAssertTrue(fm.fileExists(atPath: queue(in: claudeRoot).appendingPathComponent("SKILL.md").path))
+    }
+
+    // MARK: - [skills] second-opinion
+
+    func testSkillsSecondOpinionConfigKey() throws {
+        let path = root.appendingPathComponent("config/config.toml").path
+        _ = Config.load(from: path)
+        let template = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(template.contains("\nsecond-opinion = true\n"))
+        XCTAssertEqual(Config.load(from: path).skills?.secondOpinion, true)
+
+        try template.replacingOccurrences(of: "\nsecond-opinion = true\n", with: "\nsecond-opinion = false\n")
+            .write(toFile: path, atomically: true, encoding: .utf8)
+        let off = Config.load(from: path)
+        XCTAssertFalse(off.loadDidFail)
+        XCTAssertEqual(off.skills?.secondOpinion, false)
+        XCTAssertEqual(off.skills?.delegate, true)
+
+        XCTAssertTrue(SkillsConfig().secondOpinion)
+    }
+
+    func testSecondOpinionOffRemovesOnlyMarkedSecondOpinion() throws {
+        try InstalledSkillRefresher.install(
+            into: claudeRoot, bundledSkillDirectory: bundledPanes, bundledQueueSkillDirectory: bundledQueue
+        )
+        InstalledSkillRefresher.setDelegateSkill(
+            enabled: true, installRoots: [claudeRoot], bundledSkillDirectory: bundledDelegate
+        )
+        // The user's own second-opinion in Codex's root, no marker.
+        let theirs = codexRoot.appendingPathComponent("second-opinion")
+        try write("# mine\n", to: theirs.appendingPathComponent("SKILL.md"))
+        let name = InstalledSkillRefresher.secondOpinionSkillName
+        InstalledSkillRefresher.setDelegateSkill(
+            enabled: true, installRoots: [claudeRoot, codexRoot], bundledSkillDirectory: bundledSecondOpinion,
+            skillName: name
+        )
+        XCTAssertEqual(try contents(of: claudeRoot.appendingPathComponent("second-opinion/SKILL.md")), "# second-opinion v2\n")
+        XCTAssertEqual(try contents(of: theirs.appendingPathComponent("SKILL.md")), "# mine\n")
+        XCTAssertEqual(
+            InstalledSkillRefresher.userDelegateRoots(installRoots: [claudeRoot, codexRoot], skillName: name).map(\.path),
+            [codexRoot.path]
+        )
+
+        InstalledSkillRefresher.setDelegateSkill(
+            enabled: false, installRoots: [claudeRoot, codexRoot], bundledSkillDirectory: nil, skillName: name
+        )
+
+        XCTAssertFalse(fm.fileExists(atPath: claudeRoot.appendingPathComponent("second-opinion").path))
+        XCTAssertEqual(try contents(of: theirs.appendingPathComponent("SKILL.md")), "# mine\n")
+        XCTAssertTrue(fm.fileExists(atPath: claudeRoot.appendingPathComponent("delegate/SKILL.md").path))
         XCTAssertTrue(fm.fileExists(atPath: queue(in: claudeRoot).appendingPathComponent("SKILL.md").path))
     }
 }

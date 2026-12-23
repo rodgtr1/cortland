@@ -75,6 +75,8 @@ class PreferencesWindowController: NSWindowController {
     private var showChangesOnAgentDonePopup: NSPopUpButton!
     private var delegateSkillCheckbox: NSButton!
     private var delegateSkillUserCopyLabel: NSTextField!
+    private var secondOpinionSkillCheckbox: NSButton!
+    private var secondOpinionSkillUserCopyLabel: NSTextField!
     /// `[alarm] enabled`, and the warnings ignored (`RiskCenter`).
     private var alarmEnabledCheckbox: NSButton!
     private var riskIgnoredHeading: NSTextField!
@@ -481,10 +483,27 @@ class PreferencesWindowController: NSWindowController {
         )
         delegateSkillUserCopyLabel = Self.wrappingLabel("", fontSize: 11, maxLines: 3, preferredWidth: 420)
 
+        secondOpinionSkillCheckbox = NSButton(
+            checkboxWithTitle: "Second-opinion skill: have another agent review a conclusion",
+            target: self,
+            action: #selector(secondOpinionSkillChanged(_:))
+        )
+        secondOpinionSkillCheckbox.font = NSFont.systemFont(ofSize: 13)
+        let secondOpinionSkillHelp = Self.wrappingLabel(
+            "Installed with each agent integration. Only runs when you ask; each review starts a second agent session and uses tokens. Turn off to remove it.",
+            fontSize: 11,
+            maxLines: 4,
+            preferredWidth: 420
+        )
+        secondOpinionSkillUserCopyLabel = Self.wrappingLabel("", fontSize: 11, maxLines: 3, preferredWidth: 420)
+
         form.fieldLabel("Skills", gapAbove: 30)
         form.checkbox(delegateSkillCheckbox, gapAbove: 10)
         form.fullWidth(delegateSkillHelp, gapAbove: 6)
         form.fullWidth(delegateSkillUserCopyLabel, gapAbove: 4)
+        form.checkbox(secondOpinionSkillCheckbox, gapAbove: 14)
+        form.fullWidth(secondOpinionSkillHelp, gapAbove: 6)
+        form.fullWidth(secondOpinionSkillUserCopyLabel, gapAbove: 4)
         updateDelegateSkillUserCopyLabel()
 
         showChangesOnAgentDonePopup = NSPopUpButton()
@@ -1091,6 +1110,7 @@ class PreferencesWindowController: NSWindowController {
         worktreeAutoApproveCheckbox.state = approval.worktreeAutoApprove ? .on : .off
 
         delegateSkillCheckbox.state = (config.skills?.delegate ?? true) ? .on : .off
+        secondOpinionSkillCheckbox.state = (config.skills?.secondOpinion ?? true) ? .on : .off
 
         alarmEnabledCheckbox.state = config.alarmEnabled ? .on : .off
         reloadRiskIgnores()
@@ -1547,8 +1567,9 @@ class PreferencesWindowController: NSWindowController {
 
     private func updateAgentIntegrationStatuses() {
         let delegateOn = config.skills?.delegate ?? true
+        let secondOpinionOn = config.skills?.secondOpinion ?? true
         for agent in AgentIntegrationInstaller.AgentID.allCases {
-            let f = AgentConnection.facts(agent, delegateEnabled: delegateOn)
+            let f = AgentConnection.facts(agent, delegateEnabled: delegateOn, secondOpinionEnabled: secondOpinionOn)
             agentFactsLabels[agent]?.stringValue = AgentConnection.factsLine(f)
 
             let missing = AgentConnection.missingSkillsLine(f)
@@ -1638,19 +1659,32 @@ class PreferencesWindowController: NSWindowController {
             if $0.skills == nil { $0.skills = SkillsConfig() }
             $0.skills?.delegate = enabled
         }
+        setOptionalSkill(InstalledSkillRefresher.delegateSkillName, enabled: enabled)
+    }
+
+    /// `[skills] second-opinion`, by the same rules as delegate.
+    @objc private func secondOpinionSkillChanged(_ sender: NSButton) {
+        let enabled = sender.state == .on
+        mutateConfig {
+            if $0.skills == nil { $0.skills = SkillsConfig() }
+            $0.skills?.secondOpinion = enabled
+        }
+        setOptionalSkill(InstalledSkillRefresher.secondOpinionSkillName, enabled: enabled)
+    }
+
+    private func setOptionalSkill(_ name: String, enabled: Bool) {
         let errors = InstalledSkillRefresher.setDelegateSkill(
             enabled: enabled,
             installRoots: enabled
                 ? InstalledSkillRefresher.integratedRoots(installRoots: InstalledSkillRefresher.defaultInstallRoots())
                 : InstalledSkillRefresher.defaultInstallRoots(),
-            bundledSkillDirectory: InstalledSkillRefresher.bundledSkillDirectory(
-                named: InstalledSkillRefresher.delegateSkillName
-            )
+            bundledSkillDirectory: InstalledSkillRefresher.bundledSkillDirectory(named: name),
+            skillName: name
         )
         updateDelegateSkillUserCopyLabel()
         guard !errors.isEmpty else { return }
         let alert = NSAlert()
-        alert.messageText = enabled ? "Couldn't install the delegate skill" : "Couldn't remove the delegate skill"
+        alert.messageText = enabled ? "Couldn't install the \(name) skill" : "Couldn't remove the \(name) skill"
         alert.informativeText = errors.sorted { $0.key < $1.key }
             .map { "\($0.key): \($0.value.localizedDescription)" }
             .joined(separator: "\n")
@@ -1659,17 +1693,23 @@ class PreferencesWindowController: NSWindowController {
         alert.runModal()
     }
 
+    /// Updates the "your own copy" line under each optional skill.
     private func updateDelegateSkillUserCopyLabel() {
-        let userRoots = Set(InstalledSkillRefresher.userDelegateRoots(
-            installRoots: InstalledSkillRefresher.defaultInstallRoots()
-        ).map(\.path))
-        let names = AgentIntegrationInstaller.AgentID.allCases
-            .filter { userRoots.contains(AgentIntegrationInstaller.skillRoot(for: $0).path) }
-            .map(\.displayName)
-        delegateSkillUserCopyLabel.stringValue = names.isEmpty
-            ? ""
-            : "Your own copy is installed (\(names.joined(separator: ", "))); Cortland leaves it alone."
-        delegateSkillUserCopyLabel.isHidden = names.isEmpty
+        for (name, label) in [(InstalledSkillRefresher.delegateSkillName, delegateSkillUserCopyLabel),
+                              (InstalledSkillRefresher.secondOpinionSkillName, secondOpinionSkillUserCopyLabel)] {
+            guard let label else { continue }
+            let userRoots = Set(InstalledSkillRefresher.userDelegateRoots(
+                installRoots: InstalledSkillRefresher.defaultInstallRoots(),
+                skillName: name
+            ).map(\.path))
+            let names = AgentIntegrationInstaller.AgentID.allCases
+                .filter { userRoots.contains(AgentIntegrationInstaller.skillRoot(for: $0).path) }
+                .map(\.displayName)
+            label.stringValue = names.isEmpty
+                ? ""
+                : "Your own copy is installed (\(names.joined(separator: ", "))); Cortland leaves it alone."
+            label.isHidden = names.isEmpty
+        }
     }
 
     @objc private func installAgentIntegrationClicked(_ sender: NSButton) {
@@ -1678,7 +1718,11 @@ class PreferencesWindowController: NSWindowController {
         let agent = agents[sender.tag]
         // The row says what happened and when (Linux's installAgent).
         agentInstallLog.install(agent, again: AgentIntegrationInstaller.integrationInstalled(agent)) {
-            try AgentIntegrationInstaller.install(agent, bundledDelegateSkill: AgentIntegrationInstaller.delegateSkillToInstall())
+            try AgentIntegrationInstaller.install(
+                agent,
+                bundledDelegateSkill: AgentIntegrationInstaller.delegateSkillToInstall(),
+                bundledSecondOpinionSkill: AgentIntegrationInstaller.secondOpinionSkillToInstall()
+            )
         }
         updateAgentIntegrationStatuses()
     }

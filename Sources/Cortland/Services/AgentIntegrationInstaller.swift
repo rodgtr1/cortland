@@ -357,7 +357,8 @@ nonisolated enum AgentIntegrationInstaller {
         bundledQueueSkill: URL? = InstalledSkillRefresher.bundledSkillDirectory(
             named: InstalledSkillRefresher.queueSkillName
         ),
-        bundledDelegateSkill: URL? = nil
+        bundledDelegateSkill: URL? = nil,
+        bundledSecondOpinionSkill: URL? = nil
     ) throws -> [String] {
         // Why a skill couldn't be written, for the row that pressed Install.
         var skillErrors: [String] = []
@@ -389,19 +390,22 @@ nonisolated enum AgentIntegrationInstaller {
             )
         }
 
-        // The delegate skill comes with it unless [skills] delegate is off.
-        // Best-effort for the same reason.
-        if let bundledDelegateSkill {
+        // The delegate and second-opinion skills come with it unless [skills]
+        // turns them off. Best-effort for the same reason.
+        for (name, bundled) in [(InstalledSkillRefresher.delegateSkillName, bundledDelegateSkill),
+                                (InstalledSkillRefresher.secondOpinionSkillName, bundledSecondOpinionSkill)] {
+            guard let bundled else { continue }
             let errors = InstalledSkillRefresher.setDelegateSkill(
                 enabled: true,
                 installRoots: [skillRoot(for: agent, home: home)],
-                bundledSkillDirectory: bundledDelegateSkill
+                bundledSkillDirectory: bundled,
+                skillName: name
             )
             for error in errors.values {
-                skillErrors.append("\(InstalledSkillRefresher.delegateSkillName): \(error.localizedDescription)")
+                skillErrors.append("\(name): \(error.localizedDescription)")
                 Log.error(
                     "Agent integration: installed \(agent.displayName) hooks but could not install the "
-                        + "\(InstalledSkillRefresher.delegateSkillName) skill: \(error.localizedDescription)",
+                        + "\(name) skill: \(error.localizedDescription)",
                     category: "app"
                 )
             }
@@ -420,6 +424,18 @@ nonisolated enum AgentIntegrationInstaller {
         ) else { return nil }
         let config = Config.load()
         guard !config.loadDidFail, config.skills?.delegate ?? true else { return nil }
+        return bundled
+    }
+
+    /// The bundled second-opinion skill when `[skills] second-opinion` is on
+    /// (the default), else nil, by the same rules as `delegateSkillToInstall`.
+    @MainActor
+    static func secondOpinionSkillToInstall() -> URL? {
+        guard let bundled = InstalledSkillRefresher.bundledSkillDirectory(
+            named: InstalledSkillRefresher.secondOpinionSkillName
+        ) else { return nil }
+        let config = Config.load()
+        guard !config.loadDidFail, config.skills?.secondOpinion ?? true else { return nil }
         return bundled
     }
 

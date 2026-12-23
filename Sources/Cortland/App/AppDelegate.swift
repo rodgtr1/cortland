@@ -50,7 +50,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let launchConfig = Config.load()
         if firstRun { OnboardingState.setDone(false) }
         InstalledSkillRefresher.refreshOnLaunch(
-            delegateEnabled: launchConfig.loadDidFail ? nil : (launchConfig.skills?.delegate ?? true)
+            delegateEnabled: launchConfig.loadDidFail ? nil : (launchConfig.skills?.delegate ?? true),
+            secondOpinionEnabled: launchConfig.loadDidFail ? nil : (launchConfig.skills?.secondOpinion ?? true)
         )
 
         // Binaries and skills are files we own outright; hook *entries* live in

@@ -25,7 +25,7 @@ final class AgentConnectionTests: XCTestCase {
         for helper in ["cortland-agent-status", "cortland-telemetry"] {
             try executable(helpers.appendingPathComponent(helper))
         }
-        for name in ["cortland-panes", "cortland-queue", "delegate"] {
+        for name in ["cortland-panes", "cortland-queue", "delegate", "second-opinion"] {
             let dir = root.appendingPathComponent("skills/\(name)")
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             try Data("# \(name)\n".utf8).write(to: dir.appendingPathComponent("SKILL.md"))
@@ -42,15 +42,16 @@ final class AgentConnectionTests: XCTestCase {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 
-    private func facts(_ agent: Agent, delegate: Bool = true) -> AgentConnection.Facts {
-        AgentConnection.facts(agent, home: home, searchPath: [bin.path], delegateEnabled: delegate)
+    private func facts(_ agent: Agent, delegate: Bool = true, secondOpinion: Bool = true) -> AgentConnection.Facts {
+        AgentConnection.facts(agent, home: home, searchPath: [bin.path], delegateEnabled: delegate,
+                              secondOpinionEnabled: secondOpinion)
     }
 
     private func install(_ agent: Agent) throws {
         try AgentIntegrationInstaller.install(
             agent, home: home, helperDirectory: helpers,
             bundledSkill: skills["cortland-panes"], bundledQueueSkill: skills["cortland-queue"],
-            bundledDelegateSkill: skills["delegate"]
+            bundledDelegateSkill: skills["delegate"], bundledSecondOpinionSkill: skills["second-opinion"]
         )
     }
 
@@ -131,7 +132,18 @@ final class AgentConnectionTests: XCTestCase {
         try fm.removeItem(at: home.appendingPathComponent(".codex/skills/delegate"))
         XCTAssertEqual(facts(.codex, delegate: true).missingSkills, ["delegate"])
         XCTAssertEqual(facts(.codex, delegate: false).missingSkills, [])
-        XCTAssertEqual(AgentConnection.expectedSkills(delegateEnabled: false), ["cortland-panes", "cortland-queue"])
+        XCTAssertEqual(AgentConnection.expectedSkills(delegateEnabled: false, secondOpinionEnabled: false),
+                       ["cortland-panes", "cortland-queue"])
+    }
+
+    func testSecondOpinionCountsOnlyWhenEnabled() throws {
+        try fm.createDirectory(at: home.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+        try install(.codex)
+        try fm.removeItem(at: home.appendingPathComponent(".codex/skills/second-opinion"))
+        XCTAssertEqual(facts(.codex, secondOpinion: true).missingSkills, ["second-opinion"])
+        XCTAssertEqual(facts(.codex, secondOpinion: false).missingSkills, [])
+        XCTAssertEqual(AgentConnection.expectedSkills(delegateEnabled: true),
+                       ["cortland-panes", "cortland-queue", "delegate", "second-opinion"])
     }
 
     func testALinkedSkillCounts() throws {
@@ -147,7 +159,7 @@ final class AgentConnectionTests: XCTestCase {
     func testMissingSkillsAreNotListedBeforeHooks() throws {
         try fm.createDirectory(at: home.appendingPathComponent(".claude"), withIntermediateDirectories: true)
         let f = facts(.claude)
-        XCTAssertEqual(f.missingSkills.count, 3)
+        XCTAssertEqual(f.missingSkills.count, 4)
         XCTAssertNil(AgentConnection.missingSkillsLine(f))
         XCTAssertFalse(AgentConnection.factsLine(f).contains("Skills"))
     }
