@@ -222,6 +222,35 @@ final class QueueRunnerTests: XCTestCase {
         XCTAssertEqual(it.runningSince, since)
     }
 
+    // MARK: - budget_usd
+
+    func testBudgets() {
+        var it = item("qaaaa", .running)
+        XCTAssertNil(Queue.budgetUsd(it))
+        for (text, usd) in [("10", 10), ("7.50", 7.5), ("$7.50", 7.5), (" $ 7.50 ", 7.5)] {
+            it.budgetUsd = text
+            XCTAssertEqual(Queue.budgetUsd(it), usd, text)
+        }
+        for bad in ["", " ", "$", "0", "$0.00", "-1", "$-1", "ten", "10 dollars", "nan", "inf", "0x10"] {
+            it.budgetUsd = bad
+            XCTAssertNil(Queue.budgetUsd(it), bad)
+        }
+    }
+
+    func testBudgetStopsOnlyWhenReached() {
+        var it = item("qaaaa", .running)
+        XCTAssertEqual(Queue.overBudgetReason(it, costUsd: 1000), "", "no budget")
+        it.budgetUsd = "10"
+        XCTAssertEqual(Queue.overBudgetReason(it, costUsd: 9.99), "")
+        XCTAssertEqual(Queue.overBudgetReason(it, costUsd: 10), "over budget: $10.00 of $10.00: the worker was stopped")
+        XCTAssertEqual(Queue.overBudgetReason(it, costUsd: 10.42), "over budget: $10.42 of $10.00: the worker was stopped")
+        // Blocked counts too; no other state does.
+        for state in QueueState.allCases where state != .running {
+            it.state = state
+            XCTAssertEqual(Queue.overBudgetReason(it, costUsd: 10.42).isEmpty, state != .blocked, state.rawValue)
+        }
+    }
+
     func testAnAutomaticResumeRestartsTheClock() {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         var it = item("qaaaa")

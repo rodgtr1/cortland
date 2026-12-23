@@ -515,6 +515,23 @@ extension Queue {
         return "timed out after \(timeout): the worker was stopped"
     }
 
+    /// budget_usd in dollars ("10", "7.50", "$7.50"); nil when it's unset or
+    /// isn't a number above 0.
+    public static func budgetUsd(_ it: QueueItem) -> Double? {
+        var t = trimmed(it.budgetUsd)
+        if t.hasPrefix("$") { t = trimmed(String(t.dropFirst())) }
+        // Double reads "0x10" and "inf" too.
+        guard t.allSatisfy({ "0123456789.".contains($0) }), let v = Double(t), v > 0 else { return nil }
+        return v
+    }
+
+    /// Why a running or blocked item must stop now: its worker's estimated
+    /// cost is at or over budget_usd. Empty when it may go on.
+    public static func overBudgetReason(_ it: QueueItem, costUsd: Double) -> String {
+        guard it.state == .running || it.state == .blocked, let budget = budgetUsd(it), costUsd >= budget else { return "" }
+        return String(format: "over budget: $%.2f of $%.2f: the worker was stopped", costUsd, budget)
+    }
+
     /// A new run of an item that stays running (its gone worker resumed by
     /// itself): the clock back at 0 from `now`, and no longer timed out.
     public static func restartRun(_ it: inout QueueItem, now: Date = Date()) {

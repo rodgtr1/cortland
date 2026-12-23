@@ -1525,6 +1525,7 @@ extension DaemonServer {
             if let model = parsedUsage?.model { ev["model"] = .string(model) }
             if let u = parsedUsage, let cost = u.estimatedCostUSD(rates: telemetryRates) {
                 ev["cost_usd"] = .number(cost)
+                queueWorkerCost(paneId, costUsd: cost)
             }
             broadcastIpcEvent(ev)
             pushStateEvent([
