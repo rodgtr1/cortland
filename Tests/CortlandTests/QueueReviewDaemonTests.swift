@@ -1038,6 +1038,37 @@ while True:
                        "the reviewer changed the worktree (modified: reviewer-was-here.txt)")
     }
 
+    func testAReviewersCostDoesntCountAgainstTheBudget() throws {
+        try startDaemon()
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try command(pane, ["do": "report"])
+        try waitUntil("the reviewer runs") {
+            let it = self.item(repo, id)
+            return Queue.reviewerStarted(it) && self.reviewerPane(repo, it).map { self.run($0) != nil } == true
+        }
+        let rpane = try XCTUnwrap(reviewerPane(repo, item(repo, id)))
+        // Running, so only whose cost it is keeps the item from being stopped.
+        var it = item(repo, id)
+        it.budgetUsd = "10"
+        it.state = .running
+        try Queue.saveItem(Queue.queueDir(repo.path), it).get()
+        // $50 of Opus 4.8's input.
+        let telemetry = #"{"model":"claude-opus-4-8","inputTokens":10000000,"outputTokens":0,"cacheReadTokens":0,"#
+            + #""cacheCreation5mTokens":0,"cacheCreation1hTokens":0,"assistantResponses":1,"userPrompts":1,"contextTokens":1000}"#
+        func report(_ pane: String) throws {
+            XCTAssertEqual(try control(["action": "report_telemetry", "pane_id": pane, "telemetry": telemetry,
+                                        "agent": "claude"])["ok"] as? Bool, true)
+        }
+        try report(rpane)
+        XCTAssertEqual(item(repo, id).state, .running)
+        XCTAssertTrue(try sessionAlive(rpane))
+        // The same cost from its worker stops it.
+        try report(pane)
+        XCTAssertEqual(item(repo, id).reason, "over budget: $50.00 of $10.00: the worker was stopped")
+    }
+
     func testDecideStopsTheReviewerAndTheItemIsYours() throws {
         try startDaemon()
         try attachWindow(headlessChecks: true)

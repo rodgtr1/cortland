@@ -9,7 +9,7 @@ import XCTest
 /// (--repo too), a started item's branch, worktree, task and worker, the
 /// trust gate, max_running, a failed start rolled back, starts waiting for a
 /// window, what a worker's report, question, exit, idle turn and usage limit
-/// do, timeout, auto_resume in the worker's conversation, and the runner
+/// do, timeout, budget_usd, auto_resume in the worker's conversation, and the runner
 /// across a restart and a takeover.
 final class QueueRunnerDaemonTests: XCTestCase {
     private var root: URL!
@@ -580,6 +580,114 @@ while True:
         let again = try ctl(["queue", "resume", id], in: repo)
         XCTAssertEqual(again.code, 1)
         XCTAssertTrue(again.err.contains("still running") || again.err.contains("running"), again.err)
+    }
+
+    // MARK: - budget_usd
+
+    /// What a pane's telemetry hook sends. Opus 4.8 is $5 per million input tokens.
+    private func reportTelemetry(_ pane: String, usd: Double, model: String = "claude-opus-4-8") throws {
+        let usage: [String: Any] = ["model": model, "inputTokens": Int((usd * 200_000).rounded()), "outputTokens": 0,
+                                    "cacheReadTokens": 0, "cacheCreation5mTokens": 0, "cacheCreation1hTokens": 0,
+                                    "assistantResponses": 1, "userPrompts": 1, "contextTokens": 1000]
+        let telemetry = String(decoding: try JSONSerialization.data(withJSONObject: usage), as: UTF8.self)
+        let fd = try DaemonSocket.connect(controlSocketPath)
+        defer { Darwin.close(fd) }
+        var data = try JSONSerialization.data(withJSONObject: ["action": "report_telemetry", "pane_id": pane,
+                                                               "telemetry": telemetry, "agent": "claude"])
+        data.append(UInt8(ascii: "\n"))
+        _ = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        shutdown(fd, SHUT_WR)
+        // cortlandd answers once it has acted on the report.
+        var reply = Data(), buffer = [UInt8](repeating: 0, count: 4096)
+        while !reply.contains(UInt8(ascii: "\n")) {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            guard n > 0 else { break }
+            reply.append(contentsOf: buffer[0..<n])
+        }
+        let answer = try JSONSerialization.jsonObject(with: reply) as? [String: Any]
+        XCTAssertEqual(answer?["ok"] as? Bool, true, String(decoding: reply, as: UTF8.self))
+    }
+
+    private func sessionAlive(_ pane: String) throws -> Bool {
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        defer { client.close() }
+        try client.hello()
+        try client.send(.list)
+        let list = try client.next { if case .sessionList(let l) = $0 { return l } else { return nil } }
+        return list.sessions.contains { $0.meta?["paneId"]?.stringValue == pane && !$0.exited }
+    }
+
+    /// A started item with `budget`, and its worker's pane.
+    private func startBudgeted(_ repo: URL, _ budget: String) throws -> (id: String, pane: String) {
+        let id = try addReady(repo, "Costly")
+        var it = item(repo, id)
+        it.budgetUsd = budget
+        try Queue.saveItem(Queue.queueDir(repo.path), it).get()
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        return (id, try waitForRun(repo, id).pane)
+    }
+
+    func testAWorkerOverItsBudgetIsStoppedAndItsItemGoesToReview() throws {
+        try startDaemon()
+        try attachWindow()
+        let repo = try makeRepo()
+        let (id, pane) = try startBudgeted(repo, "$10")
+
+        try reportTelemetry(pane, usd: 9.99)
+        XCTAssertEqual(item(repo, id).state, .running)
+        XCTAssertTrue(try sessionAlive(pane))
+
+        try reportTelemetry(pane, usd: 10.42)
+        var it = item(repo, id)
+        XCTAssertEqual(it.state, .review)
+        XCTAssertEqual(it.reason, "over budget: $10.42 of $10.00: the worker was stopped")
+        XCTAssertEqual(it.timedOut, "", "it isn't a timeout")
+        XCTAssertFalse(it.branch.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: it.worktree), "its worktree stays")
+        XCTAssertEqual(try git(repo, ["rev-parse", "--verify", "-q", it.branch]).code, 0, "its branch stays")
+        guard case .stateEvent(let event)? = try windows.first?.next({ message -> DaemonMessage? in
+            if case .stateEvent(let e) = message, e["needs"] != nil { return message } else { return nil }
+        }) else { return XCTFail("you're not notified") }
+        XCTAssertEqual(event["needs"]?.objectValue?["id"]?.stringValue, id)
+        XCTAssertEqual(event["needs"]?.objectValue?["reason"]?.stringValue, it.reason)
+
+        // The report it had on its way changes nothing.
+        try reportTelemetry(pane, usd: 11)
+        it = item(repo, id)
+        XCTAssertEqual(it.state, .review)
+        XCTAssertEqual(it.reason, "over budget: $10.42 of $10.00: the worker was stopped")
+        try waitUntil("the worker's process ends") { try !self.sessionAlive(pane) }
+    }
+
+    func testABlockedWorkerOverItsBudgetIsStopped() throws {
+        try startDaemon()
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("ask")
+        let (id, pane) = try startBudgeted(repo, "10")
+        try waitForState(repo, id, .blocked)
+        try reportTelemetry(pane, usd: 10)
+        XCTAssertEqual(item(repo, id).state, .review)
+        XCTAssertEqual(item(repo, id).reason, "over budget: $10.00 of $10.00: the worker was stopped")
+        try waitUntil("the worker's process ends") { try !self.sessionAlive(pane) }
+    }
+
+    func testNoBudgetNoPriceOrAnotherPaneStopsNothing() throws {
+        try startDaemon()
+        try attachWindow()
+        let repo = try makeRepo()
+        let (id, pane) = try startBudgeted(repo, "10")
+        try reportTelemetry(pane, usd: 500, model: "some-other-model")
+        XCTAssertEqual(item(repo, id).state, .running, "a model with no known price")
+        try reportTelemetry(UUID().uuidString.lowercased(), usd: 500)
+        XCTAssertEqual(item(repo, id).state, .running, "a pane that isn't a queue worker")
+
+        var it = item(repo, id)
+        it.budgetUsd = ""
+        try Queue.saveItem(Queue.queueDir(repo.path), it).get()
+        try reportTelemetry(pane, usd: 500)
+        XCTAssertEqual(item(repo, id).state, .running, "an item with no budget")
+        XCTAssertTrue(try sessionAlive(pane))
     }
 
     func testWaitingForATurnToRunChecksIsNotRunningTimeButRunningThemIs() throws {

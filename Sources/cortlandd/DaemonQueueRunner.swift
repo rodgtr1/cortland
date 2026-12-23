@@ -945,8 +945,9 @@ extension DaemonServer {
         queueNeedsYou(root, item, pane: pane)
     }
 
-    /// Past its timeout: the worker is stopped (what it printed stays) and
-    /// the item goes to review, paused for Resume.
+    /// Past its timeout or budget: the worker is stopped (what it printed
+    /// stays) and the item goes to review, paused for Resume.
+    /// `timedOutAfter` is empty when it isn't a timeout.
     func queueStopWorker(_ root: String, _ item: inout QueueItem, reason: String, timedOutAfter: String) {
         if item.state == .blocked { Queue.apply(&item, .answer) }
         guard Queue.apply(&item, .timeout, reason: reason) else { return }
@@ -961,6 +962,18 @@ extension DaemonServer {
         if !pane.isEmpty { queueStopProcess(pane) }
         queueNeedsYou(root, item, pane: pane)
         queueTick(root)
+    }
+
+    /// A pane's estimated cost, as its telemetry is reported: a queue item's
+    /// worker at or over budget_usd is stopped. A reviewer's isn't counted.
+    func queueWorkerCost(_ pane: String, costUsd: Double) {
+        let root = queueRootOf(parentOf[pane])
+        guard !root.isEmpty, let ref = taskOfWorker(paneId: pane), let t = tasks[ref.id], !t.done else { return }
+        let w = t.workers[ref.index]
+        guard case .success(var item) = Queue.loadItem(Queue.queueDir(root), w.role), item.task == t.id,
+              item.workerId == w.id else { return }
+        let why = Queue.overBudgetReason(item, costUsd: costUsd)
+        if !why.isEmpty { queueStopWorker(root, &item, reason: why, timedOutAfter: "") }
     }
 
     // MARK: - A worker gone without a word
