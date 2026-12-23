@@ -301,6 +301,37 @@ sys.exit(1)
         return (try JSONSerialization.jsonObject(with: line) as? [String: Any]) ?? [:]
     }
 
+    /// `cortland-ctl events --type queue`, its lines as they come.
+    private final class EventTap: @unchecked Sendable {
+        let process = Process()
+        private let lock = NSLock()
+        private var buffer = ""
+        var lines: [[String: Any]] {
+            lock.lock()
+            defer { lock.unlock() }
+            return buffer.split(separator: "\n").compactMap {
+                try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+            }
+        }
+
+        init(ctl: URL, socket: String, home: String) throws {
+            process.executableURL = ctl
+            process.arguments = ["events", "--type", "queue"]
+            process.environment = ["CORTLAND_SOCKET_PATH": socket, "HOME": home, "PATH": "/usr/bin:/bin"]
+            let out = Pipe()
+            process.standardOutput = out
+            process.standardError = FileHandle.nullDevice
+            out.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let data = handle.availableData
+                guard let self, !data.isEmpty else { return }
+                self.lock.lock()
+                self.buffer += String(decoding: data, as: UTF8.self)
+                self.lock.unlock()
+            }
+            try process.run()
+        }
+    }
+
     private func list(_ repo: URL, refresh: Bool = false) throws -> [String: Any] {
         var req: [String: Any] = ["action": "queue_list", "cwd": repo.path]
         if refresh { req["refresh"] = true }
@@ -786,6 +817,33 @@ sys.exit(1)
         }
         try waitUntil("what builds on it goes onto main") { try self.prBase(repo, b.id).onto == "main" }
         XCTAssertEqual(try git(repo, ["rev-parse", "main"]), main, "your own main stays where it was")
+    }
+
+    func testACardGitFindsMergedSendsOneQueueEvent() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let tap = try EventTap(ctl: Self.binaryDirectory.appendingPathComponent("cortland-ctl"),
+                               socket: controlSocketPath, home: root.path)
+        processes.append(tap.process)
+        try waitUntil("the tap subscribes") { tap.lines.contains { $0["type"] as? String == "hello" } }
+        func queueEvents() -> Int { tap.lines.filter { $0["type"] as? String == "queue" }.count }
+
+        let before = try XCTUnwrap(try card(repo, a.id)?["integration"] as? [String: Any])
+        XCTAssertNotEqual(before["status"] as? String, "merged")
+        usleep(500_000)
+        let seen = queueEvents()
+
+        // Merged where git sees it, with no PR to say so.
+        try git(repo, ["push", "-q", "origin", "\(a.commit):refs/heads/main"])
+        try fetch(repo)
+        XCTAssertEqual((try card(repo, a.id)?["integration"] as? [String: Any])?["status"] as? String, "merged")
+        try waitUntil("the merge's event") { queueEvents() == seen + 1 }
+
+        // Read again: it was told already.
+        _ = try list(repo)
+        usleep(500_000)
+        XCTAssertEqual(queueEvents(), seen + 1)
     }
 
     // MARK: - Following the PR

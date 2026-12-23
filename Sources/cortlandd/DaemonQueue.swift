@@ -818,11 +818,23 @@ extension DaemonServer {
     }
 
     /// After the views were read: an open PR nobody watches yet is watched,
-    /// a merge check of commits that moved is stopped, and what's due is
-    /// looked up in the background.
+    /// a merge check of commits that moved is stopped, what's due is
+    /// looked up in the background, and a card git now finds merged is
+    /// announced.
     func queueAfterViews(_ root: String, views: [[String: JSONValue]], refresh: Bool, merging: [String: String],
                          next: IntegrationLookups) {
         let run = queueRunner(root)
+        // git can find a card merged before GitHub says so (main pulled here),
+        // and a merged card's PR isn't watched: no other event comes, so
+        // every open panel is told.
+        var newlyMerged = false
+        for v in views {
+            guard let unit = v["unit"]?.stringValue, !unit.isEmpty else { continue }
+            let status = v["status"]?.stringValue ?? ""
+            if status == "merged", let was = run.viewStatus[unit], was != "merged" { newlyMerged = true }
+            run.viewStatus[unit] = status
+        }
+        if newlyMerged { queueChanged(root) }
         if refresh || (!run.prWorking && run.prNextMs == 0 && views.contains { v in
             let pr = v["pr"]?.objectValue ?? [:]
             let state = pr["state"]?.stringValue ?? ""
