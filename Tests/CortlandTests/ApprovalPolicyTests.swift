@@ -162,8 +162,29 @@ final class ApprovalPolicyTests: XCTestCase {
         // A repository of the whole home folder doesn't make it a project.
         try FileManager.default.createDirectory(atPath: home + "/.git", withIntermediateDirectories: true)
         XCTAssertNil(root(home))
-        XCTAssertNil(root(home + "/plain/sub"))
+        XCTAssertNil(root(base))
+        XCTAssertEqual(root(home + "/plain/sub"), home + "/plain/sub")
+        XCTAssertEqual(root(home + "/plain"), home + "/plain")
         XCTAssertEqual(root(home + "/repo/src"), home + "/repo")
+        XCTAssertEqual(root(home + "/repo/trees/feat/src"), home + "/repo/trees/feat")
+        // The same through a link to the home folder.
+        let link = base + "/home-link"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: home)
+        for (folder, linkedHome) in [(home, link), (link, home), (link, link)] {
+            func linkedRoot(_ path: String) -> String? {
+                ApprovalPolicy.projectRoot(from: folder + path, home: linkedHome)
+            }
+            XCTAssertNil(linkedRoot(""))
+            XCTAssertEqual(linkedRoot("/plain/sub"), home + "/plain/sub")
+            XCTAssertEqual(linkedRoot("/repo/src"), home + "/repo")
+        }
+    }
+
+    func testAutoAllowsAPanesFolderWhenTheHomeFolderIsACheckout() throws {
+        let home = try makeFolders([".git", "plain/sub", "other"])
+        let project = try XCTUnwrap(ApprovalPolicy.projectRoot(from: home + "/plain/sub", home: home))
+        XCTAssertEqual(decide(home + "/plain/sub/a.txt", mode: .auto, projectRoots: [project]), .allow)
+        XCTAssertEqual(decide(home + "/other/a.txt", mode: .auto, projectRoots: [project]), .ask)
     }
 
     func testAutoAllowOverridesAskMode() {
