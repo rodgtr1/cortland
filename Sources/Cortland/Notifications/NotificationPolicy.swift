@@ -103,8 +103,8 @@ extension NotificationsConfig {
     }
 }
 
-/// A queue item that needs the person: the `needs` of cortlandd's `queue`
-/// event, as its notification says it.
+/// A queue item that needs the person, or work ready for its PR: the `needs`
+/// of cortlandd's `queue` event, as its notification says it.
 struct QueueNeed {
     let title: String
     let body: String
@@ -114,6 +114,20 @@ struct QueueNeed {
     init?(_ needs: [String: JSONValue]) {
         guard let id = needs["id"]?.stringValue, !id.isEmpty else { return nil }
         let kind = needs["kind"]?.stringValue, state = needs["state"]?.stringValue
+        let name = needs["title"]?.stringValue ?? "", reason = needs["reason"]?.stringValue ?? ""
+        // Work ready for its PR: named by its title, so the body is the reason alone.
+        if kind == "stack_ready" || kind == "loose_ready" {
+            if kind == "stack_ready" {
+                title = "Queue: stack \(name) is ready for a PR"
+            } else if (needs["pr_url"]?.stringValue ?? "").isEmpty {
+                title = "Queue: \(name) is ready for a PR"
+            } else {
+                title = "Queue: \(name) has a fix to push to its PR"
+            }
+            body = reason
+            identifier = "queue:\(id)"
+            return
+        }
         if kind == "question" {
             title = "Queue: \(id) asks you"
         } else if kind == "review" {
@@ -127,7 +141,7 @@ struct QueueNeed {
         } else {
             title = "Queue: \(id) needs you"
         }
-        body = (needs["title"]?.stringValue ?? "") + "\n" + (needs["reason"]?.stringValue ?? "")
+        body = name + "\n" + reason
         identifier = needs["pane"]?.stringValue.flatMap(UUID.init(uuidString:))?.uuidString ?? "queue:\(id)"
     }
 }

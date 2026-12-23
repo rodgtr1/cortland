@@ -1052,8 +1052,14 @@ sys.exit(1)
         XCTAssertTrue(error(try updatePr(repo, id, accepted)).contains("since the card was shown"))
         XCTAssertEqual(item(repo, id).acceptedCommit, accepted)
 
+        _ = heard(within: 0.5)
         let pushed = try updatePr(repo, id, tip)
         XCTAssertEqual(pushed["ok"] as? Bool, true, "\(pushed)")
+        // Accepted as it was pushed: the PR has it, so nothing says it's ready to push.
+        var after = ""
+        for _ in 0..<10 { after += heard(within: 0.2) }
+        XCTAssertTrue(after.contains("queue"), "it heard the change")
+        XCTAssertFalse(after.contains("loose_ready"), after)
         XCTAssertEqual(try originHead(branch), tip)
         let it = item(repo, id)
         XCTAssertEqual([it.acceptedCommit, it.acceptedBy, it.reviewedCommit, it.publishedCommit], [tip, "you", accepted, tip])

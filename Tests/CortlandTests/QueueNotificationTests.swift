@@ -84,6 +84,30 @@ final class QueueNotificationTests: XCTestCase {
         XCTAssertEqual(coordinator.delivered, [pane.uuidString: .needsInput, "queue:q1abc": .needsInput])
     }
 
+    func testReadyForAPRIsNamedByItsTitleAndKeyedByItsId() throws {
+        func ready(_ kind: String, id: String, prUrl: String? = nil) -> [String: JSONValue] {
+            var o: [String: JSONValue] = ["kind": .string(kind), "id": .string(id), "title": .string("Search"),
+                                          "state": .string("done"), "reason": .string("Accepted.")]
+            if let prUrl { o["pr_url"] = .string(prUrl) }
+            return o
+        }
+        let cases: [(needs: [String: JSONValue], title: String, identifier: String)] = [
+            (ready("stack_ready", id: "s1abc"), "Queue: stack Search is ready for a PR", "queue:s1abc"),
+            (ready("loose_ready", id: "q1abc", prUrl: ""), "Queue: Search is ready for a PR", "queue:q1abc"),
+            (ready("loose_ready", id: "q1abc", prUrl: "https://github.com/o/r/pull/56"),
+             "Queue: Search has a fix to push to its PR", "queue:q1abc"),
+        ]
+        for c in cases {
+            let need = try XCTUnwrap(QueueNeed(c.needs))
+            XCTAssertEqual(need.title, c.title)
+            XCTAssertEqual(need.body, "Accepted.")
+            XCTAssertEqual(need.identifier, c.identifier)
+        }
+        let coordinator = notifications()
+        send(cases[0].needs)
+        XCTAssertEqual(coordinator.delivered, ["queue:s1abc": .needsInput])
+    }
+
     func testAQueueThatOnlyChangedSaysNothing() {
         let coordinator = notifications()
         send(nil)
