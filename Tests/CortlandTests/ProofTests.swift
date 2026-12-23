@@ -64,6 +64,22 @@ final class ProofTests: XCTestCase {
         XCTAssertTrue(parseError(#"{"summary": "s", "parts": [\#(tooMany)]}"#).contains("\(Proof.maxParts)"))
     }
 
+    func testAValueStepIsOnlyForAFormField() {
+        func valueOn(_ selector: String) -> String {
+            #"{"summary": "s", "parts": [{"asked": "a", "kind": "screenshot", "steps": [{"expect": "\#(selector)", "value": "v"}]}]}"#
+        }
+        for (selector, why) in [("li#first", #"li#first is a <li>; use "text""#), ("#list > LI.done", "a <li>"),
+                                ("p, div", "a <p>"), ("form button", "a <button>"), ("li:has(input)", "a <li>")] {
+            let error = parseError(valueOn(selector))
+            XCTAssertTrue(error.contains(why), "\(selector): \(error)")
+        }
+        // A field, or what only the page can tell, is kept.
+        for selector in ["#name", "input[name='a b']", "form select", "textarea.notes", "div input, select", ".x", "*",
+                         "text=Name", "div [data-x='p, li']", "ul :is(input)"] {
+            XCTAssertNoThrow(try parse(valueOn(selector)), selector)
+        }
+    }
+
     func testRoundTripsThroughStoredJSON() throws {
         var p = try parse(#"""
         {"summary": "s", "parts": [{"asked": "a", "kind": "command", "run": "sh greet.sh", "expect": {"contains": "hi"}}]}

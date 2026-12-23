@@ -501,6 +501,42 @@ extension Proof {
         return t.isEmpty
     }
 
+    /// The element a CSS selector names by tag, when every alternative names one
+    /// that isn't a form field ("li", "div > p", "h1.title"): such a selector has
+    /// no value to check. Nil when any alternative could be a field (an input,
+    /// textarea or select, or no tag, as in "#name" or ".x", which only the page
+    /// can tell). "text=" finds by shown text, so the page tells that too.
+    static func nonFieldTag(_ selector: String) -> String? {
+        if selector.hasPrefix("text=") { return nil }
+        // Brackets and parentheses hold attribute values and pseudo-class
+        // arguments, which may hold anything, commas and spaces included.
+        var flat = ""
+        var depth = 0
+        for c in selector {
+            if c == "[" || c == "(" {
+                if depth == 0 { flat.append(c) }
+                depth += 1
+            } else if c == "]" || c == ")" {
+                if depth > 0 {
+                    depth -= 1
+                    if depth == 0 { flat.append(c) }
+                }
+            } else if depth == 0 {
+                flat.append(c)
+            }
+        }
+        var named: String?
+        for alt in flat.split(separator: ",", omittingEmptySubsequences: false) {
+            let compound = String(alt).trimmedText
+                .split(omittingEmptySubsequences: false, whereSeparator: { $0.isWhitespace || ">+~".contains($0) }).last ?? ""
+            guard let r = compound.range(of: "^([A-Za-z0-9_-]*\\|)?[A-Za-z][A-Za-z0-9_-]*", options: .regularExpression),
+                  let tag = compound[r].split(separator: "|").last?.lowercased(),
+                  !["input", "textarea", "select"].contains(tag) else { return nil }
+            if named == nil { named = tag }
+        }
+        return named
+    }
+
     /// Whether `path` names a page of the site: no scheme, no host.
     static func isSitePath(_ path: String) -> Bool {
         if path.hasPrefix("//") || path.contains("\\") { return false }
@@ -593,6 +629,11 @@ extension Proof {
                 // "value" may be empty: an empty field.
                 if let t = step.text, t.simplifiedText.isEmpty {
                     throw ParseError(w + "\"text\" is blank; leave it out to expect only that it's visible")
+                }
+                // Only a field has a value: "value" on anything else would never hold.
+                if step.field != nil, let tag = nonFieldTag(step.value) {
+                    throw ParseError(w + "\"value\" is for a form field (input, textarea or select), "
+                        + "and \(step.value) is a <\(tag)>; use \"text\" for what it shows")
                 }
             }
             if step.action == "type", let into = o["into"], into != .null {

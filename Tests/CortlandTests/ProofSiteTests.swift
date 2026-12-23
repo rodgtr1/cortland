@@ -3,6 +3,7 @@ import CortlandDaemonProtocol
 import CortlandProof
 import Darwin
 import Foundation
+import JavaScriptCore
 import XCTest
 
 /// What Cortland runs for a proof (CortlandProof's ProofSite): a command
@@ -160,7 +161,7 @@ final class ProofSiteTests: XCTestCase {
     // MARK: - Screenshots
 
     /// A stand-in browser: answers the DevTools calls ProofSite makes, on fds
-    /// 3 (in) and 4 (out). FAKE_MODE: ok, die-navigate, fail-expect.
+    /// 3 (in) and 4 (out). FAKE_MODE: ok, die-navigate, fail-expect, not-field.
     private static let fakeBrowser = #"""
 #!/usr/bin/python3
 import base64, json, os, sys
@@ -190,6 +191,7 @@ def answer(m):
         elif e.startswith("(function(sel, mode)"): v = {"found": True, "x": 10, "y": 10}
         elif e.startswith("(function(w)"):
             v = {"ok": False, "seen": "nope"} if mode == "fail-expect" else {"ok": True}
+            if mode == "not-field": v = {"error": "not a form field (an input, textarea or select)"}
         elif "__cortlandReload &&" in e: v = True
         else: v = None
         return {"result": {"type": "object", "value": v}}
@@ -250,6 +252,56 @@ while True:
         XCTAssertEqual(ran.failedStep, 5)
         XCTAssertTrue(ran.note.contains("expected h1 to show \"Hi\"; it shows \"nope\""), ran.note)
         XCTAssertEqual(ran.shots.filter(\.failure).count, 1)
+    }
+
+    func testAValueCheckOnANonFieldFailsAtOnce() throws {
+        var o = try shootOptions(mode: "not-field", port: freePort())
+        o.stepTimeoutMs = 20_000
+        let step = Proof.Step(action: "expect", value: "#first", field: "x")
+        let ran = try XCTUnwrap(ProofSite.shoot(o, [[Proof.Step(action: "open", value: "/"), step]]).first)
+        XCTAssertEqual(ran.state, "failed")
+        XCTAssertEqual(ran.failedStep, 1)
+        XCTAssertTrue(ran.note.contains("#first is not a form field"), ran.note)
+        XCTAssertLessThan(ran.durationMs, 10_000, "it doesn't poll for the step's whole time")
+    }
+
+    /// The check script itself, run in JavaScriptCore on stand-in elements (no
+    /// test here has a real page): #secret is a password field, #name a text
+    /// field, #first an <li>.
+    private func runCheck(_ step: Proof.Step) throws -> [String: Any] {
+        let js = try XCTUnwrap(JSContext())
+        js.evaluateScript(#"""
+        const Node = {TEXT_NODE: 3, ELEMENT_NODE: 1};
+        const box = {checkVisibility: () => true, getBoundingClientRect: () => ({width: 9, height: 9}), childNodes: []};
+        const page = {
+          '#secret': [{...box, tagName: 'INPUT', type: 'password', value: 'hunter2'}],
+          '#name': [{...box, tagName: 'INPUT', type: 'text', value: 'Ada'}],
+          '#first': [{...box, tagName: 'LI', value: 0, childNodes: [{nodeType: 3, data: 'One'}]}],
+        };
+        page['.mixed'] = [...page['#first'], ...page['#name']];
+        const document = {querySelectorAll: s => page[s] || []};
+        """#)
+        let got = js.evaluateScript(ProofSite.checkScript(step))
+        XCTAssertNil(js.exception, js.exception?.toString() ?? "")
+        return try XCTUnwrap(got?.toDictionary() as? [String: Any])
+    }
+
+    func testATextCheckNeverReadsAPasswordField() throws {
+        let text = try runCheck(Proof.Step(action: "expect", value: "#secret", text: "hunter2"))
+        XCTAssertEqual(text["ok"] as? Bool, false)
+        XCTAssertEqual(text["seen"] as? String, "")
+        let value = try runCheck(Proof.Step(action: "expect", value: "#secret", field: "hunter2"))
+        XCTAssertEqual(value["ok"] as? Bool, true)
+        let name = try runCheck(Proof.Step(action: "expect", value: "#name", text: "Ada"))
+        XCTAssertEqual(name["ok"] as? Bool, true)
+    }
+
+    func testAValueCheckOnANonFieldIsAnError() throws {
+        let first = try runCheck(Proof.Step(action: "expect", value: "#first", field: "One"))
+        XCTAssertEqual(first["error"] as? String,
+                       #"not a form field (an input, textarea or select), so it has no value; "text" checks what it shows"#)
+        let mixed = try runCheck(Proof.Step(action: "expect", value: ".mixed", field: "Ada"))
+        XCTAssertEqual(mixed["ok"] as? Bool, true, "one match that is a field is enough")
     }
 
     func testABrowserThatDiesEndsTheRun() throws {
