@@ -28,7 +28,7 @@ final class ShellAndDiffConfigTests: XCTestCase {
     /// A stand-in shell that writes its arguments, one per line, to `out`.
     private func makeShell(_ name: String = "myshell") throws -> (path: String, out: String) {
         let path = root.appendingPathComponent(name).path
-        let out = root.appendingPathComponent("out").path
+        let out = root.appendingPathComponent(name + ".out").path
         try """
         #!/bin/sh
         printf '%s\\n' "$@" > '\(out).part'
@@ -143,6 +143,31 @@ final class ShellAndDiffConfigTests: XCTestCase {
         config.shell.args = ["--one"]
         open(config, command: ["echo", "hi"])
         XCTAssertEqual(contents(of: stand.out), ["-i", "-c", PaneLaunch.workerLaunchScript, "-myshell", "echo", "hi"])
+    }
+
+    func testASplitInAnOpenTabUsesTheReloadedShell() throws {
+        let before = try makeShell("before"), after = try makeShell("after")
+        let host = Host()
+        host.tabConfig.shell.program = before.path
+        host.tabConfig.shell.args = ["--before"]
+        host.tabContentView.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let window = NSWindow(contentRect: host.tabContentView.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host.tabContentView
+        self.window = window
+        let tabs = TabController(host: host)
+        defer { tabs.tabs.flatMap(\.panes).forEach { $0.shutdown() } }
+        tabs.createNewTab(workingDirectory: root.path)
+        window.layoutIfNeeded()
+        XCTAssertEqual(contents(of: before.out), ["--before"])
+        try FileManager.default.removeItem(atPath: before.out)
+
+        host.tabConfig.shell.program = after.path
+        host.tabConfig.shell.args = ["--after"]
+        XCTAssertNotNil(tabs.currentSplitController?.splitPane(direction: .horizontal))
+        XCTAssertEqual(contents(of: after.out), ["--after"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: before.out), "the open pane's shell runs on")
+        XCTAssertEqual(tabs.activeTab?.panes.count, 2)
     }
 
     // MARK: - default_cwd

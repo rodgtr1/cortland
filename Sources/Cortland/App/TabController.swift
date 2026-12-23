@@ -197,7 +197,7 @@ final class TabController: NSObject {
         if !activate && !tabs.isEmpty {
             tab.isActive = false
             tabs.insert(tab, at: insertIndex)
-            let paneSplitController = PaneSplitController(config: config)
+            let paneSplitController = PaneSplitController(config: { [weak self] in self?.config ?? Config() })
             paneSplitController.takesNoSplits = tab.isAgentView
             paneSplitController.delegate = self
             tabSplitControllers[tab.id] = paneSplitController
@@ -220,7 +220,7 @@ final class TabController: NSObject {
         tabs.insert(tab, at: insertIndex)
         activeTabIndex = insertIndex
 
-        let paneSplitController = PaneSplitController(config: config)
+        let paneSplitController = PaneSplitController(config: { [weak self] in self?.config ?? Config() })
         paneSplitController.takesNoSplits = tab.isAgentView
         paneSplitController.delegate = self
         currentSplitController = paneSplitController
