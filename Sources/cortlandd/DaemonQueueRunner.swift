@@ -898,7 +898,8 @@ extension DaemonServer {
         // message to try again, so it's yours now rather than after the idle clock.
         let apiError = Queue.apiErrorLine(screen)
         if !apiError.isEmpty {
-            if Queue.apply(&item, .ask, reason: "\(Queue.apiErrorReason) in pane \(shortIdOf(paneId: pane)): \(apiError)") {
+            queueSkipCheckWait(&item)
+            if Queue.apply(&item, .ask, reason: "\(Queue.apiErrorReason) \(shortIdOf(paneId: pane)): \(apiError)") {
                 _ = Queue.saveItem(Queue.queueDir(root), item)
                 logToTask(item.task, from: "Cortland", to: "you", kind: "note",
                           text: "\(item.workerId)'s turn ended on an API error (\"\(apiError)\"). Answer it to try again, "
