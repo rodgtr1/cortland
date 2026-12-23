@@ -993,27 +993,36 @@ extension DaemonServer {
     // MARK: - Approvals
 
     private func approvalDecision(for path: String, paneId: String) -> ApprovalPolicy.Decision {
-        let globalAuto = ApprovalMode(configValue: approvalConfig.mode).autoApprovesEdits || sessionAutoApprove
-        let sessionGrants = sessionApprovals[paneId] ?? SessionApprovals()
-        let workingRoot: String?
-        if approvalConfig.worktreeAutoApprove, let session = findSession(paneId: paneId) {
-            let group = session.master >= 0 ? tcgetpgrp(session.master) : -1
-            let cwd = ProcessQueries.workingDirectory(group > 0 ? group : session.pid)
-                ?? session.meta["cwd"]?.stringValue
-                ?? session.spawnCwd
-            workingRoot = linkedWorktreeRoot(from: cwd)
-        } else {
-            workingRoot = nil
-        }
+        let session = findSession(paneId: paneId)
+        let cwd = session?.currentCwd
+        // A pane that's gone, or whose program has exited, has no project.
+        let roots = session?.exit == nil ? cwd.map { projectRoots(paneId: paneId, cwd: $0) } ?? [] : []
         return ApprovalPolicy.decide(
             path: path,
-            globalAuto: globalAuto,
+            mode: PaneLaunch.effectiveApprovalMode(configMode: approvalConfig.mode, sessionAutoApprove: sessionAutoApprove),
             autoAllow: approvalConfig.autoAllow,
             alwaysAsk: approvalConfig.alwaysAsk,
-            session: sessionGrants,
-            workingRoot: workingRoot,
-            worktreeAutoApprove: approvalConfig.worktreeAutoApprove
+            session: sessionApprovals[paneId] ?? SessionApprovals(),
+            workingRoot: approvalConfig.worktreeAutoApprove ? cwd.flatMap(linkedWorktreeRoot(from:)) : nil,
+            worktreeAutoApprove: approvalConfig.worktreeAutoApprove,
+            projectRoots: roots
         )
+    }
+
+    /// Where the Auto modes let the pane's agent edit: its project and, for a
+    /// queue item's worker or reviewer, the item's evidence folder, which its
+    /// brief tells it to save to. Not one replaced by a link, which could lead
+    /// anywhere.
+    private func projectRoots(paneId: String, cwd: String) -> [String] {
+        var roots = [ApprovalPolicy.projectRoot(from: cwd, home: daemonHomeDirectory())].compactMap { $0 }
+        if let ref = taskOfWorker(paneId: paneId), let task = tasks[ref.id], !task.queueRoot.isEmpty {
+            let item = queueTaskItem(task)
+            let evidence = Queue.evidenceDir(Queue.queueDir(task.queueRoot), item)
+            if Queue.isItemId(item), (try? FileManager.default.destinationOfSymbolicLink(atPath: evidence)) == nil {
+                roots.append(evidence)
+            }
+        }
+        return roots
     }
 
     private func requestApproval(client: ControlClient, paneId: String, path: String, oldText: String, newText: String) {

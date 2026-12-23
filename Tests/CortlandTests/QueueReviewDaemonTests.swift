@@ -167,8 +167,8 @@ while True:
         try? mode.write(to: root.appendingPathComponent("rmode"), atomically: true, encoding: .utf8)
     }
 
-    private func startDaemon(verify: String = "[\"true\"]", queue: String = "") throws {
-        try ("[approval]\nmode = \"ask\"\n[verify]\ncommands = \(verify)\n[queue]\n"
+    private func startDaemon(verify: String = "[\"true\"]", queue: String = "", approval: String = "ask") throws {
+        try ("[approval]\nmode = \"\(approval)\"\n[verify]\ncommands = \(verify)\n[queue]\n"
             + "worker = \"\(worker!) --session-id 1234abcd-5678\"\nreviewer = \"\(reviewer!)\"\n" + queue)
             .write(toFile: configPath, atomically: true, encoding: .utf8)
         let p = Process()
@@ -742,6 +742,62 @@ while True:
         XCTAssertEqual(accepted["state"] as? String, "done")
         XCTAssertEqual(accepted["accepted_commit"] as? String, try git(repo, ["rev-parse", it.branch]).out)
         XCTAssertEqual(item(repo, id).acceptedBy, "you")
+    }
+
+    func testAutoLetsTheWorkerAndReviewerSaveEvidenceButNotElsewhere() throws {
+        setReviewerMode("wait")
+        try startDaemon(approval: "auto")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        let qdir = Queue.queueDir(repo.path)
+        let evidence = Queue.evidenceDir(qdir, id)
+
+        /// Whether the edit is allowed at once: a waiting one has no reply, and
+        /// is withdrawn as its request hangs up.
+        func allowed(_ path: String, _ pane: String) throws -> Bool {
+            let fd = try DaemonSocket.connect(controlSocketPath)
+            defer { Darwin.close(fd) }
+            var data = try JSONSerialization.data(withJSONObject: [
+                "action": "show_diff", "pane_id": pane, "path": path, "old": "", "new": "x\n"])
+            data.append(UInt8(ascii: "\n"))
+            _ = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+            var answer: Bool?
+            try waitUntil("\(path) is allowed or waits") {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                if poll(&pfd, 1, 50) > 0 {
+                    answer = true
+                    return true
+                }
+                let list = try self.control(["action": "approval_list"])
+                let cards = (list["result"] as? [String: Any])?["approvals"] as? [[String: Any]] ?? []
+                if cards.contains(where: { $0["path"] as? String == ApprovalPolicy.canonical(path) }) { answer = false }
+                return answer != nil
+            }
+            return try XCTUnwrap(answer)
+        }
+        func check(_ who: String, _ pane: String) throws {
+            XCTAssertTrue(try allowed(item(repo, id).worktree + "/new.txt", pane), who)
+            XCTAssertTrue(try allowed(evidence + "/logs/test.txt", pane), who)
+            XCTAssertFalse(try allowed(Queue.evidenceDir(qdir, "qzzzz") + "/test.txt", pane), "\(who): another item's evidence")
+            XCTAssertFalse(try allowed(evidence + "/../\(id).md", pane), "\(who): beside its evidence")
+            XCTAssertFalse(try allowed(repo.path + "/README.txt", pane), "\(who): the main checkout")
+        }
+        try check("worker", pane)
+
+        try commitAndReport(repo, id, pane)
+        var rpane = ""
+        try waitUntil("the reviewer runs") {
+            guard let p = self.reviewerPane(repo, self.item(repo, id)), self.run(p) != nil else { return false }
+            rpane = p
+            return true
+        }
+        try check("reviewer", rpane)
+
+        // An evidence folder swapped for a link leads nowhere else.
+        try FileManager.default.removeItem(atPath: evidence)
+        try FileManager.default.createSymbolicLink(atPath: evidence, withDestinationPath: repo.path)
+        XCTAssertFalse(try allowed(evidence + "/linked.txt", rpane))
     }
 
     // MARK: - Follow-ups (phase 5)

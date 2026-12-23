@@ -130,18 +130,20 @@ public struct SessionApprovals: Sendable {
 ///   2. session "approve & remember" allowances
 ///   3. worktree-scoped auto-approve
 ///   4. `auto_allow` globs (ignore over-broad or invalid patterns)
-///   5. global auto toggle
+///   5. the mode: full access allows any path, the Auto modes one inside the
+///      pane's project, ask none
 public enum ApprovalPolicy {
     public enum Decision: Sendable { case ask, allow }
 
     public static func decide(
         path: String,
-        globalAuto: Bool,
+        mode: ApprovalMode,
         autoAllow: [String],
         alwaysAsk: [String],
         session: SessionApprovals,
         workingRoot: String? = nil,
-        worktreeAutoApprove: Bool = false
+        worktreeAutoApprove: Bool = false,
+        projectRoots: [String] = []
     ) -> Decision {
         let canonicalPath = canonical(path)
         for pattern in alwaysAsk {
@@ -161,7 +163,35 @@ public enum ApprovalPolicy {
             if isOverBroad(pattern) { continue }
             if globMatch(pattern, canonicalPath: canonicalPath) == .match { return .allow }
         }
-        return globalAuto ? .allow : .ask
+        switch mode {
+        case .ask:
+            return .ask
+        case .bypass:
+            return .allow
+        case .auto, .review:
+            return projectRoots.contains { isPath(canonicalPath, withinRoot: canonical($0)) } ? .allow : .ask
+        }
+    }
+
+    /// The project of a pane in `directory`: the root of the git checkout
+    /// holding it (a linked worktree's own root), else the folder itself. Nil
+    /// when that is the home folder or a folder above it. Looks for `.git` and
+    /// never runs git, since it's called for each edit.
+    public static func projectRoot(from directory: String, home: String) -> String? {
+        guard directory.hasPrefix("/") else { return nil }
+        let folder = canonical(directory)
+        var root = folder
+        var current = folder
+        while true {
+            if FileManager.default.fileExists(atPath: (current as NSString).appendingPathComponent(".git")) {
+                root = current
+                break
+            }
+            let parent = (current as NSString).deletingLastPathComponent
+            if parent == current || parent.isEmpty { break }
+            current = parent
+        }
+        return isPath(canonical(home), withinRoot: root) ? nil : root
     }
 
     public static func isAlwaysAsk(path: String, alwaysAsk: [String]) -> Bool {
@@ -192,7 +222,47 @@ public enum ApprovalPolicy {
     public static func canonical(_ path: String) -> String {
         let expanded = (path as NSString).expandingTildeInPath
         guard expanded.hasPrefix("/") else { return expanded }
-        return URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL.path
+        if FileManager.default.fileExists(atPath: expanded) { return canonicalExisting(expanded) }
+        // Foundation leaves the symlinks in a path that doesn't exist, so a new
+        // file in a linked folder would keep the link's place. Resolve what does
+        // exist, and add the rest.
+        var existing = followingSymlinks(expanded)
+        var missing: [String] = []
+        while existing != "/", !FileManager.default.fileExists(atPath: existing) {
+            missing.append((existing as NSString).lastPathComponent)
+            existing = (existing as NSString).deletingLastPathComponent
+        }
+        return missing.reversed().reduce(canonicalExisting(existing)) {
+            ($0 as NSString).appendingPathComponent($1)
+        }
+    }
+
+    private static func canonicalExisting(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// `path` with each symlink followed and each `..` taken as the system
+    /// would, whether or not the end of it exists.
+    private static func followingSymlinks(_ path: String) -> String {
+        var pending = Array((path as NSString).pathComponents.reversed())
+        var current = "/"
+        var links = 0
+        while let part = pending.popLast() {
+            if part == "/" || part == "." { continue }
+            if part == ".." {
+                current = (current as NSString).deletingLastPathComponent
+                continue
+            }
+            let next = (current as NSString).appendingPathComponent(part)
+            if links < 32, let target = try? FileManager.default.destinationOfSymbolicLink(atPath: next) {
+                links += 1
+                if target.hasPrefix("/") { current = "/" }
+                pending.append(contentsOf: (target as NSString).pathComponents.reversed())
+            } else {
+                current = next
+            }
+        }
+        return current
     }
 
     public static func glob(_ pattern: String, matches path: String) -> Bool {

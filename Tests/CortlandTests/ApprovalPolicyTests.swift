@@ -57,21 +57,23 @@ final class ApprovalPolicyTests: XCTestCase {
 
     private func decide(
         _ path: String,
-        globalAuto: Bool = false,
+        mode: ApprovalMode = .ask,
         autoAllow: [String] = [],
         alwaysAsk: [String] = [],
         session: SessionApprovals = SessionApprovals(),
         workingRoot: String? = nil,
-        worktreeAutoApprove: Bool = false
+        worktreeAutoApprove: Bool = false,
+        projectRoots: [String] = []
     ) -> ApprovalPolicy.Decision {
         ApprovalPolicy.decide(
             path: path,
-            globalAuto: globalAuto,
+            mode: mode,
             autoAllow: autoAllow,
             alwaysAsk: alwaysAsk,
             session: session,
             workingRoot: workingRoot,
-            worktreeAutoApprove: worktreeAutoApprove
+            worktreeAutoApprove: worktreeAutoApprove,
+            projectRoots: projectRoots
         )
     }
 
@@ -79,8 +81,89 @@ final class ApprovalPolicyTests: XCTestCase {
         XCTAssertEqual(decide("/repo/Sources/Foo.swift"), .ask)
     }
 
-    func testGlobalAutoAllows() {
-        XCTAssertEqual(decide("/repo/Sources/Foo.swift", globalAuto: true), .allow)
+    func testAutoModesAllowOnlyInsideTheProject() {
+        for mode in [ApprovalMode.auto, .review] {
+            XCTAssertEqual(decide("/repo/Sources/Foo.swift", mode: mode, projectRoots: ["/repo"]), .allow)
+            XCTAssertEqual(decide("/Users/someone/.zshrc", mode: mode, projectRoots: ["/repo"]), .ask)
+            XCTAssertEqual(decide("/repo-two/Foo.swift", mode: mode, projectRoots: ["/repo"]), .ask,
+                           "a sibling whose name starts the same is outside")
+            XCTAssertEqual(decide("/repo/../other/Foo.swift", mode: mode, projectRoots: ["/repo"]), .ask)
+            XCTAssertEqual(decide("/repo/Sources/Foo.swift", mode: mode), .ask, "no project")
+            XCTAssertEqual(decide("/evidence/a.txt", mode: mode, projectRoots: ["/repo", "/evidence"]), .allow)
+        }
+    }
+
+    func testAskAndFullAccessIgnoreTheProject() {
+        XCTAssertEqual(decide("/repo/Foo.swift", mode: .ask, projectRoots: ["/repo"]), .ask)
+        XCTAssertEqual(decide("/Users/someone/.zshrc", mode: .bypass, projectRoots: ["/repo"]), .allow)
+        XCTAssertEqual(decide("/Users/someone/.zshrc", mode: .bypass), .allow)
+    }
+
+    func testAutoAllowAndRememberedFolderCoverPathsOutsideTheProject() {
+        XCTAssertEqual(decide("/notes/today.md", mode: .auto, autoAllow: ["/notes/**"], projectRoots: ["/repo"]), .allow)
+        var session = SessionApprovals()
+        session.record(.folder, path: "/notes/today.md")
+        XCTAssertEqual(decide("/notes/later.md", mode: .auto, session: session, projectRoots: ["/repo"]), .allow)
+        XCTAssertEqual(decide("/other/later.md", mode: .auto, session: session, projectRoots: ["/repo"]), .ask)
+    }
+
+    func testSymlinkOutOfTheProjectAsks() throws {
+        let base = try makeFolders(["repo/sub", "out/deep"])
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: base + "/repo/link", withDestinationPath: base + "/out")
+        try fm.createSymbolicLink(atPath: base + "/repo/relative", withDestinationPath: "../out")
+        try fm.createSymbolicLink(atPath: base + "/repo/deep", withDestinationPath: base + "/out/deep")
+        try fm.createSymbolicLink(atPath: base + "/repo/dangling.txt", withDestinationPath: base + "/out/later.txt")
+        try fm.createSymbolicLink(atPath: base + "/repo/inside", withDestinationPath: "sub")
+        try "x".write(toFile: base + "/out/there.txt", atomically: true, encoding: .utf8)
+        func inAuto(_ path: String) -> ApprovalPolicy.Decision {
+            decide(base + path, mode: .auto, projectRoots: [base + "/repo"])
+        }
+        for path in ["/repo/link/there.txt", "/repo/link/new.txt", "/repo/link/new/new.txt", "/repo/relative/new.txt",
+                     "/repo/dangling.txt", "/repo/deep/../new.txt", "/repo/../out/new.txt"] {
+            XCTAssertEqual(inAuto(path), .ask, path)
+        }
+        for path in ["/repo/new.txt", "/repo/new/new.txt", "/repo/inside/new.txt", "/repo/sub/../new.txt"] {
+            XCTAssertEqual(inAuto(path), .allow, path)
+        }
+        // A project opened through a link is the folder it leads to.
+        XCTAssertEqual(decide(base + "/out/new.txt", mode: .auto, projectRoots: [base + "/repo/link"]), .allow)
+        // A link to itself doesn't hang.
+        try fm.createSymbolicLink(atPath: base + "/repo/loop", withDestinationPath: "loop")
+        XCTAssertEqual(inAuto("/repo/loop/new.txt"), .allow)
+    }
+
+    // MARK: - The pane's project
+
+    /// Folders under a new temporary one, whose path is returned.
+    private func makeFolders(_ folders: [String]) throws -> String {
+        let base = NSTemporaryDirectory() + "project-" + UUID().uuidString
+        for folder in folders {
+            try FileManager.default.createDirectory(atPath: base + "/" + folder, withIntermediateDirectories: true)
+        }
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: base) }
+        return ApprovalPolicy.canonical(base)
+    }
+
+    func testProjectRootIsTheCheckoutElseTheFolder() throws {
+        let base = try makeFolders(["home/repo/.git", "home/repo/src/deep", "home/repo/trees/feat/src", "home/plain/sub"])
+        let home = base + "/home"
+        try "gitdir: \(home)/repo/.git/worktrees/feat\n".write(toFile: home + "/repo/trees/feat/.git",
+                                                              atomically: true, encoding: .utf8)
+        func root(_ folder: String) -> String? { ApprovalPolicy.projectRoot(from: folder, home: home) }
+        XCTAssertEqual(root(home + "/repo/src/deep"), home + "/repo")
+        XCTAssertEqual(root(home + "/repo/trees/feat/src"), home + "/repo/trees/feat", "a linked worktree is its own project")
+        XCTAssertEqual(root(home + "/plain/sub"), home + "/plain/sub", "no repository: the folder itself")
+        XCTAssertNil(root(home))
+        XCTAssertNil(root(home + "/plain/.."))
+        XCTAssertNil(root(base), "a folder that holds the home folder")
+        XCTAssertNil(root("/"))
+        XCTAssertNil(root(""))
+        // A repository of the whole home folder doesn't make it a project.
+        try FileManager.default.createDirectory(atPath: home + "/.git", withIntermediateDirectories: true)
+        XCTAssertNil(root(home))
+        XCTAssertNil(root(home + "/plain/sub"))
+        XCTAssertEqual(root(home + "/repo/src"), home + "/repo")
     }
 
     func testAutoAllowOverridesAskMode() {
@@ -88,7 +171,9 @@ final class ApprovalPolicyTests: XCTestCase {
     }
 
     func testAlwaysAskWinsOverGlobalAuto() {
-        XCTAssertEqual(decide("/repo/.env", globalAuto: true, alwaysAsk: [".env"]), .ask)
+        for mode in ApprovalMode.allCases {
+            XCTAssertEqual(decide("/repo/.env", mode: mode, alwaysAsk: [".env"], projectRoots: ["/repo"]), .ask)
+        }
     }
 
     func testAlwaysAskWinsOverAutoAllow() {
