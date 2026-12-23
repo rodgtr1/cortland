@@ -336,7 +336,17 @@ nonisolated final class GitService: Sendable {
     }
 
     func unstage(path: String, repositoryRoot: String) throws -> Bool {
-        try runGit(["reset", "HEAD", "--", path], repositoryRoot: repositoryRoot).succeeded
+        try runGit(unstageArguments(path: path, repositoryRoot: repositoryRoot), repositoryRoot: repositoryRoot).succeeded
+    }
+
+    /// The git command that unstages `path`, or everything when nil. A
+    /// repository with no commits has no HEAD to reset to, so the paths leave
+    /// the index instead; `-f` covers a file edited since it was staged, and
+    /// with `--cached` the working file stays.
+    func unstageArguments(path: String?, repositoryRoot: String) throws -> [String] {
+        let hasHead = try runGit(["rev-parse", "--verify", "-q", "HEAD"], repositoryRoot: repositoryRoot).succeeded
+        if hasHead { return ["reset", "HEAD"] + (path.map { ["--", $0] } ?? []) }
+        return ["rm", "--cached", "-r", "-f", "-q", "--", path ?? "."]
     }
 
     func run(
