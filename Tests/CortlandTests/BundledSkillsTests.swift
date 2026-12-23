@@ -116,7 +116,7 @@ final class BundledSkillsTests: XCTestCase {
         let skill = try contents(of: dir.appendingPathComponent("SKILL.md"))
         let description = try XCTUnwrap(skill.components(separatedBy: "\n").first { $0.hasPrefix("description: ") })
         for s in ["Plan work with an agent", "kind=\"question\"", "kind=\"draft\"",
-                  "Queue workers and reviewers don't need it: their briefs carry their instructions."] {
+                  "Queue workers and reviewers don't need it, as their briefs carry their instructions."] {
             XCTAssertTrue(description.contains(s), s)
         }
         for s in ["Do queue item q", "Review queue item q", "## Working on a queue item", "## Does it belong on this stack?",
