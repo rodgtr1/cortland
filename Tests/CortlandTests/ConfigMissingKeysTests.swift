@@ -1,9 +1,11 @@
 import XCTest
 import TOMLKit
+import CortlandTelemetryCore
 @testable import Cortland
 
 /// A section or key that config.toml leaves out means its default, as in the
-/// Linux app. Broken TOML and values of the wrong type still fail the file.
+/// Linux app, and so does a value of the wrong type. Broken TOML still fails
+/// the file.
 @MainActor
 final class ConfigMissingKeysTests: XCTestCase {
     private var directory: URL!
@@ -126,8 +128,9 @@ final class ConfigMissingKeysTests: XCTestCase {
     }
 
     func testATelemetryRateStillNeedsInputAndOutput() throws {
-        try "[telemetry.rates.\"acme-1\"]\ninput = 2.0\n".write(toFile: path, atomically: true, encoding: .utf8)
-        XCTAssertTrue(Config.load(from: path).loadDidFail)
+        let config = try load("[telemetry.rates.\"acme-1\"]\ninput = 2.0\n[font]\nsize = 21\n")
+        XCTAssertEqual(config.telemetry?.rates.isEmpty, true)
+        XCTAssertEqual(config.font.size, 21)
     }
 
     // MARK: - Values the Linux app writes
@@ -190,31 +193,158 @@ final class ConfigMissingKeysTests: XCTestCase {
                        "[window]\nopacity = 1\npadding = 4\n")
     }
 
+    // MARK: - Values of the wrong type
+
+    /// Loads `text`, which has wrong types in it, and checks that isn't a
+    /// failed load.
+    private func loadWrong(_ text: String, line: UInt = #line) throws -> Config {
+        let config = try load(text, line: line)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path + ".bak"), "backed up:\n\(text)", line: line)
+        return config
+    }
+
+    func testAKeyOfTheWrongTypeIsItsDefaultAndTheOthersAreKept() throws {
+        // The text, and what it loads as beside the defaults.
+        let cases: [(text: String, set: (inout Config) -> Void)] = [
+            ("[font]\nsize = \"big\"\nfamily = \"Monaco\"\n", { $0.font.family = "Monaco" }),
+            ("[font]\nsize = true\nfamily = \"Monaco\"\n", { $0.font.family = "Monaco" }),
+            ("[font]\nsize = 2024-01-01\nfamily = \"Monaco\"\n", { $0.font.family = "Monaco" }),
+            ("[font]\nsize = inf\nfamily = \"Monaco\"\n", { $0.font.family = "Monaco" }),
+            ("[font]\nfamily = 3\nsize = 21\n", { $0.font.size = 21 }),
+            ("[window]\npadding = 10.7\nopacity = 0.5\n", { $0.window.padding = 10; $0.window.opacity = 0.5 }),
+            ("[cursor]\nblink = \"yes\"\nshape = \"ibeam\"\n", { $0.cursor.shape = "ibeam" }),
+            ("[cursor]\nblink = 0\nshape = \"ibeam\"\n", { $0.cursor.shape = "ibeam" }),
+            ("[window]\nopacity = \"half\"\npadding = 3\n", { $0.window.padding = 3 }),
+            ("[window]\nopacity = true\npadding = 3\n", { $0.window.padding = 3 }),
+            ("[window]\nopacity = 1\npadding = 3\n", { $0.window.opacity = 1; $0.window.padding = 3 }),
+            ("[shell]\nargs = \"-l\"\nprogram = \"/bin/bash\"\n", { $0.shell.program = "/bin/bash" }),
+            ("[shell]\nargs = [\"-l\", 3]\nprogram = \"/bin/bash\"\n",
+             { $0.shell.args = ["-l"]; $0.shell.program = "/bin/bash" }),
+            ("[shell]\nargs = [2024-01-01, \"-l\", [\"x\"]]\n", { $0.shell.args = ["-l"] }),
+            ("[diff]\ncontext_lines = \"3\"\nfont_size = 17\n", { $0.diff.fontSize = 17 }),
+            ("font = 13\n[cursor]\nblink = false\n", { $0.cursor.blink = false }),
+            ("editor = 13\n[cursor]\nblink = false\n", { $0.cursor.blink = false }),
+            ("[editor]\nword_wrap = \"yes\"\nfont_size = 17\n",
+             { $0.editor = EditorConfig(); $0.editor?.fontSize = 17 }),
+            ("[approval]\nmode = 3\nauto_allow = [\"a\", 1]\nalways_ask = \"b\"\nworktree_auto_approve = true\n",
+             { $0.approval = ApprovalConfig(autoAllow: ["a"], worktreeAutoApprove: true) }),
+            ("[verify]\ntimeout_seconds = 10.7\nauto_send = \"yes\"\nmax_auto_rounds = 5\n",
+             { $0.verify = VerifyConfig(timeoutSeconds: 10, maxAutoRounds: 5) }),
+            ("[onboarding]\ndone = \"yes\"\n[font]\nsize = 21\n",
+             { $0.onboarding = OnboardingConfig(); $0.font.size = 21 }),
+        ]
+        for (text, set) in cases {
+            var expected = requiredDefaults
+            set(&expected)
+            XCTAssertEqual(try written(loadWrong(text)), try written(expected), text)
+        }
+    }
+
+    /// Every section and every key, given a type none of them takes.
+    func testNoKeyOfTheWrongTypeFailsTheFile() throws {
+        var full = Config()
+        full.diff.fontSize = 17
+        full.handoff = HandoffConfig(prompt: "Stop.")
+        full.onboarding = OnboardingConfig(done: true)
+        full.verify = VerifyConfig(commands: [], timeoutSeconds: 5, autoSend: true, headlessAutoSend: true,
+                                   maxAutoRounds: 1, lockWaitSeconds: 5, narrow: [])
+        full.queue?.maxRunning = 3
+        full.queue?.heavyChecks = 1
+        full.queue?.checkWait = "10m"
+        full.queue?.worker = "codex"
+        full.queue?.reviewer = "codex"
+        full.queue?.review = "off"
+        full.queue?.leadTimeout = "1m"
+        full.queue?.idleTimeout = "1m"
+        full.queue?.timeout = "1m"
+        full.queue?.retainDays = 1
+        full.queue?.autoResume = 1
+        full.queue?.maxReviewRounds = 1
+        full.queue?.followups = "ask"
+        let table = try TOMLTable(string: written(full))
+        for section in table.keys {
+            // [font] itself is what's changed, so the kept key is elsewhere.
+            let kept = section == "cursor" ? "[window]\npadding = 3\n" : "[cursor]\nblink = false\n"
+            func check(_ text: String, _ path: [String]) throws {
+                let config = try loadWrong(text + kept)
+                XCTAssertTrue(section == "cursor" ? config.window.padding == 3 : !config.cursor.blink, text)
+                XCTAssertEqual(try Config.decode(text).ignored.map(\.path), [path], text)
+            }
+            try check("\(section) = 2024-01-01\n", [section])
+            for key in try XCTUnwrap(table[section]?.table).keys {
+                try check("[\(section)]\n\(key) = 2024-01-01\n", [section, key])
+            }
+        }
+    }
+
+    func testATelemetryRateOfTheWrongTypeKeepsTheBuiltInOne() throws {
+        let telemetry = try XCTUnwrap(loadWrong("""
+        [telemetry.rates."acme-1"]
+        input = 4
+        output = 20.5
+        [telemetry.rates."claude-opus-4-8"]
+        input = "3"
+        output = 1
+        """).telemetry)
+        XCTAssertEqual(Array(telemetry.rates.keys), ["acme-1"])
+        let rates = telemetry.resolvedRates()
+        XCTAssertEqual(rates["acme-1"], TelemetryRate(inputPerMTok: 4, outputPerMTok: 20.5))
+        XCTAssertNotNil(rates["claude-opus-4-8"])
+        XCTAssertEqual(rates["claude-opus-4-8"], TelemetryRates.defaults["claude-opus-4-8"])
+    }
+
+    func testEachIgnoredKeyIsLoggedOnce() throws {
+        func messages(_ text: String) throws -> [String] { try Config.decode(text).ignored.map(\.message) }
+        XCTAssertEqual(try messages("[font]\nsize = \"big\"\nfamily = \"Monaco\"\n"),
+                       ["config: ignoring [font] size: expected an integer"])
+        XCTAssertEqual(try messages("font = 13\n[cursor]\nblink = \"yes\"\n[telemetry.rates.acme]\ninput = 1\n"), [
+            "config: ignoring [font]: expected a table",
+            "config: ignoring [cursor] blink: expected true or false",
+            "config: ignoring [telemetry.rates] acme: expected an input and an output price, both numbers",
+        ])
+        XCTAssertEqual(try messages("[window]\npadding = 10.7\nopacity = 1\n"), [])
+        XCTAssertEqual(try messages("[queue]\ntimeout = 600\ncheck_wait = false\nlead_timeout = \"5m\"\n"), [],
+                       "cortlandd reads these")
+        XCTAssertEqual(try messages(linuxDefaultFile), [])
+    }
+
+    /// A repository's verify.toml shares `VerifyConfig`, and reads as before.
+    func testVerifyTomlStillIgnoresADecimalAndTakesAnyCommandsAsSet() {
+        let table = Verify.parseRepoFile(Data("timeout_seconds = 10.7\ncommands = \"make\"\nauto_send = 1\n".utf8)).table
+        XCTAssertEqual(table, VerifyConfig(commands: []))
+    }
+
+    func testSavingLeavesAKeyOfTheWrongTypeUnlessItWasChanged() throws {
+        func saving(_ text: String, _ change: (inout Config) -> Void) throws -> String {
+            var config = try loadWrong(text)
+            change(&config)
+            config.save(to: path)
+            return try String(contentsOfFile: path, encoding: .utf8)
+        }
+        XCTAssertEqual(try saving("[font]\nsize = 16\n\n[cursor]\nblink = \"yes\"\n") { $0.font.size = 42 },
+                       "[font]\nsize = 42\n\n[cursor]\nblink = \"yes\"\n")
+        XCTAssertEqual(try saving("[cursor]\nblink = \"yes\"\n") { $0.font.size = 42 },
+                       "[cursor]\nblink = \"yes\"\n\n[font]\nsize = 42\n")
+        XCTAssertEqual(try saving("[cursor]\nblink = \"yes\"\n") { $0.cursor.blink = false }, "[cursor]\nblink = false\n")
+        XCTAssertEqual(try saving("[shell]\nargs = [\"-l\", 3]\n") { $0.shell.program = "/bin/bash" },
+                       "[shell]\nargs = [\"-l\", 3]\nprogram = \"/bin/bash\"\n")
+        XCTAssertEqual(try saving("[shell]\nargs = \"-l\"\n") { $0.shell.args = ["-i"] }, "[shell]\nargs = [ \"-i\" ]\n")
+        XCTAssertEqual(try saving("[window]\npadding = 10.7\n") { $0.window.enableBlur = false },
+                       "[window]\npadding = 10.7\nenable_blur = false\n")
+        XCTAssertEqual(try saving("font = 13\n") { $0.font.size = 42 }, "font = { size = 42 }\n")
+    }
+
     // MARK: - What still fails
 
-    func testBrokenTOMLAndWrongTypesStillFail() throws {
-        let broken = [
-            "[font\nsize = 16\n",
-            "[font]\nsize = \"big\"\n",
-            "[font]\nfamily = 3\n",
-            "[cursor]\nblink = \"yes\"\n",
-            "[window]\nopacity = \"half\"\n",
-            "[window]\nopacity = true\n",
-            "[shell]\nargs = \"-l\"\n",
-            "[diff]\ncontext_lines = \"3\"\n",
-            "font = 13\n",
-            "[editor]\nword_wrap = \"yes\"\n",
-        ]
-        for text in broken {
-            try? FileManager.default.removeItem(atPath: path + ".bak")
-            try text.write(toFile: path, atomically: true, encoding: .utf8)
-            var config = Config.load(from: path)
-            XCTAssertTrue(config.loadDidFail, "loaded:\n\(text)")
-            XCTAssertEqual(try? String(contentsOfFile: path + ".bak", encoding: .utf8), text)
-            config.font.size = 42
-            config.save(to: path)
-            XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), text)
-        }
+    func testBrokenTOMLStillFails() throws {
+        let text = "[font\nsize = 16\n"
+        try text.write(toFile: path, atomically: true, encoding: .utf8)
+        var config = Config.load(from: path)
+        XCTAssertTrue(config.loadDidFail)
+        XCTAssertEqual(try? String(contentsOfFile: path + ".bak", encoding: .utf8), text)
+        config.font.size = 42
+        config.save(to: path)
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), text)
     }
 
     // MARK: - The Linux app's default file

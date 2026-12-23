@@ -158,18 +158,25 @@ public struct VerifyConfig: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        /// Inside config.toml a decimal is read without its fraction, like
+        /// `Config`'s other keys. Decoded on its own (verify.toml, cortlandd),
+        /// it's the wrong type.
+        func integer(_ key: CodingKeys) -> Int? {
+            if decoder.codingPath.isEmpty { return try? container.decode(Int.self, forKey: key) }
+            return container.configValue(Int.self, forKey: key)
+        }
         // Present but not a list: set, and empty (nothing runs).
         if container.contains(.commands) {
-            commands = (try? container.decode([Entry].self, forKey: .commands)) ?? []
+            commands = container.configSection([Entry].self, forKey: .commands, expected: "an array") ?? []
         }
-        timeoutSeconds = (try? container.decodeIfPresent(Int.self, forKey: .timeoutSeconds)) ?? nil
-        lockWaitSeconds = (try? container.decodeIfPresent(Int.self, forKey: .lockWaitSeconds)) ?? nil
+        timeoutSeconds = integer(.timeoutSeconds)
+        lockWaitSeconds = integer(.lockWaitSeconds)
         if container.contains(.narrow) {
-            narrow = (try? container.decode([NarrowEntry].self, forKey: .narrow)) ?? []
+            narrow = container.configSection([NarrowEntry].self, forKey: .narrow, expected: "an array") ?? []
         }
-        autoSend = (try? container.decodeIfPresent(Bool.self, forKey: .autoSend)) ?? nil
-        headlessAutoSend = (try? container.decodeIfPresent(Bool.self, forKey: .headlessAutoSend)) ?? nil
-        maxAutoRounds = (try? container.decodeIfPresent(Int.self, forKey: .maxAutoRounds)) ?? nil
+        autoSend = container.configValue(Bool.self, forKey: .autoSend)
+        headlessAutoSend = container.configValue(Bool.self, forKey: .headlessAutoSend)
+        maxAutoRounds = integer(.maxAutoRounds)
     }
 
     public func encode(to encoder: Encoder) throws {
