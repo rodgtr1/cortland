@@ -44,10 +44,10 @@ public struct ApprovalConfig: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? mode
-        autoAllow = try container.decodeIfPresent([String].self, forKey: .autoAllow) ?? autoAllow
-        alwaysAsk = try container.decodeIfPresent([String].self, forKey: .alwaysAsk) ?? alwaysAsk
-        worktreeAutoApprove = try container.decodeIfPresent(Bool.self, forKey: .worktreeAutoApprove) ?? worktreeAutoApprove
+        mode = container.configValue(String.self, forKey: .mode) ?? mode
+        autoAllow = container.configValue([String].self, forKey: .autoAllow) ?? autoAllow
+        alwaysAsk = container.configValue([String].self, forKey: .alwaysAsk) ?? alwaysAsk
+        worktreeAutoApprove = container.configValue(Bool.self, forKey: .worktreeAutoApprove) ?? worktreeAutoApprove
     }
 
     /// True when edits should be approved without a popup.

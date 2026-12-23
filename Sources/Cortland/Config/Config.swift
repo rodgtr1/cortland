@@ -76,34 +76,35 @@ public struct Config: Codable {
         self.queue = QueueConfig()
     }
 
-    /// A missing section means its defaults. The optional ones stay nil
-    /// instead: no `[onboarding]` is an existing install. A new section has to
-    /// be read here too.
+    /// A section that's missing or isn't a table means its defaults. The
+    /// optional ones stay nil instead: no `[onboarding]` is an existing
+    /// install. A new section has to be read here too, and its keys with
+    /// `configValue`, so one of the wrong type is ignored on its own.
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        theme = try container.decodeIfPresent(ThemeConfig.self, forKey: .theme) ?? theme
-        font = try container.decodeIfPresent(FontConfig.self, forKey: .font) ?? font
-        cursor = try container.decodeIfPresent(CursorConfig.self, forKey: .cursor) ?? cursor
-        window = try container.decodeIfPresent(WindowConfig.self, forKey: .window) ?? window
-        behavior = try container.decodeIfPresent(BehaviorConfig.self, forKey: .behavior) ?? behavior
-        shell = try container.decodeIfPresent(ShellConfig.self, forKey: .shell) ?? shell
-        diff = try container.decodeIfPresent(DiffConfig.self, forKey: .diff) ?? diff
-        editor = try container.decodeIfPresent(EditorConfig.self, forKey: .editor)
-        sidebar = try container.decodeIfPresent(SidebarConfig.self, forKey: .sidebar)
-        approval = try container.decodeIfPresent(ApprovalConfig.self, forKey: .approval)
-        telemetry = try container.decodeIfPresent(TelemetryConfig.self, forKey: .telemetry)
-        notifications = try container.decodeIfPresent(NotificationsConfig.self, forKey: .notifications)
-        arcade = try container.decodeIfPresent(ArcadeConfig.self, forKey: .arcade)
-        handoff = try container.decodeIfPresent(HandoffConfig.self, forKey: .handoff)
-        changes = try container.decodeIfPresent(ChangesConfig.self, forKey: .changes)
-        sessionTitles = try container.decodeIfPresent(SessionTitlesConfig.self, forKey: .sessionTitles)
-        skills = try container.decodeIfPresent(SkillsConfig.self, forKey: .skills)
-        sessions = try container.decodeIfPresent(SessionsConfig.self, forKey: .sessions)
-        alarm = try container.decodeIfPresent(AlarmConfig.self, forKey: .alarm)
-        queue = try container.decodeIfPresent(QueueConfig.self, forKey: .queue)
-        verify = try container.decodeIfPresent(VerifyConfig.self, forKey: .verify)
-        onboarding = try container.decodeIfPresent(OnboardingConfig.self, forKey: .onboarding)
+        theme = container.configSection(ThemeConfig.self, forKey: .theme) ?? theme
+        font = container.configSection(FontConfig.self, forKey: .font) ?? font
+        cursor = container.configSection(CursorConfig.self, forKey: .cursor) ?? cursor
+        window = container.configSection(WindowConfig.self, forKey: .window) ?? window
+        behavior = container.configSection(BehaviorConfig.self, forKey: .behavior) ?? behavior
+        shell = container.configSection(ShellConfig.self, forKey: .shell) ?? shell
+        diff = container.configSection(DiffConfig.self, forKey: .diff) ?? diff
+        editor = container.configSection(EditorConfig.self, forKey: .editor)
+        sidebar = container.configSection(SidebarConfig.self, forKey: .sidebar)
+        approval = container.configSection(ApprovalConfig.self, forKey: .approval)
+        telemetry = container.configSection(TelemetryConfig.self, forKey: .telemetry)
+        notifications = container.configSection(NotificationsConfig.self, forKey: .notifications)
+        arcade = container.configSection(ArcadeConfig.self, forKey: .arcade)
+        handoff = container.configSection(HandoffConfig.self, forKey: .handoff)
+        changes = container.configSection(ChangesConfig.self, forKey: .changes)
+        sessionTitles = container.configSection(SessionTitlesConfig.self, forKey: .sessionTitles)
+        skills = container.configSection(SkillsConfig.self, forKey: .skills)
+        sessions = container.configSection(SessionsConfig.self, forKey: .sessions)
+        alarm = container.configSection(AlarmConfig.self, forKey: .alarm)
+        queue = container.configSection(QueueConfig.self, forKey: .queue)
+        verify = container.configSection(VerifyConfig.self, forKey: .verify)
+        onboarding = container.configSection(OnboardingConfig.self, forKey: .onboarding)
     }
 
     /// `[sidebar] font_size`, within its limits; 13 when the file doesn't say.
@@ -134,9 +135,8 @@ public struct Config: Codable {
         }
 
         do {
-            let toml = try TOMLTable(string: tomlString)
-            let decoder = TOMLDecoder()
-            let config = try decoder.decode(Config.self, from: toml)
+            let (config, ignored) = try decode(tomlString)
+            for key in ignored { Log.error(key.message, category: "config") }
             Log.debug("✅ Config loaded: font=\(config.font.family) size=\(config.font.size) opacity=\(config.window.opacity)", category: "config")
             return config
         } catch {
@@ -152,6 +152,13 @@ public struct Config: Codable {
             }
             return failedLoad()
         }
+    }
+
+    /// The config that `text` holds, and the keys ignored for their type.
+    /// Throws only if `text` isn't TOML.
+    static func decode(_ text: String) throws -> (value: Config, ignored: [IgnoredConfigKey]) {
+        let toml = try TOMLTable(string: text)
+        return try IgnoredConfigKeys.collect { try TOMLDecoder().decode(Config.self, from: toml) }
     }
 
     /// Defaults tagged as originating from a failed load, so `save()` won't
@@ -520,7 +527,8 @@ keep_running_on_quit = true
 
     /// The values that differ from what `text` loads as, written as TOML; nil
     /// for one that's no longer set. A default the file doesn't mention isn't
-    /// a difference. Throws if `text` doesn't load.
+    /// a difference, nor is a key of the wrong type that still has the default
+    /// it loads as. Throws if `text` doesn't load.
     private func differences(from text: String) throws -> [(path: [String], value: String?)] {
         let old = try TOMLDecoder().decode(Config.self, from: TOMLTable(string: text)).writtenValues()
         let new = try writtenValues()
@@ -566,14 +574,6 @@ keep_running_on_quit = true
     }
 }
 
-nonisolated private extension KeyedDecodingContainer {
-    /// A decimal, or a whole number where one goes: TOML tells 1 from 1.0.
-    func decodeDecimal(forKey key: Key) throws -> Double {
-        if let whole = try? decode(Int.self, forKey: key) { return Double(whole) }
-        return try decode(Double.self, forKey: key)
-    }
-}
-
 // MARK: - Theme Configuration
 public struct ThemeConfig: Codable {
     // Theme name ("catppuccin-mocha", "catppuccin-latte", a user theme's name)
@@ -587,7 +587,7 @@ public struct ThemeConfig: Codable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        name = try container.decodeIfPresent(String.self, forKey: .name) ?? name
+        name = container.configValue(String.self, forKey: .name) ?? name
     }
 }
 
@@ -612,9 +612,9 @@ public struct FontConfig: Codable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        family = try container.decodeIfPresent(String.self, forKey: .family) ?? family
-        size = try container.decodeIfPresent(Int.self, forKey: .size) ?? size
-        boldIsBright = try container.decodeIfPresent(Bool.self, forKey: .boldIsBright) ?? boldIsBright
+        family = container.configValue(String.self, forKey: .family) ?? family
+        size = container.configValue(Int.self, forKey: .size) ?? size
+        boldIsBright = container.configValue(Bool.self, forKey: .boldIsBright) ?? boldIsBright
     }
 }
 
@@ -631,8 +631,8 @@ public struct CursorConfig: Codable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        shape = try container.decodeIfPresent(String.self, forKey: .shape) ?? shape
-        blink = try container.decodeIfPresent(Bool.self, forKey: .blink) ?? blink
+        shape = container.configValue(String.self, forKey: .shape) ?? shape
+        blink = container.configValue(Bool.self, forKey: .blink) ?? blink
     }
 }
 
@@ -657,9 +657,9 @@ public struct WindowConfig: Codable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        padding = try container.decodeIfPresent(Int.self, forKey: .padding) ?? padding
-        if container.contains(.opacity) { opacity = try container.decodeDecimal(forKey: .opacity) }
-        enableBlur = try container.decodeIfPresent(Bool.self, forKey: .enableBlur) ?? enableBlur
+        padding = container.configValue(Int.self, forKey: .padding) ?? padding
+        opacity = container.configValue(Double.self, forKey: .opacity) ?? opacity
+        enableBlur = container.configValue(Bool.self, forKey: .enableBlur) ?? enableBlur
     }
 }
 
@@ -704,15 +704,15 @@ public struct BehaviorConfig: Codable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        scrollbackLines = try container.decodeIfPresent(Int.self, forKey: .scrollbackLines) ?? scrollbackLines
-        scrollOnOutput = try container.decodeIfPresent(Bool.self, forKey: .scrollOnOutput) ?? scrollOnOutput
-        scrollOnKeystroke = try container.decodeIfPresent(Bool.self, forKey: .scrollOnKeystroke) ?? scrollOnKeystroke
-        allowHyperlinks = try container.decodeIfPresent(Bool.self, forKey: .allowHyperlinks) ?? allowHyperlinks
-        clipboardWrite = try container.decodeIfPresent(Bool.self, forKey: .clipboardWrite) ?? clipboardWrite
-        mouseAutohide = try container.decodeIfPresent(Bool.self, forKey: .mouseAutohide) ?? mouseAutohide
-        audibleBell = try container.decodeIfPresent(Bool.self, forKey: .audibleBell) ?? audibleBell
-        restoreSession = try container.decodeIfPresent(Bool.self, forKey: .restoreSession) ?? restoreSession
-        confirmClose = try container.decodeIfPresent(Bool.self, forKey: .confirmClose) ?? confirmClose
+        scrollbackLines = container.configValue(Int.self, forKey: .scrollbackLines) ?? scrollbackLines
+        scrollOnOutput = container.configValue(Bool.self, forKey: .scrollOnOutput) ?? scrollOnOutput
+        scrollOnKeystroke = container.configValue(Bool.self, forKey: .scrollOnKeystroke) ?? scrollOnKeystroke
+        allowHyperlinks = container.configValue(Bool.self, forKey: .allowHyperlinks) ?? allowHyperlinks
+        clipboardWrite = container.configValue(Bool.self, forKey: .clipboardWrite) ?? clipboardWrite
+        mouseAutohide = container.configValue(Bool.self, forKey: .mouseAutohide) ?? mouseAutohide
+        audibleBell = container.configValue(Bool.self, forKey: .audibleBell) ?? audibleBell
+        restoreSession = container.configValue(Bool.self, forKey: .restoreSession) ?? restoreSession
+        confirmClose = container.configValue(Bool.self, forKey: .confirmClose) ?? confirmClose
     }
 }
 
@@ -778,13 +778,13 @@ nonisolated public struct NotificationsConfig: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
-        needsInput = try c.decodeIfPresent(Bool.self, forKey: .needsInput) ?? needsInput
-        finished = try c.decodeIfPresent(Bool.self, forKey: .finished) ?? finished
-        commandFailed = try c.decodeIfPresent(Bool.self, forKey: .commandFailed) ?? commandFailed
-        longRunningCommand = try c.decodeIfPresent(Bool.self, forKey: .longRunningCommand) ?? longRunningCommand
-        longRunningThresholdSeconds = try c.decodeIfPresent(Int.self, forKey: .longRunningThresholdSeconds) ?? longRunningThresholdSeconds
-        backgroundGraceSeconds = try c.decodeIfPresent(Int.self, forKey: .backgroundGraceSeconds) ?? backgroundGraceSeconds
+        enabled = c.configValue(Bool.self, forKey: .enabled) ?? enabled
+        needsInput = c.configValue(Bool.self, forKey: .needsInput) ?? needsInput
+        finished = c.configValue(Bool.self, forKey: .finished) ?? finished
+        commandFailed = c.configValue(Bool.self, forKey: .commandFailed) ?? commandFailed
+        longRunningCommand = c.configValue(Bool.self, forKey: .longRunningCommand) ?? longRunningCommand
+        longRunningThresholdSeconds = c.configValue(Int.self, forKey: .longRunningThresholdSeconds) ?? longRunningThresholdSeconds
+        backgroundGraceSeconds = c.configValue(Int.self, forKey: .backgroundGraceSeconds) ?? backgroundGraceSeconds
     }
 
     /// True when at least one per-trigger toggle is on under the master switch —
@@ -825,7 +825,28 @@ nonisolated public struct TelemetryConfig: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        rates = try container.decodeIfPresent([String: TelemetryRateConfig].self, forKey: .rates) ?? rates
+        rates = container.configSection(RateTable.self, forKey: .rates)?.rates ?? rates
+    }
+
+    /// `[telemetry.rates]`, without the entries that don't have both prices:
+    /// those models keep their built-in ones.
+    private struct RateTable: Decodable {
+        var rates: [String: TelemetryRateConfig] = [:]
+
+        struct Model: CodingKey {
+            var stringValue: String
+            var intValue: Int? { nil }
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: Model.self)
+            for model in container.allKeys {
+                rates[model.stringValue] = container.configSection(
+                    TelemetryRateConfig.self, forKey: model, expected: "an input and an output price, both numbers")
+            }
+        }
     }
 
     /// The effective rate card: configured overrides merged over the built-in
@@ -860,9 +881,9 @@ public struct ShellConfig: Codable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        program = try container.decodeIfPresent(String.self, forKey: .program) ?? program
-        args = try container.decodeIfPresent([String].self, forKey: .args) ?? args
-        defaultCwd = try container.decodeIfPresent(String.self, forKey: .defaultCwd) ?? defaultCwd
+        program = container.configValue(String.self, forKey: .program) ?? program
+        args = container.configValue([String].self, forKey: .args) ?? args
+        defaultCwd = container.configValue(String.self, forKey: .defaultCwd) ?? defaultCwd
     }
 }
 
@@ -885,8 +906,8 @@ public struct DiffConfig: Codable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        contextLines = try container.decodeIfPresent(Int.self, forKey: .contextLines) ?? contextLines
-        fontSize = try container.decodeIfPresent(Int.self, forKey: .fontSize)
+        contextLines = container.configValue(Int.self, forKey: .contextLines) ?? contextLines
+        fontSize = container.configValue(Int.self, forKey: .fontSize)
     }
 }
 
@@ -931,13 +952,13 @@ public struct EditorConfig: Codable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.fileOpenMode = try container.decodeIfPresent(String.self, forKey: .fileOpenMode) ?? "terminal"
-        self.wordWrap = try container.decodeIfPresent(Bool.self, forKey: .wordWrap) ?? true
-        self.fontSize = try container.decodeIfPresent(Int.self, forKey: .fontSize) ?? 13
-        self.showHiddenFiles = try container.decodeIfPresent(Bool.self, forKey: .showHiddenFiles) ?? false
-        self.fontFamily = try container.decodeIfPresent(String.self, forKey: .fontFamily) ?? ""
-        self.liveReload = try container.decodeIfPresent(Bool.self, forKey: .liveReload) ?? true
-        self.markdownReadMode = try container.decodeIfPresent(Bool.self, forKey: .markdownReadMode) ?? false
+        self.fileOpenMode = container.configValue(String.self, forKey: .fileOpenMode) ?? "terminal"
+        self.wordWrap = container.configValue(Bool.self, forKey: .wordWrap) ?? true
+        self.fontSize = container.configValue(Int.self, forKey: .fontSize) ?? 13
+        self.showHiddenFiles = container.configValue(Bool.self, forKey: .showHiddenFiles) ?? false
+        self.fontFamily = container.configValue(String.self, forKey: .fontFamily) ?? ""
+        self.liveReload = container.configValue(Bool.self, forKey: .liveReload) ?? true
+        self.markdownReadMode = container.configValue(Bool.self, forKey: .markdownReadMode) ?? false
     }
 }
 
@@ -960,16 +981,10 @@ nonisolated public struct SidebarConfig: Codable, Equatable, Sendable {
         self.fontSize = fontSize
     }
 
-    /// A size that isn't a number is left at the default rather than failing
-    /// the whole config, as on Linux.
     public init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        if let n = try? c.decodeIfPresent(Double.self, forKey: .fontSize) {
-            fontSize = n
-        } else if let n = try? c.decodeIfPresent(Int.self, forKey: .fontSize) {
-            fontSize = Double(n)
-        }
+        fontSize = c.configValue(Double.self, forKey: .fontSize) ?? fontSize
     }
 }
 
@@ -986,7 +1001,7 @@ nonisolated public struct ArcadeConfig: Codable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.enabled = container.configValue(Bool.self, forKey: .enabled) ?? false
     }
 }
 
@@ -1003,7 +1018,7 @@ nonisolated public struct HandoffConfig: Codable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.prompt = try container.decodeIfPresent(String.self, forKey: .prompt)
+        self.prompt = container.configValue(String.self, forKey: .prompt)
     }
 }
 
@@ -1026,7 +1041,7 @@ nonisolated public struct ChangesConfig: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        showOnAgentDone = try container.decodeIfPresent(String.self, forKey: .showOnAgentDone) ?? showOnAgentDone
+        showOnAgentDone = container.configValue(String.self, forKey: .showOnAgentDone) ?? showOnAgentDone
     }
 
     var showOnAgentDoneSetting: ChangesShowOnAgentDone {
@@ -1057,8 +1072,8 @@ nonisolated public struct SessionTitlesConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
-        ollamaModel = try container.decodeIfPresent(String.self, forKey: .ollamaModel) ?? ollamaModel
+        enabled = container.configValue(Bool.self, forKey: .enabled) ?? enabled
+        ollamaModel = container.configValue(String.self, forKey: .ollamaModel) ?? ollamaModel
     }
 }
 
@@ -1078,7 +1093,7 @@ nonisolated public struct SessionsConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        keepRunningOnQuit = try container.decodeIfPresent(Bool.self, forKey: .keepRunningOnQuit) ?? keepRunningOnQuit
+        keepRunningOnQuit = container.configValue(Bool.self, forKey: .keepRunningOnQuit) ?? keepRunningOnQuit
     }
 }
 
@@ -1098,7 +1113,7 @@ nonisolated public struct SkillsConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        delegate = try container.decodeIfPresent(Bool.self, forKey: .delegate) ?? delegate
+        delegate = container.configValue(Bool.self, forKey: .delegate) ?? delegate
     }
 }
 
@@ -1111,6 +1126,11 @@ nonisolated public struct OnboardingConfig: Codable, Equatable, Sendable {
 
     public init(done: Bool? = nil) {
         self.done = done
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        done = container.configValue(Bool.self, forKey: .done)
     }
 }
 
@@ -1130,7 +1150,7 @@ nonisolated public struct AlarmConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
+        enabled = container.configValue(Bool.self, forKey: .enabled) ?? enabled
     }
 }
 
@@ -1173,25 +1193,28 @@ nonisolated public struct QueueConfig: Codable, Equatable, Sendable {
         self.enabled = enabled
     }
 
-    /// Each key read on its own: one of the wrong type is left out rather
-    /// than failing the whole config (check_wait may be a number or a bool).
     public init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? enabled
-        maxRunning = try? c.decodeIfPresent(Int.self, forKey: .maxRunning)
-        heavyChecks = try? c.decodeIfPresent(Int.self, forKey: .heavyChecks)
-        checkWait = (try? c.decodeIfPresent(String.self, forKey: .checkWait))
-            ?? (try? c.decodeIfPresent(Int.self, forKey: .checkWait)).map(String.init)
-        worker = try? c.decodeIfPresent(String.self, forKey: .worker)
-        reviewer = try? c.decodeIfPresent(String.self, forKey: .reviewer)
-        review = try? c.decodeIfPresent(String.self, forKey: .review)
-        leadTimeout = try? c.decodeIfPresent(String.self, forKey: .leadTimeout)
-        idleTimeout = try? c.decodeIfPresent(String.self, forKey: .idleTimeout)
-        timeout = try? c.decodeIfPresent(String.self, forKey: .timeout)
-        retainDays = try? c.decodeIfPresent(Int.self, forKey: .retainDays)
-        autoResume = try? c.decodeIfPresent(Int.self, forKey: .autoResume)
-        maxReviewRounds = try? c.decodeIfPresent(Int.self, forKey: .maxReviewRounds)
-        followups = try? c.decodeIfPresent(String.self, forKey: .followups)
+        /// A time: cortlandd also takes a number of seconds, true or false, so
+        /// those aren't the wrong type, only not kept here.
+        func span(_ key: CodingKeys) -> String? {
+            if (try? c.decode(Int.self, forKey: key)) != nil || (try? c.decode(Bool.self, forKey: key)) != nil { return nil }
+            return c.configValue(String.self, forKey: key)
+        }
+        enabled = c.configValue(Bool.self, forKey: .enabled) ?? enabled
+        maxRunning = c.configValue(Int.self, forKey: .maxRunning)
+        heavyChecks = c.configValue(Int.self, forKey: .heavyChecks)
+        checkWait = (try? c.decode(Int.self, forKey: .checkWait)).map(String.init) ?? span(.checkWait)
+        worker = c.configValue(String.self, forKey: .worker)
+        reviewer = c.configValue(String.self, forKey: .reviewer)
+        review = c.configValue(String.self, forKey: .review)
+        leadTimeout = span(.leadTimeout)
+        idleTimeout = span(.idleTimeout)
+        timeout = span(.timeout)
+        retainDays = c.configValue(Int.self, forKey: .retainDays)
+        autoResume = c.configValue(Int.self, forKey: .autoResume)
+        maxReviewRounds = c.configValue(Int.self, forKey: .maxReviewRounds)
+        followups = c.configValue(String.self, forKey: .followups)
     }
 }
