@@ -81,6 +81,8 @@ final class Session {
     let generation: Int
     /// Drawn on the first read of a pane no window shows; until a client attaches.
     var screen: ScreenReader?
+    /// Whether the program asked for bracketed paste, for `pane_run` and mail.
+    var pasteMode = BracketedPasteTracker()
     var inputQueue = ByteQueue()
     weak var client: Client?
     /// Set when the child exits with no client attached.
@@ -989,6 +991,7 @@ final class DaemonServer {
         }
         guard !output.isEmpty else { return false }
         session.replay.append(output)
+        session.pasteMode.feed(output)
         screenAndWaitersSaw(output, from: session)
         noticePromptBeforeHooks(output, from: session)
         let text = String(decoding: output, as: UTF8.self)

@@ -171,7 +171,7 @@ extension AutomationCoordinator {
     /// Agent TUIs treat a burst of input as a paste and swallow an Enter in
     /// the same chunk, so Enter goes on its own once the paste settles.
     static func typeIntoAgent(_ terminal: TerminalViewController, _ text: String) {
-        terminal.send(text: text)
+        terminal.send(pasting: text)
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
             _ = terminal.send(key: "enter")
         }

@@ -427,6 +427,7 @@ extension DaemonServer {
         )
         nextOrder += 1
         session.totalOutputBytes = max(int("totalOutputBytes", 0), staged.replay.count)
+        session.pasteMode.feed(staged.replay)
         // An older daemon doesn't say; meta.headless is nearly the same.
         session.paneless = j["paneless"]?.boolValue ?? (session.meta["headless"]?.boolValue ?? false)
         if let agent = j["agentState"]?.objectValue {

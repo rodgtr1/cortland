@@ -1438,7 +1438,9 @@ extension DaemonServer {
                 replyControl(client, ipcFail("Terminal pane not found"))
                 return
             }
-            let bytes = Data(text.utf8)
+            let bytes = action == "pane_run"
+                ? TerminalPaste.encode(text, bracketed: session.pasteMode.enabled)
+                : Data(text.utf8)
             handleSessionInput(bytes, for: session)
             writeInput(bytes, to: session)
             if action == "pane_send_text" {

@@ -1764,6 +1764,62 @@ extension DaemonControl2aTests {
         XCTAssertTrue(log.contains("\"/no/such/shell\" isn't an executable file"), log)
     }
 
+    // MARK: - Text typed as a paste
+
+    /// A session whose program turned bracketed paste on (or not), reads keys
+    /// raw, and logs each read as a line of JSON.
+    private func spawnPasteReader(paneId: String, bracketed: Bool) throws -> () -> [String] {
+        let script = root.appendingPathComponent("reader.py")
+        let log = root.appendingPathComponent("\(paneId).log")
+        try """
+        import json, os, sys, tty
+        tty.setraw(0)
+        log = open(sys.argv[1], "a")
+        os.write(1, sys.argv[2].encode().decode("unicode_escape").encode())
+        print(json.dumps("ready"), file=log, flush=True)
+        while True:
+            print(json.dumps(os.read(0, 4096).decode()), file=log, flush=True)
+        """.write(to: script, atomically: true, encoding: .utf8)
+        _ = try spawnDaemonSession(paneId: paneId, program: "/usr/bin/python3",
+                                   args: [script.path, log.path, bracketed ? "\\x1b[?1049;2004hready" : "ready"])
+        func reads() -> [String] {
+            ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").compactMap {
+                try? JSONSerialization.jsonObject(with: Data($0.utf8), options: .fragmentsAllowed) as? String
+            }
+        }
+        try waitUntil("the program reads", timeout: 15) { reads() == ["ready"] }
+        XCTAssertEqual((try sendControl(["action": "wait_output", "pane_id": paneId, "match": "ready"])["result"]
+            as? [String: Any])?["matched"] as? Bool, true)
+        return { Array(reads().dropFirst()) }
+    }
+
+    func testPaneRunPastesWhenTheProgramAskedThenPressesEnterOnItsOwn() throws {
+        try startDaemon()
+        let asked = "33333333-4444-4555-8666-777777777704", plain = "33333333-4444-4555-8666-777777777705"
+        for (pane, bracketed, typed) in [(asked, true, "\u{1B}[200~hi there\u{1B}[201~"), (plain, false, "hi there")] {
+            let reads = try spawnPasteReader(paneId: pane, bracketed: bracketed)
+            XCTAssertEqual(try sendControl(["action": "pane_run", "pane_id": pane, "text": "hi there"])["ok"] as? Bool, true)
+            try waitUntil("the text, then Enter") { reads() == [typed, "\r"] }
+            XCTAssertEqual(reads(), [typed, "\r"])
+            // pane_send_text types exactly what it's given.
+            _ = try sendControl(["action": "pane_send_text", "pane_id": pane, "text": "as is"])
+            try waitUntil("the text alone") { reads().last == "as is" }
+        }
+    }
+
+    func testAgentMailIsPastedWhenTheAgentAsked() throws {
+        try startDaemon()
+        let pane = "33333333-4444-4555-8666-777777777706"
+        let reads = try spawnPasteReader(paneId: pane, bracketed: true)
+        _ = try sendControl(["action": "agent_status", "pane_id": pane, "status": "busy", "protocol_version": 2])
+        XCTAssertEqual(try sendControl(["action": "pane_message", "pane_id": pane, "text": "one\ntwo"])["ok"] as? Bool, true)
+        try waitUntil("the mail, then Enter") { reads().count == 2 }
+        let typed = reads()
+        XCTAssertTrue(typed.first?.hasPrefix("\u{1B}[200~<cortland") == true, "\(typed)")
+        XCTAssertTrue(typed.first?.hasSuffix("one\ntwo</cortland>\u{1B}[201~") == true, "\(typed)")
+        XCTAssertEqual(typed.last, "\r")
+    }
+
     func testContextLinesInCortlanddsApprovalList() throws {
         let old = (1...41).map { "line \($0)\n" }.joined()
         let new = old.replacingOccurrences(of: "line 21\n", with: "changed\n")
