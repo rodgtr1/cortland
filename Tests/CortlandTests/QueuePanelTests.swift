@@ -444,6 +444,45 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertTrue(texts(vc.view).contains { $0.hasPrefix("Finished") })
     }
 
+    /// Under Past runs once it's open, in the sidebar and the tab; saved as
+    /// PNGs in the temporary folder.
+    func testPastRunsSaysHowLongTheyAreKept() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-retention")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (days, text) in [(14, "Kept 14 days after they finish, then removed with their reports (branches stay)"),
+                             (0, "Kept until you remove them ([queue] retain_days = 0)")] {
+            for wide in [false, true] {
+                let d = FakeDaemon()
+                d.replies["queue_list"] = listReply(items: [
+                    ["id": "q4", "state": "done", "title": "Add the export button", "finished": "2026-12-20T10:00:00Z"]], stacks: [])
+                d.replies["queue_status"] = ["ok": true, "result": ["sandboxed": false, "retain_days": days] as [String: Any]]
+                let m = model(d)
+                let vc = QueuePanelViewController(model: m, inTab: wide)
+                let size = NSSize(width: wide ? 1000 : 320, height: 300)
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.appearance = NSAppearance(named: .darkAqua)
+                window.contentViewController = vc
+                window.setContentSize(size)
+                defer { window.close() }
+                m.follow(directory: "/r/repo", paneId: "")
+                m.refresh()
+                XCTAssertFalse(texts(vc.view).contains(text))
+                vc.togglePast()
+                XCTAssertTrue(texts(vc.view).contains(text), "\(texts(vc.view))")
+                vc.view.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date() + 0.1)
+                vc.view.layoutSubtreeIfNeeded()
+                vc.view.wantsLayer = true
+                vc.view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+                let rep = try XCTUnwrap(vc.view.bitmapImageRepForCachingDisplay(in: vc.view.bounds))
+                vc.view.effectiveAppearance.performAsCurrentDrawingAppearance { vc.view.cacheDisplay(in: vc.view.bounds, to: rep) }
+                try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                    .write(to: folder.appendingPathComponent("past-runs-\(days)-\(wide ? "tab" : "sidebar").png"))
+            }
+        }
+    }
+
     func testWithASandboxTheNoticeGoes() {
         let (vc, _) = panel(FakeDaemon(), items: [["id": "q1", "state": "draft", "title": "D"]], status: ["sandboxed": true])
         XCTAssertFalse(texts(vc.view).contains(QueuePanelViewController.sandboxNotice))

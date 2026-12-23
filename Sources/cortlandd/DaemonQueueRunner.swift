@@ -35,6 +35,9 @@ struct QueueSettings {
     var followupsReady = false
     /// `[queue] lead_timeout`: how long the lead has to answer a question.
     var leadTimeout = "10m"
+    /// `[queue] retain_days`: how long finished runs are kept; 0 is forever, as
+    /// it is until config.toml has been read, since what's removed is gone.
+    var retainDays = 0
 
     init() {}
 
@@ -49,6 +52,8 @@ struct QueueSettings {
         if let n = table["max_review_rounds"]?.int { maxReviewRounds = min(max(n, 0), 20) }
         if let f = table["followups"]?.string { followupsReady = f == "ready" }
         if let t = Self.span(table["lead_timeout"]) { leadTimeout = t }
+        // Not a whole number: keep everything, rather than the default.
+        if let d = table["retain_days"] { retainDays = min(max(d.int ?? 0, 0), 36500) } else { retainDays = 14 }
     }
 
     /// A span as text: "3h", or a bare number of seconds.
@@ -85,6 +90,8 @@ final class QueueRunner {
     var restored = false
     /// What an earlier cortlandd left was looked at.
     var recovered = false
+    /// When its finished runs were last pruned (now()).
+    var prunedAt: Int?
     var ticking = false
     var tickAgain = false
     /// Items being started: their slot is held, and they're not picked again.
@@ -205,6 +212,7 @@ extension DaemonServer {
         guard queueEnabled else { return }
         queueRestoreRunner(root)
         queueStartClock()
+        queuePrune(root)
         let run = queueRunner(root)
         guard !run.recovered else { return }
         run.recovered = true
@@ -222,6 +230,32 @@ extension DaemonServer {
             self.queueRecoverLeadQuestions(root)
             self.queueWatchFixes(root)
             self.queueTick(root)
+        }
+    }
+
+    /// Removes finished runs older than `[queue] retain_days` (Queue.pruneQueue),
+    /// off the loop, at most once an hour per repository.
+    func queuePrune(_ root: String) {
+        guard queueEnabled, queueSettings.retainDays > 0 else { return }
+        let run = queueRunner(root)
+        guard Queue.pruneDue(last: run.prunedAt, now: now()) else { return }
+        run.prunedAt = now()
+        // After the request that brought us here: it may add an item that names an old one.
+        checksLater.append { [weak self] in
+            guard let self, self.queueEnabled, self.queueSettings.retainDays > 0 else { return }
+            let days = self.queueSettings.retainDays
+            self.inBackground({
+                var errors: [String] = []
+                let gone = Queue.pruneQueue(Queue.queueDir(root), now: Date(), retainDays: days, errors: &errors)
+                return (gone, errors)
+            }) { [weak self] (gone: QueuePrunable, errors: [String]) in
+                for e in errors { DaemonLog.write("queue \(root): retention: \(e)") }
+                guard let self, !gone.items.isEmpty else { return }
+                DaemonLog.write("queue \(root): removed \(gone.items.count) finished item(s) older than \(days) days "
+                    + "(\(gone.items.joined(separator: " ")))"
+                    + (gone.stacks.isEmpty ? "" : ", stacks \(gone.stacks.joined(separator: " "))"))
+                self.queueChanged(root)
+            }
         }
     }
 
@@ -275,6 +309,7 @@ extension DaemonServer {
             "counts": .object(counts),
             "has_checks": .bool(queueRepoHasChecks(root)),
             "default_worker": .string(queueSettings.worker),
+            "retain_days": .number(Double(queueSettings.retainDays)),
             // The Mac has no sandbox yet: queue workers run unsandboxed in their worktree.
             "sandboxed": .bool(false),
         ]
@@ -436,6 +471,7 @@ extension DaemonServer {
     /// free and a window is open.
     func queueTick(_ root: String) {
         guard queueEnabled else { return }
+        queuePrune(root)
         let run = queueRunner(root)
         guard run.on else { return }
         if run.ticking {

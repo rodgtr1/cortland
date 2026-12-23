@@ -236,8 +236,13 @@ extension DaemonServer {
 
         guard let text = try? String(contentsOfFile: path, encoding: .utf8),
               let table = try? TOMLTable(string: text) else {
+            // No file means the defaults; one that can't be read may say to
+            // keep finished runs, so QueueSettings() keeps them.
+            var st = stat()
+            if lstat(path, &st) != 0, errno == ENOENT { queueSettings = QueueSettings(table: TOMLTable()) }
             return
         }
+        queueSettings = QueueSettings(table: table["queue"]?.table ?? TOMLTable())
         if let approvalTable = table["approval"]?.table {
             if let mode = approvalTable["mode"]?.string {
                 approvalConfig.mode = mode
@@ -257,7 +262,6 @@ extension DaemonServer {
         }
         if let queue = table["queue"]?.table {
             if let on = queue["enabled"]?.bool { queueEnabled = on }
-            queueSettings = QueueSettings(table: queue)
             if let n = queue["heavy_checks"]?.int { heavyChecks = min(max(n, 1), 16) }
             if let wait = queue["check_wait"] {
                 checkWait = wait.string ?? wait.int.map(String.init) ?? wait.bool.map { $0 ? "1h" : "off" } ?? checkWait

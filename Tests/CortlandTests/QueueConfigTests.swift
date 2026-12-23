@@ -78,5 +78,7 @@ final class QueueConfigTests: XCTestCase {
         XCTAssertTrue(Self.defaultText.contains("\n[queue]\n"), Self.defaultText)
         let config = try TOMLDecoder().decode(Config.self, from: try TOMLTable(string: Self.defaultText))
         XCTAssertEqual(config.queue?.enabled, true)
+        XCTAssertTrue(Self.defaultText.contains("\n# retain_days = 14\n"), "the key and its default, commented out")
+        XCTAssertNil(config.queue?.retainDays)
     }
 }

@@ -396,6 +396,10 @@ enabled = true
 #   (cortland-ctl queue add | list | show | ready | unready | drop | order).
 # enabled: false turns it off: queue requests fail, saying so.
 enabled = true
+# retain_days: how many days a finished run is kept before it's removed with
+#   its reports and evidence (never its branches). 0 keeps runs until you
+#   remove them.
+# retain_days = 14
 
 [session_titles]
 # The Agents panel titles each agent session in a few words: the agent's own
