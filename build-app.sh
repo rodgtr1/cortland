@@ -174,6 +174,15 @@ mkdir -p "${DELEGATE_DEST}/agents"
 cp "${DELEGATE_SOURCE}/SKILL.md" "${DELEGATE_DEST}/SKILL.md"
 cp "${DELEGATE_SOURCE}/agents/openai.yaml" "${DELEGATE_DEST}/agents/openai.yaml"
 
+# The second-opinion skill ([skills] second-opinion, on by default,
+# Preferences -> Agents). Installed and kept current the same way as delegate.
+echo "📋 Adding second-opinion skill..."
+SECOND_OPINION_SOURCE=".claude/skills/second-opinion"
+SECOND_OPINION_DEST="${BUILD_DIR}/${BUNDLE_NAME}/Contents/Resources/skills/second-opinion"
+mkdir -p "${SECOND_OPINION_DEST}/agents"
+cp "${SECOND_OPINION_SOURCE}/SKILL.md" "${SECOND_OPINION_DEST}/SKILL.md"
+cp "${SECOND_OPINION_SOURCE}/agents/openai.yaml" "${SECOND_OPINION_DEST}/agents/openai.yaml"
+
 # The cortland-queue skill: always installed beside cortland-panes, and
 # InstalledSkillRefresher keeps it current, as on Linux.
 echo "📋 Adding cortland-queue skill..."

@@ -42,7 +42,7 @@ nonisolated enum AgentIntegrationRemoval {
     static func bundledSkills() -> [String: URL] {
         var out: [String: URL] = [:]
         for name in [InstalledSkillRefresher.skillName, InstalledSkillRefresher.queueSkillName,
-                     InstalledSkillRefresher.delegateSkillName] {
+                     InstalledSkillRefresher.delegateSkillName, InstalledSkillRefresher.secondOpinionSkillName] {
             if let url = InstalledSkillRefresher.bundledSkillDirectory(named: name) { out[name] = url }
         }
         return out
@@ -477,7 +477,7 @@ nonisolated enum AgentIntegrationRemoval {
             let fm = FileManager.default
             var deleting: [String] = []
             for name in [InstalledSkillRefresher.skillName, InstalledSkillRefresher.queueSkillName,
-                         InstalledSkillRefresher.delegateSkillName] {
+                         InstalledSkillRefresher.delegateSkillName, InstalledSkillRefresher.secondOpinionSkillName] {
                 let dir = root.appendingPathComponent(name, isDirectory: true)
                 if isSymlink(dir) {
                     plan.keeps.append("\(display(dir)): a link you made")
@@ -485,8 +485,9 @@ nonisolated enum AgentIntegrationRemoval {
                 }
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
-                // The delegate skill is Cortland's only when it carries the marker.
-                if name == InstalledSkillRefresher.delegateSkillName,
+                // The delegate and second-opinion skills are Cortland's only
+                // when they carry the marker.
+                if Self.markedSkills.contains(name),
                    !fm.fileExists(atPath: dir.appendingPathComponent(InstalledSkillRefresher.managedMarker).path) {
                     plan.keeps.append("\(display(dir)): your own copy")
                     continue
@@ -508,6 +509,10 @@ nonisolated enum AgentIntegrationRemoval {
         /// A familiar file name alone doesn't establish ownership: every entry
         /// must be one install writes, with the bundled bytes. A partial copy
         /// is fine; anything unknown keeps the whole directory.
+        /// Skills Cortland installs with `managedMarker` (and only then owns).
+        static let markedSkills: Set<String> = [InstalledSkillRefresher.delegateSkillName,
+                                                InstalledSkillRefresher.secondOpinionSkillName]
+
         static func matchesBundledSkill(_ name: String, dir: URL, bundled: URL) -> Bool {
             let fm = FileManager.default
             guard let walker = fm.enumerator(atPath: dir.path) else { return false }
@@ -520,7 +525,7 @@ nonisolated enum AgentIntegrationRemoval {
                 if rel == "agents" && type == .typeDirectory { continue }
                 guard type == .typeRegular else { return false }
                 let expected: Data
-                if name == InstalledSkillRefresher.delegateSkillName && rel == InstalledSkillRefresher.managedMarker {
+                if Self.markedSkills.contains(name) && rel == InstalledSkillRefresher.managedMarker {
                     expected = Data(InstalledSkillRefresher.managedMarkerContent.utf8)
                 } else {
                     guard InstalledSkillRefresher.managedFiles.contains(rel),

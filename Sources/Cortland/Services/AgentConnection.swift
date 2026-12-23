@@ -81,10 +81,12 @@ nonisolated enum AgentConnection {
     }
 
     /// The skills an integration installs: cortland-panes and cortland-queue,
-    /// and delegate when `[skills] delegate` is on.
-    static func expectedSkills(delegateEnabled: Bool) -> [String] {
+    /// delegate when `[skills] delegate` is on, and second-opinion when
+    /// `[skills] second-opinion` is.
+    static func expectedSkills(delegateEnabled: Bool, secondOpinionEnabled: Bool = true) -> [String] {
         var names = [InstalledSkillRefresher.skillName, InstalledSkillRefresher.queueSkillName]
         if delegateEnabled { names.append(InstalledSkillRefresher.delegateSkillName) }
+        if secondOpinionEnabled { names.append(InstalledSkillRefresher.secondOpinionSkillName) }
         return names
     }
 
@@ -92,7 +94,8 @@ nonisolated enum AgentConnection {
         _ agent: AgentID,
         home: URL = AgentIntegrationInstaller.home,
         searchPath: [String]? = nil,
-        delegateEnabled: Bool = true
+        delegateEnabled: Bool = true,
+        secondOpinionEnabled: Bool = true
     ) -> Facts {
         let fm = FileManager.default
         let dirs = searchPath ?? defaultSearchPath(home: home)
@@ -104,7 +107,7 @@ nonisolated enum AgentConnection {
                     && fm.isExecutableFile(atPath: path)
             }
         let root = AgentIntegrationInstaller.skillRoot(for: agent, home: home)
-        let missing = expectedSkills(delegateEnabled: delegateEnabled).filter {
+        let missing = expectedSkills(delegateEnabled: delegateEnabled, secondOpinionEnabled: secondOpinionEnabled).filter {
             // A link or an edited copy counts: only a missing SKILL.md doesn't.
             !fm.fileExists(atPath: root.appendingPathComponent($0).appendingPathComponent("SKILL.md").path)
         }

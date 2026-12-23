@@ -77,6 +77,7 @@ nonisolated enum Doctor {
         /// Homebrew's Caskroom folders to look for a `cortland` cask in.
         var caskrooms = ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"]
         var delegateEnabled = true
+        var secondOpinionEnabled = true
         var probeTimeoutMs = 1500
         /// The renderer the window is using, or nil from a terminal.
         var renderer: String?
@@ -139,7 +140,8 @@ nonisolated enum Doctor {
         configChecks(&out, home: home)
         daemonChecks(&out, options, exeDir: exeDir)
         rendererCheck(&out, options.renderer)
-        agentChecks(&out, home: home, search: search, exeDir: exeDir, delegateEnabled: options.delegateEnabled)
+        agentChecks(&out, home: home, search: search, exeDir: exeDir, delegateEnabled: options.delegateEnabled,
+                    secondOpinionEnabled: options.secondOpinionEnabled)
         toolChecks(&out, search: search, timeoutMs: options.probeTimeoutMs)
         return out
     }
@@ -235,10 +237,12 @@ nonisolated enum Doctor {
         }
     }
 
-    static func agentChecks(_ out: inout [Check], home: URL, search: [String], exeDir: URL?, delegateEnabled: Bool) {
+    static func agentChecks(_ out: inout [Check], home: URL, search: [String], exeDir: URL?, delegateEnabled: Bool,
+                            secondOpinionEnabled: Bool = true) {
         var anyHooks = false
         for agent in AgentIntegrationInstaller.AgentID.allCases {
-            let f = AgentConnection.facts(agent, home: home, searchPath: search, delegateEnabled: delegateEnabled)
+            let f = AgentConnection.facts(agent, home: home, searchPath: search, delegateEnabled: delegateEnabled,
+                                          secondOpinionEnabled: secondOpinionEnabled)
             let name = agent.displayName, cmd = AgentConnection.command(agent), id = "agent.\(cmd)"
             anyHooks = anyHooks || f.installed
 

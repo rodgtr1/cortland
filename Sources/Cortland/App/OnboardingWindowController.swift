@@ -363,8 +363,8 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
             views.append(button("Install all \(connectable.count)", #selector(installAll)))
         }
         views.append(note(
-            "Install also installs the cortland-panes and cortland-queue skills (and delegate, unless it's turned "
-                + "off). Your existing settings are kept; only Cortland's entries are added.", width: width))
+            "Install also installs the cortland-panes and cortland-queue skills (and delegate and second-opinion, "
+                + "unless they're turned off). Your existing settings are kept; only Cortland's entries are added.", width: width))
         return column(views, spacing: 8)
     }
 

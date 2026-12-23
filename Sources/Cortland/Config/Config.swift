@@ -451,8 +451,10 @@ ollama_model = ""
 [skills]
 # Skills Cortland installs alongside cortland-panes for each integrated agent.
 # delegate: hand a task to a worker agent in a split pane and review it.
-# On by default; false removes the copies Cortland installed.
+# second-opinion: have another agent in a split pane review a conclusion.
+# Each is on by default; false removes the copies Cortland installed.
 delegate = true
+second-opinion = true
 
 [tasks]
 # headless_workers: start `cortland-ctl task spawn` workers with no pane. They
@@ -1101,19 +1103,24 @@ nonisolated public struct SessionsConfig: Codable, Equatable, Sendable {
 nonisolated public struct SkillsConfig: Codable, Equatable, Sendable {
     /// The delegate skill: hand a task to a worker agent and review it.
     public var delegate: Bool
+    /// The second-opinion skill: have another agent review a conclusion.
+    public var secondOpinion: Bool
 
     enum CodingKeys: String, CodingKey {
         case delegate
+        case secondOpinion = "second-opinion"
     }
 
-    public init(delegate: Bool = true) {
+    public init(delegate: Bool = true, secondOpinion: Bool = true) {
         self.delegate = delegate
+        self.secondOpinion = secondOpinion
     }
 
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
         delegate = container.configValue(Bool.self, forKey: .delegate) ?? delegate
+        secondOpinion = container.configValue(Bool.self, forKey: .secondOpinion) ?? secondOpinion
     }
 }
 

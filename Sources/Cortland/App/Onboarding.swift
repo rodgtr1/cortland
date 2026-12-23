@@ -95,7 +95,11 @@ final class OnboardingModel {
     init(
         readFacts: @escaping (AgentID) -> AgentConnection.Facts = { AgentConnection.facts($0) },
         install: @escaping (AgentID) throws -> [String] = {
-            try AgentIntegrationInstaller.install($0, bundledDelegateSkill: AgentIntegrationInstaller.delegateSkillToInstall())
+            try AgentIntegrationInstaller.install(
+                $0,
+                bundledDelegateSkill: AgentIntegrationInstaller.delegateSkillToInstall(),
+                bundledSecondOpinionSkill: AgentIntegrationInstaller.secondOpinionSkillToInstall()
+            )
         },
         log: AgentInstallLog = AgentInstallLog()
     ) {
