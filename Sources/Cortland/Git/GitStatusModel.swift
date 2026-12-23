@@ -571,7 +571,8 @@ class GitStatusModel {
     func unstage(path: String, in explicitRoot: String? = nil) {
         let root = resolvedRoot(explicitRoot)
         guard !root.isEmpty else { return }
-        executeGitCommand(["reset", "HEAD", "--", path], in: root, title: "Unstage") { [weak self] success in
+        let service = gitService
+        executeGitCommand(try service.unstageArguments(path: path, repositoryRoot: root), in: root, title: "Unstage") { [weak self] success in
             guard let self, root == self._repositoryPath else { return }
             if success {
                 self.applyOptimisticStaging(to: path, staged: false)
@@ -634,7 +635,8 @@ class GitStatusModel {
     func unstageAllFiles(in explicitRoot: String? = nil) {
         let root = resolvedRoot(explicitRoot)
         guard !root.isEmpty else { return }
-        executeGitCommand(["reset", "HEAD"], in: root, title: "Unstage") { [weak self] success in
+        let service = gitService
+        executeGitCommand(try service.unstageArguments(path: nil, repositoryRoot: root), in: root, title: "Unstage") { [weak self] success in
             guard let self, success, root == self._repositoryPath else { return }
             self.refreshStatus(force: true)
         }
@@ -896,8 +898,9 @@ class GitStatusModel {
 
     private static let userOperationTimeout: TimeInterval = 30 * 60
 
+    /// `arguments` is evaluated on the root's mutation queue, so it may ask git.
     private func executeGitCommand(
-        _ arguments: [String],
+        _ arguments: @autoclosure @escaping @Sendable () throws -> [String],
         in repoPath: String,
         title: String,
         timeout: TimeInterval = ProcessRunner.defaultTimeout,
@@ -908,7 +911,7 @@ class GitStatusModel {
         beginAppMutation(for: repoPath)
         queue.async { [weak self] in
             do {
-                let result = try service.run(repositoryRoot: repoPath, arguments: arguments, timeout: timeout)
+                let result = try service.run(repositoryRoot: repoPath, arguments: arguments(), timeout: timeout)
                 let success = result.succeeded
                 let err = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 DispatchQueue.main.async {
