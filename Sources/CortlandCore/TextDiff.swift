@@ -29,7 +29,11 @@ public enum TextDiff {
         public let removed: Int
     }
 
+    /// `[diff] context_lines` as a diff can use it: not below 0, nor so large that adding it to a line number overflows.
+    public static func contextLines(_ configured: Int) -> Int { min(max(configured, 0), 1_000_000) }
+
     public static func diff(old: String, new: String, context: Int = 3) -> Result {
+        let context = contextLines(context)
         let oldLines = splitLines(old)
         let newLines = splitLines(new)
 

@@ -231,15 +231,19 @@ restore_session = false
 confirm_close = true
 
 [shell]
-# program: shell path (free-form); "" uses the $SHELL environment variable.
+# program: path of the shell new panes run; "" uses your login shell, as does
+#   a path that isn't an executable file. A leading "~" is home.
 program = ""
-# args: array of strings passed to the shell, e.g. ["-l"].
+# args: array of strings passed to that shell in panes with no command of
+#   their own, e.g. ["-l"].
 args = []
-# default_cwd: starting directory (free-form path); "~" expands to home.
+# default_cwd: where a new tab starts when there's no pane to take a folder
+#   from; "~" is home, as is a folder that isn't there.
 default_cwd = "~"
 
 [diff]
-# context_lines: integer number of unchanged lines shown around each change.
+# context_lines: integer number of unchanged lines shown around each change
+#   when you review an agent's edit.
 context_lines = 3
 # font_size: integer points for the changes pane's diff text; unset follows
 #   [editor] font_size.

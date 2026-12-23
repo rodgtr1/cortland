@@ -594,12 +594,12 @@ confirm_close = true         # ask before Cmd+W / Shift+Cmd+W closes a tab or pa
 keep_running_on_quit = true  # quitting leaves agents and commands running
 
 [shell]
-program = ""                 # empty = use $SHELL
-args = []
-default_cwd = "~"
+program = ""                 # empty = your login shell
+args = []                    # for that shell, in panes with no command of their own
+default_cwd = "~"            # where a new tab starts with no pane to take a folder from
 
 [diff]
-context_lines = 3
+context_lines = 3            # unchanged lines around each change in an agent's edit
 # font_size = 13             # changes pane diff text; unset follows [editor] font_size
 
 [editor]

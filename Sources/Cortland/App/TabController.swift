@@ -1,4 +1,5 @@
 import AppKit
+import CortlandCore
 import CortlandDaemonProtocol
 import CortlandTelemetryCore
 
@@ -152,6 +153,8 @@ final class TabController: NSObject {
     @discardableResult
     func createNewTab(workingDirectory: String? = nil, command: [String]? = nil, byUser: Bool = false) -> Bool {
         let startDirectory = workingDirectory ?? currentWorkingDirectoryForNewTerminal()
+            ?? PaneLaunch.configuredDirectory(
+                config.shell.defaultCwd, home: FileManager.default.homeDirectoryForCurrentUser.path)
 
         let tab = TabModel()
         if let firstPane = tab.panes.first {

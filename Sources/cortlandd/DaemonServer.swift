@@ -309,6 +309,12 @@ final class DaemonServer {
     var pendingForwards: [Int: PendingForward] = [:]
     var nextForwardReqId = 1
     var approvalConfig = ApprovalConfig()
+    /// `[shell]` program, args and default_cwd, for the panes started here.
+    var shellProgram = ""
+    var shellArgs: [String] = []
+    var defaultCwd = "~"
+    /// `[diff] context_lines`, for the edits `approval_list` shows.
+    var diffContextLines = 3
     /// `[tasks] headless_workers`: task workers start with no pane unless asked for one.
     var headlessWorkers = false
     /// `[queue] enabled`: on unless config.toml turns it off.

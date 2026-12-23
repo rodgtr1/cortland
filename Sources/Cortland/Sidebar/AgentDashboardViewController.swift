@@ -16,6 +16,8 @@ protocol AgentDashboardDelegate: AnyObject {
         followingPane paneID: UUID,
         focusedFilePath: String?
     )
+    /// `[diff] context_lines`, for the edits waiting for review.
+    func agentDashboardDiffContextLines(_ dashboard: AgentDashboardViewController) -> Int
     /// Workers cortlandd runs with no pane.
     func agentDashboardHeadless(_ dashboard: AgentDashboardViewController) -> [AgentDashboardViewController.HeadlessEntry]
     /// A headless worker's row was clicked, or Enter pressed on it: show it in
@@ -31,6 +33,7 @@ protocol AgentDashboardDelegate: AnyObject {
 }
 
 extension AgentDashboardDelegate {
+    func agentDashboardDiffContextLines(_ dashboard: AgentDashboardViewController) -> Int { DiffConfig().contextLines }
     func agentDashboardHeadless(_ dashboard: AgentDashboardViewController) -> [AgentDashboardViewController.HeadlessEntry] { [] }
     func agentDashboard(_ dashboard: AgentDashboardViewController, didOpenHeadless paneID: UUID, title: String, keep: Bool) {}
     func agentDashboardCloseAgentView(_ dashboard: AgentDashboardViewController) -> Bool { false }
@@ -778,7 +781,14 @@ final class AgentDashboardViewController: NSViewController {
         }
 
         for entry in pending where approvalCards[entry.id] == nil {
-            let card = ApprovalCardView(approval: entry, paneLabel: paneLabel(forPane: entry.paneID)) { outcome in
+            let card = ApprovalCardView(
+                approval: entry,
+                paneLabel: paneLabel(forPane: entry.paneID),
+                contextLines: { [weak self] in
+                    guard let self, let delegate = self.delegate else { return DiffConfig().contextLines }
+                    return delegate.agentDashboardDiffContextLines(self)
+                }
+            ) { outcome in
                 ApprovalQueue.shared.resolve(id: entry.id, outcome: outcome)
             }
             approvalCards[entry.id] = card
@@ -1338,6 +1348,8 @@ private final class InboxTableView: NSTableView {
 private final class ApprovalCardView: NSView {
     private let approval: PendingApproval
     private let onResolve: (ApprovalOutcome) -> Void
+    /// `[diff] context_lines` now.
+    private let contextLines: () -> Int
 
     private let metaLabel = NSTextField(labelWithString: "")
     private let paneLabel: String
@@ -1355,8 +1367,10 @@ private final class ApprovalCardView: NSView {
         ("Whole session", .session)
     ]
 
-    init(approval: PendingApproval, paneLabel: String, onResolve: @escaping (ApprovalOutcome) -> Void) {
+    init(approval: PendingApproval, paneLabel: String, contextLines: @escaping () -> Int,
+         onResolve: @escaping (ApprovalOutcome) -> Void) {
         self.approval = approval
+        self.contextLines = contextLines
         self.paneLabel = paneLabel
         self.onResolve = onResolve
         super.init(frame: .zero)
@@ -1524,9 +1538,9 @@ private final class ApprovalCardView: NSView {
             return
         }
 
-        let (old, new, path) = (approval.old, approval.new, approval.path)
+        let (old, new, path, context) = (approval.old, approval.new, approval.path, contextLines())
         DispatchQueue.global(qos: .userInitiated).async { [weak textView] in
-            let diffText = UnifiedDiff.text(old: old, new: new, path: path)
+            let diffText = UnifiedDiff.text(old: old, new: new, path: path, context: context)
             let ext = (path as NSString).pathExtension.lowercased()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {

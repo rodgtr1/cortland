@@ -1390,9 +1390,17 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.path
         let baseEnv = Terminal.getEnvironmentVariables()
         let extraEnv = TestProcess.isRunning ? TestProcess.shellEnvironment : []
+        let shell = PaneLaunch.configuredShell(
+            program: config.shell.program,
+            arguments: config.shell.args,
+            loginShell: getShell(),
+            home: homeDirectory,
+            log: { Log.error($0, category: "terminal") }
+        )
         let plan = PaneLaunch.build(PaneLaunch.Request(
             paneID: paneID.uuidString.lowercased(),
-            shell: getShell(),
+            shell: shell.path,
+            shellArguments: shell.arguments,
             startDirectory: initialDirectory,
             homeDirectory: homeDirectory,
             command: initialCommand,
