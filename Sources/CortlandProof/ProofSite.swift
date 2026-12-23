@@ -179,14 +179,17 @@ public enum ProofSite {
     if (e.tagName === 'SELECT')
       return Array.from(e.selectedOptions || []).map(o => o.label || o.text).join(', ');
     if (e.tagName === 'TEXTAREA' || e.tagName === 'INPUT') {
-      if (/^(checkbox|radio|hidden|file|color|range)$/i.test(e.type || '')) return e.innerText || '';
+      // A password shows dots, not what was typed; these others show no text.
+      if (/^(password|checkbox|radio|hidden|file|color|range)$/i.test(e.type || '')) return '';
       return String(e.value);
     }
     return shownText(e);
   };
   if ('value' in w) {
     const v = found.map(valueOf);
-    if (v.every(x => x === null)) return {ok: false, seen: '', notField: true};
+    // Not a field now won't be one later: say so at once, not after polling.
+    if (v.every(x => x === null))
+      return {error: 'not a form field (an input, textarea or select), so it has no value; "text" checks what it shows'};
     return {ok: v.some(x => x === w.value), seen: v.find(x => x !== null)};
   }
   if ('text' in w) {
@@ -996,8 +999,6 @@ extension ProofSite {
                         why = "\(step.value) is still on the page (waited \(waited) s)"
                     } else if o["none"]?.boolValue == true || !error.isEmpty {
                         why = "nothing on the page matches \(step.value) (waited \(waited) s)"
-                    } else if o["notField"]?.boolValue == true {
-                        why = "\(step.value) isn't a form field, so it has no value"
                     } else if let f = step.field {
                         why = "expected \(step.value) to have the value \"\(f)\"; it has \"\(seen)\""
                     } else {
