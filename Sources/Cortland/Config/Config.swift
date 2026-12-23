@@ -193,7 +193,8 @@ size = 13
 bold_is_bright = true
 
 [cursor]
-# shape: "block" | "ibeam" | "underline"
+# shape: "block" | "ibeam" | "underline". Unrecognized values fall back to
+#   "block". Programs can change the cursor while they run.
 shape = "block"
 # blink: true | false
 blink = true

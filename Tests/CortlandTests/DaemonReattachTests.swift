@@ -742,6 +742,27 @@ final class DaemonReattachTests: XCTestCase {
         XCTAssertEqual(try serverBanners(pane), 1)
     }
 
+    /// The replay carries the program's cursor sequences like the rest of its output.
+    func testTheCursorAProgramSetIsRestored() throws {
+        try startDaemon()
+        try spawn("own", "printf '\\033[4 qrea''dy'; exec sleep 1000", until: "ready")
+        try spawn("reset", "printf '\\033[4 q\\033[0 qrea''dy'; exec sleep 1000", until: "ready")
+        try spawn("none", "printf 'rea''dy'; exec sleep 1000", until: "ready")
+        save([SavedSession(id: "own"), SavedSession(id: "reset"), SavedSession(id: "none")])
+        var config = Self.restoringConfig
+        config.cursor.shape = "ibeam"
+        let panes = launch(config: config).panes
+        for pane in panes {
+            waitForText("ready", in: pane)
+            waitForReplay(pane)
+        }
+        XCTAssertEqual(try panes.map { try view($0).getTerminal().options.cursorStyle }, [.steadyUnderline, .blinkBar, .blinkBar])
+
+        config.cursor.blink = false
+        try panes.forEach { try terminal($0).applyConfig(config) }
+        XCTAssertEqual(try panes.map { try view($0).getTerminal().options.cursorStyle }, [.steadyUnderline, .steadyBar, .steadyBar])
+    }
+
     func testPromptMarksAreRestored() throws {
         try startDaemon()
         try spawn("s", "for p in 1 2 3; do printf '\\033]133;A\\007'; echo prompt-$p; seq 1 100; done; printf '\\033]133;A\\007'; \(Self.echo)",

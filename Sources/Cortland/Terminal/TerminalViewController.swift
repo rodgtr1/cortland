@@ -384,9 +384,28 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
     /// display; this only affects the decoded `onOutput` detection stream.
     private var utf8Carry: [UInt8] = []
 
+    // MARK: - Cursor style
+
+    /// `[cursor]`'s style: shown until the program chooses one, and again once
+    /// it resets it.
+    var configuredCursorStyle = CursorStyle.blinkBlock {
+        didSet {
+            if !cursorStyleScanner.programChoseStyle { getTerminal().setCursorStyle(configuredCursorStyle) }
+        }
+    }
+    private var cursorStyleScanner = CursorStyleScanner()
+
     override func dataReceived(slice: ArraySlice<UInt8>) {
-        // The terminal display always receives the raw bytes, untouched.
-        super.dataReceived(slice: slice)
+        // The terminal display always receives the raw bytes, untouched. It
+        // gets them in parts only to put the configured cursor back after a
+        // reset, before what follows it.
+        var rest = slice
+        while let end = cursorStyleScanner.endOfNextReset(in: rest) {
+            super.dataReceived(slice: rest[..<end])
+            getTerminal().setCursorStyle(configuredCursorStyle)
+            rest = rest[end...]
+        }
+        if !rest.isEmpty { super.dataReceived(slice: rest) }
 
         guard onOutput != nil else { return }
         utf8Carry.append(contentsOf: slice)
@@ -954,6 +973,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
         let hasCommand = event.modifierFlags.contains(.command)
 
+        // With links off, a ⌘+click is still kept from the app inside, which
+        // could open the link itself.
+        guard config.behavior.allowHyperlinks else { return hasCommand ? nil : event }
+
         if hasCommand, handleCommandClick(col: col, row: row) {
             return nil
         }
@@ -991,8 +1014,21 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// SwiftTerm's default handler passes raw terminal text to `NSWorkspace`,
     /// which answers a schemeless path with -50 and a Finder alert.
     func activateLink(_ raw: String) {
-        guard let target = linkTarget(for: raw) else { return }
+        guard config.behavior.allowHyperlinks, let target = linkTarget(for: raw) else { return }
         activate(target)
+    }
+
+    /// The terminal view passes this on once it has handled it itself.
+    /// Pressing ⌘ is what makes it look for links under the pointer.
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        if !config.behavior.allowHyperlinks { stopLinkHover() }
+    }
+
+    /// Ends SwiftTerm's ⌘-hover: the underline and the address it shows. It has
+    /// no setting that turns them off, but the pointer leaving does it.
+    private func stopLinkHover() {
+        terminalView.mouseExited(with: NSEvent())
     }
 
     private func linkTarget(for raw: String) -> TerminalLinkTarget? {
@@ -1139,6 +1175,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             // Read now, not on the hop: the flag is up only during the send.
             let programmatic = self?.isProgrammaticSend ?? false
             if Thread.isMainThread {
+                if !programmatic { self?.hidePointerWhileTyping() }
                 self?.handleTerminalInput(bytes[...], programmatic: programmatic)
             } else {
                 DispatchQueue.main.async {
@@ -1150,6 +1187,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         terminalView.translatesAutoresizingMaskIntoConstraints = false
         terminalView.font = font
         terminalView.useBrightColors = config.font.boldIsBright
+        agentAwareTerminalView.configuredCursorStyle = config.cursor.style
 
         // Keep the first 16 ANSI colors themed, but leave 256-color indexes on
         // the standard xterm cube so CLI theme pickers render selected colors faithfully.
@@ -1180,6 +1218,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         linkProxy.onSizeChanged = { [weak agentAwareTerminalView] in
             guard let view = agentAwareTerminalView else { return }
             view.pty.resize(view.getWindowSize())
+        }
+        linkProxy.onBell = { [weak self] in
+            if self?.config.behavior.audibleBell == true { AudibleBell.ring() }
         }
         terminalView.terminalDelegate = linkProxy
         linkDelegateProxy = linkProxy
@@ -2065,6 +2106,18 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         terminalView.send(txt: text)
     }
 
+    static var hidePointer: () -> Void = { NSCursor.setHiddenUntilMouseMoves(true) }
+
+    /// `[behavior] mouse_autohide`. Called for input Cortland didn't send, which
+    /// can also be a paste or a drop: only a key typed here counts, and one
+    /// with ⌘ is a shortcut.
+    private func hidePointerWhileTyping() {
+        guard config.behavior.mouseAutohide, isTerminalFocused,
+              let event = NSApp.currentEvent, event.type == .keyDown, event.window === view.window,
+              !event.modifierFlags.contains(.command) else { return }
+        Self.hidePointer()
+    }
+
     /// When the person last pressed a key in this pane.
     private(set) var lastKeyAt: Date?
 
@@ -2397,6 +2450,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         // Update font (respecting the current app-wide zoom)
         terminalView.font = terminalFont(for: newConfig)
         terminalView.useBrightColors = newConfig.font.boldIsBright
+        (terminalView as? AgentAwareTerminalView)?.configuredCursorStyle = newConfig.cursor.style
+        if !newConfig.behavior.allowHyperlinks { stopLinkHover() }
 
         applyThemeColors()
         applyTerminalAppearance(newConfig)
