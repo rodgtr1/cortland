@@ -140,7 +140,7 @@ extension Queue {
     public static let sandboxReason = "sandbox denied"
     public static let limitReason = "usage limit"
     public static let idleReason = "idle without reporting"
-    public static let apiErrorReason = "API error"
+    public static let apiErrorReason = "API error in pane"
 
     /// What a blocked item waits on, from the start of its reason: "prompt",
     /// "sandbox", "limit", "idle", "api_error" or "question"; empty unless blocked.

@@ -116,6 +116,17 @@ elif mode == "verify":
     while "second" in os.getcwd() and not os.path.exists(os.path.join(root, "checking")): time.sleep(0.05)
     state["reply"] = ipc({"action": "verify_run", "wait": True})
     save()
+elif mode == "apierrorinline":
+    # The second item's turn ends on an API error while it's still in line.
+    if "second" in os.getcwd():
+        while not os.path.exists(os.path.join(root, "checking")): time.sleep(0.05)
+        threading.Thread(target=ipc, args=({"action": "verify_run", "wait": True},), daemon=True).start()
+        time.sleep(6)
+        print("\u2237 API Error: 500 Internal server error", flush=True)
+        time.sleep(0.5)
+        status("done")
+    else:
+        ipc({"action": "verify_run", "wait": True})
 elif mode == "done":
     status("done")
 elif mode == "limit":
@@ -502,6 +513,23 @@ while True:
         XCTAssertTrue(it.reason.contains("Can't reach the API server"), it.reason)
         XCTAssertTrue(it.reason.contains("(ENOTFOUND)"), it.reason)
         XCTAssertEqual(try status(repo)["running"] as? Bool, true, "an API error doesn't pause the runner")
+    }
+
+    func testAnAPIErrorLeavesTheWaitForChecksOutOfRunningTime() throws {
+        // The first item's checks hold the only permit, so the second's worker is in line when its turn ends.
+        try startDaemon(queue: "idle_timeout = \"1h\"\nheavy_checks = 1\n",
+                        check: "case \"$PWD\" in *first*) touch \(root.path)/checking; sleep 120;; esac")
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("apierrorinline")
+        _ = try addReady(repo, "First")
+        let second = try addReady(repo, "Second")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitForState(repo, second, .blocked, timeout: 40)
+        let it = item(repo, second)
+        XCTAssertEqual(Queue.blockedKind(it), "api_error", it.reason)
+        // Blocking moves the current stretch into ranSecs: the 6 s in line isn't in it.
+        XCTAssertLessThan(it.ranSecs, 5)
     }
 
     func testAnIdleWorkerIsNudgedOnceThenBlocked() throws {

@@ -277,8 +277,10 @@ final class QueueRunnerTests: XCTestCase {
         XCTAssertEqual(Queue.apiErrorLine("// API Error handling\nfunc retry() {}\n"), "", "a heading, not Claude's error")
         var it = QueueItem(id: "q1")
         it.state = .blocked
-        it.reason = "\(Queue.apiErrorReason) in pane ab12: API Error: 500"
+        it.reason = "\(Queue.apiErrorReason) ab12: API Error: 500"
         XCTAssertEqual(Queue.blockedKind(it), "api_error")
+        it.reason = "API error handling: should retry be on?"
+        XCTAssertEqual(Queue.blockedKind(it), "question", "a worker's own question")
     }
 
     // MARK: - auto_resume: in the worker's own conversation

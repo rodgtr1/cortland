@@ -60,7 +60,7 @@ final class QueueLeadTests: XCTestCase {
     func testNoLeadOrNotAQuestionNeverGoesToTheLead() {
         XCTAssertEqual(Queue.routeQuestion(blocked(lead: ""), QueueLeadPane(live: true, agent: true)), QueueLeadRoute())
         XCTAssertEqual(Queue.routeQuestion(blocked(lead: "none"), QueueLeadPane(live: true, agent: true)), QueueLeadRoute())
-        // Prompts, sandbox denials and usage limits are always yours.
+        // Prompts, sandbox denials, usage limits and API errors are always yours.
         for reason in [Queue.promptReason + " in pane abc", "sandbox denied: /etc", Queue.limitReason + ": x",
                        Queue.idleReason] {
             XCTAssertEqual(Queue.routeQuestion(blocked(reason: reason), QueueLeadPane(live: true, agent: true)),
