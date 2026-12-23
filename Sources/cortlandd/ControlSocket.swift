@@ -61,8 +61,8 @@ struct ParkedApproval {
     let alwaysAsk: Bool
     let clientFd: Int32
 
-    func toApprovalListJSON() -> [String: JSONValue] {
-        let diff = TextDiff.diff(old: oldText, new: newText, context: 3)
+    func toApprovalListJSON(contextLines: Int) -> [String: JSONValue] {
+        let diff = TextDiff.diff(old: oldText, new: newText, context: contextLines)
         let lines: [JSONValue] = diff.lines.map { line in
             .object([
                 "kind": .string(line.kind),
@@ -222,6 +222,10 @@ extension DaemonServer {
         // unparseable config file can never leave cortlandd more permissive than Ask.
         approvalConfig = ApprovalConfig(mode: "ask")
         telemetryRates = TelemetryRates.defaults
+        shellProgram = ""
+        shellArgs = []
+        defaultCwd = "~"
+        diffContextLines = 3
         headlessWorkers = false
         queueEnabled = true
         queueSettings = QueueSettings()
@@ -257,6 +261,12 @@ extension DaemonServer {
                 approvalConfig.worktreeAutoApprove = wt
             }
         }
+        if let shell = table["shell"]?.table {
+            if let program = shell["program"]?.string { shellProgram = program }
+            if let args = shell["args"]?.array { shellArgs = args.compactMap(\.string) }
+            if let cwd = shell["default_cwd"]?.string { defaultCwd = cwd }
+        }
+        if let lines = table["diff"]?.table?["context_lines"]?.int { diffContextLines = lines }
         if let headless = table["tasks"]?.table?["headless_workers"]?.bool {
             headlessWorkers = headless
         }
@@ -1563,7 +1573,7 @@ extension DaemonServer {
             let filterPane = paneId.isEmpty ? nil : paneId
             let cards: [JSONValue] = parkedApprovals
                 .filter { filterPane == nil || $0.paneId == filterPane }
-                .map { .object($0.toApprovalListJSON()) }
+                .map { .object($0.toApprovalListJSON(contextLines: diffContextLines)) }
             replyControl(client, ipcOk(["approvals": .array(cards)]))
 
         case "approval_resolve":

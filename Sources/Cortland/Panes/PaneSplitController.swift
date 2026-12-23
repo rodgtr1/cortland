@@ -21,7 +21,8 @@ class PaneSplitController: NSViewController {
     private var rootSplitView: NSSplitView!
     private var panes: [PaneModel] = []
     private var activePaneIndex: Int = 0
-    private let config: Config
+    /// The config now, for the next pane opened: it can change while the tab is open.
+    private let config: () -> Config
     /// The agent view's tab: one worker shown, nothing beside it.
     var takesNoSplits = false
 
@@ -33,9 +34,13 @@ class PaneSplitController: NSViewController {
     // Track all split views we've created (for delegate management)
     private var allSplitViews: Set<NSSplitView> = []
 
-    init(config: Config) {
+    init(config: @escaping () -> Config) {
         self.config = config
         super.init(nibName: nil, bundle: nil)
+    }
+
+    convenience init(config: Config) {
+        self.init(config: { config })
     }
 
     required init?(coder: NSCoder) {
@@ -317,7 +322,7 @@ class PaneSplitController: NSViewController {
         } else {
             newPane = PaneModel()
             newPane.createTerminalViewController(
-                config: config,
+                config: config(),
                 initialDirectory: currentDirectory,
                 command: command
             )

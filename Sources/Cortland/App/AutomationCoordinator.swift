@@ -17,6 +17,8 @@ protocol AutomationHost: DiffApprovalHost {
     /// Effective telemetry rate card ([telemetry] overrides merged over the
     /// built-in defaults), used to price per-pane token usage.
     var telemetryRates: [String: TelemetryRate] { get }
+    /// `[diff] context_lines`, for the edits `approval_list` shows.
+    var diffContextLines: Int { get }
 
     func automationSplitController(forTab tabID: UUID) -> PaneSplitController?
     /// Returns false when the tab cap refused the tab.
@@ -42,6 +44,7 @@ protocol AutomationHost: DiffApprovalHost {
 }
 
 extension AutomationHost {
+    var diffContextLines: Int { DiffConfig().contextLines }
     func automationClosePane(_ pane: PaneModel) {}
     func automationRaiseAttention(paneID: UUID?, approvals: Bool) {}
     func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {}
@@ -714,10 +717,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     private func handleApprovalList(paneID: UUID?, completion: @escaping @Sendable (IPCResponse) -> Void) {
         let home = NSHomeDirectory()
+        let contextLines = host?.diffContextLines ?? DiffConfig().contextLines
         let cards: [IPCApprovalCard] = ApprovalQueue.shared.pending.compactMap { entry in
             if let paneID, entry.paneID != paneID { return nil }
             let numericID = entry.daemonID ?? entry.localID
-            let diff = TextDiff.diff(old: entry.old, new: entry.new, context: 3)
+            let diff = TextDiff.diff(old: entry.old, new: entry.new, context: contextLines)
             let nsPath = entry.path as NSString
             let dirRaw = nsPath.deletingLastPathComponent
             let dir = dirRaw == home ? "~" : (dirRaw.hasPrefix(home + "/") ? "~" + dirRaw.dropFirst(home.count) : dirRaw)

@@ -1,4 +1,5 @@
 import AppKit
+import CortlandCore
 import CortlandDaemonProtocol
 import CortlandTelemetryCore
 
@@ -152,6 +153,8 @@ final class TabController: NSObject {
     @discardableResult
     func createNewTab(workingDirectory: String? = nil, command: [String]? = nil, byUser: Bool = false) -> Bool {
         let startDirectory = workingDirectory ?? currentWorkingDirectoryForNewTerminal()
+            ?? PaneLaunch.configuredDirectory(
+                config.shell.defaultCwd, home: FileManager.default.homeDirectoryForCurrentUser.path)
 
         let tab = TabModel()
         if let firstPane = tab.panes.first {
@@ -194,7 +197,7 @@ final class TabController: NSObject {
         if !activate && !tabs.isEmpty {
             tab.isActive = false
             tabs.insert(tab, at: insertIndex)
-            let paneSplitController = PaneSplitController(config: config)
+            let paneSplitController = PaneSplitController(config: { [weak self] in self?.config ?? Config() })
             paneSplitController.takesNoSplits = tab.isAgentView
             paneSplitController.delegate = self
             tabSplitControllers[tab.id] = paneSplitController
@@ -217,7 +220,7 @@ final class TabController: NSObject {
         tabs.insert(tab, at: insertIndex)
         activeTabIndex = insertIndex
 
-        let paneSplitController = PaneSplitController(config: config)
+        let paneSplitController = PaneSplitController(config: { [weak self] in self?.config ?? Config() })
         paneSplitController.takesNoSplits = tab.isAgentView
         paneSplitController.delegate = self
         currentSplitController = paneSplitController

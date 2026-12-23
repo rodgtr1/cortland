@@ -374,9 +374,127 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
     /// delegate method (the wheel goes through a different one), so it is
     /// exactly the moment to check.
     override func scrolled(source terminal: Terminal, yDisp: Int) {
+        keepPlace(in: terminal)
         super.scrolled(source: terminal, yDisp: yDisp)
         guard selectionActive, SelectionGesture.scrollMovedExistingLines(in: terminal) else { return }
         selectNone()
+    }
+
+    // MARK: - Scrolling
+
+    /// `[behavior] scroll_on_output` and `scroll_on_keystroke`.
+    var scrollsOnOutput = false
+    var scrollsOnKeystroke = true
+
+    /// The line at the top of the view while it's scrolled up, and its row.
+    /// Lines keep their identity until they drop off the top, so this finds the
+    /// text again when a full scrollback moves it up a row.
+    private var place: (line: BufferLine, row: Int)?
+    private var scrollback = ScrollbackRows()
+    private var isTakingOutput = false
+
+    /// Notes what the person is reading, before output that could move it.
+    private func notePlace() {
+        let terminal = getTerminal()
+        // The normal screen's place waits for a full-screen program to end.
+        if terminal.isCurrentBufferAlternate { return }
+        scrollback.update(from: terminal)
+        place = nil
+        guard !isReplaying, scrollback.isScrolledUp(terminal) else { return }
+        if scrollsOnOutput {
+            scroll(toPosition: 1)
+        } else {
+            let row = terminal.buffer.yDisp
+            place = scrollback.line(row, in: terminal).map { ($0, row) }
+        }
+    }
+
+    /// SwiftTerm has just scrolled a line, which always takes the view to the
+    /// bottom. Goes back to the place before anything is drawn.
+    private func keepPlace(in terminal: Terminal) {
+        if terminal.isCurrentBufferAlternate { return }
+        scrollback.update(from: terminal)
+        guard let (line, row) = place else { return }
+        if scrollback.line(row, in: terminal) === line {
+            terminal.buffer.yDisp = row
+        } else if scrollback.line(row - 1, in: terminal) === line {
+            place = (line, row - 1)
+            terminal.buffer.yDisp = row - 1
+        } else if row == 0, scrollback.dropped > 0, let oldest = scrollback.line(0, in: terminal) {
+            // It was the oldest line, and is gone: on to the next.
+            place = (oldest, 0)
+            terminal.buffer.yDisp = 0
+        } else {
+            // The program cleared the scrollback.
+            place = nil
+        }
+    }
+
+    /// The view's row before the last scroll that output didn't cause.
+    private var rowBeforeScroll: (row: Int, event: NSEvent?)?
+    /// The view's row as of the last output, scroll or resize.
+    private var lastRow = 0
+    private var isSendingText = false
+
+    /// Call when the view may have moved without scrolling, as in a resize.
+    func noteRow() { lastRow = getTerminal().buffer.yDisp }
+
+    /// The person scrolled, or something scrolled for them: find, a jump to a
+    /// prompt, or SwiftTerm as it sends a key.
+    override func scrolled(source: TerminalView, position: Double) {
+        if isTakingOutput { return }
+        let terminal = getTerminal()
+        rowBeforeScroll = (lastRow, NSApp.currentEvent)
+        // While a program holds back a frame (CSI 2026), the view shows a copy,
+        // whose last row the screen may have passed.
+        if position >= 1, !terminal.isCurrentBufferAlternate {
+            scrollback.update(from: terminal)
+            terminal.buffer.yDisp = scrollback.liveTop(of: terminal)
+        }
+        noteRow()
+    }
+
+    /// Input is on its way. SwiftTerm has already scrolled to the cursor if that
+    /// was out of view.
+    private func scrollForKeystroke() {
+        let terminal = getTerminal()
+        if terminal.isCurrentBufferAlternate { return }
+        if scrollsOnKeystroke {
+            scrollback.update(from: terminal)
+            if scrollback.isScrolledUp(terminal) { scroll(toPosition: 1) }
+        } else if let before = rowBeforeScroll,
+                  isSendingText || (before.event != nil && before.event === NSApp.currentEvent) {
+            scrollTo(row: before.row)
+        }
+        rowBeforeScroll = nil
+    }
+
+    /// Runs `send`, which sends text without a key event of its own. A scroll
+    /// inside it is SwiftTerm's.
+    func sendingText(_ send: () -> Void) {
+        rowBeforeScroll = nil
+        isSendingText = true
+        defer { isSendingText = false }
+        send()
+    }
+
+    override func paste(_ sender: Any) {
+        sendingText { super.paste(sender) }
+    }
+
+    /// The live screen's top row, wherever the view is scrolled.
+    var liveTop: Int {
+        let terminal = getTerminal()
+        if terminal.isCurrentBufferAlternate { return terminal.buffer.yDisp }
+        scrollback.update(from: terminal)
+        return scrollback.liveTop(of: terminal)
+    }
+
+    /// A row of the live screen, wherever the view is scrolled.
+    func liveLine(row: Int) -> BufferLine? {
+        let terminal = getTerminal()
+        if terminal.isCurrentBufferAlternate { return terminal.getLine(row: row) }
+        return scrollback.line(liveTop + row, in: terminal)
     }
 
     /// Bytes of a multibyte UTF-8 rune that arrived split across PTY reads,
@@ -384,9 +502,35 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
     /// display; this only affects the decoded `onOutput` detection stream.
     private var utf8Carry: [UInt8] = []
 
+    // MARK: - Cursor style
+
+    /// `[cursor]`'s style: shown until the program chooses one, and again once
+    /// it resets it.
+    var configuredCursorStyle = CursorStyle.blinkBlock {
+        didSet {
+            if !cursorStyleScanner.programChoseStyle { getTerminal().setCursorStyle(configuredCursorStyle) }
+        }
+    }
+    private var cursorStyleScanner = CursorStyleScanner()
+
     override func dataReceived(slice: ArraySlice<UInt8>) {
-        // The terminal display always receives the raw bytes, untouched.
-        super.dataReceived(slice: slice)
+        // The terminal display always receives the raw bytes, untouched. It
+        // gets them in parts only to put the configured cursor back after a
+        // reset, before what follows it.
+        notePlace()
+        isTakingOutput = true
+        var rest = slice
+        while let end = cursorStyleScanner.endOfNextReset(in: rest) {
+            super.dataReceived(slice: rest[..<end])
+            getTerminal().setCursorStyle(configuredCursorStyle)
+            rest = rest[end...]
+        }
+        if !rest.isEmpty { super.dataReceived(slice: rest) }
+        isTakingOutput = false
+        // SwiftTerm marks what changed by its row on the live screen, which isn't
+        // where a view that is scrolled up shows it.
+        if place != nil { getTerminal().updateFullScreen() }
+        noteRow()
 
         guard onOutput != nil else { return }
         utf8Carry.append(contentsOf: slice)
@@ -488,10 +632,16 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
         if !isEmulatorSending, !MouseReportClassifier.isTerminalGeneratedReport(outgoing) {
             onInput?(outgoing)
         }
+        if !isEmulatorSending { scrollForKeystroke() }
         pty.send(outgoing)
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
+        // Dictation and the character palette come here without a key event.
+        sendingText { insertTypedText(string, replacementRange: replacementRange) }
+    }
+
+    private func insertTypedText(_ string: Any, replacementRange: NSRange) {
         let flags = getTerminal().keyboardEnhancementFlags
         if !flags.isEmpty, !flags.contains(.reportAllKeys),
            let text = (string as? String) ?? (string as? NSAttributedString)?.string,
@@ -600,7 +750,7 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
 
         let urls = Self.fileURLs(on: pasteboard)
         if !urls.isEmpty {
-            send(txt: TerminalDropPaths.typedText(for: urls.map(\.path)))
+            sendingText { send(txt: TerminalDropPaths.typedText(for: urls.map(\.path))) }
             return true
         }
 
@@ -612,7 +762,7 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
         }
         do {
             let url = try ImagePasteStore.store(png: png)
-            send(txt: TerminalDropPaths.typedText(for: [url.path]))
+            sendingText { send(txt: TerminalDropPaths.typedText(for: [url.path])) }
             return true
         } catch {
             Log.debug("🖼️ Failed to write dropped image: \(error)", category: "terminal")
@@ -954,6 +1104,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
         let hasCommand = event.modifierFlags.contains(.command)
 
+        // With links off, a ⌘+click is still kept from the app inside, which
+        // could open the link itself.
+        guard config.behavior.allowHyperlinks else { return hasCommand ? nil : event }
+
         if hasCommand, handleCommandClick(col: col, row: row) {
             return nil
         }
@@ -991,8 +1145,21 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// SwiftTerm's default handler passes raw terminal text to `NSWorkspace`,
     /// which answers a schemeless path with -50 and a Finder alert.
     func activateLink(_ raw: String) {
-        guard let target = linkTarget(for: raw) else { return }
+        guard config.behavior.allowHyperlinks, let target = linkTarget(for: raw) else { return }
         activate(target)
+    }
+
+    /// The terminal view passes this on once it has handled it itself.
+    /// Pressing ⌘ is what makes it look for links under the pointer.
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        if !config.behavior.allowHyperlinks { stopLinkHover() }
+    }
+
+    /// Ends SwiftTerm's ⌘-hover: the underline and the address it shows. It has
+    /// no setting that turns them off, but the pointer leaving does it.
+    private func stopLinkHover() {
+        terminalView.mouseExited(with: NSEvent())
     }
 
     private func linkTarget(for raw: String) -> TerminalLinkTarget? {
@@ -1139,6 +1306,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             // Read now, not on the hop: the flag is up only during the send.
             let programmatic = self?.isProgrammaticSend ?? false
             if Thread.isMainThread {
+                if !programmatic { self?.hidePointerWhileTyping() }
                 self?.handleTerminalInput(bytes[...], programmatic: programmatic)
             } else {
                 DispatchQueue.main.async {
@@ -1150,6 +1318,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         terminalView.translatesAutoresizingMaskIntoConstraints = false
         terminalView.font = font
         terminalView.useBrightColors = config.font.boldIsBright
+        agentAwareTerminalView.configuredCursorStyle = config.cursor.style
+        agentAwareTerminalView.scrollsOnOutput = config.behavior.scrollOnOutput
+        agentAwareTerminalView.scrollsOnKeystroke = config.behavior.scrollOnKeystroke
 
         // Keep the first 16 ANSI colors themed, but leave 256-color indexes on
         // the standard xterm cube so CLI theme pickers render selected colors faithfully.
@@ -1179,7 +1350,11 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         }
         linkProxy.onSizeChanged = { [weak agentAwareTerminalView] in
             guard let view = agentAwareTerminalView else { return }
+            view.noteRow()
             view.pty.resize(view.getWindowSize())
+        }
+        linkProxy.onBell = { [weak self] in
+            if self?.config.behavior.audibleBell == true { AudibleBell.ring() }
         }
         terminalView.terminalDelegate = linkProxy
         linkDelegateProxy = linkProxy
@@ -1215,9 +1390,17 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.path
         let baseEnv = Terminal.getEnvironmentVariables()
         let extraEnv = TestProcess.isRunning ? TestProcess.shellEnvironment : []
+        let shell = PaneLaunch.configuredShell(
+            program: config.shell.program,
+            arguments: config.shell.args,
+            loginShell: getShell(),
+            home: homeDirectory,
+            log: { Log.error($0, category: "terminal") }
+        )
         let plan = PaneLaunch.build(PaneLaunch.Request(
             paneID: paneID.uuidString.lowercased(),
-            shell: getShell(),
+            shell: shell.path,
+            shellArguments: shell.arguments,
             startDirectory: initialDirectory,
             homeDirectory: homeDirectory,
             command: initialCommand,
@@ -1991,21 +2174,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         commandRecorder.recentRecords(limit: limit)
     }
 
-    /// The cursor's absolute row in the scrollback buffer, derived from
-    /// public SwiftTerm API (yBase itself is not exposed).
+    /// The cursor's absolute row in the scrollback buffer.
     private func absoluteCursorRow() -> Int? {
-        let buffer = terminalView.getTerminal().buffer
-
-        // Pinned at the bottom (or no scrollback yet): yDisp == yBase.
-        if !terminalView.canScroll || terminalView.scrollPosition >= 1.0 {
-            return buffer.yDisp + buffer.y
-        }
-
-        // Scrolled up: recover yBase from scrollPosition = yDisp / maxScrollback.
-        let position = terminalView.scrollPosition
-        guard position > 0, buffer.yDisp > 0 else { return nil }
-        let yBase = Int((Double(buffer.yDisp) / position).rounded())
-        return yBase + buffer.y
+        guard let view = terminalView as? AgentAwareTerminalView else { return nil }
+        return view.liveTop + view.getTerminal().buffer.y
     }
 
     /// Scrolls so the most recent prompt above the current view lands at the top.
@@ -2062,7 +2234,19 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     private func sendProgrammatically(_ text: String) {
         isProgrammaticSend = true
         defer { isProgrammaticSend = false }
-        terminalView.send(txt: text)
+        (terminalView as? AgentAwareTerminalView)?.sendingText { terminalView.send(txt: text) }
+    }
+
+    static var hidePointer: () -> Void = { NSCursor.setHiddenUntilMouseMoves(true) }
+
+    /// `[behavior] mouse_autohide`. Called for input Cortland didn't send, which
+    /// can also be a paste or a drop: only a key typed here counts, and one
+    /// with ⌘ is a shortcut.
+    private func hidePointerWhileTyping() {
+        guard config.behavior.mouseAutohide, isTerminalFocused,
+              let event = NSApp.currentEvent, event.type == .keyDown, event.window === view.window,
+              !event.modifierFlags.contains(.command) else { return }
+        Self.hidePointer()
     }
 
     /// When the person last pressed a key in this pane.
@@ -2159,7 +2343,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         // prompt higher in the viewport's scrollback from looking current.
         let firstRow = max(0, terminal.rows - 12)
         for row in firstRow..<terminal.rows {
-            if let line = terminal.getLine(row: row) {
+            // What the program shows now, even while the person is scrolled up.
+            if let line = (terminalView as? AgentAwareTerminalView)?.liveLine(row: row) {
                 // Dim/gray suggestion text at the cursor (Claude Code's
                 // autosuggest, shell autosuggestions) reads identically to
                 // typed input once flattened; mark it so agents monitoring
@@ -2397,6 +2582,13 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         // Update font (respecting the current app-wide zoom)
         terminalView.font = terminalFont(for: newConfig)
         terminalView.useBrightColors = newConfig.font.boldIsBright
+        if let view = terminalView as? AgentAwareTerminalView {
+            view.configuredCursorStyle = newConfig.cursor.style
+            view.scrollsOnOutput = newConfig.behavior.scrollOnOutput
+            view.scrollsOnKeystroke = newConfig.behavior.scrollOnKeystroke
+            view.noteRow()
+        }
+        if !newConfig.behavior.allowHyperlinks { stopLinkHover() }
 
         applyThemeColors()
         applyTerminalAppearance(newConfig)

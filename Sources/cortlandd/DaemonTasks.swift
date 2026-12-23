@@ -1989,9 +1989,18 @@ extension DaemonServer {
             effectiveMode = synced.mode
             modeFilePath = synced.modeFilePath
         }
+        let shell = PaneLaunch.configuredShell(
+            program: shellProgram,
+            arguments: shellArgs,
+            loginShell: PaneLaunch.defaultLoginShell(),
+            home: home,
+            log: DaemonLog.write
+        )
         let plan = PaneLaunch.build(PaneLaunch.Request(
             paneID: paneId,
-            startDirectory: cwd.isEmpty ? home : cwd,
+            shell: shell.path,
+            shellArguments: shell.arguments,
+            startDirectory: cwd.isEmpty ? PaneLaunch.configuredDirectory(defaultCwd, home: home) : cwd,
             homeDirectory: home,
             command: command,
             baseEnvironment: baseEnv,

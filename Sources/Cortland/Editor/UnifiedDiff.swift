@@ -1,3 +1,4 @@
+import CortlandCore
 import Foundation
 
 /// Produces unified-diff text for a proposed edit, for rendering through
@@ -5,8 +6,9 @@ import Foundation
 /// agents panel's approvals queue renders the same diff inline.
 nonisolated enum UnifiedDiff {
     /// Diffs two strings with /usr/bin/diff. Falls back to a whole-file
-    /// remove/add diff if that fails.
-    static func text(old: String, new: String, path: String) -> String {
+    /// remove/add diff if that fails. `context` is the number of unchanged
+    /// lines around each change.
+    static func text(old: String, new: String, path: String, context: Int = 3) -> String {
         let temp = FileManager.default.temporaryDirectory
         let oldURL = temp.appendingPathComponent("cortland-diff-old-\(UUID().uuidString)")
         let newURL = temp.appendingPathComponent("cortland-diff-new-\(UUID().uuidString)")
@@ -22,7 +24,7 @@ nonisolated enum UnifiedDiff {
 
             let result = try ProcessRunner.shared.run(
                 executableURL: URL(fileURLWithPath: "/usr/bin/diff"),
-                arguments: ["-u", oldURL.path, newURL.path]
+                arguments: ["-U", "\(TextDiff.contextLines(context))", oldURL.path, newURL.path]
             )
 
             // diff exits 1 when files differ — that's the expected case.

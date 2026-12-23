@@ -23,6 +23,8 @@ protocol SidebarContainerDelegate: AnyObject {
     func sidebarContainer(_ container: SidebarContainerView, didRequestOpenWorktree path: String, command: [String]?)
     /// Retarget the active tab's open changes pane to `repositoryPath`.
     func sidebarContainer(_ container: SidebarContainerView, didRequestRetargetChanges repositoryPath: String)
+    /// `[diff] context_lines`, for the edits waiting for review.
+    func sidebarContainerDiffContextLines(_ container: SidebarContainerView) -> Int
     /// Workers cortlandd runs with no pane, for the Agents inbox.
     func sidebarContainerHeadless(_ container: SidebarContainerView) -> [AgentDashboardViewController.HeadlessEntry]
     /// Show a headless worker in the agent view, titled `title`, or with
@@ -41,6 +43,7 @@ protocol SidebarContainerDelegate: AnyObject {
 }
 
 extension SidebarContainerDelegate {
+    func sidebarContainerDiffContextLines(_ container: SidebarContainerView) -> Int { DiffConfig().contextLines }
     func sidebarContainerHeadless(_ container: SidebarContainerView) -> [AgentDashboardViewController.HeadlessEntry] { [] }
     func sidebarContainer(_ container: SidebarContainerView, didOpenHeadless paneID: UUID, title: String, keep: Bool) {}
     func sidebarContainerCloseAgentView(_ container: SidebarContainerView) -> Bool { false }
@@ -602,6 +605,10 @@ extension SidebarContainerView: AgentDashboardDelegate {
 
     func agentDashboard(_ dashboard: AgentDashboardViewController, didSelectPane paneID: UUID) {
         delegate?.sidebarContainer(self, didRequestFocusPane: paneID)
+    }
+
+    func agentDashboardDiffContextLines(_ dashboard: AgentDashboardViewController) -> Int {
+        delegate?.sidebarContainerDiffContextLines(self) ?? DiffConfig().contextLines
     }
 
     func agentDashboardHeadless(_ dashboard: AgentDashboardViewController) -> [AgentDashboardViewController.HeadlessEntry] {

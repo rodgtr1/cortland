@@ -1686,3 +1686,103 @@ extension DaemonControl2aTests {
         XCTAssertNotNil((ping["result"] as? [String: Any])?["build_id"] as? String)
     }
 }
+
+// MARK: - [shell] and [diff] in config.toml
+
+extension DaemonControl2aTests {
+    /// Starts cortlandd with `config` and `home/myshell`, a stand-in shell that
+    /// writes its folder and arguments, one per line, to `out`.
+    private func startDaemonWithShell(_ config: String) throws {
+        let shell = root.appendingPathComponent("myshell")
+        try """
+        #!/bin/sh
+        { pwd -P; printf '%s\\n' "$@"; } > "$HOME/out.part"
+        mv "$HOME/out.part" "$HOME/out"
+        exec sleep 30
+
+        """.write(to: shell, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shell.path)
+        try config.write(toFile: configPath, atomically: true, encoding: .utf8)
+        try startDaemon()
+    }
+
+    /// What the stand-in shell of a pane split from `source` was given.
+    private func shellOutput(source: String, command: [String]? = nil, cwd: String? = nil) throws -> [String] {
+        let out = root.appendingPathComponent("out").path
+        try? FileManager.default.removeItem(atPath: out)
+        var request: [String: Any] = ["action": "pane_split", "pane_id": source, "direction": "right"]
+        request["command"] = command
+        request["cwd"] = cwd
+        let reply = try sendControl(request)
+        XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+        try waitUntil("the shell wrote what it was given") { FileManager.default.fileExists(atPath: out) }
+        return try String(contentsOfFile: out, encoding: .utf8).split(separator: "\n").map(String.init)
+    }
+
+    func testAPaneCortlanddStartsRunsTheConfiguredShell() throws {
+        try startDaemonWithShell("""
+        [shell]
+        program = "~/myshell"
+        args = ["--one", "two words"]
+        """)
+        let source = "33333333-4444-4555-8666-777777777701"
+        _ = try spawnDaemonSession(paneId: source)
+        let folder = "/private" + root.path
+        XCTAssertEqual(try shellOutput(source: source), [folder, "--one", "two words"])
+        XCTAssertEqual(try shellOutput(source: source, command: ["echo", "hi"]),
+                       [folder, "-i", "-c", PaneLaunch.workerLaunchScript, "-myshell", "echo", "hi"])
+    }
+
+    func testAPaneCortlanddStartsWithNoFolderStartsInTheDefaultOne() throws {
+        let work = root.appendingPathComponent("work")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        try startDaemonWithShell("[shell]\nprogram = \"~/myshell\"\ndefault_cwd = \"~/work\"\n")
+        // It was started in no folder, and the process leading its foreground job
+        // is gone, so there's none to take from it.
+        let source = "33333333-4444-4555-8666-777777777702"
+        _ = try spawnDaemonSession(paneId: source, args: ["-c", "set -m; true | { sleep 0.3; touch \"$HOME/ready\"; exec sleep 30; }"],
+                                   cwd: "")
+        try waitUntil("only the job's second process is left") {
+            FileManager.default.fileExists(atPath: self.root.appendingPathComponent("ready").path)
+        }
+        XCTAssertEqual(try shellOutput(source: source), ["/private" + work.path])
+        XCTAssertEqual(try shellOutput(source: source, cwd: root.path), ["/private" + root.path])
+    }
+
+    func testAPaneCortlanddStartsWithAMissingShellGetsTheLoginShell() throws {
+        try "[shell]\nprogram = \"/no/such/shell\"\nargs = [\"--no-such-option\"]\n"
+            .write(toFile: configPath, atomically: true, encoding: .utf8)
+        try startDaemon()
+        let source = "33333333-4444-4555-8666-777777777703"
+        _ = try spawnDaemonSession(paneId: source)
+        let reply = try sendControl(["action": "pane_split", "pane_id": source, "direction": "right"])
+        let pane = try XCTUnwrap(((reply["result"] as? [String: Any])?["pane"] as? [String: Any])?["pane_id"] as? String)
+        let marker = root.appendingPathComponent("ran").path
+        _ = try sendControl(["action": "pane_run", "pane_id": pane, "text": "touch \(marker)"])
+        try waitUntil("the login shell runs a command", timeout: 15) { FileManager.default.fileExists(atPath: marker) }
+        let log = try String(contentsOfFile: root.path + "/Library/Logs/Cortland/cortlandd.log", encoding: .utf8)
+        XCTAssertTrue(log.contains("\"/no/such/shell\" isn't an executable file"), log)
+    }
+
+    func testContextLinesInCortlanddsApprovalList() throws {
+        let old = (1...41).map { "line \($0)\n" }.joined()
+        let new = old.replacingOccurrences(of: "line 21\n", with: "changed\n")
+        for (config, expected) in [("", 6), ("context_lines = 0", 0), ("context_lines = 3", 6),
+                                   ("context_lines = 10", 20), ("context_lines = -1", 0)] {
+            try "[diff]\n\(config)\n".write(toFile: configPath, atomically: true, encoding: .utf8)
+            try startDaemon()
+            _ = try openControlRaw(["action": "show_diff", "path": root.appendingPathComponent("a.txt").path,
+                                    "old": old, "new": new])
+            var lines: [[String: Any]] = []
+            try waitUntil("the edit waits") {
+                let list = try self.sendControl(["action": "approval_list"])
+                let cards = (list["result"] as? [String: Any])?["approvals"] as? [[String: Any]] ?? []
+                lines = cards.first?["lines"] as? [[String: Any]] ?? []
+                return !cards.isEmpty
+            }
+            XCTAssertEqual(lines.filter { $0["kind"] as? String == "ctx" }.count, expected, config)
+            daemon?.terminate()
+            daemon?.waitUntilExit()
+        }
+    }
+}

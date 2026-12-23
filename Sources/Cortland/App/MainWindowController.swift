@@ -1255,6 +1255,8 @@ extension MainWindowController: SidebarContainerDelegate {
         tabs.filter { !$0.isAgentView }
     }
 
+    func sidebarContainerDiffContextLines(_ container: SidebarContainerView) -> Int { diffContextLines }
+
     func sidebarContainerHeadless(_ container: SidebarContainerView) -> [AgentDashboardViewController.HeadlessEntry] {
         guard let coordinator = automationCoordinator else { return [] }
         let viewing = tabs[safe: activeTabIndex]?.isAgentView == true ? tabController.agentViewPane : nil
@@ -2420,6 +2422,8 @@ extension MainWindowController: AutomationHost {
     var telemetryRates: [String: TelemetryRate] {
         config.telemetry?.resolvedRates() ?? TelemetryRates.defaults
     }
+
+    var diffContextLines: Int { config.diff.contextLines }
 
     /// Working directory of the pane with `paneID`, searched across all tabs, or
     /// nil when it can't be found. Feeds worktree-scoped auto-approve.

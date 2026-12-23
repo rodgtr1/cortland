@@ -21,6 +21,8 @@ public enum PaneLaunch {
     public struct Request: Sendable {
         public var paneID: String
         public var shell: String
+        /// `[shell] args`, for a pane with no command.
+        public var shellArguments: [String]
         public var startDirectory: String?
         public var homeDirectory: String
         public var command: [String]?
@@ -35,6 +37,7 @@ public enum PaneLaunch {
         public init(
             paneID: String,
             shell: String = PaneLaunch.defaultLoginShell(),
+            shellArguments: [String] = [],
             startDirectory: String? = nil,
             homeDirectory: String = NSHomeDirectory(),
             command: [String]? = nil,
@@ -48,6 +51,7 @@ public enum PaneLaunch {
         ) {
             self.paneID = paneID
             self.shell = shell
+            self.shellArguments = shellArguments
             self.startDirectory = startDirectory
             self.homeDirectory = homeDirectory
             self.command = command
@@ -86,6 +90,43 @@ public enum PaneLaunch {
             return envShell
         }
         return "/bin/zsh"
+    }
+
+    /// The shell and arguments `[shell] program` and `args` give a new pane.
+    /// With no program that's `loginShell`. A program that isn't an executable
+    /// file is `loginShell` too, so there's always a terminal: `log` says so,
+    /// and the arguments go, since another shell may refuse to start with them.
+    public static func configuredShell(
+        program: String,
+        arguments: [String],
+        loginShell: String,
+        home: String,
+        log: (String) -> Void
+    ) -> (path: String, arguments: [String]) {
+        guard !program.isEmpty else { return (loginShell, arguments) }
+        let path = expandingHome(program, home: home)
+        var isDirectory: ObjCBool = false
+        if path.hasPrefix("/"),
+           FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue,
+           FileManager.default.isExecutableFile(atPath: path) {
+            return (path, arguments)
+        }
+        log("[shell] program \"\(program)\" isn't an executable file; using the login shell, \(loginShell), without [shell] args")
+        return (loginShell, [])
+    }
+
+    /// The folder `[shell] default_cwd` names, or `home` when it isn't there.
+    public static func configuredDirectory(_ directory: String, home: String) -> String {
+        let path = expandingHome(directory, home: home)
+        var isDirectory: ObjCBool = false
+        guard path.hasPrefix("/"),
+              FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue
+        else { return home }
+        return path
+    }
+
+    private static func expandingHome(_ path: String, home: String) -> String {
+        path == "~" || path.hasPrefix("~/") ? home + path.dropFirst() : path
     }
 
     public static func defaultApprovalModeFilePath(home: String = NSHomeDirectory()) -> String {
@@ -354,7 +395,7 @@ public enum PaneLaunch {
         } else {
             return Plan(
                 executable: shell,
-                args: [],
+                args: request.shellArguments,
                 execName: shellIdiom,
                 environment: environment,
                 workingDirectory: workingDirectory,
