@@ -662,6 +662,7 @@ extension DaemonServer {
     func queueAcceptItem(_ root: String, _ it: inout QueueItem, by: String, text: String, commit: String) -> String {
         let qdir = Queue.queueDir(root)
         var error = ""
+        let before = queueReadySnap(root, stack: it.stack)
         guard Queue.apply(&it, .accept, error: &error) else { return error }
         it.finished = Queue.now()
         it.acceptedBy = by == "you" ? "you" : "agent"
@@ -674,8 +675,81 @@ extension DaemonServer {
             logToTask(t.id, from: by, to: t.workers[i].label, kind: "accepted", text: said.isEmpty ? "Accepted." : said)
         }
         queueEndRun(root, taskId: it.task, workerId: it.workerId, id: it.id, state: it.state.rawValue)
+        if it.stack.isEmpty { queueLooseReadyCheck(root, it.id, before: before) }
+        else { queueStackReadyCheck(root, it.stack, before: before) }
         queueTick(root)
         return ""
+    }
+
+    // MARK: - Ready for a PR
+
+    /// The queue's files as they stand (no git), taken before an accept or a
+    /// drop to compare with after it. `stack` is empty for a loose item.
+    struct QueueReadySnap {
+        var stack: QueueStack?
+        var items: [QueueItem]
+    }
+
+    func queueReadySnap(_ root: String, stack: String) -> QueueReadySnap {
+        let qdir = Queue.queueDir(root)
+        return QueueReadySnap(stack: stack.isEmpty ? nil : QI.stackOf(qdir, stack), items: Queue.loadItems(qdir))
+    }
+
+    /// After an accept or drop: tells you, once, when it left the stack ready
+    /// on a branch it wasn't ready on before, unless you dismissed that one.
+    /// Both states are read when called; only the default branch (git) is found
+    /// off the loop, so the event comes a moment later.
+    func queueStackReadyCheck(_ root: String, _ stack: String, before: QueueReadySnap) {
+        let after = queueReadySnap(root, stack: stack)
+        guard let st = after.stack else { return }
+        inBackground({ QI.defaultBranch(root) }) { [weak self] def in
+            let rd = Queue.stackReady(st, items: after.items, defaultBranch: def)
+            guard let self, rd.ready, !rd.dismissed else { return }
+            if let old = before.stack {
+                let was = Queue.stackReady(old, items: before.items, defaultBranch: def)
+                if was.ready && was.branch == rd.branch { return }
+            }
+            let accepted = rd.fixes.isEmpty ? "Every phase is accepted" : "Every phase and fix is accepted"
+            self.queueChanged(root, needs: [
+                "kind": .string("stack_ready"), "id": .string(stack), "stack": .string(stack),
+                "title": .string(st.title.isEmpty ? stack : st.title), "state": .string("done"),
+                "branch": .string(rd.branch), "base": .string(rd.base),
+                "open_fixes": .number(Double(rd.openFixes.count)),
+                "reason": .string("\(accepted): \(rd.branch) onto \(rd.base) for one PR."),
+                "repo": .string((root as NSString).lastPathComponent),
+            ])
+        }
+    }
+
+    /// The same for the loose item whose chain `id` (it, or a fix at any
+    /// depth) is in: ready at a branch and commit it wasn't before, and its PR
+    /// doesn't have that commit yet.
+    func queueLooseReadyCheck(_ root: String, _ id: String, before: QueueReadySnap) {
+        let items = queueReadySnap(root, stack: "").items
+        guard let it = items.first(where: { $0.id == id }) else { return }
+        let rootId = Queue.looseRootOf(it, items)
+        guard let owner = items.first(where: { $0.id == rootId }) else { return }
+        inBackground({ QI.defaultBranch(root) }) { [weak self] def in
+            let rd = Queue.looseReady(owner, items: items, defaultBranch: def)
+            guard let self, rd.ready, !rd.dismissed, !rd.prCurrent else { return }
+            if let old = before.items.first(where: { $0.id == owner.id }) {
+                let was = Queue.looseReady(old, items: before.items, defaultBranch: def)
+                if was.ready && was.branch == rd.branch && was.commit == rd.commit { return }
+            }
+            var reason = "Accepted: \(rd.branch) onto \(rd.base) for a PR."
+            if !rd.prUrl.isEmpty {
+                let n = Queue.prNumber(rd.prUrl)
+                reason = "\(rd.commitOf) accepted since \(n > 0 ? "PR #\(n)" : "its PR") was published: "
+                    + "Update PR moves it to \(rd.commit.prefix(7))."
+            }
+            self.queueChanged(root, needs: [
+                "kind": .string("loose_ready"), "id": .string(owner.id), "title": .string(owner.title),
+                "state": .string("done"), "branch": .string(rd.branch), "commit": .string(rd.commit),
+                "base": .string(rd.base), "pr_url": .string(rd.prUrl),
+                "open_fixes": .number(Double(rd.openFixes.count)), "reason": .string(reason),
+                "repo": .string((root as NSString).lastPathComponent),
+            ])
+        }
     }
 
     /// Feedback that couldn't be delivered is kept for Send back to try again with.

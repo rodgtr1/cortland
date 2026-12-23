@@ -519,6 +519,13 @@ extension DaemonServer {
 
         case "queue_drop":
             var dropped: [String] = []
+            // Dropping a stack's last open item, or a loose item's fix, can
+            // leave the rest ready for a PR.
+            let items = Queue.loadItems(qdir)
+            var stacksBefore: [String: QueueReadySnap] = [:]
+            for it in targets where !it.stack.isEmpty && stacksBefore[it.stack] == nil {
+                stacksBefore[it.stack] = queueReadySnap(root, stack: it.stack)
+            }
             for var it in targets {
                 if !single && (it.state == .done || it.state == .dropped) { continue }
                 var error = ""
@@ -533,6 +540,10 @@ extension DaemonServer {
                 queueCancelChecks(root, it.id)
                 if Queue.started(wasState) || wasState == .done { queueMarkStale(root, it.id) }
             }
+            for (sid, before) in stacksBefore { queueStackReadyCheck(root, sid, before: before) }
+            // By the chain as it was: a dropped fix is no longer in it.
+            let loose = Set(items.filter { dropped.contains($0.id) && !$0.fixOf.isEmpty }.map { Queue.looseRootOf($0, items) })
+            for id in loose where !id.isEmpty { queueLooseReadyCheck(root, id, before: QueueReadySnap(items: items)) }
             reply(["dropped": .array(dropped.map { .string($0) })])
             if !dropped.isEmpty { changed() }
 

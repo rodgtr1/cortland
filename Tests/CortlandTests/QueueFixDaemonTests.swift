@@ -565,6 +565,220 @@ while True:
         XCTAssertNil(loose["held"])
     }
 
+    // MARK: - Ready for a PR, told once
+
+    /// The `events` stream's stack_ready and loose_ready needs.
+    private final class ReadyEvents {
+        private let fd: Int32
+        private var buffer = Data()
+        private(set) var needs: [[String: Any]] = []
+
+        init(_ socketPath: String) throws {
+            fd = try DaemonSocket.connect(socketPath)
+            let ask = Data("{\"action\":\"events\",\"backlog\":false}\n".utf8)
+            _ = ask.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+            var subscribed = false
+            read(for: 10) { line in
+                subscribed = subscribed || line["type"] as? String == "hello"
+                return subscribed
+            }
+            guard subscribed else { throw DaemonTestError("events never said hello") }
+        }
+
+        deinit { Darwin.close(fd) }
+
+        private func read(for seconds: TimeInterval, until done: ([String: Any]) -> Bool) {
+            var chunk = [UInt8](repeating: 0, count: 65_536)
+            let deadline = Date() + seconds
+            while Date() < deadline {
+                while let end = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+                    let line = Data(buffer[..<end])
+                    buffer = Data(buffer[(end + 1)...])
+                    let event = (try? JSONSerialization.jsonObject(with: line) as? [String: Any]) ?? [:]
+                    if let n = event["needs"] as? [String: Any], (n["kind"] as? String ?? "").hasSuffix("_ready") { needs.append(n) }
+                    if done(event) { return }
+                }
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                guard poll(&pfd, 1, 50) > 0 else { continue }
+                let n = Darwin.read(fd, &chunk, chunk.count)
+                if n <= 0 { return }
+                buffer.append(contentsOf: chunk[..<n])
+            }
+        }
+
+        /// The `count`th event, once it's there.
+        func wait(_ count: Int) throws -> [String: Any] {
+            if needs.count < count { read(for: 10) { _ in needs.count >= count } }
+            guard needs.count == count, let last = needs.last else {
+                throw DaemonTestError("\(needs.count) ready events, not \(count): \(needs)")
+            }
+            return last
+        }
+
+        /// How many there are after long enough for the default branch's lookup.
+        func settled() -> Int {
+            read(for: 1) { _ in false }
+            return needs.count
+        }
+    }
+
+    /// In review on `branch`, at its own new commit, which it returns.
+    @discardableResult
+    private func inReview(_ repo: URL, _ id: String, from: String = "main") throws -> String {
+        let branch = "queue/\(id)"
+        try git(repo, ["branch", branch, from])
+        let hash = try commit(repo, on: branch, file: "\(id).txt", text: "\(id)\n", subject: "Work of \(id)")
+        var it = item(repo, id)
+        it.state = .review
+        it.branch = branch
+        save(repo, it)
+        return hash
+    }
+
+    private func act(_ action: String, _ id: String, _ repo: URL, file: StaticString = #filePath, line: UInt = #line) throws {
+        let r = try control(["action": action, "id": id, "cwd": repo.path])
+        XCTAssertEqual(r["ok"] as? Bool, true, "\(r)", file: file, line: line)
+    }
+
+    func testAStackReadyForItsPRIsToldOncePerBranch() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let added = try ctlJSON(["queue", "add", "-"], in: repo, stdin: plan)
+        let sid = try XCTUnwrap(added["stack"] as? String)
+        let ids = try XCTUnwrap(added["items"] as? [String])
+        let window = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        clients.append(window)
+        try window.hello()
+        try window.send(.windowAttach(WindowAttachRequest(controlSocketPath: controlSocketPath, configPath: configPath)))
+        _ = try window.next { if case .windowAttachAck = $0 { return true } else { return nil } }
+        let events = try ReadyEvents(controlSocketPath)
+
+        // Not while a phase is open; once the last is accepted, one event.
+        try inReview(repo, ids[0])
+        try act("queue_accept", ids[0], repo)
+        try inReview(repo, ids[1], from: "queue/\(ids[0])")
+        try act("queue_accept", ids[1], repo)
+        XCTAssertEqual(events.settled(), 0)
+        try inReview(repo, ids[2], from: "queue/\(ids[1])")
+        try act("queue_accept", ids[2], repo)
+        var e = try events.wait(1)
+        XCTAssertEqual(e["kind"] as? String, "stack_ready")
+        XCTAssertEqual(e["id"] as? String, sid)
+        XCTAssertEqual(e["stack"] as? String, sid)
+        XCTAssertEqual(e["title"] as? String, "Search")
+        XCTAssertEqual(e["state"] as? String, "done")
+        XCTAssertEqual(e["branch"] as? String, "queue/\(ids[2])")
+        XCTAssertEqual(e["base"] as? String, "main")
+        XCTAssertEqual(e["open_fixes"] as? Int, 0)
+        XCTAssertEqual(e["repo"] as? String, "repo")
+        XCTAssertEqual(e["reason"] as? String, "Every phase is accepted: queue/\(ids[2]) onto main for one PR.")
+        XCTAssertEqual(events.settled(), 1)
+        // The window has it too, for its notification.
+        let kind = try window.next { message -> String? in
+            if case .stateEvent(let event) = message { return event["needs"]?.objectValue?["kind"]?.stringValue }
+            return nil
+        }
+        XCTAssertEqual(kind, "stack_ready")
+
+        // Accepting it again changes nothing, and neither does dropping a phase
+        // whose branch isn't the stack's: ready on the same branch as before.
+        XCTAssertEqual(try control(["action": "queue_accept", "id": ids[2], "cwd": repo.path])["ok"] as? Bool, false)
+        try act("queue_drop", ids[0], repo)
+        XCTAssertEqual(events.settled(), 1)
+
+        // A draft fix holds the stack, so accepting another fix says nothing;
+        // once the draft is accepted too, it's ready on that one's branch.
+        let f1 = try XCTUnwrap(try ctlJSON(["queue", "add", "--fix-of", ids[1], "Parse quoted words."], in: repo)["id"] as? String)
+        let f2 = try XCTUnwrap(try ctlJSON(["queue", "add", "--fix-of", ids[2], "Count the pages."], in: repo)["id"] as? String)
+        try inReview(repo, f1, from: "queue/\(ids[2])")
+        try act("queue_accept", f1, repo)
+        XCTAssertEqual(events.settled(), 1, "\(f2) is still a draft")
+        try inReview(repo, f2, from: "queue/\(f1)")
+        try act("queue_accept", f2, repo)
+        e = try events.wait(2)
+        XCTAssertEqual(e["branch"] as? String, "queue/\(f2)")
+        XCTAssertEqual(e["reason"] as? String, "Every phase and fix is accepted: queue/\(f2) onto main for one PR.")
+
+        // Dismissed on that branch: dropping one more fix leaves it ready there, untold.
+        try act("queue_stack_dismiss", sid, repo)
+        let f3 = try XCTUnwrap(try ctlJSON(["queue", "add", "--fix-of", ids[2], "Name the pages."], in: repo)["id"] as? String)
+        try act("queue_drop", f3, repo)
+        XCTAssertEqual(events.settled(), 2)
+        XCTAssertNotNil(try stacks(repo).first { $0["id"] as? String == sid }?["ready"], "it is ready")
+    }
+
+    /// Linux's queueLooseReadyNotifiesAcrossFixChain.
+    func testALooseItemReadyForItsPRIsToldAcrossItsFixes() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let events = try ReadyEvents(controlSocketPath)
+        func fix(of id: String, _ text: String) throws -> String {
+            try XCTUnwrap(try ctlJSON(["queue", "add", "--fix-of", id, text], in: repo)["id"] as? String)
+        }
+        let q = try XCTUnwrap(try ctlJSON(["queue", "add", "--title", "Install lifecycle", "Install it."], in: repo)["id"] as? String)
+        let c0 = try inReview(repo, q)
+        try act("queue_accept", q, repo)
+        var e = try events.wait(1)
+        XCTAssertEqual(e["kind"] as? String, "loose_ready")
+        XCTAssertEqual(e["id"] as? String, q)
+        XCTAssertEqual(e["title"] as? String, "Install lifecycle")
+        XCTAssertEqual(e["state"] as? String, "done")
+        XCTAssertEqual(e["branch"] as? String, "queue/\(q)")
+        XCTAssertEqual(e["commit"] as? String, c0)
+        XCTAssertEqual(e["base"] as? String, "main")
+        XCTAssertEqual(e["pr_url"] as? String, "")
+        XCTAssertEqual(e["reason"] as? String, "Accepted: queue/\(q) onto main for a PR.")
+
+        // A fix of a fix, with another still open: held, nothing to tell.
+        let a = try fix(of: q, "Handle spaces.")
+        let b = try fix(of: a, "Handle tabs.")
+        let x = try fix(of: a, "Handle newlines.")
+        try inReview(repo, a, from: "queue/\(q)")
+        try act("queue_accept", a, repo)
+        let cb = try inReview(repo, b, from: "queue/\(a)")
+        try act("queue_accept", b, repo)
+        XCTAssertEqual(events.settled(), 1)
+        // Dropping the open one frees it: one event, for the loose item.
+        try act("queue_drop", x, repo)
+        e = try events.wait(2)
+        XCTAssertEqual(e["id"] as? String, q)
+        XCTAssertEqual(e["branch"] as? String, "queue/\(b)")
+        XCTAssertEqual(e["commit"] as? String, cb)
+        XCTAssertEqual(events.settled(), 2)
+
+        // Three deep: told again at the new commit.
+        let d = try fix(of: b, "Handle quotes.")
+        let cd = try inReview(repo, d, from: "queue/\(b)")
+        try act("queue_accept", d, repo)
+        e = try events.wait(3)
+        XCTAssertEqual(e["id"] as? String, q)
+        XCTAssertEqual(e["commit"] as? String, cd)
+
+        // Dismissed there: a dropped fix leaves it ready, untold.
+        try act("queue_stack_dismiss", q, repo)
+        try act("queue_drop", try fix(of: d, "Handle slashes."), repo)
+        XCTAssertEqual(events.settled(), 3)
+
+        // Its PR has that commit: untold. A fix past it: told, to push.
+        var it = item(repo, q)
+        it.prDismissed = ""
+        it.prDismissedCommit = ""
+        it.prUrl = "https://github.com/o/r/pull/56"
+        it.prBranch = "queue/\(q)"
+        it.prPushed = "queue/\(d)"
+        it.publishedCommit = cd
+        save(repo, it)
+        try act("queue_drop", try fix(of: d, "Handle colons."), repo)
+        XCTAssertEqual(events.settled(), 3)
+        let g = try fix(of: d, "Handle commas.")
+        let cg = try inReview(repo, g, from: "queue/\(d)")
+        try act("queue_accept", g, repo)
+        e = try events.wait(4)
+        XCTAssertEqual(e["pr_url"] as? String, "https://github.com/o/r/pull/56")
+        XCTAssertEqual(e["reason"] as? String, "\(g) accepted since PR #56 was published: Update PR moves it to \(cg.prefix(7)).")
+        XCTAssertEqual(events.settled(), 4)
+    }
+
     // MARK: - queue retry
 
     func testRetryStartsAFreshRun() throws {

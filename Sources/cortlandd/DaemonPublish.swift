@@ -896,6 +896,7 @@ extension DaemonServer {
                 if !e.isEmpty { self.queueChanged(root) }
             }
             // Pushed: now the fix is accepted.
+            let before = accepting && !preview ? self.queueReadySnap(root, stack: isLoose ? "" : sid) : nil
             if accepting && !preview && res["error"] == nil {
                 let e = self.queueAcceptFix(root, of.id, commits: res["fix_commits"]?.intValue ?? 0, from: accepted, to: commit)
                 if e.isEmpty { res["accepted_commit"] = .string(commit) }
@@ -937,6 +938,12 @@ extension DaemonServer {
                     _ = Queue.saveStack(qdir, s)
                 }
                 self.queueChanged(root)
+            }
+            // Only now that the PR's commit is recorded: until then the fix
+            // just pushed looks like one the PR doesn't have.
+            if let before {
+                if isLoose { self.queueLooseReadyCheck(root, sid, before: before) }
+                else { self.queueStackReadyCheck(root, sid, before: before) }
             }
             // Whatever happened, what origin and GitHub have now is looked up again.
             if !preview {
