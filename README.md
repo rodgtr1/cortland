@@ -574,7 +574,8 @@ enable_blur = true
 mode = "ask"                 # ask | auto | review | bypass; auto/review are workspace-only
                              # auto-approval, bypass removes the boundary;
                              # legacy claude-auto aliases review
-auto_allow = []              # Claude/Pi desk: silently approve matches under ask
+auto_allow = []              # Claude/Pi desk: silently approve matches, even under ask
+                             # or outside the project under auto/review
 always_ask = []              # Claude/Pi desk: always review matches, e.g. [".env"]
 worktree_auto_approve = false # Claude/Pi desk: approve edits inside the pane's worktree
 

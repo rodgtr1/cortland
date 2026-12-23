@@ -186,7 +186,8 @@ final class DaemonControl2aTests: XCTestCase {
         tabId: String = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
         tabTitle: String = "repo (main)",
         program: String = "/bin/sh",
-        args: [String] = ["-c", "exec sleep 30"]
+        args: [String] = ["-c", "exec sleep 30"],
+        cwd: String? = nil
     ) throws -> String {
         let fd = try DaemonSocket.connect(socketPath)
         defer { Darwin.close(fd) }
@@ -199,7 +200,7 @@ final class DaemonControl2aTests: XCTestCase {
             sessionId: nil,
             program: program,
             args: args,
-            cwd: root.path,
+            cwd: cwd ?? root.path,
             env: ["PATH=/usr/bin:/bin", "HOME=\(root.path)", "TERM=xterm"],
             replaceEnv: true,
             cols: 80,
@@ -786,9 +787,14 @@ final class DaemonControl2aTests: XCTestCase {
         coordinator.attachDaemonControlClient(win) {}
         defer { coordinator.detachDaemonControlClient() }
 
-        let targetFile = root.appendingPathComponent("mode.txt").path
+        // The pane's project: HOME is `root`, which is never one.
+        let project = root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let paneId = pane.id.uuidString.lowercased()
+        _ = try spawnDaemonSession(paneId: paneId, cwd: project.path)
+        let targetFile = project.appendingPathComponent("mode.txt").path
         // Starts in auto mode -> accepted silently.
-        let r1 = try sendControl(["action": "show_diff", "path": targetFile, "old": "a\n", "new": "b\n"])
+        let r1 = try sendControl(["action": "show_diff", "pane_id": paneId, "path": targetFile, "old": "a\n", "new": "b\n"])
         XCTAssertEqual(r1["ok"] as? Bool, true)
         XCTAssertEqual(r1["accepted"] as? Bool, true)
 
@@ -797,7 +803,7 @@ final class DaemonControl2aTests: XCTestCase {
         coordinator.notifyDaemonConfigReload()
         pumpMainRunLoop(seconds: 0.1)
 
-        let parkedFd = try openControlRaw(["action": "show_diff", "path": targetFile, "old": "a\n", "new": "c\n"], halfClose: false)
+        let parkedFd = try openControlRaw(["action": "show_diff", "pane_id": paneId, "path": targetFile, "old": "a\n", "new": "c\n"], halfClose: false)
         var parkedId = 0
         try waitUntil("edit parks after switching auto to ask") {
             let list = try self.sendControl(["action": "approval_list"])
@@ -811,7 +817,7 @@ final class DaemonControl2aTests: XCTestCase {
         // Toggle session auto-approve on -> accepted silently; toggle off -> parks again.
         coordinator.notifyDaemonSessionAutoApprove(true)
         pumpMainRunLoop(seconds: 0.1)
-        let r2 = try sendControl(["action": "show_diff", "path": targetFile, "old": "a\n", "new": "d\n"])
+        let r2 = try sendControl(["action": "show_diff", "pane_id": paneId, "path": targetFile, "old": "a\n", "new": "d\n"])
         XCTAssertEqual(r2["accepted"] as? Bool, true)
 
         coordinator.notifyDaemonSessionAutoApprove(false)
@@ -824,7 +830,7 @@ final class DaemonControl2aTests: XCTestCase {
         XCTAssertTrue(win2.attach(launcher: launcher, controlSocketPath: controlSocketPath, configPath: configPath, timeout: 2.0))
         defer { win2.detach() }
 
-        let corruptFd = try openControlRaw(["action": "show_diff", "path": targetFile, "old": "a\n", "new": "e\n"], halfClose: false)
+        let corruptFd = try openControlRaw(["action": "show_diff", "pane_id": paneId, "path": targetFile, "old": "a\n", "new": "e\n"], halfClose: false)
         try waitUntil("corrupt config fails closed to Ask and parks") {
             let list = try self.sendControl(["action": "approval_list"])
             let items = (list["result"] as? [String: Any])?["approvals"] as? [[String: Any]] ?? []
@@ -1030,6 +1036,132 @@ final class DaemonControl2aTests: XCTestCase {
         XCTAssertEqual(obj["type"] as? String, "command")
         XCTAssertEqual(obj["pane_id"] as? String, pane.id.uuidString.lowercased())
         XCTAssertEqual(obj["exit_code"] as? Int, 42)
+    }
+
+    // MARK: - Auto modes stay inside the pane's project
+
+    /// Whether an edit to `path` waits as a card (it's then approved) rather
+    /// than being allowed at once.
+    private func editAsks(_ path: String, pane: String?) throws -> Bool {
+        var request: [String: Any] = ["action": "show_diff", "path": path, "old": "1\n", "new": "2\n"]
+        if let pane { request["pane_id"] = pane }
+        let fd = try openControlRaw(request)
+        defer {
+            Darwin.close(fd)
+            openFds.removeAll { $0 == fd }
+        }
+        var asked = false
+        var line: Data?
+        try waitUntil("an answer or a card for \(path)") {
+            line = self.readLine(from: fd, timeout: 0.05)
+            if line != nil { return true }
+            let list = try self.sendControl(["action": "approval_list"])
+            let cards = (list["result"] as? [String: Any])?["approvals"] as? [[String: Any]] ?? []
+            guard let id = cards.first?["id"] as? Int else { return false }
+            asked = true
+            XCTAssertEqual(try self.sendControl(["action": "approval_resolve", "id": id, "accepted": true])["ok"] as? Bool, true)
+            line = self.readLine(from: fd)
+            return true
+        }
+        let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(line)) as? [String: Any])
+        XCTAssertEqual(reply["accepted"] as? Bool, true, path)
+        return asked
+    }
+
+    /// A main checkout with a linked worktree inside it, and a folder with no
+    /// repository, each with a pane; and a pane in the home folder (`root`).
+    private func makeProjectPanes() throws -> (main: String, tree: String, plain: String, home: String) {
+        for folder in ["repo/.git", "repo/src", "repo/trees/feat/src", "repo-two", "plain", "plain-two"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        try "gitdir: \(root.path)/repo/.git/worktrees/feat\n".write(
+            toFile: root.path + "/repo/trees/feat/.git", atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: root.path + "/repo/out", withDestinationPath: "../plain-two")
+        let panes = (0..<4).map { _ in UUID().uuidString.lowercased() }
+        for (pane, folder) in zip(panes, ["repo/src", "repo/trees/feat/src", "plain", ""]) {
+            _ = try spawnDaemonSession(paneId: pane, cwd: root.appendingPathComponent(folder).path)
+        }
+        return (panes[0], panes[1], panes[2], panes[3])
+    }
+
+    func testAutoModesAskOutsideThePanesProject() throws {
+        for mode in ["auto", "review"] {
+            try "[approval]\nmode = \"\(mode)\"\nauto_allow = [\"\(root.path)/notes/**\"]\nalways_ask = [\".env\"]\n"
+                .write(toFile: configPath, atomically: true, encoding: .utf8)
+            try startDaemon()
+            let panes = try makeProjectPanes()
+            func asks(_ path: String, _ pane: String?) throws -> Bool { try editAsks(root.path + path, pane: pane) }
+
+            XCTAssertFalse(try asks("/repo/new.txt", panes.main), mode)
+            XCTAssertTrue(try asks("/.zshrc", panes.main), mode)
+            XCTAssertTrue(try asks("/repo-two/new.txt", panes.main), mode)
+            XCTAssertTrue(try asks("/repo/src/../../plain/new.txt", panes.main), mode)
+            XCTAssertTrue(try asks("/repo/out/new.txt", panes.main), "\(mode): a link out of the project")
+            XCTAssertTrue(try asks("/repo/.env", panes.main), "\(mode): always_ask")
+            XCTAssertFalse(try asks("/notes/new.txt", panes.main), "\(mode): auto_allow")
+            // A linked worktree's project is the worktree.
+            XCTAssertFalse(try asks("/repo/trees/feat/new.txt", panes.tree), mode)
+            XCTAssertTrue(try asks("/repo/new.txt", panes.tree), "\(mode): the main checkout")
+            // No repository: the pane's folder.
+            XCTAssertFalse(try asks("/plain/new.txt", panes.plain), mode)
+            XCTAssertTrue(try asks("/plain-two/new.txt", panes.plain), mode)
+            // The home folder is no project, and neither is no pane or a gone one.
+            XCTAssertTrue(try asks("/new.txt", panes.home), mode)
+            XCTAssertTrue(try asks("/repo/new.txt", nil), mode)
+            XCTAssertTrue(try asks("/repo/new.txt", UUID().uuidString.lowercased()), mode)
+
+            daemon?.terminate()
+            daemon?.waitUntilExit()
+            try FileManager.default.removeItem(at: root.appendingPathComponent("repo"))
+        }
+    }
+
+    func testFullAccessAllowsEditsAnywhere() throws {
+        try "[approval]\nmode = \"bypass\"\n".write(toFile: configPath, atomically: true, encoding: .utf8)
+        try startDaemon()
+        let panes = try makeProjectPanes()
+        XCTAssertFalse(try editAsks(root.path + "/.zshrc", pane: panes.main))
+        XCTAssertFalse(try editAsks(root.path + "/.zshrc", pane: nil))
+    }
+
+    @MainActor
+    func testAutoApproveToggleAsksOutsideThePanesProject() throws {
+        try startDaemon()
+        let panes = try makeProjectPanes()
+        let win = DaemonControlClient()
+        XCTAssertTrue(win.attach(
+            launcher: DaemonLauncher(socketPath: socketPath, binaryPath: Self.cortlanddBinary.path,
+                                     controlSocketPath: controlSocketPath, configPath: configPath),
+            controlSocketPath: controlSocketPath, configPath: configPath, sessionAutoApprove: true, timeout: 2.0))
+        defer { win.detach() }
+        XCTAssertFalse(try editAsks(root.path + "/repo/new.txt", pane: panes.main))
+        XCTAssertTrue(try editAsks(root.path + "/repo-two/new.txt", pane: panes.main))
+    }
+
+    func testRememberedFolderOutsideTheProjectReleasesOnlyWhatItCovers() throws {
+        try "[approval]\nmode = \"auto\"\n".write(toFile: configPath, atomically: true, encoding: .utf8)
+        try startDaemon()
+        let pane = try makeProjectPanes().main
+        func cards() throws -> [[String: Any]] {
+            let list = try self.sendControl(["action": "approval_list"])
+            return (list["result"] as? [String: Any])?["approvals"] as? [[String: Any]] ?? []
+        }
+        var fds: [Int32] = []
+        for (n, path) in ["/plain/a.txt", "/plain/b.txt", "/repo-two/c.txt"].enumerated() {
+            fds.append(try openControlRaw(["action": "show_diff", "pane_id": pane, "path": root.path + path,
+                                           "old": "1\n", "new": "2\n"]))
+            try waitUntil("\(path) waits") { try cards().count == n + 1 }
+        }
+        let first = try XCTUnwrap(cards().first { ($0["path"] as? String)?.hasSuffix("a.txt") == true }?["id"] as? Int)
+        XCTAssertEqual(try sendControl(["action": "approval_resolve", "id": first, "accepted": true,
+                                        "remember": "folder"])["ok"] as? Bool, true)
+        for fd in fds.prefix(2) {
+            let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(readLine(from: fd))) as? [String: Any])
+            XCTAssertEqual(reply["accepted"] as? Bool, true)
+        }
+        XCTAssertEqual(try cards().compactMap { ($0["path"] as? String).map { ($0 as NSString).lastPathComponent } }, ["c.txt"])
+        XCTAssertEqual(try sendControl(["action": "show_diff", "pane_id": pane, "path": root.path + "/plain/d.txt",
+                                        "old": "1\n", "new": "2\n"])["accepted"] as? Bool, true)
     }
 
     func testWorktreeAutoApproveAndUnscopedSessionGrants() throws {

@@ -153,13 +153,62 @@ final class DiffApprovalCoordinatorQueueTests: XCTestCase {
         let queue = ApprovalQueue()
         let (coordinator, recorder) = makeCoordinator(host: host, queue: queue)
 
+        let pane = UUID()
+        host.paneWorkingDirectories[pane] = "/tmp/cortland-no-such-project"
+
         var accepted: Bool?
-        coordinator.requestApproval(paneID: nil, path: "/tmp/auto.txt", old: "", new: "x") { accepted = $0 }
+        coordinator.requestApproval(paneID: pane, path: "/tmp/cortland-no-such-project/auto.txt", old: "", new: "x") { accepted = $0 }
 
         XCTAssertEqual(accepted, true)
         XCTAssertTrue(queue.pending.isEmpty)
         XCTAssertEqual(recorder.lines, ["accepted:auto.txt"])
         XCTAssertTrue(recorder.parked.isEmpty, "a silent allow never parks, so it never flips status")
+    }
+
+    func testAutoParksEditsOutsideThePanesProject() {
+        let project = "/tmp/cortland-no-such-project"
+        let pane = UUID()
+        // The mode, and whether the View menu's toggle is on.
+        for (mode, toggle) in [("auto", false), ("review", false), ("ask", true)] {
+            let host = StubApprovalHost()
+            host.approvalConfig.mode = mode
+            host.shouldAutoApproveEdits = toggle || mode != "ask"
+            host.automationWindow = NSWindow()
+            host.paneWorkingDirectories[pane] = project
+            let queue = ApprovalQueue()
+            let (coordinator, _) = makeCoordinator(host: host, queue: queue)
+
+            var accepted: [String: Bool] = [:]
+            func request(_ name: String, _ path: String, pane: UUID?) {
+                coordinator.requestApproval(paneID: pane, path: path, old: "", new: "x") { accepted[name] = $0 }
+            }
+            request("inside", project + "/a.txt", pane: pane)
+            request("outside", project + "-two/a.txt", pane: pane)
+            request("outside too", project + "-two/b.txt", pane: pane)
+            request("elsewhere", "/tmp/cortland-elsewhere/a.txt", pane: pane)
+            request("no pane", project + "/a.txt", pane: nil)
+            request("gone pane", project + "/a.txt", pane: UUID())
+            XCTAssertEqual(accepted, ["inside": true], mode)
+            XCTAssertEqual(queue.pending.count, 5, mode)
+
+            // Remembering the folder allows what else waits there, and nothing more.
+            queue.resolve(id: queue.pending[0].id, outcome: ApprovalOutcome(accepted: true, remember: .folder))
+            XCTAssertEqual(accepted, ["inside": true, "outside": true, "outside too": true], mode)
+            XCTAssertEqual(queue.pending.count, 3, mode)
+        }
+    }
+
+    func testFullAccessAllowsAnyPath() {
+        let host = StubApprovalHost()
+        host.approvalConfig.mode = "bypass"
+        host.shouldAutoApproveEdits = true
+        host.automationWindow = NSWindow()
+        let queue = ApprovalQueue()
+        let (coordinator, _) = makeCoordinator(host: host, queue: queue)
+        var accepted: Bool?
+        coordinator.requestApproval(paneID: nil, path: "/tmp/anywhere.txt", old: "", new: "x") { accepted = $0 }
+        XCTAssertEqual(accepted, true)
+        XCTAssertTrue(queue.pending.isEmpty)
     }
 
     func testAskModeParksInQueueUntilResolved() {

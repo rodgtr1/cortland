@@ -554,7 +554,7 @@ class PreferencesWindowController: NSWindowController {
         approvalModePopup.action = #selector(approvalModeChanged(_:))
 
         let modeHelp = Self.wrappingLabel(
-            "Controls Claude and Codex with matching intent. Ask gates edits. Both Auto modes auto-approve work inside the project directory only (Codex: workspace-write with on-request approval) — anything that reaches outside it still prompts, including Cortland's own pane-control socket at ~/.config/cortland/cortland.sock, which lives outside the workspace, so cortland-ctl can ask once per session. Safety-reviewed Auto routes those boundary requests to the agent's own reviewer instead of you. Full access removes the sandbox and the prompts with it. Applies to the next agent launched, including in an open pane; running sessions keep their current permissions. Toggle workspace-edit auto with ⇧⌘A.",
+            "Controls Claude and Codex with matching intent. Ask gates edits. Both Auto modes auto-approve work inside the project directory only (Codex: workspace-write with on-request approval) — anything that reaches outside it still prompts, including Cortland's own pane-control socket at ~/.config/cortland/cortland.sock, which lives outside the workspace, so cortland-ctl can ask once per session. In safety-reviewed Auto, file edits outside the project come to you, and other boundary requests go to the agent's own reviewer (Codex sends it all of them). Full access removes the sandbox and the prompts with it. Applies to the next agent launched, including in an open pane; running sessions keep their current permissions. Toggle workspace-edit auto with ⇧⌘A.",
             fontSize: 11,
             maxLines: 12,
             preferredWidth: 420

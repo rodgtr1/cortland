@@ -258,7 +258,8 @@ font_size = 13
 #   "review" — the same workspace-only autonomy, safety-reviewed. Claude uses
 #              --permission-mode auto; Codex keeps workspace-write/on-request and
 #              routes eligible boundary requests to approvals_reviewer=auto_review
-#              instead of to you. Legacy "claude-auto" is accepted as an alias.
+#              instead of to you. Claude's file edits outside the project still
+#              come to you. Legacy "claude-auto" is accepted as an alias.
 #   "bypass" — full access, no workspace boundary. Claude: --permission-mode
 #              bypassPermissions; Codex: --sandbox danger-full-access
 #              --ask-for-approval never. No prompts at all, anywhere.
@@ -275,9 +276,10 @@ mode = "ask"
 # "/" (absolute) or "~". Wildcards: "*" stays within one path segment, "**"
 # spans directories, "?" matches one character. Both default to [] (no rules).
 #
-# auto_allow: approve these silently EVEN WHEN mode = "ask". No effect under
-#   "auto" (everything is already auto-approved). Example:
-#     auto_allow = ["Sources/**", "docs/**"]
+# auto_allow: approve these silently EVEN WHEN mode = "ask". Under "auto" and
+#   "review", list folders outside the project here to edit them without being
+#   asked. Example:
+#     auto_allow = ["Sources/**", "docs/**", "~/notes/**"]
 auto_allow = []
 # always_ask: ALWAYS show the popup for these, even under "auto" or after an
 #   in-popup "Approve & remember" grant. Highest precedence — good for secrets.

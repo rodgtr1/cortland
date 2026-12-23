@@ -6,8 +6,9 @@ import AppKit
 /// closing and there's nothing left to review in). `AutomationHost` refines
 /// this, so MainWindowController satisfies both through one conformance.
 protocol DiffApprovalHost: AnyObject {
-    /// When true, hook edits are approved without review — driven by the
-    /// `[approval]` config mode and the per-session toggle.
+    /// When true, hook edits inside the pane's project (anywhere, in full
+    /// access) are approved without review, driven by the `[approval]` config
+    /// mode and the per-session toggle.
     var shouldAutoApproveEdits: Bool { get }
     /// The active `[approval]` config, supplying the auto_allow / always_ask
     /// glob rules and the worktree auto-approve opt-in layered on top of
@@ -17,8 +18,8 @@ protocol DiffApprovalHost: AnyObject {
     /// closing / already gone).
     var automationWindow: NSWindow? { get }
     /// Working directory of the pane an edit hook ran in, or nil when the pane
-    /// can't be resolved (no id, or already closed). Used to scope worktree
-    /// auto-approve to the pane's own checkout.
+    /// can't be resolved (no id, or already closed). Used to scope the Auto
+    /// modes to the pane's project, and worktree auto-approve to its checkout.
     func workingDirectory(forPane paneID: UUID?) -> String?
 }
 
@@ -170,13 +171,25 @@ final class DiffApprovalCoordinator {
         let config = host?.approvalConfig ?? ApprovalConfig()
         return ApprovalPolicy.decide(
             path: path,
-            globalAuto: host?.shouldAutoApproveEdits ?? false,
+            mode: PaneLaunch.effectiveApprovalMode(
+                configMode: config.mode,
+                sessionAutoApprove: host?.shouldAutoApproveEdits ?? false
+            ),
             autoAllow: config.autoAllow,
             alwaysAsk: config.alwaysAsk,
             session: sessionApprovals[pane] ?? SessionApprovals(),
             workingRoot: worktreeRoot(forPane: pane, config: config),
-            worktreeAutoApprove: config.worktreeAutoApprove
+            worktreeAutoApprove: config.worktreeAutoApprove,
+            projectRoots: projectRoot(forPane: pane).map { [$0] } ?? []
         )
+    }
+
+    /// The project the pane sits in, where the Auto modes let its agent edit.
+    /// Queue workers' evidence folders are cortlandd's to add: it runs the queue.
+    private func projectRoot(forPane pane: UUID?) -> String? {
+        host?.workingDirectory(forPane: pane).flatMap {
+            ApprovalPolicy.projectRoot(from: $0, home: NSHomeDirectory())
+        }
     }
 
     /// The registered-worktree root the pane sits in, or nil. Resolved only when
