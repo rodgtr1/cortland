@@ -414,9 +414,21 @@ final class QueuePanelViewController: NSViewController {
             ])
             toggle.identifier = NSUserInterfaceItemIdentifier("queuePastRuns")
             out.append(toggle)
-            if pastOpen { for run in past { out.append(pastRow(run, wide: wide)) } }
+            if pastOpen {
+                if let days = model.status["retain_days"]?.intValue {
+                    let kept = QueueUI.label(Self.retentionText(days), style: .secondary, wide: wide, color: AppTheme.secondaryText)
+                    kept.identifier = NSUserInterfaceItemIdentifier("queueRetention")
+                    out.append(kept)
+                }
+                for run in past { out.append(pastRow(run, wide: wide)) }
+            }
         }
         return out
+    }
+
+    static func retentionText(_ days: Int) -> String {
+        days > 0 ? "Kept \(days) days after they finish, then removed with their reports (branches stay)"
+            : "Kept until you remove them ([queue] retain_days = 0)"
     }
 
     /// A section's heading with a rule under it.

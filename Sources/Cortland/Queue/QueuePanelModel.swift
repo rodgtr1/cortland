@@ -112,7 +112,7 @@ final class QueuePanelModel {
     private(set) var defaultBranch = ""
     /// QueuePanel.view's result: needs, tracks, loose, units, past, counts.
     private(set) var view: Object = [:]
-    /// queue_status: running, busy, max_running, has_checks, default_worker, sandboxed, gh, why, paused_why.
+    /// queue_status: running, busy, max_running, has_checks, default_worker, retain_days, sandboxed, gh, why, paused_why.
     private(set) var status: Object = [:]
     /// Plans agents proposed, each with its phases, suggestions, defaults, modes and choices.
     private(set) var proposals: [Object] = []

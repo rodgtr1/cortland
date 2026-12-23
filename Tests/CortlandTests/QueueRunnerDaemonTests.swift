@@ -10,7 +10,7 @@ import XCTest
 /// trust gate, max_running, a failed start rolled back, starts waiting for a
 /// window, what a worker's report, question, exit, idle turn and usage limit
 /// do, timeout, budget_usd, auto_resume in the worker's conversation, and the runner
-/// across a restart and a takeover.
+/// across a restart and a takeover, and finished runs removed after retain_days.
 final class QueueRunnerDaemonTests: XCTestCase {
     private var root: URL!
     private var socketPath: String!
@@ -789,5 +789,106 @@ while True:
         XCTAssertEqual((try status(repo))["running"] as? Bool, true)
         try waitForState(repo, id, .blocked, timeout: 30)
         XCTAssertTrue(item(repo, id).reason.hasPrefix(Queue.idleReason), item(repo, id).reason)
+    }
+
+    // MARK: - Finished runs past retain_days
+
+    private func saveFinished(_ repo: URL, _ id: String, daysAgo: Double, stack: String = "", branch: String = "") throws {
+        var it = QueueItem(id: id)
+        it.title = "Item \(id)"
+        it.state = .done
+        it.stack = stack
+        it.branch = branch
+        it.finished = Queue.now(at: Date().addingTimeInterval(-daysAgo * 86_400))
+        try Queue.createItem(Queue.queueDir(repo.path), it).get()
+    }
+
+    private func daemonLog() -> String {
+        (try? String(contentsOf: root.appendingPathComponent("Library/Logs/Cortland/cortlandd.log"), encoding: .utf8)) ?? ""
+    }
+
+    func testFinishedRunsPastRetainDaysAreRemovedAtMostHourly() throws {
+        // Kept while it's 0.
+        try startDaemon(queue: "retain_days = 0\n")
+        let repo = try makeRepo()
+        let qdir = Queue.queueDir(repo.path)
+        let fm = FileManager.default
+        let tree = root.appendingPathComponent("repo.worktrees/qad22").path
+        _ = try git(repo, ["worktree", "add", "-q", "-b", "queue/qad22-x", tree])
+        _ = try git(repo, ["branch", "queue/qsa22-x"])
+        try saveFinished(repo, "qad22", daysAgo: 15, branch: "queue/qad22-x")
+        try saveFinished(repo, "qnew2", daysAgo: 13)
+        for (id, items) in [("sad22", ["qsa22", "qsa23"]), ("smx22", ["qsb22", "qsb23"])] {
+            var st = QueueStack(id: id)
+            st.title = id
+            st.items = items
+            try Queue.createStack(qdir, st).get()
+        }
+        try saveFinished(repo, "qsa22", daysAgo: 120, stack: "sad22", branch: "queue/qsa22-x")
+        try saveFinished(repo, "qsa23", daysAgo: 120, stack: "sad22")
+        try saveFinished(repo, "qsb22", daysAgo: 120, stack: "smx22")
+        try saveFinished(repo, "qsb23", daysAgo: 3, stack: "smx22")
+        try fm.createDirectory(atPath: qdir + "/reports/qad22", withIntermediateDirectories: true)
+        try "png".write(toFile: qdir + "/reports/qad22/shot.png", atomically: true, encoding: .utf8)
+        try "report".write(toFile: qdir + "/reports/qad22.md", atomically: true, encoding: .utf8)
+        let task = repo.appendingPathComponent(".cortland/tasks/tad22.md").path
+        try fm.createDirectory(atPath: (task as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try "task".write(toFile: task, atomically: true, encoding: .utf8)
+
+        XCTAssertEqual((try status(repo))["retain_days"] as? Int, 0)
+        usleep(1_000_000)
+        XCTAssertTrue(fm.fileExists(atPath: qdir + "/qad22.md"))
+
+        // The default, read as a window attaches: this queue is watched already, and still pruned.
+        try writeConfig("")
+        try attachWindow()
+        XCTAssertEqual((try status(repo))["retain_days"] as? Int, 14)
+        try waitUntil("the old stack goes") { !fm.fileExists(atPath: qdir + "/stacks/sad22.md") }
+        for path in ["qad22.md", "reports/qad22.md", "reports/qad22", "qsa22.md", "qsa23.md"] {
+            XCTAssertFalse(fm.fileExists(atPath: qdir + "/" + path), path)
+        }
+        for path in ["qnew2.md", "qsb22.md", "qsb23.md", "stacks/smx22.md"] {
+            XCTAssertTrue(fm.fileExists(atPath: qdir + "/" + path), path)
+        }
+        XCTAssertEqual(try git(repo, ["rev-parse", "--verify", "-q", "queue/qad22-x"]).code, 0, "its branch stays")
+        XCTAssertEqual(try git(repo, ["rev-parse", "--verify", "-q", "queue/qsa22-x"]).code, 0)
+        XCTAssertTrue(fm.fileExists(atPath: tree + "/README.txt"), "its worktree stays")
+        XCTAssertTrue(fm.fileExists(atPath: task), "task files stay")
+        let event = try XCTUnwrap(windows.first).next { message -> [String: JSONValue]? in
+            if case .stateEvent(let e) = message, e["kind"]?.stringValue == "queue" { return e } else { return nil }
+        }
+        XCTAssertEqual((event["root"]?.stringValue).map(realPath), realPath(repo.path))
+        try waitUntil("it's logged") { self.daemonLog().contains(
+            "removed 3 finished item(s) older than 14 days (qad22 qsa22 qsa23), stacks sad22") }
+
+        // Not again within the hour.
+        try saveFinished(repo, "qad23", daysAgo: 100)
+        _ = try status(repo)
+        usleep(1_000_000)
+        XCTAssertTrue(fm.fileExists(atPath: qdir + "/qad23.md"))
+    }
+
+    func testARetainDaysThatIsNotAWholeNumberOrAConfigThatCannotBeReadKeepsEverything() throws {
+        try startDaemon(queue: "retain_days = \"14\"\n")
+        let repo = try makeRepo()
+        try saveFinished(repo, "qad22", daysAgo: 100)
+        XCTAssertEqual((try status(repo))["retain_days"] as? Int, 0)
+        for (queue, days) in [("retain_days = 14.5\n", 0), ("retain_days = true\n", 0), ("retain_days = -3\n", 0),
+                              ("retain_days = 14\nnot toml", 0), ("retain_days = 99999\n", 36500)] {
+            try writeConfig(queue)
+            try attachWindow()
+            XCTAssertEqual((try status(repo))["retain_days"] as? Int, days, queue)
+        }
+        usleep(1_000_000)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: Queue.queueDir(repo.path) + "/qad22.md"))
+    }
+
+    func testNothingIsRemovedWhileTheQueueIsOff() throws {
+        try startDaemon(queue: "enabled = false\n")
+        let repo = try makeRepo()
+        try saveFinished(repo, "qad22", daysAgo: 100)
+        XCTAssertNotEqual(try ctl(["queue", "list"], in: repo).code, 0)
+        usleep(1_000_000)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: Queue.queueDir(repo.path) + "/qad22.md"))
     }
 }
