@@ -867,7 +867,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     }
 
     /// The configured font with the app-wide zoom scale applied.
-    private func terminalFont(for config: Config) -> NSFont {
+    func terminalFont(for config: Config) -> NSFont {
         let size = CGFloat(Double(config.font.size) * FontZoom.shared.scale)
         return NSFont(name: config.font.family, size: size)
             ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)

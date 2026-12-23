@@ -76,6 +76,36 @@ public struct Config: Codable {
         self.queue = QueueConfig()
     }
 
+    /// A missing section means its defaults. The optional ones stay nil
+    /// instead: no `[onboarding]` is an existing install. A new section has to
+    /// be read here too.
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        theme = try container.decodeIfPresent(ThemeConfig.self, forKey: .theme) ?? theme
+        font = try container.decodeIfPresent(FontConfig.self, forKey: .font) ?? font
+        cursor = try container.decodeIfPresent(CursorConfig.self, forKey: .cursor) ?? cursor
+        window = try container.decodeIfPresent(WindowConfig.self, forKey: .window) ?? window
+        behavior = try container.decodeIfPresent(BehaviorConfig.self, forKey: .behavior) ?? behavior
+        shell = try container.decodeIfPresent(ShellConfig.self, forKey: .shell) ?? shell
+        diff = try container.decodeIfPresent(DiffConfig.self, forKey: .diff) ?? diff
+        editor = try container.decodeIfPresent(EditorConfig.self, forKey: .editor)
+        sidebar = try container.decodeIfPresent(SidebarConfig.self, forKey: .sidebar)
+        approval = try container.decodeIfPresent(ApprovalConfig.self, forKey: .approval)
+        telemetry = try container.decodeIfPresent(TelemetryConfig.self, forKey: .telemetry)
+        notifications = try container.decodeIfPresent(NotificationsConfig.self, forKey: .notifications)
+        arcade = try container.decodeIfPresent(ArcadeConfig.self, forKey: .arcade)
+        handoff = try container.decodeIfPresent(HandoffConfig.self, forKey: .handoff)
+        changes = try container.decodeIfPresent(ChangesConfig.self, forKey: .changes)
+        sessionTitles = try container.decodeIfPresent(SessionTitlesConfig.self, forKey: .sessionTitles)
+        skills = try container.decodeIfPresent(SkillsConfig.self, forKey: .skills)
+        sessions = try container.decodeIfPresent(SessionsConfig.self, forKey: .sessions)
+        alarm = try container.decodeIfPresent(AlarmConfig.self, forKey: .alarm)
+        queue = try container.decodeIfPresent(QueueConfig.self, forKey: .queue)
+        verify = try container.decodeIfPresent(VerifyConfig.self, forKey: .verify)
+        onboarding = try container.decodeIfPresent(OnboardingConfig.self, forKey: .onboarding)
+    }
+
     /// `[sidebar] font_size`, within its limits; 13 when the file doesn't say.
     var sidebarFontSize: Double {
         min(max(sidebar?.fontSize ?? SidebarConfig.defaultFontSize, SidebarConfig.minFontSize), SidebarConfig.maxFontSize)
@@ -141,10 +171,7 @@ public struct Config: Codable {
 # Enum-like fields fall back to a default when given an unrecognized value
 # (noted per field).
 #
-# NOTE: the [font], [cursor], [window], [shell], and [diff] keys are REQUIRED —
-# commenting one out makes the whole file fail to parse and Cortland silently
-# falls back to its built-in defaults (Menlo, size 13). The other sections
-# tolerate missing keys. Either way, prefer editing values in place.
+# A key or section you leave out uses its default.
 #
 # Editing settings in the in-app Preferences panel rewrites this file and strips
 # these comments, so prefer editing here directly.
@@ -530,6 +557,14 @@ keep_running_on_quit = true
     }
 }
 
+nonisolated private extension KeyedDecodingContainer {
+    /// A decimal, or a whole number where one goes: TOML tells 1 from 1.0.
+    func decodeDecimal(forKey key: Key) throws -> Double {
+        if let whole = try? decode(Int.self, forKey: key) { return Double(whole) }
+        return try decode(Double.self, forKey: key)
+    }
+}
+
 // MARK: - Theme Configuration
 public struct ThemeConfig: Codable {
     // Theme name ("catppuccin-mocha", "catppuccin-latte", a user theme's name)
@@ -564,6 +599,14 @@ public struct FontConfig: Codable {
         self.size = 13
         self.boldIsBright = true
     }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        family = try container.decodeIfPresent(String.self, forKey: .family) ?? family
+        size = try container.decodeIfPresent(Int.self, forKey: .size) ?? size
+        boldIsBright = try container.decodeIfPresent(Bool.self, forKey: .boldIsBright) ?? boldIsBright
+    }
 }
 
 // MARK: - Cursor Configuration
@@ -574,6 +617,13 @@ public struct CursorConfig: Codable {
     public init() {
         self.shape = "block"
         self.blink = true
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        shape = try container.decodeIfPresent(String.self, forKey: .shape) ?? shape
+        blink = try container.decodeIfPresent(Bool.self, forKey: .blink) ?? blink
     }
 }
 
@@ -593,6 +643,14 @@ public struct WindowConfig: Codable {
         self.padding = 8
         self.opacity = 0.9
         self.enableBlur = true
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        padding = try container.decodeIfPresent(Int.self, forKey: .padding) ?? padding
+        if container.contains(.opacity) { opacity = try container.decodeDecimal(forKey: .opacity) }
+        enableBlur = try container.decodeIfPresent(Bool.self, forKey: .enableBlur) ?? enableBlur
     }
 }
 
@@ -733,6 +791,12 @@ nonisolated public struct NotificationsConfig: Codable, Sendable {
 public struct TelemetryRateConfig: Codable {
     public var input: Double
     public var output: Double
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        input = try container.decodeDecimal(forKey: .input)
+        output = try container.decodeDecimal(forKey: .output)
+    }
 }
 
 /// Overrides for the dashboard's est-$ rate card. Anything set here layers over
@@ -783,6 +847,14 @@ public struct ShellConfig: Codable {
         self.args = []
         self.defaultCwd = "~"
     }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        program = try container.decodeIfPresent(String.self, forKey: .program) ?? program
+        args = try container.decodeIfPresent([String].self, forKey: .args) ?? args
+        defaultCwd = try container.decodeIfPresent(String.self, forKey: .defaultCwd) ?? defaultCwd
+    }
 }
 
 // MARK: - Diff Configuration
@@ -799,6 +871,13 @@ public struct DiffConfig: Codable {
 
     public init() {
         self.contextLines = 3
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        contextLines = try container.decodeIfPresent(Int.self, forKey: .contextLines) ?? contextLines
+        fontSize = try container.decodeIfPresent(Int.self, forKey: .fontSize)
     }
 }
 
