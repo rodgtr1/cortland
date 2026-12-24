@@ -32,6 +32,26 @@ struct QueueDraft {
         if state == "in" { out.append(.object(object.filter { ["by", "text", "why", "yours", "at"].contains($0.key) })) }
         return out
     }
+    /// One agent's reply: a draft (`text`, `why`), or why it's yours to decide (`yours`).
+    struct Reply {
+        let by, text, why, yours: String
+        /// Which reply it is, among its question's.
+        let key: String
+        var author: String { QueueDraft.name(by) }
+
+        init(_ o: Object) {
+            func get(_ k: String) -> String { o[k]?.stringValue ?? "" }
+            (by, text, why, yours) = (get("by"), get("text"), get("why"), get("yours"))
+            key = [get("at"), by, text].joined(separator: "\n")
+        }
+    }
+    /// The replies that draft an answer, and those that say it's yours, oldest first.
+    var offers: [Reply] { replies.compactMap(\.objectValue).map(Reply.init).filter { !$0.text.isEmpty } }
+    var yoursNotes: [Reply] { replies.compactMap(\.objectValue).map(Reply.init).filter { $0.text.isEmpty && !$0.yours.isEmpty } }
+    /// The reply the card shows as a draft, if it is one.
+    var shown: Reply? { text.isEmpty ? nil : Reply(newest) }
+    /// The question it's for (`question_at`).
+    var question: String { object["question_at"]?.stringValue ?? "" }
     private var newest: Object { replies.last?.objectValue ?? [:] }
     var hasReply: Bool { !replies.isEmpty }
     /// Whose the newest reply is: `by` as cortlandd has it, `author` as the card says it.
@@ -84,6 +104,8 @@ final class QueuePanelModel {
     var now: () -> Date = Date.init
     /// The view changed (a refresh landed, or an error).
     var onChange: (() -> Void)?
+    /// A refresh landed: the queue may have changed.
+    var onRefreshed: (() -> Void)?
     /// `attention` changed.
     var onAttention: ((Int) -> Void)?
     /// How long a burst of events is gathered into one refresh.
@@ -246,7 +268,10 @@ final class QueuePanelModel {
             r["id"] = id
             send(r) { answer in
                 let item = Self.json(answer ?? [:])["result"]?.objectValue?["item"]?.objectValue ?? [:]
-                if let d = item["draft"]?.objectValue, item["reason"] == q["reason"] { drafts[id] = d }
+                if var d = item["draft"]?.objectValue, item["reason"] == q["reason"] {
+                    d["question_at"] = item["question_at"]
+                    drafts[id] = d
+                }
                 waiting -= 1
                 if waiting == 0 { done(drafts) }
             }
@@ -301,6 +326,7 @@ final class QueuePanelModel {
         syncClock()
         setAttention(QueuePanel.attention(counts: counts, proposals: proposals.count))
         onChange?()
+        onRefreshed?()
     }
 
     private func reshape() {
@@ -358,14 +384,21 @@ final class QueuePanelModel {
     }
 
     /// One item as queue_show has it (spec, report, checks, reviews, answers).
+    /// It changes nothing, so unlike `request` it doesn't refresh.
     func show(_ id: String, done: @escaping @MainActor (Object?, String) -> Void) {
-        request(["action": "queue_show", "id": id]) { ok, res, error in
-            done(ok ? res["item"]?.objectValue : nil, error)
+        var r = base("queue_show")
+        r["id"] = id
+        send(r) { answer in
+            let o = Self.json(answer ?? [:])
+            done(o["result"]?.objectValue?["item"]?.objectValue, o["error"]?.stringValue ?? "")
         }
     }
 
     /// What Ask an agent came to for the item's question.
     func draft(_ id: String) -> QueueDraft { QueueDraft(itemsById[id]?["draft"]?.objectValue) }
+
+    /// cortlandd hasn't answered the item's Ask an agent yet.
+    func isAskingAgent(_ id: String) -> Bool { askingAgent.contains(id) }
 
     /// Ask an agent, or (`another`) Get a second opinion: the card says it's
     /// asked from the click on. `done` gets the error, "" for none.
@@ -390,6 +423,7 @@ final class QueuePanelModel {
         var d: Object = ["state": .string("asking"), "by": .string(by)]
         let replies = draft(id).replies
         if !replies.isEmpty { d["earlier"] = .array(replies) }
+        d["question_at"] = item["draft"]?.objectValue?["question_at"]
         item["draft"] = .object(d)
         itemsById[id] = item
         lastItems = lastItems.map { $0.objectValue?["id"]?.stringValue == id ? .object(item) : $0 }
@@ -408,7 +442,8 @@ final class QueuePanelModel {
         }
         send(r) { answer in
             let o = Self.json(answer ?? [:])
-            done?(o["ok"]?.boolValue == true, o["error"]?.stringValue ?? "")
+            let ok = o["ok"]?.boolValue == true
+            done?(ok, ok ? "" : o["error"]?.stringValue ?? "Cortland's daemon didn't answer.")
         }
     }
 
