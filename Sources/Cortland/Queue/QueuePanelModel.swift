@@ -32,6 +32,34 @@ struct QueueDraft {
         if state == "in" { out.append(.object(object.filter { ["by", "text", "why", "yours", "at"].contains($0.key) })) }
         return out
     }
+    /// One agent's reply: a draft (`text`, `why`), or why it's yours to decide (`yours`).
+    /// Or what the lead's advice gives the box: the reply it proposes, or the advice itself.
+    struct Reply {
+        enum Kind: String { case draft, reply, advice }
+        let kind: Kind
+        let by, text, why, yours: String
+        /// Which reply it is, among its question's.
+        let key: String
+        var author: String { QueueDraft.name(by) }
+
+        init(_ o: Object) {
+            func get(_ k: String) -> String { o[k]?.stringValue ?? "" }
+            kind = .draft
+            (by, text, why, yours) = (get("by"), get("text"), get("why"), get("yours"))
+            key = [get("at"), by, text].joined(separator: "\n")
+        }
+
+        init(fromLead kind: Kind, text: String, at: String) {
+            self.kind = kind
+            (by, self.text, why, yours) = ("lead", text, "", "")
+            key = [kind.rawValue, at, text].joined(separator: "\n")
+        }
+    }
+    /// The replies that draft an answer, and those that say it's yours, oldest first.
+    var offers: [Reply] { replies.compactMap(\.objectValue).map(Reply.init).filter { !$0.text.isEmpty } }
+    var yoursNotes: [Reply] { replies.compactMap(\.objectValue).map(Reply.init).filter { $0.text.isEmpty && !$0.yours.isEmpty } }
+    /// The reply the card shows as a draft, if it is one.
+    var shown: Reply? { text.isEmpty ? nil : Reply(newest) }
     private var newest: Object { replies.last?.objectValue ?? [:] }
     var hasReply: Bool { !replies.isEmpty }
     /// Whose the newest reply is: `by` as cortlandd has it, `author` as the card says it.
@@ -46,6 +74,28 @@ struct QueueDraft {
         guard let by, !by.isEmpty else { return "an agent" }
         return by == "lead" ? "the lead" : by
     }
+}
+
+/// The lead's escalation of the question an item waits on: queue_show's
+/// `lead_advice` object.
+struct QueueLeadAdvice {
+    /// The advice, whole, and what it's based on, if it says.
+    let text, background: String
+    /// When it came: the same as its entry in the item's answers.
+    let at: String
+    /// The answer it proposes you send, if it does.
+    let reply: QueueDraft.Reply?
+
+    /// nil with no advice.
+    init?(_ object: [String: JSONValue]?) {
+        func get(_ k: String) -> String { object?[k]?.stringValue ?? "" }
+        guard !get("text").isEmpty else { return nil }
+        (text, background, at) = (get("text"), get("background"), get("at"))
+        reply = get("reply").isEmpty ? nil : QueueDraft.Reply(fromLead: .reply, text: get("reply"), at: at)
+    }
+
+    /// The advice as a start for your answer.
+    var asAnswer: QueueDraft.Reply { QueueDraft.Reply(fromLead: .advice, text: text, at: at) }
 }
 
 /// The queue panel's data (docs/queue.md in the Linux repository, "Queue
@@ -84,6 +134,8 @@ final class QueuePanelModel {
     var now: () -> Date = Date.init
     /// The view changed (a refresh landed, or an error).
     var onChange: (() -> Void)?
+    /// A refresh landed: the queue may have changed.
+    var onRefreshed: (() -> Void)?
     /// `attention` changed.
     var onAttention: ((Int) -> Void)?
     /// How long a burst of events is gathered into one refresh.
@@ -205,7 +257,7 @@ final class QueuePanelModel {
         return r
     }
 
-    /// queue_list and queue_status together, then the drafts of the questions
+    /// queue_list and queue_status together, then the drafts and advice of the questions
     /// listed; the view is reshaped once all are back.
     func refresh() {
         dirty = false
@@ -230,8 +282,9 @@ final class QueuePanelModel {
         send(base("queue_status")) { stat = $0; landed() }
     }
 
-    /// The draft of each question that's the person's, by item id: only
-    /// queue_show has it. One read for another question than the list's is left out.
+    /// The `draft`, `lead_advice` and `question_at` of each question that's the
+    /// person's, by item id: only queue_show has them. One read for another
+    /// question than the list's is left out.
     private func loadDrafts(_ list: [String: Any]?, done: @escaping @MainActor ([String: Object]) -> Void) {
         let items = (Self.json(list ?? [:])["result"]?.objectValue?["items"]?.arrayValue ?? []).compactMap(\.objectValue)
         let questions = items.filter {
@@ -246,7 +299,9 @@ final class QueuePanelModel {
             r["id"] = id
             send(r) { answer in
                 let item = Self.json(answer ?? [:])["result"]?.objectValue?["item"]?.objectValue ?? [:]
-                if let d = item["draft"]?.objectValue, item["reason"] == q["reason"] { drafts[id] = d }
+                if item["reason"] == q["reason"] {
+                    drafts[id] = item.filter { ["draft", "lead_advice", "question_at"].contains($0.key) }
+                }
                 waiting -= 1
                 if waiting == 0 { done(drafts) }
             }
@@ -287,9 +342,10 @@ final class QueuePanelModel {
         status = statusReply["ok"]?.boolValue == true ? statusReply["result"]?.objectValue ?? [:] : [:]
         lastItems = (res["items"]?.arrayValue ?? []).map { v in
             guard var o = v.objectValue, let id = o["id"]?.stringValue else { return v }
+            o.merge(drafts[id] ?? [:]) { $1 }
             // While cortlandd hasn't answered the ask, what it said before doesn't count.
             let was = askingAgent.contains(id) && itemsById[id]?["reason"] == o["reason"] ? itemsById[id]?["draft"] : nil
-            if let d = was ?? drafts[id].map(JSONValue.object) { o["draft"] = d }
+            if let was { o["draft"] = was }
             return .object(o)
         }
         lastStacks = res["stacks"]?.arrayValue ?? []
@@ -301,6 +357,7 @@ final class QueuePanelModel {
         syncClock()
         setAttention(QueuePanel.attention(counts: counts, proposals: proposals.count))
         onChange?()
+        onRefreshed?()
     }
 
     private func reshape() {
@@ -358,14 +415,21 @@ final class QueuePanelModel {
     }
 
     /// One item as queue_show has it (spec, report, checks, reviews, answers).
+    /// It changes nothing, so unlike `request` it doesn't refresh.
     func show(_ id: String, done: @escaping @MainActor (Object?, String) -> Void) {
-        request(["action": "queue_show", "id": id]) { ok, res, error in
-            done(ok ? res["item"]?.objectValue : nil, error)
+        var r = base("queue_show")
+        r["id"] = id
+        send(r) { answer in
+            let o = Self.json(answer ?? [:])
+            done(o["result"]?.objectValue?["item"]?.objectValue, o["error"]?.stringValue ?? "")
         }
     }
 
     /// What Ask an agent came to for the item's question.
     func draft(_ id: String) -> QueueDraft { QueueDraft(itemsById[id]?["draft"]?.objectValue) }
+
+    /// cortlandd hasn't answered the item's Ask an agent yet.
+    func isAskingAgent(_ id: String) -> Bool { askingAgent.contains(id) }
 
     /// Ask an agent, or (`another`) Get a second opinion: the card says it's
     /// asked from the click on. `done` gets the error, "" for none.
@@ -408,7 +472,8 @@ final class QueuePanelModel {
         }
         send(r) { answer in
             let o = Self.json(answer ?? [:])
-            done?(o["ok"]?.boolValue == true, o["error"]?.stringValue ?? "")
+            let ok = o["ok"]?.boolValue == true
+            done?(ok, ok ? "" : o["error"]?.stringValue ?? "Cortland's daemon didn't answer.")
         }
     }
 

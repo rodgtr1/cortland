@@ -39,7 +39,7 @@ final class QueuePanelViewController: NSViewController {
     weak var delegate: QueuePanelDelegate?
     /// Called when repo name / header info refreshes (used by SidebarContainerView).
     var onHeaderInfoChanged: (() -> Void)?
-    /// Asks for text (Send back, Answer, Change); nil when cancelled. Tests replace it.
+    /// Asks for text (Send back, Change, an answer that isn't to a question); nil when cancelled. Tests replace it.
     var askText: @MainActor (_ title: String, _ message: String, _ initial: String) -> String? = { QueuePanelViewController.alertText($0, $1, $2) }
     /// Says something went wrong, or what was done. Tests replace it.
     var say: @MainActor (_ text: String, _ isError: Bool) -> Void = { _, _ in }
@@ -69,6 +69,28 @@ final class QueuePanelViewController: NSViewController {
     /// Set when the drawer opens to show evidence: it scrolls there once it has it.
     private var drawerScrollsToEvidence = false
     private(set) var drawerItem: Object?
+    /// queue_show has answered for the drawer's item: until then it's the list's.
+    private var drawerLoaded = false
+    /// The repository of the drawer's item.
+    private var drawerRoot = ""
+    /// The reads of the drawer's item asked for, and the newest one shown.
+    private var drawerReads = 0
+    private var drawerReadShown = 0
+    /// Each question's answer box, and the one in the drawer. Its view is beside
+    /// the drawer's content, over `answerSlot`, so a rebuild never takes it out of
+    /// the window: that would end its focus and an input method's composing.
+    private let boxes: QueueAnswerBoxes
+    private(set) var answerBox: QueueAnswerBox?
+    private var answerSlot: NSView?
+    private var answerButtons: NSView?
+    private var answerEdges: [NSLayoutConstraint] = []
+    /// Set by a card's Answer…: the box takes the focus and comes into view.
+    private var drawerGoesToAnswer = false
+    /// The question whose advice shows its background (`question_at`); nil for none.
+    private var backgroundShownFor: String?
+    /// Set while the background opens or closes: the drawer stays scrolled as it is.
+    private var drawerHoldsScroll = false
+    private var isLayingOut = false
     /// Per-proposal choices (hands-off mode, review, sandbox, per-phase worker & reviewer).
     private var proposalStates: [String: ProposalState] = [:]
     /// The last message shown at the top (a failure, or what was done).
@@ -98,8 +120,9 @@ final class QueuePanelViewController: NSViewController {
         return inTab
     }
 
-    init(model: QueuePanelModel = QueuePanelModel(), inTab: Bool = false) {
+    init(model: QueuePanelModel = QueuePanelModel(), inTab: Bool = false, boxes: QueueAnswerBoxes = .shared) {
         self.model = model
+        self.boxes = boxes
         self.inTab = inTab
         super.init(nibName: nil, bundle: nil)
     }
@@ -210,6 +233,10 @@ final class QueuePanelViewController: NSViewController {
             self?.settlePreview()
             self?.rebuild()
         }
+        model.onRefreshed = { [weak self] in
+            guard let self, self.model.root == self.drawerRoot else { return }
+            self.readDrawer()
+        }
         say = { [weak self] text, isError in
             self?.showNotice(text, isError: isError)
         }
@@ -220,7 +247,9 @@ final class QueuePanelViewController: NSViewController {
         super.viewDidLayout()
         let wideNow = isWide
         if lastRenderedWide != nil && lastRenderedWide != wideNow {
+            isLayingOut = true
             rebuild()
+            isLayingOut = false
         }
     }
 
@@ -303,6 +332,7 @@ final class QueuePanelViewController: NSViewController {
             }
             rebuildDrawer(wide: wide)
         } else {
+            placeAnswerBox(nil, wide: wide)
             drawerOverlay.isHidden = true
         }
     }
@@ -1119,10 +1149,11 @@ final class QueuePanelViewController: NSViewController {
         return QueueUI.card(stack, tone: role == "blocked" || role == "stale" ? AppTheme.warning : nil, padding: wide ? 14 : 10, cornerRadius: 12)
     }
 
+    private static func capital(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
+
     /// A question's draft on its card: the newest reply, then who's asked now
     /// or closed without one.
     private func draftViews(_ d: QueueDraft, wide: Bool) -> [NSView] {
-        func capital(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
         var out: [NSView] = []
         if !d.text.isEmpty {
             let tone = AppTheme.accent
@@ -1135,13 +1166,13 @@ final class QueuePanelViewController: NSViewController {
             }
             out.append(makeFullWidth(QueueUI.callout(QueueUI.vstack(parts, spacing: 4), tone: tone)))
         } else if !d.yours.isEmpty {
-            out.append(QueueUI.label("\(capital(d.author)) says it's yours to decide: \(d.yours)", style: .body, wide: wide))
+            out.append(QueueUI.label("\(Self.capital(d.author)) says it's yours to decide: \(d.yours)", style: .body, wide: wide))
         }
         if d.isAsking {
             out.append(QueueUI.label("Asked \(d.asked) to draft an answer", style: .secondary, wide: wide, weight: .medium,
                                      color: QueueDotView.color(role: "running")))
         } else if d.isGone {
-            out.append(QueueUI.label("\(capital(d.asked))'s pane closed with no draft", style: .secondary, wide: wide,
+            out.append(QueueUI.label("\(Self.capital(d.asked))'s pane closed with no draft", style: .secondary, wide: wide,
                                      color: AppTheme.warning))
         }
         return out
@@ -1251,8 +1282,10 @@ final class QueuePanelViewController: NSViewController {
             if let pane = c["pane"]?.stringValue, UUID(uuidString: pane) != nil {
                 out.append(queueButton("Answer\u{2026}", primary: true, wide: wide) { [weak self] in self?.answer(id, pane: pane) })
                 let draft = QueueDraft(c["draft"]?.objectValue)
-                if !draft.isAsking {
-                    let another = draft.hasReply
+                let another = draft.hasReply
+                // With a reply from the lead, the answer is a click away.
+                let hasLeadReply = QueueLeadAdvice(c["lead_advice"]?.objectValue)?.reply != nil
+                if !draft.isAsking && (another || !hasLeadReply) {
                     out.append(queueButton(another ? "Get a second opinion" : "Ask an agent", wide: wide) { [weak self] in
                         self?.askAgent(id, another: another)
                     })
@@ -1585,16 +1618,38 @@ final class QueuePanelViewController: NSViewController {
 
     /// Opens an item's drawer: what the list has at once, queue_show's whole
     /// record once it's back. `readOnly`: from Past runs, no actions.
-    func openDrawer(_ id: String, readOnly: Bool = false, toEvidence: Bool = false) {
+    func openDrawer(_ id: String, readOnly: Bool = false, toEvidence: Bool = false, toAnswer: Bool = false) {
         guard !id.isEmpty else { return }
+        if drawerId != id { backgroundShownFor = nil }
+        if drawerId != id || drawerReadOnly != readOnly || !drawerLoaded {
+            drawerItem = model.itemsById[id]
+            drawerLoaded = false
+        }
         drawerId = id
         drawerReadOnly = readOnly
+        drawerRoot = model.root
         drawerScrollsToEvidence = toEvidence
-        drawerItem = model.itemsById[id]
+        drawerGoesToAnswer = toAnswer
+        drawerReadShown = drawerReads
         rebuild()
+        readDrawer()
+    }
+
+    /// Reads the drawer's item again. A reply for another item, or older than
+    /// what's shown, is dropped.
+    private func readDrawer() {
+        guard let id = drawerId else { return }
+        drawerReads += 1
+        let mine = drawerReads
         model.show(id) { [weak self] item, _ in
-            guard let self, self.drawerId == id, let item else { return }
+            guard let self, self.drawerId == id, mine > self.drawerReadShown, let item else { return }
+            self.drawerReadShown = mine
             self.drawerItem = item
+            self.drawerLoaded = true
+            if self.waitsOnAnswer(item) {
+                self.boxes.box(root: self.drawerRoot, id: id)
+                    .sync(question: item["question_at"]?.stringValue ?? "", offers: self.answerOffers(item))
+            }
             self.rebuild()
         }
     }
@@ -1602,13 +1657,18 @@ final class QueuePanelViewController: NSViewController {
     func closeDrawer() {
         drawerId = nil
         drawerScrollsToEvidence = false
+        drawerGoesToAnswer = false
+        backgroundShownFor = nil
         drawerItem = nil
+        drawerLoaded = false
         rebuild()
     }
 
     private func rebuildDrawer(wide: Bool) {
         let it = drawerItem ?? [:]
         let id = drawerId ?? ""
+        let box = waitsOnAnswer(it) ? claimAnswerBox(id) : nil
+        let scrolled = box != nil && box === answerBox ? drawerScrolled() : nil
 
         // Pinned non-scrolling top bar: id · where, Edit spec (for Draft/Ready), and Back / Close.
         for sub in drawerTopBar.subviews { sub.removeFromSuperview() }
@@ -1641,11 +1701,13 @@ final class QueuePanelViewController: NSViewController {
 
         // Scrollable drawer body.
         drawerContent.removeFromSuperview()
+        answerSlot = nil
+        answerButtons = nil
         let bodyViews = drawerBodyViews(it, id: id, wide: wide)
         drawerContent = QueueUI.vstack(bodyViews, spacing: wide ? 16 : 14)
         drawerContent.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 16, right: 14)
         drawerContent.translatesAutoresizingMaskIntoConstraints = false
-        drawerDocument.addSubview(drawerContent)
+        drawerDocument.addSubview(drawerContent, positioned: .below, relativeTo: nil)
         NSLayoutConstraint.activate([
             drawerContent.topAnchor.constraint(equalTo: drawerDocument.topAnchor),
             drawerContent.leadingAnchor.constraint(equalTo: drawerDocument.leadingAnchor),
@@ -1655,6 +1717,8 @@ final class QueuePanelViewController: NSViewController {
         for sub in bodyViews where sub is QueueFlowView || sub.identifier?.rawValue.hasPrefix("queueFullWidth") == true {
             sub.widthAnchor.constraint(equalTo: drawerContent.widthAnchor, constant: -28).isActive = true
         }
+        placeAnswerBox(box, wide: wide)
+        if box != nil { settleDrawerScroll(scrolled) }
         scrollDrawerToEvidence()
     }
 
@@ -1766,6 +1830,8 @@ final class QueuePanelViewController: NSViewController {
         titleRow.alignment = .top
         titleRow.spacing = 8
         views.append(makeFullWidth(titleRow))
+        let waits = waitsOnAnswer(it)
+        if waits { views.append(answerSection(it, id: id, wide: wide)) }
 
         var rows: [[NSView]] = []
         var keyLabels: [NSTextField] = []
@@ -1829,7 +1895,7 @@ final class QueuePanelViewController: NSViewController {
             }
             views.append(makeFullWidth(QueueUI.buttons(btns)))
         }
-        if let q = it["question"]?.stringValue, !q.isEmpty {
+        if !waits, let q = it["question"]?.stringValue, !q.isEmpty {
             views.append(drawerSection("Question", content: [QueueUI.label(q, style: .body, wide: wide)], wide: wide))
         }
         let explain = it["checks_explain"]?.objectValue ?? [:]
@@ -1856,7 +1922,11 @@ final class QueuePanelViewController: NSViewController {
             }
             views.append(drawerSection("Reviewer", content: revItems, wide: wide))
         }
-        let answers = (it["answers"]?.arrayValue ?? []).compactMap(\.objectValue)
+        // The escalation above the box isn't said again here.
+        let advice = waits ? drawerAdvice(it) : nil
+        let answers = (it["answers"]?.arrayValue ?? []).compactMap(\.objectValue).filter {
+            advice == nil || $0["kind"]?.stringValue != "escalate" || $0["at"]?.stringValue != advice?.at
+        }
         if !answers.isEmpty {
             let ansItems = answers.map { a in
                 QueueUI.label("\(a["by"]?.stringValue ?? "") (\(a["kind"]?.stringValue ?? "")): \(a["text"]?.stringValue ?? "")",
@@ -1884,6 +1954,308 @@ final class QueuePanelViewController: NSViewController {
             views.append(evidenceSection(evidence, wide: wide))
         }
         return views
+    }
+
+    // MARK: - The answer box
+
+    /// Blocked on a question: its drawer has the answer box. What else an item
+    /// can wait on is answered in a dialog.
+    private func waitsOnAnswer(_ it: Object) -> Bool {
+        !drawerReadOnly && it["state"]?.stringValue == "blocked" && it["blocked_kind"]?.stringValue == "question"
+    }
+
+    private func leadHasQuestion(_ it: Object) -> Bool { !(it["lead_asked"]?.stringValue ?? "").isEmpty }
+
+    /// The drafts of the drawer's question, while it's yours.
+    private func drawerDraft(_ it: Object) -> QueueDraft {
+        QueueDraft(leadHasQuestion(it) ? nil : it["draft"]?.objectValue)
+    }
+
+    /// The lead's advice on the drawer's question, while it's yours.
+    private func drawerAdvice(_ it: Object) -> QueueLeadAdvice? {
+        leadHasQuestion(it) ? nil : QueueLeadAdvice(it["lead_advice"]?.objectValue)
+    }
+
+    /// What may go into the box: the lead's reply first, then each draft.
+    private func answerOffers(_ it: Object) -> [QueueDraft.Reply] {
+        [drawerAdvice(it)?.reply].compactMap { $0 } + drawerDraft(it).offers
+    }
+
+    /// The advice, its background behind a toggle, and that it's still yours.
+    private func adviceViews(_ advice: QueueLeadAdvice, question: String, wide: Bool) -> [NSView] {
+        var views: [NSView] = [
+            QueueUI.label("The lead's advice".uppercased(), style: .heading, wide: wide, color: AppTheme.secondaryText),
+            QueueUI.markdown(advice.text, wide: wide),
+        ]
+        if !advice.background.isEmpty {
+            let shown = backgroundShownFor == question
+            let title = shown ? "\u{25BE} Hide the background" : "\u{25B8} Show the background"
+            let toggle = QueueActionButton(title) { [weak self] in
+                guard let self else { return }
+                self.backgroundShownFor = shown ? nil : question
+                self.drawerHoldsScroll = true
+                self.rebuild()
+                self.drawerHoldsScroll = false
+            }
+            toggle.isBordered = false
+            toggle.alignment = .left
+            toggle.attributedTitle = NSAttributedString(string: title, attributes: [
+                .font: QueueTextStyle.secondary.font(wide: wide),
+                .foregroundColor: AppTheme.secondaryText,
+            ])
+            views.append(toggle)
+            if shown { views.append(QueueUI.markdown(advice.background, wide: wide, color: AppTheme.secondaryText)) }
+        }
+        views.append(QueueUI.label("The decision is yours. The worker hasn't been told any of this: it gets only what you send.",
+                                   style: .secondary, wide: wide, color: AppTheme.secondaryText))
+        return views
+    }
+
+    /// What the box says it holds, by where it came from.
+    private static func boxLabel(_ from: QueueDraft.Reply) -> String {
+        switch from.kind {
+        case .draft: return "Drafted by \(from.author): edit it, then send"
+        case .reply: return "Proposed by the lead, not sent: edit it, then send"
+        case .advice: return "From the lead's advice, not sent: edit it into your answer, then send"
+        }
+    }
+
+    /// The question, the lead's advice, the drafts offered, the box and its buttons.
+    private func answerSection(_ it: Object, id: String, wide: Bool) -> NSView {
+        let box = boxes.box(root: drawerRoot, id: id)
+        let draft = drawerDraft(it)
+        let advice = drawerAdvice(it)
+        let offers = answerOffers(it)
+        let asking = model.isAskingAgent(id)
+        func small(_ text: String, _ color: NSColor = AppTheme.secondaryText) -> NSTextField {
+            QueueUI.label(text, style: .secondary, wide: wide, color: color)
+        }
+
+        var heading = "The worker asks"
+        if leadHasQuestion(it) {
+            heading += (it["lead_delivered"]?.stringValue ?? "").isEmpty ? " · on its way to the lead" : " · asked the lead"
+        }
+        var views: [NSView] = [QueueUI.label(heading.uppercased(), style: .heading, wide: wide, color: AppTheme.secondaryText)]
+        // With advice, the note is the same text, cut.
+        if advice == nil, let n = it["lead_note"]?.stringValue, !n.isEmpty { views.append(small(n)) }
+        let question = it["question"]?.stringValue ?? it["reason"]?.stringValue ?? ""
+        if !question.isEmpty { views.append(QueueUI.markdown(question, wide: wide)) }
+        let beforeAdvice = views.last
+        if let advice { views += adviceViews(advice, question: it["question_at"]?.stringValue ?? "", wide: wide) }
+        for y in draft.yoursNotes {
+            views.append(QueueUI.label("\(Self.capital(y.author)) says it's yours to decide: \(y.yours)", style: .body, wide: wide))
+        }
+        // Until queue_show answers, what the box starts from isn't known.
+        for o in offers where drawerLoaded && o.key != box.from?.key {
+            var parts: [NSView] = [
+                QueueUI.label(o.kind == .reply ? "The lead's proposed reply" : "Draft by \(o.author)", style: .heading, wide: wide, color: AppTheme.accent),
+                QueueUI.label(o.text, style: .body, wide: wide),
+            ]
+            if !o.why.isEmpty { parts.append(small("Why: \(o.why)")) }
+            parts.append(queueButton(o.kind == .reply ? "Use this reply" : "Use this draft", wide: false) { [weak self] in
+                box.use(o)
+                self?.rebuild()
+                self?.focusAnswer()
+            })
+            views.append(QueueUI.callout(QueueUI.vstack(parts, spacing: 4), tone: AppTheme.accent))
+        }
+
+        if box.isStale {
+            views.append(QueueUI.label("You wrote this before the worker's latest question: check it before you send",
+                                       style: .secondary, wide: wide, weight: .semibold, color: AppTheme.warning))
+        } else if let from = box.from {
+            views.append(QueueUI.label(Self.boxLabel(from),
+                                       style: .secondary, wide: wide, weight: .semibold, color: AppTheme.accent))
+        } else {
+            views.append(small("Your answer"))
+        }
+        let slot = NSView()
+        slot.translatesAutoresizingMaskIntoConstraints = false
+        answerSlot = slot
+        views.append(slot)
+        if let why = box.from?.why, !why.isEmpty { views.append(small("Why: \(why)")) }
+        if asking {
+            views.append(small("Asking for a draft\u{2026}"))
+        } else if draft.isAsking {
+            views.append(small("Asked \(draft.asked) to draft an answer: it's working on it, and its draft shows here."))
+        } else if draft.isGone {
+            views.append(small("\(Self.capital(draft.asked))'s pane closed before it drafted an answer."))
+        }
+        if !box.problem.isEmpty { views.append(small(box.problem, AppTheme.error)) }
+
+        let send = queueButton("Send answer", primary: true, wide: wide) { [weak self] in self?.sendAnswer() }
+        send.isEnabled = !box.isSending
+        send.toolTip = "Send it to the worker (\u{2318}\u{21A9})"
+        var buttons: [NSView] = [send]
+        let canAsk = !leadHasQuestion(it) && !asking && !draft.isAsking
+        // Advice with no reply to send: start from it, or have it drafted.
+        if let advice, offers.isEmpty, box.from?.kind != .advice {
+            buttons.append(queueButton("Edit the advice", wide: wide) { [weak self] in
+                box.use(advice.asAnswer)
+                self?.rebuild()
+                self?.focusAnswer()
+            })
+        }
+        if canAsk && offers.isEmpty && !draft.hasReply {
+            buttons.append(queueButton(advice == nil ? "Ask an agent" : "Ask for a draft", wide: wide) { [weak self] in self?.askAgent(id, another: false) })
+        }
+        if box.canPutBack {
+            buttons.append(queueButton("Put mine back", wide: wide) { [weak self] in
+                box.putBack()
+                self?.rebuild()
+                self?.focusAnswer()
+            })
+        }
+        if canAsk && (draft.hasReply || advice != nil) {
+            let more = queueButton("\u{22EF}", wide: wide) {}
+            more.identifier = NSUserInterfaceItemIdentifier("queueAnswerMore")
+            more.toolTip = "Get a second opinion"
+            more.onClick = { [weak self, weak more] in
+                guard let self, let more else { return }
+                self.answerMenu(id).popUp(positioning: nil, at: NSPoint(x: 0, y: more.bounds.height + 2), in: more)
+            }
+            buttons.append(more)
+        }
+        let row = QueueUI.buttons(buttons)
+        answerButtons = row
+        views.append(row)
+
+        let stack = QueueUI.vstack(views, spacing: 8)
+        if advice != nil, let beforeAdvice { stack.setCustomSpacing(16, after: beforeAdvice) }
+        for v in views { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        return makeFullWidth(stack)
+    }
+
+    func answerMenu(_ id: String) -> NSMenu {
+        let menu = NSMenu(title: "Answer")
+        let second = NSMenuItem(title: "Get a second opinion", action: #selector(secondOpinionPicked(_:)), keyEquivalent: "")
+        second.target = self
+        second.representedObject = id
+        menu.addItem(second)
+        return menu
+    }
+
+    @objc private func secondOpinionPicked(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { askAgent(id, another: true) }
+    }
+
+    /// The item's box, for this panel's drawer. Another panel that shows it
+    /// closes its drawer.
+    private func claimAnswerBox(_ id: String) -> QueueAnswerBox {
+        let box = boxes.box(root: drawerRoot, id: id)
+        guard box.panel !== self else { return box }
+        if let other = box.panel, other.answerBox === box { other.closeDrawer() }
+        box.panel = self
+        box.onChange = { [weak self] in self?.rebuild() }
+        box.onResize = { [weak self] in self?.revealAnswer() }
+        box.textView.onSend = { [weak self] in self?.sendAnswer() }
+        box.textView.onCancel = { [weak self] in self?.closeDrawer() }
+        return box
+    }
+
+    /// Puts the box over its place in the drawer's new content; nil takes it out.
+    private func placeAnswerBox(_ box: QueueAnswerBox?, wide: Bool) {
+        NSLayoutConstraint.deactivate(answerEdges)
+        answerEdges = []
+        if answerBox !== box, let old = answerBox, old.view.superview === drawerDocument { old.view.removeFromSuperview() }
+        answerBox = box
+        guard let box, let slot = answerSlot else { return }
+        box.view.style(wide: wide)
+        if box.view.superview !== drawerDocument { drawerDocument.addSubview(box.view) }
+        answerEdges = [
+            box.view.topAnchor.constraint(equalTo: slot.topAnchor),
+            box.view.bottomAnchor.constraint(equalTo: slot.bottomAnchor),
+            box.view.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
+            box.view.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
+        ]
+        NSLayoutConstraint.activate(answerEdges)
+    }
+
+    private var answerHasFocus: Bool {
+        guard let box = answerBox, let window = view.window else { return false }
+        return window.firstResponder === box.textView
+    }
+
+    /// How far the drawer is scrolled, and while you type, where the box is in it.
+    private func drawerScrolled() -> (y: CGFloat, boxAt: CGFloat?) {
+        let y = drawerScroll.contentView.bounds.minY
+        return (y, answerHasFocus && !drawerHoldsScroll ? answerBox.map { $0.view.frame.minY - y } : nil)
+    }
+
+    /// After a rebuild: the drawer is scrolled as it was, and what came in above
+    /// the box doesn't move it while you type.
+    private func settleDrawerScroll(_ was: (y: CGFloat, boxAt: CGFloat?)?) {
+        if isLayingOut {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.settleDrawerScroll(was) }
+            }
+            return
+        }
+        guard let box = answerBox else { return }
+        layOutDrawer()
+        if let was {
+            let boxAt = drawerGoesToAnswer ? nil : was.boxAt
+            scrollDrawer(to: boxAt.map { box.view.frame.minY - $0 } ?? was.y)
+        }
+        guard drawerGoesToAnswer else { return }
+        if drawerLoaded { drawerGoesToAnswer = false }
+        focusAnswer()
+    }
+
+    /// Twice: a wrapping row learns its height in the first pass.
+    private func layOutDrawer() {
+        drawerOverlay.layoutSubtreeIfNeeded()
+        drawerOverlay.layoutSubtreeIfNeeded()
+    }
+
+    private func scrollDrawer(to y: CGFloat) {
+        let maxY = max(0, drawerDocument.frame.height - drawerScroll.contentView.bounds.height)
+        drawerScroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(0, y), maxY)))
+        drawerScroll.reflectScrolledClipView(drawerScroll.contentView)
+    }
+
+    private func focusAnswer() {
+        guard let box = answerBox else { return }
+        view.window?.makeFirstResponder(box.textView)
+        revealAnswer()
+    }
+
+    /// Scrolls the drawer no more than it takes to show the box and its buttons.
+    private func revealAnswer() {
+        guard let box = answerBox, let row = answerButtons else { return }
+        layOutDrawer()
+        let shown = drawerScroll.contentView.bounds
+        let top = box.view.frame.minY - 8
+        let bottom = row.convert(row.bounds, to: drawerDocument).maxY + 8
+        if top < shown.minY || bottom - top > shown.height {
+            scrollDrawer(to: top)
+        } else if bottom > shown.maxY {
+            scrollDrawer(to: bottom - shown.height)
+        }
+    }
+
+    /// Sends what's in the box to the worker. It's emptied once cortlandd took it.
+    func sendAnswer() {
+        guard let id = drawerId, let box = answerBox, !box.isSending else { return }
+        let text = box.trimmed
+        guard !text.isEmpty else { return focusAnswer() }
+        guard let pane = drawerItem?["pane"]?.stringValue, !pane.isEmpty else {
+            box.problem = "The worker's pane is gone: retry instead."
+            return rebuild()
+        }
+        let question = box.question
+        box.startSending()
+        rebuild()
+        model.message(paneId: pane, text: text, draftOf: box.from == nil ? "" : id, draftBy: box.from?.by ?? "") { [weak self] ok, error in
+            box.finishSending(text, question: question, ok: ok, error: error)
+            guard let self else { return }
+            if ok {
+                self.say("Sent to the worker.", false)
+            } else if self.answerBox !== box {
+                self.say(error, true)
+            }
+            self.rebuild()
+        }
     }
 
     /// The drawer's Evidence: images as thumbnails in a wrapping row, every other file a line.
@@ -1946,13 +2318,8 @@ final class QueuePanelViewController: NSViewController {
               let section = drawerContent.arrangedSubviews.first(where: { $0.identifier?.rawValue == "queueFullWidth-queueDrawerEvidence" })
         else { return }
         drawerScrollsToEvidence = false
-        // Twice: a wrapping row learns its height in the first pass.
-        drawerOverlay.layoutSubtreeIfNeeded()
-        drawerOverlay.layoutSubtreeIfNeeded()
-        let top = section.convert(section.bounds, to: drawerDocument).minY
-        let maxY = max(0, drawerDocument.frame.height - drawerScroll.contentView.bounds.height)
-        drawerScroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(0, top - 8), maxY)))
-        drawerScroll.reflectScrolledClipView(drawerScroll.contentView)
+        layOutDrawer()
+        scrollDrawer(to: section.convert(section.bounds, to: drawerDocument).minY - 8)
     }
 
     // MARK: - Actions
@@ -2009,16 +2376,35 @@ final class QueuePanelViewController: NSViewController {
     }
 
     func askAgent(_ id: String, another: Bool) {
+        boxes.box(root: model.root, id: id).asked()
         model.askAgent(id, another: another) { [weak self] error in
-            if !error.isEmpty { self?.say(error, true) }
+            guard let self else { return }
+            guard self.drawerId == id, let box = self.answerBox else {
+                if !error.isEmpty { self.say(error, true) }
+                return
+            }
+            box.problem = error
+            if error.isEmpty {
+                // A read under way may be from before the ask.
+                self.drawerReadShown = self.drawerReads
+                self.drawerItem?["draft"] = self.model.itemsById[id]?["draft"]
+            }
+            self.rebuild()
         }
     }
 
-    /// Asks for the answer to the item's question, starting from the newest draft of one.
+    /// A question is answered in its drawer's box, from the draft the card
+    /// shows, else the lead's reply; what else a worker waits on, in a dialog.
     func answer(_ id: String, pane: String) {
-        let draft = model.draft(id)
-        guard let text = askText("Answer \(id)", "Your answer goes to its worker.", draft.text), !text.isEmpty else { return }
-        model.message(paneId: pane, text: text, draftOf: draft.text.isEmpty ? "" : id, draftBy: draft.by) { [weak self] ok, error in
+        if model.itemsById[id]?["blocked_kind"]?.stringValue == "question" {
+            let item = model.itemsById[id] ?? [:]
+            if let start = model.draft(id).shown ?? QueueLeadAdvice(item["lead_advice"]?.objectValue)?.reply {
+                boxes.box(root: model.root, id: id).want(question: item["question_at"]?.stringValue ?? "", key: start.key)
+            }
+            return openDrawer(id, toAnswer: true)
+        }
+        guard let text = askText("Answer \(id)", "Your answer goes to its worker.", ""), !text.isEmpty else { return }
+        model.message(paneId: pane, text: text) { [weak self] ok, error in
             self?.say(ok ? "Sent to the worker." : error, !ok)
         }
     }
