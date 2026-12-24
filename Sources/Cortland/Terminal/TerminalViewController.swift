@@ -2389,6 +2389,16 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         sendProgrammatically(String(decoding: bytes, as: UTF8.self))
     }
 
+    /// Pastes `text`, then presses Enter. Agent TUIs take a burst of typed
+    /// bytes for a paste and turn an Enter close behind it into a newline, so
+    /// the text is marked as a paste and Enter follows on its own, later.
+    func submit(pasting text: String) {
+        send(pasting: text)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
+            _ = self.send(key: "enter")
+        }
+    }
+
     /// An agent hook reported this pane's state over the control socket instead
     /// of as an OSC 666 escape in the output stream — the route taken when the
     /// hook process has no controlling terminal to write the escape to (Claude

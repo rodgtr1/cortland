@@ -1794,12 +1794,7 @@ extension MainWindowController: SidebarContainerDelegate {
     /// Delivers review comments to an agent pane without switching to it.
     private func sendReviewComments(_ text: String, toPane paneID: UUID) -> Bool {
         guard let terminal = tabs.lazy.flatMap(\.panes).first(where: { $0.id == paneID })?.terminalViewController else { return false }
-        terminal.send(text: text)
-        // Same two-step delivery as the session handoff: agent TUIs treat a
-        // burst of stdin as a paste and swallow an Enter in the same chunk.
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
-            _ = terminal.send(key: "enter")
-        }
+        terminal.submit(pasting: text)
         return true
     }
 

@@ -137,6 +137,28 @@ final class DaemonPaneTests: XCTestCase {
         XCTAssertFalse(pane.terminal.hasUnsentInput, "the person typed nothing")
     }
 
+    /// What review comments go through: several lines, then Enter by itself.
+    func testSubmitsAPastedMessageWithEnterAfterIt() throws {
+        let message = "Please address these comments:\n\na.swift:1\nRename this."
+        for bracketed in [true, false] {
+            let file = root.appendingPathComponent("submitted-\(bracketed)")
+            let ask = bracketed ? "printf '\\033[?2004h'; " : ""
+            let pane = try pane(["/bin/sh", "-c", "stty raw -echo; \(ask)printf ready; exec cat > '\(file.path)'"])
+            waitForText("ready", in: pane)
+            XCTAssertEqual(pane.view.getTerminal().bracketedPasteMode, bracketed)
+            let pasted = bracketed ? "\u{1B}[200~\(message)\u{1B}[201~" : message
+            func received() -> String? { try? String(contentsOf: file, encoding: .utf8) }
+
+            pane.terminal.submit(pasting: message)
+            // Sleeping without running the main run loop holds Enter back, so
+            // the paste is seen to arrive without it.
+            let deadline = Date() + 20
+            while received() != pasted, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+            XCTAssertEqual(received(), pasted)
+            waitUntil("Enter follows") { received() == pasted + "\r" }
+        }
+    }
+
     private func assertInDaemon(_ pane: Pane, line: UInt = #line) throws {
         XCTAssertEqual(pane.view.process.shellPid, 0, "SwiftTerm runs nothing", line: line)
         XCTAssertTrue(try sessions().contains { $0.pid == Int(pane.terminal.shellProcessID) }, line: line)
