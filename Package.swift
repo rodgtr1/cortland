@@ -49,7 +49,7 @@ let package = Package(
             dependencies: ["SwiftTerm", "TOMLKit", "CortlandDaemonProtocol", "CortlandProof"],
             path: "Sources/CortlandCore",
             swiftSettings: [
-                .unsafeFlags(["-swift-version", "6"])
+                .swiftLanguageMode(.v6)
             ]
         ),
         // Proof cards (cortland-linux src/proof.h): what agents send with
@@ -60,14 +60,14 @@ let package = Package(
             dependencies: ["CortlandDaemonProtocol"],
             path: "Sources/CortlandProof",
             swiftSettings: [
-                .unsafeFlags(["-swift-version", "6"])
+                .swiftLanguageMode(.v6)
             ]
         ),
         .target(
             name: "CortlandTelemetryCore",
             path: "Sources/CortlandTelemetryCore",
             swiftSettings: [
-                .unsafeFlags(["-swift-version", "5"])
+                .swiftLanguageMode(.v5)
             ]
         ),
         // Supplies tree-sitter-python's external (indentation) scanner, which the
@@ -80,7 +80,11 @@ let package = Package(
             path: "Sources/TreeSitterPythonScanner",
             sources: ["scanner.c"],
             publicHeadersPath: "include",
-            cSettings: [.headerSearchPath("include")]
+            cSettings: [
+                .headerSearchPath("include"),
+                // Vendored upstream code: keep it byte-for-byte, mute its 64-to-32 warnings.
+                .unsafeFlags(["-Wno-shorten-64-to-32"]),
+            ]
         ),
         .executableTarget(
             name: "Cortland",
@@ -118,7 +122,7 @@ let package = Package(
                 // types (GitService, WorktreeService, ProcessRunner, IPC value
                 // types, …) are marked nonisolated/Sendable individually.
                 .defaultIsolation(MainActor.self),
-                .unsafeFlags(["-swift-version", "6"])
+                .swiftLanguageMode(.v6)
             ],
             linkerSettings: [
                 // Sparkle links as @rpath/Sparkle.framework/…. SwiftPM's own
@@ -134,7 +138,7 @@ let package = Package(
             name: "CortlandIPCCore",
             path: "Sources/CortlandIPCCore",
             swiftSettings: [
-                .unsafeFlags(["-swift-version", "6"])
+                .swiftLanguageMode(.v6)
             ]
         ),
         .executableTarget(
@@ -142,7 +146,7 @@ let package = Package(
             dependencies: ["CortlandIPCCore", "CortlandDaemonProtocol", "CortlandProof"],
             path: "Sources/cortland-ctl",
             swiftSettings: [
-                .unsafeFlags(["-swift-version", "6"])
+                .swiftLanguageMode(.v6)
             ]
         ),
         .executableTarget(
@@ -150,7 +154,7 @@ let package = Package(
             dependencies: ["CortlandIPCCore", "CortlandProof"],
             path: "Sources/cortland-agent-status",
             swiftSettings: [
-                .unsafeFlags(["-swift-version", "6"])
+                .swiftLanguageMode(.v6)
             ]
         ),
         .executableTarget(
@@ -158,7 +162,7 @@ let package = Package(
             dependencies: ["CortlandTelemetryCore", "CortlandIPCCore"],
             path: "Sources/cortland-telemetry",
             swiftSettings: [
-                .unsafeFlags(["-swift-version", "6"])
+                .swiftLanguageMode(.v6)
             ]
         ),
         // The cortlandd wire protocol (framing and Milestone 1 messages),
@@ -167,7 +171,7 @@ let package = Package(
             name: "CortlandDaemonProtocol",
             path: "Sources/CortlandDaemonProtocol",
             swiftSettings: [
-                .unsafeFlags(["-swift-version", "6"])
+                .swiftLanguageMode(.v6)
             ]
         ),
         // The persistent PTY daemon (Milestone 1 & Step 2a).
@@ -185,7 +189,7 @@ let package = Package(
             ],
             path: "Sources/cortlandd",
             swiftSettings: [
-                .unsafeFlags(["-swift-version", "6"])
+                .swiftLanguageMode(.v6)
             ]
         ),
         .testTarget(

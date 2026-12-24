@@ -755,14 +755,14 @@ final class QueueEvidenceThumb: NSView {
 
     /// At most 480 pixels on its longer side: enough to fill 120 by 80 at 2x once cropped.
     private func load() {
-        let url = URL(fileURLWithPath: path) as CFURL
+        let url = URL(fileURLWithPath: path)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let options = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 480,
             ] as CFDictionary
-            guard let source = CGImageSourceCreateWithURL(url, nil),
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                   let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return }
             DispatchQueue.main.async {
                 guard let self else { return }
