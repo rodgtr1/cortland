@@ -57,14 +57,14 @@ public struct ApprovalConfig: Codable, Sendable {
     }
 }
 
-/// How long a user-granted "approve & remember" allowance lasts. Every scope
-/// is session-only (cleared on relaunch), matching the Auto-approve Agent Edits
-/// menu toggle.
+/// What a user-granted "approve & remember" allowance covers. Each is one
+/// pane's, for as long as the pane is open: cortlandd keeps it when the app
+/// quits and keeps its sessions, and hands it to the next cortlandd.
 public enum RememberScope: String, Sendable {
-    case none       // Just this once
-    case file       // This exact file, rest of session
-    case folder     // This folder and everything under it, rest of session
-    case session    // Every edit, rest of session (same as the menu toggle)
+    case none       // This edit alone
+    case file       // This exact file
+    case folder     // This folder and everything under it
+    case session    // Every edit in the pane
 
     public static func parse(_ text: String?) -> RememberScope? {
         guard let text, !text.isEmpty else { return RememberScope.none }
@@ -93,7 +93,7 @@ public struct ApprovalOutcome: Sendable {
 }
 
 /// Session-scoped allowances the user granted through "approve & remember".
-/// In-memory only; relaunch resets it.
+/// In memory only; cortlandd's outlive the app (see `RememberScope`).
 public struct SessionApprovals: Sendable {
     public var sessionWide = false
     public private(set) var files: Set<String> = []

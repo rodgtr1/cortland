@@ -56,8 +56,8 @@ final class ApprovalCardTests: XCTestCase {
         button(card, "Reject")?.performClick(nil)
         button(card, "Approve")?.performClick(nil)
         let menu = card.rememberMenu()
-        XCTAssertEqual(menu.items.map(\.title), ["This file, until Cortland quits", "This folder, until Cortland quits",
-                                                 "Every edit in this pane, until Cortland quits"])
+        XCTAssertEqual(menu.items.map(\.title), ["This file, while this pane is open", "This folder, while this pane is open",
+                                                 "Every edit in this pane, while it's open"])
         for index in menu.items.indices { menu.performActionForItem(at: index) }
         XCTAssertEqual(outcomes.map(\.accepted), [false, true, true, true, true])
         XCTAssertEqual(outcomes.map(\.remember), [.none, .none, .file, .folder, .session])

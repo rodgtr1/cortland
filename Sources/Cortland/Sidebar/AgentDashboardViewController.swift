@@ -1405,9 +1405,9 @@ final class ApprovalCardView: NSView {
 
     /// The "Approve and remember…" menu.
     private static let rememberScopes: [(title: String, scope: RememberScope)] = [
-        ("This file, until Cortland quits", .file),
-        ("This folder, until Cortland quits", .folder),
-        ("Every edit in this pane, until Cortland quits", .session)
+        ("This file, while this pane is open", .file),
+        ("This folder, while this pane is open", .folder),
+        ("Every edit in this pane, while it's open", .session)
     ]
 
     init(approval: PendingApproval, paneLabel: String, contextLines: @escaping () -> Int,
