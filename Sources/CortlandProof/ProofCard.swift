@@ -237,6 +237,27 @@ public enum ProofCard {
         }
     }
 
+    /// A file behind the proof, for the card's list of links.
+    public struct RawFile: Equatable, Sendable {
+        public var title: String
+        public var path: String
+        public init(title: String, path: String) {
+            self.title = title
+            self.path = path
+        }
+    }
+
+    /// What the card is made from: the proof as the agent sent it, then the
+    /// whole output of each part that has any.
+    public static func rawFiles(_ p: Proof.Submission) -> [RawFile] {
+        var files: [RawFile] = []
+        if !p.sentFile.isEmpty { files.append(RawFile(title: "The proof as sent", path: p.sentFile)) }
+        for (i, part) in p.parts.enumerated() where !part.ran.outputFile.isEmpty {
+            files.append(RawFile(title: "Part \(i + 1): \(part.shoots ? "page errors" : "full output")", path: part.ran.outputFile))
+        }
+        return files
+    }
+
     /// The expected results the card lists for a part, and how many it folds
     /// into one line: with the output right below, those that held only
     /// repeat it. One that held but doesn't count is listed, with why.

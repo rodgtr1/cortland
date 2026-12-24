@@ -7,7 +7,8 @@ import CortlandProof
 /// an Agents panel row's proof line. Top to bottom: the summary, the verdict
 /// from the checks, the risky change alarm and how each part was judged,
 /// what the person asked for (when the request had a checklist), each part
-/// the agent listed with what Cortland ran and its judgment, then Merge it,
+/// the agent listed with what Cortland ran and its judgment, links to the raw
+/// files (the proof as sent, each part's whole output), then Merge it,
 /// Try it, Run again and Send it back. It closes when the agent starts
 /// another turn (the proof was for the one before). When the pane closes it
 /// stays until dismissed, `stale`: the actions off, but for Run again.
@@ -291,6 +292,18 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
             }
             list.setCustomSpacing(12, after: list.arrangedSubviews.last ?? headField)
         }
+
+        let files = ProofCard.rawFiles(p)
+        if !files.isEmpty { add(text("Raw files", size: 11, weight: .medium, color: .secondaryLabelColor), after: 2) }
+        for file in files {
+            let link = LinkLabelButton(title: "", target: self, action: #selector(openRawFile(_:)))
+            link.isBordered = false
+            link.attributedTitle = NSAttributedString(string: file.title, attributes: [
+                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.linkColor])
+            link.toolTip = file.path
+            link.identifier = NSUserInterfaceItemIdentifier(file.path)
+            add(link, after: 2)
+        }
         updateButtons()
     }
 
@@ -365,6 +378,15 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
     @objc private func openShot(_ sender: NSButton) {
         guard let path = sender.identifier?.rawValue else { return }
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    /// They're removed after two weeks (ProofSite.pruneShots), so one may be gone.
+    @objc private func openRawFile(_ sender: NSButton) {
+        guard let path = sender.identifier?.rawValue else { return }
+        guard FileManager.default.fileExists(atPath: path) else {
+            return say("That file is gone: Cortland keeps a proof's files for two weeks.", error: true)
+        }
+        center?.environment.openURL(URL(fileURLWithPath: path))
     }
 
     private func request(_ r: [String: Any], _ reply: @escaping @MainActor @Sendable ([String: Any]?) -> Void) {

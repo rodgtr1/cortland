@@ -173,6 +173,37 @@ final class ProofCenterTests: XCTestCase {
         center.closeAllCards()
     }
 
+    func testTheCardLinksToItsRawFilesAndSaysWhenOneIsGone() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("proof-raw-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let json = #"{"summary": "Fixed the RSS dates", "parts": [{"asked": "The feed shows the right dates", "proof": "The test prints them", "kind": "command", "run": "npm test", "expect": {"contains": "12 passed"}}, {"asked": "The page reads well", "proof": "I read it", "kind": "note"}]}"#
+        var p = try Proof.parse(Data(json.utf8))
+        p.sentFile = Proof.saveSent(Data(json.utf8), folder: folder.path)
+        p.parts[0].ran = Proof.Ran(state: "passed", exitCode: 0, output: "12 passed", outputFile: folder.path + "/command-1.txt")
+        let sent = Proof.toJSON(p)
+        let pane = UUID()
+        let center = ProofCenter()
+        center.environment.paneProofs = { [pane: sent] }
+        var opened: [URL] = []
+        center.environment.openURL = { opened.append($0) }
+        let row = try XCTUnwrap(center.row(paneID: pane, paneDone: true, turnFiles: ["a.css"], root: "", risky: false,
+                                           checksText: "checks passed"))
+        center.reloaded([pane: ("feed", row, "")], live: [pane])
+        center.showCard(paneID: pane, over: nil)
+        defer { center.closeAllCards() }
+        let view = try XCTUnwrap(center.cards[pane]?.panel.contentView)
+        func links(_ v: NSView) -> [LinkLabelButton] { v.subviews.flatMap { (($0 as? LinkLabelButton).map { [$0] } ?? []) + links($0) } }
+        let shown = links(view)
+        XCTAssertEqual(shown.map(\.title), ["The proof as sent", "Part 1: full output"])
+        XCTAssertEqual(shown.map(\.toolTip), [p.sentFile, p.parts[0].ran.outputFile])
+        shown[0].performClick(nil)
+        XCTAssertEqual(opened.map(\.path), [p.sentFile])
+        shown[1].performClick(nil)
+        XCTAssertEqual(opened.count, 1, "never written")
+        XCTAssertTrue(texts(view).contains { $0.stringValue.hasPrefix("That file is gone") && !$0.isHidden })
+    }
+
     func testTheCardHidesMergeAndSaysCoverageOnceAndHowToSetUpTheSite() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("proof-card-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root.appendingPathComponent(".cortland"), withIntermediateDirectories: true)

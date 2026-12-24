@@ -438,15 +438,17 @@ while True:
         XCTAssertTrue(outside.err.contains("proof works only from a pane Cortland runs"), outside.err)
 
         // From a pane: saved, what runs, and what can't be verified as sent.
+        let repo = try makeRepo()
         let paneId = UUID().uuidString.lowercased()
         let out = root.appendingPathComponent("ctl-out.txt").path
-        let json = #"{"summary": "s", "parts": [{"asked": "a", "kind": "command", "run": "true"}, {"asked": "b", "proof": "I looked", "kind": "note"}]}"#
+        // Spacing, key order and a key Cortland ignores: all kept in its copy.
+        let json = #"{"summary": "s",   "mine": 1, "parts": [{"kind": "command", "asked": "a", "run": "echo hello"}, {"asked": "b", "proof": "I looked", "kind": "note"}]}"#
         let script = "printf '%s' '\(json)' | '\(Self.binaryDirectory.appendingPathComponent("cortland-ctl").path)' proof > '\(out)' 2>&1; echo \"exit=$?\" >> '\(out)'; exec sleep 60"
         let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
         clients.append(client)
         try client.hello()
         try client.send(.spawn(SpawnRequest(
-            sessionId: paneId, program: "/bin/sh", args: ["-c", script], cwd: root.path,
+            sessionId: paneId, program: "/bin/sh", args: ["-c", script], cwd: repo.path,
             env: ["PATH=/usr/bin:/bin", "HOME=\(root.path)", "CORTLAND_SOCKET_PATH=\(controlSocketPath!)",
                   "CORTLAND_PANE_ID=\(paneId)"],
             replaceEnv: true, cols: 80, rows: 24, meta: ["paneId": .string(paneId)]
@@ -460,6 +462,18 @@ while True:
         XCTAssertTrue(text.contains("Cortland is running its command; the output goes on the card."), text)
         XCTAssertTrue(text.contains("Not verifiable as sent"), text)
         XCTAssertTrue(text.contains("exit=0"), text)
+
+        // Kept outside the checkout as it was sent, and listed on the card with the command's output.
+        var files: [ProofCard.RawFile] = []
+        try waitUntil("the command ran") {
+            files = ProofCard.rawFiles(Proof.stored(try self.windowSnapshot()["proofs"]?.objectValue?[paneId]?.objectValue))
+            return files.count == 2
+        }
+        XCTAssertEqual(files.map(\.title), ["The proof as sent", "Part 1: full output"])
+        for file in files { XCTAssertTrue(file.path.hasPrefix(Proof.shotsDirectory(home: root.path) + "/"), file.path) }
+        XCTAssertEqual(try String(contentsOfFile: files[0].path, encoding: .utf8), json)
+        XCTAssertEqual(try String(contentsOfFile: files[1].path, encoding: .utf8), "hello\n")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: repo.path).sorted(), [".git", "README.txt"])
     }
 
     func testCtlProofFromAFileInTheCheckoutIsSavedAndSaysToDeleteIt() throws {

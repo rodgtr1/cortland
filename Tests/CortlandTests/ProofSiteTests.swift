@@ -59,6 +59,20 @@ final class ProofSiteTests: XCTestCase {
         XCTAssertTrue(ran.output.hasPrefix("START"))
         XCTAssertTrue(ran.output.hasSuffix("END\n"))
         XCTAssertEqual(ran.kept.count, 2)
+        XCTAssertEqual(ran.outputFile, "", "none asked for")
+    }
+
+    func testAllOfACommandsOutputIsSavedInItsFileAndNoFileWhenItPrintsNothing() throws {
+        let folder = root.appendingPathComponent("files").path
+        let spec = ProofSite.helperSpec(commands: ["echo START; head -c 200000 /dev/zero | tr '\\0' x; echo; echo END", "true"],
+                                        root: root.path, env: env(), timeoutSeconds: 20, outDir: folder)
+        let ran = ProofSite.runSpec(spec, tidy: tidy)
+        XCTAssertTrue(ran[0].cut)
+        XCTAssertEqual(ran[0].outputFile, folder + "/command-1.txt")
+        XCTAssertEqual(try String(contentsOfFile: ran[0].outputFile, encoding: .utf8),
+                       "START\n" + String(repeating: "x", count: 200_000) + "\nEND\n")
+        XCTAssertEqual(ran[1].outputFile, "")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["command-1.txt"])
     }
 
     func testCommandFailsTimesOutAndLeavesNothingRunning() throws {

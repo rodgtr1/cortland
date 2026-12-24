@@ -789,6 +789,10 @@ extension ProofSite {
                 ran.durationMs = Int(Date().timeIntervalSince(started) * 1000)
                 pageErrors += browser.takePageErrors()
                 if !pageErrors.isEmpty { ran.output = "Errors on the page:\n" + pageErrors.prefix(10).joined(separator: "\n") }
+                if !ran.output.isEmpty {
+                    let file = (outDir as NSString).appendingPathComponent("page-errors-\(index + 1).txt")
+                    if FileManager.default.createFile(atPath: file, contents: Data(ran.output.utf8)) { ran.outputFile = file }
+                }
                 results[results.count - 1] = ran
             }
             func failed(at step: Int, _ error: String) {
@@ -1098,11 +1102,16 @@ extension ProofSite {
 // MARK: - Commands
 
 extension ProofSite {
+    /// The most of one command's output kept in its file: one that prints
+    /// without end mustn't fill the disk before its time is up.
+    static let maxSavedOutput = 64 * 1024 * 1024
+
     /// Runs one command for a proof: `sh -c` in `root`, with `env` (which has
     /// CORTLAND_PROOF=1), in its own process group, killed whole after
-    /// `timeoutSeconds`. Its output is kept as capOutput keeps it.
+    /// `timeoutSeconds`. Its output is kept as capOutput keeps it, and all of
+    /// it, untidied, in `outputFile` when that's given and it printed something.
     public static func runCommand(_ command: String, root: String, env: [String: String], timeoutSeconds: Int,
-                                  tidy: (Data) -> String) -> Proof.Ran {
+                                  outputFile: String = "", tidy: (Data) -> String) -> Proof.Ran {
         var ran = Proof.Ran(timeoutSeconds: timeoutSeconds)
         var outFds: [Int32] = [-1, -1]
         guard pipe(&outFds) == 0 else {
@@ -1153,8 +1162,13 @@ extension ProofSite {
         final class Out: @unchecked Sendable {
             var head = Data(), tail = Data()
             var dropped = 0
+            var file: FileHandle?
+            var saved = 0
         }
         let out = Out()
+        if !outputFile.isEmpty, FileManager.default.createFile(atPath: outputFile, contents: nil) {
+            out.file = FileHandle(forWritingAtPath: outputFile)
+        }
         let fd = outFds[0]
         let drained = DispatchSemaphore(value: 0)
         Thread.detachNewThread {
@@ -1164,6 +1178,16 @@ extension ProofSite {
                 if n < 0 && errno == EINTR { continue }
                 if n <= 0 { break }
                 var bytes = Data(buffer[0..<n])
+                if let file = out.file {
+                    let room = maxSavedOutput - out.saved
+                    try? file.write(contentsOf: bytes.prefix(room))
+                    out.saved += min(room, n)
+                    if n > room {
+                        try? file.write(contentsOf: Data("\n[Cortland stopped saving here: \(Proof.humanBytes(maxSavedOutput))]\n".utf8))
+                        try? file.close()
+                        out.file = nil
+                    }
+                }
                 if out.head.count < half {
                     let take = min(half - out.head.count, bytes.count)
                     out.head.append(bytes.prefix(take))
@@ -1177,6 +1201,7 @@ extension ProofSite {
                 }
             }
             close(fd)
+            try? out.file?.close()
             drained.signal()
         }
         let exited = DispatchSemaphore(value: 0)
@@ -1215,6 +1240,11 @@ extension ProofSite {
         if ran.cut {
             ran.kept = Proof.keptOutput(head: out.head, tail: out.tail, dropped: out.dropped).map { tidy(Data($0.utf8)) }
         }
+        if out.saved > 0 {
+            ran.outputFile = outputFile
+        } else if !outputFile.isEmpty {
+            try? FileManager.default.removeItem(atPath: outputFile)
+        }
         return ran
     }
 }
@@ -1224,14 +1254,15 @@ extension ProofSite {
 extension ProofSite {
     /// What the helper is asked to do (`cortlandd --proof-run SPEC`, SPEC a
     /// JSON file it deletes once read).
-    ///   {"kind": "commands", "root", "env": {…}, "commands": [...], "timeoutSeconds"}
+    ///   {"kind": "commands", "root", "env": {…}, "commands": [...], "timeoutSeconds", "outDir"}
     ///   {"kind": "shots", "root", "env": {…}, "serve", "url", "serveTimeout",
     ///    "browser", "outDir", "parts": [[steps]], "stepTimeoutMs", "shotTimeoutMs"}
     /// It prints {"results": [Ran, …]} on stdout.
     public static func helperSpec(commands: [String], root: String, env: [String: String],
-                                  timeoutSeconds: Int) -> JSONObject {
+                                  timeoutSeconds: Int, outDir: String = "") -> JSONObject {
         ["kind": .string("commands"), "root": .string(root), "env": .object(env.mapValues { .string($0) }),
-         "commands": .array(commands.map { .string($0) }), "timeoutSeconds": .number(Double(timeoutSeconds))]
+         "commands": .array(commands.map { .string($0) }), "timeoutSeconds": .number(Double(timeoutSeconds)),
+         "outDir": .string(outDir)]
     }
 
     public static func helperSpec(shots o: ShootOptions, parts: [[Proof.Step]]) -> JSONObject {
@@ -1260,8 +1291,11 @@ extension ProofSite {
         let root = spec["root"]?.stringValue ?? ""
         if spec["kind"]?.stringValue == "commands" {
             let timeout = spec["timeoutSeconds"]?.intValue ?? Proof.defaultCommandTimeout
-            return (spec["commands"]?.arrayValue ?? []).compactMap(\.stringValue).map {
-                runCommand($0, root: root, env: env, timeoutSeconds: timeout, tidy: tidy)
+            let outDir = spec["outDir"]?.stringValue ?? ""
+            if !outDir.isEmpty { try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true) }
+            return (spec["commands"]?.arrayValue ?? []).compactMap(\.stringValue).enumerated().map { i, command in
+                let file = outDir.isEmpty ? "" : (outDir as NSString).appendingPathComponent("command-\(i + 1).txt")
+                return runCommand(command, root: root, env: env, timeoutSeconds: timeout, outputFile: file, tidy: tidy)
             }
         }
         var o = ShootOptions()

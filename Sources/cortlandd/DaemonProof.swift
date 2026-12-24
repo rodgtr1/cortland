@@ -150,16 +150,26 @@ extension DaemonServer {
             return
         }
         let clientFd = client.fd
-        takeProof(caller: caller, p) { [weak self] result in
+        // cortland-ctl's "sent" is what it was given, byte for byte.
+        let sent = req["sent"]?.stringValue.map { Data($0.utf8) } ?? (try? JSONEncoder().encode(req["proof"])) ?? Data()
+        takeProof(caller: caller, p, sent: sent) { [weak self] result in
             guard let self, let c = self.controlClients[clientFd], !c.closed else { return }
             self.replyControl(c, ipcOk(result))
         }
     }
 
-    /// Stores `p` for `caller` and starts what Cortland runs for it; `done`
-    /// gets the reply once the site's settings have been judged.
-    func takeProof(caller: String, _ pIn: Proof.Submission, done: @escaping ([String: JSONValue]) -> Void) {
+    /// The folder for the files of `pane`'s proof, outside every checkout.
+    private func proofFolder(_ pane: String, atMs: Int64) -> String {
+        (Proof.shotsDirectory(home: daemonHomeDirectory()) as NSString).appendingPathComponent("\(pane.prefix(8))-\(atMs)")
+    }
+
+    /// Stores `p` for `caller`, with a copy of the JSON it came from (`sent`),
+    /// and starts what Cortland runs for it; `done` gets the reply once the
+    /// site's settings have been judged.
+    func takeProof(caller: String, _ pIn: Proof.Submission, sent: Data, done: @escaping ([String: JSONValue]) -> Void) {
         var p = pIn
+        ProofSite.pruneShots(Proof.shotsDirectory(home: daemonHomeDirectory()))
+        p.sentFile = Proof.saveSent(sent, folder: proofFolder(caller, atMs: p.atMs))
         let root = proofRoot(findSession(paneId: caller))
         let config = Verify.proofConfig(root)
         let commands = Proof.prepareCommands(&p, config)
@@ -212,9 +222,11 @@ extension DaemonServer {
     private func proofRuns(pane: String, root: String, atMs: Int64, config: Proof.Config, commands: [String],
                            shots: [[Proof.Step]], again: Bool = false) -> [ProofRun] {
         var runs: [ProofRun] = []
+        // Run again keeps its own: the card may still show the first ones.
+        let folder = proofFolder(pane, atMs: atMs) + (again ? "-\(Int64(Date().timeIntervalSince1970 * 1000))" : "")
         if !commands.isEmpty {
             let spec = ProofSite.helperSpec(commands: commands, root: root, env: proofEnvironment(),
-                                            timeoutSeconds: config.commandTimeout)
+                                            timeoutSeconds: config.commandTimeout, outDir: folder)
             runs.append(ProofRun(pane: pane, root: root, atMs: atMs, shots: false, count: commands.count, spec: spec, again: again))
         }
         if !shots.isEmpty {
@@ -222,11 +234,7 @@ extension DaemonServer {
             o.serve = ProofSite.ServeOptions(command: config.serve, workDir: root, env: proofEnvironment(),
                                              url: config.url, readyTimeoutSeconds: config.serveTimeout)
             o.browser = ProofSite.findBrowser(env: proofEnvironment())
-            let dir = Proof.shotsDirectory(home: daemonHomeDirectory())
-            ProofSite.pruneShots(dir)
-            // Run again keeps its own: the card may still show the first ones.
-            let name = "\(pane.prefix(8))-\(atMs)" + (again ? "-\(Int64(Date().timeIntervalSince1970 * 1000))" : "")
-            o.outDir = (dir as NSString).appendingPathComponent(name)
+            o.outDir = folder
             runs.append(ProofRun(pane: pane, root: root, atMs: atMs, shots: true, count: shots.count,
                                  spec: ProofSite.helperSpec(shots: o, parts: shots), again: again))
         }

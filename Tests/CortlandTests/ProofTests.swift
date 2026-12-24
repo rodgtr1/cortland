@@ -459,6 +459,26 @@ final class ProofTests: XCTestCase {
         XCTAssertEqual(ProofCard.unproven(p), 1)
     }
 
+    func testRawFilesListTheProofAsSentThenOnlyPartsWithOutput() throws {
+        // A path from the agent is never read: Cortland sets both.
+        var p = try parse(#"""
+        {"summary": "s", "sentFile": "/etc/hosts", "parts": [
+            {"asked": "looks right", "proof": "I looked", "kind": "note"},
+            {"asked": "builds", "kind": "command", "run": "make", "result": {"outputFile": "/etc/hosts"}},
+            {"asked": "page", "kind": "screenshot", "steps": [{"open": "/"}]}]}
+        """#)
+        XCTAssertEqual(ProofCard.rawFiles(p), [])
+        p.sentFile = "/files/proof.json"
+        XCTAssertEqual(ProofCard.rawFiles(p), [.init(title: "The proof as sent", path: "/files/proof.json")])
+        p.parts[1].ran.outputFile = "/files/command-1.txt"
+        p.parts[2].ran.outputFile = "/files/page-errors-1.txt"
+        XCTAssertEqual(ProofCard.rawFiles(Proof.stored(Proof.toJSON(p))), [
+            .init(title: "The proof as sent", path: "/files/proof.json"),
+            .init(title: "Part 2: full output", path: "/files/command-1.txt"),
+            .init(title: "Part 3: page errors", path: "/files/page-errors-1.txt"),
+        ])
+    }
+
     func testSendBackTextListsWhatIsntVerifiedAndWhatWasLeftOut() throws {
         var p = try parse(#"{"summary": "s", "parts": [{"asked": "Fix the RSS dates", "proof": "", "kind": "note"}]}"#)
         p.asked = ["Fix the RSS dates", "Add a dark mode toggle"]
