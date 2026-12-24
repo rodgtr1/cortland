@@ -368,6 +368,53 @@ extension DaemonReattachTests {
         XCTAssertEqual(window.tabs.tabs.filter { $0.panes.compactMap(sessionID) == ["c"] }.count, 1)
     }
 
+    func testLostSessionsSavedStackedReopenStacked() throws {
+        try startDaemon()
+        let tab = UUID().uuidString.lowercased()
+        let ids = (0..<3).map { _ in UUID().uuidString.lowercased() }
+        for (session, id) in zip(["a", "b"], ids) {
+            try spawnShell(session, meta: ["tabId": .string(tab), "paneId": .string(id)])
+        }
+        let stacked = PaneLayout.split(.column, children: [.pane(ids[0]), .pane(ids[1])], sizes: [0.3, 0.7])
+        let window = launchInTheApp()
+        window.tabs.reopenLostSessions(saved: [SessionTabState(
+            panes: zip(["a", "b", "gone"], ids).map {
+                SessionPaneState(type: "terminal", cwd: nil, url: nil, id: $1, session: SavedSession(id: $0))
+            },
+            activePaneIndex: 0, customTitle: nil,
+            tree: .split(.row, children: [stacked, .pane(ids[2])], sizes: [0.5, 0.5])
+        )])
+        waitUntil("they reopen") { window.panes.dropFirst().compactMap(self.sessionID).count == 2 }
+        let pair = try XCTUnwrap(window.tabs.tabs.first { $0.panes.count == 2 })
+        XCTAssertEqual(window.tabs.splitController(forTab: pair.id)?.layout, stacked)
+        // Saved, never shown.
+        window.tabs.saveSession()
+        XCTAssertEqual(SessionStore.load(from: sessionFile)?.tabs.compactMap(\.tree), [stacked])
+    }
+
+    /// An editor in the middle of a split isn't saved, and its split goes.
+    func testSavedTreeLeavesOutAnEditor() throws {
+        let window = launchInTheApp()
+        let tab = try XCTUnwrap(window.tabs.activeTab)
+        let controller = try XCTUnwrap(window.tabs.splitController(forTab: tab.id))
+        let first = tab.panes[0]
+        let file = root.appendingPathComponent("a.txt")
+        try "text".write(to: file, atomically: true, encoding: .utf8)
+        let editor = PaneModel()
+        editor.createEditorViewController(for: file)
+        let right = try XCTUnwrap(controller.splitPane(direction: .horizontal, command: ["/bin/cat"]))
+        XCTAssertNotNil(controller.splitPane(direction: .vertical, pane: editor))
+        pause(0.1)
+        window.tabs.saveSession()
+        let tree = SessionStore.load(from: sessionFile)?.tabs.first?.tree
+        guard case .split(.row, let children, let sizes)? = tree else { return XCTFail("\(String(describing: tree))") }
+        XCTAssertEqual(children, [first, right].map { .pane($0.id.uuidString.lowercased()) })
+        XCTAssertEqual(sizes[0], 0.5, accuracy: 0.005)
+        XCTAssertTrue(controller.closePane(id: right.id))
+        window.tabs.saveSession()
+        XCTAssertNil(SessionStore.load(from: sessionFile)?.tabs.first?.tree, "one pane")
+    }
+
     func testReopenedTabsGroupByTabID() {
         func info(_ id: String, tab: String? = nil) -> SessionInfo {
             SessionInfo(sessionId: id, pid: 1, attached: false, exited: false, exitCode: -1, replayBytes: 0,

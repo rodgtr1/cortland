@@ -450,8 +450,8 @@ final class TabController: NSObject {
     /// Opens the sessions that no pane and no client has. Those that shared a
     /// tab (cortlandd keeps each one's tab id) come back in one tab, split as
     /// before; every other one gets a tab of its own. `saved` remembers more
-    /// about some than cortlandd does: their tab's pane order, active pane
-    /// and title.
+    /// about some than cortlandd does: their tab's pane order, active pane,
+    /// title and split layout.
     func reopenLostSessions(saved: [SessionTabState] = []) {
         guard let launcher = DaemonPty.launcher else { return }
         let claimedBefore = claimedSessions
@@ -490,17 +490,18 @@ final class TabController: NSObject {
     }
 
     /// A tab of lost sessions to reopen: in pane order, with the index of
-    /// its active pane and its custom title.
+    /// its active pane, its custom title and how its panes were split.
     struct ReopenedTab: Equatable {
         var sessions: [SessionInfo]
         var activeIndex = 0
         var customTitle: String?
+        var tree: PaneLayout?
     }
 
     /// `lost` grouped into tabs: those with the same tab id in cortlandd
     /// share one, in the order `saved` had them (others after, as listed),
-    /// with its active pane and title; the rest one to a tab. Tabs keep the
-    /// order their first session is listed in.
+    /// with its active pane, title and split layout; the rest one to a tab.
+    /// Tabs keep the order their first session is listed in.
     static func reopenedTabs(_ lost: [SessionInfo], saved: [SessionTabState]) -> [ReopenedTab] {
         func tabID(_ session: SessionInfo) -> String? {
             guard case .string(let id)? = session.meta?["tabId"], !id.isEmpty else { return nil }
@@ -526,10 +527,13 @@ final class TabController: NSObject {
             let active = savedTab.flatMap { $0.panes[safe: $0.activePaneIndex]?.session?.id }
             // A tab holds so many panes; the rest get tabs of their own.
             let kept = Array(sessions.prefix(Limits.maxPanesPerTab))
+            let keptIDs = Set(kept.map(\.sessionId))
+            let paneIDs = (savedTab?.panes ?? []).filter { $0.session.map { keptIDs.contains($0.id) } == true }.compactMap(\.id)
             let first = ReopenedTab(
                 sessions: kept,
                 activeIndex: active.flatMap { id in kept.firstIndex { $0.sessionId == id } } ?? 0,
-                customTitle: savedTab?.customTitle
+                customTitle: savedTab?.customTitle,
+                tree: savedTab?.tree?.pruned(to: Set(paneIDs))
             )
             return [first] + sessions.dropFirst(Limits.maxPanesPerTab).map { ReopenedTab(sessions: [$0]) }
         }
@@ -542,6 +546,7 @@ final class TabController: NSObject {
         }
         tab.activePaneIndex = min(max(0, group.activeIndex), tab.panes.count - 1)
         tab.customTitle = group.customTitle
+        tab.restoredLayout = group.tree
         tab.updateTitleFromActivePane()
         installTab(tab, activate: false)
     }
@@ -810,10 +815,12 @@ final class TabController: NSObject {
                     return nil
                 }
             }
+            let tree = tabSplitControllers[tab.id]?.layout?.pruned(to: Set(panes.compactMap(\.id)))?.rounded
             return SessionTabState(
                 panes: panes,
                 activePaneIndex: Self.savedActivePaneIndex(kept: kept, activePaneIndex: tab.activePaneIndex),
-                customTitle: tab.customTitle
+                customTitle: tab.customTitle,
+                tree: panes.count > 1 ? tree : nil
             )
         }
 
@@ -909,6 +916,7 @@ final class TabController: NSObject {
     private func restoreTab(from state: SessionTabState) {
         let tab = TabModel(createInitialPane: false)
         tab.customTitle = state.customTitle
+        tab.restoredLayout = state.tree
 
         for paneState in state.panes.prefix(Limits.maxPanesPerTab) {
             let pane = PaneModel(id: paneState.id.flatMap(UUID.init(uuidString:)))

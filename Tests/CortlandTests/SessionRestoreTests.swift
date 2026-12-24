@@ -93,6 +93,42 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(state.tabs[0].panes[0].cwd, "/tmp")
     }
 
+    func testNestedTreeRoundTrips() throws {
+        let tree = PaneLayout.split(.row, children: [
+            .pane("a"), .split(.column, children: [.pane("b"), .pane("c")], sizes: [0.25, 0.75])
+        ], sizes: [0.7, 0.3])
+        let panes = ["a", "b", "c"].map { SessionPaneState(type: "terminal", cwd: "/tmp", url: nil, id: $0) }
+        let state = SessionState(
+            tabs: [SessionTabState(panes: panes, activePaneIndex: 2, customTitle: "work", tree: tree)], activeTabIndex: 0
+        )
+        XCTAssertEqual(try roundTrip(state), state)
+        let file = tempDir.appendingPathComponent("session.json")
+        SessionStore.save(state, to: file)
+        XCTAssertEqual(SessionStore.load(from: file), state)
+    }
+
+    func testMalformedTreeCostsOnlyTheTree() throws {
+        let file = tempDir.appendingPathComponent("session.json")
+        for tree in [
+            "null", "7", "[]", "{}", #"{"pane":""}"#, #"{"pane":3}"#, #"{"split":"diagonal","children":[{"pane":"a"},{"pane":"b"}]}"#,
+            #"{"split":"row"}"#, #"{"split":"row","children":[{"pane":"a"}],"sizes":[1]}"#,
+            #"{"split":"row","children":[{"pane":"a"},{"pane":"a"}],"sizes":[0.5,0.5]}"#,
+            #"{"split":"row","children":[{"pane":"a"},{"pane":"b"}],"sizes":"even"}"#,
+            #"{"split":"row","children":[{"pane":"a"},{"pane":"b"}],"sizes":[1e999,1]}"#
+        ] {
+            let json = """
+            {"tabs":[{"panes":[{"type":"terminal","cwd":"/tmp","id":"a"},{"type":"terminal","id":"b"}],
+            "activePaneIndex":1,"customTitle":"work","tree":\(tree)}],"activeTabIndex":0}
+            """
+            try Data(json.utf8).write(to: file)
+            let tab = try XCTUnwrap(SessionStore.load(from: file)?.tabs.first, tree)
+            XCTAssertNil(tab.tree, tree)
+            XCTAssertEqual(tab.panes.map(\.id), ["a", "b"])
+            XCTAssertEqual(tab.activePaneIndex, 1)
+            XCTAssertEqual(tab.customTitle, "work")
+        }
+    }
+
     func testMissingRequiredKeyFailsToDecode() {
         // activeTabIndex is required; a session.json missing it must not silently
         // decode to a bogus default.

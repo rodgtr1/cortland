@@ -33,6 +33,10 @@ class PaneSplitController: NSViewController {
     private var paneHeaders: [PaneModel: PaneHeader] = [:]
     // Track all split views we've created (for delegate management)
     private var allSplitViews: Set<NSSplitView> = []
+    /// A restored tab's sizes, as shares of each split, kept until the view
+    /// first has a size to share out: a tab restored in the background has
+    /// none until it's shown. Then they're applied once and forgotten.
+    private var pendingSizes: [NSSplitView: [Double]] = [:]
 
     init(config: @escaping () -> Config) {
         self.config = config
@@ -56,6 +60,11 @@ class PaneSplitController: NSViewController {
         NotificationCenter.default.addObserver(
             self, selector: #selector(themeDidChange), name: .themeDidChange, object: nil
         )
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        applyPendingSizes()
     }
 
     deinit {
@@ -379,6 +388,8 @@ class PaneSplitController: NSViewController {
             // Add both panes to the nested split
             nestedSplit.addArrangedSubview(activePaneContainer)
             nestedSplit.addArrangedSubview(newContainer)
+            makePendingSizesEven(in: parentSplit)
+            makePendingSizesEven(in: nestedSplit)
 
             Log.debug("🔧 Nested split now has \(nestedSplit.arrangedSubviews.count) subviews", category: "panes")
             Log.debug("🔧 Total pane count: \(panes.count)", category: "panes")
@@ -408,6 +419,7 @@ class PaneSplitController: NSViewController {
 
             // Insert new pane after the active pane
             parentSplit.insertArrangedSubview(newContainer, at: containerIndex + 1)
+            makePendingSizesEven(in: parentSplit)
 
             Log.debug("🔧 Parent now has \(parentSplit.arrangedSubviews.count) subviews", category: "panes")
 
@@ -473,6 +485,9 @@ class PaneSplitController: NSViewController {
         }
 
         // Remove from parent split
+        if let childIndex = parentSplit.arrangedSubviews.firstIndex(of: container) {
+            pendingSizes[parentSplit]?.remove(at: childIndex)
+        }
         parentSplit.removeArrangedSubview(container)
         container.removeFromSuperview()
 
@@ -532,6 +547,7 @@ class PaneSplitController: NSViewController {
 
             // Remove from tracking
             allSplitViews.remove(splitView)
+            pendingSizes.removeValue(forKey: splitView)
         }
     }
 
@@ -678,36 +694,123 @@ class PaneSplitController: NSViewController {
         paneContainers.removeAll()
         paneCloseButtons.removeAll()
         paneHeaders.removeAll()
+        pendingSizes.removeAll()
 
         // Update panes reference
         self.panes = tab.panes
         self.activePaneIndex = tab.activePaneIndex
 
-        // Add all pane views to root split view in a flat structure
+        // Wrap every pane, in the tab's order
+        var containers: [(id: String, view: NSView)] = []
         for (index, pane) in panes.enumerated() {
             if let paneView = pane.view {
                 Log.debug("🔧 Adding pane \(index) (\(pane.paneType)) to split view", category: "panes")
                 let container = wrapPaneInContainer(pane, paneView: paneView)
-                rootSplitView.addArrangedSubview(container)
+                containers.append((pane.id.uuidString.lowercased(), container))
                 addPaneBorder(to: paneView, isActive: index == activePaneIndex)
             } else {
                 Log.error("⚠️ Pane \(index) (\(pane.paneType)) has no view!", category: "panes")
             }
         }
 
+        // Arranged as a restored tab was, or else in a flat row
+        let restored = tab.restoredLayout?.pruned(to: Set(containers.map(\.id)))
+        tab.restoredLayout = nil
+        if let restored {
+            arrange(restored, containers: containers)
+        } else {
+            containers.forEach { rootSplitView.addArrangedSubview($0.view) }
+        }
+
         Log.debug("🔧 Split view now has \(rootSplitView.arrangedSubviews.count) arranged subviews", category: "panes")
         updatePaneCloseButtons()
 
-        // Distribute evenly
+        // Give the panes their restored sizes, now or at the first layout, or
+        // distribute evenly
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            SplitLayoutManager.distributeEvenly(in: self.rootSplitView)
+            if restored == nil {
+                SplitLayoutManager.distributeEvenly(in: self.rootSplitView)
+            } else {
+                self.view.layoutSubtreeIfNeeded()
+                self.applyPendingSizes()
+            }
         }
 
         // Focus the active pane
         if activePaneIndex < panes.count {
             panes[activePaneIndex].focus()
         }
+    }
+
+    /// How the panes are split now, nil with none. The root split is always a
+    /// row, so a tab stacked at the top is a root with one child; a split with
+    /// one child is given as that child.
+    var layout: PaneLayout? {
+        let ids = Dictionary(uniqueKeysWithValues: paneContainers.map { ($1, $0.id.uuidString.lowercased()) })
+        func node(_ view: NSView) -> PaneLayout? {
+            guard let split = view as? NSSplitView else { return ids[view].map(PaneLayout.pane) }
+            let children = split.arrangedSubviews.compactMap(node)
+            if children.count < 2 { return children.first }
+            let sizes = pendingSizes[split] ?? split.arrangedSubviews.map {
+                Double(split.isVertical ? $0.frame.width : $0.frame.height)
+            }
+            return .split(split.isVertical ? .row : .column, children: children,
+                          sizes: PaneLayout.normalized(sizes, count: children.count))
+        }
+        return node(rootSplitView)
+    }
+
+    /// Builds the splits of `layout`, whose panes are all in `containers`.
+    /// Any it doesn't name go at the end of the root row, then evenly sized.
+    private func arrange(_ layout: PaneLayout, containers: [(id: String, view: NSView)]) {
+        let views = Dictionary(uniqueKeysWithValues: containers.map { ($0.id, $0.view) })
+        func fill(_ split: NSSplitView, with children: [PaneLayout], sizes: [Double]) {
+            for child in children {
+                switch child {
+                case .pane(let id):
+                    if let view = views[id] { split.addArrangedSubview(view) }
+                case .split(let direction, let children, let sizes):
+                    let nested = createSplitView(isVertical: direction == .row)
+                    nested.translatesAutoresizingMaskIntoConstraints = false
+                    split.addArrangedSubview(nested)
+                    fill(nested, with: children, sizes: sizes)
+                }
+            }
+            pendingSizes[split] = sizes
+        }
+
+        if case .split(.row, let children, let sizes) = layout {
+            fill(rootSplitView, with: children, sizes: sizes)
+        } else {
+            fill(rootSplitView, with: [layout], sizes: [1])
+        }
+        let named = Set(layout.paneIDs)
+        let others = containers.filter { !named.contains($0.id) }
+        if !others.isEmpty {
+            others.forEach { rootSplitView.addArrangedSubview($0.view) }
+            makePendingSizesEven(in: rootSplitView)
+        }
+    }
+
+    /// A pane was added to `split`. Before the restored sizes are applied it
+    /// has no size to share out, so this keeps the even split for then.
+    private func makePendingSizesEven(in split: NSSplitView) {
+        guard !pendingSizes.isEmpty else { return }
+        pendingSizes[split] = PaneLayout.evenSizes(split.arrangedSubviews.count)
+    }
+
+    private func applyPendingSizes() {
+        guard !pendingSizes.isEmpty, view.bounds.width > 0, view.bounds.height > 0 else { return }
+        let sizes = pendingSizes
+        pendingSizes = [:]
+        func apply(to split: NSSplitView) {
+            if let shares = sizes[split] {
+                SplitLayoutManager.distribute(shares, in: split, minimum: Self.minPaneSize)
+            }
+            split.arrangedSubviews.compactMap { $0 as? NSSplitView }.forEach(apply)
+        }
+        apply(to: rootSplitView)
     }
 
     /// Appends `pane` as a new arranged subview of the root split, leaving any
@@ -724,6 +827,7 @@ class PaneSplitController: NSViewController {
         panes.append(pane)
         let container = wrapPaneInContainer(pane, paneView: paneView)
         rootSplitView.addArrangedSubview(container)
+        makePendingSizesEven(in: rootSplitView)
         updatePaneCloseButtons()
         // setActivePane paints the active border on the new pane and clears the
         // old one; calling addPaneBorder(isActive:false) afterward would wrongly

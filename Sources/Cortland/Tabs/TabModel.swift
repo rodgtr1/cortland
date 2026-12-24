@@ -25,6 +25,9 @@ class TabModel: Identifiable {
     var panes: [PaneModel] = []
     var activePaneIndex: Int = 0
 
+    /// How a restored tab's panes were split, until its split views are built.
+    var restoredLayout: PaneLayout?
+
     /// User-assigned name from "Rename Tab"; overrides the automatic
     /// directory/branch title until cleared (set back to nil).
     var customTitle: String? {
