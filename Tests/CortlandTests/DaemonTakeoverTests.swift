@@ -323,6 +323,7 @@ final class DaemonTakeoverTests: XCTestCase {
 
     // MARK: - Tasks and approvals
 
+    @MainActor
     func testAPendingApprovalIsAnsweredByTheNewDaemonOnTheHooksOwnConnection() throws {
         let old = try startDaemon(build: "old")
         try waitForBuild("old")
@@ -349,6 +350,12 @@ final class DaemonTakeoverTests: XCTestCase {
         XCTAssertEqual(after.first?["path"] as? String, ApprovalPolicy.canonical(file))
         XCTAssertEqual(try list(try client()).first { $0.sessionId == "edits" }?.agentState?.state, "ready",
                        "the pane still waits on it")
+        let window = DaemonControlClient()
+        XCTAssertTrue(window.attach(launcher: DaemonLauncher(socketPath: socketPath, binaryPath: "/usr/bin/false"),
+                                    controlSocketPath: controlSocketPath, timeout: 2.0))
+        XCTAssertEqual(window.snapshot["approvals"]?.arrayValue?.first?.objectValue?["reason"]?.stringValue, "ask_mode",
+                       "and its card still says why")
+        window.detach()
 
         XCTAssertEqual(try control(["action": "approval_resolve", "id": id, "accepted": true])["ok"] as? Bool, true)
         let answer = try XCTUnwrap(readReply(hook), "the hook hears from the new daemon")

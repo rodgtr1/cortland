@@ -64,7 +64,7 @@ window fills up); macOS notifications and dock bounces when an agent needs
 input or finishes; and an approval desk that reviews agent file edits before
 they land. Claude Code edits are intercepted by a PreToolUse hook and Pi
 edits by the Cortland extension; both carry the edit to an inline diff card
-in the Agents panel (accept, reject, or remember for the file, folder, or
+in the Agents panel (approve, reject, or remember for the file, folder, or
 session), and the desk's verdict answers the agent's own permission question,
 so there is exactly one prompt, not two. The provider-neutral approval policy
 maps ask, workspace auto, safety-reviewed auto, and full access onto each
@@ -305,7 +305,7 @@ via `⌘K` ("Keyboard Shortcuts").
 | `⇧⌘E` / `⇧⌘G` / `⇧⌘F` | Files / Changes / Search panel |
 | `⌘P` / `⇧⌘P` | Quick open / command palette |
 | `⇧⌘J` | Jump to the next agent that needs attention |
-| `⇧⌘↩` / `⇧⌘⌫` | Accept / reject the oldest edit waiting for review |
+| `⇧⌘↩` / `⇧⌘⌫` | Approve / reject the oldest edit waiting for review |
 | `⇧⌘M` | Markdown: switch an editor pane between reader and editor |
 | `⇧⌥F` | Format the document in an editor pane with the project's formatter |
 | `⌃⇧S` | Session Recall: find, preview, and resume past agent sessions |

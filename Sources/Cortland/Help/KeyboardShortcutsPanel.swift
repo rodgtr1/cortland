@@ -64,7 +64,7 @@ class KeyboardShortcutsPanel: NSPanel {
         // Agents
         (.focusAgentAttention, "Jump to next agent needing attention", "Agents"),
         (.focusAgentInbox, "Put the keys in the Agents inbox (Up/Down, Enter opens)", "Agents"),
-        (.resolveOldestEdit(accept: true), "Accept the oldest edit waiting for review", "Agents"),
+        (.resolveOldestEdit(accept: true), "Approve the oldest edit waiting for review", "Agents"),
         (.resolveOldestEdit(accept: false), "Reject the oldest edit waiting for review", "Agents"),
 
         // Files

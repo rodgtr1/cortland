@@ -511,6 +511,7 @@ final class DaemonControl2aTests: XCTestCase {
         let approvals = win2.snapshot["approvals"]?.arrayValue ?? []
         XCTAssertEqual(approvals.count, 1)
         XCTAssertEqual(approvals.first?.objectValue?["path"]?.stringValue, ApprovalPolicy.canonical(targetFile))
+        XCTAssertEqual(approvals.first?.objectValue?["reason"]?.stringValue, "ask_mode", "the card says why")
 
         // PTY Attach also carries agentState on Attached (0x06).
         let ptyFd = try DaemonSocket.connect(socketPath)
@@ -1083,6 +1084,31 @@ final class DaemonControl2aTests: XCTestCase {
             _ = try spawnDaemonSession(paneId: pane, cwd: root.appendingPathComponent(folder).path)
         }
         return (panes[0], panes[1], panes[2], panes[3])
+    }
+
+    @MainActor
+    func testTheWindowHearsWhyAnEditWaits() throws {
+        try "[approval]\nmode = \"auto\"\nalways_ask = [\".env\"]\n".write(toFile: configPath, atomically: true, encoding: .utf8)
+        try startDaemon()
+        let panes = try makeProjectPanes()
+        for (path, pane) in [("/plain/a.txt", panes.main), ("/new.txt", panes.home), ("/repo/.env", panes.main)] {
+            _ = try openControlRaw(["action": "show_diff", "pane_id": pane, "path": root.path + path, "old": "a\n", "new": "b\n"],
+                                   halfClose: false)
+        }
+        try waitUntil("3 approvals parked") {
+            let list = try self.sendControl(["action": "approval_list"])
+            return ((list["result"] as? [String: Any])?["approvals"] as? [[String: Any]] ?? []).count == 3
+        }
+        let win = DaemonControlClient()
+        XCTAssertTrue(win.attach(launcher: DaemonLauncher(socketPath: socketPath, binaryPath: Self.cortlanddBinary.path),
+                                 controlSocketPath: controlSocketPath, timeout: 2.0))
+        defer { win.detach() }
+        var reasons: [String: ApprovalPolicy.AskReason] = [:]
+        for card in (win.snapshot["approvals"]?.arrayValue ?? []).compactMap(\.objectValue) {
+            let name = try XCTUnwrap(card["name"]?.stringValue)
+            reasons[name] = ApprovalPolicy.AskReason(code: card["reason"]?.stringValue, projectName: card["project"]?.stringValue)
+        }
+        XCTAssertEqual(reasons, ["a.txt": .outsideProject("repo"), "new.txt": .noProject, ".env": .alwaysAsk])
     }
 
     func testAutoModesAskOutsideThePanesProject() throws {

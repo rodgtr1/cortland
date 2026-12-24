@@ -80,7 +80,7 @@ final class DiffApprovalCoordinator {
         registerDisconnect: (@escaping @Sendable () -> Void) -> Void = { _ in },
         completion: @escaping (Bool) -> Void
     ) {
-        if approvalDecision(for: path, pane: paneID) == .allow {
+        guard case .ask(let reason) = approvalDecision(for: path, pane: paneID) else {
             // Allowed silently by glob rule, "remember" grant, or auto mode.
             onEvent(path, "accepted")
             completion(true)
@@ -104,7 +104,8 @@ final class DiffApprovalCoordinator {
             path: path,
             old: old,
             new: new,
-            isAlwaysAsk: isAlwaysAsk(path, pane: paneID)
+            isAlwaysAsk: isAlwaysAsk(path, pane: paneID),
+            reason: reason
         ) { [weak self] outcome in
             // Record an "approve & remember" grant into the originating pane's
             // bucket before resolving, so later edits from that pane already
@@ -180,7 +181,7 @@ final class DiffApprovalCoordinator {
             session: sessionApprovals[pane] ?? SessionApprovals(),
             workingRoot: worktreeRoot(forPane: pane, config: config),
             worktreeAutoApprove: config.worktreeAutoApprove,
-            projectRoots: projectRoot(forPane: pane).map { [$0] } ?? [],
+            projectRoot: projectRoot(forPane: pane),
             paneID: pane?.uuidString
         )
     }

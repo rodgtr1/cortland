@@ -56,6 +56,12 @@ final class ApprovalPolicyTests: XCTestCase {
 
     // MARK: - Decision precedence
 
+    /// A decision without its reason; `testAskSaysWhy` covers those.
+    private enum Verdict {
+        case ask, allow
+        init(_ decision: ApprovalPolicy.Decision) { self = decision == .allow ? .allow : .ask }
+    }
+
     private func decide(
         _ path: String,
         mode: ApprovalMode = .ask,
@@ -65,8 +71,8 @@ final class ApprovalPolicyTests: XCTestCase {
         workingRoot: String? = nil,
         worktreeAutoApprove: Bool = false,
         projectRoots: [String] = []
-    ) -> ApprovalPolicy.Decision {
-        ApprovalPolicy.decide(
+    ) -> Verdict {
+        Verdict(ApprovalPolicy.decide(
             path: path,
             mode: mode,
             autoAllow: autoAllow,
@@ -74,8 +80,36 @@ final class ApprovalPolicyTests: XCTestCase {
             session: session,
             workingRoot: workingRoot,
             worktreeAutoApprove: worktreeAutoApprove,
-            projectRoots: projectRoots
-        )
+            projectRoot: projectRoots.first,
+            evidenceFolder: projectRoots.dropFirst().first
+        ))
+    }
+
+    func testAskSaysWhy() {
+        func reason(_ path: String, _ mode: ApprovalMode, project: String? = "/code/app", evidence: String? = nil,
+                    alwaysAsk: [String] = []) -> String? {
+            let decision = ApprovalPolicy.decide(path: path, mode: mode, autoAllow: [], alwaysAsk: alwaysAsk,
+                                                 session: SessionApprovals(), projectRoot: project, evidenceFolder: evidence)
+            guard case .ask(let reason) = decision else { return nil }
+            XCTAssertEqual(ApprovalPolicy.AskReason(code: reason.code, projectName: reason.projectName), reason,
+                           "it crosses the socket whole")
+            return reason.text
+        }
+        let always = "Matches an always_ask rule, so it is always reviewed."
+        for mode in [ApprovalMode.auto, .review] {
+            XCTAssertEqual(reason("/other/a.swift", mode), "Outside this pane's project, app.")
+            XCTAssertEqual(reason("/other/a.swift", mode, project: nil), "This pane has no project, so every edit is reviewed.")
+            XCTAssertEqual(reason("/other/a.swift", mode, project: nil, evidence: "/evidence/q1"),
+                           "This pane has no project, so every edit is reviewed.", "an evidence folder isn't a project")
+            XCTAssertNil(reason("/code/app/a.swift", mode))
+        }
+        XCTAssertEqual(reason("/code/app/a.swift", .ask), "Approvals are set to Ask, so every edit is reviewed.")
+        XCTAssertNil(reason("/other/a.swift", .bypass))
+        for mode in ApprovalMode.allCases {
+            XCTAssertEqual(reason("/code/app/.env", mode, alwaysAsk: [".env"]), always)
+            XCTAssertEqual(reason("/other/.env", mode, alwaysAsk: [".env"]), always)
+        }
+        XCTAssertNil(ApprovalPolicy.AskReason(code: nil, projectName: nil))
     }
 
     func testDefaultAsks() {
@@ -117,7 +151,7 @@ final class ApprovalPolicyTests: XCTestCase {
         try fm.createSymbolicLink(atPath: base + "/repo/dangling.txt", withDestinationPath: base + "/out/later.txt")
         try fm.createSymbolicLink(atPath: base + "/repo/inside", withDestinationPath: "sub")
         try "x".write(toFile: base + "/out/there.txt", atomically: true, encoding: .utf8)
-        func inAuto(_ path: String) -> ApprovalPolicy.Decision {
+        func inAuto(_ path: String) -> Verdict {
             decide(base + path, mode: .auto, projectRoots: [base + "/repo"])
         }
         for path in ["/repo/link/there.txt", "/repo/link/new.txt", "/repo/link/new/new.txt", "/repo/relative/new.txt",
@@ -140,9 +174,9 @@ final class ApprovalPolicyTests: XCTestCase {
         let pane = UUID().uuidString
         let folder = try XCTUnwrap(ProofFolder.path(paneID: pane))
         defer { try? FileManager.default.removeItem(atPath: folder) }
-        func decision(_ path: String, _ mode: ApprovalMode, pane: String?) -> ApprovalPolicy.Decision {
-            ApprovalPolicy.decide(path: path, mode: mode, autoAllow: [], alwaysAsk: ["*.json"],
-                                  session: SessionApprovals(), projectRoots: ["/repo"], paneID: pane)
+        func decision(_ path: String, _ mode: ApprovalMode, pane: String?) -> Verdict {
+            Verdict(ApprovalPolicy.decide(path: path, mode: mode, autoAllow: [], alwaysAsk: ["*.json"],
+                                          session: SessionApprovals(), projectRoot: "/repo", paneID: pane))
         }
         for exists in [false, true] {
             if exists { try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true) }
@@ -164,9 +198,9 @@ final class ApprovalPolicyTests: XCTestCase {
         let pane = UUID().uuidString
         let folder = try XCTUnwrap(ProofFolder.path(paneID: pane))
         defer { try? fm.removeItem(atPath: folder) }
-        func decision(_ path: String) -> ApprovalPolicy.Decision {
-            ApprovalPolicy.decide(path: path, mode: .ask, autoAllow: [], alwaysAsk: [],
-                                  session: SessionApprovals(), paneID: pane)
+        func decision(_ path: String) -> Verdict {
+            Verdict(ApprovalPolicy.decide(path: path, mode: .ask, autoAllow: [], alwaysAsk: [],
+                                          session: SessionApprovals(), paneID: pane))
         }
         try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
         try fm.createSymbolicLink(atPath: folder + "/link", withDestinationPath: base + "/repo")

@@ -1038,6 +1038,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 new: newText,
                 requestedAt: Date(timeIntervalSince1970: Double(reqMs) / 1000.0),
                 isAlwaysAsk: alwaysAsk,
+                reason: ApprovalPolicy.AskReason(code: obj["reason"]?.stringValue, projectName: obj["project"]?.stringValue),
                 daemonID: daemonID,
                 localID: daemonID,
                 isTruncated: truncated
