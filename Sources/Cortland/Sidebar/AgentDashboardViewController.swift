@@ -779,7 +779,7 @@ final class AgentDashboardViewController: NSViewController {
 
     /// Syncs the approvals section with the queue: cards for resolved entries
     /// go, cards for new entries are appended (queue order — FIFO), surviving
-    /// cards are left alone so their expanded diff and popup state persist.
+    /// cards are left alone so their expanded diff persists.
     /// The per-second tick lands here too, refreshing each card's elapsed time.
     private func reloadApprovals() {
         let pending = ApprovalQueue.shared.pending
@@ -822,17 +822,16 @@ final class AgentDashboardViewController: NSViewController {
     }
 
     /// Display label for the pane an approval came from: the owning tab's
-    /// title, disambiguated with the pane's position when the tab is split.
+    /// title, with the pane's name, or its short id when the tab is split.
     private func paneLabel(forPane paneID: UUID?) -> String {
         guard let paneID,
               let tabs = delegate?.agentDashboardTabs(self),
-              let tab = tabs.first(where: { $0.panes.contains { $0.id == paneID } }) else {
+              let tab = tabs.first(where: { $0.panes.contains { $0.id == paneID } }),
+              let pane = tab.panes.first(where: { $0.id == paneID }) else {
             return "Unknown pane"
         }
-        if tab.panes.count > 1, let index = tab.panes.firstIndex(where: { $0.id == paneID }) {
-            return "\(tab.title) · pane \(index + 1)"
-        }
-        return tab.title
+        if let name = pane.name, !name.isEmpty { return "\(tab.title) · \(name)" }
+        return tab.panes.count > 1 ? "\(tab.title) · #\(pane.shortID)" : tab.title
     }
 
     /// Updates each visible row's status and time-running labels from its
@@ -1386,11 +1385,13 @@ private final class InboxTableView: NSTableView {
 
 // MARK: - Approval card
 
-/// One queued edit in the approvals section: file name, originating pane,
-/// elapsed wait, an expandable inline diff, and the approve/reject controls
-/// with the same "remember" scopes the old modal sheet offered. Resolving
-/// reports the outcome and the card's removal follows from the queue change.
-private final class ApprovalCardView: NSView {
+/// One queued edit in the approvals section: file name, folder, why it's asking,
+/// originating pane and elapsed wait, an expandable inline diff, and the
+/// approve/reject controls. The words and their order are the Linux app's too.
+/// Resolving reports the outcome and the card's removal follows from the queue
+/// change.
+/// Internal for unit tests.
+final class ApprovalCardView: NSView {
     private let approval: PendingApproval
     private let onResolve: (ApprovalOutcome) -> Void
     /// `[diff] context_lines` now.
@@ -1398,18 +1399,15 @@ private final class ApprovalCardView: NSView {
 
     private let metaLabel = NSTextField(labelWithString: "")
     private let paneLabel: String
-    private let rememberPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let diffButton = NSButton(title: "Show diff", target: nil, action: nil)
     private let stack = NSStackView()
     private var diffScroll: NSScrollView?
 
-    /// Menu order for the "remember" popup; index maps to `RememberScope`.
-    /// Titles are shorter than the sheet's — the sidebar is ~250pt wide.
+    /// The "Approve and remember…" menu.
     private static let rememberScopes: [(title: String, scope: RememberScope)] = [
-        ("Just this once", .none),
-        ("Remember file", .file),
-        ("Remember folder", .folder),
-        ("Whole session", .session)
+        ("This file, until Cortland quits", .file),
+        ("This folder, until Cortland quits", .folder),
+        ("Every edit in this pane, until Cortland quits", .session)
     ]
 
     init(approval: PendingApproval, paneLabel: String, contextLines: @escaping () -> Int,
@@ -1433,6 +1431,19 @@ private final class ApprovalCardView: NSView {
         fileLabel.lineBreakMode = .byTruncatingMiddle
         fileLabel.toolTip = approval.path
 
+        let folder = (approval.path as NSString).deletingLastPathComponent
+        let folderLabel = NSTextField(labelWithString: (folder as NSString).abbreviatingWithTildeInPath)
+        folderLabel.font = SidebarText.font(10)
+        folderLabel.textColor = AppTheme.mutedText
+        folderLabel.lineBreakMode = .byTruncatingMiddle
+        folderLabel.toolTip = folder
+
+        let reasonLabel = NSTextField(wrappingLabelWithString: approval.reason?.text ?? "")
+        reasonLabel.font = SidebarText.font(11)
+        reasonLabel.textColor = AppTheme.secondaryText
+        reasonLabel.isSelectable = false
+        reasonLabel.isHidden = approval.reason == nil
+
         metaLabel.font = SidebarText.font(11)
         metaLabel.textColor = AppTheme.secondaryText
         metaLabel.lineBreakMode = .byTruncatingTail
@@ -1443,26 +1454,6 @@ private final class ApprovalCardView: NSView {
         diffButton.bezelStyle = .inline
         diffButton.controlSize = SidebarText.controlSize(.small, text: 11)
         diffButton.font = SidebarText.font(11)
-
-        // `always_ask` outranks every "remember" grant in policy, so on such a
-        // card every scope but "Just this once" would be a silent no-op. Drop the
-        // popup for a muted note instead of offering choices that do nothing.
-        let rememberControl: NSView
-        if approval.isAlwaysAsk {
-            let alwaysAskLabel = NSTextField(labelWithString: "always asks")
-            alwaysAskLabel.font = SidebarText.font(11)
-            alwaysAskLabel.textColor = AppTheme.secondaryText
-            alwaysAskLabel.toolTip = "This path matches an always_ask rule, so it prompts every time — a remembered grant can't cover it."
-            rememberControl = alwaysAskLabel
-        } else {
-            for entry in Self.rememberScopes {
-                rememberPopup.addItem(withTitle: entry.title)
-            }
-            rememberPopup.controlSize = SidebarText.controlSize(.small, text: 11)
-            rememberPopup.font = SidebarText.font(11)
-            rememberPopup.toolTip = "Whether to keep approving similar edits for the rest of this session"
-            rememberControl = rememberPopup
-        }
 
         let rejectButton = NSButton(title: "Reject", target: self, action: #selector(rejectClicked))
         AppTheme.styleButton(rejectButton, fontSize: SidebarText.size(12), controlSize: SidebarText.controlSize(.small, text: 12))
@@ -1481,9 +1472,24 @@ private final class ApprovalCardView: NSView {
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(fileLabel)
+        stack.addArrangedSubview(folderLabel)
+        // Cut to the card's width rather than spill out of it.
+        for label in [fileLabel, folderLabel, metaLabel] {
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
+        stack.addArrangedSubview(reasonLabel)
         stack.addArrangedSubview(metaLabel)
-        stack.addArrangedSubview(rememberControl)
         stack.addArrangedSubview(buttonRow)
+        // `always_ask` outranks every remembered grant in policy, so there a
+        // grant would do nothing.
+        if !approval.isAlwaysAsk {
+            let rememberButton = NSButton(title: "Approve and remember…", target: self, action: #selector(showRememberMenu(_:)))
+            rememberButton.isBordered = false
+            rememberButton.font = SidebarText.font(11)
+            rememberButton.contentTintColor = AppTheme.secondaryText
+            rememberButton.refusesFirstResponder = true
+            stack.addArrangedSubview(rememberButton)
+        }
         addSubview(stack)
 
         NSLayoutConstraint.activate([
@@ -1491,6 +1497,8 @@ private final class ApprovalCardView: NSView {
             stack.leadingAnchor.constraint(equalTo: leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            folderLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
+            reasonLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             fileLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
             metaLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
             buttonRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
@@ -1500,8 +1508,7 @@ private final class ApprovalCardView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    /// Updates the "Edit · pane · waiting 12s" line, which says what's asked
-    /// whatever the file is called (a `proof.json` isn't proof); driven by the dashboard's
+    /// Updates the "pane · waiting 12s" line; driven by the dashboard's
     /// per-second tick while the panel is visible.
     func refreshElapsed() {
         let seconds = max(0, Int(Date().timeIntervalSince(approval.requestedAt)))
@@ -1509,12 +1516,32 @@ private final class ApprovalCardView: NSView {
         if seconds < 60 { elapsed = "\(seconds)s" }
         else if seconds < 3600 { elapsed = "\(seconds / 60)m \(seconds % 60)s" }
         else { elapsed = "\(seconds / 3600)h \((seconds % 3600) / 60)m" }
-        metaLabel.stringValue = "Edit · \(paneLabel) · waiting \(elapsed)"
+        metaLabel.stringValue = "\(paneLabel) · waiting \(elapsed)"
     }
 
     @objc private func approveClicked() {
-        let scope = Self.rememberScopes[safe: rememberPopup.indexOfSelectedItem]?.scope ?? .none
-        onResolve(ApprovalOutcome(accepted: true, remember: scope))
+        onResolve(ApprovalOutcome(accepted: true, remember: .none))
+    }
+
+    @objc private func showRememberMenu(_ sender: NSButton) {
+        rememberMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 2), in: sender)
+    }
+
+    /// Internal for unit tests.
+    func rememberMenu() -> NSMenu {
+        let menu = NSMenu()
+        for (index, entry) in Self.rememberScopes.enumerated() {
+            let item = NSMenuItem(title: entry.title, action: #selector(approveAndRemember(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func approveAndRemember(_ item: NSMenuItem) {
+        guard let entry = Self.rememberScopes[safe: item.tag] else { return }
+        onResolve(ApprovalOutcome(accepted: true, remember: entry.scope))
     }
 
     @objc private func rejectClicked() {
@@ -1564,7 +1591,7 @@ private final class ApprovalCardView: NSView {
         textView.string = "Computing diff…"
         scroll.documentView = textView
 
-        // Below the button row, above the card's bottom inset.
+        // Below the buttons, above the card's bottom inset.
         stack.addArrangedSubview(scroll)
         NSLayoutConstraint.activate([
             scroll.heightAnchor.constraint(equalToConstant: 200),

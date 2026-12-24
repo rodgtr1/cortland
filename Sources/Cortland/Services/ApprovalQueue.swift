@@ -11,8 +11,10 @@ struct PendingApproval {
     let requestedAt: Date
     /// Whether `path` matched an `always_ask` rule. Those cards can only be
     /// answered once — `always_ask` outranks every "remember" grant in policy —
-    /// so the card hides the remember popup rather than offer a silent no-op.
+    /// so the card hides "Approve and remember…" rather than offer a silent no-op.
     let isAlwaysAsk: Bool
+    /// Why policy asked. Nil from a cortlandd that doesn't say.
+    var reason: ApprovalPolicy.AskReason? = nil
     /// Monotonic numeric id when this entry is parked in `cortlandd` (Step 2a).
     var daemonID: Int? = nil
     /// Local numeric id for in-process `approval_list`/`approval_resolve`.
@@ -69,6 +71,7 @@ final class ApprovalQueue {
                 new: entry.new,
                 requestedAt: entry.requestedAt,
                 isAlwaysAsk: entry.isAlwaysAsk,
+                reason: entry.reason,
                 daemonID: did,
                 localID: entry.localID,
                 isTruncated: entry.isTruncated
@@ -97,6 +100,7 @@ final class ApprovalQueue {
         old: String,
         new: String,
         isAlwaysAsk: Bool = false,
+        reason: ApprovalPolicy.AskReason? = nil,
         completion: @escaping (ApprovalOutcome) -> Void
     ) -> UUID {
         let localID = nextLocalID
@@ -109,6 +113,7 @@ final class ApprovalQueue {
             new: new,
             requestedAt: Date(),
             isAlwaysAsk: isAlwaysAsk,
+            reason: reason,
             daemonID: nil,
             localID: localID
         )

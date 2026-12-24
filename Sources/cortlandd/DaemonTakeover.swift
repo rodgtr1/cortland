@@ -181,12 +181,17 @@ extension DaemonServer {
         obj["nextApprovalId"] = .number(Double(nextApprovalId))
         // Each one's connection follows the frame, in this order.
         obj["approvals"] = .array(approvals.map { a in
-            .object([
+            var o: [String: JSONValue] = [
                 "id": .number(Double(a.id)), "paneId": .string(a.paneId), "path": .string(a.path),
                 "old": .string(a.oldText), "new": .string(a.newText),
                 "requestedAt": .number(Double(a.requestedAtMs)), "alwaysAsk": .bool(a.alwaysAsk),
                 "peerPid": .number(Double(controlClients[a.clientFd]?.peerPid ?? 0)),
-            ])
+            ]
+            if let reason = a.reason {
+                o["reason"] = .string(reason.code)
+                if let project = reason.projectName { o["project"] = .string(project) }
+            }
+            return .object(o)
         })
         // What panes on no task sent: the new cortlandd keeps them until their next turn.
         handoffSlots["proofs"] = paneProofs.isEmpty ? nil : paneProofsJSON()
@@ -523,6 +528,7 @@ extension DaemonServer {
                 id: id, paneId: o["paneId"]?.stringValue ?? "", path: o["path"]?.stringValue ?? "",
                 oldText: o["old"]?.stringValue ?? "", newText: o["new"]?.stringValue ?? "",
                 requestedAtMs: Int64(o["requestedAt"]?.intValue ?? 0), alwaysAsk: o["alwaysAsk"]?.boolValue ?? false,
+                reason: ApprovalPolicy.AskReason(code: o["reason"]?.stringValue, projectName: o["project"]?.stringValue),
                 clientFd: fd
             )
             parkedApprovals.append(entry)

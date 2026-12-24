@@ -59,6 +59,8 @@ struct ParkedApproval {
     let newText: String
     let requestedAtMs: Int64
     let alwaysAsk: Bool
+    /// Nil when an older cortlandd parked it and handed it over.
+    let reason: ApprovalPolicy.AskReason?
     let clientFd: Int32
 
     func toApprovalListJSON(contextLines: Int) -> [String: JSONValue] {
@@ -110,6 +112,10 @@ struct ParkedApproval {
             "alwaysAsk": .bool(alwaysAsk),
             "requestedAt": .number(Double(requestedAtMs)),
         ]
+        if let reason {
+            obj["reason"] = .string(reason.code)
+            if let project = reason.projectName { obj["project"] = .string(project) }
+        }
         if !includeBodies {
             obj["truncated"] = .bool(true)
         }
@@ -1010,7 +1016,7 @@ extension DaemonServer {
         let session = findSession(paneId: paneId)
         let cwd = session?.currentCwd
         // A pane that's gone, or whose program has exited, has no project.
-        let roots = session?.exit == nil ? cwd.map { projectRoots(paneId: paneId, cwd: $0) } ?? [] : []
+        let live = session?.exit == nil
         return ApprovalPolicy.decide(
             path: path,
             mode: PaneLaunch.effectiveApprovalMode(configMode: approvalConfig.mode, sessionAutoApprove: sessionAutoApprove),
@@ -1019,29 +1025,25 @@ extension DaemonServer {
             session: sessionApprovals[paneId] ?? SessionApprovals(),
             workingRoot: approvalConfig.worktreeAutoApprove ? cwd.flatMap(linkedWorktreeRoot(from:)) : nil,
             worktreeAutoApprove: approvalConfig.worktreeAutoApprove,
-            projectRoots: roots,
+            projectRoot: live ? cwd.flatMap { ApprovalPolicy.projectRoot(from: $0, home: daemonHomeDirectory()) } : nil,
+            evidenceFolder: live && cwd != nil ? evidenceFolder(paneId: paneId) : nil,
             paneID: paneId
         )
     }
 
-    /// Where the Auto modes let the pane's agent edit: its project and, for a
-    /// queue item's worker or reviewer, the item's evidence folder, which its
-    /// brief tells it to save to. Not one replaced by a link, which could lead
-    /// anywhere.
-    private func projectRoots(paneId: String, cwd: String) -> [String] {
-        var roots = [ApprovalPolicy.projectRoot(from: cwd, home: daemonHomeDirectory())].compactMap { $0 }
-        if let ref = taskOfWorker(paneId: paneId), let task = tasks[ref.id], !task.queueRoot.isEmpty {
-            let item = queueTaskItem(task)
-            let evidence = Queue.evidenceDir(Queue.queueDir(task.queueRoot), item)
-            if Queue.isItemId(item), (try? FileManager.default.destinationOfSymbolicLink(atPath: evidence)) == nil {
-                roots.append(evidence)
-            }
-        }
-        return roots
+    /// Where the Auto modes also let a queue item's worker or reviewer edit: the
+    /// item's evidence folder, which its brief tells it to save to. Not one
+    /// replaced by a link, which could lead anywhere.
+    private func evidenceFolder(paneId: String) -> String? {
+        guard let ref = taskOfWorker(paneId: paneId), let task = tasks[ref.id], !task.queueRoot.isEmpty else { return nil }
+        let item = queueTaskItem(task)
+        let evidence = Queue.evidenceDir(Queue.queueDir(task.queueRoot), item)
+        guard Queue.isItemId(item), (try? FileManager.default.destinationOfSymbolicLink(atPath: evidence)) == nil else { return nil }
+        return evidence
     }
 
     private func requestApproval(client: ControlClient, paneId: String, path: String, oldText: String, newText: String) {
-        if approvalDecision(for: path, paneId: paneId) == .allow {
+        guard case .ask(let reason) = approvalDecision(for: path, paneId: paneId) else {
             emitDiffEvent(id: 0, paneId: paneId, path: path, decision: "accepted")
             replyControl(client, ["ok": .bool(true), "accepted": .bool(true)])
             return
@@ -1057,6 +1059,7 @@ extension DaemonServer {
             newText: newText,
             requestedAtMs: currentEpochMs(),
             alwaysAsk: alwaysAsk,
+            reason: reason,
             clientFd: client.fd
         )
         parkedApprovals.append(entry)

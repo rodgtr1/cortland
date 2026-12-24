@@ -333,7 +333,8 @@ final class DiffApprovalCoordinatorQueueTests: XCTestCase {
 
         coordinator.requestApproval(paneID: nil, path: "/tmp/.env", old: "", new: "x") { _ in }
         coordinator.requestApproval(paneID: nil, path: "/tmp/a.txt", old: "", new: "x") { _ in }
-        XCTAssertTrue(queue.pending[0].isAlwaysAsk, "an always_ask path is flagged so its card hides the remember popup")
+        XCTAssertTrue(queue.pending[0].isAlwaysAsk, "an always_ask path is flagged so its card hides Approve and remember…")
+        XCTAssertEqual(queue.pending.map(\.reason), [.alwaysAsk, .askMode])
         XCTAssertFalse(queue.pending[1].isAlwaysAsk)
     }
 

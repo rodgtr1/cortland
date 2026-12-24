@@ -133,9 +133,58 @@ public struct SessionApprovals: Sendable {
 ///   4. worktree-scoped auto-approve
 ///   5. `auto_allow` globs (ignore over-broad or invalid patterns)
 ///   6. the mode: full access allows any path, the Auto modes one inside the
-///      pane's project, ask none
+///      pane's project (or a queue item's evidence folder), ask none
 public enum ApprovalPolicy {
-    public enum Decision: Sendable { case ask, allow }
+    public enum Decision: Equatable, Sendable { case ask(AskReason), allow }
+
+    /// The rule that made an edit wait for review.
+    public enum AskReason: Equatable, Sendable {
+        case alwaysAsk
+        /// The mode is Ask.
+        case askMode
+        /// An Auto mode, and the pane has no project.
+        case noProject
+        /// An Auto mode, and the file is outside the project folder of this name.
+        case outsideProject(String)
+
+        /// As the approval card says it. The Linux app has the same words.
+        public var text: String {
+            switch self {
+            case .alwaysAsk: return "Matches an always_ask rule, so it is always reviewed."
+            case .askMode: return "Approvals are set to Ask, so every edit is reviewed."
+            case .noProject: return "This pane has no project, so every edit is reviewed."
+            case .outsideProject(let name): return "Outside this pane's project, \(name)."
+            }
+        }
+
+        /// What cortlandd sends the window, and the next cortlandd: a code and,
+        /// outside a project, its name.
+        public var code: String {
+            switch self {
+            case .alwaysAsk: return "always_ask"
+            case .askMode: return "ask_mode"
+            case .noProject: return "no_project"
+            case .outsideProject: return "outside_project"
+            }
+        }
+
+        public var projectName: String? {
+            if case .outsideProject(let name) = self { return name }
+            return nil
+        }
+
+        public init?(code: String?, projectName: String?) {
+            switch code {
+            case "always_ask": self = .alwaysAsk
+            case "ask_mode": self = .askMode
+            case "no_project": self = .noProject
+            case "outside_project":
+                guard let projectName else { return nil }
+                self = .outsideProject(projectName)
+            default: return nil
+            }
+        }
+    }
 
     public static func decide(
         path: String,
@@ -145,7 +194,8 @@ public enum ApprovalPolicy {
         session: SessionApprovals,
         workingRoot: String? = nil,
         worktreeAutoApprove: Bool = false,
-        projectRoots: [String] = [],
+        projectRoot: String? = nil,
+        evidenceFolder: String? = nil,
         paneID: String? = nil
     ) -> Decision {
         let canonicalPath = canonical(path)
@@ -153,7 +203,7 @@ public enum ApprovalPolicy {
         for pattern in alwaysAsk {
             switch globMatch(pattern, canonicalPath: canonicalPath) {
             case .match, .invalid:
-                return .ask
+                return .ask(.alwaysAsk)
             case .noMatch:
                 continue
             }
@@ -169,11 +219,13 @@ public enum ApprovalPolicy {
         }
         switch mode {
         case .ask:
-            return .ask
+            return .ask(.askMode)
         case .bypass:
             return .allow
         case .auto, .review:
-            return projectRoots.contains { isPath(canonicalPath, withinRoot: canonical($0)) } ? .allow : .ask
+            let roots = [projectRoot, evidenceFolder].compactMap { $0 }
+            if roots.contains(where: { isPath(canonicalPath, withinRoot: canonical($0)) }) { return .allow }
+            return .ask(projectRoot.map { .outsideProject(($0 as NSString).lastPathComponent) } ?? .noProject)
         }
     }
 
