@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import CortlandProof
 @testable import Cortland
 
 @MainActor
@@ -302,6 +303,25 @@ final class DiffApprovalCoordinatorQueueTests: XCTestCase {
         drainMainQueue()
         XCTAssertEqual(recorder.lines, ["pending:ask.txt", "accepted:ask.txt"])
         XCTAssertEqual(recorder.parked[pane], 0)
+    }
+
+    func testProofFolderIsAllowedWithoutAskingAndTheProjectStillAsks() throws {
+        let host = StubApprovalHost()
+        host.automationWindow = NSWindow()
+        host.approvalConfig.alwaysAsk = ["*.json"]
+        let queue = ApprovalQueue()
+        let (coordinator, recorder) = makeCoordinator(host: host, queue: queue)
+        let pane = UUID()
+        let folder = try XCTUnwrap(ProofFolder.path(paneID: pane.uuidString))
+
+        var accepted: Bool?
+        coordinator.requestApproval(paneID: pane, path: folder + "/proof.json", old: "", new: "{}") { accepted = $0 }
+        XCTAssertEqual(accepted, true)
+        XCTAssertTrue(queue.pending.isEmpty)
+        XCTAssertNil(recorder.parked[pane])
+
+        coordinator.requestApproval(paneID: pane, path: "/repo/proof.json", old: "", new: "{}") { _ in }
+        XCTAssertEqual(queue.pending.map(\.path), ["/repo/proof.json"])
     }
 
     func testAlwaysAskEntryIsFlaggedOnTheQueue() {

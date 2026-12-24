@@ -1,3 +1,4 @@
+import CortlandProof
 import Foundation
 
 /// Provider-neutral permission intent. The persisted string remains tolerant so
@@ -126,11 +127,12 @@ public struct SessionApprovals: Sendable {
 
 /// Decides whether an agent edit to a given path is approved silently or needs
 /// human review. Precedence, highest first:
-///   1. `always_ask` globs (fail closed on invalid patterns)
-///   2. session "approve & remember" allowances
-///   3. worktree-scoped auto-approve
-///   4. `auto_allow` globs (ignore over-broad or invalid patterns)
-///   5. the mode: full access allows any path, the Auto modes one inside the
+///   1. the pane's own proof folder, always allowed: it isn't the person's code
+///   2. `always_ask` globs (fail closed on invalid patterns)
+///   3. session "approve & remember" allowances
+///   4. worktree-scoped auto-approve
+///   5. `auto_allow` globs (ignore over-broad or invalid patterns)
+///   6. the mode: full access allows any path, the Auto modes one inside the
 ///      pane's project, ask none
 public enum ApprovalPolicy {
     public enum Decision: Sendable { case ask, allow }
@@ -143,9 +145,11 @@ public enum ApprovalPolicy {
         session: SessionApprovals,
         workingRoot: String? = nil,
         worktreeAutoApprove: Bool = false,
-        projectRoots: [String] = []
+        projectRoots: [String] = [],
+        paneID: String? = nil
     ) -> Decision {
         let canonicalPath = canonical(path)
+        if let paneID, isInProofFolder(canonicalPath, paneID: paneID) { return .allow }
         for pattern in alwaysAsk {
             switch globMatch(pattern, canonicalPath: canonicalPath) {
             case .match, .invalid:
@@ -171,6 +175,14 @@ public enum ApprovalPolicy {
         case .auto, .review:
             return projectRoots.contains { isPath(canonicalPath, withinRoot: canonical($0)) } ? .allow : .ask
         }
+    }
+
+    /// Whether `canonicalPath` is in the pane's proof folder. The folder's own
+    /// links aren't followed, so one replaced by a link to elsewhere allows
+    /// nothing there.
+    private static func isInProofFolder(_ canonicalPath: String, paneID: String) -> Bool {
+        guard let folder = ProofFolder.relativePath(paneID: paneID) else { return false }
+        return isPath(canonicalPath, withinRoot: canonical(ProofFolder.temporaryFolder) + "/" + folder)
     }
 
     /// The project of a pane in `directory`: the root of the git checkout

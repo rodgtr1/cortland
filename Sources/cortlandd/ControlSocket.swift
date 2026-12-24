@@ -1019,7 +1019,8 @@ extension DaemonServer {
             session: sessionApprovals[paneId] ?? SessionApprovals(),
             workingRoot: approvalConfig.worktreeAutoApprove ? cwd.flatMap(linkedWorktreeRoot(from:)) : nil,
             worktreeAutoApprove: approvalConfig.worktreeAutoApprove,
-            projectRoots: roots
+            projectRoots: roots,
+            paneID: paneId
         )
     }
 

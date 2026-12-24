@@ -468,6 +468,14 @@ final class ProofTests: XCTestCase {
         XCTAssertTrue(text.contains("Asked for, and no part shows it:"))
         XCTAssertTrue(text.contains("- Add a dark mode toggle"))
         XCTAssertTrue(text.contains("cortland-ctl proof"))
+        XCTAssertTrue(text.contains(ProofFolder.instruction))
+    }
+
+    func testBriefAndNudgeNameTheProofFolder() {
+        XCTAssertTrue(ProofFolder.instruction.contains("$CORTLAND_PROOF_DIR"))
+        let t = task()
+        XCTAssertTrue(TaskBoard.brief(task: t, worker: t.workers[0]).contains(ProofFolder.instruction))
+        XCTAssertTrue(Proof.askText.contains(ProofFolder.instruction))
     }
 
     func testMergeWay() {

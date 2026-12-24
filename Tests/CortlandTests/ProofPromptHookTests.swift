@@ -33,7 +33,7 @@ final class ProofPromptHookTests: XCTestCase {
             let specific = try XCTUnwrap(json["hookSpecificOutput"] as? [String: String])
             XCTAssertEqual(specific["hookEventName"], "UserPromptSubmit")
             let note = try XCTUnwrap(specific["additionalContext"])
-            for part in ["cortland-panes", "cortland-ctl proof", "\"want\": \"card\""] { XCTAssertTrue(note.contains(part), part) }
+            for part in ["cortland-panes", "cortland-ctl proof", "\"want\": \"card\"", "$CORTLAND_PROOF_DIR"] { XCTAssertTrue(note.contains(part), part) }
         }
     }
 

@@ -1785,7 +1785,7 @@ extension Proof {
         + "{\"shot\": \"Saved\"}] and Cortland starts the site, runs them and checks each expect. Only a part whose "
         + "expected result Cortland checked counts as verified; a note, a command without expect or a screenshot "
         + "without expect is shown, not trusted. List every part of the request, including ones you couldn't "
-        + "prove.\n" + guidance + " This is the only time Cortland asks."
+        + "prove.\n" + ProofFolder.instruction + " " + guidance + " This is the only time Cortland asks."
 
     /// Why `cortland-ctl proof` is refused from a queue item's worker or reviewer.
     public static let queueRefusalText =

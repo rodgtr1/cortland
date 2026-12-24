@@ -313,7 +313,7 @@ public enum ProofCard {
         let left = Proof.coverage(p.asked, p.parts).enumerated().filter { $0.element.isEmpty }
             .map { "- " + p.asked[$0.offset].simplifiedText }
         if !left.isEmpty { lines += ["", "Asked for, and no part shows it:"] + left }
-        lines += ["", "Fix it, then send proof again with cortland-ctl proof: give each command an \"expect\" and each screenshot part an \"expect\" step, so Cortland can check them."]
+        lines += ["", "Fix it, then send proof again with cortland-ctl proof: give each command an \"expect\" and each screenshot part an \"expect\" step, so Cortland can check them. " + ProofFolder.instruction]
         return lines.joined(separator: "\n")
     }
 

@@ -461,6 +461,46 @@ while True:
         XCTAssertTrue(text.contains("Not verifiable as sent"), text)
         XCTAssertTrue(text.contains("exit=0"), text)
     }
+
+    func testCtlProofFromAFileInTheCheckoutIsSavedAndSaysToDeleteIt() throws {
+        try startDaemon()
+        let fm = FileManager.default
+        let repo = root.appendingPathComponent("leftover").path
+        let outside = root.appendingPathComponent("scratch").path
+        for folder in [repo + "/.git", repo + "/sub", outside] {
+            try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        }
+        let json = #"{"summary": "s", "parts": [{"asked": "a", "proof": "I looked", "kind": "note"}]}"#
+        for file in [repo + "/sub/proof.json", outside + "/proof.json"] {
+            try json.write(toFile: file, atomically: true, encoding: .utf8)
+        }
+        let paneId = UUID().uuidString.lowercased()
+        let out = root.appendingPathComponent("leftover-out").path
+        let ctl = Self.binaryDirectory.appendingPathComponent("cortland-ctl").path
+        let script = "'\(ctl)' proof < sub/proof.json > '\(out).in' 2>&1; echo \"exit=$?\" >> '\(out).in'; "
+            + "'\(ctl)' proof < '\(outside)/proof.json' > '\(out).out' 2>&1; echo \"exit=$?\" >> '\(out).out'; exec sleep 60"
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        clients.append(client)
+        try client.hello()
+        try client.send(.spawn(SpawnRequest(
+            sessionId: paneId, program: "/bin/sh", args: ["-c", script], cwd: repo,
+            env: ["PATH=/usr/bin:/bin", "HOME=\(root.path)", "CORTLAND_SOCKET_PATH=\(controlSocketPath!)",
+                  "CORTLAND_PANE_ID=\(paneId)"],
+            replaceEnv: true, cols: 80, rows: 24, meta: ["paneId": .string(paneId)]
+        )))
+        _ = try client.next { if case .spawned(let r) = $0 { return r } else { return nil } }
+        try waitUntil("both proofs are sent", timeout: 20) {
+            ((try? String(contentsOfFile: out + ".out", encoding: .utf8)) ?? "").contains("exit=")
+        }
+        let inside = try String(contentsOfFile: out + ".in", encoding: .utf8)
+        XCTAssertTrue(inside.hasPrefix("Proof saved.\n"), inside)
+        XCTAssertTrue(inside.contains("exit=0"), inside)
+        XCTAssertTrue(inside.contains("Delete ") && inside.contains("/leftover/sub/proof.json: it's in the checkout"), inside)
+        XCTAssertTrue(inside.contains("$CORTLAND_PROOF_DIR"), inside)
+        let other = try String(contentsOfFile: out + ".out", encoding: .utf8)
+        XCTAssertTrue(other.hasPrefix("Proof saved.\n"), other)
+        XCTAssertFalse(other.contains("Delete "), other)
+    }
 }
 
 private extension Array {

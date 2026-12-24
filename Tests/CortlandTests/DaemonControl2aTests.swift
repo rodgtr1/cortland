@@ -1,6 +1,7 @@
 import CortlandCore
 import CortlandDaemonProtocol
 import CortlandIPCCore
+import CortlandProof
 import CortlandTelemetryCore
 import Darwin
 import Foundation
@@ -1114,6 +1115,17 @@ final class DaemonControl2aTests: XCTestCase {
             daemon?.waitUntilExit()
             try FileManager.default.removeItem(at: root.appendingPathComponent("repo"))
         }
+    }
+
+    func testProofFolderIsAllowedInAskModeAndTheProjectStillAsks() throws {
+        try "[approval]\nmode = \"ask\"\nalways_ask = [\"*.json\"]\n".write(toFile: configPath, atomically: true, encoding: .utf8)
+        try startDaemon()
+        let panes = try makeProjectPanes()
+        let folder = try XCTUnwrap(ProofFolder.path(paneID: panes.main))
+        XCTAssertFalse(try editAsks(folder + "/proof.json", pane: panes.main))
+        XCTAssertFalse(try editAsks(folder + "/notes.txt", pane: panes.main))
+        XCTAssertTrue(try editAsks(root.path + "/repo/proof.json", pane: panes.main))
+        XCTAssertTrue(try editAsks(folder + "/proof.json", pane: panes.tree), "another pane's folder")
     }
 
     func testFullAccessAllowsEditsAnywhere() throws {
