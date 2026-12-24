@@ -801,6 +801,37 @@ enum QueueUI {
         return l
     }
 
+    /// An agent's Markdown, as the editor's read mode renders it, with every
+    /// line break kept: agents write them to be seen.
+    static func markdown(_ text: String, wide: Bool, color: NSColor = AppTheme.primaryText) -> NSTextField {
+        let size = QueueTextStyle.body.size(wide: wide)
+        var style = MarkdownRenderer.Style.current(bodySize: size, codeFont: .monospacedSystemFont(ofSize: size, weight: .regular))
+        style.textColor = color
+        var inFence = false
+        let source = text.components(separatedBy: "\n").map { line in
+            let start = line.trimmingCharacters(in: .whitespaces)
+            if start.hasPrefix("```") || start.hasPrefix("~~~") {
+                inFence.toggle()
+                return line
+            }
+            return inFence ? line : line + "  "
+        }.joined(separator: "\n")
+        let shown = NSMutableAttributedString(attributedString: MarkdownRenderer.render(source, baseURL: nil, style: style))
+        // A break inside a paragraph (it has the text's font; one between
+        // paragraphs has none) doesn't start another, with its spacing and indent.
+        for i in 0..<shown.length where (shown.string as NSString).character(at: i) == 10 {
+            let has = shown.attributes(at: i, effectiveRange: nil)
+            if has[.font] != nil && has[MarkdownRenderer.lineFillColor] == nil {
+                shown.replaceCharacters(in: NSRange(location: i, length: 1), with: "\u{2028}")
+            }
+        }
+        let l = label("", style: .body, wide: wide, color: color)
+        // Without it, selecting the text drops its styles.
+        l.allowsEditingTextAttributes = true
+        l.attributedStringValue = shown
+        return l
+    }
+
     static func heading(_ text: String, wide: Bool = false, tip: String = "") -> NSTextField {
         let l = label(text.uppercased(), style: .heading, wide: wide, color: AppTheme.secondaryText, wraps: false)
         if !tip.isEmpty { l.toolTip = tip }

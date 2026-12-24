@@ -24,6 +24,8 @@ final class QueueDraftTests: XCTestCase {
         var questionAt = "t1"
         var message: [String: Any] = ["ok": true, "result": [:] as [String: Any]]
         var draft: [String: Any]?
+        /// The lead's escalation of the question: only queue_show has it.
+        var advice: [String: Any]?
         /// The question queue_show has, when it isn't the list's.
         var shownReason: String?
         var ask: [String: Any] = ["ok": true, "result": ["id": "q2", "asked": "claude"]]
@@ -54,6 +56,7 @@ final class QueueDraftTests: XCTestCase {
                 var it = item
                 if it["state"] as? String == "blocked" { it["question_at"] = questionAt }
                 if let draft { it["draft"] = draft }
+                if let advice { it["lead_advice"] = advice }
                 if let shownReason { it["reason"] = shownReason }
                 return ["ok": true, "result": ["item": it]]
             case "queue_ask_agent": return ask
@@ -76,10 +79,13 @@ final class QueueDraftTests: XCTestCase {
     }
 
     private var windows: [NSWindow] = []
+    /// Kept as long as their panels, whose refreshes still ask them.
+    private var daemons: [Daemon] = []
     private var said: [String] = []
 
     override func tearDown() async throws {
         windows = []
+        daemons = []
         setSize(13)
     }
 
@@ -165,7 +171,7 @@ final class QueueDraftTests: XCTestCase {
 
     /// The drawer's buttons of the answer section.
     private func boxButtons(_ vc: QueuePanelViewController) -> [String] {
-        let known = ["Send answer", "Ask an agent", "Put mine back", "Use this draft"]
+        let known = ["Send answer", "Ask an agent", "Put mine back", "Use this draft", "Use this reply", "Edit the advice", "Ask for a draft"]
         return inDrawer(vc, NSButton.self).filter { known.contains($0.title) || $0.identifier?.rawValue == "queueAnswerMore" }.map(\.title)
     }
 
@@ -723,6 +729,217 @@ final class QueueDraftTests: XCTestCase {
         XCTAssertEqual(try answer(vc, nil), "Mine.")
     }
 
+    // MARK: - The lead's advice
+
+    private static let adviceText = "Two decisions are yours, as the spec leaves both open:\n1. The format: CSV opens everywhere.\n"
+        + "2. Archived projects: the dashboard leaves them out.\n\nI'd go with CSV,\nand leave them out."
+    /// `adviceText` as the drawer shows it.
+    private static let adviceShown = "Two decisions are yours, as the spec leaves both open:\n1.\tThe format: CSV opens everywhere.\n"
+        + "2.\tArchived projects: the dashboard leaves them out.\nI'd go with CSV,\u{2028}and leave them out."
+    private static let background = "The dashboard's totals come from `projects_active`.\nExport reads projects."
+    private static let backgroundShown = "The dashboard's totals come from projects_active.\u{2028}Export reads projects."
+    private static let reply = "1. CSV by default.\n2. Leave archived projects out."
+    private static let proposed = "Proposed by the lead, not sent: edit it, then send"
+    private static let yours = "The decision is yours. The worker hasn't been told any of this: it gets only what you send."
+
+    /// A question the lead passed on, with its escalation as cortlandd logs it.
+    private func advised(reply: String? = reply, background: String? = nil) -> Daemon {
+        let d = Daemon()
+        daemons.append(d)
+        let at = "2026-12-15T10:02:00Z"
+        d.item["lead_note"] = "The lead escalated: Two decisions are yours, as the spec\u{2026}"
+        d.item["answers"] = [["by": "lead", "kind": "answer", "text": "Use the new API.", "at": "2026-12-15T09:00:00Z"],
+                             ["by": "lead", "kind": "escalate", "text": Self.adviceText, "at": at]]
+        d.advice = ["text": Self.adviceText, "at": at]
+        d.advice?["reply"] = reply
+        d.advice?["background"] = background
+        return d
+    }
+
+    func testTheLeadsAdviceShowsWholeAndItsReplyIsInTheBox() throws {
+        for wide in [false, true] {
+            let d = advised(background: Self.background)
+            d.item["question"] = "Which colour should the button be? The spec doesn't say."
+            let vc = panel(d, wide: wide)
+            vc.openDrawer("q2")
+            settle(vc)
+            let box = try XCTUnwrap(vc.answerBox)
+            let shown = drawerLabels(vc)
+            // The question, the advice, that it's yours, the box: in that order.
+            let order = ["Which colour should the button be? The spec doesn't say.", "THE LEAD'S ADVICE", Self.adviceShown, Self.yours, Self.proposed]
+            XCTAssertEqual(shown.filter(order.contains), order)
+            XCTAssertFalse(shown.contains { $0.contains("The lead escalated") }, "the note is the advice, cut")
+            XCTAssertTrue(shown.contains("lead (answer): Use the new API."))
+            XCTAssertFalse(shown.contains { $0.hasPrefix("lead (escalate)") }, "it's above the box")
+            XCTAssertEqual(box.text, Self.reply)
+            XCTAssertEqual(boxButtons(vc), ["Send answer", "\u{22EF}"])
+            XCTAssertEqual(d.asked("pane_message").count, 0)
+
+            // Edited, it stays through a refresh; emptied, it isn't filled again.
+            type(vc, "1. CSV.")
+            vc.model.refresh()
+            XCTAssertEqual(box.text, "1. CSV.")
+            XCTAssertTrue(drawerLabels(vc).contains(Self.proposed))
+            type(vc, "")
+            vc.model.refresh()
+            XCTAssertEqual(box.text, "")
+            XCTAssertTrue(drawerLabels(vc).contains("Your answer"))
+            XCTAssertTrue(drawerLabels(vc).contains("The lead's proposed reply"))
+            XCTAssertTrue(drawerLabels(vc).contains(Self.reply))
+            XCTAssertEqual(boxButtons(vc), ["Use this reply", "Send answer", "\u{22EF}"])
+            try clickInDrawer(vc, "Use this reply")
+            XCTAssertEqual(box.text, Self.reply)
+            XCTAssertFalse(drawerLabels(vc).contains("The lead's proposed reply"))
+
+            // Sent once, as the lead's; it doesn't come back.
+            type(vc, "1. CSV.\n2. Out.")
+            try clickInDrawer(vc, "Send answer")
+            vc.model.refresh()
+            XCTAssertEqual(d.asked("pane_message") as NSArray,
+                           [["action": "pane_message", "pane_id": Self.pane, "text": "1. CSV.\n2. Out.",
+                             "queue_draft": "q2", "queue_draft_by": "lead"]] as NSArray)
+            XCTAssertEqual(box.text, "")
+        }
+    }
+
+    func testTheBackgroundIsBehindAToggleClosedForEachQuestion() throws {
+        let d = advised(background: Self.background)
+        let vc = panel(d)
+        try click(vc, "Answer\u{2026}")
+        settle(vc)
+        XCTAssertFalse(drawerLabels(vc).contains(Self.backgroundShown))
+        // Opening it, with the focus in the box, leaves the drawer where it is.
+        let clip = try XCTUnwrap(vc.answerBox?.view.enclosingScrollView?.contentView)
+        let before = clip.bounds.minY
+        try clickInDrawer(vc, "\u{25B8} Show the background")
+        settle(vc)
+        XCTAssertEqual(clip.bounds.minY, before, accuracy: 1)
+        XCTAssertTrue(drawerLabels(vc).contains(Self.backgroundShown))
+        vc.model.refresh()
+        XCTAssertTrue(drawerLabels(vc).contains(Self.backgroundShown), "a refresh leaves it open")
+        try clickInDrawer(vc, "\u{25BE} Hide the background")
+        XCTAssertFalse(drawerLabels(vc).contains(Self.backgroundShown))
+        try clickInDrawer(vc, "\u{25B8} Show the background")
+        d.questionAt = "t2"
+        vc.model.refresh()
+        XCTAssertFalse(drawerLabels(vc).contains(Self.backgroundShown), "a new question")
+        try clickInDrawer(vc, "\u{25B8} Show the background")
+        vc.closeDrawer()
+        vc.openDrawer("q2")
+        XCTAssertFalse(drawerLabels(vc).contains(Self.backgroundShown))
+        d.advice?["background"] = nil
+        vc.model.refresh()
+        XCTAssertFalse(inDrawer(vc, NSButton.self).contains { $0.title.contains("background") })
+    }
+
+    func testAdviceWithNoReplyCanBeEditedOrDrafted() throws {
+        let d = advised(reply: nil)
+        let vc = panel(d)
+        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Ask an agent", "Open", "Retry"])
+        vc.openDrawer("q2")
+        let box = try XCTUnwrap(vc.answerBox)
+        XCTAssertEqual(box.text, "")
+        XCTAssertTrue(drawerLabels(vc).contains(Self.adviceShown))
+        XCTAssertEqual(boxButtons(vc), ["Send answer", "Edit the advice", "Ask for a draft", "\u{22EF}"])
+        type(vc, "Mine.")
+        try clickInDrawer(vc, "Edit the advice")
+        XCTAssertEqual(box.text, Self.adviceText, "as the lead wrote it")
+        XCTAssertTrue(drawerLabels(vc).contains("From the lead's advice, not sent: edit it into your answer, then send"))
+        XCTAssertTrue(drawerLabels(vc).contains(Self.adviceShown))
+        XCTAssertEqual(boxButtons(vc), ["Send answer", "Ask for a draft", "Put mine back", "\u{22EF}"])
+        d.message = ["ok": false, "error": "The pane didn't take it"]
+        try clickInDrawer(vc, "Send answer")
+        XCTAssertEqual(d.asked("pane_message").last?["queue_draft_by"] as? String, "lead")
+        try clickInDrawer(vc, "Put mine back")
+        XCTAssertEqual(box.text, "Mine.")
+
+        // A draft, asked for with the box empty, goes in.
+        type(vc, "")
+        d.ask = ["ok": true, "result": ["asked": "lead"]]
+        d.draft = ["state": "asking", "by": "lead"]
+        try clickInDrawer(vc, "Ask for a draft")
+        XCTAssertEqual(d.asked("queue_ask_agent").last as NSDictionary?,
+                       ["action": "queue_ask_agent", "id": "q2", "cwd": "/r/repo"] as NSDictionary)
+        XCTAssertTrue(drawerLabels(vc).contains("Asked the lead to draft an answer: it's working on it, and its draft shows here."))
+        XCTAssertEqual(boxButtons(vc), ["Send answer", "Edit the advice"])
+        d.draft = ["state": "in", "by": "lead", "text": "CSV.", "why": "As the dashboard counts."]
+        vc.model.refresh()
+        XCTAssertEqual(box.text, "CSV.")
+        XCTAssertTrue(drawerLabels(vc).contains("Drafted by the lead: edit it, then send"))
+        XCTAssertEqual(boxButtons(vc), ["Send answer", "\u{22EF}"])
+    }
+
+    func testASecondOpinionShowsBesideTheAdviceAndTheReply() throws {
+        let d = advised()
+        let vc = panel(d)
+        vc.openDrawer("q2")
+        let box = try XCTUnwrap(vc.answerBox)
+        type(vc, "CSV, please.")
+        d.draft = ["state": "asking", "by": "codex"]
+        d.ask = ["ok": true, "result": ["asked": "codex"]]
+        vc.answerMenu("q2").performActionForItem(at: 0)
+        XCTAssertEqual(d.asked("queue_ask_agent").last?["another"] as? Bool, true)
+        d.draft = ["state": "in", "by": "codex", "text": "XLSX.", "why": "Long ids."]
+        vc.model.refresh()
+        let shown = drawerLabels(vc)
+        for l in [Self.adviceShown, Self.proposed, "Draft by codex", "XLSX."] { XCTAssertTrue(shown.contains(l), l) }
+        XCTAssertEqual(box.text, "CSV, please.")
+        try clickInDrawer(vc, "Use this draft")
+        XCTAssertEqual(box.text, "XLSX.")
+        XCTAssertTrue(boxButtons(vc).contains("Use this reply"))
+        try clickInDrawer(vc, "Put mine back")
+        XCTAssertEqual(box.text, "CSV, please.")
+        try clickInDrawer(vc, "Send answer")
+        XCTAssertEqual(d.asked("pane_message").last?["queue_draft_by"] as? String, "lead")
+    }
+
+    func testAnEarlierQuestionsAdviceNeverShows() throws {
+        let d = advised()
+        let vc = panel(d)
+        vc.openDrawer("q2")
+        XCTAssertEqual(vc.answerBox?.text, Self.reply)
+        // The same words asked again: cortlandd has no advice on this one.
+        d.questionAt = "t2"
+        d.advice = nil
+        d.item["lead_note"] = "The lead didn't answer within 10m"
+        vc.model.refresh()
+        XCTAssertEqual(vc.answerBox?.text, "")
+        XCTAssertFalse(drawerLabels(vc).contains("THE LEAD'S ADVICE"))
+        XCTAssertTrue(drawerLabels(vc).contains("The lead didn't answer within 10m"))
+        XCTAssertTrue(drawerLabels(vc).contains { $0.hasPrefix("lead (escalate)") }, "the earlier one is history")
+        XCTAssertEqual(boxButtons(vc), ["Send answer", "Ask an agent"])
+        // Its own, but now the lead has the question again.
+        d.advice = ["text": "Yours.", "reply": "Blue.", "at": "t3"]
+        d.item["lead_asked"] = "2026-12-21T10:00:00Z"
+        vc.model.refresh()
+        XCTAssertEqual(vc.answerBox?.text, "")
+        XCTAssertFalse(drawerLabels(vc).contains("THE LEAD'S ADVICE"))
+    }
+
+    func testTheCardsAnswerOpensWithTheLeadsReply() throws {
+        let d = advised()
+        let vc = panel(d)
+        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Open", "Retry"])
+        XCTAssertEqual(d.asked("queue_show").count, d.asked("queue_list").count, "one read has the draft and the advice")
+        XCTAssertEqual(try answer(vc, nil), Self.reply)
+        vc.openDrawer("q2")
+        type(vc, "Mine.")
+        XCTAssertEqual(try answer(vc, nil), "Mine.")
+        // Another agent's draft is on the card: Answer… starts from that.
+        d.draft = Self.green
+        vc.openDrawer("q2")
+        type(vc, "")
+        vc.closeDrawer()
+        vc.model.refresh()
+        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Get a second opinion", "Open", "Retry"])
+        XCTAssertEqual(try answer(vc, nil), "Green, as the spec's mockup shows.")
+    }
+
+    func testMarkdownKeepsLineBreaksListsAndCode() {
+        let shown = QueueUI.markdown("One\ntwo\n\n- a\n  more\n- b\n\n```\nx --y\nz\n```", wide: false).stringValue
+        XCTAssertEqual(shown, "One\u{2028}two\n\u{2022}\ta\u{2028}more\n\u{2022}\tb\nx --y\nz")
+    }
+
     func testOtherKindsStillUseTheDialog() throws {
         let d = Daemon()
         for kind in ["prompt", "limit", "sandbox", "idle", "api_error"] {
@@ -832,6 +1049,39 @@ final class QueueDraftTests: XCTestCase {
                     }
                     guard size != 10 else { continue }
                     let name = "drawer-\(state)-\(wide ? "wide" : "narrow")\(size == 13 ? "" : "-large-text")"
+                    try save(vc.view, to: folder.appendingPathComponent(name + ".png"))
+                }
+            }
+        }
+    }
+
+    /// The drawer with the lead's advice, narrow and wide, in a window tall enough for all of it.
+    func testTheAdviceRendersInTheSidebarAndTheTab() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-draft")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for size in [10, 13, 24] as [Double] {
+            setSize(size)
+            for wide in [false, true] {
+                for state in ["reply", "background", "only", "second-opinion"] {
+                    let d = advised(reply: state == "only" ? nil : Self.reply, background: Self.background)
+                    d.item["question"] = "Two product questions before I build the export:\n1. CSV or XLSX?\n2. Do archived projects go in?"
+                    if state == "second-opinion" { d.draft = ["state": "in", "by": "codex", "text": "XLSX keeps long ids whole.", "why": "Ids have 18 digits."] }
+                    let vc = panel(d, wide: wide)
+                    vc.view.window?.setContentSize(NSSize(width: wide ? 1000 : 320, height: size == 24 ? 1700 : 900))
+                    vc.openDrawer("q2")
+                    if state == "background" { try clickInDrawer(vc, "\u{25B8} Show the background") }
+                    settle(vc)
+                    for label in inDrawer(vc, NSTextField.self) {
+                        let needs = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: label.bounds.width, height: 10_000)).height ?? 0
+                        XCTAssertGreaterThanOrEqual(label.frame.height + 1, needs, "\(size): \(label.stringValue)")
+                    }
+                    let doc = try XCTUnwrap(vc.answerBox?.view.superview)
+                    for v in inDrawer(vc, NSButton.self) {
+                        let f = v.convert(v.bounds, to: doc)
+                        XCTAssertTrue(f.minX >= 0 && f.maxX <= doc.bounds.width + 0.5, "\(size): \(f) in \(doc.bounds)")
+                    }
+                    guard size != 10 else { continue }
+                    let name = "drawer-advice-\(state)-\(wide ? "wide" : "narrow")\(size == 13 ? "" : "-large-text")"
                     try save(vc.view, to: folder.appendingPathComponent(name + ".png"))
                 }
             }
