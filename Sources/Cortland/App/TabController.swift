@@ -33,12 +33,15 @@ protocol TabHost: AnyObject {
     func didKeepHeadlessWorker(_ paneID: UUID)
     /// The agent view opened or closed.
     func agentViewDidChange()
+    /// An editor was restored: give it what Send Selection to Agent needs.
+    func didRestoreEditor(_ editor: EditorViewController)
 }
 
 extension TabHost {
     func didReopenDaemonSessions() {}
     func didKeepHeadlessWorker(_ paneID: UUID) {}
     func agentViewDidChange() {}
+    func didRestoreEditor(_ editor: EditorViewController) {}
 }
 
 /// Owns the tab collection and its lifecycle — create / install / switch /
@@ -524,7 +527,12 @@ final class TabController: NSObject {
                 let ib = order.firstIndex(of: b.element.sessionId) ?? order.count + b.offset
                 return ia < ib
             }.map(\.element)
-            let active = savedTab.flatMap { $0.panes[safe: $0.activePaneIndex]?.session?.id }
+            // An editor has no session: with one active, the terminal before it is.
+            let active = savedTab.flatMap { tab in
+                let terminals = tab.panes.map { $0.type == "terminal" }
+                let index = savedActivePaneIndex(kept: terminals, activePaneIndex: tab.activePaneIndex)
+                return tab.panes.filter { $0.type == "terminal" }[safe: index]?.session?.id
+            }
             // A tab holds so many panes; the rest get tabs of their own.
             let kept = Array(sessions.prefix(Limits.maxPanesPerTab))
             let keptIDs = Set(kept.map(\.sessionId))
@@ -798,8 +806,7 @@ final class TabController: NSObject {
             ?? 0
 
         let tabStates: [SessionTabState] = saved.map { tab in
-            let kept = tab.panes.map { $0.paneType == .terminal }
-            let panes: [SessionPaneState] = tab.panes.compactMap { pane in
+            let states: [SessionPaneState?] = tab.panes.map { pane in
                 switch pane.paneType {
                 case .terminal:
                     return SessionPaneState(
@@ -810,15 +817,19 @@ final class TabController: NSObject {
                         name: pane.name,
                         session: pane.terminalViewController?.savedSession
                     )
-                case .editor, .uncommittedChanges, .queue:
+                case .editor:
+                    guard let path = pane.editorViewController?.sessionPath else { return nil }
+                    return SessionPaneState(type: "editor", cwd: nil, url: path, id: pane.id.uuidString.lowercased())
+                case .uncommittedChanges, .queue:
                     // Transient views; don't recreate them on relaunch.
                     return nil
                 }
             }
+            let panes = states.compactMap { $0 }
             let tree = tabSplitControllers[tab.id]?.layout?.pruned(to: Set(panes.compactMap(\.id)))?.rounded
             return SessionTabState(
                 panes: panes,
-                activePaneIndex: Self.savedActivePaneIndex(kept: kept, activePaneIndex: tab.activePaneIndex),
+                activePaneIndex: Self.savedActivePaneIndex(kept: states.map { $0 != nil }, activePaneIndex: tab.activePaneIndex),
                 customTitle: tab.customTitle,
                 tree: panes.count > 1 ? tree : nil
             )
@@ -883,10 +894,11 @@ final class TabController: NSObject {
             restoreTab(from: tabState)
         }
 
-        // activeTabIndex was saved against the full tab list, but editor-only
-        // tabs serialize to empty panes and are filtered out above — which
-        // shifts every later index down. Map the saved index onto the restored
-        // (filtered) list so we activate the tab the user actually left active.
+        // activeTabIndex was saved against the full tab list, but tabs with
+        // only changes or queue panes serialize to empty panes and are
+        // filtered out above, which shifts every later index down. Map the
+        // saved index onto the restored (filtered) list so we activate the tab
+        // the user actually left active.
         let restorableActiveIndex: Int
         if session.tabs.indices.contains(session.activeTabIndex),
            !session.tabs[session.activeTabIndex].panes.isEmpty {
@@ -903,9 +915,9 @@ final class TabController: NSObject {
     }
 
     /// The active pane's index among the panes a session saves (`kept`, one
-    /// flag per pane in order; only terminals are kept). A dropped active
-    /// pane (an editor or changes pane) maps to the kept pane before it, or
-    /// the first.
+    /// flag per pane in order; terminals and editors are kept). A dropped
+    /// active pane (a changes or queue pane) maps to the kept pane before it,
+    /// or the first.
     static func savedActivePaneIndex(kept: [Bool], activePaneIndex: Int) -> Int {
         let before = kept.prefix(max(0, activePaneIndex)).filter { $0 }.count
         let activeIsKept = kept.indices.contains(activePaneIndex) && kept[activePaneIndex]
@@ -920,6 +932,14 @@ final class TabController: NSObject {
 
         for paneState in state.panes.prefix(Limits.maxPanesPerTab) {
             let pane = PaneModel(id: paneState.id.flatMap(UUID.init(uuidString:)))
+            if paneState.type == "editor", let path = paneState.url {
+                pane.createEditorViewController(for: URL(fileURLWithPath: path), restoring: true)
+                // Its folder may be gone too; new terminals start in this one.
+                pane.currentDirectory = Self.validatedRestoredDirectory(pane.currentDirectory) ?? ""
+                if let editor = pane.editorViewController { host?.didRestoreEditor(editor) }
+                tab.panes.append(pane)
+                continue
+            }
             pane.name = restoredPaneName(paneState.name, among: tab.panes)
             // Only trust a restored cwd that still exists and is a directory;
             // otherwise fall back to the default start directory.

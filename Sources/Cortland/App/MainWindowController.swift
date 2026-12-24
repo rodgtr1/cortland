@@ -2390,6 +2390,15 @@ extension MainWindowController: TabHost {
     func agentViewDidChange() {
         NotificationCenter.default.post(name: .headlessWorkersChanged, object: nil)
     }
+
+    func didRestoreEditor(_ editor: EditorViewController) {
+        editor.agentsForRepository = { [weak self] repositoryPath in
+            self?.reviewAgents(repositoryPath: repositoryPath) ?? []
+        }
+        editor.sendToAgent = { [weak self] paneID, text in
+            self?.sendReviewComments(text, toPane: paneID) ?? false
+        }
+    }
     // syncSidebarToActiveTab() and refreshAgentsBadge() are defined on the
     // class above and satisfy the rest of TabHost.
 }

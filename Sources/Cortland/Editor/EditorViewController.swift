@@ -48,6 +48,12 @@ class EditorViewController: NSViewController {
     private var imageCaptionLabel: NSTextField!
     private(set) var isShowingImage = false
 
+    // A restored file that can't be opened: why, in place of the text. The
+    // URL is kept so the pane is saved again, but nothing can be written to it.
+    private var unopenedURL: URL?
+    private var failurePane: NSView!
+    private var failureLabel: NSTextField!
+
     // Format Document: the corner control, and a guard so a second request
     // while the formatter is still running does nothing.
     private var formatButton: NSButton!
@@ -193,6 +199,9 @@ class EditorViewController: NSViewController {
         imagePane = makeImagePane()
         view.addSubview(imagePane)
 
+        failurePane = makeFailurePane()
+        view.addSubview(failurePane)
+
         formatButton = NSButton(title: "Format", target: self, action: #selector(formatTapped))
         formatButton.bezelStyle = .inline
         formatButton.isBordered = false
@@ -228,6 +237,10 @@ class EditorViewController: NSViewController {
             imagePane.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             imagePane.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             imagePane.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            failurePane.topAnchor.constraint(equalTo: changeBar.bottomAnchor),
+            failurePane.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            failurePane.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            failurePane.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             formatButton.topAnchor.constraint(equalTo: changeBar.bottomAnchor, constant: 8),
             // Clear of the pane's close button, which sits in this corner.
             formatButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -38),
@@ -299,6 +312,7 @@ class EditorViewController: NSViewController {
 
         readerView.applyTheme()
         styleImagePane()
+        styleFailurePane()
         styleChangeBar()
         styleFormatButton()
         if isReadMode {
@@ -370,7 +384,10 @@ class EditorViewController: NSViewController {
         applySearchHighlights(in: dirtyRange)
     }
 
-    func openFile(_ url: URL) {
+    func openFile(_ url: URL, showsFailureInPane: Bool = false) {
+        func fail(_ message: String) {
+            if showsFailureInPane { showFailure(message, for: url) } else { showError(message) }
+        }
         Log.debug("📝 EditorViewController openFile() called with: \(url.path)", category: "editor")
         // An image shows as the picture, at any size. SVG is text to edit.
         if url.pathExtension.lowercased() != "svg", let image = ImagePreview.load(path: url.path) {
@@ -380,13 +397,13 @@ class EditorViewController: NSViewController {
 
         // Check file size limit
         if Limits.isFileTooLarge(path: url.path) {
-            showError("File is too large to open (max \(Limits.maxFileSize / 1024 / 1024)MB)")
+            fail("File is too large to open (max \(Limits.maxFileSize / 1024 / 1024)MB)")
             return
         }
 
         // Check if binary file
         if Limits.isBinaryFile(path: url.path) {
-            showError("Cannot open binary file")
+            fail("Cannot open binary file")
             return
         }
 
@@ -423,13 +440,53 @@ class EditorViewController: NSViewController {
             startWatching(url)
         } catch {
             Log.error("Failed to open \(url.path): \(error.localizedDescription)", category: "editor")
-            showError("Failed to open file: \(error.localizedDescription)")
+            fail("Failed to open file: \(error.localizedDescription)")
         }
     }
 
+    private func makeFailurePane() -> NSView {
+        let pane = NSView()
+        pane.translatesAutoresizingMaskIntoConstraints = false
+        pane.wantsLayer = true
+        pane.isHidden = true
+
+        failureLabel = NSTextField(wrappingLabelWithString: "")
+        failureLabel.font = NSFont.systemFont(ofSize: 13)
+        failureLabel.alignment = .center
+        failureLabel.translatesAutoresizingMaskIntoConstraints = false
+        failureLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pane.addSubview(failureLabel)
+        NSLayoutConstraint.activate([
+            failureLabel.centerXAnchor.constraint(equalTo: pane.centerXAnchor),
+            failureLabel.centerYAnchor.constraint(equalTo: pane.centerYAnchor),
+            failureLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
+            failureLabel.leadingAnchor.constraint(greaterThanOrEqualTo: pane.leadingAnchor, constant: 20)
+        ])
+        styleFailurePane(pane)
+        return pane
+    }
+
+    private func styleFailurePane(_ pane: NSView? = nil) {
+        (pane ?? failurePane)?.layer?.backgroundColor = AppTheme.windowBackground.cgColor
+        failureLabel?.textColor = AppTheme.mutedText
+    }
+
+    private func showFailure(_ message: String, for url: URL) {
+        unopenedURL = url
+        let exists = FileManager.default.fileExists(atPath: url.path)
+        failureLabel.stringValue = exists ? "\(message)\n\(url.path)" : "This file no longer exists:\n\(url.path)"
+        failurePane.isHidden = false
+        textView.isEditable = false
+        scrollView.isHidden = true
+        lineNumberRuler.isHidden = true
+    }
+
+    /// Test hook: why the file couldn't be opened, when the pane says so.
+    var _failureText: String? { failurePane.isHidden ? nil : failureLabel.stringValue }
+
     @discardableResult
     func saveFile() -> Bool {
-        guard !isShowingImage else { return false }
+        guard !isShowingImage, unopenedURL == nil else { return false }
         guard let url = currentURL else {
             return saveAsFile()
         }
@@ -443,7 +500,7 @@ class EditorViewController: NSViewController {
 
     @discardableResult
     func saveAsFile() -> Bool {
-        guard !isShowingImage else { return false }
+        guard !isShowingImage, unopenedURL == nil else { return false }
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [.plainText]
         savePanel.canCreateDirectories = true
@@ -591,11 +648,16 @@ class EditorViewController: NSViewController {
     }
 
     var fileName: String {
-        return currentURL?.lastPathComponent ?? "Untitled"
+        return (currentURL ?? unopenedURL)?.lastPathComponent ?? "Untitled"
     }
 
     var filePath: String? {
         return currentURL?.path
+    }
+
+    /// The file the session reopens this pane on, even one that couldn't be opened.
+    var sessionPath: String? {
+        return (currentURL ?? unopenedURL)?.path
     }
 
     func navigateToLine(_ line: Int) {
