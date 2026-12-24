@@ -2,8 +2,9 @@ import Foundation
 
 /// Snapshot of the open tabs/panes, persisted across launches.
 nonisolated struct SessionPaneState: Codable, Equatable, Sendable {
-    let type: String // "terminal"
+    let type: String // "terminal" or "editor"
     let cwd: String?
+    /// The absolute path of the file an editor shows.
     let url: String?
     /// The pane's id, so its short id ("#482") and anything addressing it by
     /// id survive a restart. Absent in sessions saved before short ids.
@@ -12,6 +13,11 @@ nonisolated struct SessionPaneState: Codable, Equatable, Sendable {
     var name: String? = nil
     /// The program running in cortlandd, when there is one.
     var session: SavedSession? = nil
+
+    /// Whether this app can reopen it.
+    var isRestorable: Bool {
+        type == "terminal" || (type == "editor" && url?.hasPrefix("/") == true)
+    }
 }
 
 /// What reopening a pane on its cortlandd session needs.
@@ -99,12 +105,27 @@ enum SessionStore {
 
         do {
             let state = try JSONDecoder().decode(SessionState.self, from: data)
-            return state.tabs.isEmpty ? nil : state
+            guard !state.tabs.isEmpty else { return nil }
+            return SessionState(tabs: state.tabs.map(withoutUnrestorablePanes), activeTabIndex: state.activeTabIndex)
         } catch {
             Log.error("failed to decode session: \(error)", category: "session")
             backUpBrokenFile(at: fileURL)
             return nil
         }
+    }
+
+    /// `tab` without the panes this app can't reopen. A tab with none left
+    /// stays, empty, so `activeTabIndex` still counts it.
+    private static func withoutUnrestorablePanes(_ tab: SessionTabState) -> SessionTabState {
+        let kept = tab.panes.map(\.isRestorable)
+        guard kept.contains(false) else { return tab }
+        let panes = tab.panes.filter(\.isRestorable)
+        return SessionTabState(
+            panes: panes,
+            activePaneIndex: TabController.savedActivePaneIndex(kept: kept, activePaneIndex: tab.activePaneIndex),
+            customTitle: tab.customTitle,
+            tree: panes.count > 1 ? tab.tree?.pruned(to: Set(panes.compactMap(\.id))) : nil
+        )
     }
 
     /// Renames the unusable session file aside, replacing any previous backup.

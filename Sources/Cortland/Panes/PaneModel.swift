@@ -161,7 +161,8 @@ class PaneModel: Identifiable, Hashable {
         self.paneType = .terminal
     }
 
-    func createEditorViewController(for url: URL) {
+    /// `restoring`: a file that can't be opened says why in the pane, not in an alert.
+    func createEditorViewController(for url: URL, restoring: Bool = false) {
         Log.debug("🪟 PaneModel creating editor for: \(url.path)", category: "panes")
         let editorVC = EditorViewController()
         self.editorViewController = editorVC
@@ -177,7 +178,7 @@ class PaneModel: Identifiable, Hashable {
 
         // Open the file
         Log.debug("🪟 Opening file in editor...", category: "panes")
-        editorVC.openFile(url)
+        editorVC.openFile(url, showsFailureInPane: restoring)
 
         // Update title based on filename
         updateTitleForEditor(fileName: editorVC.fileName)

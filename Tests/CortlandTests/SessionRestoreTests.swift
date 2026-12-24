@@ -107,6 +107,49 @@ final class SessionRestoreTests: XCTestCase {
         XCTAssertEqual(SessionStore.load(from: file), state)
     }
 
+    func testATerminalAndAnEditorRoundTrip() throws {
+        let tree = PaneLayout.split(.row, children: [.pane("a"), .pane("b")], sizes: [0.6, 0.4])
+        let state = SessionState(tabs: [SessionTabState(
+            panes: [SessionPaneState(type: "terminal", cwd: "/tmp", url: nil, id: "a"),
+                    SessionPaneState(type: "editor", cwd: nil, url: "/tmp/notes.md", id: "b")],
+            activePaneIndex: 1, customTitle: nil, tree: tree
+        )], activeTabIndex: 0)
+        let file = tempDir.appendingPathComponent("session.json")
+        SessionStore.save(state, to: file)
+        let tab = try XCTUnwrap(SessionStore.load(from: file)?.tabs.first)
+        XCTAssertEqual(tab.panes.map(\.type), ["terminal", "editor"])
+        XCTAssertEqual(tab.panes.map(\.url), [nil, "/tmp/notes.md"])
+        XCTAssertEqual(tab.panes.map(\.id), ["a", "b"])
+        XCTAssertEqual(tab.activePaneIndex, 1)
+        XCTAssertEqual(tab.tree, tree)
+    }
+
+    func testPanesThatCannotBeReopenedAreSkipped() throws {
+        let file = tempDir.appendingPathComponent("session.json")
+        let json = """
+        {"tabs":[{"panes":[{"type":"hologram","id":"x"},{"type":"terminal","cwd":"/tmp","id":"a"},
+        {"type":"editor","id":"y"},{"type":"editor","url":"/tmp/notes.md","id":"b"}],
+        "activePaneIndex":3,"customTitle":"work","tree":{"split":"row","sizes":[0.2,0.4,0.4],"children":[{"pane":"x"},
+        {"split":"column","sizes":[0.5,0.5],"children":[{"pane":"a"},{"pane":"y"}]},{"pane":"b"}]}},
+        {"panes":[{"type":"hologram","id":"z"}],"activePaneIndex":0}],"activeTabIndex":1}
+        """
+        try Data(json.utf8).write(to: file)
+        let state = try XCTUnwrap(SessionStore.load(from: file))
+        XCTAssertEqual(state.tabs[0].panes.map(\.id), ["a", "b"])
+        XCTAssertEqual(state.tabs[0].activePaneIndex, 1)
+        XCTAssertEqual(state.tabs[0].customTitle, "work")
+        XCTAssertEqual(state.tabs[0].tree, .split(.row, children: [.pane("a"), .pane("b")], sizes: [0.5, 0.5]))
+        XCTAssertEqual(state.tabs[1].panes, [], "kept empty, so activeTabIndex still counts it")
+        XCTAssertEqual(state.activeTabIndex, 1)
+    }
+
+    func testSavedActivePaneIndexCountsAnActiveEditor() {
+        // terminal, changes, editor
+        XCTAssertEqual(TabController.savedActivePaneIndex(kept: [true, false, true], activePaneIndex: 2), 1)
+        // An editor alone.
+        XCTAssertEqual(TabController.savedActivePaneIndex(kept: [true], activePaneIndex: 0), 0)
+    }
+
     func testMalformedTreeCostsOnlyTheTree() throws {
         let file = tempDir.appendingPathComponent("session.json")
         for tree in [
