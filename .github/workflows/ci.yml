@@ -24,8 +24,10 @@ jobs:
     # with): hosted Apple silicon runners often wait 15 minutes and get no
     # machine. Only this repository's own branches run on it, never a fork's
     # pull request, since a self-hosted runner runs the code it's given.
+    # Setting the repository variable MAC_RUNNER to "hosted" moves the job to
+    # GitHub's macos-15 runners, for when that Mac is off; unset, it stays here.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: ${{ vars.MAC_RUNNER == 'hosted' && 'macos-15' || fromJSON('["self-hosted","macOS","ARM64"]') }}
     steps:
       - uses: actions/checkout@v4
         with:

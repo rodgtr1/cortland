@@ -11,3 +11,4 @@
 - If someone using Cortland would notice the change, end the commit's message with a line that starts `Changelog: ` and says what changed for them, in one or two plain sentences. It goes before any trailers, with a blank line between them. Don't edit `CHANGELOG.md` outside a release.
 - Don't add AI attribution to commits or PRs: no `Co-Authored-By:` line for an agent, and no "Generated with" line.
 - To cut a release, follow `docs/release.md`; `CHANGELOG.md` is written then, as it describes. Tag and publish only when asked, and never move a published tag.
+- CI runs on the maintainer's Mac (self-hosted) by default. To move it to GitHub's hosted Macs, as for "switch the runner to GitHub", run `gh variable set MAC_RUNNER --body hosted`. To move it back, as for "switch the runner back to local", run `gh variable delete MAC_RUNNER`. `gh variable list` shows which is set. It applies from the next run, with no commit.
