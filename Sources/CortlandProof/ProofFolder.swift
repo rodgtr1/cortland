@@ -10,8 +10,8 @@ public enum ProofFolder {
     /// How to send proof without leaving a file behind, for every text that
     /// asks an agent for it.
     public static let instruction =
-        "Pipe the JSON straight to cortland-ctl proof; if you need a file, put it in $\(environmentKey), never in the "
-        + "checkout."
+        "Pipe the JSON straight to cortland-ctl proof on stdin; if you need a file, put it in $\(environmentKey) when "
+        + "it's set, or a temporary folder otherwise, never in the checkout."
 
     /// The person's own temporary folder, with no slash at the end. From the
     /// system and not `$TMPDIR`, so the window, cortlandd and every pane agree.
