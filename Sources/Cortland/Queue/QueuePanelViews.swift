@@ -84,7 +84,7 @@ final class QueueActionButton: NSButton {
     /// AppKit drops `bezelColor` when the window isn't key, which leaves the
     /// title's color on plain gray. An enabled primary draws its own fill.
     override func draw(_ dirtyRect: NSRect) {
-        guard isPrimary, isEnabled, let cell = cell as? NSButtonCell else {
+        guard isPrimary, isEnabled else {
             super.draw(dirtyRect)
             return
         }
@@ -92,8 +92,11 @@ final class QueueActionButton: NSButton {
         let accent = bezelColor ?? AppTheme.accent
         let fill = isHighlighted ? accent.blended(withFraction: 0.2, of: .black) : accent
         (fill ?? accent).setFill()
-        NSBezierPath(roundedRect: alignmentRect(forFrame: bounds), xRadius: 5, yRadius: 5).fill()
-        cell.drawInterior(withFrame: bounds, in: self)
+        NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
+        // The title centered on that fill. The cell's own placement follows
+        // the native bezel's metrics, which leave it off center on this fill.
+        let size = attributedTitle.size()
+        attributedTitle.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2))
     }
 
     convenience init(_ title: String, primary: Bool = false, danger: Bool = false, fontSize: CGFloat = 12,
