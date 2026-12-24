@@ -487,6 +487,32 @@ final class ProofCenterTests: XCTestCase {
         }
     }
 
+    func testAKeptWorkersProofOpensItsOwnCardWhenItsLeadsProofIsKeptToo() throws {
+        for leadFirst in [true, false] {
+            let (lead, worker, tabs, task) = try leadAndWorker()
+            lead.agentState = .done
+            let center = ProofCenter()
+            center.environment.tasks = { [task] }
+            let sent = try proof("Planned the header", want: true)
+            center.environment.paneProofs = { [lead.id: sent] }
+            let (vc, window) = panel(tabs, center)
+            defer { center.closeAllCards(); window.close() }
+            tabs.tabs.remove(at: leadFirst ? 0 : 1)
+            vc.reload()
+            tabs.tabs = []
+            vc.reload()
+            XCTAssertEqual(center.kept.map(\.paneID), leadFirst ? [lead.id, worker.id] : [worker.id, lead.id])
+            XCTAssertEqual(Set(vc.rows.map(\.paneID)), [lead.id, worker.id], "a row each")
+            XCTAssertTrue(vc.rows.allSatisfy(\.workerProofs.isEmpty))
+            window.layoutIfNeeded()
+            let line = try XCTUnwrap(texts(vc.view).first { $0.stringValue.contains("Restyled the header") })
+            let point = line.convert(NSPoint(x: 5, y: line.bounds.midY), to: nil)
+            let table = try XCTUnwrap(SidebarPanelFixtures.all(vc.view, NSTableView.self).first)
+            vc.clicked(row: table.row(at: table.convert(point, from: nil)), at: point)
+            XCTAssertEqual(Array(center.cards.keys), [worker.id])
+        }
+    }
+
     func testAKeptPlainPanesProofSaysItsAgentAndTab() throws {
         let pane = PaneModel()
         pane.name = "header"

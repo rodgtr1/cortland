@@ -527,9 +527,11 @@ final class AgentDashboardViewController: NSViewController {
     /// (`tasks` are the ones still here) or whose lead isn't listed. Internal
     /// for unit tests.
     static func addKeptProofs(_ kept: [ProofCenter.Kept], to rows: inout [Row], tasks: Set<String>) {
-        let listed = Set(rows.map(\.paneID))
+        // Not the rows added here: a closed lead's own kept proof is one.
+        let live = rows
+        let listed = Set(live.map(\.paneID))
         for k in kept where !listed.contains(k.paneID) {
-            if let task = k.task, tasks.contains(task.id), let lead = rows.firstIndex(where: { $0.paneID == task.leadPane }) {
+            if let task = k.task, tasks.contains(task.id), let lead = live.firstIndex(where: { $0.paneID == task.leadPane }) {
                 rows[lead].workerProofs.append(k)
                 continue
             }
