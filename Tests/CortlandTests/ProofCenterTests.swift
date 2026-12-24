@@ -559,7 +559,7 @@ final class ProofCenterTests: XCTestCase {
         XCTAssertNil(vc.rows[0].proof)
         XCTAssertTrue(vc.rows[0].workerProofs.isEmpty)
         let shown = texts(vc.view).map(\.stringValue)
-        XCTAssertTrue(shown.contains { $0.hasPrefix("Edit · site work · waiting") }, "\(shown)")
+        XCTAssertTrue(shown.contains { $0.hasPrefix("site work · impl · waiting") }, "\(shown)")
         XCTAssertFalse(shown.contains { $0.hasPrefix("Proof ready") })
     }
 
