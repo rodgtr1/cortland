@@ -2,16 +2,61 @@
 
 ## Unreleased
 
+## 1.1.0 (2026-12-24)
+
 ### New features
 
+- **Answer a queue worker's question in its item's drawer**, beneath the question, instead of in a dialog. When the lead or Ask an agent drafts a reply, the drawer shows who was asked, their advice in full, and the draft already in the answer box for you to edit and send. What you type stays while the queue updates. **Get a second opinion** asks another agent.
+- **A second-opinion skill ships with each agent.** Say "get a second opinion" and another agent in a split pane reviews the conclusion. Turn it off in Preferences > Agents.
+- **Mark each part of a proof fine or not fine**, with a note, in the proof window. Send it back tells the agent which parts to fix and which are fine. The window also links to the proof as the agent sent it and to each command's full output.
+- **Fix with an agent** on a Queue card whose pull request conflicts with its target or fails CI opens an agent on the pull request's branch in a new tab, to fix it with you. It replaces Fix conflicts and Repair PR. When someone else pushed to the branch, Preview update shows what's there before Update PR pushes.
+- **Re-run CI** on a Queue card whose check failed, or whose checks GitHub cancelled or never ran, so a flaky failure doesn't need a fix.
+- **Update branch** on a Queue card whose pull request is behind its base.
+- **Resume** on a queue item that timed out lets its worker carry on where it stopped.
+- **One Open button** for a queue item shows its worker and reviewer together in a tab, also on a double-click. It opens headless workers too.
+- **Queue cards show more**: each item's and stack's short id, such as "q9z7u", and the pull request's number, such as "PR #37 open", on every card and row that has one.
+- **The Queue draws a dashed line from an item to its fixes**, and from a fix to its own fixes. The key in the full tab shows it.
+- **Notifications for the queue.** With notifications for agents that need input on, Cortland tells you when a queue item needs you, such as a worker's question or a review, and when a stack or item is ready for its PR or has a fix to push. Clicking one shows the worker's pane or the queue.
+- **A queue item's `budget_usd`** stops its worker once its estimated cost reaches it, and the item goes to review.
+- **Restarts bring back more.** Split tabs come back with the same arrangement and sizes, and files open in the editor come back in their place in the split.
 - **Sidebar text size.** `[sidebar] font_size` (10 to 24, default 13), or Preferences → Editor → Sidebar Text Size, sizes the text in the Files, Search, Agents, Changes and Queue panels. It applies right away.
 - **"Prove it" sends a proof card in Codex too**, when you work with it directly, as it does in Claude Code.
-- **The Queue draws a dashed line from an item to its fixes**, and from a fix to its own fixes. The key in the full tab shows it.
+- **More `config.toml` settings work**: `[shell]` (`program`, `args`, `default_cwd`), `[diff] context_lines`, the `[cursor]` settings, `audible_bell`, `mouse_autohide`, `allow_hyperlinks` and `scroll_on_keystroke`. They apply to open panes.
+
+### Changed
+
+- **New output no longer pulls you to the bottom** of a pane while you're scrolled up. Set `scroll_on_output = true` to go back to that.
+- **The terminal bell is silent** unless you set `audible_bell = true`, and typing hides the pointer until you move the mouse unless you set `mouse_autohide = false`.
+- **Auto asks before an agent edits a file outside its project.** List folders in `auto_allow` to leave them out of that. The approval card in the Agents panel says why it's asking and which folder the file is in, and Approve and remember… replaces the remember menu.
+- **Finished queue runs are removed 14 days after they finish**, with their reports and evidence but not their branches. Set `retain_days = 0` under `[queue]` to keep them.
+- **Agents no longer ask you to approve files they write while building proof**, and keep those files out of your repository.
+- **Proof from a worker whose pane has closed** stays on its lead's row in the Agents panel, named for the worker and the task.
+- **View/Edit Raw Config** in Preferences opens `config.toml` in a new tab or the built-in editor, instead of typing a command into the active pane.
+- **When files change while checks run and the checks fail**, Cortland asks you to run them again instead of sending the failures to the agent.
+- **Time a queue worker spends waiting its turn to run checks** no longer counts toward the item's timeout.
 
 ### Fixes
 
-- **The Queue shows the draft that Ask an agent gets.** A question's card says who was asked, then shows the draft and why, and **Answer…** opens with it filled in for you to edit and send. **Get a second opinion** asks another agent.
-- When a stack can't be fully saved to the queue, such as on a full disk, none of it is added. Before, the phases already saved stayed and could start, and adding the plan again made a second stack.
+- **Quitting and choosing to keep sessions running now keeps them.** Before, macOS ended them a few seconds after the app quit.
+- **Fixed a rare crash** when closing several terminal panes at once.
+- **Text sent to Codex is sent**, instead of being left in its box: review comments, editor selections, `cortland-ctl pane run` and agent mail.
+- **Changing a setting in Preferences** keeps your comments, and settings Preferences doesn't show, in `config.toml`.
+- **A `config.toml` that leaves out keys or sections loads**, with defaults for the rest, and whole numbers such as `opacity = 1` load too. A setting of the wrong type is ignored on its own instead of the whole file.
+- **Splitting a pane in an open tab** uses your latest `config.toml`.
+- **A home folder that's a git checkout** no longer makes Auto ask about every edit in the folders under it.
+- **A queue worker stopped by an API error**, such as a lost connection, shows as blocked with the error instead of running forever. A question that starts with "API error" goes to its lead like any other.
+- **Preview update and Update PR work** when someone else pushed to the branch, and queue pushes wait up to 30 minutes for a slow pre-push hook.
+- **After you accept a fix with Update PR**, a commit you later make on that branch is no longer shown as part of the fix.
+- **`cortlandd` refuses Update branch** while a fix is under way or the pull request is being published, and a fix while the branch is being updated.
+- **A Queue tab left open drops a card whose PR merged**, even when your main had the merge first. Updating a branch on github.com no longer reads as changed outside Cortland.
+- **A queue item's lists keep entries** that contain a comma or " # " when saved.
+- **When a stack can't be fully saved** to the queue, such as on a full disk, none of it is added.
+- **An agent's report or a system reminder that quotes "prove it"** no longer tells your agent to send a proof card.
+- **A lead reads proof with no checklist as "needs_a_look"**, not "verified".
+- **A proof's text check never reads a password field**, and checking the value of something that isn't a form field fails at once with the reason.
+- **Unstaging works** in a repository with no commits yet.
+- **Pi loads Cortland's queue skill** without a warning, and agents see the whole description of the panes skill.
+- **Blue buttons in the queue and Agents panels** are the same size as the gray buttons beside them, with their text centered.
 
 ## 1.0.0 (2026-12-20)
 
