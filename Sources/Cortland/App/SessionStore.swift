@@ -30,6 +30,24 @@ nonisolated struct SessionTabState: Codable, Equatable, Sendable {
     let panes: [SessionPaneState]
     let activePaneIndex: Int
     let customTitle: String?
+    /// How the panes are split. Absent for one pane, and in sessions saved
+    /// before it was kept: those panes come back side by side.
+    var tree: PaneLayout? = nil
+}
+
+nonisolated extension SessionTabState {
+    /// A `tree` that can't be used reads as none, since an error here would
+    /// cost the whole session (`SessionStore.load`).
+    init(from decoder: Decoder) throws {
+        let tab = try decoder.container(keyedBy: CodingKeys.self)
+        let tree = try? tab.decode(PaneLayout.self, forKey: .tree)
+        self.init(
+            panes: try tab.decode([SessionPaneState].self, forKey: .panes),
+            activePaneIndex: try tab.decode(Int.self, forKey: .activePaneIndex),
+            customTitle: try tab.decodeIfPresent(String.self, forKey: .customTitle),
+            tree: tree?.isValid == true ? tree : nil
+        )
+    }
 }
 
 nonisolated struct SessionState: Codable, Equatable, Sendable {

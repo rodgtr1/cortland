@@ -201,6 +201,195 @@ final class PaneSplitControllerTests: XCTestCase {
         XCTAssertEqual(controller.activePaneID, tab.panes[0].id)
     }
 
+    // MARK: - restored layout
+
+    private func restoreTab(_ panes: [PaneModel], _ tree: PaneLayout) {
+        let tab = TabModel(createInitialPane: false)
+        tab.panes = panes
+        tab.restoredLayout = tree
+        controller.rebuildSplitView(for: tab)
+    }
+
+    private func leaf(_ pane: PaneModel) -> PaneLayout { .pane(pane.id.uuidString.lowercased()) }
+
+    private func nested(_ a: PaneModel, _ b: PaneModel, _ c: PaneModel) -> PaneLayout {
+        .split(.row, children: [leaf(a), .split(.column, children: [leaf(b), leaf(c)], sizes: [0.25, 0.75])],
+               sizes: [0.7, 0.3])
+    }
+
+    private func layOut(_ width: CGFloat = 1000, _ height: CGFloat = 800) {
+        controller.view.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        controller.view.layoutSubtreeIfNeeded()
+    }
+
+    /// Runs what the controller left for the main queue.
+    private func settle() {
+        RunLoop.main.run(until: Date() + 0.05)
+        controller.view.layoutSubtreeIfNeeded()
+    }
+
+    /// The pane's container in the controller's view, y from the top.
+    private func frame(_ pane: PaneModel) throws -> NSRect {
+        let container = try XCTUnwrap(pane.view?.superview)
+        let frame = container.convert(container.bounds, to: controller.view)
+        return NSRect(x: frame.minX, y: controller.view.bounds.height - frame.maxY, width: frame.width, height: frame.height)
+    }
+
+    private func assertFrame(_ pane: PaneModel, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat,
+                             line: UInt = #line) throws {
+        let actual = try frame(pane)
+        for (a, b) in [(actual.minX, x), (actual.minY, y), (actual.width, width), (actual.height, height)] {
+            XCTAssertEqual(a, b, accuracy: 2, "\(actual)", line: line)
+        }
+    }
+
+    /// Same splits, with sizes within half a percent.
+    private func assertLayout(_ expected: PaneLayout, line: UInt = #line) {
+        func check(_ actual: PaneLayout?, _ expected: PaneLayout) {
+            guard case .split(let direction, let children, let sizes)? = actual,
+                  case .split(let wanted, let wantedChildren, let wantedSizes) = expected,
+                  children.count == wantedChildren.count else {
+                return XCTAssertEqual(actual, expected, line: line)
+            }
+            XCTAssertEqual(direction, wanted, line: line)
+            for (a, b) in zip(sizes, wantedSizes) { XCTAssertEqual(a, b, accuracy: 0.005, line: line) }
+            for (a, b) in zip(children, wantedChildren) { check(a, b) }
+        }
+        check(controller.layout, expected)
+    }
+
+    private func splitView(holding pane: PaneModel) throws -> NSSplitView {
+        try XCTUnwrap(pane.view?.superview?.superview as? NSSplitView)
+    }
+
+    func testRestoredLayoutInASizedView() throws {
+        let (a, b, c) = (makeEditorPane(), makeEditorPane(), makeEditorPane())
+        layOut()
+        // The tab's order isn't the tree's.
+        restoreTab([c, a, b], nested(a, b, c))
+        settle()
+        try assertFrame(a, 0, 0, 699, 800)
+        try assertFrame(b, 700, 0, 300, 200)
+        try assertFrame(c, 700, 201, 300, 599)
+        assertLayout(nested(a, b, c))
+        controller.setActivePane(index: 0)
+        XCTAssertEqual(controller.activePaneID, c.id)
+    }
+
+    func testRestoredLayoutWaitsForASize() throws {
+        let (a, b, c) = (makeEditorPane(), makeEditorPane(), makeEditorPane())
+        restoreTab([a, b, c], nested(a, b, c))
+        XCTAssertEqual(controller.layout, nested(a, b, c))
+        settle()
+        XCTAssertEqual(controller.layout, nested(a, b, c), "still none")
+        layOut()
+        // In that very layout, so nothing jumps.
+        try assertFrame(a, 0, 0, 699, 800)
+        try assertFrame(b, 700, 0, 300, 200)
+        try assertFrame(c, 700, 201, 300, 599)
+        settle()
+        try assertFrame(a, 0, 0, 699, 800)
+        try assertFrame(b, 700, 0, 300, 200)
+        assertLayout(nested(a, b, c))
+    }
+
+    func testRestoredLayoutStackedAtTheTop() throws {
+        let (a, b, c) = (makeEditorPane(), makeEditorPane(), makeEditorPane())
+        let tree = PaneLayout.split(.column, children: [
+            .split(.row, children: [leaf(a), leaf(b)], sizes: [0.2, 0.8]), leaf(c)
+        ], sizes: [0.6, 0.4])
+        restoreTab([a, b, c], tree)
+        XCTAssertEqual(controller.layout, tree)
+        layOut()
+        settle()
+        try assertFrame(a, 0, 0, 200, 479)
+        try assertFrame(b, 201, 0, 799, 479)
+        try assertFrame(c, 0, 480, 1000, 320)
+        assertLayout(tree)
+    }
+
+    func testRestoredSizesOfManyPanes() throws {
+        let panes = (0..<4).map { _ in makeEditorPane() }
+        for sizes in [[0.61, 0.13, 0.13, 0.13], [0.13, 0.13, 0.13, 0.61]] {
+            controller = PaneSplitController(config: Config())
+            _ = controller.view
+            let tree = PaneLayout.split(.row, children: panes.map(leaf), sizes: sizes)
+            restoreTab(panes, tree)
+            layOut()
+            settle()
+            assertLayout(tree)
+        }
+    }
+
+    func testRestoredSizesAreAppliedOnce() throws {
+        let (a, b, c) = (makeEditorPane(), makeEditorPane(), makeEditorPane())
+        restoreTab([a, b, c], nested(a, b, c))
+        layOut()
+        settle()
+        try splitView(holding: a).setPosition(400, ofDividerAt: 0)
+        try splitView(holding: b).setPosition(500, ofDividerAt: 0)
+        controller.view.needsLayout = true
+        settle()
+        try assertFrame(a, 0, 0, 400, 800)
+        try assertFrame(b, 401, 0, 599, 500)
+        // Shown again, as by a tab switch.
+        let parent = NSView(frame: controller.view.frame)
+        parent.addSubview(controller.view)
+        parent.layoutSubtreeIfNeeded()
+        controller.view.removeFromSuperview()
+        parent.addSubview(controller.view)
+        parent.layoutSubtreeIfNeeded()
+        settle()
+        try assertFrame(a, 0, 0, 400, 800)
+        try assertFrame(b, 401, 0, 599, 500)
+    }
+
+    func testRestoredLayoutTakesTheTabsPanes() throws {
+        let (a, b, c, new) = (makeEditorPane(), makeEditorPane(), makeEditorPane(), makeEditorPane())
+        restoreTab([a, b, new], nested(a, b, c))
+        let tree = PaneLayout.split(.row, children: [leaf(a), leaf(b), leaf(new)], sizes: PaneLayout.evenSizes(3))
+        XCTAssertEqual(controller.layout, tree)
+        layOut()
+        settle()
+        assertLayout(tree)
+        XCTAssertEqual(controller.paneCount, 3)
+    }
+
+    func testRestoredSizesKeepTheMinimum() throws {
+        let (a, b, c) = (makeEditorPane(), makeEditorPane(), makeEditorPane())
+        restoreTab([a, b, c], .split(.row, children: [leaf(a), leaf(b), leaf(c)], sizes: [0.48, 0.02, 0.5]))
+        layOut(600)
+        settle()
+        XCTAssertGreaterThanOrEqual(try frame(b).width, 99)
+        XCTAssertGreaterThanOrEqual(try frame(a).width, 200)
+        XCTAssertGreaterThanOrEqual(try frame(c).width, 200)
+        XCTAssertEqual(SplitLayoutManager.lengths([0.5, 0.02, 0.48], total: 150, minimum: 100), [50, 50, 50])
+        XCTAssertEqual(SplitLayoutManager.lengths([1, 0], total: 500, minimum: 100), [400, 100])
+    }
+
+    func testChangesBeforeTheFirstSizeHold() throws {
+        let (a, b, c, d) = (makeEditorPane(), makeEditorPane(), makeEditorPane(), makeEditorPane())
+        // A close scales the others up, or unwraps the split.
+        restoreTab([a, b, c, d], .split(.row, children: [
+            leaf(a), .split(.column, children: [leaf(b), leaf(c)], sizes: [0.25, 0.75]), leaf(d)
+        ], sizes: [0.5, 0.3, 0.2]))
+        XCTAssertTrue(controller.closePane(id: b.id))
+        XCTAssertTrue(controller.closePane(id: a.id))
+        let closed = PaneLayout.split(.row, children: [leaf(c), leaf(d)], sizes: [0.6, 0.4])
+        assertLayout(closed)
+        // An added pane evens the root, as it does later.
+        controller.addPane(a)
+        // A split evens the split it adds to.
+        let new = try XCTUnwrap(split(.vertical, targetPaneID: d.id))
+        let tree = PaneLayout.split(.row, children: [
+            leaf(c), .split(.column, children: [leaf(d), leaf(new)], sizes: [0.5, 0.5]), leaf(a)
+        ], sizes: PaneLayout.evenSizes(3))
+        assertLayout(tree)
+        layOut()
+        settle()
+        assertLayout(tree)
+    }
+
     // MARK: - delegate
 
     func testDelegateReceivesAddActivateAndCloseCallbacks() {
