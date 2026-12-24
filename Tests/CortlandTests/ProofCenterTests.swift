@@ -138,6 +138,102 @@ final class ProofCenterTests: XCTestCase {
         XCTAssertTrue(center.drafts.isEmpty)
     }
 
+    /// Clicks a part's Fine (0) or Not fine (1), as the mouse does.
+    private func click(_ card: ProofCardPanel, part: Int, _ segment: Int) {
+        let control = card.markControls[part]
+        control.setSelected(!control.isSelected(forSegment: segment), forSegment: segment)
+        control.sendAction(control.action, to: control.target)
+    }
+
+    /// A worker's card, whose proof has three parts.
+    private func markable(_ pane: UUID, at: Int64 = 1000) throws -> (ProofCenter, ProofInbox.Row) {
+        var p = try Proof.parse(Data(#"{"summary": "Fixed the feed", "parts": [{"asked": "Fix the dates", "proof": "The feed shows them", "kind": "note"}, {"asked": "Add a toggle", "proof": "It's in the header", "kind": "note"}, {"asked": "Update the docs", "proof": "I rewrote them", "kind": "note"}]}"#.utf8))
+        p.at = Date(timeIntervalSince1970: Double(at) / 1000)
+        let row = try XCTUnwrap(ProofInbox.row(task: nil, worker: nil, paneProof: Proof.toJSON(p), paneDone: true,
+                                               turnFiles: ["a.css"], root: "", risky: false, checksText: "checks running",
+                                               config: Proof.Config()))
+        XCTAssertEqual(row.proof.atMs, at)
+        let center = ProofCenter()
+        center.reloaded([pane: ("feed", row, "t1.1")], live: [pane])
+        return (center, row)
+    }
+
+    func testMarkedPartsAreSentToTheAgentAndItsTaskThenForgotten() throws {
+        let pane = UUID()
+        let (center, shown) = try markable(pane)
+        var sent: [String] = [], request: [String: Any] = [:]
+        var reply: (@MainActor ([String: Any]?) -> Void)?
+        center.environment.sendToAgent = { _, text in sent.append(text); return true }
+        center.environment.request = { request = $0; reply = $1 }
+        center.showCard(paneID: pane, over: nil)
+        defer { center.closeAllCards() }
+        let card = try XCTUnwrap(center.cards[pane])
+        XCTAssertTrue(card.markNotes.allSatisfy(\.isHidden))
+
+        click(card, part: 1, 0)
+        click(card, part: 2, 1)
+        click(card, part: 2, 0)
+        XCTAssertEqual(card.marks.parts, [1: .init(fine: true), 2: .init(fine: true)], "one or the other")
+        card.sendBackClicked()
+        XCTAssertTrue(sent.isEmpty, "nothing to fix")
+
+        click(card, part: 0, 1)
+        click(card, part: 2, 0)
+        XCTAssertEqual(card.marks.parts, [0: .init(fine: false), 1: .init(fine: true)], "clicked again: cleared")
+        XCTAssertEqual(card.markNotes.map(\.isHidden), [false, false, true])
+        card.panel.makeFirstResponder(card.markNotes[0])
+        try XCTUnwrap(card.markNotes[0].currentEditor() as? NSTextView).insertText("Off by one", replacementRange: NSRange(location: 0, length: 0))
+        card.sendBackClicked()
+        let marks: [Int: ProofCard.PartMark] = [0: .init(fine: false, note: "Off by one"), 1: .init(fine: true)]
+        let proof = shown.proof
+        XCTAssertEqual(sent, [ProofCard.sendBackText(note: "", marks: marks, proof)])
+        XCTAssertEqual(request["action"] as? String, "task_send_back")
+        XCTAssertEqual(request["text"] as? String, ProofCard.feedback(note: "", marks: marks, proof))
+
+        // Changed before the answer comes: that one stays.
+        click(card, part: 1, 1)
+        try XCTUnwrap(reply)(["ok": true])
+        XCTAssertEqual(card.marks.parts, [1: .init(fine: false)])
+        XCTAssertEqual(card.markNotes.map(\.isHidden), [true, false, true])
+        XCTAssertEqual(card.markNotes[0].stringValue, "")
+    }
+
+    func testUnsentMarksSurviveClosingTheCardButNotANewProof() throws {
+        let pane = UUID()
+        let (center, shown) = try markable(pane)
+        center.showCard(paneID: pane, over: nil)
+        var card = try XCTUnwrap(center.cards[pane])
+        click(card, part: 0, 1)
+        card.panel.makeFirstResponder(card.markNotes[0])
+        func type(_ s: String) throws {
+            let editor = try XCTUnwrap(card.markNotes[0].currentEditor() as? NSTextView)
+            editor.insertText(s, replacementRange: editor.selectedRange())
+        }
+        try type("Off ")
+        // The checks finish meanwhile: typing goes on where it was.
+        var row = shown
+        row.line = "Fixed the feed · checks passed"
+        center.reloaded([pane: ("feed", row, "t1.1")], live: [pane])
+        try type("by one")
+        center.closeAllCards()
+        XCTAssertEqual(center.markDrafts[pane]?.parts, [0: .init(fine: false, note: "Off by one")])
+
+        center.showCard(paneID: pane, over: nil)
+        card = try XCTUnwrap(center.cards[pane])
+        XCTAssertTrue(card.markControls[0].isSelected(forSegment: 1))
+        XCTAssertEqual(card.markNotes[0].stringValue, "Off by one")
+        center.closeAllCards()
+
+        // Its parts may be others.
+        let (_, newer) = try markable(pane, at: 2000)
+        center.reloaded([pane: ("feed", newer, "t1.1")], live: [pane])
+        center.showCard(paneID: pane, over: nil)
+        XCTAssertEqual(center.cards[pane]?.marks.parts, [:])
+        click(try XCTUnwrap(center.cards[pane]), part: 1, 0)
+        center.dismissKept(pane)
+        XCTAssertTrue(center.markDrafts.isEmpty, "dismissed")
+    }
+
     func testRunAgainWorksOnACardWhosePaneClosedAndKeepsTheNewResults() throws {
         let center = ProofCenter()
         let pane = UUID()

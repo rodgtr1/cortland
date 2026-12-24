@@ -315,14 +315,60 @@ public enum ProofCard {
     /// Parts that aren't verified.
     public static func unproven(_ p: Proof.Submission) -> Int { p.parts.filter { !Proof.proved($0) }.count }
 
-    /// What Send it back gives the agent: the note, then each part that isn't
-    /// verified with what it lacks, then what was asked for and left out.
-    public static func sendBackText(note: String, _ p: Proof.Submission) -> String {
-        var lines = ["Sent back from the proof card:", note.trimmedText]
+    /// What the person marked a part as, with a note, possibly empty.
+    public struct PartMark: Equatable, Sendable {
+        public var fine: Bool
+        public var note: String
+        public init(fine: Bool, note: String = "") {
+            self.fine = fine
+            self.note = note
+        }
+    }
+
+    /// The person's marks on one proof's parts.
+    public struct Marks: Equatable, Sendable {
+        /// The proof they're about (Submission.atMs): a later one's parts may differ.
+        public var atMs: Int64
+        /// By index into the proof's parts; a part with no mark isn't here.
+        public var parts: [Int: PartMark]
+        public init(atMs: Int64 = 0, parts: [Int: PartMark] = [:]) {
+            self.atMs = atMs
+            self.parts = parts
+        }
+
+        /// `sent` reached the agent: forgotten, but for any edited since.
+        public mutating func forget(_ sent: Marks) {
+            guard atMs == sent.atMs else { return }
+            parts = parts.filter { sent.parts[$0.key] != $0.value }
+        }
+    }
+
+    /// What the person said: the note, the parts marked not fine, then those
+    /// marked fine. A task's log gets this; the agent gets it in `sendBackText`.
+    public static func feedback(note: String, marks: [Int: PartMark] = [:], _ p: Proof.Submission) -> String {
+        func marked(_ fine: Bool) -> [String] {
+            p.parts.enumerated().compactMap { i, part in
+                guard let mark = marks[i], mark.fine == fine else { return nil }
+                let note = mark.note.simplifiedText
+                return "- Part \(i + 1) (\(part.asked.simplifiedText))" + (note.isEmpty ? "" : ": \(note)")
+            }
+        }
+        var sections = [note.trimmedText].filter { !$0.isEmpty }
+        let wrong = marked(false), fine = marked(true)
+        if !wrong.isEmpty { sections.append((["Marked not fine:"] + wrong).joined(separator: "\n")) }
+        if !fine.isEmpty { sections.append((["Marked fine:"] + fine).joined(separator: "\n")) }
+        return sections.joined(separator: "\n\n")
+    }
+
+    /// What Send it back gives the agent: the person's feedback, then each
+    /// part that isn't verified (nor marked fine) with what it lacks, then
+    /// what was asked for and left out.
+    public static func sendBackText(note: String, marks: [Int: PartMark] = [:], _ p: Proof.Submission) -> String {
+        var lines = ["Sent back from the proof card:", feedback(note: note, marks: marks, p)]
         var missing: [String] = []
-        for part in p.parts {
+        for (i, part) in p.parts.enumerated() {
             let e = Proof.evidence(part)
-            if e == .verified { continue }
+            if e == .verified || marks[i]?.fine == true { continue }
             let what = Proof.evidenceText(e)
             let asked = part.asked.simplifiedText
             if part.shoots { missing.append("- \(asked) (screenshots: \(Proof.ranText(part)); \(what))") }

@@ -7,13 +7,14 @@ import CortlandProof
 /// an Agents panel row's proof line. Top to bottom: the summary, the verdict
 /// from the checks, the risky change alarm and how each part was judged,
 /// what the person asked for (when the request had a checklist), each part
-/// the agent listed with what Cortland ran and its judgment, links to the raw
+/// the agent listed with what Cortland ran, its judgment, and the person's own
+/// mark (fine or not, with a note, for Send it back), links to the raw
 /// files (the proof as sent, each part's whole output), then Merge it,
 /// Try it, Run again and Send it back. It closes when the agent starts
 /// another turn (the proof was for the one before). When the pane closes it
 /// stays until dismissed, `stale`: the actions off, but for Run again.
 @MainActor
-final class ProofCardPanel: NSObject, NSWindowDelegate {
+final class ProofCardPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     let paneID: UUID
     var onClose: (() -> Void)?
 
@@ -27,6 +28,11 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
     let againButton = NSButton(title: "Run again", target: nil, action: nil)
     private let sendBackButton = NSButton(title: "Send it back", target: nil, action: nil)
     private let dismissButton = NSButton(title: "Dismiss", target: nil, action: nil)
+
+    /// What the person marked, and each part's controls for it, by part.
+    private(set) var marks = ProofCard.Marks()
+    private(set) var markControls: [NSSegmentedControl] = []
+    private(set) var markNotes: [NSTextField] = []
 
     private(set) var stale = false
     private var agent = ""
@@ -49,6 +55,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         panel.delegate = self
         build()
         noteField.stringValue = center.drafts[paneID] ?? ""
+        marks = center.markDrafts[paneID] ?? marks
     }
 
     func show(over window: NSWindow?) {
@@ -65,7 +72,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         // Its site stops with it.
         stopTry()
-        center?.keepDraft(paneID, noteField.stringValue)
+        center?.keepDraft(paneID, noteField.stringValue, marks)
         panel.parent?.removeChildWindow(panel)
         onClose?()
     }
@@ -80,6 +87,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         self.stale = stale
         if !first, self.row == row { return updateButtons() }
         self.row = row
+        if marks.atMs != row.proof.atMs { marks = ProofCard.Marks(atMs: row.proof.atMs) }
         panel.title = (row.title.isEmpty ? Proof.cardTitle(proofSent: row.proofSent) : row.title)
             + (agent.isEmpty ? "" : " · \(agent)")
         if first { lookAtCheckout() }
@@ -188,7 +196,69 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         return c
     }
 
+    /// A part's Fine and Not fine, and its note once it's marked.
+    private func markRow(_ i: Int) -> NSView {
+        let control = NSSegmentedControl(labels: ["Fine", "Not fine"], trackingMode: .selectAny, target: self,
+                                         action: #selector(markClicked(_:)))
+        control.controlSize = .small
+        control.font = NSFont.systemFont(ofSize: 11)
+        control.tag = i
+        control.toolTip = "Send it back tells the agent; click again to clear"
+        control.setAccessibilityLabel("Part \(i + 1)")
+        control.setContentHuggingPriority(.required, for: .horizontal)
+        let note = NSTextField()
+        note.controlSize = .small
+        note.font = NSFont.systemFont(ofSize: 11)
+        note.placeholderString = "Note on part \(i + 1) (optional)"
+        note.stringValue = marks.parts[i]?.note ?? ""
+        note.tag = i
+        note.delegate = self
+        note.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        markControls.append(control)
+        markNotes.append(note)
+        showMark(i)
+        let line = NSStackView(views: [control, note])
+        line.orientation = .horizontal
+        line.spacing = 8
+        return line
+    }
+
+    private func showMark(_ i: Int) {
+        let mark = marks.parts[i]
+        markControls[i].setSelected(mark?.fine == true, forSegment: 0)
+        markControls[i].setSelected(mark?.fine == false, forSegment: 1)
+        markNotes[i].isHidden = mark == nil
+    }
+
+    @objc private func markClicked(_ sender: NSSegmentedControl) {
+        let i = sender.tag
+        let fine = sender.isSelected(forSegment: 0), wrong = sender.isSelected(forSegment: 1)
+        if !fine && !wrong {
+            marks.parts[i] = nil
+        } else {
+            // Both: the one just clicked is the one it wasn't.
+            let now = fine && wrong ? !(marks.parts[i]?.fine ?? false) : fine
+            marks.parts[i] = ProofCard.PartMark(fine: now, note: markNotes[i].stringValue)
+        }
+        showMark(i)
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField else { return }
+        marks.parts[field.tag]?.note = field.stringValue
+    }
+
     private func rebuild() {
+        // The checks can finish while a part's note is being typed.
+        let typing = markNotes.first { $0.currentEditor() != nil }.map { ($0.tag, $0.currentEditor()?.selectedRange) }
+        markControls = []
+        markNotes = []
+        defer {
+            if let (i, selection) = typing, markNotes.indices.contains(i), !markNotes[i].isHidden {
+                panel.makeFirstResponder(markNotes[i])
+                if let selection { markNotes[i].currentEditor()?.selectedRange = selection }
+            }
+        }
         for v in list.arrangedSubviews {
             list.removeArrangedSubview(v)
             v.removeFromSuperview()
@@ -290,6 +360,10 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
                 }
                 add(shots)
             }
+            let line = markRow(i)
+            add(line)
+            // Room for the field's border, which the scroll view would cut.
+            line.widthAnchor.constraint(equalTo: list.widthAnchor, constant: -4).isActive = true
             list.setCustomSpacing(12, after: list.arrangedSubviews.last ?? headField)
         }
 
@@ -525,19 +599,24 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         if panel.isVisible { updateButtons() }
     }
 
-    /// `note` was sent: cleared, unless it was edited since.
-    func noteSent(_ note: String) {
+    /// `note` and `sent` were sent: cleared, unless edited since.
+    func noteSent(_ note: String, _ sent: ProofCard.Marks) {
+        let before = marks
+        marks.forget(sent)
+        if marks != before { rebuild() }
         if noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == note { noteField.stringValue = "" }
     }
 
     @objc func sendBackClicked() {
         guard let row, !stale else { return }
         let note = noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !note.isEmpty else {
-            say("Say what to fix first.", error: true)
+        let marks = self.marks
+        guard !note.isEmpty || marks.parts.values.contains(where: { !$0.fine }) else {
+            say("Say what to fix first, or mark a part not fine.", error: true)
             return
         }
-        let text = ProofCard.sendBackText(note: note, row.proof)
+        let text = ProofCard.sendBackText(note: note, marks: marks.parts, row.proof)
+        let feedback = ProofCard.feedback(note: note, marks: marks.parts, row.proof)
         let pane = paneID.uuidString.lowercased()
         // Given to the agent as review comments are; a worker's task records it.
         let center = self.center
@@ -545,7 +624,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         let pasted = center?.environment.sendToAgent(paneID, text) ?? false
         let done: @MainActor @Sendable ([String: Any]?) -> Void = { [weak self] answer in
             // The card may have closed meanwhile, keeping the note as a draft.
-            if Self.failure(answer) == nil { center?.noteSent(paneID, note) }
+            if Self.failure(answer) == nil { center?.noteSent(paneID, note, marks) }
             guard let self else { return }
             self.busy = false
             if let why = Self.failure(answer) {
@@ -558,7 +637,7 @@ final class ProofCardPanel: NSObject, NSWindowDelegate {
         busy = true
         updateButtons()
         if !worker.isEmpty && pasted {
-            request(["action": "task_send_back", "pane_id": pane, "text": note], done)
+            request(["action": "task_send_back", "pane_id": pane, "text": feedback], done)
         } else if pasted {
             done(["ok": true])
         } else {

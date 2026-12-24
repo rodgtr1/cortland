@@ -54,6 +54,8 @@ final class ProofCenter {
     /// "Send it back" notes typed on a card that closed before they were
     /// sent, by pane.
     private(set) var drafts: [UUID: String] = [:]
+    /// Marks on a card's parts, kept as `drafts` are.
+    private(set) var markDrafts: [UUID: ProofCard.Marks] = [:]
     /// The files each pane's proof is about, for the card's setup hint.
     private var changed: [UUID: [String]] = [:]
     /// `[proof]` settings by checkout, read again when the file changes.
@@ -125,6 +127,7 @@ final class ProofCenter {
         kept.removeAll { $0.paneID == paneID }
         cards[paneID]?.close()
         drafts[paneID] = nil
+        markDrafts[paneID] = nil
         NotificationCenter.default.post(name: .paneProofsChanged, object: nil)
     }
 
@@ -168,14 +171,17 @@ final class ProofCenter {
 
     func changedFiles(_ paneID: UUID) -> [String] { changed[paneID] ?? [] }
 
-    func keepDraft(_ paneID: UUID, _ note: String) {
+    func keepDraft(_ paneID: UUID, _ note: String, _ marks: ProofCard.Marks) {
         drafts[paneID] = note.isEmpty ? nil : note
+        markDrafts[paneID] = marks.parts.isEmpty ? nil : marks
     }
 
-    /// `note` reached the agent: forgotten, unless it was edited since.
-    func noteSent(_ paneID: UUID, _ note: String) {
+    /// `note` and `marks` reached the agent: forgotten, unless edited since.
+    func noteSent(_ paneID: UUID, _ note: String, _ marks: ProofCard.Marks) {
+        markDrafts[paneID]?.forget(marks)
+        if markDrafts[paneID]?.parts.isEmpty == true { markDrafts[paneID] = nil }
         if drafts[paneID]?.trimmingCharacters(in: .whitespacesAndNewlines) == note { drafts[paneID] = nil }
-        cards[paneID]?.noteSent(note)
+        cards[paneID]?.noteSent(note, marks)
     }
 
     var isKept: (UUID) -> Bool { { [weak self] pane in self?.kept.contains(where: { $0.paneID == pane }) ?? false } }

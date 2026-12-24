@@ -492,6 +492,62 @@ final class ProofTests: XCTestCase {
         XCTAssertTrue(text.contains(ProofFolder.instruction))
     }
 
+    private func threeParts() throws -> Proof.Submission {
+        var p = try parse(#"{"summary": "s", "parts": [{"asked": "Fix the RSS dates", "kind": "command", "run": "npm test", "expect": {"contains": "ok"}}, {"asked": "Add a toggle", "proof": "I looked", "kind": "note"}, {"asked": "Update the docs", "proof": "", "kind": "note"}]}"#)
+        p.parts[0].ran = Proof.Ran(state: "passed", exitCode: 0, output: "ok")
+        return p
+    }
+
+    private let sendBackEnd = "Fix it, then send proof again with cortland-ctl proof: give each command an \"expect\" and each screenshot part an \"expect\" step, so Cortland can check them. " + ProofFolder.instruction
+
+    func testSendBackTextWithNoMarks() throws {
+        XCTAssertEqual(ProofCard.sendBackText(note: " Dates are wrong ", try threeParts()), """
+            Sent back from the proof card:
+            Dates are wrong
+
+            Not verified yet:
+            - Add a toggle (the agent's word)
+            - Update the docs
+
+            \(sendBackEnd)
+            """)
+        XCTAssertEqual(ProofCard.feedback(note: " Dates are wrong ", try threeParts()), "Dates are wrong")
+    }
+
+    func testSendBackTextWithOnePartNotFine() throws {
+        let marks = [0: ProofCard.PartMark(fine: false, note: " Off by\none ")]
+        XCTAssertEqual(ProofCard.sendBackText(note: "", marks: marks, try threeParts()), """
+            Sent back from the proof card:
+            Marked not fine:
+            - Part 1 (Fix the RSS dates): Off by one
+
+            Not verified yet:
+            - Add a toggle (the agent's word)
+            - Update the docs
+
+            \(sendBackEnd)
+            """)
+    }
+
+    func testSendBackTextWithAMixOfMarksAndANote() throws {
+        let marks = [0: ProofCard.PartMark(fine: false, note: "Off by one"), 1: .init(fine: true),
+                     2: .init(fine: true, note: "Reads well")]
+        let said = """
+            Nearly there
+
+            Marked not fine:
+            - Part 1 (Fix the RSS dates): Off by one
+
+            Marked fine:
+            - Part 2 (Add a toggle)
+            - Part 3 (Update the docs): Reads well
+            """
+        // Parts marked fine aren't asked for again as not verified.
+        XCTAssertEqual(ProofCard.sendBackText(note: "Nearly there", marks: marks, try threeParts()),
+                       "Sent back from the proof card:\n\(said)\n\n\(sendBackEnd)")
+        XCTAssertEqual(ProofCard.feedback(note: "Nearly there", marks: marks, try threeParts()), said, "what a task's log gets")
+    }
+
     func testBriefAndNudgeNameTheProofFolder() {
         XCTAssertTrue(ProofFolder.instruction.contains("$CORTLAND_PROOF_DIR"))
         let t = task()
