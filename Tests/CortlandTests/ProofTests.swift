@@ -437,6 +437,7 @@ final class ProofTests: XCTestCase {
         let skill = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent(".claude/skills/cortland-panes/SKILL.md")
         let text = try String(contentsOf: skill, encoding: .utf8).replacingOccurrences(of: "`", with: "")
+        XCTAssertTrue(text.contains(ProofFolder.instruction.replacingOccurrences(of: "Pipe", with: "pipe")))
         // The skill lists the same rules as bullets.
         for rule in rules { XCTAssertTrue(text.contains("- " + rule), rule) }
     }

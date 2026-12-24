@@ -662,7 +662,7 @@ struct CortlandCtl {
         }
         if isatty(STDIN_FILENO) != 0 {
             throw CLIError("proof reads its JSON on stdin, e.g. echo '{\"summary\": \"…\", \"parts\": [ … ]}' | "
-                           + "cortland-ctl proof (see cortland-ctl --help)")
+                           + "cortland-ctl proof (see cortland-ctl --help). " + ProofFolder.instruction)
         }
         let json = FileHandle.standardInput.readData(ofLength: 1024 * 1024)
         let p: Proof.Submission
