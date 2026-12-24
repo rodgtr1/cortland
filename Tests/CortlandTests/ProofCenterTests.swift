@@ -382,6 +382,161 @@ final class ProofCenterTests: XCTestCase {
         for c in [KeyboardCommand.closeTab, .pasteIntoTerminal, .closeCurrentPane] { XCTAssertFalse(c.goesToTab) }
     }
 
+    // MARK: - Kept proofs in the Agents panel
+
+    private final class PanelTabs: AgentDashboardDelegate {
+        var tabs: [TabModel]
+        init(_ tabs: [TabModel]) { self.tabs = tabs }
+        func agentDashboardTabs(_ dashboard: AgentDashboardViewController) -> [TabModel] { tabs }
+        func agentDashboard(_ dashboard: AgentDashboardViewController, didSelectPane paneID: UUID) {}
+        func agentDashboard(_ dashboard: AgentDashboardViewController, didRequestTurnChangesIn repositoryPath: String,
+                            followingPane paneID: UUID, focusedFilePath: String?) {}
+    }
+
+    /// The Agents panel, in a window never shown, over its own proof center.
+    private func panel(_ tabs: PanelTabs, _ center: ProofCenter) -> (AgentDashboardViewController, NSWindow) {
+        let vc = AgentDashboardViewController()
+        vc.proofCenter = center
+        vc.delegate = tabs
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 400), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentViewController = vc
+        window.setContentSize(NSSize(width: 420, height: 400))
+        vc.reload()
+        return (vc, window)
+    }
+
+    /// A lead and its worker "impl", which reported with proof, each in a tab.
+    private func leadAndWorker() throws -> (lead: PaneModel, worker: PaneModel, tabs: PanelTabs, task: TaskBoard.Task) {
+        let lead = PaneModel(), worker = PaneModel()
+        lead.name = "Site lead"
+        lead.agentState = .working
+        worker.agentState = .done
+        let leadTab = TabModel(createInitialPane: false), workerTab = TabModel(createInitialPane: false)
+        leadTab.addPane(lead)
+        workerTab.addPane(worker)
+        let task = TaskBoard.Task(id: "t1abc", title: "New header", request: "Restyle the header", leadPane: lead.id, file: "",
+                                  created: Date(), workers: [
+            TaskBoard.Worker(id: "t1abc.1", paneID: worker.id, role: "impl", part: "the header", doneWhen: "", command: "claude",
+                             status: "reported", proof: try proof("Restyled the header"), changed: ["src/header.css"]),
+        ])
+        leadTab.task = TabTaskSummary(id: task.id, title: task.title, leadPane: lead.id, workers: [
+            .init(id: "t1abc.1", role: "impl", status: "reported", tone: .waiting, paneID: worker.id),
+        ])
+        return (lead, worker, PanelTabs([leadTab, workerTab]), task)
+    }
+
+    func testAKeptWorkersProofShowsOnItsTasksRowUntilDismissed() throws {
+        let (lead, worker, tabs, task) = try leadAndWorker()
+        let center = ProofCenter()
+        center.environment.tasks = { [task] }
+        let (vc, window) = panel(tabs, center)
+        defer { center.closeAllCards(); window.close() }
+        XCTAssertEqual(vc.rows.map(\.paneID), [lead.id, worker.id])
+        XCTAssertEqual(vc.rows[1].proof?.title, "Proof ready", "on the row of the agent that sent it")
+        XCTAssertNil(vc.rows[0].proof)
+        XCTAssertTrue(vc.rows[0].workerProofs.isEmpty)
+
+        tabs.tabs.removeLast()
+        vc.reload()
+        XCTAssertEqual(vc.rows.map(\.paneID), [lead.id], "no row of its own")
+        XCTAssertNil(vc.rows[0].proof, "it isn't the lead's proof")
+        XCTAssertEqual(vc.rows[0].workerProofs.map(\.paneID), [worker.id])
+        let line = "Proof ready · from impl · New header · Restyled the header"
+        XCTAssertTrue(AgentDashboardViewController.workerProofText(vc.rows[0].workerProofs[0]).hasPrefix(line))
+        window.layoutIfNeeded()
+        let label = try XCTUnwrap(texts(vc.view).first { $0.stringValue.hasPrefix(line) })
+        var bare = vc.rows[0]
+        bare.workerProofs = []
+        XCTAssertGreaterThan(AgentDashboardViewController.rowHeight(vc.rows[0]), AgentDashboardViewController.rowHeight(bare))
+
+        // A click on the line opens its card; one on the title doesn't.
+        func click(_ view: NSView) { vc.clicked(row: 0, at: view.convert(NSPoint(x: 5, y: view.bounds.midY), to: nil)) }
+        click(try XCTUnwrap(texts(vc.view).first { $0.stringValue == "Site lead" }))
+        XCTAssertTrue(center.cards.isEmpty)
+        click(label)
+        let card = try XCTUnwrap(center.cards[worker.id])
+        XCTAssertTrue(card.stale)
+
+        vc.reload()
+        XCTAssertEqual(vc.rows[0].workerProofs.count, 1, "until dismissed")
+        center.dismissKept(worker.id)
+        vc.reload()
+        XCTAssertTrue(vc.rows[0].workerProofs.isEmpty)
+        XCTAssertEqual(vc.rows.count, 1)
+    }
+
+    func testAKeptWorkersProofGetsARowNamingItsTaskOnceTheTaskOrLeadIsGone() throws {
+        for taskGone in [true, false] {
+            let (lead, worker, tabs, task) = try leadAndWorker()
+            let center = ProofCenter()
+            var tasks = [task]
+            center.environment.tasks = { tasks }
+            let (vc, window) = panel(tabs, center)
+            defer { window.close() }
+            tabs.tabs.removeLast()
+            if taskGone { tasks = [] } else { tabs.tabs = [] }
+            vc.reload()
+            let row = try XCTUnwrap(vc.rows.first { $0.paneID == worker.id })
+            XCTAssertEqual(row.title, "impl · New header")
+            XCTAssertEqual(AgentDashboardViewController.statusText(row), "Pane closed")
+            XCTAssertEqual(row.proof?.title, "Proof ready")
+            XCTAssertEqual(vc.rows.first { $0.paneID == lead.id }?.workerProofs.count, taskGone ? 0 : nil)
+        }
+    }
+
+    func testAKeptPlainPanesProofSaysItsAgentAndTab() throws {
+        let pane = PaneModel()
+        pane.name = "header"
+        pane.agentState = .done
+        let tab = TabModel(createInitialPane: false)
+        tab.addPane(pane)
+        tab.title = "site work"
+        let center = ProofCenter()
+        let sent = try proof("Restyled the header", want: true)
+        center.environment.paneProofs = { [pane.id: sent] }
+        let tabs = PanelTabs([tab])
+        let (vc, window) = panel(tabs, center)
+        defer { window.close() }
+        tabs.tabs = []
+        vc.reload()
+        XCTAssertEqual(vc.rows.map(\.paneID), [pane.id])
+        XCTAssertEqual(vc.rows[0].title, "header")
+        XCTAssertEqual(AgentDashboardViewController.statusText(vc.rows[0]), "Pane closed · was in tab “site work”")
+        XCTAssertNil(vc.rows[0].lastReply)
+        XCTAssertEqual(vc.rows[0].proof?.title, "Proof ready")
+        center.dismissKept(pane.id)
+        vc.reload()
+        XCTAssertTrue(vc.rows.isEmpty)
+    }
+
+    func testAnEditApprovalForAProofFileReadsAsAnEdit() throws {
+        let pane = PaneModel()
+        pane.name = "impl"
+        pane.agentState = .working
+        let tab = TabModel(createInitialPane: false)
+        tab.addPane(pane)
+        tab.title = "site work"
+        let path = "/r/site/proof.json"
+        ApprovalQueue.shared.enqueue(paneID: pane.id, path: path, old: "", new: "{}") { _ in }
+        defer {
+            for entry in ApprovalQueue.shared.pending where entry.path == path {
+                ApprovalQueue.shared.resolve(id: entry.id, outcome: .rejected)
+            }
+        }
+        let tabs = PanelTabs([tab])
+        let (vc, window) = panel(tabs, ProofCenter())
+        defer { window.close() }
+        XCTAssertEqual(AgentDashboardViewController.statusText(vc.rows[0]), "Edit waiting for review")
+        XCTAssertNil(vc.rows[0].proof)
+        XCTAssertTrue(vc.rows[0].workerProofs.isEmpty)
+        let shown = texts(vc.view).map(\.stringValue)
+        XCTAssertTrue(shown.contains { $0.hasPrefix("Edit · site work · waiting") }, "\(shown)")
+        XCTAssertFalse(shown.contains { $0.hasPrefix("Proof ready") })
+    }
+
     func testRowTextForACardAndALine() throws {
         var row = try XCTUnwrap(ProofInbox.row(task: nil, worker: nil, paneProof: try proof("Restyled"), paneDone: true,
                                                turnFiles: ["a.css"], root: "", risky: false, checksText: "checks passed",

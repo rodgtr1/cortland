@@ -45,11 +45,29 @@ final class ProofCenter {
         let agent: String
         var row: ProofInbox.Row
         let worker: String
+        /// The task it was a worker on; nil for a plain pane.
+        var task: KeptTask? = nil
+        /// The tab the pane was in; "" for a worker with no pane.
+        var tab = ""
+        var closedAt = Date()
+    }
+
+    /// A kept card's task as it was when the pane closed: cortlandd drops a
+    /// finished task.
+    struct KeptTask: Equatable {
+        let id: String
+        let title: String
+        let leadPane: UUID
+        /// The worker's role, else its id.
+        let role: String
+
+        /// "impl · Mac agent inbox".
+        var label: String { "\(role) · \(title.isEmpty ? id : title)" }
     }
 
     private(set) var kept: [Kept] = []
     /// What each pane's row showed at the last reload.
-    private var rows: [UUID: (agent: String, row: ProofInbox.Row, worker: String)] = [:]
+    private var rows: [UUID: (agent: String, row: ProofInbox.Row, worker: String, task: KeptTask?, tab: String)] = [:]
     private(set) var cards: [UUID: ProofCardPanel] = [:]
     /// "Send it back" notes typed on a card that closed before they were
     /// sent, by pane.
@@ -98,18 +116,26 @@ final class ProofCenter {
     }
 
     /// The Agents panel reloaded: `now` is each pane's row (nil: none), and
-    /// `live` the panes still here. A card-level row whose pane went is kept;
+    /// `live` the panes still here, and `tabs` their tabs' titles. A card-level row whose pane went is kept;
     /// an open card is refreshed, or closes when its proof went (a new turn
     /// began, it was sent back).
-    func reloaded(_ now: [UUID: (agent: String, row: ProofInbox.Row?, worker: String)], live: Set<UUID>) {
+    func reloaded(_ now: [UUID: (agent: String, row: ProofInbox.Row?, worker: String)], live: Set<UUID>,
+                  tabs: [UUID: String] = [:]) {
         for (pane, was) in rows where !live.contains(pane) && was.row.level == .card {
             if !kept.contains(where: { $0.paneID == pane }) {
-                kept.append(Kept(paneID: pane, agent: was.agent, row: was.row, worker: was.worker))
+                kept.append(Kept(paneID: pane, agent: was.agent, row: was.row, worker: was.worker, task: was.task, tab: was.tab))
             }
         }
         rows = [:]
+        let tasks = environment.tasks()
         for (pane, entry) in now {
-            if let row = entry.row { rows[pane] = (entry.agent, row, entry.worker) }
+            guard let row = entry.row else { continue }
+            var task: KeptTask?
+            if let t = tasks.first(where: { $0.workerIndex(pane: pane) != nil }), let i = t.workerIndex(pane: pane) {
+                let worker = t.workers[i]
+                task = KeptTask(id: t.id, title: t.title, leadPane: t.leadPane, role: worker.role.isEmpty ? worker.id : worker.role)
+            }
+            rows[pane] = (entry.agent, row, entry.worker, task, tabs[pane] ?? "")
         }
         for (pane, card) in cards {
             if let entry = rows[pane] {
