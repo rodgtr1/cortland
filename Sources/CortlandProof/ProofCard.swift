@@ -237,6 +237,27 @@ public enum ProofCard {
         }
     }
 
+    /// A file behind the proof, for the card's list of links.
+    public struct RawFile: Equatable, Sendable {
+        public var title: String
+        public var path: String
+        public init(title: String, path: String) {
+            self.title = title
+            self.path = path
+        }
+    }
+
+    /// What the card is made from: the proof as the agent sent it, then the
+    /// whole output of each part that has any.
+    public static func rawFiles(_ p: Proof.Submission) -> [RawFile] {
+        var files: [RawFile] = []
+        if !p.sentFile.isEmpty { files.append(RawFile(title: "The proof as sent", path: p.sentFile)) }
+        for (i, part) in p.parts.enumerated() where !part.ran.outputFile.isEmpty {
+            files.append(RawFile(title: "Part \(i + 1): \(part.shoots ? "page errors" : "full output")", path: part.ran.outputFile))
+        }
+        return files
+    }
+
     /// The expected results the card lists for a part, and how many it folds
     /// into one line: with the output right below, those that held only
     /// repeat it. One that held but doesn't count is listed, with why.
@@ -294,14 +315,60 @@ public enum ProofCard {
     /// Parts that aren't verified.
     public static func unproven(_ p: Proof.Submission) -> Int { p.parts.filter { !Proof.proved($0) }.count }
 
-    /// What Send it back gives the agent: the note, then each part that isn't
-    /// verified with what it lacks, then what was asked for and left out.
-    public static func sendBackText(note: String, _ p: Proof.Submission) -> String {
-        var lines = ["Sent back from the proof card:", note.trimmedText]
+    /// What the person marked a part as, with a note, possibly empty.
+    public struct PartMark: Equatable, Sendable {
+        public var fine: Bool
+        public var note: String
+        public init(fine: Bool, note: String = "") {
+            self.fine = fine
+            self.note = note
+        }
+    }
+
+    /// The person's marks on one proof's parts.
+    public struct Marks: Equatable, Sendable {
+        /// The proof they're about (Submission.atMs): a later one's parts may differ.
+        public var atMs: Int64
+        /// By index into the proof's parts; a part with no mark isn't here.
+        public var parts: [Int: PartMark]
+        public init(atMs: Int64 = 0, parts: [Int: PartMark] = [:]) {
+            self.atMs = atMs
+            self.parts = parts
+        }
+
+        /// `sent` reached the agent: forgotten, but for any edited since.
+        public mutating func forget(_ sent: Marks) {
+            guard atMs == sent.atMs else { return }
+            parts = parts.filter { sent.parts[$0.key] != $0.value }
+        }
+    }
+
+    /// What the person said: the note, the parts marked not fine, then those
+    /// marked fine. A task's log gets this; the agent gets it in `sendBackText`.
+    public static func feedback(note: String, marks: [Int: PartMark] = [:], _ p: Proof.Submission) -> String {
+        func marked(_ fine: Bool) -> [String] {
+            p.parts.enumerated().compactMap { i, part in
+                guard let mark = marks[i], mark.fine == fine else { return nil }
+                let note = mark.note.simplifiedText
+                return "- Part \(i + 1) (\(part.asked.simplifiedText))" + (note.isEmpty ? "" : ": \(note)")
+            }
+        }
+        var sections = [note.trimmedText].filter { !$0.isEmpty }
+        let wrong = marked(false), fine = marked(true)
+        if !wrong.isEmpty { sections.append((["Marked not fine:"] + wrong).joined(separator: "\n")) }
+        if !fine.isEmpty { sections.append((["Marked fine:"] + fine).joined(separator: "\n")) }
+        return sections.joined(separator: "\n\n")
+    }
+
+    /// What Send it back gives the agent: the person's feedback, then each
+    /// part that isn't verified (nor marked fine) with what it lacks, then
+    /// what was asked for and left out.
+    public static func sendBackText(note: String, marks: [Int: PartMark] = [:], _ p: Proof.Submission) -> String {
+        var lines = ["Sent back from the proof card:", feedback(note: note, marks: marks, p)]
         var missing: [String] = []
-        for part in p.parts {
+        for (i, part) in p.parts.enumerated() {
             let e = Proof.evidence(part)
-            if e == .verified { continue }
+            if e == .verified || marks[i]?.fine == true { continue }
             let what = Proof.evidenceText(e)
             let asked = part.asked.simplifiedText
             if part.shoots { missing.append("- \(asked) (screenshots: \(Proof.ranText(part)); \(what))") }
@@ -313,7 +380,7 @@ public enum ProofCard {
         let left = Proof.coverage(p.asked, p.parts).enumerated().filter { $0.element.isEmpty }
             .map { "- " + p.asked[$0.offset].simplifiedText }
         if !left.isEmpty { lines += ["", "Asked for, and no part shows it:"] + left }
-        lines += ["", "Fix it, then send proof again with cortland-ctl proof: give each command an \"expect\" and each screenshot part an \"expect\" step, so Cortland can check them."]
+        lines += ["", "Fix it, then send proof again with cortland-ctl proof: give each command an \"expect\" and each screenshot part an \"expect\" step, so Cortland can check them. " + ProofFolder.instruction]
         return lines.joined(separator: "\n")
     }
 

@@ -1,3 +1,4 @@
+import CortlandProof
 import XCTest
 @testable import Cortland
 
@@ -131,6 +132,60 @@ final class ApprovalPolicyTests: XCTestCase {
         // A link to itself doesn't hang.
         try fm.createSymbolicLink(atPath: base + "/repo/loop", withDestinationPath: "loop")
         XCTAssertEqual(inAuto("/repo/loop/new.txt"), .allow)
+    }
+
+    // MARK: - The pane's proof folder
+
+    func testProofFolderIsAllowedInEveryModeAndDespiteAlwaysAsk() throws {
+        let pane = UUID().uuidString
+        let folder = try XCTUnwrap(ProofFolder.path(paneID: pane))
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        func decision(_ path: String, _ mode: ApprovalMode, pane: String?) -> ApprovalPolicy.Decision {
+            ApprovalPolicy.decide(path: path, mode: mode, autoAllow: [], alwaysAsk: ["*.json"],
+                                  session: SessionApprovals(), projectRoots: ["/repo"], paneID: pane)
+        }
+        for exists in [false, true] {
+            if exists { try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true) }
+            for mode in ApprovalMode.allCases {
+                XCTAssertEqual(decision(folder + "/proof.json", mode, pane: pane), .allow, "\(mode)")
+                XCTAssertEqual(decision("/private" + folder + "/a/b.json", mode, pane: pane), .allow, "\(mode)")
+                XCTAssertEqual(decision("/repo/proof.json", mode, pane: pane), .ask, "\(mode)")
+                XCTAssertEqual(decision(folder + "/../proof.json", mode, pane: pane), .ask, "\(mode)")
+                XCTAssertEqual(decision(folder + "/proof.json", mode, pane: UUID().uuidString), .ask, "another pane's")
+                XCTAssertEqual(decision(folder + "/proof.json", mode, pane: nil), .ask)
+            }
+        }
+        XCTAssertNil(ProofFolder.path(paneID: "../../elsewhere"))
+    }
+
+    func testProofFolderReplacedByALinkAllowsNothingElsewhere() throws {
+        let base = try makeFolders(["repo"])
+        let fm = FileManager.default
+        let pane = UUID().uuidString
+        let folder = try XCTUnwrap(ProofFolder.path(paneID: pane))
+        defer { try? fm.removeItem(atPath: folder) }
+        func decision(_ path: String) -> ApprovalPolicy.Decision {
+            ApprovalPolicy.decide(path: path, mode: .ask, autoAllow: [], alwaysAsk: [],
+                                  session: SessionApprovals(), paneID: pane)
+        }
+        try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: folder + "/link", withDestinationPath: base + "/repo")
+        XCTAssertEqual(decision(folder + "/link/a.swift"), .ask)
+        try fm.removeItem(atPath: folder)
+        try fm.createSymbolicLink(atPath: folder, withDestinationPath: base + "/repo")
+        XCTAssertEqual(decision(folder + "/a.swift"), .ask)
+        XCTAssertEqual(decision(base + "/repo/a.swift"), .ask)
+    }
+
+    func testPaneGetsItsProofFolder() throws {
+        let pane = UUID().uuidString
+        let folder = try XCTUnwrap(ProofFolder.path(paneID: pane))
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let plan = PaneLaunch.build(PaneLaunch.Request(
+            paneID: pane, baseEnvironment: ["CORTLAND_PROOF_DIR=/another/pane"], socketPath: "/tmp/x.sock"))
+        XCTAssertEqual(plan.environment.filter { $0.hasPrefix("CORTLAND_PROOF_DIR=") }, ["CORTLAND_PROOF_DIR=\(folder)"])
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory) && isDirectory.boolValue)
     }
 
     // MARK: - The pane's project

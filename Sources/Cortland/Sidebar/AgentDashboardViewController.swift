@@ -119,9 +119,12 @@ final class AgentDashboardViewController: NSViewController {
         var risk: RiskRowSummary? = nil
         /// What it showed of its work (`ProofInbox`): a line, or a proof card.
         var proof: ProofInbox.Row? = nil
-        /// A proof card kept after its pane closed (`ProofCenter.kept`): a
-        /// click opens the card, never a pane.
-        var keptProof = false
+        /// The row stands for a proof card kept after its pane closed
+        /// (`ProofCenter.kept`): a click opens the card, never a pane.
+        var keptProof: ProofCenter.Kept? = nil
+        /// On a lead: its task's workers' proof cards kept after their panes
+        /// closed, a line each.
+        var workerProofs: [ProofCenter.Kept] = []
     }
 
     /// A worker cortlandd runs with no pane, as the inbox lists it.
@@ -132,7 +135,9 @@ final class AgentDashboardViewController: NSViewController {
         var viewing = false
     }
 
-    private var rows: [Row] = []
+    var proofCenter = ProofCenter.shared
+
+    private(set) var rows: [Row] = []
     /// The focused agent pane the selection last followed, so a re-sort or a
     /// data change doesn't pull the selection away from a row picked with
     /// the arrow keys.
@@ -155,6 +160,7 @@ final class AgentDashboardViewController: NSViewController {
     private static let checksLineIdentifier = "headlessChecks"
     private static let riskLineIdentifier = "riskWarnings"
     private static let proofLineIdentifier = "proofLine"
+    private static func workerProofIdentifier(_ kept: ProofCenter.Kept) -> String { "workerProof-\(kept.paneID.uuidString)" }
 
     /// The risky changes of the row whose warning line was clicked.
     private var riskPanel: RiskWarningsPanel?
@@ -493,10 +499,10 @@ final class AgentDashboardViewController: NSViewController {
         apply(AgentInbox.sort(rows))
     }
 
-    /// Each row's proof (`ProofCenter`), and a row for each proof card kept
-    /// after its pane closed.
+    /// Each row's proof (`ProofCenter`), and the proof cards kept after their
+    /// pane closed.
     private func addProofs(_ rows: inout [Row], tabs: [TabModel]) {
-        let center = ProofCenter.shared
+        let center = proofCenter
         let panes = Dictionary(tabs.flatMap(\.panes).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var seen: [UUID: (agent: String, row: ProofInbox.Row?, worker: String)] = [:]
         for i in rows.indices {
@@ -511,13 +517,27 @@ final class AgentDashboardViewController: NSViewController {
             rows[i].proof = proof
             seen[id] = (rows[i].title, proof, proof == nil ? "" : (rows[i].task == nil ? "" : rows[i].title))
         }
-        center.reloaded(seen, live: Set(rows.map(\.paneID)))
-        let listed = Set(rows.map(\.paneID))
-        for k in center.kept where !listed.contains(k.paneID) {
-            var row = Row(paneID: k.paneID, bucket: .done, since: Date(), title: k.agent)
+        let tabTitles = Dictionary(tabs.flatMap { tab in tab.panes.map { ($0.id, tab.title) } }, uniquingKeysWith: { a, _ in a })
+        center.reloaded(seen, live: Set(rows.map(\.paneID)), tabs: tabTitles)
+        Self.addKeptProofs(center.kept, to: &rows, tasks: Set(center.environment.tasks().map(\.id)))
+    }
+
+    /// Puts each kept proof card on its task's row, the lead's. A plain
+    /// pane's gets a row of its own, as does a worker's whose task is gone
+    /// (`tasks` are the ones still here) or whose lead isn't listed. Internal
+    /// for unit tests.
+    static func addKeptProofs(_ kept: [ProofCenter.Kept], to rows: inout [Row], tasks: Set<String>) {
+        // Not the rows added here: a closed lead's own kept proof is one.
+        let live = rows
+        let listed = Set(live.map(\.paneID))
+        for k in kept where !listed.contains(k.paneID) {
+            if let task = k.task, tasks.contains(task.id), let lead = live.firstIndex(where: { $0.paneID == task.leadPane }) {
+                rows[lead].workerProofs.append(k)
+                continue
+            }
+            var row = Row(paneID: k.paneID, bucket: .done, since: k.closedAt, title: k.task?.label ?? k.agent)
             row.proof = k.row
-            row.keptProof = true
-            row.lastReply = "Its pane has closed"
+            row.keptProof = k
             rows.append(row)
         }
     }
@@ -830,25 +850,33 @@ final class AgentDashboardViewController: NSViewController {
     }
 
     @objc private func rowClicked() {
-        let row = tableView.clickedRow
+        clicked(row: tableView.clickedRow, at: NSApp.currentEvent?.locationInWindow)
+    }
+
+    /// A click in `row`, at `point` in the window. Internal for unit tests.
+    func clicked(row: Int, at point: NSPoint?) {
         guard row >= 0 && row < rows.count else { return }
         let files = rows[row].files
-        if clickedLine(row: row, identifier: Self.filesLineIdentifier), let paneID = files.paneID,
+        if clickedLine(row: row, identifier: Self.filesLineIdentifier, at: point), let paneID = files.paneID,
            let root = files.repositoryRoot {
             delegate?.agentDashboard(self, didRequestTurnChangesIn: root, followingPane: paneID, focusedFilePath: nil)
             return
         }
-        if rows[row].keptProof || (rows[row].proof != nil && clickedLine(row: row, identifier: Self.proofLineIdentifier)) {
-            ProofCenter.shared.showCard(paneID: rows[row].paneID, over: view.window)
+        if rows[row].keptProof != nil || (rows[row].proof != nil && clickedLine(row: row, identifier: Self.proofLineIdentifier, at: point)) {
+            proofCenter.showCard(paneID: rows[row].paneID, over: view.window)
             return
         }
-        if rows[row].risk != nil, clickedLine(row: row, identifier: Self.riskLineIdentifier) {
+        if let kept = rows[row].workerProofs.first(where: { clickedLine(row: row, identifier: Self.workerProofIdentifier($0), at: point) }) {
+            proofCenter.showCard(paneID: kept.paneID, over: view.window)
+            return
+        }
+        if rows[row].risk != nil, clickedLine(row: row, identifier: Self.riskLineIdentifier, at: point) {
             showRiskyChanges(rows[row])
             return
         }
         // Asks about the verify.toml; cortlandd runs the checks once it's allowed.
         if let checks = rows[row].headlessChecks, checks.state == "approval", !checks.root.isEmpty,
-           clickedLine(row: row, identifier: Self.checksLineIdentifier) {
+           clickedLine(row: row, identifier: Self.checksLineIdentifier, at: point) {
             VerifyModel.shared?.review(checks.root, answerOnly: true)
             return
         }
@@ -875,7 +903,7 @@ final class AgentDashboardViewController: NSViewController {
     private func openSelectedRow(keep: Bool) {
         let row = tableView.selectedRow
         guard row >= 0 && row < rows.count else { return }
-        if rows[row].keptProof { return ProofCenter.shared.showCard(paneID: rows[row].paneID, over: view.window) }
+        if rows[row].keptProof != nil { return proofCenter.showCard(paneID: rows[row].paneID, over: view.window) }
         open(rows[row], keep: keep)
     }
 
@@ -887,13 +915,13 @@ final class AgentDashboardViewController: NSViewController {
         }
     }
 
-    /// Whether the click in `row` landed on its line with `identifier` ("N
+    /// Whether the click in `row`, at `point` in the window, landed on its line with `identifier` ("N
     /// files changed", or a headless worker's checks).
-    private func clickedLine(row: Int, identifier: String) -> Bool {
-        guard let event = NSApp.currentEvent,
+    private func clickedLine(row: Int, identifier: String, at point: NSPoint?) -> Bool {
+        guard let point,
               let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false),
               let line = Self.descendant(of: cell, identifier: identifier) else { return false }
-        return line.bounds.contains(line.convert(event.locationInWindow, from: nil))
+        return line.bounds.contains(line.convert(point, from: nil))
     }
 
     private static func descendant(of view: NSView, identifier: String) -> NSView? {
@@ -914,9 +942,19 @@ final class AgentDashboardViewController: NSViewController {
         return proof.line.isEmpty ? title : "\(title) · \(proof.line)"
     }
 
+    /// A kept proof on its lead's row: "Proof ready · from impl · Mac agent
+    /// inbox · Fixed RSS dates · checks passed". Internal for unit tests.
+    static func workerProofText(_ kept: ProofCenter.Kept) -> String {
+        let title = kept.row.title.isEmpty ? Proof.cardTitle(proofSent: kept.row.proofSent) : kept.row.title
+        return [title, "from \(kept.task?.label ?? kept.agent)", kept.row.line].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     /// "Needs input · 12s", "· reported" after a worker waiting on its lead,
     /// then the task on a top row. Internal for unit tests.
     static func statusText(_ row: Row, now: Date = Date()) -> String {
+        if let kept = row.keptProof {
+            return kept.task != nil || kept.tab.isEmpty ? "Pane closed" : "Pane closed · was in tab “\(kept.tab)”"
+        }
         let clock = elapsedString(since: row.since, now: now)
         var status: String
         switch row.statusBucket ?? row.bucket {
@@ -1014,7 +1052,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
     }
 
     /// The lines a row shows below its title, in order.
-    private enum Line { case status, placeAndUsage, reply, files, headlessChecks, risk, proof, contextBar }
+    private enum Line { case status, placeAndUsage, reply, files, headlessChecks, risk, proof, workerProof(ProofCenter.Kept), contextBar }
 
     private static func lines(for row: Row) -> [Line] {
         let nested = row.depth > 0
@@ -1025,6 +1063,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         if row.headlessChecks != nil { lines.append(.headlessChecks) }
         if row.risk != nil { lines.append(.risk) }
         if row.proof != nil { lines.append(.proof) }
+        lines += row.workerProofs.map(Line.workerProof)
         if row.usage?.contextFraction() != nil { lines.append(.contextBar) }
         return lines
     }
@@ -1043,7 +1082,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
             switch line {
             case .status, .placeAndUsage: height += spacing + lineHeight(fonts.line)
             case .reply: height += spacing + lineHeight(fonts.reply)
-            case .files, .headlessChecks, .risk, .proof: height += spacing + lineHeight(SidebarText.font(11))
+            case .files, .headlessChecks, .risk, .proof, .workerProof: height += spacing + lineHeight(SidebarText.font(11))
             case .contextBar: height += contextBarGap(nested: nested) + contextBarHeight(nested: nested)
             }
         }
@@ -1207,6 +1246,12 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 line.toolTip = card ? "Open the proof card" + (proof.why.isEmpty ? "" : ": shown because \(proof.why)")
                     : "Open the proof"
                 line.identifier = NSUserInterfaceItemIdentifier(Self.proofLineIdentifier)
+                view = line
+            case .workerProof(let kept):
+                let text = Self.workerProofText(kept)
+                let line = label(text, font: SidebarText.font(11, weight: .semibold), color: AppTheme.accent)
+                line.toolTip = "\(text)\nIts pane has closed. Open the proof card"
+                line.identifier = NSUserInterfaceItemIdentifier(Self.workerProofIdentifier(kept))
                 view = line
             case .contextBar:
                 guard let usage = rowData.usage, let fraction = usage.contextFraction() else { continue }
@@ -1455,7 +1500,8 @@ private final class ApprovalCardView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    /// Updates the "pane · waiting 12s" line; driven by the dashboard's
+    /// Updates the "Edit · pane · waiting 12s" line, which says what's asked
+    /// whatever the file is called (a `proof.json` isn't proof); driven by the dashboard's
     /// per-second tick while the panel is visible.
     func refreshElapsed() {
         let seconds = max(0, Int(Date().timeIntervalSince(approval.requestedAt)))
@@ -1463,7 +1509,7 @@ private final class ApprovalCardView: NSView {
         if seconds < 60 { elapsed = "\(seconds)s" }
         else if seconds < 3600 { elapsed = "\(seconds / 60)m \(seconds % 60)s" }
         else { elapsed = "\(seconds / 3600)h \((seconds % 3600) / 60)m" }
-        metaLabel.stringValue = "\(paneLabel) · waiting \(elapsed)"
+        metaLabel.stringValue = "Edit · \(paneLabel) · waiting \(elapsed)"
     }
 
     @objc private func approveClicked() {

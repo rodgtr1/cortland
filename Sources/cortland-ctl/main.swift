@@ -651,15 +651,18 @@ struct CortlandCtl {
     /// after "Proof saved.".
     nonisolated(unsafe) static var proofHints: [String] = []
 
-    /// `proof < proof.json`: checked here, so a mistake is said before
+    /// `proof`: what to do about a file the JSON came from (ProofFolder.leftoverNote).
+    nonisolated(unsafe) static var proofLeftover: String?
+
+    /// `proof`, its JSON on stdin: checked here, so a mistake is said before
     /// anything is sent.
     private static func proofRequest(_ args: [String]) throws -> [String: Any] {
         guard args.isEmpty || args == ["-"] else {
-            throw CLIError("proof reads its JSON on stdin: cortland-ctl proof < proof.json")
+            throw CLIError("proof reads its JSON on stdin. " + ProofFolder.instruction)
         }
         if isatty(STDIN_FILENO) != 0 {
             throw CLIError("proof reads its JSON on stdin, e.g. echo '{\"summary\": \"…\", \"parts\": [ … ]}' | "
-                           + "cortland-ctl proof (see cortland-ctl --help)")
+                           + "cortland-ctl proof (see cortland-ctl --help). " + ProofFolder.instruction)
         }
         let json = FileHandle.standardInput.readData(ofLength: 1024 * 1024)
         let p: Proof.Submission
@@ -670,13 +673,15 @@ struct CortlandCtl {
         }
         // What can't be verified as sent: said once it's saved (it's still sent).
         proofHints = Proof.hints(p)
+        proofLeftover = ProofFolder.leftoverNote(input: STDIN_FILENO)
         var body = Proof.toJSON(p)
         body.removeValue(forKey: "atMs")
         guard let data = try? JSONEncoder().encode(JSONValue.object(body)),
               let object = try? JSONSerialization.jsonObject(with: data) else {
             throw CLIError("proof: couldn't encode it")
         }
-        return ["action": "task_proof", "proof": object]
+        // The JSON as it came, for the card's link to it: base64, as it may be UTF-16.
+        return ["action": "task_proof", "proof": object, "sent": json.base64EncodedString()]
     }
 
     static func proofLines(_ result: [String: Any]) -> [String] {
@@ -695,6 +700,7 @@ struct CortlandCtl {
             out.append("Not verifiable as sent (shown on the card, but not counted as verified):")
             out += proofHints.map { "  - " + $0 }
         }
+        if let proofLeftover { out.append(proofLeftover) }
         return out
     }
 
@@ -1418,7 +1424,7 @@ struct CortlandCtl {
           task status [task] | note <task> <text | -> | accept <worker> [message]
           task close <worker> [--force] | done <task> [--summary text] [--force]
           ask <text | -> | report <text | ->               from a task's worker, to its lead
-          proof < proof.json                               show the work works, as JSON on stdin:
+          … | proof                                        show the work works, as JSON on stdin:
                               {"summary": "<one sentence: what was done>",
                                "parts": [{"asked": "<a part of the request, in the person's words>",
                                           "proof": "<how it is shown to work; "" if not proved>",
@@ -1433,6 +1439,7 @@ struct CortlandCtl {
                                                     {"shot": "Settings saved"}]}],  (steps: only with kind screenshot)
                                "want": "card"}                 (want is optional: ask for a full card)
                               list every part of the request, including ones you couldn't prove.
+                              If you need a file, put it in $CORTLAND_PROOF_DIR, never in the checkout.
                               Cortland runs each "run" itself in your checkout (as the checks run),
                               puts its real output on the card and checks "expect" against it; for
                               "steps", Cortland starts the site ([proof] serve and url in

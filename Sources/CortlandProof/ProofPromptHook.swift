@@ -7,7 +7,7 @@ import Foundation
 public enum ProofPromptHook {
     public static let note =
         "The person asked for proof. Use the cortland-panes skill to send a proof card with `cortland-ctl proof` "
-        + "and \"want\": \"card\"; the skill has the format."
+        + "and \"want\": \"card\"; the skill has the format. " + ProofFolder.instruction
 
     /// The hook's stdout, or nil to print nothing. `taskStatus` asks Cortland
     /// for the calling pane's task (`task_status`), and only runs for a prompt

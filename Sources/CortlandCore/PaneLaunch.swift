@@ -1,3 +1,4 @@
+import CortlandProof
 import Darwin
 import Foundation
 
@@ -333,6 +334,7 @@ public enum PaneLaunch {
             "CORTLAND_APPROVAL_MODE",
             "CORTLAND_APPROVAL_MODE_FILE",
             "CORTLAND_SHIM_DIR",
+            ProofFolder.environmentKey,
             activeApprovalReviewerEnvVar,
         ]
 
@@ -366,6 +368,12 @@ public enum PaneLaunch {
         environment.append("CORTLAND_APPROVAL_MODE=ask")
         environment.append("CORTLAND_APPROVAL_MODE_FILE=\(request.approvalModeFilePath)")
         environment.append("CORTLAND_SHIM_DIR=\(request.shimDirectoryPath)")
+        if let folder = ProofFolder.path(paneID: request.paneID) {
+            try? FileManager.default.createDirectory(
+                atPath: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+            )
+            environment.append("\(ProofFolder.environmentKey)=\(folder)")
+        }
 
         let modeStr = request.approvalMode.rawValue
         let claudeMode = claudePermissionMode(forApprovalMode: modeStr)

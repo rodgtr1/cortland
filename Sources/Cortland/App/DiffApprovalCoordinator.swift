@@ -180,7 +180,8 @@ final class DiffApprovalCoordinator {
             session: sessionApprovals[pane] ?? SessionApprovals(),
             workingRoot: worktreeRoot(forPane: pane, config: config),
             worktreeAutoApprove: config.worktreeAutoApprove,
-            projectRoots: projectRoot(forPane: pane).map { [$0] } ?? []
+            projectRoots: projectRoot(forPane: pane).map { [$0] } ?? [],
+            paneID: pane?.uuidString
         )
     }
 

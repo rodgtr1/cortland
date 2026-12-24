@@ -437,6 +437,7 @@ final class ProofTests: XCTestCase {
         let skill = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent(".claude/skills/cortland-panes/SKILL.md")
         let text = try String(contentsOf: skill, encoding: .utf8).replacingOccurrences(of: "`", with: "")
+        XCTAssertTrue(text.contains(ProofFolder.instruction.replacingOccurrences(of: "Pipe", with: "pipe")))
         // The skill lists the same rules as bullets.
         for rule in rules { XCTAssertTrue(text.contains("- " + rule), rule) }
     }
@@ -458,6 +459,26 @@ final class ProofTests: XCTestCase {
         XCTAssertEqual(ProofCard.unproven(p), 1)
     }
 
+    func testRawFilesListTheProofAsSentThenOnlyPartsWithOutput() throws {
+        // A path from the agent is never read: Cortland sets both.
+        var p = try parse(#"""
+        {"summary": "s", "sentFile": "/etc/hosts", "parts": [
+            {"asked": "looks right", "proof": "I looked", "kind": "note"},
+            {"asked": "builds", "kind": "command", "run": "make", "result": {"outputFile": "/etc/hosts"}},
+            {"asked": "page", "kind": "screenshot", "steps": [{"open": "/"}]}]}
+        """#)
+        XCTAssertEqual(ProofCard.rawFiles(p), [])
+        p.sentFile = "/files/proof.json"
+        XCTAssertEqual(ProofCard.rawFiles(p), [.init(title: "The proof as sent", path: "/files/proof.json")])
+        p.parts[1].ran.outputFile = "/files/command-1.txt"
+        p.parts[2].ran.outputFile = "/files/page-errors-1.txt"
+        XCTAssertEqual(ProofCard.rawFiles(Proof.stored(Proof.toJSON(p))), [
+            .init(title: "The proof as sent", path: "/files/proof.json"),
+            .init(title: "Part 2: full output", path: "/files/command-1.txt"),
+            .init(title: "Part 3: page errors", path: "/files/page-errors-1.txt"),
+        ])
+    }
+
     func testSendBackTextListsWhatIsntVerifiedAndWhatWasLeftOut() throws {
         var p = try parse(#"{"summary": "s", "parts": [{"asked": "Fix the RSS dates", "proof": "", "kind": "note"}]}"#)
         p.asked = ["Fix the RSS dates", "Add a dark mode toggle"]
@@ -468,6 +489,70 @@ final class ProofTests: XCTestCase {
         XCTAssertTrue(text.contains("Asked for, and no part shows it:"))
         XCTAssertTrue(text.contains("- Add a dark mode toggle"))
         XCTAssertTrue(text.contains("cortland-ctl proof"))
+        XCTAssertTrue(text.contains(ProofFolder.instruction))
+    }
+
+    private func threeParts() throws -> Proof.Submission {
+        var p = try parse(#"{"summary": "s", "parts": [{"asked": "Fix the RSS dates", "kind": "command", "run": "npm test", "expect": {"contains": "ok"}}, {"asked": "Add a toggle", "proof": "I looked", "kind": "note"}, {"asked": "Update the docs", "proof": "", "kind": "note"}]}"#)
+        p.parts[0].ran = Proof.Ran(state: "passed", exitCode: 0, output: "ok")
+        return p
+    }
+
+    private let sendBackEnd = "Fix it, then send proof again with cortland-ctl proof: give each command an \"expect\" and each screenshot part an \"expect\" step, so Cortland can check them. " + ProofFolder.instruction
+
+    func testSendBackTextWithNoMarks() throws {
+        XCTAssertEqual(ProofCard.sendBackText(note: " Dates are wrong ", try threeParts()), """
+            Sent back from the proof card:
+            Dates are wrong
+
+            Not verified yet:
+            - Add a toggle (the agent's word)
+            - Update the docs
+
+            \(sendBackEnd)
+            """)
+        XCTAssertEqual(ProofCard.feedback(note: " Dates are wrong ", try threeParts()), "Dates are wrong")
+    }
+
+    func testSendBackTextWithOnePartNotFine() throws {
+        let marks = [0: ProofCard.PartMark(fine: false, note: " Off by\none ")]
+        XCTAssertEqual(ProofCard.sendBackText(note: "", marks: marks, try threeParts()), """
+            Sent back from the proof card:
+            Marked not fine:
+            - Part 1 (Fix the RSS dates): Off by one
+
+            Not verified yet:
+            - Add a toggle (the agent's word)
+            - Update the docs
+
+            \(sendBackEnd)
+            """)
+    }
+
+    func testSendBackTextWithAMixOfMarksAndANote() throws {
+        let marks = [0: ProofCard.PartMark(fine: false, note: "Off by one"), 1: .init(fine: true),
+                     2: .init(fine: true, note: "Reads well")]
+        let said = """
+            Nearly there
+
+            Marked not fine:
+            - Part 1 (Fix the RSS dates): Off by one
+
+            Marked fine:
+            - Part 2 (Add a toggle)
+            - Part 3 (Update the docs): Reads well
+            """
+        // Parts marked fine aren't asked for again as not verified.
+        XCTAssertEqual(ProofCard.sendBackText(note: "Nearly there", marks: marks, try threeParts()),
+                       "Sent back from the proof card:\n\(said)\n\n\(sendBackEnd)")
+        XCTAssertEqual(ProofCard.feedback(note: "Nearly there", marks: marks, try threeParts()), said, "what a task's log gets")
+    }
+
+    func testBriefAndNudgeNameTheProofFolder() {
+        XCTAssertTrue(ProofFolder.instruction.contains("$CORTLAND_PROOF_DIR"))
+        let t = task()
+        XCTAssertTrue(TaskBoard.brief(task: t, worker: t.workers[0]).contains(ProofFolder.instruction))
+        XCTAssertTrue(Proof.askText.contains(ProofFolder.instruction))
     }
 
     func testMergeWay() {

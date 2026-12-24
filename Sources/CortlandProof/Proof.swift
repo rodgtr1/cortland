@@ -110,10 +110,12 @@ public enum Proof {
         /// apart, without the "[… cut …]" mark. Expected texts are looked for
         /// in each, never across the two.
         public var kept: [String] = []
+        /// The file with all it printed (or the page's errors): "" for none.
+        public var outputFile = ""
 
         public init(state: String = "", exitCode: Int = -1, durationMs: Int = 0, timeoutSeconds: Int = 0,
                     output: String = "", note: String = "", shots: [Shot] = [], failedStep: Int = -1,
-                    cut: Bool = false, kept: [String] = []) {
+                    cut: Bool = false, kept: [String] = [], outputFile: String = "") {
             self.state = state
             self.exitCode = exitCode
             self.durationMs = durationMs
@@ -124,6 +126,7 @@ public enum Proof {
             self.failedStep = failedStep
             self.cut = cut
             self.kept = kept
+            self.outputFile = outputFile
         }
     }
 
@@ -188,6 +191,9 @@ public enum Proof {
         public var asked: [String] = []
         /// "request", "part", "both", or "" (no checklist: coverage unknown).
         public var askedFrom = ""
+        /// Cortland's copy of the JSON as the agent sent it (saveSent): a
+        /// path. Set by Cortland, never read from the agent.
+        public var sentFile = ""
 
         public init(summary: String = "", parts: [Part] = [], wantCard: Bool = false, at: Date? = nil,
                     site: String = "", asked: [String] = [], askedFrom: String = "") {
@@ -695,6 +701,7 @@ extension Proof {
         if r.failedStep >= 0 { o["failedStep"] = .number(Double(r.failedStep)) }
         if r.cut { o["cut"] = .bool(true) }
         if r.cut && !r.kept.isEmpty { o["kept"] = .array(r.kept.map { .string($0) }) }
+        if !r.outputFile.isEmpty { o["outputFile"] = .string(r.outputFile) }
         return o
     }
 
@@ -714,6 +721,7 @@ extension Proof {
         r.failedStep = o["failedStep"]?.intValue ?? -1
         r.cut = o["cut"]?.boolValue ?? false
         if r.cut { r.kept = (o["kept"]?.arrayValue ?? []).compactMap(\.stringValue) }
+        r.outputFile = o["outputFile"]?.stringValue ?? ""
         return r
     }
 
@@ -740,6 +748,7 @@ extension Proof {
         if !p.site.isEmpty { o["site"] = .string(p.site) }
         if !p.asked.isEmpty { o["asked"] = .array(p.asked.map { .string($0) }) }
         if !p.askedFrom.isEmpty { o["askedFrom"] = .string(p.askedFrom) }
+        if !p.sentFile.isEmpty { o["sentFile"] = .string(p.sentFile) }
         return o
     }
 
@@ -762,6 +771,7 @@ extension Proof {
         p.site = o["site"]?.stringValue ?? ""
         p.asked = (o["asked"]?.arrayValue ?? []).compactMap(\.stringValue)
         p.askedFrom = o["askedFrom"]?.stringValue ?? ""
+        p.sentFile = o["sentFile"]?.stringValue ?? ""
         return p
     }
 
@@ -1592,9 +1602,18 @@ extension Proof {
         return lines.isEmpty ? "" : "Took the proof's screenshots:\n" + lines.joined(separator: "\n")
     }
 
-    /// Where screenshots go: ~/Library/Caches/Cortland/proof-shots.
+    /// Where a proof's files go, a folder for each proof: its screenshots, the
+    /// JSON as sent and its commands' output. ~/Library/Caches/Cortland/proof-shots.
     public static func shotsDirectory(home: String = NSHomeDirectory()) -> String {
         (home as NSString).appendingPathComponent("Library/Caches/Cortland/proof-shots")
+    }
+
+    /// Keeps the JSON an agent sent, as it was, in the proof's `folder`: the
+    /// file's path, or "" when it couldn't be written.
+    public static func saveSent(_ json: Data, folder: String) -> String {
+        let path = (folder as NSString).appendingPathComponent("proof.json")
+        try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        return FileManager.default.createFile(atPath: path, contents: json) ? path : ""
     }
 }
 
@@ -1785,7 +1804,7 @@ extension Proof {
         + "{\"shot\": \"Saved\"}] and Cortland starts the site, runs them and checks each expect. Only a part whose "
         + "expected result Cortland checked counts as verified; a note, a command without expect or a screenshot "
         + "without expect is shown, not trusted. List every part of the request, including ones you couldn't "
-        + "prove.\n" + guidance + " This is the only time Cortland asks."
+        + "prove.\n" + ProofFolder.instruction + " " + guidance + " This is the only time Cortland asks."
 
     /// Why `cortland-ctl proof` is refused from a queue item's worker or reviewer.
     public static let queueRefusalText =
