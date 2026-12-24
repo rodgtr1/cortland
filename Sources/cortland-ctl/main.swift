@@ -680,8 +680,8 @@ struct CortlandCtl {
               let object = try? JSONSerialization.jsonObject(with: data) else {
             throw CLIError("proof: couldn't encode it")
         }
-        // The JSON as it came, for the card's link to it.
-        return ["action": "task_proof", "proof": object, "sent": String(decoding: json, as: UTF8.self)]
+        // The JSON as it came, for the card's link to it: base64, as it may be UTF-16.
+        return ["action": "task_proof", "proof": object, "sent": json.base64EncodedString()]
     }
 
     static func proofLines(_ result: [String: Any]) -> [String] {

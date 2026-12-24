@@ -75,6 +75,18 @@ final class ProofSiteTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["command-1.txt"])
     }
 
+    func testAVeryLongOutputIsSavedToItsEnd() throws {
+        let file = root.appendingPathComponent("long.txt").path
+        let ran = ProofSite.runCommand("head -c 70000000 /dev/zero | tr '\\0' x; echo; echo LAST-LINE", root: root.path,
+                                       env: env(), timeoutSeconds: 60, outputFile: file, tidy: tidy)
+        XCTAssertEqual(ran.state, "passed")
+        XCTAssertEqual(ran.outputFile, file)
+        XCTAssertLessThanOrEqual(ran.output.utf8.count, Proof.maxCommandOutput + 200, "only the card's part is cut")
+        let saved = try Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe)
+        XCTAssertEqual(saved.count, 70_000_000 + "\nLAST-LINE\n".utf8.count)
+        XCTAssertEqual(String(decoding: saved.suffix(11), as: UTF8.self), "\nLAST-LINE\n")
+    }
+
     func testCommandFailsTimesOutAndLeavesNothingRunning() throws {
         let failed = ProofSite.runCommand("echo nope; exit 3", root: root.path, env: env(), timeoutSeconds: 10, tidy: tidy)
         XCTAssertEqual(failed.state, "failed")

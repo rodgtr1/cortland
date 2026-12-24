@@ -1102,10 +1102,6 @@ extension ProofSite {
 // MARK: - Commands
 
 extension ProofSite {
-    /// The most of one command's output kept in its file: one that prints
-    /// without end mustn't fill the disk before its time is up.
-    static let maxSavedOutput = 64 * 1024 * 1024
-
     /// Runs one command for a proof: `sh -c` in `root`, with `env` (which has
     /// CORTLAND_PROOF=1), in its own process group, killed whole after
     /// `timeoutSeconds`. Its output is kept as capOutput keeps it, and all of
@@ -1163,7 +1159,7 @@ extension ProofSite {
             var head = Data(), tail = Data()
             var dropped = 0
             var file: FileHandle?
-            var saved = 0
+            var saved = false
         }
         let out = Out()
         if !outputFile.isEmpty, FileManager.default.createFile(atPath: outputFile, contents: nil) {
@@ -1179,13 +1175,14 @@ extension ProofSite {
                 if n <= 0 { break }
                 var bytes = Data(buffer[0..<n])
                 if let file = out.file {
-                    let room = maxSavedOutput - out.saved
-                    try? file.write(contentsOf: bytes.prefix(room))
-                    out.saved += min(room, n)
-                    if n > room {
-                        try? file.write(contentsOf: Data("\n[Cortland stopped saving here: \(Proof.humanBytes(maxSavedOutput))]\n".utf8))
+                    do {
+                        try file.write(contentsOf: bytes)
+                        out.saved = true
+                    } catch {
+                        // Such as a full disk: no file, rather than part of one.
                         try? file.close()
                         out.file = nil
+                        out.saved = false
                     }
                 }
                 if out.head.count < half {
@@ -1240,7 +1237,7 @@ extension ProofSite {
         if ran.cut {
             ran.kept = Proof.keptOutput(head: out.head, tail: out.tail, dropped: out.dropped).map { tidy(Data($0.utf8)) }
         }
-        if out.saved > 0 {
+        if out.saved {
             ran.outputFile = outputFile
         } else if !outputFile.isEmpty {
             try? FileManager.default.removeItem(atPath: outputFile)

@@ -485,9 +485,11 @@ while True:
             try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
         }
         let json = #"{"summary": "s", "parts": [{"asked": "a", "proof": "I looked", "kind": "note"}]}"#
-        for file in [repo + "/sub/proof.json", outside + "/proof.json"] {
-            try json.write(toFile: file, atomically: true, encoding: .utf8)
-        }
+        try json.write(toFile: repo + "/sub/proof.json", atomically: true, encoding: .utf8)
+        // JSON may be UTF-16 too, here with its byte order mark.
+        let utf16 = try XCTUnwrap(json.data(using: .utf16))
+        XCTAssertTrue([[0xFF, 0xFE], [0xFE, 0xFF]].contains(Array(utf16.prefix(2))))
+        try utf16.write(to: URL(fileURLWithPath: outside + "/proof.json"))
         let paneId = UUID().uuidString.lowercased()
         let out = root.appendingPathComponent("leftover-out").path
         let ctl = Self.binaryDirectory.appendingPathComponent("cortland-ctl").path
@@ -514,6 +516,10 @@ while True:
         let other = try String(contentsOfFile: out + ".out", encoding: .utf8)
         XCTAssertTrue(other.hasPrefix("Proof saved.\n"), other)
         XCTAssertFalse(other.contains("Delete "), other)
+
+        // The last one sent, kept byte for byte.
+        let stored = Proof.stored(try windowSnapshot()["proofs"]?.objectValue?[paneId]?.objectValue)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: stored.sentFile)), utf16)
     }
 }
 

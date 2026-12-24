@@ -150,8 +150,8 @@ extension DaemonServer {
             return
         }
         let clientFd = client.fd
-        // cortland-ctl's "sent" is what it was given, byte for byte.
-        let sent = req["sent"]?.stringValue.map { Data($0.utf8) } ?? (try? JSONEncoder().encode(req["proof"])) ?? Data()
+        // cortland-ctl's "sent" is what it was given, byte for byte, in base64.
+        let sent = req["sent"]?.stringValue.flatMap { Data(base64Encoded: $0) } ?? (try? JSONEncoder().encode(req["proof"])) ?? Data()
         takeProof(caller: caller, p, sent: sent) { [weak self] result in
             guard let self, let c = self.controlClients[clientFd], !c.closed else { return }
             self.replyControl(c, ipcOk(result))
