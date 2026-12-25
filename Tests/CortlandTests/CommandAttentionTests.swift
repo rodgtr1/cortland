@@ -4,18 +4,9 @@ import XCTest
 /// Feature C2: a command that exits non-zero in a pane the user isn't looking
 /// at joins the same passive attention surfaces (agents-panel row highlight,
 /// ⇧⌘J cycle) the agent `ready` state uses. These pin the pure decision, the
-/// tab-level aggregation, and the ⇧⌘J bucket ordering.
+/// tab-level aggregation, and the ⇧⌘J pane ordering.
 @MainActor
 final class CommandAttentionTests: XCTestCase {
-
-    /// Builds a tab with a chosen agent state and, optionally, one pane already
-    /// carrying a failed-command mark.
-    private func tab(state: AgentState, attention: Bool = false) -> TabModel {
-        let t = TabModel()
-        t.agentState = state
-        t.panes[0].failedCommandAttention = attention
-        return t
-    }
 
     // MARK: - The mark/clear decision
 
@@ -83,51 +74,70 @@ final class CommandAttentionTests: XCTestCase {
         XCTAssertEqual(t.commandAttentionSince, older)
     }
 
-    // MARK: - ⇧⌘J cycle ordering
+    // MARK: - ⇧⌘J pane ordering
+
+    /// A tab with one pane per state, the first of them its active one.
+    private func split(_ states: AgentState...) -> TabModel {
+        let t = TabModel()
+        while t.panes.count < states.count { t.addPane(PaneModel()) }
+        for (pane, state) in zip(t.panes, states) { pane.agentState = state }
+        t.activePaneIndex = 0
+        return t
+    }
+
+    /// What ⇧⌘J picks from the pane `from`.
+    private func next(_ tabs: [TabModel], from: PaneModel) -> UUID? {
+        let lists = AttentionOrder.Lists(tabs.flatMap(\.panes))
+        return AttentionOrder.next(ids: lists.ids, states: lists.states, failed: lists.failed,
+                                   from: from.id, fromBar: false)
+    }
 
     func testNilWhenNothingWantsAttention() {
-        let tabs = [tab(state: .idle), tab(state: .idle)]
-        XCTAssertNil(TabModel.nextAttentionIndex(in: tabs, activeIndex: 0))
+        let tabs = [split(.idle, .idle), split(.idle)]
+        XCTAssertNil(next(tabs, from: tabs[0].panes[0]))
     }
 
-    /// A failed command in an otherwise-idle tab is a valid cycle target.
-    func testFailedCommandJoinsTheCycle() {
-        let tabs = [tab(state: .idle), tab(state: .idle, attention: true)]
-        XCTAssertEqual(TabModel.nextAttentionIndex(in: tabs, activeIndex: 0), 1)
+    func testWaitingPaneInAnotherTabsSplitIsTheAnswer() {
+        let tabs = [split(.idle), split(.idle, .ready)]
+        XCTAssertEqual(tabs[1].activePane?.id, tabs[1].panes[0].id)
+        XCTAssertEqual(next(tabs, from: tabs[0].panes[0]), tabs[1].panes[1].id)
     }
 
-    /// Needs-input outranks a failed command, which outranks working.
+    func testWaitingPaneBesideTheCurrentOneIsTheAnswer() {
+        let tabs = [split(.idle, .ready), split(.idle)]
+        XCTAssertEqual(next(tabs, from: tabs[0].panes[0]), tabs[0].panes[1].id)
+    }
+
+    /// Waiting, then a failed command, then finished, then working.
     func testUrgencyOrdering() {
-        let tabs = [
-            tab(state: .working),
-            tab(state: .idle, attention: true),
-            tab(state: .ready)
-        ]
-        // From tab 0, the most-urgent non-empty bucket is needs-input (tab 2).
-        XCTAssertEqual(TabModel.nextAttentionIndex(in: tabs, activeIndex: 0), 2)
-        // With no needs-input tab, the failed command wins over working.
-        let tabs2 = [tab(state: .working), tab(state: .idle, attention: true)]
-        XCTAssertEqual(TabModel.nextAttentionIndex(in: tabs2, activeIndex: 0), 1)
+        let tabs = [split(.idle, .working), split(.done, .idle, .ready)]
+        let current = tabs[0].panes[0]
+        let working = tabs[0].panes[1], done = tabs[1].panes[0]
+        let failed = tabs[1].panes[1], ready = tabs[1].panes[2]
+        failed.failedCommandAttention = true
+        XCTAssertEqual(next(tabs, from: current), ready.id)
+        ready.agentState = .idle
+        XCTAssertEqual(next(tabs, from: current), failed.id)
+        failed.failedCommandAttention = false
+        XCTAssertEqual(next(tabs, from: current), done.id)
+        done.agentState = .idle
+        XCTAssertEqual(next(tabs, from: current), working.id)
     }
 
-    /// Within a bucket the search wraps around past the active tab.
-    func testWrapAroundWithinBucket() {
-        let tabs = [
-            tab(state: .idle, attention: true),
-            tab(state: .idle),                // active, nothing pending
-            tab(state: .idle, attention: true)
-        ]
-        // Command-attention bucket: candidates {0, 2}; from active 1 the next
-        // above is 2.
-        XCTAssertEqual(TabModel.nextAttentionIndex(in: tabs, activeIndex: 1), 2)
-        // From active 2 (last candidate) it wraps back to 0.
-        XCTAssertEqual(TabModel.nextAttentionIndex(in: tabs, activeIndex: 2), 0)
+    func testWrapAroundWithinOneKind() {
+        let tabs = [split(.done, .idle), split(.done, .done)]
+        let first = tabs[0].panes[0], second = tabs[1].panes[0], third = tabs[1].panes[1]
+        XCTAssertEqual(next(tabs, from: first), second.id)
+        XCTAssertEqual(next(tabs, from: second), third.id)
+        XCTAssertEqual(next(tabs, from: third), first.id)
+        XCTAssertEqual(next(tabs, from: tabs[0].panes[1]), second.id)
     }
 
-    /// The sole candidate being the active tab yields the active index, which
-    /// the caller treats as a no-op.
-    func testSoleCandidateIsActiveTab() {
-        let tabs = [tab(state: .idle), tab(state: .ready), tab(state: .idle)]
-        XCTAssertEqual(TabModel.nextAttentionIndex(in: tabs, activeIndex: 1), 1)
+    /// The current pane is never the answer, even when it's waiting.
+    func testCurrentPaneIsNeverTheAnswer() {
+        let tabs = [split(.ready, .idle), split(.idle)]
+        XCTAssertNil(next(tabs, from: tabs[0].panes[0]))
+        tabs[1].panes[0].agentState = .done
+        XCTAssertEqual(next(tabs, from: tabs[0].panes[0]), tabs[1].panes[0].id)
     }
 }

@@ -2204,13 +2204,15 @@ extension MainWindowController {
         return true
     }
 
-    /// Cmd+Shift+J: cycles through tabs wanting attention, most urgent first —
-    /// needs-input tabs, then tabs with a failed background command, then
-    /// finished ones, then working ones. Repeated presses walk all tabs in that
-    /// bucket. Ordering lives in `TabModel.nextAttentionIndex`.
-    private func jumpToNextAttentionTab() {
-        guard let next = TabModel.nextAttentionIndex(in: tabs, activeIndex: activeTabIndex) else { return }
-        switchToTab(index: next)
+    /// Cmd+Shift+J: focuses the next pane wanting attention, in this tab or
+    /// another: needs input, then a failed command, then finished, then
+    /// working, never the current pane. Ordering lives in `AttentionOrder`.
+    private func jumpToNextAttentionPane() {
+        let lists = AttentionOrder.Lists(tabs.flatMap(\.panes))
+        guard let next = AttentionOrder.next(
+            ids: lists.ids, states: lists.states, failed: lists.failed,
+            from: tabs[safe: activeTabIndex]?.activePane?.id, fromBar: false) else { return }
+        sidebarContainer(sidebarContainerView, didRequestFocusPane: next)
     }
 
     func cycleTabs(forward: Bool) {
@@ -2631,7 +2633,7 @@ extension MainWindowController: PaletteCommandHost {
     }
 
     func focusAgentAttentionTab() {
-        jumpToNextAttentionTab()
+        jumpToNextAttentionPane()
     }
 
     func focusAgentInbox() {
