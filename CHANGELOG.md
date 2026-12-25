@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 1.1.1 (2026-12-25)
+
+### New features
+
+- **Preferences > Agents has a switch for the work queue.**
+
+### Changed
+
+- **⇧⌘J goes to the pane of the agent that needs you**, not only to its tab.
+
+### Fixes
+
+- **Continue in Fresh Session now sends its prompt to Codex**, instead of leaving it in its box.
+- **Blue buttons in the queue**, such as + Add and Start runner, are the same size as the gray buttons beside them and no longer crowd the text next to them.
+
 ## 1.1.0 (2026-12-24)
 
 ### New features
