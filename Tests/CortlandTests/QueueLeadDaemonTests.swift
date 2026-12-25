@@ -69,8 +69,9 @@ final class QueueLeadDaemonTests: XCTestCase {
     }
 
     /// A queue worker stand-in: it records its argv and what is typed to it
-    /// in runs/<pane>.json and asks its lead a question. Started to draft an
-    /// answer (Ask an agent), it sends its draft instead.
+    /// in runs/<pane>.json and asks its lead a question, then each one the
+    /// test leaves in asknext. Started to draft an answer (Ask an agent), it
+    /// sends its draft instead.
     private static let workerScript = #"""
 #!/usr/bin/python3
 import json, os, re, socket, sys, threading, time
@@ -117,15 +118,21 @@ if m:
 else:
     state["reply"] = ipc({"action": "task_ask", "text": "Which colour should the button be?"})
 save()
+asknext = os.path.join(root, "asknext")
 while True:
-    time.sleep(1)
+    time.sleep(0.1)
+    if not m and os.path.exists(asknext):
+        text = open(asknext).read()
+        os.remove(asknext)
+        ipc({"action": "task_ask", "text": text})
 """#
 
     /// A planning agent's pane stand-in: at its prompt (done), it records
     /// what is typed to it in leads/<pane>.json and, on each message, starts
     /// its turn and does what leadmode says: answer, escalate, stale (answer
-    /// with a wrong --for), silent (takes it, replies nothing) or ignore
-    /// (never starts a turn on it). Asked for a draft, it drafts.
+    /// with a wrong --for), silent (takes it, replies nothing), ignore (never
+    /// starts a turn on it) or "key <key>" (nudged, it answers with that
+    /// --for). Asked for a draft, it drafts.
     private static let leadScript = #"""
 #!/usr/bin/python3
 import json, os, re, socket, sys, time
@@ -178,6 +185,9 @@ for line in sys.stdin:
         # Nudged (cortland-ctl send): it answers the question it has.
         m, key = last
         msg = 'kind="question"'
+    elif not m and mode.startswith("key ") and last is not None:
+        state["replies"].append(ipc({"action": "queue_answer", "id": last[0].group(1), "text": "Use blue.",
+                                     "for": mode[4:]}))
     if m and 'kind="question"' in msg:
         req = None
         if mode == "answer":
@@ -420,6 +430,23 @@ for line in sys.stdin:
         return try XCTUnwrap(workerPane(repo, item(repo, id)))
     }
 
+    /// The worker asks again, its last question still open.
+    private func askAgain(_ repo: URL, _ id: String, _ question: String) throws {
+        try question.write(to: root.appendingPathComponent("asknext"), atomically: true, encoding: .utf8)
+        try waitUntil("\(id) is blocked on \"\(question)\"") {
+            let it = self.item(repo, id)
+            return it.state == .blocked && it.reason == question
+        }
+    }
+
+    /// The --for keys of the questions typed to the lead, in order.
+    private func leadKeys(_ pane: String) -> [String] {
+        let typed = leadTyped(pane)
+        let regex = try? NSRegularExpression(pattern: #"queue answer q\w+ --for (\S+)"#)
+        return (regex?.matches(in: typed, range: NSRange(typed.startIndex..., in: typed)) ?? [])
+            .compactMap { Range($0.range(at: 1), in: typed).map { String(typed[$0]) } }
+    }
+
     // MARK: - The lead answers, or hands it to you
 
     func testAWorkersQuestionGoesToTheLeadAndItsAnswerUnblocksTheWorker() throws {
@@ -504,6 +531,88 @@ for line in sys.stdin:
         XCTAssertTrue(twoReplies.err.contains("queue escalate takes one --reply <text>"), twoReplies.err)
         let noPane = try ctl(["queue", "set-lead", id], in: repo)
         XCTAssertTrue(noPane.err.contains("queue set-lead takes an item or stack id and one pane (or none)"), noPane.err)
+    }
+
+    func testASecondQuestionWhileBlockedReachesTheLeadWithItsOwnKey() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("silent")
+        let id = try addLed(repo, lead: leadPane)
+        let workerPane = try startAndAsk(repo, id)
+        try waitUntil("the lead took the first question") { !self.item(repo, id).leadDelivered.isEmpty }
+        let firstAsked = try XCTUnwrap(Queue.time(item(repo, id).leadAsked))
+
+        try askAgain(repo, id, "Real question: which font?")
+        try waitUntil("the lead has the second question") { self.leadKeys(leadPane).count == 2 }
+        try waitUntil("the lead took it") { !self.item(repo, id).leadDelivered.isEmpty }
+        XCTAssertTrue(leadTyped(leadPane).contains("Real question: which font?"))
+        XCTAssertGreaterThan(try XCTUnwrap(Queue.time(item(repo, id).leadAsked)), firstAsked)
+        let keys = leadKeys(leadPane)
+        XCTAssertNotEqual(keys[0], keys[1])
+
+        // A late reply to the first question is refused.
+        setLeadMode("key \(keys[0])")
+        XCTAssertEqual(try ctl(["send", leadPane, "Please answer."], in: repo).code, 0)
+        try waitUntil("the lead replied to the first") { self.leadReplies(leadPane).count == 1 }
+        XCTAssertEqual(leadReplies(leadPane)[0]["error"] as? String,
+                       "\(id)'s worker has asked another question since: reply to that one, with the command its message gives")
+        XCTAssertEqual(item(repo, id).state, .blocked)
+        XCTAssertFalse(workerTyped(workerPane).contains("Use blue."))
+
+        // Its reply to the second goes to the worker, which runs again.
+        setLeadMode("key \(keys[1])")
+        XCTAssertEqual(try ctl(["send", leadPane, "Please answer."], in: repo).code, 0)
+        try waitUntil("the lead replied to the second") { self.leadReplies(leadPane).count == 2 }
+        XCTAssertEqual(leadReplies(leadPane)[1]["ok"] as? Bool, true, "\(leadReplies(leadPane))")
+        try waitUntil("\(id) runs again") { self.item(repo, id).state == .running }
+        try waitUntil("the worker got the answer") { self.workerTyped(workerPane).contains("Use blue.") }
+        let answer = try XCTUnwrap(answers(repo, id).first { $0["kind"] as? String == "answer" })
+        XCTAssertEqual(answer["question"] as? String, "Real question: which font?")
+    }
+
+    func testTheLeadsTimeRunsFromTheSecondQuestionAndOnceYoursTheNextIsYoursToo() throws {
+        try startDaemon(queue: "lead_timeout = \"6s\"\n")
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("silent")
+        let id = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("the lead took the first question") { !self.item(repo, id).leadDelivered.isEmpty }
+        usleep(2_000_000)
+        try askAgain(repo, id, "Real question: which font?")
+        try waitUntil("the lead has the second question") { self.leadKeys(leadPane).count == 2 }
+        let secondAsked = try XCTUnwrap(Queue.time(item(repo, id).leadAsked))
+        try waitUntil("it's yours") { self.item(repo, id).leadNote == "The lead didn't answer within 6s" }
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(secondAsked), 6)
+        XCTAssertEqual(answers(repo, id).last?["question"] as? String, "Real question: which font?")
+
+        // It went to you, so the next one does too, without the last one's note.
+        try askAgain(repo, id, "And which size?")
+        usleep(1_500_000)
+        XCTAssertEqual(item(repo, id).leadAsked, "")
+        XCTAssertEqual(item(repo, id).leadNote, "")
+        XCTAssertFalse(leadTyped(leadPane).contains("And which size?"))
+        XCTAssertEqual((try show(repo, id))["question"] as? String, "And which size?")
+    }
+
+    func testASandboxDenialAfterAQuestionIsYoursAndSoIsWhatFollowsIt() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("silent")
+        let id = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("the lead took the question") { !self.item(repo, id).leadDelivered.isEmpty }
+        try askAgain(repo, id, "sandbox denied: /etc/hosts, to read it")
+        XCTAssertEqual(Queue.blockedKind(item(repo, id)), "sandbox")
+        XCTAssertEqual(item(repo, id).leadAsked, "")
+        // The denial still waits on you, so the lead can't unblock the worker past it.
+        try askAgain(repo, id, "Which font?")
+        usleep(1_500_000)
+        XCTAssertEqual(item(repo, id).leadAsked, "")
+        XCTAssertFalse(leadTyped(leadPane).contains("sandbox denied"))
+        XCTAssertFalse(leadTyped(leadPane).contains("Which font?"))
     }
 
     func testEscalateHandsItToYouThenTheLeadDraftsAndASecondOpinionDraftsToo() throws {
