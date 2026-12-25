@@ -143,6 +143,35 @@ final class WorkerShimTests: XCTestCase {
         }
     }
 
+    /// Switching to Ask reaches sandboxed panes even when the other panes' file can't be saved.
+    func testAFailedSaveLeavesNoOldModeForSandboxedPanes() throws {
+        let fixture = try makeFixture(mode: nil)
+        let ordinary = fixture.root.appendingPathComponent("approval-mode")
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ordinary.path)
+            try? fm.removeItem(at: fixture.root)
+        }
+        try "bypass\n".write(toFile: ordinary.path + "-sandbox", atomically: true, encoding: .utf8)
+        // A folder with something in it, and read-only: saving would remove it otherwise.
+        try fm.createDirectory(at: ordinary, withIntermediateDirectories: true)
+        try "x".write(to: ordinary.appendingPathComponent("file"), atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: ordinary.path)
+
+        XCTAssertThrowsError(try PaneLaunch.persistApprovalModes(.ask, sandboxAutoApprove: false, to: ordinary))
+
+        let sandboxed = Fixture(root: fixture.root, shims: fixture.shims, bin: fixture.bin,
+                                modeFile: URL(fileURLWithPath: ordinary.path + "-sandbox"))
+        let ask = "CODEX " + (PaneLaunch.codexApprovalFlags(forApprovalMode: "ask", sandboxed: true) + ["exec"])
+            .map { "<\($0)>" }.joined(separator: " ")
+        XCTAssertEqual(try runWorker(["sh", "-c", "exec codex exec"], fixture: sandboxed, sandboxed: true), ask)
+        XCTAssertEqual(try runWorker(["sh", "-c", "exec claude"], fixture: sandboxed, sandboxed: true), "CLAUDE")
+        let wrapper = fixture.root.appendingPathComponent("zsh").path
+        try ShellIntegration.zshScript.write(toFile: wrapper, atomically: true, encoding: .utf8)
+        let typed = try runWorker(["/bin/zsh", "-c", "TERM_PROGRAM=Cortland; . '\(wrapper)'; codex exec"],
+                                  fixture: sandboxed, sandboxed: true)
+        XCTAssertTrue(typed.hasSuffix(ask), typed)
+    }
+
     func testWrappedCodexLaunchGetsLiveMode() throws {
         let fixture = try makeFixture(mode: "review")
         defer { try? fm.removeItem(at: fixture.root) }

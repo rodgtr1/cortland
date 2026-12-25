@@ -208,10 +208,12 @@ public enum PaneLaunch {
     }
 
     /// Writes the mode both files hold: sandboxed panes' is raised by `[sandbox] auto_approve`.
+    /// Each is written whether or not the other can be, so neither keeps an old, wider mode.
     public static func persistApprovalModes(_ mode: ApprovalMode, sandboxAutoApprove: Bool, to url: URL) throws {
-        try persistApprovalMode(mode, to: url)
+        let ordinary = Result { try persistApprovalMode(mode, to: url) }
         try persistApprovalMode(sandboxApprovalMode(mode, autoApprove: sandboxAutoApprove),
                                 to: URL(fileURLWithPath: sandboxApprovalModeFilePath(beside: url.path)))
+        try ordinary.get()
     }
 
     public static func defaultShimDirectoryPath(home: String = NSHomeDirectory()) -> String {
