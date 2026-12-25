@@ -460,8 +460,7 @@ enabled = true
 # allow_network: true | false. Sandboxed panes keep network access.
 # allow_network = true
 # extra_rw, extra_ro: more paths to write or read, e.g. ["~/notes"]. ~ is your
-#   home. Claude Code keeps its login in your keychain: list
-#   "~/Library/Keychains" in extra_ro to let it, and all else inside, read that.
+#   home.
 # extra_rw = []
 # extra_ro = []
 # env: environment variables passed in. Only an allowlist (PATH, HOME, LANG,
