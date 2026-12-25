@@ -236,6 +236,7 @@ extension DaemonServer {
         queueEnabled = true
         queueSettings = QueueSettings()
         verifyConfig = nil
+        sandboxConfig = SandboxConfig()
         var heavyChecks = 1
         var checkWait = "1h"
         defer {
@@ -285,6 +286,9 @@ extension DaemonServer {
         }
         if let verify = table["verify"]?.table {
             verifyConfig = try? TOMLDecoder().decode(VerifyConfig.self, from: verify)
+        }
+        if let sandbox = table["sandbox"]?.table {
+            sandboxConfig = (try? TOMLDecoder().decode(SandboxConfig.self, from: sandbox)) ?? SandboxConfig()
         }
         if let telemetryTable = table["telemetry"]?.table,
            let ratesTable = telemetryTable["rates"]?.table {

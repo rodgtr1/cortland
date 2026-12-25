@@ -1,0 +1,186 @@
+import CortlandCore
+import XCTest
+
+/// Commands run under the real profile with sandbox-exec, in a temporary home.
+/// macOS doesn't allow a sandbox in a sandbox, so these are skipped where the
+/// tests themselves run in one (.cortland/test and CI's Test step).
+final class SandboxLiveTests: XCTestCase {
+    private var fixture: SandboxFixture!
+
+    override func setUpWithError() throws {
+        fixture = try SandboxFixture()
+        let probe = try fixture.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write* (literal \"/x\"))", "/usr/bin/true"])
+        try XCTSkipIf(probe.output.contains("sandbox_apply: Operation not permitted"),
+                      "already in a sandbox: run this class outside one")
+        XCTAssertEqual(probe.status, 0, probe.output)
+    }
+
+    override func tearDownWithError() throws { fixture.remove() }
+
+    /// `script`'s status and output, run by sh in the sandbox.
+    private func sh(_ script: String, _ sandbox: Sandbox? = nil, in folder: String? = nil) throws -> (status: Int32, output: String) {
+        try fixture.run(["/usr/bin/sandbox-exec", "-p", (sandbox ?? fixture.sandbox()).profile, "/bin/sh", "-c", script], in: folder)
+    }
+
+    private func assertWorks(_ script: String, _ sandbox: Sandbox? = nil, in folder: String? = nil, line: UInt = #line) throws {
+        let result = try sh(script, sandbox, in: folder)
+        XCTAssertEqual(result.status, 0, "\(script): \(result.output)", line: line)
+    }
+
+    /// Fails because the sandbox denied it, not for some other reason.
+    private func assertDenied(_ script: String, _ sandbox: Sandbox? = nil, in folder: String? = nil, line: UInt = #line) throws {
+        let result = try sh(script, sandbox, in: folder)
+        XCTAssertNotEqual(result.status, 0, script, line: line)
+        XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)", line: line)
+    }
+
+    func testWritesOnlyWhatIsOpen() throws {
+        try fixture.makeRepository()
+        let home = fixture.home
+        try fixture.makeFolder(home + "/Library/Caches")
+        try fixture.makeFolder(home + "/notes")
+        try assertWorks("echo two > file.txt && mkdir sub && echo x > sub/new && rm -r sub")
+        XCTAssertEqual(fixture.read(fixture.workspace + "/file.txt"), "two\n")
+        try assertWorks("echo x > \"$TMPDIR/t\" && echo x > ~/Library/Caches/c && echo x > ~/.claude/history.jsonl && echo {} > ~/.claude.json")
+        try assertWorks("echo {} > \"$TMPDIR/j\" && mv \"$TMPDIR/j\" ~/.claude.json")
+        try assertWorks("mkdir ~/.cache ~/.pi && echo x > ~/.cache/c && echo x > /dev/null")
+        try assertDenied("echo x > ~/outside")
+        try assertDenied("echo x > ~/notes/n")
+        try assertDenied("echo x > ~/.zshrc")
+        XCTAssertNil(fixture.read(home + "/outside"))
+        let extra = fixture.sandbox(rw: ["~/notes"])
+        try assertWorks("echo x > ~/notes/n", extra)
+    }
+
+    func testCredentialsCannotBeRead() throws {
+        try assertDenied("cat ~/.ssh/id_test")
+        try assertDenied("ls ~/.ssh")
+        try assertDenied("ln ~/.ssh/id_test ./copy")
+        try assertDenied("echo x > ~/.netrc")
+        let extra = fixture.sandbox(ro: ["~/.ssh"])
+        try assertWorks("cat ~/.ssh/id_test", extra)
+        try assertDenied("echo x > ~/.ssh/config", extra)
+    }
+
+    func testGitConfigAndHooksCannotBeWritten() throws {
+        try fixture.makeRepository()
+        try fixture.makeRepository(fixture.workspace + "/vendor/tool")
+        let config = fixture.read(fixture.workspace + "/.git/config")
+        let hooks = fixture.workspace + "/.git/hooks"
+        try assertDenied("echo x >> .git/config")
+        try assertDenied("echo x > .git/hooks/pre-commit")
+        try assertDenied("git config core.fsmonitor ./evil")
+        try assertDenied("echo x >> vendor/tool/.git/config")
+        // Around them: under other names, or with their folder moved away.
+        try assertDenied("ln .git/config copy")
+        try assertDenied("mv .git moved")
+        try assertDenied("mv vendor moved")
+        try assertDenied("echo x > .GIT/Hooks/pre-commit")
+        // Missing, they can't be made.
+        try fixture.run(["/bin/rm", "-r", hooks])
+        try fixture.run(["/bin/rm", fixture.workspace + "/vendor/tool/.git/config"])
+        try assertDenied("mkdir .git/hooks")
+        try assertDenied("mkdir .git/HOOKS")
+        try assertDenied("ln -s ../sub .git/hooks")
+        try assertDenied("mkdir sub && mv sub .git/hooks")
+        try assertDenied("echo x > vendor/tool/.git/config")
+        try assertDenied("echo x > .git/config.worktree")
+        XCTAssertEqual(fixture.read(fixture.workspace + "/.git/config"), config)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: hooks))
+    }
+
+    func testARepositoryCannotBeMadeWhereThereIsNone() throws {
+        try assertDenied("mkdir .git")
+        try assertDenied("echo 'gitdir: evil' > .git")
+    }
+
+    func testAgentSettingsCannotBeWrittenOrMade() throws {
+        try fixture.makeRepository()
+        for path in [".mcp.json", ".envrc"] { try assertDenied("echo x > \(path)") }
+        for path in [".claude", ".codex", ".gemini", ".agents", ".pi", ".cortland"] { try assertDenied("mkdir \(path)") }
+        for path in ["settings.json", "CLAUDE.md"] { try assertDenied("echo x > ~/.claude/\(path)") }
+        for path in ["hooks", "skills", "plugins", "shell-snapshots", "session-env"] { try assertDenied("mkdir ~/.claude/\(path)") }
+        try fixture.makeFolder(fixture.home + "/.codex/shell_snapshots")
+        try fixture.makeFolder(fixture.home + "/.claude/shell-snapshots")
+        try assertDenied("echo x > ~/.codex/shell_snapshots/s.sh")
+        try assertDenied("echo x > ~/.claude/shell-snapshots/s.sh")
+        try assertDenied("mv ~/.claude ~/.cache")
+        // A link in place of a folder the next sandbox would open.
+        try assertDenied("ln -s \"$HOME\" ~/.pi")
+        try assertDenied("ln -s \"$HOME\" \"$TMPDIR/l\" && mv \"$TMPDIR/l\" ~/.pi")
+        try fixture.makeFolder(fixture.workspace + "/.cortland/handoffs")
+        try assertWorks("echo x > .cortland/handoffs/h.md")
+        try assertDenied("echo x > .cortland/task.md")
+    }
+
+    func testCommitsInAPlainRepository() throws {
+        try fixture.makeRepository()
+        try assertWorks("echo two > file.txt && git commit -qam two && git switch -qc topic && git commit -q --allow-empty -m three")
+        XCTAssertEqual(try fixture.run(["/usr/bin/git", "log", "--format=%s"]).output, "three\ntwo\none\n")
+    }
+
+    func testCommitsInALinkedWorktree() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        let sandbox = fixture.sandbox(linked)
+        try assertWorks("echo two > file.txt && git commit -qam two", sandbox, in: linked)
+        XCTAssertEqual(try fixture.run(["/usr/bin/git", "log", "--format=%s", "linked"]).output, "two\none\n")
+        let common = fixture.workspace + "/.git"
+        try assertDenied("echo x >> '\(common)/config'", sandbox, in: linked)
+        try assertDenied("echo x > '\(common)/hooks/pre-commit'", sandbox, in: linked)
+        for pointer in ["commondir", "gitdir", "config.worktree"] {
+            try assertDenied("echo x > '\(common)/worktrees/linked/\(pointer)'", sandbox, in: linked)
+        }
+        try assertDenied("rm .git", sandbox, in: linked)
+        try assertDenied("echo x > '\(fixture.workspace)/file.txt'", sandbox, in: linked)
+    }
+
+    func testTheNetwork() throws {
+        // Listening is enough: connections wait to be accepted.
+        let tcp = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(tcp) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let port: UInt16 = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                XCTAssertEqual(Darwin.bind(tcp, $0, length), 0)
+                XCTAssertEqual(listen(tcp, 8), 0)
+                XCTAssertEqual(getsockname(tcp, $0, &length), 0)
+            }
+            return UInt16(bigEndian: $0.pointee.sin_port)
+        }
+        let control = try listenUnix(fixture.controlSocket)
+        defer { close(control) }
+        let daemon = try listenUnix(fixture.daemonSocket)
+        defer { close(daemon) }
+
+        let connect = "/usr/bin/nc -v -w 2 -z 127.0.0.1 \(port)"
+        // perl, since nc waits on a Unix socket that says nothing.
+        func unix(_ path: String) -> String {
+            "/usr/bin/perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => $ARGV[0]) or die \"$!\\n\"' '\(path)'"
+        }
+        let offline = fixture.sandbox(network: false)
+        try assertWorks(connect)
+        try assertDenied(connect, offline)
+        for sandbox in [fixture.sandbox(), offline] {
+            try assertWorks(unix(fixture.controlSocket), sandbox)
+            try assertDenied(unix(fixture.daemonSocket), sandbox)
+        }
+    }
+
+    private func listenUnix(_ path: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        XCTAssertLessThan(path.utf8.count, 104)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(fd, 8), 0)
+        return fd
+    }
+}

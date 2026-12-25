@@ -1,5 +1,6 @@
 import XCTest
 import TOMLKit
+import CortlandCore
 import CortlandTelemetryCore
 @testable import Cortland
 
@@ -49,6 +50,7 @@ final class ConfigMissingKeysTests: XCTestCase {
         config.sessions = nil
         config.alarm = nil
         config.queue = nil
+        config.sandbox = nil
         return config
     }
 
@@ -261,6 +263,7 @@ final class ConfigMissingKeysTests: XCTestCase {
         full.queue?.autoResume = 1
         full.queue?.maxReviewRounds = 1
         full.queue?.followups = "ask"
+        full.sandbox?.profiles = [SandboxConfig.Profile(path: "~/Repos/site")]
         let table = try TOMLTable(string: written(full))
         for section in table.keys {
             // [font] itself is what's changed, so the kept key is elsewhere.

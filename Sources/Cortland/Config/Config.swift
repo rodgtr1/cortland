@@ -1,5 +1,6 @@
 import Foundation
 import TOMLKit
+import CortlandCore
 import CortlandTelemetryCore
 
 public struct Config: Codable {
@@ -26,6 +27,8 @@ public struct Config: Codable {
     public var alarm: AlarmConfig?
     /// `[queue]`: the work queue. Optional for backwards compatibility.
     public var queue: QueueConfig?
+    /// `[sandbox]`: sandboxed panes. Optional for backwards compatibility.
+    public var sandbox: SandboxConfig?
     /// Per-project checks after an agent turn (`Verify`). Nil when the file
     /// has no `[verify]` section.
     public var verify: VerifyConfig?
@@ -50,6 +53,7 @@ public struct Config: Codable {
         case verify
         case alarm
         case queue
+        case sandbox
         case onboarding
     }
 
@@ -74,6 +78,7 @@ public struct Config: Codable {
         self.sessions = SessionsConfig()
         self.alarm = AlarmConfig()
         self.queue = QueueConfig()
+        self.sandbox = SandboxConfig()
     }
 
     /// A section that's missing or isn't a table means its defaults. The
@@ -103,6 +108,7 @@ public struct Config: Codable {
         sessions = container.configSection(SessionsConfig.self, forKey: .sessions)
         alarm = container.configSection(AlarmConfig.self, forKey: .alarm)
         queue = container.configSection(QueueConfig.self, forKey: .queue)
+        sandbox = container.configSection(SandboxConfig.self, forKey: .sandbox)
         verify = container.configSection(VerifyConfig.self, forKey: .verify)
         onboarding = container.configSection(OnboardingConfig.self, forKey: .onboarding)
     }
@@ -439,6 +445,36 @@ enabled = true
 #   its reports and evidence (never its branches). 0 keeps runs until you
 #   remove them.
 # retain_days = 14
+
+# [sandbox]
+# Experimental, and not finished: Cortland reads these settings but nothing uses
+#   them yet, so no pane is sandboxed whatever they say. A sandboxed pane's shell
+#   and agents will write only its repository or worktree, temporary folders,
+#   caches and agent state (~/.claude, ~/.codex, ...), and never read ~/.ssh,
+#   ~/.aws, ~/.gnupg, your keychains or other credentials.
+# enabled: true | false. New panes start sandboxed.
+# enabled = false
+# auto_approve: true | false. Agent edits inside a sandboxed pane's workspace
+#   are approved without review (always_ask still asks).
+# auto_approve = true
+# allow_network: true | false. Sandboxed panes keep network access.
+# allow_network = true
+# extra_rw, extra_ro: more paths to write or read, e.g. ["~/notes"]. ~ is your
+#   home. Claude Code keeps its login in your keychain: list
+#   "~/Library/Keychains" in extra_ro to let it, and all else inside, read that.
+# extra_rw = []
+# extra_ro = []
+# env: environment variables passed in. Only an allowlist (PATH, HOME, LANG,
+#   TERM, ...) gets into a sandbox, so tokens in your environment stay out;
+#   name any an agent needs, e.g. ["ANTHROPIC_API_KEY"].
+# env = []
+# Per-repository settings, for its worktrees too:
+# [[sandbox.profile]]
+# path = "~/Repos/site"
+# extra_rw = []
+# extra_ro = ["~/Repos/shared-assets"]
+# env = ["NETLIFY_AUTH_TOKEN"]
+# allow_network = true
 
 [session_titles]
 # The Agents panel titles each agent session in a few words: the agent's own

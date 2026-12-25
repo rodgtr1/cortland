@@ -1,0 +1,373 @@
+import CortlandCore
+import TOMLKit
+import XCTest
+@testable import Cortland
+
+/// A home, a workspace and temporary folders to sandbox, all in one temporary
+/// folder. The user folder is one in it too: the real one holds them all, and
+/// would make everything here writable.
+struct SandboxFixture {
+    let root: String
+    var home: String { root + "/home" }
+    var workspace: String { home + "/work" }
+    var userFolder: String { root + "/user" }
+    var controlSocket: String { root + "/c.sock" }
+    var daemonSocket: String { root + "/d.sock" }
+
+    init() throws {
+        let folder = FileManager.default.temporaryDirectory.path + "/cortland-sb-" + UUID().uuidString.prefix(8)
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        // As Seatbelt sees it: /private/var, not /var.
+        let real = try XCTUnwrap(realpath(folder, nil))
+        defer { free(real) }
+        root = String(cString: real)
+        for path in [workspace, userFolder + "/T", home + "/.claude", home + "/.ssh"] { try makeFolder(path) }
+        try write("secret\n", to: home + "/.ssh/id_test")
+    }
+
+    func remove() { try? FileManager.default.removeItem(atPath: root) }
+
+    func makeFolder(_ path: String) throws {
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    }
+
+    func write(_ text: String, to path: String) throws {
+        try makeFolder((path as NSString).deletingLastPathComponent)
+        try text.write(toFile: path, atomically: true, encoding: .utf8)
+    }
+
+    func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
+
+    func sandbox(_ workspace: String? = nil, network: Bool = true, rw: [String] = [], ro: [String] = []) -> Sandbox {
+        Sandbox(.init(workspaceRoot: workspace ?? self.workspace, allowNetwork: network, extraReadWrite: rw,
+                      extraReadOnly: ro, home: home, temporaryDirectory: userFolder + "/T", userFolder: userFolder,
+                      controlSocketPath: controlSocket, daemonSocketPath: daemonSocket))
+    }
+
+    @discardableResult
+    func run(_ command: [String], in folder: String? = nil) throws -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: command[0])
+        process.arguments = Array(command.dropFirst())
+        process.currentDirectoryURL = URL(fileURLWithPath: folder ?? workspace)
+        process.environment = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home, "TMPDIR": userFolder + "/T",
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        ]
+        let pipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    func git(_ arguments: String..., in folder: String? = nil) throws {
+        let result = try run(["/usr/bin/git"] + arguments, in: folder)
+        XCTAssertEqual(result.status, 0, "git \(arguments): \(result.output)")
+    }
+
+    /// A repository with one commit.
+    func makeRepository(_ path: String? = nil) throws {
+        let path = path ?? workspace
+        try makeFolder(path)
+        try git("init", "-q", in: path)
+        try write("one\n", to: path + "/file.txt")
+        try git("add", ".", in: path)
+        try git("commit", "-qm", "one", in: path)
+    }
+
+    /// A linked worktree of the workspace, beside it.
+    func makeWorktree() throws -> String {
+        try git("worktree", "add", "-q", home + "/linked", "-b", "linked")
+        return home + "/linked"
+    }
+}
+
+/// The sandbox's policy, its text and `[sandbox]` in config.toml. What the
+/// policy does when it's applied is in SandboxLiveTests.
+@MainActor
+final class SandboxTests: XCTestCase {
+    private var fixture: SandboxFixture!
+
+    override func setUp() async throws { fixture = try SandboxFixture() }
+    override func tearDown() async throws { fixture.remove() }
+
+    /// The profile's text, once sandbox-exec has compiled it. In a sandbox
+    /// already, as in .cortland/test, it can't go on to apply it.
+    private func compiled(_ sandbox: Sandbox, line: UInt = #line) throws -> String {
+        let result = try fixture.run(["/usr/bin/sandbox-exec", "-p", sandbox.profile, "/usr/bin/true"])
+        XCTAssertTrue(result.status == 0 || result.output == "sandbox-exec: sandbox_apply: Operation not permitted\n",
+                      result.output + sandbox.profile, line: line)
+        return sandbox.profile
+    }
+
+    private func mode(_ path: String, _ sandbox: Sandbox) -> Sandbox.Mode? {
+        sandbox.describe().first { $0.path == path }?.mode
+    }
+
+    func testABrokenProfileIsSeenEvenInASandbox() throws {
+        let result = try fixture.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny nonsense*)", "/usr/bin/true"])
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertFalse(result.output.contains("sandbox_apply"), result.output)
+    }
+
+    func testAPlainRepository() throws {
+        try fixture.makeRepository()
+        let (home, work) = (fixture.home, fixture.workspace)
+        let text = try compiled(fixture.sandbox())
+        XCTAssertTrue(text.hasPrefix("""
+        (version 1)
+        (allow default)
+        (allow file-read* (subpath "/"))
+        (deny file-write* (subpath "/"))
+        (allow file-read* file-write* (subpath "/dev"))
+        (allow file-read* file-write* (subpath "/private/tmp"))
+        """), text)
+        for path in [work, fixture.userFolder, fixture.userFolder + "/T", home + "/.claude", home + "/.claude.json",
+                     home + "/.codex", home + "/.gemini", home + "/.pi", home + "/.antigravity", home + "/.cache",
+                     home + "/Library/Caches", work + "/.cortland/handoffs"] {
+            XCTAssertTrue(text.contains("(allow file-read* file-write* (subpath \"\(path)\"))\n"), path)
+        }
+        for item in [".git/config", ".git/config.worktree", ".git/hooks", ".git/worktrees", ".mcp.json", ".envrc", ".claude",
+                     ".codex", ".gemini", ".agents", ".pi", ".cortland"] {
+            XCTAssertTrue(text.contains("(deny file-write* (subpath \"\(work)/\(item)\"))\n"), item)
+        }
+        for item in [".claude/settings.json", ".claude/hooks", ".claude/shell-snapshots", ".claude/session-env",
+                     ".codex/config.toml", ".codex/shell_snapshots", ".pi/agent/SYSTEM.md"] {
+            XCTAssertTrue(text.contains("(deny file-write* (subpath \"\(home)/\(item)\"))\n"), item)
+        }
+        for item in [".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".config/gh", ".docker", ".password-store",
+                     ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains"] {
+            XCTAssertTrue(text.contains("(deny file-read* file-write* (subpath \"\(home)/\(item)\"))\n"), item)
+        }
+        for path in [work, work + "/.git", home + "/.claude", home + "/.cache"] {
+            XCTAssertTrue(text.contains("(deny file-write-unlink (literal \"\(path)\"))\n"), path)
+        }
+        XCTAssertFalse(text.contains("(deny network*)"))
+        XCTAssertTrue(text.hasSuffix("(deny network-outbound (literal \"\(fixture.daemonSocket)\"))\n"), text)
+    }
+
+    func testALinkedWorktree() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        let common = fixture.workspace + "/.git"
+        let sandbox = fixture.sandbox(linked)
+        _ = try compiled(sandbox)
+        XCTAssertEqual(mode(linked, sandbox), .readWrite)
+        XCTAssertEqual(mode(linked + "/.git", sandbox), .readOnly)
+        XCTAssertEqual(mode(common, sandbox), .readWrite)
+        XCTAssertNil(mode(fixture.workspace, sandbox), "only the main checkout's .git")
+        for item in ["config", "config.worktree", "hooks", "worktrees"] {
+            XCTAssertEqual(mode(common + "/" + item, sandbox), .readOnly, item)
+        }
+        XCTAssertEqual(mode(common + "/worktrees/linked", sandbox), .readWrite)
+        for item in ["commondir", "gitdir", "config.worktree"] {
+            XCTAssertEqual(mode(common + "/worktrees/linked/" + item, sandbox), .readOnly, item)
+        }
+    }
+
+    /// The .git file is in the workspace, so it may name anything.
+    func testAGitFileOpensOnlyAGitDirectory() throws {
+        try fixture.write("gitdir: \(fixture.home)/notes\n", to: fixture.workspace + "/.git")
+        try fixture.makeFolder(fixture.home + "/notes")
+        let sandbox = fixture.sandbox()
+        XCTAssertNil(mode(fixture.home + "/notes", sandbox))
+        XCTAssertEqual(mode(fixture.workspace + "/.git", sandbox), .readOnly)
+    }
+
+    func testOffline() throws {
+        let text = try compiled(fixture.sandbox(network: false))
+        XCTAssertTrue(text.hasSuffix("""
+        (deny network*)
+        (allow network-outbound (literal "\(fixture.controlSocket)"))
+        (deny network-outbound (literal "\(fixture.daemonSocket)"))
+
+        """), text)
+    }
+
+    func testSubmodulesAndNestedRepositories() throws {
+        try fixture.makeRepository()
+        let work = fixture.workspace
+        try fixture.write("ref: refs/heads/main\n", to: work + "/.git/modules/libs/one/HEAD")
+        try fixture.write("ref: refs/heads/main\n", to: work + "/.git/modules/libs/one/modules/two/HEAD")
+        try fixture.write("gitdir: ../../.git/modules/libs/one\n", to: work + "/libs/one/.git")
+        try fixture.makeRepository(work + "/vendor/tool")
+        let sandbox = fixture.sandbox()
+        let text = try compiled(sandbox)
+        for item in [".git/modules/libs/one/config", ".git/modules/libs/one/hooks", ".git/modules/libs/one/modules/two/config",
+                     "libs/one/.git", "vendor/tool/.git/config", "vendor/tool/.git/hooks"] {
+            XCTAssertEqual(mode(work + "/" + item, sandbox), .readOnly, item)
+        }
+        XCTAssertTrue(text.contains("(deny file-write-unlink (literal \"\(work)/vendor\"))\n"), "moving it would free what's in it")
+    }
+
+    func testExtras() throws {
+        let home = fixture.home
+        try fixture.makeFolder(home + "/notes")
+        let sandbox = fixture.sandbox(rw: ["~/notes", " ~/.docker ", "relative"], ro: ["~/.ssh", "~/.config", home + "/.aws/config"])
+        _ = try compiled(sandbox)
+        XCTAssertEqual(mode(home + "/notes", sandbox), .readWrite)
+        XCTAssertEqual(mode(home + "/.docker", sandbox), .readWrite)
+        XCTAssertEqual(mode(home + "/.ssh", sandbox), .readOnly)
+        XCTAssertEqual(mode(home + "/.aws", sandbox), .deny)
+        XCTAssertEqual(mode(home + "/.aws/config", sandbox), .readOnly)
+        XCTAssertEqual(mode(home + "/.config/gh", sandbox), .deny, "the folder around it isn't it")
+        XCTAssertFalse(sandbox.describe().contains { $0.path.contains("relative") })
+    }
+
+    /// Home itself as the workspace would open up all of it.
+    func testHomeIsNeverTheWorkspace() throws {
+        for path in [fixture.home, fixture.root, "/"] {
+            let sandbox = fixture.sandbox(path)
+            _ = try compiled(sandbox)
+            XCTAssertNotEqual(mode(path, sandbox), .readWrite, path)
+        }
+    }
+
+    func testPathsAreEscapedAndLinksFollowed() throws {
+        let odd = fixture.home + "/a \"b\" \\c (d)"
+        try fixture.makeFolder(odd)
+        XCTAssertTrue(try compiled(fixture.sandbox(odd)).contains(
+            "(allow file-read* file-write* (subpath \"\(fixture.home)/a \\\"b\\\" \\\\c (d)\"))\n"))
+
+        // /var and /tmp are links into /private; so may be a protected file.
+        try fixture.write("", to: fixture.home + "/dotfiles/settings.json")
+        try FileManager.default.createSymbolicLink(atPath: fixture.home + "/.claude/settings.json",
+                                                   withDestinationPath: "../dotfiles/settings.json")
+        try FileManager.default.createSymbolicLink(atPath: fixture.home + "/.claude/CLAUDE.md",
+                                                   withDestinationPath: "../dotfiles/missing.md")
+        XCTAssertTrue(fixture.workspace.hasPrefix("/private/var/"))
+        let sandbox = fixture.sandbox(String(fixture.home.dropFirst("/private".count)) + "/dotfiles", rw: ["/tmp/cortland-x"])
+        _ = try compiled(sandbox)
+        XCTAssertEqual(mode(fixture.home + "/dotfiles", sandbox), .readWrite)
+        XCTAssertEqual(mode("/private/tmp/cortland-x", sandbox), .readWrite)
+        for item in [".claude/settings.json", ".claude/CLAUDE.md", "dotfiles/settings.json", "dotfiles/missing.md"] {
+            XCTAssertEqual(mode(fixture.home + "/" + item, sandbox), .readOnly, item)
+        }
+    }
+
+    func testALinkedHandoffsFolderIsNotOpened() throws {
+        try fixture.makeFolder(fixture.workspace + "/.cortland")
+        try FileManager.default.createSymbolicLink(atPath: fixture.workspace + "/.cortland/handoffs",
+                                                   withDestinationPath: fixture.home + "/Library/LaunchAgents")
+        XCTAssertNil(mode(fixture.home + "/Library/LaunchAgents", fixture.sandbox()))
+    }
+
+    func testAgentScriptsAreReadOnly() throws {
+        try fixture.write("#!/bin/sh\n", to: fixture.home + "/.claude/statusline.sh")
+        try fixture.write("{}\n", to: fixture.home + "/.claude/history.jsonl")
+        let sandbox = fixture.sandbox()
+        XCTAssertEqual(mode(fixture.home + "/.claude/statusline.sh", sandbox), .readOnly)
+        XCTAssertNil(mode(fixture.home + "/.claude/history.jsonl", sandbox))
+    }
+
+    func testDescribeIsPathsAndModes() throws {
+        let json = String(decoding: try JSONEncoder().encode(Sandbox.Rule(path: "/x", mode: .deny)), as: UTF8.self)
+        XCTAssertTrue(["{\"path\":\"\\/x\",\"mode\":\"deny\"}", "{\"mode\":\"deny\",\"path\":\"\\/x\"}"].contains(json), json)
+        let rules = fixture.sandbox().describe()
+        XCTAssertEqual(rules.first, .init(path: "/", mode: .readOnly))
+        XCTAssertEqual(Set(rules.map(\.path)).count, rules.count, "each path once")
+    }
+
+    func testTheEnvironmentKeptInside() {
+        let names = ["PATH", "HOME", "TMPDIR", "LC_ALL", "TERM_PROGRAM_VERSION", "CORTLAND_PANE_ID", "CORTLAND_DAEMON_SOCKET",
+                     "CORTLAND_DAEMON_BIN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "SSH_AUTH_SOCK", "GITHUB_TOKEN", ""]
+        XCTAssertEqual(Sandbox.environmentToUnset(names),
+                       ["ANTHROPIC_API_KEY", "CORTLAND_DAEMON_BIN", "CORTLAND_DAEMON_SOCKET", "GITHUB_TOKEN", "SSH_AUTH_SOCK"])
+        XCTAssertEqual(Sandbox.environmentToUnset(names, keep: ["ANTHROPIC_API_KEY", "CORTLAND_DAEMON_SOCKET"]),
+                       ["CORTLAND_DAEMON_BIN", "CORTLAND_DAEMON_SOCKET", "GITHUB_TOKEN", "SSH_AUTH_SOCK"])
+    }
+
+    // MARK: - config.toml
+
+    /// As cortlandd reads the table, and as the app reads the file.
+    private func decode(_ text: String, line: UInt = #line) throws -> SandboxConfig {
+        let table = try TOMLTable(string: text)
+        let app = try XCTUnwrap(TOMLDecoder().decode(Config.self, from: table).sandbox, line: line)
+        let daemon = try TOMLDecoder().decode(SandboxConfig.self, from: XCTUnwrap(table["sandbox"]?.table))
+        XCTAssertEqual(app, daemon, line: line)
+        return app
+    }
+
+    func testConfigDefaults() throws {
+        let config = try decode("[sandbox]\n")
+        XCTAssertEqual(config, SandboxConfig())
+        XCTAssertFalse(config.enabled)
+        XCTAssertTrue(config.autoApprove)
+        XCTAssertTrue(config.allowNetwork)
+        XCTAssertNil(config.profiles)
+    }
+
+    private let everyKey = """
+    [sandbox]
+    enabled = true
+    auto_approve = false
+    allow_network = false
+    extra_rw = ["~/notes"]
+    extra_ro = ["~/.ssh"]
+    env = ["ANTHROPIC_API_KEY"]
+
+    [[sandbox.profile]]
+    path = "~/Repos/site"
+    extra_rw = ["~/a"]
+    extra_ro = ["~/b"]
+    env = ["NETLIFY_AUTH_TOKEN"]
+    allow_network = false
+
+    [[sandbox.profile]]
+    path = "~/Repos/other"
+
+    """
+
+    func testConfigKeys() throws {
+        let config = try decode(everyKey)
+        XCTAssertTrue(config.enabled)
+        XCTAssertFalse(config.autoApprove)
+        XCTAssertFalse(config.allowNetwork)
+        XCTAssertEqual(config.extraReadWrite, ["~/notes"])
+        XCTAssertEqual(config.extraReadOnly, ["~/.ssh"])
+        XCTAssertEqual(config.env, ["ANTHROPIC_API_KEY"])
+        XCTAssertEqual(config.profiles, [
+            .init(path: "~/Repos/site", extraReadWrite: ["~/a"], extraReadOnly: ["~/b"], env: ["NETLIFY_AUTH_TOKEN"], allowNetwork: false),
+            .init(path: "~/Repos/other"),
+        ])
+    }
+
+    func testAWrongTypeLeavesOnlyThatKeyOut() throws {
+        let config = try decode("[sandbox]\nenabled = \"yes\"\nallow_network = false\nextra_rw = [\"~/a\", 3]\nprofile = 4\n")
+        XCTAssertFalse(config.enabled)
+        XCTAssertFalse(config.allowNetwork)
+        XCTAssertEqual(config.extraReadWrite, ["~/a"])
+        XCTAssertNil(config.profiles)
+    }
+
+    /// Saving another setting leaves the table as it was written.
+    func testSavingKeepsTheTable() throws {
+        let path = fixture.root + "/config.toml"
+        try fixture.write("[cursor]\nblink = true\n\n" + everyKey, to: path)
+        var config = Config.load(from: path)
+        config.cursor.blink = false
+        config.save(to: path)
+        XCTAssertEqual(fixture.read(path), "[cursor]\nblink = false\n\n" + everyKey)
+    }
+
+    func testTheDefaultConfigHasTheTableCommentedOut() throws {
+        let path = fixture.root + "/new.toml"
+        _ = Config.load(from: path)
+        let text = try XCTUnwrap(fixture.read(path))
+        XCTAssertNil(try TOMLTable(string: text)["sandbox"])
+        let start = try XCTUnwrap(text.range(of: "# [sandbox]\n# Experimental"))
+        let end = try XCTUnwrap(text.range(of: "\n\n", range: start.upperBound..<text.endIndex))
+        // Uncommented, its settings are the defaults and one example profile.
+        let settings = text[start.lowerBound..<end.lowerBound].split(separator: "\n").map { $0.dropFirst(2) }
+            .filter { $0.hasPrefix("[") || $0.contains(" = ") }.joined(separator: "\n")
+        var expected = SandboxConfig()
+        expected.profiles = [.init(path: "~/Repos/site", extraReadOnly: ["~/Repos/shared-assets"], env: ["NETLIFY_AUTH_TOKEN"])]
+        XCTAssertEqual(try decode(settings), expected)
+    }
+}

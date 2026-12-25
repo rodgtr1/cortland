@@ -1,0 +1,513 @@
+import Darwin
+import Foundation
+
+/// The policy for sandboxed panes: a Seatbelt profile (`sandbox-exec -p`) for a
+/// pane's program. It can write the pane's workspace, temporary folders, caches
+/// and agents' state, and nothing else, and can't read credentials.
+///
+/// What it can write is kept from becoming a way to run something later outside
+/// the sandbox: git's config and hooks, agents' settings, hooks, skills and
+/// plugins, and a project's agent settings are read-only. The rules are those of
+/// the Linux app's sandbox.cpp, which builds a new home out of mounts instead.
+///
+/// It depends only on its options and on which paths exist. Repositories and
+/// submodules made inside the workspace later aren't covered, as on Linux.
+public struct Sandbox: Sendable {
+    public struct Options: Sendable {
+        /// The repository or worktree root (the pane's directory outside a repository).
+        public var workspaceRoot: String
+        public var allowNetwork: Bool
+        /// `[sandbox]` extra_rw and extra_ro, and a matching profile's; `~` is `home`.
+        public var extraReadWrite: [String]
+        public var extraReadOnly: [String]
+        public var home: String
+        /// `$TMPDIR`.
+        public var temporaryDirectory: String
+        /// This user's folder in /private/var/folders, which holds `$TMPDIR` and
+        /// the system's per-user caches.
+        public var userFolder: String
+        /// Cortland's control socket: reachable, even offline.
+        public var controlSocketPath: String
+        /// cortlandd's PTY socket: never reachable, since it controls every session.
+        public var daemonSocketPath: String
+
+        public init(workspaceRoot: String, allowNetwork: Bool = true, extraReadWrite: [String] = [],
+                    extraReadOnly: [String] = [], home: String = NSHomeDirectory(),
+                    temporaryDirectory: String = NSTemporaryDirectory(), userFolder: String = Sandbox.userFolder,
+                    controlSocketPath: String, daemonSocketPath: String) {
+            self.workspaceRoot = workspaceRoot
+            self.allowNetwork = allowNetwork
+            self.extraReadWrite = extraReadWrite
+            self.extraReadOnly = extraReadOnly
+            self.home = home
+            self.temporaryDirectory = temporaryDirectory
+            self.userFolder = userFolder
+            self.controlSocketPath = controlSocketPath
+            self.daemonSocketPath = daemonSocketPath
+        }
+    }
+
+    public enum Mode: String, Codable, Sendable {
+        case readWrite = "rw"
+        case readOnly = "ro"
+        case deny
+    }
+
+    /// What a path and everything in it allows, unless a rule for a path inside it says otherwise.
+    public struct Rule: Codable, Equatable, Sendable {
+        public var path: String
+        public var mode: Mode
+
+        public init(path: String, mode: Mode) {
+            self.path = path
+            self.mode = mode
+        }
+    }
+
+    /// By path, so a folder always comes before what's inside it.
+    private let rules: [Rule]
+    private let options: Options
+
+    public init(_ options: Options) {
+        self.options = options
+        self.rules = Self.rules(for: options)
+    }
+
+    /// The rules, for `pane sandbox-info`: `[{path, mode}]`.
+    public func describe() -> [Rule] { rules }
+
+    // MARK: - Profile
+
+    /// The Seatbelt profile. In one, the last rule that matches wins.
+    public var profile: String {
+        var lines = ["(version 1)", "(allow default)"]
+        for rule in rules {
+            let path = "(subpath \(Self.quoted(rule.path)))"
+            switch rule.mode {
+            case .readWrite: lines.append("(allow file-read* file-write* \(path))")
+            case .readOnly:
+                lines.append("(allow file-read* \(path))")
+                lines.append("(deny file-write* \(path))")
+            case .deny: lines.append("(deny file-read* file-write* \(path))")
+            }
+        }
+        // Seatbelt checks a rename against the folder's own path, not what's in
+        // it: moving .git away would leave its config writable under a new name.
+        for path in pinnedFolders { lines.append("(deny file-write-unlink (literal \(Self.quoted(path))))") }
+        // Nor may a link take the place of a folder that's writable here: the
+        // next sandbox would follow it, and open up what it leads to.
+        for rule in rules where rule.mode == .readWrite {
+            lines.append("(deny file-write-create (require-all (literal \(Self.quoted(rule.path))) (vnode-type SYMLINK)))")
+        }
+        if !options.allowNetwork {
+            lines.append("(deny network*)")
+            if !options.controlSocketPath.isEmpty {
+                lines.append("(allow network-outbound (literal \(Self.quoted(Self.realPath(options.controlSocketPath)))))")
+            }
+        }
+        if !options.daemonSocketPath.isEmpty {
+            lines.append("(deny network-outbound (literal \(Self.quoted(Self.realPath(options.daemonSocketPath)))))")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Folders that can't be moved or removed: the writable ones, and those in
+    /// them that lead to something protected.
+    private var pinnedFolders: [String] {
+        var out: Set<String> = []
+        for rule in rules {
+            // Claude Code replaces this file whenever it saves it.
+            if rule.mode == .readWrite, !rule.path.hasSuffix("/.claude.json") { out.insert(rule.path) }
+            var folder = Self.parent(rule.path)
+            while folder != "/" {
+                if mode(of: folder) == .readWrite { out.insert(folder) }
+                folder = Self.parent(folder)
+            }
+        }
+        return out.sorted()
+    }
+
+    private func mode(of path: String) -> Mode? {
+        rules.last { Self.isWithin(path, $0.path) }?.mode
+    }
+
+    /// A string in a profile.
+    private static func quoted(_ text: String) -> String {
+        "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    // MARK: - Rules
+
+    /// Credentials, never readable unless listed in extra_ro or extra_rw.
+    public static let sensitiveHomePaths = [
+        ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".config/gh", ".docker", ".password-store",
+        ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains",
+    ]
+
+    /// Agent state and login, and the caches agents and build tools need.
+    private static let homeReadWrite = [
+        ".claude", ".claude.json", ".codex", ".gemini", ".pi", ".antigravity", ".cache", "Library/Caches",
+    ]
+
+    /// Inside the agent folders: settings, hooks, instructions, skills, plugins
+    /// and installs, which an agent outside the sandbox would load or run.
+    private static let agentConfig = [
+        // Claude Code.
+        ".claude/settings.json", ".claude/settings.local.json", ".claude/CLAUDE.md", ".claude/hooks",
+        ".claude/commands", ".claude/agents", ".claude/skills", ".claude/plugins", ".claude/output-styles",
+        ".claude/themes", ".claude/keybindings.json", ".claude/local", ".claude/bin",
+        // Codex.
+        ".codex/config.toml", ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/prompts", ".codex/rules",
+        ".codex/skills", ".codex/hooks.json", ".codex/packages",
+        // Gemini and Antigravity's CLI.
+        ".gemini/settings.json", ".gemini/GEMINI.md", ".gemini/commands", ".gemini/extensions", ".gemini/skills",
+        ".gemini/config/config.json", ".gemini/config/hooks.json", ".gemini/config/mcp_config.json",
+        ".gemini/config/skills", ".gemini/antigravity-cli/settings.json", ".gemini/antigravity-cli/bin",
+        ".gemini/antigravity-cli/builtin", ".gemini/antigravity-cli/updater",
+        // Antigravity.
+        ".antigravity/settings.json", ".antigravity/hooks.json", ".antigravity/mcp_config.json",
+        ".antigravity/argv.json", ".antigravity/extensions", ".antigravity/skills",
+        // Pi.
+        ".pi/agent/settings.json", ".pi/agent/extensions", ".pi/agent/skills", ".pi/agent/prompts",
+        ".pi/agent/themes", ".pi/agent/AGENTS.md", ".pi/agent/SYSTEM.md",
+    ]
+
+    /// What agents run later without asking: Claude Code sources its
+    /// shell-snapshots and session-env before a command and starts what jobs and
+    /// daemon describe, and Codex sources its shell_snapshots. Linux gives each
+    /// sandbox private copies. Seatbelt can't, but both CLIs work without them
+    /// (Claude Code 2.1.358, Codex 0.180.0): commands only lose the shell's
+    /// functions and aliases.
+    private static let agentRunState = [
+        ".claude/shell-snapshots", ".claude/session-env", ".claude/jobs", ".claude/daemon", ".codex/shell_snapshots",
+    ]
+
+    /// Agent folders whose own scripts (a status line command, say) are read-only too.
+    private static let agentFolders = [
+        ".claude", ".codex", ".gemini", ".gemini/antigravity-cli", ".pi/agent", ".antigravity",
+    ]
+
+    /// A project's agent settings and hooks, which an agent started there
+    /// outside the sandbox would load, and the tasks Cortland writes.
+    private static let workspaceConfig = [
+        ".mcp.json", ".envrc", ".claude", ".codex", ".gemini", ".agents", ".pi", ".cortland",
+    ]
+
+    /// In a git directory, what git reads as configuration or runs, and its list of linked worktrees.
+    private static let gitConfig = ["config", "config.worktree", "hooks", "worktrees"]
+    /// In a linked worktree's git directory, what says where the repository is.
+    private static let worktreePointers = ["commondir", "gitdir", "config.worktree"]
+
+    private static func rules(for options: Options) -> [Rule] {
+        let home = realPath(options.home)
+        var modes: [String: Mode] = ["/": .readOnly, "/dev": .readWrite]
+
+        /// Not home, nor anything holding it: that would open up all of home.
+        func opens(_ path: String) -> Bool { path.hasPrefix("/") && !isWithin(home, path) }
+        /// Read-only or denied, both the path and where it leads if it's a link.
+        func protect(_ path: String, _ mode: Mode = .readOnly) {
+            modes[join(realPath(parent(path)), name(path))] = mode
+            modes[realPath(path)] = mode
+        }
+        func protectGitDir(_ gitDir: String) {
+            for dir in [gitDir] + submoduleGitDirs(gitDir) {
+                for item in gitConfig { protect(join(dir, item)) }
+                for worktree in folders(in: join(dir, "worktrees")) {
+                    for item in worktreePointers { protect(join(worktree, item)) }
+                }
+            }
+        }
+
+        for path in ["/private/tmp", options.userFolder, options.temporaryDirectory].map({ realPath($0) }) where opens(path) {
+            modes[path] = .readWrite
+        }
+        for path in homeReadWrite.map({ realPath(join(home, $0)) }) where opens(path) { modes[path] = .readWrite }
+
+        let workspace = realPath(options.workspaceRoot)
+        if opens(workspace) {
+            modes[workspace] = .readWrite
+            let dotGit = join(workspace, ".git")
+            if isFolder(dotGit) {
+                protectGitDir(realPath(dotGit))
+            } else {
+                // A linked worktree's: where git finds the repository. None: one made
+                // here could have any config and hooks, so none can be.
+                protect(dotGit)
+            }
+            // Cortland's panels run git in nested repositories too.
+            for nested in nestedDotGits(workspace) {
+                if isFolder(nested) { protectGitDir(realPath(nested)) } else { protect(nested) }
+            }
+            if let common = gitCommonDir(workspaceRoot: workspace), opens(common) {
+                modes[common] = .readWrite
+                protectGitDir(common)
+                // The worktree's own git directory, in the common one's worktrees.
+                // Nowhere else: the workspace's .git file could name any folder.
+                if let gitDir = gitDirFromFile(dotGit).map({ realPath($0) }), isFolder(gitDir), opens(gitDir),
+                   isWithin(gitDir, common) || isWithin(gitDir, workspace) {
+                    modes[gitDir] = .readWrite
+                    for item in worktreePointers { protect(join(gitDir, item)) }
+                }
+            }
+            for item in workspaceConfig { protect(join(workspace, item)) }
+            // Agents write handoffs themselves. Not through a link, which could lead anywhere.
+            let handoffs = join(workspace, ".cortland/handoffs")
+            if realPath(handoffs) == handoffs { modes[handoffs] = .readWrite }
+        }
+
+        // After the workspace, which may be the dotfiles these link into.
+        for item in agentConfig + agentRunState { protect(join(home, item)) }
+        for folder in agentFolders {
+            for script in scripts(in: join(home, folder)) { protect(script) }
+        }
+        for item in sensitiveHomePaths { protect(join(home, item), .deny) }
+
+        // The person's own additions, which may be what's otherwise kept out.
+        func extras(_ paths: [String]) -> [String] {
+            paths.compactMap { path in
+                let trimmed = path.trimmingCharacters(in: .whitespaces)
+                if trimmed == "~" { return home }
+                let full = trimmed.hasPrefix("~/") ? join(home, String(trimmed.dropFirst(2))) : trimmed
+                return full.hasPrefix("/") ? realPath(full) : nil
+            }
+        }
+        for path in extras(options.extraReadOnly) where modes[path] == nil || modes[path] == .deny { modes[path] = .readOnly }
+        for path in extras(options.extraReadWrite) { modes[path] = .readWrite }
+
+        return modes.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }.map { Rule(path: $0.key, mode: $0.value) }
+    }
+
+    // MARK: - Git
+
+    /// The main repository's git directory when `workspaceRoot` is a linked
+    /// worktree or a submodule (its .git is a file reading "gitdir: ...").
+    static func gitCommonDir(workspaceRoot: String) -> String? {
+        guard let gitDir = gitDirFromFile(join(workspaceRoot, ".git")) else { return nil }
+        // A linked worktree's names the shared directory in `commondir`; a
+        // submodule's is its whole repository.
+        var common = gitDir
+        if let line = firstLine(join(gitDir, "commondir")), !line.isEmpty {
+            common = line.hasPrefix("/") ? line : join(gitDir, line)
+        }
+        common = realPath(common)
+        // Only what looks like a git directory: the file could name ~/.ssh.
+        guard isFile(join(common, "HEAD")), isFolder(join(common, "objects")) else { return nil }
+        return common
+    }
+
+    private static func gitDirFromFile(_ dotGit: String) -> String? {
+        guard isFile(dotGit), let line = firstLine(dotGit), line.hasPrefix("gitdir:") else { return nil }
+        let gitDir = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+        guard !gitDir.isEmpty else { return nil }
+        return gitDir.hasPrefix("/") ? gitDir : join(parent(dotGit), gitDir)
+    }
+
+    /// The git directories of a repository's submodules, and of theirs.
+    private static func submoduleGitDirs(_ gitDir: String) -> [String] {
+        var out: [String] = []
+        var pending = [join(gitDir, "modules")]
+        var visited = 0
+        while !pending.isEmpty, visited < 2000 {
+            for folder in folders(in: pending.removeFirst()) {
+                visited += 1
+                if isFile(join(folder, "HEAD")) {
+                    out.append(folder)
+                    pending.append(join(folder, "modules"))
+                } else {
+                    pending.append(folder)  // a submodule name with slashes
+                }
+            }
+        }
+        return out
+    }
+
+    /// The .git of other repositories a few levels down in a workspace, skipping
+    /// folders that only hold dependencies or build output.
+    private static func nestedDotGits(_ workspace: String) -> [String] {
+        let skip: Set<String> = ["node_modules", ".git", "target", "dist", "build", ".build", "DerivedData", ".venv", "venv",
+                                 ".cache", "__pycache__", ".next", ".gradle"]
+        var out: [String] = []
+        var pending = [(path: workspace, depth: 0)]
+        var visited = 0
+        while !pending.isEmpty, visited < 5000 {
+            let (path, depth) = pending.removeFirst()
+            for folder in folders(in: path) {
+                visited += 1
+                if skip.contains(name(folder)) { continue }
+                let dotGit = join(folder, ".git")
+                if FileManager.default.fileExists(atPath: dotGit) { out.append(dotGit) }
+                if depth < 3 { pending.append((folder, depth + 1)) }
+            }
+        }
+        return out
+    }
+
+    // MARK: - Files
+
+    /// This user's folder in /private/var/folders.
+    public static var userFolder: String {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count) > 0 else { return "" }
+        return parent(realPath(buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }))
+    }
+
+    /// `path` as Seatbelt sees it, with every link followed, whether or not the
+    /// end of it exists. (Foundation's own takes /private off /private/tmp.)
+    static func realPath(_ path: String, links: Int = 0) -> String {
+        guard path.hasPrefix("/") else { return path }
+        if let real = realpath(path, nil) {
+            defer { free(real) }
+            return String(cString: real)
+        }
+        var parts: [Substring] = []
+        for part in path.split(separator: "/") where part != "." {
+            if part == ".." { _ = parts.popLast() } else { parts.append(part) }
+        }
+        guard let last = parts.popLast() else { return "/" }
+        let folder = realPath("/" + parts.joined(separator: "/"), links: links)
+        let full = join(folder, String(last))
+        // A link to something that isn't there yet.
+        if links < 32, let target = try? FileManager.default.destinationOfSymbolicLink(atPath: full) {
+            return realPath(target.hasPrefix("/") ? target : join(folder, target), links: links + 1)
+        }
+        return full
+    }
+
+    private static func join(_ folder: String, _ item: String) -> String {
+        folder.hasSuffix("/") ? folder + item : folder + "/" + item
+    }
+
+    private static func parent(_ path: String) -> String { (path as NSString).deletingLastPathComponent }
+    private static func name(_ path: String) -> String { (path as NSString).lastPathComponent }
+
+    /// Whether `path` is `root` or inside it, by whole components.
+    private static func isWithin(_ path: String, _ root: String) -> Bool {
+        path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+    }
+
+    private static func isFolder(_ path: String) -> Bool {
+        var folder: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &folder) && folder.boolValue
+    }
+
+    private static func isFile(_ path: String) -> Bool {
+        FileManager.default.fileExists(atPath: path) && !isFolder(path)
+    }
+
+    private static func firstLine(_ path: String) -> String? {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        return text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
+    }
+
+    /// The folders in `path`, without links to folders.
+    private static func folders(in path: String) -> [String] {
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
+        return items.sorted().map { join(path, $0) }.filter {
+            isFolder($0) && (try? FileManager.default.destinationOfSymbolicLink(atPath: $0)) == nil
+        }
+    }
+
+    private static func scripts(in folder: String) -> [String] {
+        let suffixes: Set<String> = ["sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl"]
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
+        return items.map { join(folder, $0) }.filter {
+            isFile($0) && (FileManager.default.isExecutableFile(atPath: $0)
+                || suffixes.contains(($0 as NSString).pathExtension.lowercased()))
+        }
+    }
+
+    // MARK: - Environment
+
+    /// The environment kept inside. Linux's list, and macOS's TMPDIR.
+    private static let environmentKeep: Set<String> = [
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "LANG", "LANGUAGE", "TZ", "HOSTNAME",
+        "EDITOR", "VISUAL", "PAGER", "MANPAGER", "LESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+        "XDG_STATE_HOME", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS", "NVM_DIR", "BUN_INSTALL", "CARGO_HOME", "RUSTUP_HOME",
+        "PNPM_HOME", "VOLTA_HOME", "GOPATH", "GOROOT", "PYENV_ROOT", "JAVA_HOME", "MISE_DATA_DIR", "MISE_CONFIG_DIR",
+        "MISE_SHELL", "ZDOTDIR", "STARSHIP_CONFIG", "TMPDIR",
+    ]
+    private static let environmentKeepPrefixes = ["LC_", "CORTLAND_", "TERM_PROGRAM"]
+    private static let environmentNeverKeep: Set<String> = ["CORTLAND_DAEMON_SOCKET", "CORTLAND_DAEMON_BIN"]
+
+    /// Which of `names` to unset inside, so tokens in the environment stay out.
+    /// `keep` (`[sandbox] env`) adds to the ones kept.
+    public static func environmentToUnset(_ names: [String], keep: [String] = []) -> [String] {
+        let kept = environmentKeep.union(keep)
+        return Set(names).filter { name in
+            if name.isEmpty { return false }
+            if environmentNeverKeep.contains(name) { return true }
+            return !kept.contains(name) && !environmentKeepPrefixes.contains { name.hasPrefix($0) }
+        }.sorted()
+    }
+}
+
+/// `[sandbox]`, read by the app and cortlandd alike. Nothing uses it yet.
+public struct SandboxConfig: Codable, Equatable, Sendable {
+    /// New panes start sandboxed.
+    public var enabled = false
+    /// Agent edits inside a sandboxed pane's workspace need no review.
+    public var autoApprove = true
+    public var allowNetwork = true
+    public var extraReadWrite: [String] = []
+    public var extraReadOnly: [String] = []
+    /// Environment variables passed in beyond the allowlist.
+    public var env: [String] = []
+    /// `[[sandbox.profile]]`. Nil when there are none, so none are written.
+    public var profiles: [Profile]?
+
+    /// Settings for workspaces under `path`: a repository, so its worktrees too.
+    public struct Profile: Codable, Equatable, Sendable {
+        public var path: String
+        public var extraReadWrite: [String]
+        public var extraReadOnly: [String]
+        public var env: [String]
+        public var allowNetwork: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case path, env
+            case extraReadWrite = "extra_rw"
+            case extraReadOnly = "extra_ro"
+            case allowNetwork = "allow_network"
+        }
+
+        public init(path: String, extraReadWrite: [String] = [], extraReadOnly: [String] = [], env: [String] = [],
+                    allowNetwork: Bool = true) {
+            self.path = path
+            self.extraReadWrite = extraReadWrite
+            self.extraReadOnly = extraReadOnly
+            self.env = env
+            self.allowNetwork = allowNetwork
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(path: c.configValue(String.self, forKey: .path) ?? "",
+                      extraReadWrite: c.configValue([String].self, forKey: .extraReadWrite) ?? [],
+                      extraReadOnly: c.configValue([String].self, forKey: .extraReadOnly) ?? [],
+                      env: c.configValue([String].self, forKey: .env) ?? [],
+                      allowNetwork: c.configValue(Bool.self, forKey: .allowNetwork) ?? true)
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, env
+        case autoApprove = "auto_approve"
+        case allowNetwork = "allow_network"
+        case extraReadWrite = "extra_rw"
+        case extraReadOnly = "extra_ro"
+        case profiles = "profile"
+    }
+
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = c.configValue(Bool.self, forKey: .enabled) ?? enabled
+        autoApprove = c.configValue(Bool.self, forKey: .autoApprove) ?? autoApprove
+        allowNetwork = c.configValue(Bool.self, forKey: .allowNetwork) ?? allowNetwork
+        extraReadWrite = c.configValue([String].self, forKey: .extraReadWrite) ?? extraReadWrite
+        extraReadOnly = c.configValue([String].self, forKey: .extraReadOnly) ?? extraReadOnly
+        env = c.configValue([String].self, forKey: .env) ?? env
+        profiles = c.configSection([Profile].self, forKey: .profiles, expected: "an array of tables")
+    }
+}

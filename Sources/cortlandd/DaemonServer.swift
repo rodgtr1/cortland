@@ -379,6 +379,8 @@ final class DaemonServer {
     var checksLater: [() -> Void] = []
     /// config.toml's [verify] table.
     var verifyConfig: VerifyConfig?
+    /// config.toml's [sandbox] table. Nothing uses it yet.
+    var sandboxConfig = SandboxConfig()
     /// Heavy checks: at most `[queue] heavy_checks` at once per repository
     /// (DaemonGate.swift).
     var checkGate = CheckGate()
