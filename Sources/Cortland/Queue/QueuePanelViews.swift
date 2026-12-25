@@ -92,12 +92,17 @@ final class QueueActionButton: NSButton {
         let accent = bezelColor ?? AppTheme.accent
         let fill = isHighlighted ? accent.blended(withFraction: 0.2, of: .black) : accent
         (fill ?? accent).setFill()
-        // The bezel's height, centered, as a gray button draws it: layout can
-        // make the frame taller, and filling all of it makes this button
-        // bigger than its neighbors.
+        // Fill where a gray button draws its bezel. Cortland links an SDK
+        // that gives AppKit's older button design, whose frame reaches past
+        // the bezel by the alignment insets, so filling the whole frame makes
+        // this button bigger than its neighbors and off center. Layout can
+        // also make the frame taller: keep the bezel's height, centered.
+        let a = alignmentRectInsets
+        let box = NSRect(x: bounds.minX + a.left, y: bounds.minY + (isFlipped ? a.top : a.bottom),
+                         width: bounds.width - a.left - a.right, height: bounds.height - a.top - a.bottom)
         let natural = intrinsicContentSize.height
-        let height = natural > 0 ? min(bounds.height, natural) : bounds.height
-        let rect = NSRect(x: bounds.minX, y: bounds.midY - height / 2, width: bounds.width, height: height)
+        let height = natural > 0 ? min(box.height, natural) : box.height
+        let rect = NSRect(x: box.minX, y: box.midY - height / 2, width: box.width, height: height)
         NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
         // The title centered on that fill. The cell's own placement follows
         // the native bezel's metrics, which leave it off center on this fill.
