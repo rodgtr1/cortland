@@ -207,6 +207,49 @@ final class SandboxTests: XCTestCase {
         XCTAssertTrue(text.contains("(deny file-write-unlink (literal \"\(work)/vendor\"))\n"), "moving it would free what's in it")
     }
 
+    /// However deep, and in folders of dependencies and build output too.
+    func testNestedRepositoriesAreFoundAnywhere() throws {
+        try fixture.makeRepository()
+        let work = fixture.workspace
+        try fixture.makeRepository(work + "/.build/checkouts/Dep")
+        try fixture.makeRepository(work + "/node_modules/a/b/c/d/e/f")
+        try fixture.git("clone", "-q", "--bare", work + "/.build/checkouts/Dep", work + "/.build/repositories/Dep-1")
+        let sandbox = fixture.sandbox()
+        _ = try compiled(sandbox)
+        for path in [".build/checkouts/Dep/.git", "node_modules/a/b/c/d/e/f/.git", ".build/repositories/Dep-1"] {
+            for item in ["config", "hooks"] { XCTAssertEqual(mode("\(work)/\(path)/\(item)", sandbox), .readOnly, path) }
+        }
+    }
+
+    func testALinkedWorktreesOwnSubmodules() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        let modules = fixture.workspace + "/.git/worktrees/linked/modules"
+        try fixture.write("ref: refs/heads/main\n", to: modules + "/libs/one/HEAD")
+        let sandbox = fixture.sandbox(linked)
+        _ = try compiled(sandbox)
+        for item in ["config", "hooks"] { XCTAssertEqual(mode(modules + "/libs/one/" + item, sandbox), .readOnly, item) }
+    }
+
+    /// A link to a credential doesn't open it, in the profile or in describe().
+    func testALinkIntoACredentialFolderOpensNothing() throws {
+        let key = fixture.home + "/.ssh/id_test"
+        for item in [".envrc", ".claude"] {
+            try FileManager.default.createSymbolicLink(atPath: fixture.workspace + "/" + item, withDestinationPath: key)
+        }
+        let sandbox = fixture.sandbox()
+        XCTAssertNil(mode(key, sandbox))
+        XCTAssertFalse(try compiled(sandbox).contains(key))
+        XCTAssertEqual(mode(fixture.home + "/.ssh", sandbox), .deny)
+        XCTAssertEqual(mode(fixture.workspace + "/.envrc", sandbox), .readOnly, "the link itself")
+        XCTAssertNil(mode(key, fixture.sandbox(ro: ["~/.ssh/other"])))
+        XCTAssertEqual(mode(key, fixture.sandbox(ro: ["~/.ssh/id_test"])), .readOnly)
+        XCTAssertEqual(mode(key, fixture.sandbox(rw: ["~/.ssh"])), .readOnly, "still a project's .envrc")
+        // A workspace in one isn't opened either.
+        try fixture.makeFolder(fixture.home + "/.aws/work")
+        XCTAssertNil(mode(fixture.home + "/.aws/work", fixture.sandbox(fixture.home + "/.aws/work")))
+    }
+
     func testExtras() throws {
         let home = fixture.home
         try fixture.makeFolder(home + "/notes")

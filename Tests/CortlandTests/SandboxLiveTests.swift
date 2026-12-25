@@ -62,6 +62,61 @@ final class SandboxLiveTests: XCTestCase {
         try assertDenied("echo x > ~/.ssh/config", extra)
     }
 
+    func testALinkDoesNotOpenACredential() throws {
+        try FileManager.default.createSymbolicLink(atPath: fixture.workspace + "/.envrc",
+                                                   withDestinationPath: fixture.home + "/.ssh/id_test")
+        try assertDenied("cat .envrc")
+        try assertDenied("cat ~/.ssh/id_test")
+        let exempt = fixture.sandbox(ro: ["~/.ssh/id_test"])
+        for path in [".envrc", "~/.ssh/id_test"] {
+            let result = try sh("cat \(path)", exempt)
+            XCTAssertEqual(result.output, "secret\n", path)
+        }
+        try assertDenied("echo x > .envrc", exempt)
+        try assertDenied("ls ~/.ssh", exempt)
+    }
+
+    /// Repositories deep down, in build output, bare or behind a link.
+    func testNestedGitConfigAndHooksCannotBeWritten() throws {
+        try fixture.makeRepository()
+        let work = fixture.workspace
+        try fixture.makeRepository(work + "/.build/checkouts/Dep")
+        try fixture.makeRepository(work + "/node_modules/a/b/c/d/e/f")
+        try fixture.git("clone", "-q", "--bare", work + "/.build/checkouts/Dep", work + "/.build/repositories/Dep-1")
+        try fixture.makeFolder(work + "/linked")
+        try FileManager.default.createSymbolicLink(atPath: work + "/linked/.git", withDestinationPath: "../.build/checkouts/Dep/.git")
+        for path in [".build/checkouts/Dep/.git", "node_modules/a/b/c/d/e/f/.git", ".build/repositories/Dep-1"] {
+            try assertDenied("echo x >> \(path)/config")
+            try assertDenied("echo x > \(path)/hooks/pre-commit")
+            try fixture.run(["/bin/rm", "-r", "\(work)/\(path)/hooks", "\(work)/\(path)/config"])
+            try assertDenied("mkdir \(path)/hooks")
+            try assertDenied("echo x > \(path)/config")
+        }
+        try assertDenied("mv .build moved")
+        try assertDenied("rm linked/.git")
+        try assertWorks("echo x > .build/output && echo two > file.txt && git commit -qam two")
+    }
+
+    /// A linked worktree keeps its submodules' git directories in its own.
+    func testALinkedWorktreesSubmodules() throws {
+        try fixture.makeRepository()
+        try fixture.makeRepository(fixture.home + "/lib")
+        let linked = try fixture.makeWorktree()
+        try fixture.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", fixture.home + "/lib", "lib", in: linked)
+        try fixture.git("commit", "-qm", "lib", in: linked)
+        let module = fixture.workspace + "/.git/worktrees/linked/modules/lib"
+        XCTAssertNotNil(fixture.read(module + "/config"))
+        let sandbox = fixture.sandbox(linked)
+        try assertDenied("echo x >> '\(module)/config'", sandbox, in: linked)
+        try assertDenied("echo x > '\(module)/hooks/pre-commit'", sandbox, in: linked)
+        try assertDenied("mv '\(module)' '\(module)2'", sandbox, in: linked)
+        try assertWorks("cd lib && echo two > file.txt && git commit -qam two", sandbox, in: linked)
+        try assertWorks("git commit -qam 'move lib'", sandbox, in: linked)
+        try fixture.run(["/bin/rm", "-r", module + "/hooks", module + "/config"])
+        try assertDenied("mkdir '\(module)/hooks'", sandbox, in: linked)
+        try assertDenied("echo x > '\(module)/config'", sandbox, in: linked)
+    }
+
     func testGitConfigAndHooksCannotBeWritten() throws {
         try fixture.makeRepository()
         try fixture.makeRepository(fixture.workspace + "/vendor/tool")

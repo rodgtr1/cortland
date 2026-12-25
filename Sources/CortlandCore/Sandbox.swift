@@ -115,6 +115,15 @@ public struct Sandbox: Sendable {
     /// Folders that can't be moved or removed: the writable ones, and those in
     /// them that lead to something protected.
     private var pinnedFolders: [String] {
+        let modes = Dictionary(uniqueKeysWithValues: rules.map { ($0.path, $0.mode) })
+        func mode(of path: String) -> Mode? {
+            var path = path
+            while path != "/" {
+                if let mode = modes[path] { return mode }
+                path = Self.parent(path)
+            }
+            return modes[path]
+        }
         var out: Set<String> = []
         for rule in rules {
             // Claude Code replaces this file whenever it saves it.
@@ -128,9 +137,6 @@ public struct Sandbox: Sendable {
         return out.sorted()
     }
 
-    private func mode(of path: String) -> Mode? {
-        rules.last { Self.isWithin(path, $0.path) }?.mode
-    }
 
     /// A string in a profile.
     private static func quoted(_ text: String) -> String {
@@ -219,6 +225,14 @@ public struct Sandbox: Sendable {
             modes[join(realPath(parent(path)), name(path))] = mode
             modes[realPath(path)] = mode
         }
+        /// The .git at `dotGit`, whether it's a folder, a link to one or a file.
+        func protectDotGit(_ dotGit: String) {
+            guard isFolder(dotGit) else { return protect(dotGit) }
+            let gitDir = realPath(dotGit)
+            // The link itself, or another could take its place.
+            if gitDir != dotGit { modes[dotGit] = .readOnly }
+            protectGitDir(gitDir)
+        }
         func protectGitDir(_ gitDir: String) {
             for dir in [gitDir] + submoduleGitDirs(gitDir) {
                 for item in gitConfig { protect(join(dir, item)) }
@@ -237,17 +251,13 @@ public struct Sandbox: Sendable {
         if opens(workspace) {
             modes[workspace] = .readWrite
             let dotGit = join(workspace, ".git")
-            if isFolder(dotGit) {
-                protectGitDir(realPath(dotGit))
-            } else {
-                // A linked worktree's: where git finds the repository. None: one made
-                // here could have any config and hooks, so none can be.
-                protect(dotGit)
-            }
+            // A file is a linked worktree's: where git finds the repository. None: one
+            // made here could have any config and hooks, so none can be.
+            protectDotGit(dotGit)
             // Cortland's panels run git in nested repositories too.
-            for nested in nestedDotGits(workspace) {
-                if isFolder(nested) { protectGitDir(realPath(nested)) } else { protect(nested) }
-            }
+            let nested = nestedRepositories(workspace)
+            for dotGit in nested.dotGits { protectDotGit(dotGit) }
+            for gitDir in nested.bare { protectGitDir(gitDir) }
             if let common = gitCommonDir(workspaceRoot: workspace), opens(common) {
                 modes[common] = .readWrite
                 protectGitDir(common)
@@ -256,6 +266,8 @@ public struct Sandbox: Sendable {
                 if let gitDir = gitDirFromFile(dotGit).map({ realPath($0) }), isFolder(gitDir), opens(gitDir),
                    isWithin(gitDir, common) || isWithin(gitDir, workspace) {
                     modes[gitDir] = .readWrite
+                    // Its submodules are in it, not in the common one's modules.
+                    protectGitDir(gitDir)
                     for item in worktreePointers { protect(join(gitDir, item)) }
                 }
             }
@@ -270,7 +282,9 @@ public struct Sandbox: Sendable {
         for folder in agentFolders {
             for script in scripts(in: join(home, folder)) { protect(script) }
         }
+        let ownRules = Set(modes.keys)
         for item in sensitiveHomePaths { protect(join(home, item), .deny) }
+        let sensitive = modes.filter { $0.value == .deny }.keys
 
         // The person's own additions, which may be what's otherwise kept out.
         func extras(_ paths: [String]) -> [String] {
@@ -281,8 +295,17 @@ public struct Sandbox: Sendable {
                 return full.hasPrefix("/") ? realPath(full) : nil
             }
         }
-        for path in extras(options.extraReadOnly) where modes[path] == nil || modes[path] == .deny { modes[path] = .readOnly }
-        for path in extras(options.extraReadWrite) { modes[path] = .readWrite }
+        let readOnly = extras(options.extraReadOnly), readWrite = extras(options.extraReadWrite)
+        for path in readOnly where modes[path] == nil || modes[path] == .deny { modes[path] = .readOnly }
+        for path in readWrite { modes[path] = .readWrite }
+
+        // A rule inside a credential folder would open that part of it: a link in
+        // the workspace, say .envrc, may lead to a key. Only the person's own may.
+        let chosen = Set(readOnly + readWrite)
+        for path in ownRules.subtracting(chosen) {
+            let around = (Array(sensitive) + chosen).filter { isWithin(path, $0) }.max { $0.utf8.count < $1.utf8.count }
+            if let around, around != path, modes[around] == .deny { modes[path] = nil }
+        }
 
         return modes.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }.map { Rule(path: $0.key, mode: $0.value) }
     }
@@ -316,10 +339,8 @@ public struct Sandbox: Sendable {
     private static func submoduleGitDirs(_ gitDir: String) -> [String] {
         var out: [String] = []
         var pending = [join(gitDir, "modules")]
-        var visited = 0
-        while !pending.isEmpty, visited < 2000 {
-            for folder in folders(in: pending.removeFirst()) {
-                visited += 1
+        while let next = pending.popLast() {
+            for folder in folders(in: next) {
                 if isFile(join(folder, "HEAD")) {
                     out.append(folder)
                     pending.append(join(folder, "modules"))
@@ -331,25 +352,23 @@ public struct Sandbox: Sendable {
         return out
     }
 
-    /// The .git of other repositories a few levels down in a workspace, skipping
-    /// folders that only hold dependencies or build output.
-    private static func nestedDotGits(_ workspace: String) -> [String] {
-        let skip: Set<String> = ["node_modules", ".git", "target", "dist", "build", ".build", "DerivedData", ".venv", "venv",
-                                 ".cache", "__pycache__", ".next", ".gradle"]
-        var out: [String] = []
-        var pending = [(path: workspace, depth: 0)]
-        var visited = 0
-        while !pending.isEmpty, visited < 5000 {
-            let (path, depth) = pending.removeFirst()
-            for folder in folders(in: path) {
-                visited += 1
-                if skip.contains(name(folder)) { continue }
-                let dotGit = join(folder, ".git")
-                if FileManager.default.fileExists(atPath: dotGit) { out.append(dotGit) }
-                if depth < 3 { pending.append((folder, depth + 1)) }
+    /// Other repositories anywhere in a workspace: each one's .git, and bare ones.
+    /// Dependencies and build output count too, such as SwiftPM's .build/checkouts.
+    private static func nestedRepositories(_ workspace: String) -> (dotGits: [String], bare: [String]) {
+        var dotGits: [String] = [], bare: [String] = []
+        var pending = [workspace]
+        while let path = pending.popLast() {
+            let items = contents(of: path)
+            if path != workspace {
+                if items[".git"] != nil { dotGits.append(join(path, ".git")) }
+                if items["HEAD"] != nil, items["objects"] != nil, items["refs"] != nil {
+                    bare.append(path)
+                    continue
+                }
             }
+            for (name, isFolder) in items where isFolder && name != ".git" { pending.append(join(path, name)) }
         }
-        return out
+        return (dotGits, bare)
     }
 
     // MARK: - Files
@@ -409,12 +428,29 @@ public struct Sandbox: Sendable {
         return text.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 
-    /// The folders in `path`, without links to folders.
-    private static func folders(in path: String) -> [String] {
-        let items = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
-        return items.sorted().map { join(path, $0) }.filter {
-            isFolder($0) && (try? FileManager.default.destinationOfSymbolicLink(atPath: $0)) == nil
+    /// What's in `path`, by name, and whether it's a folder. A link isn't one.
+    /// Read directly, since a workspace can hold hundreds of thousands of files.
+    private static func contents(of path: String) -> [String: Bool] {
+        guard let folder = opendir(path) else { return [:] }
+        defer { closedir(folder) }
+        var out: [String: Bool] = [:]
+        while let entry = readdir(folder) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
+            }
+            if name == "." || name == ".." { continue }
+            var isFolder = entry.pointee.d_type == DT_DIR
+            if entry.pointee.d_type == DT_UNKNOWN {  // some network volumes
+                var info = stat()
+                isFolder = lstat(join(path, name), &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+            }
+            out[name] = isFolder
         }
+        return out
+    }
+
+    private static func folders(in path: String) -> [String] {
+        contents(of: path).filter(\.value).keys.sorted().map { join(path, $0) }
     }
 
     private static func scripts(in folder: String) -> [String] {
