@@ -79,6 +79,7 @@ class PreferencesWindowController: NSWindowController {
     private var secondOpinionSkillUserCopyLabel: NSTextField!
     /// `[alarm] enabled`, and the warnings ignored (`RiskCenter`).
     private var alarmEnabledCheckbox: NSButton!
+    private var queueEnabledCheckbox: NSButton!
     private var riskIgnoredHeading: NSTextField!
     private var riskIgnoredError: NSTextField!
     private let riskIgnoredStack = NSStackView()
@@ -505,6 +506,23 @@ class PreferencesWindowController: NSWindowController {
         form.fullWidth(secondOpinionSkillHelp, gapAbove: 6)
         form.fullWidth(secondOpinionSkillUserCopyLabel, gapAbove: 4)
         updateDelegateSkillUserCopyLabel()
+
+        queueEnabledCheckbox = NSButton(
+            checkboxWithTitle: "Run queued specs as agent tasks, checked and reviewed by another model",
+            target: self,
+            action: #selector(queueEnabledChanged(_:))
+        )
+        queueEnabledCheckbox.font = NSFont.systemFont(ofSize: 13)
+        let queueHelp = Self.wrappingLabel(
+            "Queue items live in .cortland/queue/ in each repository. Nothing is merged or pushed automatically: each item waits for you to accept it. Uncheck to hide the queue panel.",
+            fontSize: 11,
+            maxLines: 4,
+            preferredWidth: 420
+        )
+
+        form.fieldLabel("Work queue", gapAbove: 30)
+        form.checkbox(queueEnabledCheckbox, gapAbove: 10)
+        form.fullWidth(queueHelp, gapAbove: 6)
 
         showChangesOnAgentDonePopup = NSPopUpButton()
         showChangesOnAgentDonePopup.addItems(withTitles: Self.showChangesOnAgentDoneOptions.map(\.title))
@@ -1112,6 +1130,7 @@ class PreferencesWindowController: NSWindowController {
         delegateSkillCheckbox.state = (config.skills?.delegate ?? true) ? .on : .off
         secondOpinionSkillCheckbox.state = (config.skills?.secondOpinion ?? true) ? .on : .off
 
+        queueEnabledCheckbox.state = config.queueEnabled ? .on : .off
         alarmEnabledCheckbox.state = config.alarmEnabled ? .on : .off
         reloadRiskIgnores()
 
@@ -1194,6 +1213,21 @@ class PreferencesWindowController: NSWindowController {
             if $0.alarm == nil { $0.alarm = AlarmConfig() }
             $0.alarm?.enabled = enabled
         }
+        mainWindowController?.applyRuntimeConfig(config)
+    }
+
+    /// Writes the choice into `config`, adding a `[queue]` section only if
+    /// absent so its other keys stay.
+    static func settingQueueEnabled(_ enabled: Bool, in config: inout Config) {
+        if config.queue == nil {
+            config.queue = QueueConfig()
+        }
+        config.queue?.enabled = enabled
+    }
+
+    @objc private func queueEnabledChanged(_ sender: NSButton) {
+        let enabled = sender.state == .on
+        mutateConfig { Self.settingQueueEnabled(enabled, in: &$0) }
         mainWindowController?.applyRuntimeConfig(config)
     }
 

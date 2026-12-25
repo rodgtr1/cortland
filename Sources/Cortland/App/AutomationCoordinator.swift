@@ -1518,21 +1518,15 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// person. From outside the window, the focused pane counts when it is
     /// the one waiting for input.
     private func handleFocusAttention(completion: @escaping @Sendable (IPCResponse) -> Void) {
-        var ids: [UUID] = []
-        var states: [UUID: AgentState] = [:]
-        var failed: Set<UUID> = []
-        for pane in (host?.automationTabs ?? []).flatMap(\.panes) {
-            ids.append(pane.id)
-            states[pane.id] = pane.agentState
-            if pane.failedCommandAttention { failed.insert(pane.id) }
-        }
-        for worker in headless.all where states[worker.paneID] == nil {
-            ids.append(worker.paneID)
-            states[worker.paneID] = worker.state
+        var lists = AttentionOrder.Lists((host?.automationTabs ?? []).flatMap(\.panes))
+        for worker in headless.all where lists.states[worker.paneID] == nil {
+            lists.ids.append(worker.paneID)
+            lists.states[worker.paneID] = worker.state
         }
         let current = activeAutomationContext()?.pane.id
-        let next = current.flatMap { states[$0] == .ready ? $0 : nil }
-            ?? AttentionOrder.next(ids: ids, states: states, failed: failed, from: current, fromBar: true)
+        let next = current.flatMap { lists.states[$0] == .ready ? $0 : nil }
+            ?? AttentionOrder.next(ids: lists.ids, states: lists.states, failed: lists.failed,
+                                   from: current, fromBar: true)
         let approvals = !ApprovalQueue.shared.pending.isEmpty
         host?.automationRaiseAttention(paneID: next, approvals: approvals)
         var result = IPCResult()

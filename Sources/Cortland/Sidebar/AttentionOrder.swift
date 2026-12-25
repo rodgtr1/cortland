@@ -1,10 +1,25 @@
 import Foundation
 
-/// Which agent `cortland-ctl attention` raises (Linux's
+/// Which agent `cortland-ctl attention` raises and ⇧⌘J jumps to (Linux's
 /// Automation::nextAttentionPane). Pure, so the order is testable without a
 /// window.
 nonisolated enum AttentionOrder {
     private enum Want { case state(AgentState), failed }
+
+    /// Panes as `next` takes them, in the order given.
+    struct Lists {
+        var ids: [UUID] = []
+        var states: [UUID: AgentState] = [:]
+        var failed: Set<UUID> = []
+
+        @MainActor init(_ panes: [PaneModel]) {
+            for pane in panes {
+                ids.append(pane.id)
+                states[pane.id] = pane.agentState
+                if pane.failedCommandAttention { failed.insert(pane.id) }
+            }
+        }
+    }
 
     /// The pane after `from` that most wants the person, wrapping, never
     /// `from` itself, except that from the bar (`cortland-ctl attention`) a

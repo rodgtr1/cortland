@@ -297,12 +297,9 @@ final class SessionHandoffCoordinator {
         )
         inFlight[pane.id] = handoff
 
-        // Same two-step delivery as sendToActiveTerminal: agent TUIs treat a
-        // burst of stdin as a paste and swallow an Enter in the same chunk.
-        terminal.send(text: prompt)
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
-            _ = terminal.send(key: "enter")
-        }
+        // Pasted, not typed: Codex takes a fast unbracketed burst for a paste
+        // and turns the Enter that follows into a newline.
+        terminal.submit(pasting: prompt)
 
         // Timeouts only advance on events, so a quiet pane needs a clock.
         handoff.timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self, paneID = pane.id] _ in

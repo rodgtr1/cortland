@@ -159,6 +159,40 @@ final class DaemonPaneTests: XCTestCase {
         }
     }
 
+    private final class HandoffHost: SessionHandoffHost {
+        var handoffWindow: NSWindow? { nil }
+        var handoffTabs: [TabModel] { [] }
+        var handoffConfig: HandoffConfig? { nil }
+        func handoffTelemetryModel(forPane paneID: UUID) -> String? { nil }
+        func handoffReportedAgent(forPane paneID: UUID) -> SessionAgent? { .codex }
+        func handoffOpenTab(workingDirectory: String, command: [String], customTitle: String?) {}
+        func handoffFocusPane(id: UUID) {}
+    }
+
+    func testContinueInFreshSessionPastesItsPrompt() throws {
+        let file = root.appendingPathComponent("asked")
+        let pane = try pane(["/bin/sh", "-c", "stty raw -echo; printf '\\033[?2004hready'; exec cat > '\(file.path)'"],
+                            directory: root.path)
+        waitForText("ready", in: pane)
+        pane.model.agentState = .done
+        let tab = TabModel(createInitialPane: false)
+        tab.panes = [pane.model]
+        let host = HandoffHost()
+        let coordinator = SessionHandoffCoordinator(host: host)
+        // Ends the wait, and its timer.
+        defer { NotificationCenter.default.post(name: .paneDidClose, object: pane.model) }
+        func received() -> String { (try? String(contentsOf: file, encoding: .utf8)) ?? "" }
+
+        coordinator.continueInFreshSession(tab: tab)
+        // As above: Enter waits for the main run loop, so the paste arrives alone.
+        let deadline = Date() + 20
+        while !received().hasSuffix("\u{1B}[201~"), Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        let pasted = received()
+        XCTAssertTrue(pasted.hasPrefix("\u{1B}[200~Write a handoff document to "), pasted.debugDescription)
+        XCTAssertTrue(pasted.hasSuffix("When the file is written, stop.\u{1B}[201~"), pasted.debugDescription)
+        waitUntil("Enter follows") { received() == pasted + "\r" }
+    }
+
     private func assertInDaemon(_ pane: Pane, line: UInt = #line) throws {
         XCTAssertEqual(pane.view.process.shellPid, 0, "SwiftTerm runs nothing", line: line)
         XCTAssertTrue(try sessions().contains { $0.pid == Int(pane.terminal.shellProcessID) }, line: line)
