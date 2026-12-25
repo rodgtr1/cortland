@@ -97,44 +97,22 @@ final class SandboxLiveTests: XCTestCase {
         try assertWorks("echo x > .build/output && echo two > file.txt && git commit -qam two")
     }
 
-    /// The profile comes first, then the repositories, made outside.
-    func testRepositoriesMadeLater() throws {
+    /// Only repositories there when the profile is made are protected: ones made
+    /// later work as anywhere, their config and hooks included (see `Sandbox`).
+    func testRepositoriesMadeLaterWork() throws {
         try fixture.makeRepository()
         try fixture.makeRepository(fixture.home + "/lib")
-        let work = fixture.workspace
-        for name in ["HEAD", "objects", "refs"] { try fixture.write("", to: work + "/odd/" + name) }
+        for name in ["HEAD", "objects", "refs"] { try fixture.write("", to: fixture.workspace + "/odd/" + name) }
+        try fixture.makeRepository(fixture.workspace + "/odd/deep/tool")
         let sandbox = fixture.sandbox()
-        try fixture.makeRepository(work + "/new/tool")
-        try fixture.makeRepository(work + "/odd/deep/tool")
-        try fixture.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", fixture.home + "/lib", "lib")
-        try fixture.git("commit", "-qm", "lib")
-        for path in ["new/tool/.git", "odd/deep/tool/.git", ".git/modules/lib"] {
+        try assertWorks("git clone -q ~/lib .build/checkouts/lib && git -C .build/checkouts/lib config a.b c", sandbox)
+        try assertWorks("git init -q new && cd new && echo x > f && git add f && git commit -qm f && echo x > .git/hooks/pre-commit", sandbox)
+        // Those there from the start stay protected, below a folder like a bare one too.
+        for path in [".git", "odd/deep/tool/.git"] {
             try assertDenied("echo x >> \(path)/config", sandbox)
             try assertDenied("echo x > \(path)/hooks/pre-commit", sandbox)
-            try fixture.run(["/bin/rm", "-r", "\(work)/\(path)/hooks", "\(work)/\(path)/config"])
-            try assertDenied("mkdir \(path)/hooks", sandbox)
-            try assertDenied("mkdir \(path)/HOOKS", sandbox)
-            try assertDenied("echo x > \(path)/config", sandbox)
         }
-        try assertDenied("echo 'gitdir: evil' > lib/.git", sandbox)
-        try assertDenied("mv new/tool/.git new/tool/moved", sandbox)
-        try assertDenied("mkdir other && mkdir other/.git", sandbox)
-        try assertDenied("mkdir another && echo 'gitdir: evil' > another/.git", sandbox)
-        try assertWorks("echo two > file.txt && git add file.txt && git commit -qm two", sandbox)
-        try assertWorks("echo x > .gitignore && mkdir -p src/config && echo x > src/config/hooks", sandbox)
-    }
-
-    func testASubmoduleMadeLaterInALinkedWorktree() throws {
-        try fixture.makeRepository()
-        try fixture.makeRepository(fixture.home + "/lib")
-        let linked = try fixture.makeWorktree()
-        let sandbox = fixture.sandbox(linked)
-        try fixture.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", fixture.home + "/lib", "lib", in: linked)
-        let module = fixture.workspace + "/.git/worktrees/linked/modules/lib"
-        try assertDenied("echo x >> '\(module)/config'", sandbox, in: linked)
-        try assertDenied("echo x > '\(module)/hooks/pre-commit'", sandbox, in: linked)
-        try assertWorks("git commit -qm lib", sandbox, in: linked)
-        try assertWorks("cd lib && echo two > file.txt && git commit -qam two", sandbox, in: linked)
+        try assertWorks("echo two > file.txt && git commit -qm two file.txt", sandbox)
     }
 
     /// A pane's own terminal and ones made inside work; another pane's doesn't.
@@ -205,9 +183,8 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: hooks))
     }
 
-    func testARepositoryCannotBeMadeWhereThereIsNone() throws {
-        try assertDenied("mkdir .git")
-        try assertDenied("echo 'gitdir: evil' > .git")
+    func testARepositoryCanBeMadeWhereThereIsNone() throws {
+        try assertWorks("git init -q && echo x > f && git add f && git commit -qm f")
     }
 
     func testAgentSettingsCannotBeWrittenOrMade() throws {

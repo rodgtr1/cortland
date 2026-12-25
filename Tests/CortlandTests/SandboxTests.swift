@@ -134,7 +134,6 @@ final class SandboxTests: XCTestCase {
         (allow file-read* file-write* (subpath "/private/tmp"))
         """), text)
         XCTAssertFalse(text.contains("(subpath \"/dev\")"))
-        XCTAssertTrue(text.contains(#"/(.+/)?\\.git(/(modules/.+/)?(config|config\\.worktree|hooks|worktrees)(/.*)?)?$"#), text)
         for path in [work, fixture.userFolder, fixture.userFolder + "/T", home + "/.claude", home + "/.claude.json",
                      home + "/.codex", home + "/.gemini", home + "/.pi", home + "/.antigravity", home + "/.cache",
                      home + "/Library/Caches", work + "/.cortland/handoffs"] {
