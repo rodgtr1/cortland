@@ -15,10 +15,11 @@ final class SandboxLaunchTests: XCTestCase {
 
     private func plan(_ config: SandboxConfig = SandboxConfig(), network: Bool? = nil, in directory: String? = nil,
                       shell: String = "/bin/zsh", command: [String]? = nil, environment: [String] = [],
-                      sandboxed: Bool = true) -> PaneLaunch.Plan {
+                      mode: ApprovalMode = .ask, sandboxed: Bool = true) -> PaneLaunch.Plan {
         PaneLaunch.build(PaneLaunch.Request(
             paneID: UUID().uuidString, shell: shell, startDirectory: directory ?? fixture.workspace,
             homeDirectory: fixture.home, command: command, baseEnvironment: environment, socketPath: fixture.controlSocket,
+            approvalMode: mode, approvalModeFilePath: fixture.home + "/approval-mode",
             sandbox: sandboxed ? .init(config: config, allowNetwork: network, daemonSocketPath: fixture.daemonSocket) : nil
         ))
     }
@@ -44,7 +45,8 @@ final class SandboxLaunchTests: XCTestCase {
 
         let worker = plan(command: ["claude", "-p", "hi"])
         XCTAssertEqual(Array(worker.args.dropFirst(2)),
-                       ["/bin/zsh", "-l", "-i", "-c", PaneLaunch.workerLaunchScript, "-zsh", "claude", "-p", "hi"])
+                       ["/bin/zsh", "-l", "-i", "-c", PaneLaunch.workerLaunchScript, "-zsh",
+                        "claude", "--permission-mode", "acceptEdits", "-p", "hi"])
         XCTAssertEqual(Array(plan(shell: "/bin/tcsh").args.dropFirst(2)), ["/bin/tcsh"], "tcsh takes no -l with other flags")
     }
 
@@ -121,6 +123,38 @@ final class SandboxLaunchTests: XCTestCase {
         var config = SandboxConfig()
         config.extraReadWrite = [fixture.workspace + "/.git/config"]
         XCTAssertEqual(plan(config).sandbox?.gitConfigProtected, false)
+    }
+
+    /// Codex's own sandbox can't start inside Cortland's, so only Ask, which
+    /// must not write unasked, still asks for one.
+    func testCodexRunsWithoutItsOwnSandbox() {
+        var asking = SandboxConfig()
+        asking.autoApprove = false
+        func flags(_ mode: ApprovalMode, _ config: SandboxConfig = SandboxConfig(), sandboxed: Bool = true) -> String {
+            plan(config, command: ["codex", "exec", "hi"], mode: mode, sandboxed: sandboxed).injectedCommand?.joined(separator: " ") ?? ""
+        }
+        let ask = "codex --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user exec hi"
+        let auto = "codex --sandbox danger-full-access --ask-for-approval on-request -c approvals_reviewer=user exec hi"
+        XCTAssertEqual(flags(.ask), auto, "raised by [sandbox] auto_approve, as on Linux")
+        XCTAssertEqual(flags(.ask, asking), ask)
+        XCTAssertEqual(flags(.auto, asking), auto)
+        XCTAssertEqual(flags(.review), "codex --sandbox danger-full-access --ask-for-approval on-request -c approvals_reviewer=auto_review exec hi")
+        XCTAssertEqual(flags(.bypass), "codex --sandbox danger-full-access --ask-for-approval never exec hi")
+        XCTAssertEqual(flags(.ask, sandboxed: false), ask)
+        XCTAssertEqual(flags(.auto, sandboxed: false),
+                       "codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user exec hi")
+    }
+
+    func testASandboxedPaneReadsItsOwnMode() throws {
+        XCTAssertEqual(value("CORTLAND_APPROVAL_MODE_FILE", plan()), fixture.home + "/approval-mode-sandbox")
+        XCTAssertEqual(value("CORTLAND_APPROVAL_MODE_FILE", plan(sandboxed: false)), fixture.home + "/approval-mode")
+        let url = URL(fileURLWithPath: fixture.home + "/approval-mode")
+        for (mode, autoApprove, wanted) in [(ApprovalMode.ask, true, "auto"), (.ask, false, "ask"), (.auto, false, "auto"),
+                                            (.review, true, "review"), (.bypass, true, "bypass")] {
+            try PaneLaunch.persistApprovalModes(mode, sandboxAutoApprove: autoApprove, to: url)
+            XCTAssertEqual(fixture.read(url.path), mode.rawValue + "\n")
+            XCTAssertEqual(fixture.read(url.path + "-sandbox"), wanted + "\n")
+        }
     }
 
     func testMetaSaysHowItIsSandboxed() throws {

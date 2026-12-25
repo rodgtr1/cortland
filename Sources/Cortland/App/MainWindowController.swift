@@ -285,6 +285,7 @@ class MainWindowController: NSWindowController {
     private func syncAgentAutoApprove() {
         var resolvedMode = ApprovalMode(configValue: effectiveApprovalMode)
         AgentApprovalState.mode = resolvedMode
+        AgentApprovalState.sandboxAutoApprove = config.sandbox?.autoApprove ?? true
         do {
             try AgentApprovalState.persistMode()
         } catch {

@@ -461,6 +461,7 @@ enabled = true
 # enabled = false
 # auto_approve: true | false. Agent edits inside a sandboxed pane's workspace
 #   are approved without review (always_ask still asks).
+#   With approval mode "ask", agents started there also run in "auto".
 # auto_approve = true
 # allow_network: true | false. Sandboxed panes keep network access.
 # allow_network = true

@@ -202,6 +202,18 @@ public enum PaneLaunch {
         (home as NSString).appendingPathComponent(".config/cortland/approval-mode")
     }
 
+    /// The file a sandboxed pane reads its mode from, beside the other panes'.
+    public static func sandboxApprovalModeFilePath(beside path: String) -> String {
+        path.isEmpty ? "" : path + "-sandbox"
+    }
+
+    /// Writes the mode both files hold: sandboxed panes' is raised by `[sandbox] auto_approve`.
+    public static func persistApprovalModes(_ mode: ApprovalMode, sandboxAutoApprove: Bool, to url: URL) throws {
+        try persistApprovalMode(mode, to: url)
+        try persistApprovalMode(sandboxApprovalMode(mode, autoApprove: sandboxAutoApprove),
+                                to: URL(fileURLWithPath: sandboxApprovalModeFilePath(beside: url.path)))
+    }
+
     public static func defaultShimDirectoryPath(home: String = NSHomeDirectory()) -> String {
         (home as NSString).appendingPathComponent(".config/cortland/shims")
     }
@@ -257,6 +269,12 @@ public enum PaneLaunch {
         return parsed
     }
 
+    /// A sandboxed pane's mode: `[sandbox] auto_approve` raises "ask" to "auto",
+    /// as the Linux app does.
+    public static func sandboxApprovalMode(_ mode: ApprovalMode, autoApprove: Bool) -> ApprovalMode {
+        mode == .ask && autoApprove ? .auto : mode
+    }
+
     // MARK: - Per-agent approval flags
 
     public static func claudeMode(forApprovalMode mode: String) -> String? {
@@ -286,14 +304,17 @@ public enum PaneLaunch {
         return (permissions["disableBypassPermissionsMode"] as? String) == "disable"
     }
 
-    public static func codexApprovalFlags(forApprovalMode mode: String) -> [String] {
+    /// - Parameter sandboxed: the pane is in Cortland's sandbox, where Codex's
+    ///   own can't start, so the modes that let it write do without theirs.
+    public static func codexApprovalFlags(forApprovalMode mode: String, sandboxed: Bool = false) -> [String] {
+        let writable = sandboxed ? "danger-full-access" : "workspace-write"
         switch ApprovalMode(configValue: mode) {
         case .ask:
             return ["--sandbox", "read-only", "--ask-for-approval", "on-request", "-c", "approvals_reviewer=user"]
         case .auto:
-            return ["--sandbox", "workspace-write", "--ask-for-approval", "on-request", "-c", "approvals_reviewer=user"]
+            return ["--sandbox", writable, "--ask-for-approval", "on-request", "-c", "approvals_reviewer=user"]
         case .review:
-            return ["--sandbox", "workspace-write", "--ask-for-approval", "on-request", "-c", "approvals_reviewer=auto_review"]
+            return ["--sandbox", writable, "--ask-for-approval", "on-request", "-c", "approvals_reviewer=auto_review"]
         case .bypass:
             return ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]
         }
@@ -438,7 +459,9 @@ public enum PaneLaunch {
         }
         // Fail closed if the live mode file is missing or unreadable.
         environment.append("CORTLAND_APPROVAL_MODE=ask")
-        environment.append("CORTLAND_APPROVAL_MODE_FILE=\(request.approvalModeFilePath)")
+        let modeFile = request.sandbox == nil
+            ? request.approvalModeFilePath : sandboxApprovalModeFilePath(beside: request.approvalModeFilePath)
+        environment.append("CORTLAND_APPROVAL_MODE_FILE=\(modeFile)")
         environment.append("CORTLAND_SHIM_DIR=\(request.shimDirectoryPath)")
         if let folder = ProofFolder.path(paneID: request.paneID) {
             try? FileManager.default.createDirectory(
@@ -447,9 +470,11 @@ public enum PaneLaunch {
             environment.append("\(ProofFolder.environmentKey)=\(folder)")
         }
 
-        let modeStr = request.approvalMode.rawValue
+        let modeStr = sandboxApprovalMode(
+            request.approvalMode, autoApprove: request.sandbox?.config.autoApprove ?? false
+        ).rawValue
         let claudeMode = claudePermissionMode(forApprovalMode: modeStr)
-        let codexFlags = codexApprovalFlags(forApprovalMode: modeStr)
+        let codexFlags = codexApprovalFlags(forApprovalMode: modeStr, sandboxed: request.sandbox != nil)
         let agyFlags = agyApprovalFlags(forApprovalMode: modeStr)
 
         if let reviewer = codexApprovalReviewer(command: request.command ?? [], flags: codexFlags) {

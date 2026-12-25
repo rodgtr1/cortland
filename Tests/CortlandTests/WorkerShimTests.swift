@@ -46,13 +46,14 @@ final class WorkerShimTests: XCTestCase {
 
     /// Runs the exact worker launch script the app uses, handing it `command`
     /// as the positional argv — the same shape TerminalViewController passes.
-    private func runWorker(_ command: [String], fixture: Fixture) throws -> String {
+    private func runWorker(_ command: [String], fixture: Fixture, sandboxed: Bool = false) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", TerminalViewController.workerLaunchScript, "sh"] + command
         var environment = ProcessInfo.processInfo.environment
         environment["CORTLAND_SHIM_DIR"] = fixture.shims.path
         environment["CORTLAND_APPROVAL_MODE"] = "ask"
+        environment["CORTLAND_SANDBOX"] = sandboxed ? "1" : nil
         environment["CORTLAND_APPROVAL_MODE_FILE"] = fixture.modeFile.path
         environment["PATH"] = "\(fixture.bin.path):/usr/bin:/bin"
         process.environment = environment
@@ -120,6 +121,26 @@ final class WorkerShimTests: XCTestCase {
             fixture: fixture
         )
         XCTAssertEqual(output, "CLAUDE <--permission-mode> <plan>")
+    }
+
+    /// The shim and the shells' wrappers, as PaneLaunch's own flags.
+    func testCodexInASandboxedPaneGoesWithoutItsOwnSandbox() throws {
+        for mode in ["ask", "auto", "review", "bypass"] {
+            let fixture = try makeFixture(mode: mode)
+            defer { try? fm.removeItem(at: fixture.root) }
+            for sandboxed in [true, false] {
+                let wanted = "CODEX " + (PaneLaunch.codexApprovalFlags(forApprovalMode: mode, sandboxed: sandboxed) + ["exec"])
+                    .map { "<\($0)>" }.joined(separator: " ")
+                XCTAssertEqual(try runWorker(["sh", "-c", "exec codex exec"], fixture: fixture, sandboxed: sandboxed), wanted)
+                for (shell, script) in [("zsh", ShellIntegration.zshScript), ("bash", ShellIntegration.bashScript)] {
+                    let file = fixture.root.appendingPathComponent(shell).path
+                    try script.write(toFile: file, atomically: true, encoding: .utf8)
+                    let typed = "TERM_PROGRAM=Cortland; . '\(file)'; codex exec"
+                    let output = try runWorker(["/bin/\(shell)", "-c", typed], fixture: fixture, sandboxed: sandboxed)
+                    XCTAssertTrue(output.hasSuffix(wanted), "\(shell) \(mode): \(output)")
+                }
+            }
+        }
     }
 
     func testWrappedCodexLaunchGetsLiveMode() throws {

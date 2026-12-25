@@ -645,7 +645,8 @@ extension DaemonServer {
     ) -> (mode: ApprovalMode, modeFilePath: String) {
         guard !modeFilePath.isEmpty else { return (effectiveMode, "") }
         do {
-            try PaneLaunch.persistApprovalMode(effectiveMode, to: URL(fileURLWithPath: modeFilePath))
+            try PaneLaunch.persistApprovalModes(effectiveMode, sandboxAutoApprove: sandboxConfig.autoApprove,
+                                                to: URL(fileURLWithPath: modeFilePath))
             return (effectiveMode, modeFilePath)
         } catch {
             DaemonLog.write("failed to persist approval mode to \(modeFilePath): \(error); failing closed to ask")
