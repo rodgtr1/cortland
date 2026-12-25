@@ -853,6 +853,10 @@ extension DaemonServer {
             queueReportCommitted(root, item.id, task: t.id, report: lastLog("report"))
         case "question":
             let question = lastLog("question")
+            if ["question", "sandbox"].contains(Queue.blockedKind(item)) {
+                queueAskedAgain(root, &item, workerPane: child, question: question)
+                return true
+            }
             queueSkipCheckWait(&item)
             // To the item's lead first, else yours (DaemonQueueLead.swift).
             if Queue.apply(&item, .ask, reason: Queue.shortReason(question)) {

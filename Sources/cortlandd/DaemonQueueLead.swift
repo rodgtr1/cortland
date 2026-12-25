@@ -63,6 +63,20 @@ extension DaemonServer {
         queueChanged(root)
     }
 
+    /// The worker asked again before its last question was answered: the new
+    /// one takes its place, with its own key and time. It goes where the last
+    /// one is: to the lead while the lead has it, else to you.
+    func queueAskedAgain(_ root: String, _ item: inout QueueItem, workerPane: String, question: String) {
+        let leadHasIt = !item.leadAsked.isEmpty
+        guard Queue.apply(&item, .answer), Queue.apply(&item, .ask, reason: Queue.shortReason(question)) else { return }
+        _ = Queue.saveItem(Queue.queueDir(root), item)
+        if leadHasIt {
+            queueRouteQuestion(root, &item, workerPane: workerPane, question: question)
+        } else {
+            queueNeedsYou(root, item, pane: workerPane)
+        }
+    }
+
     /// The lead's agent conversation, from what Cortland launched its pane
     /// with, else what its own telemetry says its transcript is. The lead is
     /// who it says it is here; another pane takes over only by its launch.
