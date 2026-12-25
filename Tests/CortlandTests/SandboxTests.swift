@@ -252,6 +252,19 @@ final class SandboxTests: XCTestCase {
         }
     }
 
+    /// $TMPDIR may be unset: the user folder still holds the system's own.
+    func testNoTemporaryDirectory() throws {
+        // Not the fixture's home: that's in the user folder, which then isn't opened.
+        var options = Sandbox.Options(workspaceRoot: "/Users/none/work", home: "/Users/none", temporaryDirectory: "",
+                                      controlSocketPath: fixture.controlSocket, daemonSocketPath: fixture.daemonSocket)
+        let sandbox = Sandbox(options)
+        XCTAssertFalse(try compiled(sandbox).contains("\"\""))
+        XCTAssertEqual(mode(Sandbox.userFolder, sandbox), .readWrite)
+        XCTAssertTrue(Sandbox.userFolder.hasPrefix("/private/var/folders/"), Sandbox.userFolder)
+        options.temporaryDirectory = "/"
+        XCTAssertEqual(mode("/", Sandbox(options)), .readOnly)
+    }
+
     func testALinkedHandoffsFolderIsNotOpened() throws {
         try fixture.makeFolder(fixture.workspace + "/.cortland")
         try FileManager.default.createSymbolicLink(atPath: fixture.workspace + "/.cortland/handoffs",

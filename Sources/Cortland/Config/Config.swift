@@ -453,6 +453,9 @@ enabled = true
 #   caches and agent state (~/.claude, ~/.codex, ...), and never read ~/.ssh,
 #   ~/.aws, ~/.gnupg, your keychains or other credentials. Programs that use
 #   SecureTransport, Apple's older TLS library, can't open https in a sandbox.
+# Sandboxed Claude can't read the login keychain, so log in once with /login in
+#   a sandboxed pane. The login is saved in ~/.claude/.credentials.json, and
+#   every later sandboxed pane and queue worker uses it.
 # enabled: true | false. New panes start sandboxed.
 # enabled = false
 # auto_approve: true | false. Agent edits inside a sandboxed pane's workspace
