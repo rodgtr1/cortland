@@ -10,8 +10,7 @@ import Foundation
 /// plugins, and a project's agent settings are read-only. The rules are those of
 /// the Linux app's sandbox.cpp, which builds a new home out of mounts instead.
 ///
-/// It depends only on its options and on which paths exist. Repositories and
-/// submodules made inside the workspace later aren't covered, as on Linux.
+/// It depends only on its options and on which paths exist.
 public struct Sandbox: Sendable {
     public struct Options: Sendable {
         /// The repository or worktree root (the pane's directory outside a repository).
@@ -66,14 +65,18 @@ public struct Sandbox: Sendable {
 
     /// By path, so a folder always comes before what's inside it.
     private let rules: [Rule]
+    /// Regular expressions for what's read-only in a folder wherever it turns
+    /// up, by that folder: git metadata made after the profile was.
+    private let patterns: [String: String]
     private let options: Options
 
     public init(_ options: Options) {
         self.options = options
-        self.rules = Self.rules(for: options)
+        (self.rules, self.patterns) = Self.rules(for: options)
     }
 
-    /// The rules, for `pane sandbox-info`: `[{path, mode}]`.
+    /// The rules, for `pane sandbox-info`: `[{path, mode}]`. Paths only: not
+    /// that a workspace's git metadata is read-only wherever it's made later.
     public func describe() -> [Rule] { rules }
 
     // MARK: - Profile
@@ -90,13 +93,17 @@ public struct Sandbox: Sendable {
                 lines.append("(deny file-write* \(path))")
             case .deny: lines.append("(deny file-read* file-write* \(path))")
             }
+            // Right after its folder, so a rule for a path inside still wins.
+            if let pattern = patterns[rule.path] { lines.append("(deny file-write* (regex \(Self.quoted(pattern))))") }
         }
+        // Terminals made in here (script, tmux, an agent's own), and no others.
+        lines.append(#"(allow file-write* (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))"#)
         // Seatbelt checks a rename against the folder's own path, not what's in
         // it: moving .git away would leave its config writable under a new name.
         for path in pinnedFolders { lines.append("(deny file-write-unlink (literal \(Self.quoted(path))))") }
         // Nor may a link take the place of a folder that's writable here: the
         // next sandbox would follow it, and open up what it leads to.
-        for rule in rules where rule.mode == .readWrite {
+        for rule in rules where rule.mode == .readWrite && !Self.devices.contains(rule.path) {
             lines.append("(deny file-write-create (require-all (literal \(Self.quoted(rule.path))) (vnode-type SYMLINK)))")
         }
         lines.append("(deny mach-lookup (global-name-regex #\"\(Self.keychainServices)\"))")
@@ -124,10 +131,11 @@ public struct Sandbox: Sendable {
             }
             return modes[path]
         }
+        let devices = Self.devices
         var out: Set<String> = []
         for rule in rules {
             // Claude Code replaces this file whenever it saves it.
-            if rule.mode == .readWrite, !rule.path.hasSuffix("/.claude.json") { out.insert(rule.path) }
+            if rule.mode == .readWrite, !rule.path.hasSuffix("/.claude.json"), !devices.contains(rule.path) { out.insert(rule.path) }
             var folder = Self.parent(rule.path)
             while folder != "/" {
                 if mode(of: folder) == .readWrite { out.insert(folder) }
@@ -144,6 +152,12 @@ public struct Sandbox: Sendable {
     }
 
     // MARK: - Rules
+
+    /// The devices commands write. Of terminals, only a program's own, as
+    /// /dev/tty: the others are the person's other panes.
+    private static let devices: Set<String> = [
+        "/dev/null", "/dev/zero", "/dev/tty", "/dev/ptmx", "/dev/fd", "/dev/dtracehelper",
+    ]
 
     /// The keychain's services, and those that show its and authorization's
     /// dialogs. With only its files denied, a keychain call can put "Keychain
@@ -214,9 +228,16 @@ public struct Sandbox: Sendable {
     /// In a linked worktree's git directory, what says where the repository is.
     private static let worktreePointers = ["commondir", "gitdir", "config.worktree"]
 
-    private static func rules(for options: Options) -> [Rule] {
+    private static func rules(for options: Options) -> (rules: [Rule], patterns: [String: String]) {
         let home = realPath(options.home)
-        var modes: [String: Mode] = ["/": .readOnly, "/dev": .readWrite]
+        var modes: [String: Mode] = ["/": .readOnly]
+        for device in devices { modes[device] = .readWrite }
+        var patterns: [String: String] = [:]
+        let gitItems = "(" + gitConfig.map(NSRegularExpression.escapedPattern).joined(separator: "|") + ")(/.*)?"
+        /// Submodules made later in a git directory.
+        func protectNewSubmodules(_ gitDir: String) {
+            patterns[gitDir] = "^" + NSRegularExpression.escapedPattern(for: gitDir) + "/modules/.+/" + gitItems + "$"
+        }
 
         /// Not home, nor anything holding it: that would open up all of home.
         func opens(_ path: String) -> Bool { path.hasPrefix("/") && !isWithin(home, path) }
@@ -250,6 +271,9 @@ public struct Sandbox: Sendable {
         let workspace = realPath(options.workspaceRoot)
         if opens(workspace) {
             modes[workspace] = .readWrite
+            // Any .git here, and what's protected in it, whenever it's made.
+            patterns[workspace] = "^" + NSRegularExpression.escapedPattern(for: workspace) + "/(.+/)?\\.git(/(modules/.+/)?"
+                + gitItems + ")?$"
             let dotGit = join(workspace, ".git")
             // A file is a linked worktree's: where git finds the repository. None: one
             // made here could have any config and hooks, so none can be.
@@ -260,12 +284,14 @@ public struct Sandbox: Sendable {
             for gitDir in nested.bare { protectGitDir(gitDir) }
             if let common = gitCommonDir(workspaceRoot: workspace), opens(common) {
                 modes[common] = .readWrite
+                protectNewSubmodules(common)
                 protectGitDir(common)
                 // The worktree's own git directory, in the common one's worktrees.
                 // Nowhere else: the workspace's .git file could name any folder.
                 if let gitDir = gitDirFromFile(dotGit).map({ realPath($0) }), isFolder(gitDir), opens(gitDir),
                    isWithin(gitDir, common) || isWithin(gitDir, workspace) {
                     modes[gitDir] = .readWrite
+                    protectNewSubmodules(gitDir)
                     // Its submodules are in it, not in the common one's modules.
                     protectGitDir(gitDir)
                     for item in worktreePointers { protect(join(gitDir, item)) }
@@ -307,7 +333,9 @@ public struct Sandbox: Sendable {
             if let around, around != path, modes[around] == .deny { modes[path] = nil }
         }
 
-        return modes.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }.map { Rule(path: $0.key, mode: $0.value) }
+        let rules = modes.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }
+            .map { Rule(path: $0.key, mode: $0.value) }
+        return (rules, patterns)
     }
 
     // MARK: - Git
@@ -361,10 +389,7 @@ public struct Sandbox: Sendable {
             let items = contents(of: path)
             if path != workspace {
                 if items[".git"] != nil { dotGits.append(join(path, ".git")) }
-                if items["HEAD"] != nil, items["objects"] != nil, items["refs"] != nil {
-                    bare.append(path)
-                    continue
-                }
+                if items["HEAD"] == false, items["objects"] == true, items["refs"] == true { bare.append(path) }
             }
             for (name, isFolder) in items where isFolder && name != ".git" { pending.append(join(path, name)) }
         }

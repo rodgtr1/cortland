@@ -97,6 +97,67 @@ final class SandboxLiveTests: XCTestCase {
         try assertWorks("echo x > .build/output && echo two > file.txt && git commit -qam two")
     }
 
+    /// The profile comes first, then the repositories, made outside.
+    func testRepositoriesMadeLater() throws {
+        try fixture.makeRepository()
+        try fixture.makeRepository(fixture.home + "/lib")
+        let work = fixture.workspace
+        for name in ["HEAD", "objects", "refs"] { try fixture.write("", to: work + "/odd/" + name) }
+        let sandbox = fixture.sandbox()
+        try fixture.makeRepository(work + "/new/tool")
+        try fixture.makeRepository(work + "/odd/deep/tool")
+        try fixture.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", fixture.home + "/lib", "lib")
+        try fixture.git("commit", "-qm", "lib")
+        for path in ["new/tool/.git", "odd/deep/tool/.git", ".git/modules/lib"] {
+            try assertDenied("echo x >> \(path)/config", sandbox)
+            try assertDenied("echo x > \(path)/hooks/pre-commit", sandbox)
+            try fixture.run(["/bin/rm", "-r", "\(work)/\(path)/hooks", "\(work)/\(path)/config"])
+            try assertDenied("mkdir \(path)/hooks", sandbox)
+            try assertDenied("mkdir \(path)/HOOKS", sandbox)
+            try assertDenied("echo x > \(path)/config", sandbox)
+        }
+        try assertDenied("echo 'gitdir: evil' > lib/.git", sandbox)
+        try assertDenied("mv new/tool/.git new/tool/moved", sandbox)
+        try assertDenied("mkdir other && mkdir other/.git", sandbox)
+        try assertDenied("mkdir another && echo 'gitdir: evil' > another/.git", sandbox)
+        try assertWorks("echo two > file.txt && git add file.txt && git commit -qm two", sandbox)
+        try assertWorks("echo x > .gitignore && mkdir -p src/config && echo x > src/config/hooks", sandbox)
+    }
+
+    func testASubmoduleMadeLaterInALinkedWorktree() throws {
+        try fixture.makeRepository()
+        try fixture.makeRepository(fixture.home + "/lib")
+        let linked = try fixture.makeWorktree()
+        let sandbox = fixture.sandbox(linked)
+        try fixture.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", fixture.home + "/lib", "lib", in: linked)
+        let module = fixture.workspace + "/.git/worktrees/linked/modules/lib"
+        try assertDenied("echo x >> '\(module)/config'", sandbox, in: linked)
+        try assertDenied("echo x > '\(module)/hooks/pre-commit'", sandbox, in: linked)
+        try assertWorks("git commit -qm lib", sandbox, in: linked)
+        try assertWorks("cd lib && echo two > file.txt && git commit -qam two", sandbox, in: linked)
+    }
+
+    /// A pane's own terminal and ones made inside work; another pane's doesn't.
+    func testTerminals() throws {
+        var main: Int32 = -1, other: Int32 = -1
+        XCTAssertEqual(openpty(&main, &other, nil, nil, nil), 0)
+        defer { close(main); close(other) }
+        let otherPath = String(cString: try XCTUnwrap(ttyname(other)))
+        XCTAssertTrue(otherPath.hasPrefix("/dev/ttys"), otherPath)
+        try assertDenied("echo x > \(otherPath)")
+        try assertWorks("echo x > /dev/null && echo x > /dev/stdout && echo x > /dev/stderr && echo x | tee /dev/fd/1")
+
+        // As a pane is: the program starts in a terminal made outside.
+        let profile = fixture.sandbox().profile
+        let pane = try fixture.run(["/usr/bin/script", "-q", "/dev/null", "/usr/bin/sandbox-exec", "-p", profile,
+                                    "/bin/zsh", "-fic", "echo typed > /dev/tty; [[ -o zle ]] && echo editing; stty -a > /dev/null && echo sized"])
+        for word in ["typed", "editing", "sized"] { XCTAssertTrue(pane.output.contains(word), pane.output) }
+        // One made inside, opened by name.
+        let inner = try sh("/usr/bin/script -q /dev/null /bin/sh -c 'echo inner > \"$(tty)\"'")
+        XCTAssertTrue(inner.output.contains("inner"), inner.output)
+        XCTAssertFalse(inner.output.contains("not permitted"), inner.output)
+    }
+
     /// A linked worktree keeps its submodules' git directories in its own.
     func testALinkedWorktreesSubmodules() throws {
         try fixture.makeRepository()

@@ -125,9 +125,16 @@ final class SandboxTests: XCTestCase {
         (allow default)
         (allow file-read* (subpath "/"))
         (deny file-write* (subpath "/"))
-        (allow file-read* file-write* (subpath "/dev"))
+        (allow file-read* file-write* (subpath "/dev/dtracehelper"))
+        (allow file-read* file-write* (subpath "/dev/fd"))
+        (allow file-read* file-write* (subpath "/dev/null"))
+        (allow file-read* file-write* (subpath "/dev/ptmx"))
+        (allow file-read* file-write* (subpath "/dev/tty"))
+        (allow file-read* file-write* (subpath "/dev/zero"))
         (allow file-read* file-write* (subpath "/private/tmp"))
         """), text)
+        XCTAssertFalse(text.contains("(subpath \"/dev\")"))
+        XCTAssertTrue(text.contains(#"/(.+/)?\\.git(/(modules/.+/)?(config|config\\.worktree|hooks|worktrees)(/.*)?)?$"#), text)
         for path in [work, fixture.userFolder, fixture.userFolder + "/T", home + "/.claude", home + "/.claude.json",
                      home + "/.codex", home + "/.gemini", home + "/.pi", home + "/.antigravity", home + "/.cache",
                      home + "/Library/Caches", work + "/.cortland/handoffs"] {
@@ -219,6 +226,16 @@ final class SandboxTests: XCTestCase {
         for path in [".build/checkouts/Dep/.git", "node_modules/a/b/c/d/e/f/.git", ".build/repositories/Dep-1"] {
             for item in ["config", "hooks"] { XCTAssertEqual(mode("\(work)/\(path)/\(item)", sandbox), .readOnly, path) }
         }
+    }
+
+    /// Three names a bare repository has don't end the search.
+    func testTheSearchGoesOnBelowAFolderLikeABareRepository() throws {
+        try fixture.makeRepository()
+        let work = fixture.workspace
+        for name in ["HEAD", "objects", "refs"] { try fixture.write("", to: work + "/odd/" + name) }
+        try fixture.makeRepository(work + "/odd/deep/tool")
+        XCTAssertEqual(mode(work + "/odd/deep/tool/.git/config", fixture.sandbox()), .readOnly)
+        XCTAssertNil(mode(work + "/odd/config", fixture.sandbox()), "not a repository")
     }
 
     func testALinkedWorktreesOwnSubmodules() throws {
