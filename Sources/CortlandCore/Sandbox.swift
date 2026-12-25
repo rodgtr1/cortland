@@ -142,7 +142,9 @@ public struct Sandbox: Sendable {
     /// The keychain's services, and those that show its and authorization's
     /// dialogs. With only its files denied, a keychain call can put "Keychain
     /// Not Found" on the person's screen; without these it can't ask for one.
-    /// trustd isn't here: checking a server's certificate needs it.
+    /// trustd isn't here: checking a server's certificate needs it. SecureTransport,
+    /// Apple's older TLS library, needs SecurityServer, so programs that use it
+    /// can't open https inside (`environmentToSet` moves Codex off it).
     private static let keychainServices =
         #"^com\.apple\.(SecurityServer|securityd|secd|systemkeychain|authd|security\.(agent|authhost|KeychainStasher))($|\.)"#
 
@@ -436,6 +438,10 @@ public struct Sandbox: Sendable {
     ]
     private static let environmentKeepPrefixes = ["LC_", "CORTLAND_", "TERM_PROGRAM"]
     private static let environmentNeverKeep: Set<String> = ["CORTLAND_DAEMON_SOCKET", "CORTLAND_DAEMON_BIN"]
+
+    /// Set inside. With a certificate file of its own, Codex (0.180.0) doesn't use
+    /// SecureTransport, which can't work here (`keychainServices`).
+    public static let environmentToSet = ["CODEX_CA_CERTIFICATE": "/etc/ssl/cert.pem"]
 
     /// Which of `names` to unset inside, so tokens in the environment stay out.
     /// `keep` (`[sandbox] env`) adds to the ones kept.

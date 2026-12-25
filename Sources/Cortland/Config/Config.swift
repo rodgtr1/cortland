@@ -451,7 +451,8 @@ enabled = true
 #   them yet, so no pane is sandboxed whatever they say. A sandboxed pane's shell
 #   and agents will write only its repository or worktree, temporary folders,
 #   caches and agent state (~/.claude, ~/.codex, ...), and never read ~/.ssh,
-#   ~/.aws, ~/.gnupg, your keychains or other credentials.
+#   ~/.aws, ~/.gnupg, your keychains or other credentials. Programs that use
+#   SecureTransport, Apple's older TLS library, can't open https in a sandbox.
 # enabled: true | false. New panes start sandboxed.
 # enabled = false
 # auto_approve: true | false. Agent edits inside a sandboxed pane's workspace

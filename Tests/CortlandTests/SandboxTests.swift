@@ -284,6 +284,11 @@ final class SandboxTests: XCTestCase {
                        ["CORTLAND_DAEMON_BIN", "CORTLAND_DAEMON_SOCKET", "GITHUB_TOKEN", "SSH_AUTH_SOCK"])
     }
 
+    func testCodexGetsACertificateFileThatIsThere() throws {
+        let path = try XCTUnwrap(Sandbox.environmentToSet["CODEX_CA_CERTIFICATE"])
+        XCTAssertTrue(try XCTUnwrap(fixture.read(path)).contains("BEGIN CERTIFICATE"))
+    }
+
     // MARK: - config.toml
 
     /// As cortlandd reads the table, and as the app reads the file.
