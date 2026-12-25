@@ -135,6 +135,30 @@ final class SandboxLiveTests: XCTestCase {
         try assertDenied("echo x > '\(fixture.workspace)/file.txt'", sandbox, in: linked)
     }
 
+    /// Only looks the services up. Never make a keychain call here: if the rule
+    /// were wrong, it could open a dialog on the person's screen.
+    func testKeychainServicesAreOutOfReach() throws {
+        try fixture.write("""
+        #include <stdio.h>
+        #include <servers/bootstrap.h>
+        int main(int count, char **names) {
+            for (int i = 1; i < count; i++) {
+                mach_port_t port = 0;
+                printf("%s %d\\n", names[i], bootstrap_look_up(bootstrap_port, names[i], &port));
+            }
+        }
+        """, to: fixture.root + "/look.c")
+        let look = fixture.root + "/look"
+        let built = try fixture.run(["/usr/bin/cc", "-o", look, look + ".c"])
+        XCTAssertEqual(built.status, 0, built.output)
+        let denied = ["com.apple.SecurityServer", "com.apple.securityd.xpc", "com.apple.securityd.general", "com.apple.authd",
+                      "com.apple.security.agent", "com.apple.security.authhost"]
+        let result = try fixture.run(["/usr/bin/sandbox-exec", "-p", fixture.sandbox(ro: ["~/Library/Keychains"]).profile, look]
+            + denied + ["com.apple.trustd.agent"])
+        // 1100 is BOOTSTRAP_NOT_PRIVILEGED.
+        XCTAssertEqual(result.output, denied.map { "\($0) 1100\n" }.joined() + "com.apple.trustd.agent 0\n")
+    }
+
     func testTheNetwork() throws {
         // Listening is enough: connections wait to be accepted.
         let tcp = socket(AF_INET, SOCK_STREAM, 0)

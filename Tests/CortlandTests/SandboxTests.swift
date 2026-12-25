@@ -148,6 +148,7 @@ final class SandboxTests: XCTestCase {
         for path in [work, work + "/.git", home + "/.claude", home + "/.cache"] {
             XCTAssertTrue(text.contains("(deny file-write-unlink (literal \"\(path)\"))\n"), path)
         }
+        XCTAssertTrue(text.contains("(deny mach-lookup (global-name-regex #\"^com\\.apple\\.(SecurityServer|"), text)
         XCTAssertFalse(text.contains("(deny network*)"))
         XCTAssertTrue(text.hasSuffix("(deny network-outbound (literal \"\(fixture.daemonSocket)\"))\n"), text)
     }

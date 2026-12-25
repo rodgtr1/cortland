@@ -99,6 +99,7 @@ public struct Sandbox: Sendable {
         for rule in rules where rule.mode == .readWrite {
             lines.append("(deny file-write-create (require-all (literal \(Self.quoted(rule.path))) (vnode-type SYMLINK)))")
         }
+        lines.append("(deny mach-lookup (global-name-regex #\"\(Self.keychainServices)\"))")
         if !options.allowNetwork {
             lines.append("(deny network*)")
             if !options.controlSocketPath.isEmpty {
@@ -137,6 +138,13 @@ public struct Sandbox: Sendable {
     }
 
     // MARK: - Rules
+
+    /// The keychain's services, and those that show its and authorization's
+    /// dialogs. With only its files denied, a keychain call can put "Keychain
+    /// Not Found" on the person's screen; without these it can't ask for one.
+    /// trustd isn't here: checking a server's certificate needs it.
+    private static let keychainServices =
+        #"^com\.apple\.(SecurityServer|securityd|secd|systemkeychain|authd|security\.(agent|authhost|KeychainStasher))($|\.)"#
 
     /// Credentials, never readable unless listed in extra_ro or extra_rw.
     public static let sensitiveHomePaths = [
