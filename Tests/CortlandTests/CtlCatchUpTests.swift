@@ -294,6 +294,24 @@ final class CtlCatchUpTests: XCTestCase {
         XCTAssertEqual(sent[4] as NSDictionary, ["action": "verify_run", "wait": false, "full": true, "pane_id": "p9"])
     }
 
+    func testCtlAsksForASandbox() throws {
+        let server = try FakeControlSocket(path: root.appendingPathComponent("c.sock").path) { _ in ["ok": true, "result": [:]] }
+        defer { server.stop() }
+        for args in [["split", "p1", "--sandbox"], ["split", "p1", "--no-network"], ["split", "p1"],
+                     ["sandbox-info"], ["sandbox-info", "p2"]] {
+            let ran = try runCtl(["pane"] + args, socket: server.path, extraEnv: ["CORTLAND_PANE_ID": "p9"])
+            XCTAssertEqual(ran.code, 0, ran.err)
+        }
+        let split: [String: Any] = ["action": "pane_split", "pane_id": "p1", "direction": "right", "focus": true]
+        let sent = server.requests
+        XCTAssertEqual(sent.count, 5)
+        XCTAssertEqual(sent[0] as NSDictionary, split.merging(["sandbox": true]) { $1 } as NSDictionary)
+        XCTAssertEqual(sent[1] as NSDictionary, split.merging(["sandbox": true, "sandbox_network": false]) { $1 } as NSDictionary)
+        XCTAssertEqual(sent[2] as NSDictionary, split as NSDictionary)
+        XCTAssertEqual(sent[3] as NSDictionary, ["action": "pane_sandbox_info", "pane_id": "p9"])
+        XCTAssertEqual(sent[4] as NSDictionary, ["action": "pane_sandbox_info", "pane_id": "p2"])
+    }
+
     func testCtlSaysRestartCortlandWhenAnOlderBuildIsRunning() throws {
         let server = try FakeControlSocket(path: root.appendingPathComponent("c.sock").path) { request in
             if request["action"] as? String == "ping" { return ["ok": true, "result": ["build_id": "0.13.0 (40)"]] }

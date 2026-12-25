@@ -654,7 +654,8 @@ extension DaemonServer {
         let cwd = item.worktree.isEmpty ? root : item.worktree
         queueTrustAgyWorktree(root: root, worktree: cwd, argv: argv)
         switch spawnHeadlessSession(paneId: paneId, cwd: cwd, command: argv, name: "",
-                                    worktreeBranch: item.branch.isEmpty ? nil : item.branch, headless: true) {
+                                    worktreeBranch: item.branch.isEmpty ? nil : item.branch, headless: true,
+                                    sandboxed: false) {
         case .failure(let e):
             putBack()
             return ipcFail("Couldn't open an agent's pane: \(e.description)")

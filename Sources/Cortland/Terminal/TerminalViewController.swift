@@ -836,6 +836,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     private var initialDirectory: String?
     private let paneID: UUID
     private let initialCommand: [String]?
+    private let sandboxChoice: PaneSandboxChoice
+    /// How what runs here is sandboxed; nil when it isn't.
+    private(set) var sandbox: PaneLaunch.SandboxState?
 
     // Reopening a running program.
 
@@ -920,12 +923,14 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         initialDirectory: String? = nil,
         paneID: UUID = UUID(),
         command: [String]? = nil,
+        sandbox: PaneSandboxChoice = PaneSandboxChoice(),
         session: SavedSession? = nil,
         name: String? = nil,
         keepHeadless: Bool = false,
         takeOver: Bool = false
     ) {
         initialName = name
+        sandboxChoice = sandbox
         self.keepHeadless = keepHeadless
         self.takeOver = takeOver
         sessionToReopen = DaemonPty.launcher == nil ? nil : session
@@ -1397,6 +1402,11 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             home: homeDirectory,
             log: { Log.error($0, category: "terminal") }
         )
+        let sandboxConfig = config.sandbox ?? SandboxConfig()
+        let sandboxRequest = sandboxChoice.sandboxed ?? sandboxConfig.enabled ? PaneLaunch.SandboxRequest(
+            config: sandboxConfig, allowNetwork: sandboxChoice.allowNetwork,
+            daemonSocketPath: DaemonPty.launcher?.socketPath ?? ""
+        ) : nil
         let plan = PaneLaunch.build(PaneLaunch.Request(
             paneID: paneID.uuidString.lowercased(),
             shell: shell.path,
@@ -1410,7 +1420,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             termProgramVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
             approvalMode: AgentApprovalState.mode,
             approvalModeFilePath: AgentApprovalState.modeFileURL.path,
-            shimDirectoryPath: ShellIntegration.shimDirectoryURL.path
+            shimDirectoryPath: ShellIntegration.shimDirectoryURL.path,
+            sandbox: sandboxRequest
         ))
 
         let startDirectory = plan.workingDirectory
@@ -1424,7 +1435,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             currentDirectory: startDirectory,
             command: initialCommand,
             sessionID: paneID.uuidString.lowercased(),
-            name: initialName
+            name: initialName,
+            sandbox: plan.sandbox,
+            sandboxMeta: plan.sandboxMeta
         ))
 
         // Publish the initial title/CWD once the process is up. If OSC 7 already
@@ -1443,9 +1456,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     }
 
     /// Runs the pane's program in cortlandd when that's switched on and works,
-    /// else in this process.
+    /// else in this process. A sandboxed one only in cortlandd.
     private func startProgram(_ program: PtyProgram) {
         guard let view = terminalView as? AgentAwareTerminalView else { return }
+        sandbox = sessionToReopen == nil ? program.sandbox : sandboxChoice.running
         if let launcher = DaemonPty.launcher {
             let pty = DaemonPty(
                 launcher: launcher,
@@ -1456,6 +1470,14 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                 },
                 onFailure: { [weak self, weak view] reason, input in
                     guard let view else { return }
+                    if program.sandbox != nil {
+                        self?.unreachableSession = self?.sessionToReopen
+                        let onReopenFailed = self?.sessionToReopen == nil ? nil : self?.onReopenFailed
+                        self?.abandonReopening()
+                        if let onReopenFailed { return onReopenFailed() }
+                        self?.refuseUnsandboxed(program, reason: reason)
+                        return
+                    }
                     Log.error("cortlandd: \(reason); running the pane in the app", category: "terminal")
                     let wasReopening = self?.sessionToReopen != nil
                     self?.unreachableSession = self?.sessionToReopen
@@ -1479,8 +1501,24 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                 reopen(session, in: pty, view: view, otherwise: program)
                 return
             }
+        } else if program.sandbox != nil {
+            return refuseUnsandboxed(program, reason: "it is turned off")
         }
         view.pty.start(program, size: view.getWindowSize())
+    }
+
+    /// The pane stays, saying why nothing runs in it: run in this process, its
+    /// program would have no cortlandd to say that it's sandboxed.
+    private func refuseUnsandboxed(_ program: PtyProgram, reason: String) {
+        Log.error("cortlandd: \(reason); a sandboxed pane wasn't started", category: "terminal")
+        sandbox = program.sandbox
+        // Later, as the pane may still be loading.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let view = terminalView as? AgentAwareTerminalView else { return }
+            view.dataReceived(slice: ArraySlice(("This pane didn't start: sandboxed panes run only in cortlandd, "
+                + "Cortland's background service, which isn't available (\(reason)).\r\n").utf8))
+            programDidExit(code: 127)
+        }
     }
 
     // MARK: - Reopening a running program

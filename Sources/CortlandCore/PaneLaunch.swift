@@ -1,3 +1,4 @@
+import CortlandDaemonProtocol
 import CortlandProof
 import Darwin
 import Foundation
@@ -34,6 +35,8 @@ public enum PaneLaunch {
         public var approvalMode: ApprovalMode
         public var approvalModeFilePath: String
         public var shimDirectoryPath: String
+        /// Nil: the program runs unsandboxed.
+        public var sandbox: SandboxRequest?
 
         public init(
             paneID: String,
@@ -48,7 +51,8 @@ public enum PaneLaunch {
             termProgramVersion: String? = nil,
             approvalMode: ApprovalMode = .ask,
             approvalModeFilePath: String = PaneLaunch.defaultApprovalModeFilePath(),
-            shimDirectoryPath: String = PaneLaunch.defaultShimDirectoryPath()
+            shimDirectoryPath: String = PaneLaunch.defaultShimDirectoryPath(),
+            sandbox: SandboxRequest? = nil
         ) {
             self.paneID = paneID
             self.shell = shell
@@ -63,6 +67,50 @@ public enum PaneLaunch {
             self.approvalMode = approvalMode
             self.approvalModeFilePath = approvalModeFilePath
             self.shimDirectoryPath = shimDirectoryPath
+            self.sandbox = sandbox
+        }
+    }
+
+    /// Runs the pane's program in Cortland's sandbox (`Sandbox`).
+    public struct SandboxRequest: Sendable {
+        /// `[sandbox]`, with its profiles.
+        public var config: SandboxConfig
+        /// Nil: `[sandbox] allow_network`. A matching profile can still turn it off.
+        public var allowNetwork: Bool?
+        /// cortlandd's PTY socket, which the program can't reach.
+        public var daemonSocketPath: String
+
+        public init(config: SandboxConfig, allowNetwork: Bool? = nil, daemonSocketPath: String) {
+            self.config = config
+            self.allowNetwork = allowNetwork
+            self.daemonSocketPath = daemonSocketPath
+        }
+    }
+
+    /// How a pane is sandboxed. Its session's `meta` records it, under the
+    /// Linux app's names.
+    public struct SandboxState: Codable, Equatable, Sendable {
+        /// The workspace; "" when there's none to write (a pane in the home folder).
+        public var root: String
+        public var allowNetwork: Bool
+        /// The workspace is a repository whose git config the program can't write.
+        public var gitConfigProtected: Bool
+
+        /// `root`, or nil when there's none.
+        public var workspace: String? { root.isEmpty ? nil : root }
+
+        public init(root: String, allowNetwork: Bool, gitConfigProtected: Bool) {
+            self.root = root
+            self.allowNetwork = allowNetwork
+            self.gitConfigProtected = gitConfigProtected
+        }
+
+        /// Nil when `meta` is an unsandboxed session's.
+        public init?(meta: [String: JSONValue]) {
+            guard meta["sandbox"]?.boolValue == true else { return nil }
+            self.init(root: meta["sandboxRoot"]?.stringValue ?? "",
+                      allowNetwork: meta["sandboxAllowNetwork"]?.boolValue ?? false,
+                      gitConfigProtected: meta["sandboxGitConfigProtected"]?.boolValue ?? false)
         }
     }
 
@@ -73,6 +121,26 @@ public enum PaneLaunch {
         public let environment: [String]
         public let workingDirectory: String
         public let injectedCommand: [String]?
+        /// How it's sandboxed; nil when it isn't.
+        public var sandbox: SandboxState?
+        /// The rules it's sandboxed by, for `pane sandbox-info`.
+        public var sandboxRules: [Sandbox.Rule] = []
+
+        /// What the session's `meta` says of the sandbox; empty without one.
+        /// The rules are kept because they can't be worked out again later: the
+        /// config and the repositories in the workspace may have changed.
+        public var sandboxMeta: [String: JSONValue] {
+            guard let sandbox else { return [:] }
+            return [
+                "sandbox": .bool(true),
+                "sandboxRoot": .string(sandbox.root),
+                "sandboxAllowNetwork": .bool(sandbox.allowNetwork),
+                "sandboxGitConfigProtected": .bool(sandbox.gitConfigProtected),
+                "sandboxRules": .array(sandboxRules.map {
+                    .object(["path": .string($0.path), "mode": .string($0.mode.rawValue)])
+                }),
+            ]
+        }
     }
 
     public static func defaultLoginShell() -> String {
@@ -336,6 +404,9 @@ public enum PaneLaunch {
             "CORTLAND_SHIM_DIR",
             ProofFolder.environmentKey,
             activeApprovalReviewerEnvVar,
+            // One inherited would be another pane's.
+            "CORTLAND_SANDBOX",
+            "CORTLAND_SANDBOX_ROOT",
         ]
 
         var environment = request.baseEnvironment.filter { entry in
@@ -343,6 +414,7 @@ public enum PaneLaunch {
             let key = String(entry[..<eq])
             return !managedKeys.contains(key)
         }
+        let sandbox = request.sandbox.map { preparedSandbox($0, for: request, in: workingDirectory, environment: &environment) }
         if !environment.contains(where: { $0.hasPrefix("TERM=") }) {
             environment.append("TERM=xterm-256color")
         }
@@ -392,23 +464,83 @@ public enum PaneLaunch {
                 ),
                 flags: agyFlags
             )
-            return Plan(
+            return sandboxed(Plan(
                 executable: shell,
                 args: ["-i", "-c", workerLaunchScript, shellIdiom] + injected,
                 execName: shellIdiom,
                 environment: environment,
                 workingDirectory: workingDirectory,
                 injectedCommand: injected
-            )
+            ), in: sandbox)
         } else {
-            return Plan(
+            return sandboxed(Plan(
                 executable: shell,
                 args: request.shellArguments,
                 execName: shellIdiom,
                 environment: environment,
                 workingDirectory: workingDirectory,
                 injectedCommand: nil
-            )
+            ), in: sandbox)
         }
+    }
+
+    // MARK: - Sandbox
+
+    private static let sandboxExec = "/usr/bin/sandbox-exec"
+    /// Shells that `-l` makes login shells, with other arguments after it.
+    private static let shellsWithLoginFlag: Set<String> = ["sh", "bash", "zsh", "ksh", "dash", "fish", "nu"]
+
+    /// The sandbox a pane in `directory` gets. Takes what isn't on the allowlist
+    /// out of `environment`, the pane's inherited one.
+    private static func preparedSandbox(
+        _ sandbox: SandboxRequest, for request: Request, in directory: String, environment: inout [String]
+    ) -> (state: SandboxState, sandbox: Sandbox) {
+        let home = request.homeDirectory
+        // No project: the home folder or one holding it, which Sandbox doesn't open.
+        let project = ApprovalPolicy.projectRoot(from: directory, home: home).map { Sandbox.realPath($0) }
+        let profile = project.flatMap { sandbox.config.profile(workspaceRoot: $0, home: home) }
+
+        func name(_ entry: String) -> String { String(entry.prefix { $0 != "=" }) }
+        let dropped = Set(Sandbox.environmentToUnset(environment.map(name), keep: sandbox.config.env + (profile?.env ?? [])))
+        environment.removeAll { dropped.contains(name($0)) }
+        let temporary = environment.first { $0.hasPrefix("TMPDIR=/") }.map { String($0.dropFirst("TMPDIR=".count)) }
+
+        let allowNetwork = (sandbox.allowNetwork ?? sandbox.config.allowNetwork) && profile?.allowNetwork != false
+        let built = Sandbox(Sandbox.Options(
+            workspaceRoot: project ?? home,
+            allowNetwork: allowNetwork,
+            extraReadWrite: sandbox.config.extraReadWrite + (profile?.extraReadWrite ?? []),
+            extraReadOnly: sandbox.config.extraReadOnly + (profile?.extraReadOnly ?? []),
+            home: home,
+            temporaryDirectory: temporary ?? NSTemporaryDirectory(),
+            controlSocketPath: request.socketPath,
+            daemonSocketPath: sandbox.daemonSocketPath
+        ))
+        let state = SandboxState(root: project ?? "", allowNetwork: allowNetwork,
+                                 gitConfigProtected: project != nil && built.gitConfigProtected)
+        return (state, built)
+    }
+
+    /// `plan`, run by sandbox-exec, which replaces itself with the program.
+    private static func sandboxed(_ plan: Plan, in sandbox: (state: SandboxState, sandbox: Sandbox)?) -> Plan {
+        guard let sandbox else { return plan }
+        var environment = plan.environment
+        for (key, value) in Sandbox.environmentToSet where !environment.contains(where: { $0.hasPrefix(key + "=") }) {
+            environment.append("\(key)=\(value)")
+        }
+        environment.append("CORTLAND_SANDBOX=1")
+        environment.append("CORTLAND_SANDBOX_ROOT=\(sandbox.state.root)")
+        // sandbox-exec names the program by its path, so "-zsh" can't say it's a login shell.
+        let login = shellsWithLoginFlag.contains((plan.executable as NSString).lastPathComponent) ? ["-l"] : []
+        return Plan(
+            executable: sandboxExec,
+            args: ["-p", sandbox.sandbox.profile, plan.executable] + login + plan.args,
+            execName: (sandboxExec as NSString).lastPathComponent,
+            environment: environment,
+            workingDirectory: plan.workingDirectory,
+            injectedCommand: plan.injectedCommand,
+            sandbox: sandbox.state,
+            sandboxRules: sandbox.sandbox.describe()
+        )
     }
 }

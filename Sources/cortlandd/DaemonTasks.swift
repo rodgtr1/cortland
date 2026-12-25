@@ -1786,6 +1786,11 @@ extension DaemonServer {
             argv = parsed
         }
 
+        for key in ["sandbox", "sandbox_network"] where req[key] != nil && req[key]?.boolValue == nil {
+            failAndRollback("Invalid arguments for command: pane_split")
+            return
+        }
+
         let branch = req["worktree"]?.stringValue
         if req["worktree"] != nil {
             guard let branch, WorktreeCore.isValidBranchName(branch) else {
@@ -1912,7 +1917,9 @@ extension DaemonServer {
                 command: argv,
                 name: name,
                 worktreeBranch: branch,
-                headless: headless
+                headless: headless,
+                sandboxed: req["sandbox"]?.boolValue ?? self.sandboxConfig.enabled,
+                sandboxNetwork: req["sandbox_network"]?.boolValue
             )
             switch spawnResult {
             case .failure(let err):
@@ -1964,13 +1971,16 @@ extension DaemonServer {
         finishHeadless(cwd.isEmpty ? cleanSourceDir : cwd)
     }
 
+    /// - Parameter sandboxNetwork: nil for what `[sandbox]` says.
     func spawnHeadlessSession(
         paneId: String,
         cwd: String,
         command: [String]?,
         name: String,
         worktreeBranch: String?,
-        headless: Bool = false
+        headless: Bool = false,
+        sandboxed: Bool,
+        sandboxNetwork: Bool? = nil
     ) -> Result<Session, DaemonError> {
         let baseEnv: [String]
         if !windowEnv.isEmpty {
@@ -2008,13 +2018,15 @@ extension DaemonServer {
             termProgramVersion: windowTermProgramVersion,
             approvalMode: effectiveMode,
             approvalModeFilePath: modeFilePath,
-            shimDirectoryPath: windowShimDirectoryPath ?? PaneLaunch.defaultShimDirectoryPath(home: home)
+            shimDirectoryPath: windowShimDirectoryPath ?? PaneLaunch.defaultShimDirectoryPath(home: home),
+            sandbox: sandboxed ? PaneLaunch.SandboxRequest(
+                config: sandboxConfig, allowNetwork: sandboxNetwork, daemonSocketPath: config.socketPath
+            ) : nil
         ))
 
-        var meta: [String: JSONValue] = [
-            "paneId": .string(paneId),
-            "cwd": .string(plan.workingDirectory),
-        ]
+        var meta: [String: JSONValue] = plan.sandboxMeta
+        meta["paneId"] = .string(paneId)
+        meta["cwd"] = .string(plan.workingDirectory)
         if !name.isEmpty { meta["name"] = .string(name) }
         if let command, !command.isEmpty {
             meta["argv"] = .array(command.map { .string($0) })

@@ -194,6 +194,9 @@ final class Session {
         return ""
     }
 
+    /// How it's sandboxed; nil when it isn't.
+    var sandbox: PaneLaunch.SandboxState? { PaneLaunch.SandboxState(meta: meta) }
+
     /// What its pane was opened to run.
     var launchArgv: [String] { (meta["argv"]?.arrayValue ?? []).compactMap(\.stringValue) }
 
@@ -379,7 +382,7 @@ final class DaemonServer {
     var checksLater: [() -> Void] = []
     /// config.toml's [verify] table.
     var verifyConfig: VerifyConfig?
-    /// config.toml's [sandbox] table. Nothing uses it yet.
+    /// config.toml's [sandbox] table.
     var sandboxConfig = SandboxConfig()
     /// Heavy checks: at most `[queue] heavy_checks` at once per repository
     /// (DaemonGate.swift).

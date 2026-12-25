@@ -330,7 +330,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             worker: worker?.id,
             role: worker.flatMap { $0.role.isEmpty ? nil : $0.role },
             taskStatus: worker?.status,
-            leads: desk.tasks.values.first { $0.leadPane == pane.id && !$0.done }?.id
+            leads: desk.tasks.values.first { $0.leadPane == pane.id && !$0.done }?.id,
+            sandboxed: pane.terminalViewController?.sandbox != nil,
+            sandboxRoot: pane.terminalViewController?.sandbox?.workspace
         )
     }
 
@@ -631,9 +633,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 paneID = resolved
             }
             handlePaneCurrent(paneID: paneID, completion: completion)
-        case .paneSplit(let ref, let direction, let cwd, let command, let focus, let worktree, let name, let report):
+        case .paneSplit(let ref, let direction, let cwd, let command, let focus, let worktree, let name, let report, let sandbox, let sandboxNetwork):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
-            handlePaneSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, worktree: worktree, name: name, report: report, callerPID: callerPID, completion: completion)
+            handlePaneSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, worktree: worktree, name: name, report: report, sandbox: PaneSandboxChoice(sandboxed: sandbox, allowNetwork: sandboxNetwork), callerPID: callerPID, completion: completion)
         case .paneMessage(let ref, let text):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneMessage(to: paneID, text: text, callerPID: callerPID, completion: completion)
@@ -1446,7 +1448,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             sinceS: max(0, Int(now.timeIntervalSince(pane.agentStateChangedAt))),
             costUSD: usage?.estimatedCostUSD(rates: telemetryRates),
             worktree: pane.isInWorktree ? pane.gitBranch : nil,
-            name: pane.name
+            name: pane.name,
+            sandboxed: pane.terminalViewController?.sandbox != nil,
+            sandboxRoot: pane.terminalViewController?.sandbox?.workspace
         )
     }
 
@@ -1557,6 +1561,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         worktree: String?,
         name: String?,
         report: Bool = false,
+        sandbox: PaneSandboxChoice = PaneSandboxChoice(),
         callerPID: pid_t = 0,
         onCreated: (@MainActor (PaneModel) -> Void)? = nil,
         completion: @escaping @Sendable (IPCResponse) -> Void
@@ -1585,7 +1590,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             return
         }
         guard let branch = worktree else {
-            completeSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, name: name, onCreated: onCreated, completion: completion)
+            completeSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, name: name, sandbox: sandbox, onCreated: onCreated, completion: completion)
             return
         }
         // Creating the worktree shells out to git (checks out files), so do
@@ -1605,7 +1610,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                         completion(IPCResponse(ok: false, error: "Window closed before split completed"))
                         return
                     }
-                    self.completeSplit(paneID: paneID, direction: direction, cwd: worktreePath, command: command, focus: focus, name: name, onCreated: onCreated, completion: completion)
+                    self.completeSplit(paneID: paneID, direction: direction, cwd: worktreePath, command: command, focus: focus, name: name, sandbox: sandbox, onCreated: onCreated, completion: completion)
                 case .failure(let error):
                     completion(IPCResponse(ok: false, error: Self.worktreeErrorMessage(error)))
                 }
@@ -2010,6 +2015,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         command: [String]?,
         focus: Bool,
         name: String?,
+        sandbox: PaneSandboxChoice,
         onCreated: (@MainActor (PaneModel) -> Void)? = nil,
         completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
@@ -2022,6 +2028,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             targetPaneID: paneID,
             initialDirectory: cwd,
             command: command,
+            sandbox: sandbox,
             focus: focus
         ) else {
             completion(IPCResponse(ok: false, error: "Unable to split pane (the tab may be at its pane limit)"))

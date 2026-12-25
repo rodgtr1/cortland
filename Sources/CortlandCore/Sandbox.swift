@@ -121,15 +121,7 @@ public struct Sandbox: Sendable {
     /// Folders that can't be moved or removed: the writable ones, and those in
     /// them that lead to something protected.
     private var pinnedFolders: [String] {
-        let modes = Dictionary(uniqueKeysWithValues: rules.map { ($0.path, $0.mode) })
-        func mode(of path: String) -> Mode? {
-            var path = path
-            while path != "/" {
-                if let mode = modes[path] { return mode }
-                path = Self.parent(path)
-            }
-            return modes[path]
-        }
+        let modes = modes
         let devices = Self.devices
         var out: Set<String> = []
         for rule in rules {
@@ -137,13 +129,34 @@ public struct Sandbox: Sendable {
             if rule.mode == .readWrite, !rule.path.hasSuffix("/.claude.json"), !devices.contains(rule.path) { out.insert(rule.path) }
             var folder = Self.parent(rule.path)
             while folder != "/" {
-                if mode(of: folder) == .readWrite { out.insert(folder) }
+                if Self.mode(of: folder, in: modes) == .readWrite { out.insert(folder) }
                 folder = Self.parent(folder)
             }
         }
         return out.sorted()
     }
 
+    private var modes: [String: Mode] { Dictionary(uniqueKeysWithValues: rules.map { ($0.path, $0.mode) }) }
+
+    /// What the rules allow at `path`: the closest one's mode.
+    private static func mode(of path: String, in modes: [String: Mode]) -> Mode? {
+        var path = path
+        while path != "/" {
+            if let mode = modes[path] { return mode }
+            path = parent(path)
+        }
+        return modes[path]
+    }
+
+    /// The workspace is in a git repository whose config can't be written in
+    /// here, so running git there outside the sandbox can't run what an agent
+    /// inside it chose.
+    public var gitConfigProtected: Bool {
+        let workspace = Self.realPath(options.workspaceRoot)
+        let dotGit = Self.join(workspace, ".git")
+        guard let gitDir = Self.isFolder(dotGit) ? dotGit : Self.gitCommonDir(workspaceRoot: workspace) else { return false }
+        return Self.mode(of: Self.realPath(Self.join(gitDir, "config")), in: modes) != .readWrite
+    }
 
     /// A string in a profile.
     private static func quoted(_ text: String) -> String {
@@ -420,7 +433,7 @@ public struct Sandbox: Sendable {
     private static func name(_ path: String) -> String { (path as NSString).lastPathComponent }
 
     /// Whether `path` is `root` or inside it, by whole components.
-    private static func isWithin(_ path: String, _ root: String) -> Bool {
+    static func isWithin(_ path: String, _ root: String) -> Bool {
         path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
     }
 
@@ -501,7 +514,7 @@ public struct Sandbox: Sendable {
     }
 }
 
-/// `[sandbox]`, read by the app and cortlandd alike. Nothing uses it yet.
+/// `[sandbox]`, read by the app and cortlandd alike.
 public struct SandboxConfig: Codable, Equatable, Sendable {
     /// New panes start sandboxed.
     public var enabled = false
@@ -546,6 +559,20 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
                       extraReadOnly: c.configValue([String].self, forKey: .extraReadOnly) ?? [],
                       env: c.configValue([String].self, forKey: .env) ?? [],
                       allowNetwork: c.configValue(Bool.self, forKey: .allowNetwork) ?? true)
+        }
+    }
+
+    /// The first `[[sandbox.profile]]` whose path holds the workspace, or the
+    /// repository it's a linked worktree of.
+    public func profile(workspaceRoot: String, home: String) -> Profile? {
+        let workspace = Sandbox.realPath(workspaceRoot)
+        let common = Sandbox.gitCommonDir(workspaceRoot: workspace)
+        return profiles?.first { profile in
+            let path = profile.path.trimmingCharacters(in: .whitespaces)
+            let full = path == "~" || path.hasPrefix("~/") ? home + path.dropFirst() : path
+            guard full.hasPrefix("/") else { return false }
+            let root = Sandbox.realPath(full)
+            return Sandbox.isWithin(workspace, root) || common.map { Sandbox.isWithin($0, root) } == true
         }
     }
 

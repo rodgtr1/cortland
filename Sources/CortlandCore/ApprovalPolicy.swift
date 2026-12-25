@@ -130,9 +130,10 @@ public struct SessionApprovals: Sendable {
 ///   1. the pane's own proof folder, always allowed: it isn't the person's code
 ///   2. `always_ask` globs (fail closed on invalid patterns)
 ///   3. session "approve & remember" allowances
-///   4. worktree-scoped auto-approve
-///   5. `auto_allow` globs (ignore over-broad or invalid patterns)
-///   6. the mode: full access allows any path, the Auto modes one inside the
+///   4. a sandboxed pane's workspace (`[sandbox] auto_approve`)
+///   5. worktree-scoped auto-approve
+///   6. `auto_allow` globs (ignore over-broad or invalid patterns)
+///   7. the mode: full access allows any path, the Auto modes one inside the
 ///      pane's project (or a queue item's evidence folder), ask none
 public enum ApprovalPolicy {
     public enum Decision: Equatable, Sendable { case ask(AskReason), allow }
@@ -192,6 +193,7 @@ public enum ApprovalPolicy {
         autoAllow: [String],
         alwaysAsk: [String],
         session: SessionApprovals,
+        sandboxRoot: String? = nil,
         workingRoot: String? = nil,
         worktreeAutoApprove: Bool = false,
         projectRoot: String? = nil,
@@ -209,6 +211,11 @@ public enum ApprovalPolicy {
             }
         }
         if session.allows(canonicalPath) { return .allow }
+        // The sandbox already keeps the agent to its workspace, so an edit
+        // there is one it could make anyway.
+        if let sandboxRoot, isPath(canonicalPath, withinRoot: canonical(sandboxRoot)) {
+            return .allow
+        }
         if worktreeAutoApprove, let workingRoot,
            isPath(canonicalPath, withinRoot: canonical(workingRoot)) {
             return .allow

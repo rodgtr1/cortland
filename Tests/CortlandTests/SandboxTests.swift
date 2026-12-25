@@ -14,8 +14,8 @@ struct SandboxFixture {
     var controlSocket: String { root + "/c.sock" }
     var daemonSocket: String { root + "/d.sock" }
 
-    init() throws {
-        let folder = FileManager.default.temporaryDirectory.path + "/cortland-sb-" + UUID().uuidString.prefix(8)
+    init(in parent: String = FileManager.default.temporaryDirectory.path) throws {
+        let folder = parent + "/cortland-sb-" + UUID().uuidString.prefix(8)
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
         // As Seatbelt sees it: /private/var, not /var.
         let real = try XCTUnwrap(realpath(folder, nil))

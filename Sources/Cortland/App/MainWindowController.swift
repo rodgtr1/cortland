@@ -2431,6 +2431,11 @@ extension MainWindowController: AutomationHost {
 
     var diffContextLines: Int { config.diff.contextLines }
 
+    func approvedSandboxWorkspace(forPane paneID: UUID?) -> String? {
+        guard let paneID, config.sandbox?.autoApprove ?? true else { return nil }
+        return tabs.lazy.flatMap(\.panes).first { $0.id == paneID }?.terminalViewController?.sandbox?.workspace
+    }
+
     /// Working directory of the pane with `paneID`, searched across all tabs, or
     /// nil when it can't be found. Feeds worktree-scoped auto-approve.
     func workingDirectory(forPane paneID: UUID?) -> String? {

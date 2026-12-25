@@ -1,3 +1,4 @@
+import CortlandCore
 import CortlandDaemonProtocol
 import Foundation
 
@@ -13,6 +14,8 @@ nonisolated struct HeadlessWorker: Equatable {
     var branch: String?
     /// It runs a command rather than a shell.
     var isCommand = false
+    /// How it's sandboxed; nil when it isn't.
+    var sandbox: PaneLaunch.SandboxState?
     var state: AgentState = .idle
     var stateChangedAt = Date()
     var startedAt = Date()
@@ -143,6 +146,7 @@ nonisolated struct HeadlessWorkers: Equatable {
         worker.name = meta["name"]?.stringValue ?? ""
         worker.cwd = meta["cwd"]?.stringValue ?? ""
         worker.branch = meta["worktreeBranch"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        worker.sandbox = PaneLaunch.SandboxState(meta: meta)
         worker.isCommand = !(meta["argv"]?.arrayValue ?? []).isEmpty || meta["command"]?.stringValue?.isEmpty == false
         if let ms = meta["startedAtMs"]?.doubleValue, ms > 0 {
             worker.startedAt = Date(timeIntervalSince1970: ms / 1000)

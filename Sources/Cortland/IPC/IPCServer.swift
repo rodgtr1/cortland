@@ -65,11 +65,16 @@ nonisolated struct IPCCommand: Codable, Sendable {
     let brief: Bool?
     /// `task_spawn`: start the worker with no pane (only cortlandd can).
     var headless: Bool? = nil
+    /// `pane_split`: start the new pane sandboxed, and with the network or not.
+    /// Nil: what `[sandbox]` says.
+    var sandbox: Bool? = nil
+    var sandboxNetwork: Bool? = nil
     /// `verify_run`: answer when the checks finish rather than when they start.
     var wait: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief, headless, wait, accepted, remember
+        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief, headless, wait, accepted, remember, sandbox
+        case sandboxNetwork = "sandbox_network"
         case doneWhen = "done_when"
         case paneID = "pane_id"
         case timeoutMS = "timeout_ms"
@@ -128,6 +133,8 @@ nonisolated struct IPCCommand: Codable, Sendable {
         doneWhen = try c.decodeIfPresent(String.self, forKey: .doneWhen)
         brief = try c.decodeIfPresent(Bool.self, forKey: .brief)
         headless = try c.decodeIfPresent(Bool.self, forKey: .headless)
+        sandbox = try c.decodeIfPresent(Bool.self, forKey: .sandbox)
+        sandboxNetwork = try c.decodeIfPresent(Bool.self, forKey: .sandboxNetwork)
         wait = try c.decodeIfPresent(Bool.self, forKey: .wait)
     }
 }
@@ -156,9 +163,13 @@ nonisolated struct IPCPaneInfo: Codable, Sendable {
     var taskStatus: String? = nil
     /// For the lead of an open task: that task's id.
     var leads: String? = nil
+    /// Whether it runs in Cortland's sandbox, and the workspace it can write.
+    var sandboxed = false
+    var sandboxRoot: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case type, cwd, focused, name, tab, parent, task, worker, role, leads
+        case type, cwd, focused, name, tab, parent, task, worker, role, leads, sandboxed
+        case sandboxRoot = "sandbox_root"
         case paneID = "pane_id"
         case shortID = "short_id"
         case taskStatus = "task_status"
@@ -216,6 +227,9 @@ nonisolated struct IPCAgentInfo: Codable, Sendable {
     let worktree: String?
     /// The pane's name; omitted when unnamed.
     var name: String? = nil
+    /// As in `IPCPaneInfo`.
+    var sandboxed = false
+    var sandboxRoot: String? = nil
     /// `agent_summary` only (Linux protocol §13.6), each omitted when unknown:
     /// the session's title, the pane's directory, its repository's folder
     /// name and branch, the agent's last reply, and the question it's asking.
@@ -227,7 +241,8 @@ nonisolated struct IPCAgentInfo: Codable, Sendable {
     var question: IPCAgentQuestion? = nil
 
     enum CodingKeys: String, CodingKey {
-        case tab, agent, state, worktree, name, title, cwd, repo, branch, question
+        case tab, agent, state, worktree, name, title, cwd, repo, branch, question, sandboxed
+        case sandboxRoot = "sandbox_root"
         case paneID = "pane_id"
         case tabID = "tab_id"
         case sinceS = "since_s"
@@ -504,7 +519,8 @@ nonisolated enum IPCCommandType {
     /// Raise the window on the next agent that needs the person.
     case focusAttention
     case paneCurrent(paneID: PaneRef?)
-    case paneSplit(paneID: PaneRef, direction: SplitDirection, cwd: String?, command: [String]?, focus: Bool, worktree: String?, name: String?, report: Bool = false)
+    case paneSplit(paneID: PaneRef, direction: SplitDirection, cwd: String?, command: [String]?, focus: Bool, worktree: String?, name: String?, report: Bool = false,
+                   sandbox: Bool? = nil, sandboxNetwork: Bool? = nil)
     case paneMessage(paneID: PaneRef, text: String)
     case waitChildren(paneID: PaneRef?, timeoutMS: Int)
     case task(TaskCommand)
@@ -647,7 +663,9 @@ nonisolated enum IPCCommandType {
                 focus: command.focus ?? true,
                 worktree: worktree,
                 name: command.name,
-                report: command.report ?? false
+                report: command.report ?? false,
+                sandbox: command.sandbox,
+                sandboxNetwork: command.sandboxNetwork
             ))
         case "pane_focus":
             guard let paneID = PaneRef(command.paneID) else { return .invalidArguments }

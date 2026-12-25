@@ -281,6 +281,7 @@ class PaneSplitController: NSViewController {
         targetPaneID: UUID? = nil,
         initialDirectory: String? = nil,
         command: [String]? = nil,
+        sandbox: PaneSandboxChoice = PaneSandboxChoice(),
         focus: Bool = true,
         pane prebuiltPane: PaneModel? = nil
     ) -> PaneModel? {
@@ -333,7 +334,8 @@ class PaneSplitController: NSViewController {
             newPane.createTerminalViewController(
                 config: config(),
                 initialDirectory: currentDirectory,
-                command: command
+                command: command,
+                sandbox: sandbox
             )
         }
 

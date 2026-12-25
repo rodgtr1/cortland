@@ -1,3 +1,4 @@
+import CortlandCore
 import Foundation
 
 /// Snapshot of the open tabs/panes, persisted across launches.
@@ -13,6 +14,9 @@ nonisolated struct SessionPaneState: Codable, Equatable, Sendable {
     var name: String? = nil
     /// The program running in cortlandd, when there is one.
     var session: SavedSession? = nil
+    /// How the pane is sandboxed; nil when it isn't. A new shell in its place
+    /// is sandboxed too.
+    var sandbox: PaneLaunch.SandboxState? = nil
 
     /// Whether this app can reopen it.
     var isRestorable: Bool {

@@ -117,7 +117,7 @@ final class DaemonPty: PtyBackend {
         spawnSize = TerminalSize(size)
         self.size = spawnSize
         // What reopening it needs, should session.json not know it.
-        var meta: [String: JSONValue] = [:]
+        var meta = program.sandboxMeta
         if let command = program.command { meta["argv"] = .array(command.map(JSONValue.string)) }
         if let id = program.sessionID { meta["paneId"] = .string(id) }
         if let name = program.name { meta["name"] = .string(name) }

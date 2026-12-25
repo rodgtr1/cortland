@@ -749,8 +749,9 @@ extension DaemonServer {
         let taken = orderedSessions().map(\.paneId)
         let paneId = PaneNames.newPaneID(taken: taken).uuidString.lowercased()
         queueTrustAgyWorktree(root: root, worktree: worktree, argv: baseArgv)
+        // Queue workers aren't sandboxed yet, whatever [sandbox] says.
         switch spawnHeadlessSession(paneId: paneId, cwd: worktree, command: argv, name: name,
-                                    worktreeBranch: branch, headless: true) {
+                                    worktreeBranch: branch, headless: true, sandboxed: false) {
         case .failure(let e):
             return .failure(QueueError(e.description))
         case .success(let session):

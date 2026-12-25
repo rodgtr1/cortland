@@ -517,6 +517,13 @@ struct CortlandCtl {
                 request["pane_id"] = paneID
             }
             return request
+        case "sandbox-info":
+            guard args.count <= 2 else { throw CLIError("pane sandbox-info takes at most one pane") }
+            var request: [String: Any] = ["action": "pane_sandbox_info"]
+            if let paneID = args.count == 2 ? args[1] : ProcessInfo.processInfo.environment["CORTLAND_PANE_ID"] {
+                request["pane_id"] = paneID
+            }
+            return request
         case "split":
             guard args.count >= 2 else { throw CLIError("pane split requires a pane ID") }
             var request: [String: Any] = [
@@ -542,6 +549,11 @@ struct CortlandCtl {
                     request["worktree"] = args[index]
                 case "--no-focus":
                     request["focus"] = false
+                case "--sandbox":
+                    request["sandbox"] = true
+                case "--no-network":
+                    request["sandbox"] = true
+                    request["sandbox_network"] = false
                 case "--name":
                     index += 1
                     guard index < args.count else { throw CLIError("--name requires a name") }
@@ -1352,7 +1364,7 @@ struct CortlandCtl {
     }
 
     private static func shouldPrintJSON(_ args: [String]) -> Bool {
-        args.first == "pane" && args.count > 1 && ["list", "current", "split", "focus", "rename"].contains(args[1])
+        args.first == "pane" && args.count > 1 && ["list", "current", "split", "focus", "rename", "sandbox-info"].contains(args[1])
     }
 
     private static func printCompactJSON(_ value: Any) {
@@ -1392,7 +1404,13 @@ struct CortlandCtl {
           Every <pane> takes a pane id, a short id (482 or #482, shown on the tab
           or the pane's header), a pane's name, or the title of a tab with one pane.
           pane list | current
-          pane split <pane> [--direction right|down] [--cwd dir] [--worktree branch] [--name name] [--no-focus] [--exec command args...]
+          pane split <pane> [--direction right|down] [--cwd dir] [--worktree branch] [--name name] [--no-focus]
+                     [--sandbox] [--no-network] [--exec command args...]
+                              --sandbox (experimental): the new pane can write only its
+                              repository or worktree, temporary folders, caches and agent
+                              state, and can't read credentials such as ~/.ssh
+                              --no-network also cuts it off from the network (implies --sandbox)
+          pane sandbox-info [pane]                         whether a pane is sandboxed, and its rules, as JSON
           pane rename <pane> [name]                        name a pane; no name clears it
           pane focus|close <pane>
           pane send-text <pane> <text> | send-key <pane> <key> | run <pane> <command>

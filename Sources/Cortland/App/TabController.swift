@@ -573,6 +573,7 @@ final class TabController: NSObject {
         pane.createTerminalViewController(
             config: config,
             initialDirectory: Self.validatedRestoredDirectory(session.cwd),
+            sandbox: PaneSandboxChoice(running: PaneLaunch.SandboxState(meta: session.meta ?? [:])),
             session: SavedSession(id: session.sessionId, command: isCommand ? true : nil,
                                   agentState: saved?.session?.agentState, hooks: saved?.session?.hooks)
         )
@@ -597,6 +598,7 @@ final class TabController: NSObject {
         pane.createTerminalViewController(
             config: config,
             initialDirectory: Self.validatedRestoredDirectory(worker.cwd),
+            sandbox: PaneSandboxChoice(running: worker.sandbox),
             session: SavedSession(id: worker.sessionID, command: worker.isCommand ? true : nil),
             keepHeadless: keepHeadless,
             takeOver: takeOver
@@ -737,6 +739,7 @@ final class TabController: NSObject {
             pane.createTerminalViewController(
                 config: config,
                 initialDirectory: Self.validatedRestoredDirectory(worker.cwd),
+                sandbox: PaneSandboxChoice(running: worker.sandbox),
                 session: SavedSession(id: worker.sessionID, command: worker.isCommand ? true : nil),
                 keepHeadless: false,
                 takeOver: false
@@ -815,7 +818,8 @@ final class TabController: NSObject {
                         url: nil,
                         id: pane.id.uuidString.lowercased(),
                         name: pane.name,
-                        session: pane.terminalViewController?.savedSession
+                        session: pane.terminalViewController?.savedSession,
+                        sandbox: pane.terminalViewController?.sandbox
                     )
                 case .editor:
                     guard let path = pane.editorViewController?.sessionPath else { return nil }
@@ -945,6 +949,7 @@ final class TabController: NSObject {
             // otherwise fall back to the default start directory.
             pane.createTerminalViewController(config: config,
                                               initialDirectory: Self.validatedRestoredDirectory(paneState.cwd),
+                                              sandbox: PaneSandboxChoice(running: paneState.sandbox),
                                               session: paneState.session)
             tab.panes.append(pane)
         }

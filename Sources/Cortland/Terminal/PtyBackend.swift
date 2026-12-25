@@ -1,3 +1,5 @@
+import CortlandCore
+import CortlandDaemonProtocol
 import Darwin
 import Foundation
 import SwiftTerm
@@ -16,6 +18,28 @@ struct PtyProgram {
     var sessionID: String? = nil
     /// The pane's name, when it has one.
     var name: String? = nil
+    /// How it's sandboxed; nil when it isn't. Only cortlandd runs one that is.
+    var sandbox: PaneLaunch.SandboxState? = nil
+    /// `PaneLaunch.Plan.sandboxMeta`.
+    var sandboxMeta: [String: JSONValue] = [:]
+}
+
+/// Whether a new pane is sandboxed.
+struct PaneSandboxChoice {
+    /// Nil: `[sandbox] enabled`.
+    var sandboxed: Bool? = nil
+    /// Nil: `[sandbox] allow_network`.
+    var allowNetwork: Bool? = nil
+    /// How the program the pane reopens is sandboxed.
+    var running: PaneLaunch.SandboxState? = nil
+}
+
+extension PaneSandboxChoice {
+    /// For a pane that reopens a program: a new one in its place is sandboxed
+    /// if that one was.
+    init(running: PaneLaunch.SandboxState?) {
+        self.init(sandboxed: running == nil ? nil : true, allowNetwork: running?.allowNetwork, running: running)
+    }
 }
 
 /// What runs a pane's program: SwiftTerm, in this process (`LocalPty`), or

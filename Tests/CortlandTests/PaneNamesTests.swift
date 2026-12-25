@@ -148,7 +148,7 @@ final class PaneNamesTests: XCTestCase {
         XCTAssertEqual(ref, .reference("#482"))
 
         let split = try decode(#"{"action":"pane_split","pane_id":"lead","direction":"right","name":"tests"}"#)
-        guard case let .paneSplit(splitRef, _, _, _, _, _, name, _) = IPCCommandType.from(split) else {
+        guard case let .paneSplit(splitRef, _, _, _, _, _, name, _, _, _) = IPCCommandType.from(split) else {
             return XCTFail("Expected paneSplit")
         }
         XCTAssertEqual(splitRef, .reference("lead"))

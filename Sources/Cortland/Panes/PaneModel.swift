@@ -141,6 +141,7 @@ class PaneModel: Identifiable, Hashable {
         config: Config,
         initialDirectory: String? = nil,
         command: [String]? = nil,
+        sandbox: PaneSandboxChoice = PaneSandboxChoice(),
         session: SavedSession? = nil,
         keepHeadless: Bool = false,
         takeOver: Bool = false
@@ -150,6 +151,7 @@ class PaneModel: Identifiable, Hashable {
             initialDirectory: initialDirectory,
             paneID: id,
             command: command,
+            sandbox: sandbox,
             session: session,
             name: name,
             keepHeadless: keepHeadless,

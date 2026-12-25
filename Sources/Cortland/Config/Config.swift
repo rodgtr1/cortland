@@ -447,12 +447,13 @@ enabled = true
 # retain_days = 14
 
 # [sandbox]
-# Experimental, and not finished: Cortland reads these settings but nothing uses
-#   them yet, so no pane is sandboxed whatever they say. A sandboxed pane's shell
-#   and agents will write only its repository or worktree, temporary folders,
-#   caches and agent state (~/.claude, ~/.codex, ...), and never read ~/.ssh,
-#   ~/.aws, ~/.gnupg, your keychains or other credentials. Programs that use
-#   SecureTransport, Apple's older TLS library, can't open https in a sandbox.
+# Experimental, and not finished: queue workers aren't sandboxed yet, and neither
+#   are the checks Cortland runs. cortland-ctl pane split --sandbox starts a
+#   sandboxed pane. Its shell and agents write only its repository or worktree,
+#   temporary folders, caches and agent state (~/.claude, ~/.codex, ...), and
+#   never read ~/.ssh, ~/.aws, ~/.gnupg, your keychains or other credentials.
+#   Programs that use SecureTransport, Apple's older TLS library, can't open
+#   https in a sandbox.
 # Sandboxed Claude can't read the login keychain, so log in once with /login in
 #   a sandboxed pane. The login is saved in ~/.claude/.credentials.json, and
 #   every later sandboxed pane and queue worker uses it.
@@ -471,7 +472,7 @@ enabled = true
 #   TERM, ...) gets into a sandbox, so tokens in your environment stay out;
 #   name any an agent needs, e.g. ["ANTHROPIC_API_KEY"].
 # env = []
-# Per-repository settings, for its worktrees too:
+# Per-repository settings, for its worktrees too. The first that matches is used:
 # [[sandbox.profile]]
 # path = "~/Repos/site"
 # extra_rw = []

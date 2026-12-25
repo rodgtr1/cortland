@@ -1,3 +1,4 @@
+import CortlandCore
 import XCTest
 @testable import Cortland
 
@@ -54,6 +55,21 @@ final class SessionRestoreTests: XCTestCase {
     private func roundTrip(_ state: SessionState) throws -> SessionState {
         let data = try JSONEncoder().encode(state)
         return try JSONDecoder().decode(SessionState.self, from: data)
+    }
+
+    func testASandboxedPaneIsSavedAsOne() throws {
+        let sandbox = PaneLaunch.SandboxState(root: "/tmp/repo", allowNetwork: false, gitConfigProtected: true)
+        let state = SessionState(tabs: [SessionTabState(
+            panes: [SessionPaneState(type: "terminal", cwd: "/tmp", url: nil, sandbox: sandbox),
+                    SessionPaneState(type: "terminal", cwd: "/tmp", url: nil)],
+            activePaneIndex: 0, customTitle: nil
+        )], activeTabIndex: 0)
+        XCTAssertEqual(try roundTrip(state).tabs[0].panes.map(\.sandbox), [sandbox, nil])
+        // A new shell in its place is as confined; any other's is as [sandbox] says.
+        let choice = PaneSandboxChoice(running: sandbox)
+        XCTAssertEqual(choice.sandboxed, true)
+        XCTAssertEqual(choice.allowNetwork, false)
+        XCTAssertNil(PaneSandboxChoice(running: nil).sandboxed)
     }
 
     func testFullSessionRoundTrips() throws {

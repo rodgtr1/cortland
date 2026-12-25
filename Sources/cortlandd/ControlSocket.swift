@@ -1027,6 +1027,7 @@ extension DaemonServer {
             autoAllow: approvalConfig.autoAllow,
             alwaysAsk: approvalConfig.alwaysAsk,
             session: sessionApprovals[paneId] ?? SessionApprovals(),
+            sandboxRoot: live && sandboxConfig.autoApprove ? session?.sandbox?.workspace : nil,
             workingRoot: approvalConfig.worktreeAutoApprove ? cwd.flatMap(linkedWorktreeRoot(from:)) : nil,
             worktreeAutoApprove: approvalConfig.worktreeAutoApprove,
             projectRoot: live ? cwd.flatMap { ApprovalPolicy.projectRoot(from: $0, home: daemonHomeDirectory()) } : nil,
@@ -1239,7 +1240,7 @@ extension DaemonServer {
             "pane_current", "pane_close", "pane_send_text", "pane_run", "pane_send_key",
             "pane_rename", "events", "wait_agent_status", "approval_list",
             "pane_message", "wait_children", "task_accept", "task_close", "pane_split",
-            "pane_read", "wait_output", "agent_summary",
+            "pane_read", "wait_output", "agent_summary", "pane_sandbox_info",
         ]
         if namedTargetActions.contains(action), let rawPane = req["pane_id"]?.stringValue, !rawPane.isEmpty {
             if let uuid = UUID(uuidString: rawPane) {
@@ -1408,6 +1409,24 @@ extension DaemonServer {
             }
             let allIds = orderedSessions().filter { $0.exit == nil }.map(\.paneId)
             replyControl(client, ipcOk(["pane": .object(sessionPaneInfo(session, allIds: allIds))]))
+
+        case "pane_sandbox_info":
+            if req["pane_id"] != nil, UUID(uuidString: paneId) == nil { invalid(); return }
+            guard let session = findSession(paneId: req["pane_id"] == nil ? focusedPaneId : paneId), session.exit == nil else {
+                replyControl(client, ipcFail("Terminal pane not found"))
+                return
+            }
+            var info: [String: JSONValue] = [
+                "pane_id": .string(session.paneId),
+                "sandboxed": .bool(session.sandbox != nil),
+            ]
+            if let sandbox = session.sandbox {
+                info["network"] = .bool(sandbox.allowNetwork)
+                if let root = sandbox.workspace { info["root"] = .string(root) }
+                // As they were when it started: they can't change while it runs.
+                info["rules"] = session.meta["sandboxRules"] ?? .array([])
+            }
+            replyControl(client, ipcOk(info))
 
         case "pane_rename":
             guard UUID(uuidString: paneId) != nil,
@@ -1739,7 +1758,15 @@ extension DaemonServer {
             info["leads"] = .string(leadTask.id)
         }
         if s.exit != nil { info["exited"] = .bool(true) }
-        return info
+        return info.merging(sandboxFields(s)) { $1 }
+    }
+
+    /// What `pane_list` and `agent_list` say of a pane's sandbox.
+    private func sandboxFields(_ s: Session) -> [String: JSONValue] {
+        guard let sandbox = s.sandbox else { return ["sandboxed": .bool(false)] }
+        var fields: [String: JSONValue] = ["sandboxed": .bool(true)]
+        if let root = sandbox.workspace { fields["sandbox_root"] = .string(root) }
+        return fields
     }
 
     private func sessionAgentListItem(_ s: Session, nowMs: Int64) -> [String: JSONValue] {
@@ -1764,7 +1791,7 @@ extension DaemonServer {
         if let wt = s.meta["worktreeBranch"]?.stringValue, !wt.isEmpty {
             item["worktree"] = .string(wt)
         }
-        return item
+        return item.merging(sandboxFields(s)) { $1 }
     }
 
     private func callerPaneForPid(_ pid: pid_t) -> String? {

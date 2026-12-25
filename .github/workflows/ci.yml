@@ -73,6 +73,7 @@ jobs:
           env -u CORTLAND_SOCKET_PATH -u CORTLAND_DAEMON_SOCKET -u CORTLAND_PANE_ID "${box[@]}" "$(xcrun -f xctest)" "$bundle"
 
       # These apply Cortland's own sandbox, and macOS doesn't allow one inside
-      # the Test step's. They start no cortlandd, and use a temporary home.
+      # the Test step's. They use a temporary home, and a cortlandd of their
+      # own on temporary sockets.
       - name: Test the sandbox
-        run: env -u CORTLAND_SOCKET_PATH -u CORTLAND_DAEMON_SOCKET -u CORTLAND_PANE_ID swift test --filter SandboxLiveTests
+        run: env -u CORTLAND_SOCKET_PATH -u CORTLAND_DAEMON_SOCKET -u CORTLAND_PANE_ID swift test --filter 'SandboxLiveTests|SandboxDaemonLiveTests'

@@ -18,7 +18,7 @@ final class AutomationIPCTests: XCTestCase {
         """
         let command = try JSONDecoder().decode(IPCCommand.self, from: Data(json.utf8))
 
-        guard case let .paneSplit(decodedID, direction, cwd, argv, focus, worktree, _, _) = IPCCommandType.from(command) else {
+        guard case let .paneSplit(decodedID, direction, cwd, argv, focus, worktree, _, _, sandbox, sandboxNetwork) = IPCCommandType.from(command) else {
             return XCTFail("Expected paneSplit")
         }
         XCTAssertEqual(decodedID, .id(paneID))
@@ -27,6 +27,8 @@ final class AutomationIPCTests: XCTestCase {
         XCTAssertEqual(argv ?? [], ["claude", "-p", "review tests"])
         XCTAssertFalse(focus)
         XCTAssertNil(worktree)
+        XCTAssertNil(sandbox, "what [sandbox] says")
+        XCTAssertNil(sandboxNetwork)
     }
 
     func testPaneSplitParsesWorktreeBranch() throws {
@@ -34,10 +36,22 @@ final class AutomationIPCTests: XCTestCase {
         {"action":"pane_split","pane_id":"\(UUID().uuidString)","direction":"right","worktree":"feature/login"}
         """
         let command = try JSONDecoder().decode(IPCCommand.self, from: Data(json.utf8))
-        guard case let .paneSplit(_, _, _, _, _, worktree, _, _) = IPCCommandType.from(command) else {
+        guard case let .paneSplit(_, _, _, _, _, worktree, _, _, _, _) = IPCCommandType.from(command) else {
             return XCTFail("Expected paneSplit")
         }
         XCTAssertEqual(worktree, "feature/login")
+    }
+
+    func testPaneSplitCarriesTheSandbox() throws {
+        let json = """
+        {"action":"pane_split","pane_id":"\(UUID().uuidString)","direction":"right","sandbox":true,"sandbox_network":false}
+        """
+        let command = try JSONDecoder().decode(IPCCommand.self, from: Data(json.utf8))
+        guard case let .paneSplit(_, _, _, _, _, _, _, _, sandbox, sandboxNetwork) = IPCCommandType.from(command) else {
+            return XCTFail("Expected paneSplit")
+        }
+        XCTAssertEqual(sandbox, true)
+        XCTAssertEqual(sandboxNetwork, false)
     }
 
     func testPaneSplitRejectsOptionInjectingBranch() throws {
