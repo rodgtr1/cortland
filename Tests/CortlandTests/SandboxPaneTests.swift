@@ -312,6 +312,12 @@ final class SandboxWindowSplitTests: XCTestCase {
                 XCTAssertTrue(known && found?.paneID == boxed.id)
             } else { XCTAssertFalse(known) }
         }
+
+        // Its checks' sandbox outlives it.
+        boxed.shutdown()
+        host.tab.panes.removeAll { $0.id == boxed.id }
+        XCTAssertEqual(TerminalViewController.sandboxes[boxed.id], sandbox)
+        XCTAssertNil(TerminalViewController.sandboxes[plain.id])
     }
 
     /// Panes in its workspace are its to see, but not the tasks they're on.

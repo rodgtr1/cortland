@@ -838,7 +838,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     private let initialCommand: [String]?
     private let sandboxChoice: PaneSandboxChoice
     /// How what runs here is sandboxed; nil when it isn't.
-    private(set) var sandbox: PaneLaunch.SandboxState?
+    private(set) var sandbox: PaneLaunch.SandboxState? {
+        didSet { Self.sandboxes[paneID] = sandbox }
+    }
+    /// Each pane's, closed ones too: checks asked for before one closed still
+    /// run in its sandbox.
+    private(set) static var sandboxes: [UUID: PaneLaunch.SandboxState] = [:]
 
     // Reopening a running program.
 

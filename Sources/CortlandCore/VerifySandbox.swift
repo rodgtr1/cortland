@@ -35,25 +35,28 @@ extension Verify {
                     daemonSocketPath: daemonSocketPath).profile
         }
 
-        /// The sandbox for the commands of `root`, asked for by `pane`: its
-        /// own when it has one, else that of any of `panes` which works in
-        /// this checkout. nil: none does. Fails when they can't run in it.
-        public static func of(root: String, pane: String, panes: [ConfinedPane], config: SandboxConfig, home: String,
-                              controlSocketPath: String, daemonSocketPath: String) -> Result<Confinement?, QueueError> {
+        /// The sandbox for the commands of `root`: `own`, that of the pane
+        /// they're for, else that of any of `panes` which works in this
+        /// checkout. nil: none does. Fails when they can't run in it.
+        /// - Parameter own: kept after the pane closes. Checks wait for git
+        ///   and other lookups, and what it wrote stays in its sandbox.
+        public static func of(root: String, own: PaneLaunch.SandboxState?, panes: [ConfinedPane], config: SandboxConfig,
+                              home: String, controlSocketPath: String,
+                              daemonSocketPath: String) -> Result<Confinement?, QueueError> {
             let checkout = Sandbox.realPath(root)
-            guard let found = panes.first(where: { $0.id == pane }) ?? panes.first(where: { p in
+            guard let sandbox = own ?? panes.first(where: { p in
                 guard let workspace = p.sandbox.workspace else { return false }
                 return workspace == checkout
                     || Sandbox.isWithin(checkout, workspace) && Sandbox.isWithin(Sandbox.realPath(p.directory), checkout)
-            }) else { return .success(nil) }
+            })?.sandbox else { return .success(nil) }
             func no(_ why: String) -> Result<Confinement?, QueueError> {
                 .failure(QueueError("Checks don't run here: a sandboxed agent works in this repository, and \(why)"))
             }
-            guard let workspace = found.sandbox.workspace else { return no("its sandbox has no workspace") }
+            guard let workspace = sandbox.workspace else { return no("its sandbox has no workspace") }
             guard Sandbox.isWithin(checkout, workspace) else { return no("this repository isn't its sandbox's workspace") }
-            guard !found.sandbox.rules.isEmpty else { return no("its sandbox's rules aren't known: open the pane again") }
+            guard !sandbox.rules.isEmpty else { return no("its sandbox's rules aren't known: open the pane again") }
             return .success(Confinement(
-                rules: found.sandbox.rules, allowNetwork: found.sandbox.allowNetwork,
+                rules: sandbox.rules, allowNetwork: sandbox.allowNetwork,
                 controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath,
                 keptVariables: config.env + (config.profile(workspaceRoot: workspace, home: home)?.env ?? [])
             ))

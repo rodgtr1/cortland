@@ -377,6 +377,9 @@ final class DaemonServer {
 
     // Checks for sessions with no pane (DaemonChecks.swift).
     var headlessChecksModel: HeadlessChecks?
+    /// How forgotten sessions were sandboxed, by pane: checks asked for before
+    /// one went still run in its sandbox.
+    var closedSandboxes: [String: PaneLaunch.SandboxState] = [:]
     /// Each pane's checks as windows were last told, by pane.
     var checksShown: [String: HeadlessChecks.PaneStatus] = [:]
     /// Turns under way in sessions cortlandd checks, by pane.
@@ -1145,6 +1148,7 @@ final class DaemonServer {
     /// Forgets the session, hanging up its child if it is still running.
     func destroy(_ session: Session, paneStillOpen: Bool = false) {
         let wasPresent = sessions.removeValue(forKey: session.id) != nil
+        if let sandbox = session.sandbox { closedSandboxes[session.paneId] = sandbox }
         forget(session.id)
         session.client = nil
         if session.pid > 0 {

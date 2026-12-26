@@ -103,7 +103,9 @@ class QueueSandboxDaemonCase: XCTestCase {
         throw DaemonTestError("timed out waiting until \(what()): \(mark("said") ?? "the worker said nothing")")
     }
 
-    fileprivate func ctl(_ arguments: String...) throws -> (status: Int32, output: String) {
+    fileprivate func ctl(_ arguments: String...) throws -> (status: Int32, output: String) { try ctl(arguments) }
+
+    fileprivate func ctl(_ arguments: [String]) throws -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.binary("cortland-ctl"))
         process.arguments = arguments
@@ -137,12 +139,17 @@ class QueueSandboxDaemonCase: XCTestCase {
         try waitUntil("\(id) is \(state.rawValue), not \(item(id).state.rawValue) (\(item(id).reason))") { self.item(id).state == state }
     }
 
-    /// `pane sandbox-info` of the item's worker.
-    fileprivate func sandboxInfo(_ id: String) throws -> [String: Any] {
+    /// The pane of the item's worker.
+    fileprivate func workerPane(_ id: String) throws -> String {
         let it = item(id)
         let file = TaskBoard.tasksDirectory(repositoryRoot: repo, directory: repo).appendingPathComponent(it.task + ".md").path
         let worker = TaskBoard.loadFullTask(fromFile: file, expectedID: it.task)?.workers.first { $0.id == it.workerId }
-        let reply = try json(ctl("pane", "sandbox-info", try XCTUnwrap(worker?.paneID).uuidString))
+        return try XCTUnwrap(worker?.paneID).uuidString.lowercased()
+    }
+
+    /// `pane sandbox-info` of the item's worker.
+    fileprivate func sandboxInfo(_ id: String) throws -> [String: Any] {
+        let reply = try json(ctl("pane", "sandbox-info", workerPane(id)))
         return try XCTUnwrap(reply["result"] as? [String: Any], "\(reply)")
     }
 
@@ -308,6 +315,64 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         }
         XCTAssertTrue(mark("denied")?.contains("Operation not permitted") == true, mark("denied") ?? "")
         XCTAssertFalse((mark("checkenv") ?? "SECRET_TOKEN").contains("SECRET_TOKEN"))
+    }
+
+    /// The worker's pane closes while cortlandd still asks git where its
+    /// checkout is: its checks stay in its sandbox. Git is held by a named
+    /// pipe that worktree's config includes, and a filter says when a
+    /// fingerprint is taken.
+    func testAPaneThatClosesBeforeItsChecksStartLeavesThemInItsSandbox() throws {
+        let check = "echo run >> '\(marks)/runs'; cat '\(fixture.home)/.ssh/id_test' > '\(marks)/leaked'; true"
+        try start(sandbox: true, check: check)
+        try fixture.write("""
+        echo '* filter=mark' > .gitattributes
+        touch "$r/over"
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("the worker is through") { self.mark("over") != nil }
+        let pane = try workerPane(id)
+        sleep(1)  // its turn's start is noted
+
+        // Only a fingerprint has an index of its own: the worktree list runs git status there too.
+        try fixture.git("config", "filter.mark.clean", "test -z \"$GIT_INDEX_FILE\" || touch '\(marks)/fingerprinted'; cat")
+        try fixture.git("config", "extensions.worktreeConfig", "true")
+        let config = repo + "/.git/worktrees/" + (item(id).worktree as NSString).lastPathComponent + "/config.worktree"
+        let pipe = fixture.root + "/pipe"
+        XCTAssertEqual(mkfifo(pipe, 0o600), 0)
+        try fixture.write("[include]\n\tpath = \(pipe)\n", to: config)
+
+        // Opens once git reads the other end, which waits until it closes.
+        func hold() -> Int32 { open(pipe, O_WRONLY | O_NONBLOCK) }
+        // Read once `answered` is fulfilled.
+        nonisolated(unsafe) var reply = (status: Int32(-1), output: "it didn't run")
+        let answered = expectation(description: "verify is answered")
+        nonisolated(unsafe) let test = self
+        DispatchQueue.global().async {
+            if let got = try? test.ctl(["verify", "--pane", pane, "--wait"]) { reply = got }
+            answered.fulfill()
+        }
+        var held: Int32 = -1
+        try waitUntil("git is held") {
+            held = hold()
+            return held >= 0
+        }
+        XCTAssertNil(mark("runs"))
+        XCTAssertEqual(try self.ctl(["pane", "close", pane]).status, 0)
+        try waitUntil("the pane is gone") { try self.ctl(["pane", "sandbox-info", pane]).status != 0 }
+        try fixture.write("", to: config)
+        close(held)
+        let end = Date() + 5
+        while Date() < end, mark("runs") == nil {
+            let more = hold()
+            if more >= 0 { close(more) }
+            RunLoop.main.run(until: Date() + 0.02)
+        }
+        wait(for: [answered], timeout: 20)
+        XCTAssertEqual(mark("runs"), "run\n", reply.output)
+        XCTAssertEqual(mark("leaked"), "", "the check read what its sandbox hides")
+        XCTAssertNil(mark("fingerprinted"), "git ran in the agent's checkout outside its sandbox")
     }
 
     /// A failure is compared with the base, whose checks run in the worker's

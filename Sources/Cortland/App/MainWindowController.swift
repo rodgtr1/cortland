@@ -1621,7 +1621,9 @@ extension MainWindowController: SidebarContainerDelegate {
                 NSPasteboard.general.setString(text, forType: .string)
             },
             openFile: { [weak self] path in self?.openFileInEditor(URL(fileURLWithPath: path)) },
-            confine: { [weak self] root, pane in self?.verifyConfinement(root: root, pane: pane) ?? .success(nil) }
+            confine: { [weak self] root, pane in
+                self?.verifyConfinement(root: root, pane: pane) ?? .failure(QueueError("the window is closed"))
+            }
         )
         // cortlandd may have a headless worker's checks waiting for the answer.
         verifyModel.onTrustAnswered = { [weak self] in self?.automationCoordinator?.notifyDaemonVerifyAnswered() }
@@ -1700,11 +1702,15 @@ extension MainWindowController: SidebarContainerDelegate {
                                     sandbox: $0)
             }
         }
-        sandboxed += (automationCoordinator?.headless.all ?? []).compactMap { worker in
+        let headless = automationCoordinator?.headless.all ?? []
+        sandboxed += headless.compactMap { worker in
             worker.sandbox.map { Verify.ConfinedPane(id: worker.paneID.uuidString, directory: worker.cwd, sandbox: $0) }
         }
+        let own = pane.flatMap { id in
+            TerminalViewController.sandboxes[id] ?? headless.first { $0.paneID == id }?.sandbox
+        }
         return Verify.Confinement.of(
-            root: root, pane: pane?.uuidString ?? "", panes: sandboxed, config: config.sandbox ?? SandboxConfig(),
+            root: root, own: own, panes: sandboxed, config: config.sandbox ?? SandboxConfig(),
             home: NSHomeDirectory(), controlSocketPath: TerminalViewController.socketPath,
             daemonSocketPath: DaemonPty.launcher?.socketPath ?? "")
     }

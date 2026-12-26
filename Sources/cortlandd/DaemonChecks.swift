@@ -52,9 +52,9 @@ extension DaemonServer {
         // Every session, ended ones too: what any sandboxed one wrote in a
         // checkout runs only in its sandbox.
         env.confine = { [weak self] root, pane in
-            guard let self else { return .success(nil) }
+            guard let self else { return .failure(QueueError("cortlandd is ending")) }
             return Verify.Confinement.of(
-                root: root, pane: pane,
+                root: root, own: self.findSession(paneId: pane)?.sandbox ?? self.closedSandboxes[pane],
                 panes: self.orderedSessions().compactMap { s in
                     s.sandbox.map { Verify.ConfinedPane(id: s.paneId, directory: s.currentCwd, sandbox: $0) }
                 },
