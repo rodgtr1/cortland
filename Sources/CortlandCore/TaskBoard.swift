@@ -30,6 +30,9 @@ public enum TaskBoard {
         public var proof: JSONObject = [:]
         public var proofAsked = false
         public var changed: [String]?
+        /// A queue worker's conversation ("claude:<id>"), as its session had
+        /// it: what a resume of it must match. Empty until known.
+        public var conversation = ""
 
         public init(
             id: String,
@@ -151,6 +154,7 @@ public enum TaskBoard {
         public var proof: JSONObject?
         public var proofAsked: Bool?
         public var changed: [String]?
+        public var conversation: String?
 
         public init(from worker: Worker) {
             id = worker.id
@@ -163,6 +167,7 @@ public enum TaskBoard {
             proof = worker.proof.isEmpty ? nil : worker.proof
             proofAsked = worker.proofAsked ? true : nil
             changed = worker.changed
+            conversation = worker.conversation.isEmpty ? nil : worker.conversation
         }
 
         public init(from decoder: Decoder) throws {
@@ -177,10 +182,11 @@ public enum TaskBoard {
             proof = try? c.decodeIfPresent(JSONObject.self, forKey: .proof)
             proofAsked = try? c.decodeIfPresent(Bool.self, forKey: .proofAsked)
             changed = try? c.decodeIfPresent([String].self, forKey: .changed)
+            conversation = try? c.decodeIfPresent(String.self, forKey: .conversation)
         }
 
         public func toWorker() -> Worker {
-            Worker(
+            var worker = Worker(
                 id: id,
                 paneID: paneId.isEmpty ? nil : UUID(uuidString: paneId),
                 role: role,
@@ -192,6 +198,8 @@ public enum TaskBoard {
                 proofAsked: proofAsked ?? false,
                 changed: changed
             )
+            worker.conversation = conversation ?? ""
+            return worker
         }
     }
 

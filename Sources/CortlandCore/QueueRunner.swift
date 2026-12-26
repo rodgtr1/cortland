@@ -434,7 +434,9 @@ extension Queue {
         return out
     }
 
-    public static func workerPart(_ it: QueueItem, evidence: String = "") -> String {
+    /// How a worker's part starts: the item, its branch, its base and what it
+    /// merges in. Its task keeps it, so a resume can tell they're unchanged.
+    static func workerRun(_ it: QueueItem) -> String {
         var part = "Do queue item \(it.id), as the request above describes, in this worktree"
         if !it.branch.isEmpty { part += " (branch \(it.branch)" }
         if !it.base.isEmpty { part += ", started from \(it.base)" }
@@ -443,6 +445,11 @@ extension Queue {
         part += it.mergeTarget.isEmpty
             ? "never merge, rebase or push"
             : "merge \(it.mergeTarget) into it as the request says, and never merge anything else, rebase or push"
+        return part
+    }
+
+    public static func workerPart(_ it: QueueItem, evidence: String = "") -> String {
+        var part = workerRun(it)
         part += ". Cortland runs the repository's checks when you report, and a person reviews the result. A report with "
             + "uncommitted changes (new files included) comes back to you instead: commit first.\n"
             + "Commits are the person's: Cortland gives git their name and email. If a commit fails because git doesn't "
@@ -774,6 +781,25 @@ extension Queue {
         }
         if it.worktree.isEmpty || !worktreeExists {
             return "\(it.id)'s worktree is gone, so its worker can't carry on there: retry it instead"
+        }
+        return ""
+    }
+
+    /// Why the run `it` names isn't the one the queue started for it in
+    /// `root`, by that run's task; empty when it is. The item file may have
+    /// been edited since. Its worktree is cortlandd's to check.
+    public static func resumeMismatch(_ it: QueueItem, task: TaskBoard.Task, root: String) -> String {
+        func changed(_ fields: String) -> String {
+            "\(it.id)'s \(fields) in the item file isn't what its run was started with, so its worker can't be resumed: "
+                + "retry it instead"
+        }
+        guard task.queueRoot == root, task.queueItem == it.id,
+              let worker = task.workers.first(where: { $0.id == it.workerId && $0.role == it.id }) else {
+            return changed("task or worker")
+        }
+        guard worker.part.hasPrefix(workerRun(it)) else { return changed("branch, base or merge_target") }
+        guard !worker.conversation.isEmpty, worker.conversation == it.workerConversation else {
+            return changed("worker's conversation")
         }
         return ""
     }

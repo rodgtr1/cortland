@@ -1129,8 +1129,26 @@ extension DaemonServer {
             self.queueWorkerToReview(root, id, reason: reason)
         }
         guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return lookedAt(false) }
-        runGitAsync(arguments: ["status", "--porcelain", "--ignore-submodules=dirty"], currentDirectory: path) { res in
-            lookedAt(res.succeeded && !res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        queueWorktreeError(root, item) { [weak self] wrong in
+            // git status runs what a repository's config names: only in the item's own worktree.
+            guard let self, wrong.isEmpty else { return lookedAt(false) }
+            self.runGitAsync(arguments: ["status", "--porcelain", "--ignore-submodules=dirty"], currentDirectory: path) { res in
+                lookedAt(res.succeeded && !res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    /// Why the item's worktree isn't the one registered for its branch in the
+    /// queue's own repository; "" when it is. Asked in `root`, never in the
+    /// folder the item file names.
+    private func queueWorktreeError(_ root: String, _ it: QueueItem, then: @escaping (String) -> Void) {
+        runGitAsync(arguments: ["worktree", "list", "--porcelain"], currentDirectory: root) { res in
+            let path = Sandbox.realPath(it.worktree)
+            // The first is the main checkout: never an item's.
+            let own = res.succeeded && WorktreeCore.parseWorktrees(porcelain: res.stdout).dropFirst()
+                .contains { $0.branch == it.branch && Sandbox.realPath($0.path) == path }
+            then(own ? "" : "\(it.worktree) isn't the worktree of \(it.id)'s branch (\(it.branch)) in this repository, so its "
+                + "worker can't be resumed there: retry it instead")
         }
     }
 
@@ -1163,8 +1181,14 @@ extension DaemonServer {
         if conversation.isEmpty { conversation = Queue.transcriptConversation(s.logPath ?? "") }
         guard !conversation.isEmpty else { return }
         let qdir = Queue.queueDir(root)
-        guard case .success(var item) = Queue.loadItem(qdir, w.role), item.task == t.id, item.workerId == w.id,
-              item.workerConversation != conversation || !item.workerWorkspace.isEmpty else { return }
+        guard case .success(var item) = Queue.loadItem(qdir, w.role), item.task == t.id, item.workerId == w.id else { return }
+        if w.conversation != conversation {
+            var kept = t
+            kept.workers[ref.index].conversation = conversation
+            tasks[t.id] = kept
+            saveTask(kept)
+        }
+        guard item.workerConversation != conversation || !item.workerWorkspace.isEmpty else { return }
         item.workerConversation = conversation
         item.workerWorkspace = ""
         _ = Queue.saveItem(qdir, item)
@@ -1213,13 +1237,21 @@ extension DaemonServer {
         if !why.isEmpty { return done(why) }
         let run = queueRunner(root)
         run.resuming.insert(id)
-        queueWorkerIdentity(root, item) { [weak self] identity in
-            run.resuming.remove(id)
-            self?.queueResumeItem(root, id, by: by, feedback: feedback, gone: gone, identity: identity, done: done)
+        queueWorktreeError(root, item) { [weak self] wrong in
+            guard let self, wrong.isEmpty else {
+                run.resuming.remove(id)
+                return done(wrong)
+            }
+            self.queueWorkerIdentity(root, item) { [weak self] identity in
+                run.resuming.remove(id)
+                self?.queueResumeItem(root, id, checked: item, by: by, feedback: feedback, gone: gone, identity: identity,
+                                      done: done)
+            }
         }
     }
 
-    private func queueResumeItem(_ root: String, _ id: String, by: String, feedback: String, gone: String,
+    /// `checked`: the item as its worktree was looked at.
+    private func queueResumeItem(_ root: String, _ id: String, checked: QueueItem, by: String, feedback: String, gone: String,
                                  identity: [String], done: @escaping (String) -> Void) {
         let automatic = !gone.isEmpty
         let qdir = Queue.queueDir(root)
@@ -1227,6 +1259,9 @@ extension DaemonServer {
         guard case .success(let item) = Queue.loadItem(qdir, id) else { return done("No queue item \(id)") }
         let why = queueResumeError(root, item, automatic: automatic)
         if !why.isEmpty { return done(why) }
+        guard item.worktree == checked.worktree, item.branch == checked.branch else {
+            return done("\(id) changed while its worker was resuming")
+        }
         // The trust gate again, as in queueStart: the file may have been edited since the item started.
         let trust = Queue.privilegedTrusted(queueTrustStore, root: root, item: item)
         guard trust.ok else {
@@ -1235,6 +1270,12 @@ extension DaemonServer {
         guard var task = queueTaskOf(root, item.task) else {
             return done("\(id)'s task \(item.task) couldn't be read back: retry it instead")
         }
+        let mismatch = Queue.resumeMismatch(item, task: task, root: root)
+        if !mismatch.isEmpty { return done(mismatch) }
+        // An earlier worker named in the file, while a later one is at work there.
+        guard !task.workers.contains(where: { w in
+            w.role == id && w.paneID.flatMap { findSession(paneId: $0.uuidString.lowercased()) }.map { $0.exit == nil } == true
+        }) else { return done("\(id)'s worker is still running: open it from the Agents inbox") }
         let argv = Queue.resumeArgv(Queue.workerArgv(item, fallback: queueSettings.worker),
                                     conversation: item.workerConversation,
                                     prompt: automatic ? Queue.autoResumePrompt(item, why: gone) : Queue.resumePrompt(item))
