@@ -1995,7 +1995,7 @@ extension DaemonServer {
                     self.pushTaskChange(changed: nil)
                 }
                 let allIds = self.orderedSessions().filter { $0.exit == nil }.map(\.paneId)
-                var info = self.sessionPaneInfo(created, allIds: allIds)
+                var info = self.sessionPaneInfo(created, allIds: allIds, for: c)
                 if headless { info["headless"] = .bool(true) }
                 self.replyControl(c, ipcOk(["pane": .object(info)]))
             }

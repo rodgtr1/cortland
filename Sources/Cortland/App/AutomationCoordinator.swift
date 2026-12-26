@@ -227,16 +227,19 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     // MARK: - Pane names and short ids
 
     /// Every open pane as the resolver sees it, in tab and pane order.
-    func paneDirectory() -> [PaneNames.Pane] {
+    /// - Parameter caller: only the panes it may see, by the worker ids it may know.
+    func paneDirectory(for caller: SandboxedCaller? = nil) -> [PaneNames.Pane] {
         guard let host else { return [] }
         return host.automationTabs.flatMap { tab in
-            tab.panes.map {
+            tab.panes.filter { maySee(caller, $0.id) }.map {
                 PaneNames.Pane(
                     id: $0.id.uuidString.lowercased(),
                     name: $0.name ?? "",
                     tabID: tab.id.uuidString.lowercased(),
                     tabTitle: tab.title,
-                    alias: desk.task(ofWorker: $0.id).flatMap { desk.tasks[$0.id]?.workers[$0.index].id } ?? ""
+                    alias: desk.task(ofWorker: $0.id).flatMap {
+                        mayKnow(caller, task: $0.id) ? desk.tasks[$0.id]?.workers[$0.index].id : nil
+                    } ?? ""
                 )
             }
         }
@@ -250,8 +253,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .id(let id):
             return .success(id)
         case .reference(let reference):
-            let directory = paneDirectory().filter { pane in UUID(uuidString: pane.id).map { maySee(caller, $0) } ?? false }
-            return PaneNames.resolve(reference, in: directory, allIDs: PaneModel.liveIDs).flatMap { id in
+            return PaneNames.resolve(reference, in: paneDirectory(for: caller), allIDs: PaneModel.liveIDs).flatMap { id in
                 UUID(uuidString: id).map { .success($0) } ?? .failure(PaneNames.ResolveError("Pane not found"))
             }
         }
@@ -307,7 +309,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         return nil
     }
 
-    private func automationPaneInfo(tab: TabModel, pane: PaneModel, controller: PaneSplitController) -> IPCPaneInfo {
+    /// - Parameter caller: who asks; the pane's tasks are left out unless it may know them.
+    private func automationPaneInfo(tab: TabModel, pane: PaneModel, controller: PaneSplitController,
+                                    for caller: SandboxedCaller?) -> IPCPaneInfo {
         let type: String
         switch pane.paneType {
         case .terminal: type = "terminal"
@@ -316,7 +320,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .queue: type = "queue"
         }
         let pid = pane.terminalViewController?.shellProcessID ?? 0
-        let workerRef = desk.task(ofWorker: pane.id)
+        let workerRef = desk.task(ofWorker: pane.id).flatMap { mayKnow(caller, task: $0.id) ? $0 : nil }
         let worker = workerRef.flatMap { desk.tasks[$0.id]?.workers[$0.index] }
         return IPCPaneInfo(
             paneID: pane.id.uuidString.lowercased(),
@@ -334,7 +338,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             worker: worker?.id,
             role: worker.flatMap { $0.role.isEmpty ? nil : $0.role },
             taskStatus: worker?.status,
-            leads: desk.tasks.values.first { $0.leadPane == pane.id && !$0.done }?.id,
+            leads: desk.tasks.values.first { $0.leadPane == pane.id && !$0.done && mayKnow(caller, task: $0.id) }?.id,
             sandboxed: pane.terminalViewController?.sandbox != nil,
             sandboxRoot: pane.terminalViewController?.sandbox?.workspace
         )
@@ -363,7 +367,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         return host.automationTabs.flatMap { tab -> [IPCPaneInfo] in
             guard let controller = host.automationSplitController(forTab: tab.id) else { return [] }
             return tab.panes.filter { maySee(sandboxedCaller, $0.id) }
-                .map { automationPaneInfo(tab: tab, pane: $0, controller: controller) }
+                .map { automationPaneInfo(tab: tab, pane: $0, controller: controller, for: sandboxedCaller) }
         }
     }
 
@@ -645,7 +649,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 guard let resolved = resolvedPaneID(requestedPaneID, orFail: completion) else { return }
                 paneID = resolved
             }
-            handlePaneCurrent(paneID: paneID, completion: completion)
+            handlePaneCurrent(paneID: paneID, sandboxedCaller: sandboxedCaller, completion: completion)
         case .paneSplit(let ref, let direction, let cwd, let command, let focus, let worktree, let name, let report, let sandbox, let sandboxNetwork):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, worktree: worktree, name: name, report: report, sandbox: PaneSandboxChoice(sandboxed: sandbox, allowNetwork: sandboxNetwork), callerPID: callerPID, sandboxedCaller: sandboxedCaller, completion: completion)
@@ -664,10 +668,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             handleTask(taskCommand, callerPID: callerPID, sandboxedCaller: sandboxedCaller, completion: completion)
         case .paneRename(let ref, let name):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
-            handlePaneRename(paneID: paneID, name: name, completion: completion)
+            handlePaneRename(paneID: paneID, name: name, sandboxedCaller: sandboxedCaller, completion: completion)
         case .paneFocus(let ref):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
-            handlePaneFocus(paneID: paneID, completion: completion)
+            handlePaneFocus(paneID: paneID, sandboxedCaller: sandboxedCaller, completion: completion)
         case .paneClose(let ref, let force):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneClose(paneID: paneID, force: force, completion: completion)
@@ -1424,7 +1428,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         resolvePane(.reference(reference), for: caller)
     }
 
-    private func handlePaneRename(paneID: UUID, name: String, completion: @escaping @Sendable (IPCResponse) -> Void) {
+    private func handlePaneRename(paneID: UUID, name: String, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
         guard let context = automationPane(id: paneID) else {
             completion(IPCResponse(ok: false, error: "Pane not found"))
             return
@@ -1434,7 +1438,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             return
         }
         completion(IPCResponse(result: IPCResult(
-            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller)
+            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller, for: sandboxedCaller)
         )))
     }
 
@@ -1563,14 +1567,14 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         completion(IPCResponse(result: result))
     }
 
-    private func handlePaneCurrent(paneID: UUID?, completion: @escaping @Sendable (IPCResponse) -> Void) {
+    private func handlePaneCurrent(paneID: UUID?, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
         let context = paneID.map { automationPane(id: $0) } ?? activeAutomationContext()
         guard let context else {
             completion(IPCResponse(ok: false, error: "Pane not found"))
             return
         }
         completion(IPCResponse(result: IPCResult(
-            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller)
+            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller, for: sandboxedCaller)
         )))
     }
 
@@ -1633,7 +1637,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             return
         }
         guard let branch = worktree else {
-            completeSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, name: name, sandbox: sandbox, onCreated: onCreated, completion: completion)
+            completeSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, name: name, sandbox: sandbox, sandboxedCaller: sandboxedCaller, onCreated: onCreated, completion: completion)
             return
         }
         // Creating the worktree shells out to git (checks out files), so do
@@ -1675,7 +1679,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                     }
                     var sandbox = sandbox
                     sandbox.within?.root = worktreePath
-                    self.completeSplit(paneID: paneID, direction: direction, cwd: worktreePath, command: command, focus: focus, name: name, sandbox: sandbox, onCreated: onCreated, completion: completion)
+                    self.completeSplit(paneID: paneID, direction: direction, cwd: worktreePath, command: command, focus: focus, name: name, sandbox: sandbox, sandboxedCaller: sandboxedCaller, onCreated: onCreated, completion: completion)
                 case .failure(let error):
                     completion(IPCResponse(ok: false, error: Self.worktreeErrorMessage(error)))
                 }
@@ -1683,13 +1687,13 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         }
     }
 
-    private func handlePaneFocus(paneID: UUID, completion: @escaping @Sendable (IPCResponse) -> Void) {
+    private func handlePaneFocus(paneID: UUID, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
         guard let context = automationPane(id: paneID), context.controller.focusPane(id: paneID) else {
             completion(IPCResponse(ok: false, error: "Pane not found"))
             return
         }
         completion(IPCResponse(result: IPCResult(
-            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller)
+            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller, for: sandboxedCaller)
         )))
     }
 
@@ -2101,6 +2105,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         focus: Bool,
         name: String?,
         sandbox: PaneSandboxChoice,
+        sandboxedCaller: SandboxedCaller?,
         onCreated: (@MainActor (PaneModel) -> Void)? = nil,
         completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
@@ -2125,7 +2130,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         if let name { renamePane(pane, to: name) }
         onCreated?(pane)
         completion(IPCResponse(result: IPCResult(
-            pane: automationPaneInfo(tab: context.tab, pane: pane, controller: context.controller)
+            pane: automationPaneInfo(tab: context.tab, pane: pane, controller: context.controller, for: sandboxedCaller)
         )))
     }
 

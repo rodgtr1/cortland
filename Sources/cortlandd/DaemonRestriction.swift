@@ -106,6 +106,8 @@ extension DaemonServer {
                 guard let target, Self.driven.contains(action) ? mayDrive(client, target) : maySee(client, target) else {
                     return refuse(SandboxCaller.paneRefusal)
                 }
+                // Its workers' news is of its tasks, and goes to one waiter only.
+                if action == "wait_children", target !== caller.session { return refuse(SandboxCaller.childrenRefusal) }
                 req["pane_id"] = .string(target.paneId)
             } else if Self.ownPaneByDefault.contains(action) {
                 req["pane_id"] = .string(caller.session.paneId)

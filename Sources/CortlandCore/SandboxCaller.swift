@@ -71,6 +71,8 @@ public enum SandboxCaller {
     public static let paneRefusal = "Not allowed from a sandboxed pane: it can act only on itself and on sandboxed panes "
         + "confined at least as tightly (the same workspace or one inside it, and offline if it is)"
 
+    public static let childrenRefusal = "Not allowed from a sandboxed pane: it can wait only for its own workers"
+
     /// Until checks and proofs run in the pane's sandbox, starting one from it
     /// would run the workspace's code outside.
     public static let checksRefusal = "Not allowed from a sandboxed pane: Cortland runs checks outside the sandbox. "

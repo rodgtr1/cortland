@@ -312,6 +312,56 @@ final class SandboxWindowSplitTests: XCTestCase {
         }
     }
 
+    /// Panes in its workspace are its to see, but not the tasks they're on.
+    func testAPanesTaskIsKnownOnlyToThoseOnItHereToo() throws {
+        try fixture.makeRepository()
+        XCTAssertNotNil(try split(#","sandbox":true"#))
+        let coordinator = AutomationCoordinator(host: host)
+        let source = try XCTUnwrap(host.tab.panes.last).id.uuidString
+        for _ in 0..<2 {
+            XCTAssertNil(try self.send(#"{"action":"pane_split","pane_id":"\#(source)","direction":"down","sandbox":true}"#, to: coordinator).error)
+        }
+        for pane in host.tab.panes {
+            pane.terminalViewController?.loadViewIfNeeded()
+            pane.terminalViewController?.view.layoutSubtreeIfNeeded()
+        }
+        let panes = host.tab.panes.filter { $0.terminalViewController?.sandbox != nil }
+        XCTAssertEqual(panes.count, 3)
+        let (boxed, lead, helper) = (panes[0], panes[1], panes[2])
+        coordinator.desk.tasks["tk3f9"] = TaskBoard.Task(
+            id: "tk3f9", title: "Rename", request: "Rename it", leadPane: lead.id, file: "", created: Date(),
+            workers: [.init(id: "tk3f9.1", paneID: helper.id, role: "impl", part: "it", doneWhen: "", command: "claude", status: "working")])
+        coordinator.desk.parentOf[helper.id] = lead.id
+        func send(_ json: String, _ pane: PaneModel?) throws -> IPCResponse {
+            try self.send(json, to: coordinator, from: try pane.map {
+                SandboxedCaller(paneID: $0.id, sandbox: try XCTUnwrap($0.terminalViewController?.sandbox))
+            })
+        }
+        func details(_ caller: PaneModel?, _ target: PaneModel) throws -> [[String?]] {
+            let id = target.id.uuidString.lowercased()
+            let listed = try send(#"{"action":"pane_list"}"#, caller).result?.panes?.first { $0.paneID == id }
+            let answers = try ["pane_current", "pane_rename"].map {
+                try send(#"{"action":"\#($0)","pane_id":"\#(id)","name":""}"#, caller).result?.pane
+            }
+            return try ([listed] + answers).map {
+                let info = try XCTUnwrap($0, "still listed")
+                return [info.task, info.worker, info.role, info.taskStatus, info.leads]
+            }
+        }
+        let leads: [String?] = [nil, nil, nil, nil, "tk3f9"], works: [String?] = ["tk3f9", "tk3f9.1", "impl", "working", nil]
+        let nothing = [String?](repeating: nil, count: 5)
+        for caller in [lead, helper, nil] {
+            XCTAssertEqual(try details(caller, lead), [leads, leads, leads])
+            XCTAssertEqual(try details(caller, helper), [works, works, works])
+            XCTAssertNil(try send(#"{"action":"pane_current","pane_id":"tk3f9.1"}"#, caller).error)
+        }
+        XCTAssertEqual(try details(boxed, lead), [nothing, nothing, nothing])
+        XCTAssertEqual(try details(boxed, helper), [nothing, nothing, nothing])
+        XCTAssertNotNil(try send(#"{"action":"pane_current","pane_id":"tk3f9.1"}"#, boxed).error)
+        XCTAssertEqual(try send(#"{"action":"wait_children","pane_id":"\#(lead.id.uuidString)","timeout_ms":1}"#, boxed).error,
+                       SandboxCaller.childrenRefusal)
+    }
+
     func testTheConfigSandboxesEverySplit() throws {
         var config = Config()
         config.sandbox = SandboxConfig()

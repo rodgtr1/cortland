@@ -1359,7 +1359,7 @@ extension DaemonServer {
             let allIds = orderedSessions().filter { $0.exit == nil }.map(\.paneId)
             let panes: [JSONValue] = orderedSessions()
                 .filter { $0.exit == nil && maySee(client, $0) }
-                .map { .object(sessionPaneInfo($0, allIds: allIds)) }
+                .map { .object(sessionPaneInfo($0, allIds: allIds, for: client)) }
             replyControl(client, ipcOk(["panes": .array(panes)]))
 
         case "agent_list":
@@ -1431,7 +1431,7 @@ extension DaemonServer {
                 return
             }
             let allIds = orderedSessions().filter { $0.exit == nil }.map(\.paneId)
-            replyControl(client, ipcOk(["pane": .object(sessionPaneInfo(session, allIds: allIds))]))
+            replyControl(client, ipcOk(["pane": .object(sessionPaneInfo(session, allIds: allIds, for: client))]))
 
         case "pane_sandbox_info":
             if req["pane_id"] != nil, UUID(uuidString: paneId) == nil { invalid(); return }
@@ -1478,7 +1478,7 @@ extension DaemonServer {
                 "name": .string(normalizedName),
             ])
             let allIds = orderedSessions().filter { $0.exit == nil }.map(\.paneId)
-            replyControl(client, ipcOk(["pane": .object(sessionPaneInfo(session, allIds: allIds))]))
+            replyControl(client, ipcOk(["pane": .object(sessionPaneInfo(session, allIds: allIds, for: client))]))
 
         case "pane_send_text", "pane_run":
             guard UUID(uuidString: paneId) != nil,
@@ -1740,11 +1740,13 @@ extension DaemonServer {
         return sessions.values.first { $0.paneId == lower || $0.id.lowercased() == lower }
     }
 
-    /// - Parameter client: only the panes it may see.
+    /// - Parameter client: only the panes it may see, by the worker ids it may know.
     func paneDirectory(for client: ControlClient? = nil) -> [PaneNames.Pane] {
         orderedSessions().filter { s in s.exit == nil && client.map { maySee($0, s) } != false }.map { s in
-            let alias = taskOfWorker(paneId: s.paneId).flatMap { tasks[$0.id]?.workers[$0.index].id }
+            var alias = taskOfWorker(paneId: s.paneId).flatMap { tasks[$0.id]?.workers[$0.index].id }
                 ?? s.meta["worker"]?.stringValue ?? ""
+            // "tk3f9.2" is a worker of tk3f9.
+            if let client, !mayKnow(client, task: String(alias.prefix { $0 != "." })) { alias = "" }
             return PaneNames.Pane(
                 id: s.paneId,
                 name: s.name,
@@ -1755,7 +1757,8 @@ extension DaemonServer {
         }
     }
 
-    func sessionPaneInfo(_ s: Session, allIds: [String]) -> [String: JSONValue] {
+    /// - Parameter client: who asks; the pane's tasks are left out unless it may know them.
+    func sessionPaneInfo(_ s: Session, allIds: [String], for client: ControlClient) -> [String: JSONValue] {
         let cwd = s.currentCwd
         var info: [String: JSONValue] = [
             "pane_id": .string(s.paneId),
@@ -1772,13 +1775,14 @@ extension DaemonServer {
         let tab = tabTitles[s.tabId] ?? s.tabTitle
         if !tab.isEmpty { info["tab"] = .string(tab) }
         if let parent = parentOf[s.paneId], !parent.isEmpty { info["parent"] = .string(parent) }
-        if let workerRef = taskOfWorker(paneId: s.paneId), let worker = tasks[workerRef.id]?.workers[workerRef.index] {
+        if let workerRef = taskOfWorker(paneId: s.paneId), mayKnow(client, task: workerRef.id),
+           let worker = tasks[workerRef.id]?.workers[workerRef.index] {
             info["task"] = .string(workerRef.id)
             info["worker"] = .string(worker.id)
             if !worker.role.isEmpty { info["role"] = .string(worker.role) }
             info["task_status"] = .string(worker.status)
         }
-        if let leadTask = tasks.values.first(where: { $0.leadPane.uuidString.lowercased() == s.paneId && !$0.done }) {
+        if let leadTask = tasks.values.first(where: { $0.leadPane.uuidString.lowercased() == s.paneId && !$0.done && mayKnow(client, task: $0.id) }) {
             info["leads"] = .string(leadTask.id)
         }
         if s.exit != nil { info["exited"] = .bool(true) }

@@ -56,6 +56,13 @@ extension AutomationCoordinator {
             || desk.task(ofWorker: caller.paneID).flatMap { desk.tasks[$0.id] }?.leadPane == target
     }
 
+    /// Whether a task exists for this caller: a sandboxed one knows only those
+    /// it leads or works on.
+    func mayKnow(_ caller: SandboxedCaller?, task id: String) -> Bool {
+        guard let caller else { return true }
+        return desk.tasks[id]?.leadPane == caller.paneID || desk.task(ofWorker: caller.paneID)?.id == id
+    }
+
     /// The panes `caller` may see now, as events name them; nil for all.
     func visiblePanes(_ caller: SandboxedCaller?) -> Set<String>? {
         guard let caller else { return nil }
@@ -120,7 +127,11 @@ extension AutomationCoordinator {
                            name: name, report: report, sandbox: true, sandboxNetwork: network)
             }
         case .waitChildren(let ref, let timeoutMS):
-            return pane(ref ?? own, mayDrive) { .waitChildren(paneID: $0, timeoutMS: timeoutMS) }
+            // Another pane's workers' news is of its tasks, and goes to one waiter only.
+            return pane(ref ?? own, mayDrive) { .waitChildren(paneID: $0, timeoutMS: timeoutMS) }.flatMap {
+                if case .waitChildren(own, _) = $0 { return .success($0) }
+                return .failure(.init(SandboxCaller.childrenRefusal))
+            }
         case .paneRename(let ref, let name): return pane(ref, mayDrive) { .paneRename(paneID: $0, name: name) }
         case .paneFocus(let ref): return pane(ref, mayDrive) { .paneFocus(paneID: $0) }
         // Never "even alone in its tab", which is cortlandd's to ask.

@@ -605,11 +605,7 @@ extension AutomationCoordinator {
         func mayManage(_ task: TaskBoard.Task) -> Bool {
             caller == task.leadPane || (callerTask == nil && sandboxedCaller == nil)
         }
-        // A sandboxed pane knows only the tasks it leads or works on.
-        func mayKnow(_ id: String) -> Bool {
-            sandboxedCaller == nil || desk.tasks[id]?.leadPane == caller || callerTask?.id == id
-        }
-        if !taskID.isEmpty, !mayKnow(taskID) { return fail("No task \(taskID)") }
+        if !taskID.isEmpty, !mayKnow(sandboxedCaller, task: taskID) { return fail("No task \(taskID)") }
         func who(_ task: TaskBoard.Task) -> String {
             caller == task.leadPane ? "lead" : "you"
         }
@@ -764,7 +760,7 @@ extension AutomationCoordinator {
 
         case .accept, .close:
             guard let ref = command.paneID, case .success(let workerPane) = resolvePane(ref),
-                  let (id, index) = desk.task(ofWorker: workerPane), var task = desk.tasks[id], mayKnow(id) else {
+                  let (id, index) = desk.task(ofWorker: workerPane), var task = desk.tasks[id], mayKnow(sandboxedCaller, task: id) else {
                 return fail("That pane isn't a task's worker")
             }
             guard mayManage(task) else { return fail("Only the task's lead, or you, can do that") }

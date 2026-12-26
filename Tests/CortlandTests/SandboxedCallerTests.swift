@@ -371,6 +371,56 @@ while True:
             ["asked": "a", "kind": "command", "run": "touch \(fixture.home)/escaped"]]]]), SandboxCaller.proofRefusal)
     }
 
+    /// Panes in its workspace are its to see, but not the tasks they're on.
+    func testAPanesTaskIsKnownOnlyToThoseOnIt() throws {
+        let helper = try pane(sandboxRoot: fixture.workspace)
+        let task = TaskBoard.Task(
+            id: "tk3f9", title: "Rename", request: "Rename it", leadPane: try XCTUnwrap(UUID(uuidString: mate)),
+            file: fixture.workspace + "/.cortland/tasks/tk3f9.md", created: Date(),
+            workers: [.init(id: "tk3f9.1", paneID: UUID(uuidString: helper), role: "impl", part: "it", doneWhen: "done",
+                            command: "claude", status: "working")],
+            nextWorker: 2)
+        // Moved into place whole: cortlandd reads a tasks folder once, and may
+        // still be looking for them after it answers the last spawn.
+        try fixture.makeFolder(fixture.root + "/ready/tasks")
+        try fixture.write(TaskBoard.render(task), to: fixture.root + "/ready/tasks/tk3f9.md")
+        XCTAssertEqual(rename(fixture.root + "/ready", fixture.workspace + "/.cortland"), 0)
+        _ = try pane(sandboxRoot: fixture.workspace)  // cortlandd reads the task files as a pane starts
+
+        let fields = ["task", "worker", "role", "task_status", "leads"]
+        func details(_ caller: String, _ target: String) throws -> [[String: String]] {
+            let list = try ask(caller, ["action": "pane_list"])["result"] as? [String: Any]
+            let current = try ask(caller, ["action": "pane_current", "pane_id": target])["result"] as? [String: Any]
+            let listed = (list?["panes"] as? [[String: Any]])?.first { $0["pane_id"] as? String == target }
+            return try [listed, current?["pane"] as? [String: Any]].map { info in
+                try XCTUnwrap(info, "still listed").filter { fields.contains($0.key) }.compactMapValues { $0 as? String }
+            }
+        }
+        let lead = ["leads": "tk3f9"]
+        let worker = ["task": "tk3f9", "worker": "tk3f9.1", "role": "impl", "task_status": "working"]
+        try waitUntil("the task is read") { try details(self.plain, helper) == [worker, worker] }
+        for caller in [mate, helper, plain] {
+            XCTAssertEqual(try details(caller, mate), [lead, lead])
+            XCTAssertEqual(try details(caller, helper), [worker, worker])
+            XCTAssertEqual(try error(caller, ["action": "pane_current", "pane_id": "tk3f9.1"]), "")
+        }
+        XCTAssertEqual(try details(boxed, mate), [[:], [:]])
+        XCTAssertEqual(try details(boxed, helper), [[:], [:]])
+        XCTAssertNotEqual(try error(boxed, ["action": "pane_current", "pane_id": "tk3f9.1"]), "")
+        XCTAssertNotEqual(try error(boxed, ["action": "pane_send_text", "pane_id": "tk3f9.1", "text": "x"]), "")
+        let renamed = try ask(boxed, ["action": "pane_rename", "pane_id": mate, "name": "m"])["result"] as? [String: Any]
+        XCTAssertNil(try XCTUnwrap(renamed?["pane"] as? [String: Any])["leads"])
+        // The workers' news is their lead's.
+        XCTAssertEqual(try error(boxed, ["action": "wait_children", "pane_id": mate, "timeout_ms": 1]), SandboxCaller.childrenRefusal)
+        XCTAssertEqual(try error(mate, ["action": "wait_children", "pane_id": mate, "timeout_ms": 1]), "")
+
+        // With a task of its own as well.
+        let own = try XCTUnwrap((try ask(boxed, ["action": "task_new", "text": "do it"])["result"] as? [String: Any])?["task"] as? String)
+        XCTAssertEqual(try details(boxed, boxed), [["leads": own], ["leads": own]])
+        XCTAssertEqual(try details(mate, boxed), [[:], [:]])
+        XCTAssertEqual(try details(boxed, mate), [[:], [:]])
+    }
+
     func testTheQueueIsItsOwnRepositorysToReadAndPropose() throws {
         XCTAssertTrue(try error(boxed, ["action": "queue_start", "id": "qaaaa"]).contains("Not from an agent's pane"))
         XCTAssertEqual(try error(boxed, ["action": "queue_list"]), "")
