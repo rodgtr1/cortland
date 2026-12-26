@@ -173,6 +173,93 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(QueuePanel.attention(counts: v["counts"]?.objectValue ?? [:], proposals: 0), 1)
     }
 
+    /// q1 and q2 are the unfinished stack Parser; q3, accepted, is a loose item with `integration`.
+    private func acceptedLoose(base: String, _ integration: Object) -> (items: [JSONValue], stacks: [JSONValue]) {
+        let ready: Object = ["branch": .string("queue/q3"), "commit": .string("abc"), "base": .string(base),
+                             "phases": .array([.object(["id": .string("q3")])])]
+        return ([item("q1", "done", title: "One", stack: "s1"), item("q2", "running", title: "Two", stack: "s1"),
+                 item("q3", "done", title: "Use the parser")],
+                [stack("s1", "Parser", ["q1", "q2"]),
+                 .object(["id": .string("q3"), "title": .string("Use the parser"), "items": .array([.string("q3")]),
+                          "loose": .bool(true), "ready": .object(ready), "integration": .object(integration)])])
+    }
+
+    private let waitingForParser: Object = [
+        "status": .string("waiting"), "next_action": .string("wait"),
+        "base": .object(["branch": .string("queue/q1"), "waits": .string("Waits for Parser to have a PR: this builds on it")]),
+    ]
+
+    func testAnAcceptedLooseItemWaitingForItsBaseIsAStationNotACard() throws {
+        func view(_ base: String, _ integration: Object) -> Object {
+            let q = acceptedLoose(base: base, integration)
+            return QueuePanel.view(items: q.items, stacks: q.stacks, nowMs: 0)
+        }
+        func ids(_ v: Object, _ key: String) -> [String] {
+            (v[key]?.arrayValue ?? []).compactMap { $0.objectValue?["id"]?.stringValue }
+        }
+        func ready(_ v: Object) -> Int? { v["counts"]?.objectValue?["stack_ready"]?.intValue }
+
+        let waiting = view("queue/q1", waitingForParser)
+        XCTAssertEqual(ids(waiting, "needs"), [])
+        XCTAssertEqual(ready(waiting), 0)
+        XCTAssertEqual(QueuePanel.attention(counts: waiting["counts"]?.objectValue ?? [:], proposals: 0), 0)
+        XCTAssertEqual(ids(waiting, "loose"), ["q3"])
+        let station = try XCTUnwrap(waiting["loose"]?.arrayValue?.first?.objectValue)
+        XCTAssertEqual(station["status"]?.stringValue, "Accepted · waits for Parser to have a PR: this builds on it")
+        XCTAssertEqual(station["dot"]?.stringValue, "ring")
+        XCTAssertEqual(ids(waiting, "past"), [], "it isn't over yet")
+
+        // The base merged, and an item that was always on main: the card, as before.
+        for base in ["queue/q1", "main"] {
+            let v = view(base, ["status": .string("not_published"), "next_action": .string("open_pr"),
+                                "base": .object(["branch": .string(base), "onto": .string("main")])])
+            XCTAssertEqual(ids(v, "needs"), ["q3"], base)
+            XCTAssertEqual(v["needs"]?.arrayValue?.first?.objectValue?["kind"]?.stringValue, "Ready for PR", base)
+            XCTAssertEqual(ready(v), 1, base)
+            XCTAssertEqual(ids(v, "loose"), [], base)
+            XCTAssertEqual(ids(v, "past"), ["q3"], base)
+        }
+
+        // Its own PR merged into another branch waits too, and keeps its card.
+        let elsewhere = view("queue/q1", [
+            "status": .string("waiting"), "next_action": .string("wait"), "target": .object(["branch": .string("main")]),
+            "pr": .object(["number": .number(7), "state": .string("MERGED"), "base": .string("queue/q1")]),
+        ])
+        XCTAssertEqual(ids(elsewhere, "needs"), ["q3"])
+        XCTAssertEqual(ready(elsewhere), 1)
+        XCTAssertEqual(ids(elsewhere, "loose"), [])
+    }
+
+    /// The waiting station as drawn, saved as waiting-<tab|sidebar>.png under the temporary folder.
+    func testAnItemWaitingForItsBaseIsDrawnUnderLooseItems() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-waiting")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let q = acceptedLoose(base: "queue/q1", waitingForParser)
+        for wide in [true, false] {
+            let d = FakeDaemon()
+            d.replies["queue_list"] = listReply(items: q.items.compactMap { $0.any as? [String: Any] },
+                                                stacks: q.stacks.compactMap { $0.any as? [String: Any] })
+            d.replies["queue_status"] = ["ok": true, "result": ["running": true, "sandboxed": true, "gh": true]]
+            let m = model(d)
+            let vc = QueuePanelViewController(model: m, inTab: wide)
+            vc.view.appearance = NSAppearance(named: .darkAqua)
+            vc.view.frame = NSRect(x: 0, y: 0, width: wide ? 1000 : 300, height: 500)
+            m.follow(directory: "/r/repo", paneId: "")
+            m.refresh()
+            for _ in 0..<3 { vc.view.layoutSubtreeIfNeeded() }
+            let row = try XCTUnwrap(find(vc.view) { $0.identifier?.rawValue == "queueStation-q3" }, "wide \(wide)")
+            XCTAssertTrue(texts(row).contains("q3 · Accepted · waits for Parser to have a PR: this builds on it"), "\(texts(row))")
+            XCTAssertFalse(texts(vc.view).contains { $0.contains("Ready for PR") }, "wide \(wide)")
+
+            vc.view.wantsLayer = true
+            vc.view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+            let rep = try XCTUnwrap(vc.view.bitmapImageRepForCachingDisplay(in: vc.view.bounds))
+            vc.view.effectiveAppearance.performAsCurrentDrawingAppearance { vc.view.cacheDisplay(in: vc.view.bounds, to: rep) }
+            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                .write(to: folder.appendingPathComponent("waiting-\(wide ? "tab" : "sidebar").png"))
+        }
+    }
+
     /// The first line of each card whose stack or item has a PR has its number, and no other line repeats it.
     func testCardsAndStationsHaveTheirPRsNumber() throws {
         let url = JSONValue.string("https://github.com/o/r/pull/37")
