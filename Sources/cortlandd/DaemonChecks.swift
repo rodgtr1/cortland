@@ -17,6 +17,9 @@ struct TurnWatch {
     /// began; nil until known, or when it couldn't be had.
     var startTree: String?
     var starting = true
+    /// A sandboxed queue worker's: no git looks at its tree out here, so its
+    /// turn counts as one that changed files.
+    var unseen = false
     /// The turn ended before its start was known.
     var finishPending = false
     /// When it ended.
@@ -170,9 +173,15 @@ extension DaemonServer {
         if s.hookAuthoritative, next == .working, previous == .done || previous == .idle {
             let id = nextTurnWatch
             nextTurnWatch += 1
-            turnWatches[pane] = TurnWatch(id: id)
             // git runs there outside its sandbox: only where it can't write git's config.
             let directory = s.sandbox?.gitConfigProtected == false ? "" : s.checkoutDirectory
+            if isSandboxedQueueWorker(s) {
+                // Its workspace is its worktree, spelled as findRepositoryRootAsync does.
+                let root = directory.isEmpty ? "" : URL(fileURLWithPath: directory).standardizedFileURL.path
+                turnWatches[pane] = TurnWatch(id: id, root: root, starting: false, unseen: true)
+                return
+            }
+            turnWatches[pane] = TurnWatch(id: id)
             findRepositoryRootAsync(from: directory) { [weak self] root in
                 guard let self, self.turnWatches[pane]?.id == id else { return }
                 guard let root, !root.isEmpty else {
@@ -205,12 +214,21 @@ extension DaemonServer {
         finishTurn(pane: pane, watch: watch)
     }
 
+    private func isSandboxedQueueWorker(_ s: Session) -> Bool {
+        guard s.sandbox != nil, let ref = taskOfWorker(paneId: s.paneId) else { return false }
+        return tasks[ref.id]?.queueRoot.isEmpty == false
+    }
+
     private func turnStartKnown(pane: String, id: Int) {
         guard let watch = turnWatches[pane], watch.id == id, watch.finishPending else { return }
         finishTurn(pane: pane, watch: watch)
     }
 
     private func finishTurn(pane: String, watch: TurnWatch) {
+        if watch.unseen, !watch.root.isEmpty {
+            turnWatches[pane] = nil
+            return headlessChecks.turnFinished(pane: pane, root: watch.root, endedAt: watch.endedAt)
+        }
         guard let start = watch.startTree, !watch.root.isEmpty else {
             turnWatches[pane] = nil
             headlessChecks.releaseHeld(pane: pane)

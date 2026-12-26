@@ -179,6 +179,41 @@ class QueueSandboxDaemonCase: XCTestCase {
         return mark("ran")
     }
 
+    /// Two whole turns of a worker, the first with its report, the second only
+    /// a change. A filter there from before the first says where git takes a
+    /// fingerprint (only that has an index of its own): the folders it did.
+    fileprivate func fingerprintsOfWholeTurns(sandbox: Bool) throws -> (folders: Set<String>, worktree: String) {
+        try fixture.write("* filter=mark\n", to: repo + "/.gitattributes")
+        try fixture.git("add", ".gitattributes")
+        try fixture.git("commit", "-qm", "attributes")
+        try fixture.git("config", "filter.mark.clean", "test -z \"$GIT_INDEX_FILE\" || pwd -P >> '\(marks)/fingerprinted'; cat")
+        try start(sandbox: sandbox, check: "echo run >> '\(marks)/runs'")
+        try fixture.write("""
+        echo one > work.txt
+        git add work.txt && git commit -qm work
+        "$ctl" report "Did it."
+        say done
+        while [ ! -e "$r/go" ]; do sleep 0.1; done
+        say busy
+        sleep 0.5
+        echo two > work.txt
+        say done
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .review)
+        XCTAssertEqual(item(id).checks, "pass", "the report's checks ran")
+        sleep(2)  // what the first turn's end started is through
+        let before = mark("runs") ?? ""
+        try fixture.write("", to: marks + "/go")
+        try waitUntil("the second turn's end ran the checks") { (self.mark("runs") ?? "").count > before.count }
+        sleep(1)
+        XCTAssertEqual(mark("runs"), before + "run\n", "once")
+        let folders = (mark("fingerprinted") ?? "").split(separator: "\n").map(String.init)
+        return (Set(folders), Sandbox.realPath(item(id).worktree))
+    }
+
     fileprivate func mark(_ name: String) -> String? { fixture.read(marks + "/" + name) }
 }
 
@@ -221,6 +256,11 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
 
     func testWithTheSandboxOffAnUnchangedSubmoduleStillNarrows() throws {
         XCTAssertEqual(try checksOfADocsChange(sandbox: false), "docs\n")
+    }
+
+    func testWithTheSandboxOffAWholeTurnIsFingerprinted() throws {
+        let seen = try fingerprintsOfWholeTurns(sandbox: false)
+        XCTAssertTrue(seen.folders.contains(seen.worktree), "\(seen)")
     }
 
     /// `[sandbox] enabled = false`: a worker as before, its denials nobody's.
@@ -345,6 +385,10 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         }
         XCTAssertTrue(mark("denied")?.contains("Operation not permitted") == true, mark("denied") ?? "")
         XCTAssertFalse((mark("checkenv") ?? "SECRET_TOKEN").contains("SECRET_TOKEN"))
+    }
+
+    func testAWholeTurnOfASandboxedWorkerRunsItsChecksWithNoFingerprint() throws {
+        XCTAssertEqual(try fingerprintsOfWholeTurns(sandbox: true).folders, [])
     }
 
     func testASandboxedWorkersSubmoduleTakesTheFullChecks() throws {
