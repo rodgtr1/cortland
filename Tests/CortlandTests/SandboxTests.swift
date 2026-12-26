@@ -212,6 +212,15 @@ final class SandboxTests: XCTestCase {
         try fixture.write(common + "\n", to: planted + "/meta/commondir")
         try fixture.write(planted + "/.git\n", to: planted + "/meta/gitdir")
         assertOpensNothing(planted, common)
+        // A worktree whose path has this one's .git and a line break in it.
+        for separator in ["\u{2028}", "\n"] {
+            let folder = fixture.home + "/other\(separator == "\n" ? 1 : 2)"
+            try fixture.makeFolder(folder)
+            try fixture.git("worktree", "add", "-q", "--detach", folder + "/.git\(separator)x")
+            let gitFile = try XCTUnwrap(fixture.read(folder + "/.git\(separator)x/.git"))
+            try fixture.write(gitFile, to: folder + "/.git")
+            assertOpensNothing(folder, common)
+        }
         // The real one still opens.
         XCTAssertEqual(mode(common, fixture.sandbox(linked)), .readWrite)
     }
@@ -261,6 +270,39 @@ final class SandboxTests: XCTestCase {
         // Git reads config.worktree only with the extension on.
         try fixture.git("config", "-f", gitDir + "/config", "extensions.worktreeConfig", "false")
         assertOpensNothing(submodule, gitDir)
+    }
+
+    /// Configs that git reads as naming another folder than `lib`, or refuses.
+    func testASubmodulesConfigIsReadAsGitReadsIt() throws {
+        try fixture.makeRepository()
+        try fixture.makeRepository(fixture.home + "/source")
+        try fixture.addSubmodule(fixture.home + "/source", "lib")
+        let submodule = fixture.workspace + "/lib", gitDir = fixture.workspace + "/.git/modules/lib"
+        func git(_ file: String) throws -> String? {
+            let result = try fixture.run(["/usr/bin/git", "config", "-f", gitDir + "/" + file, "--get", "core.worktree"])
+            return result.status == 0 ? String(result.output.dropLast()) : nil
+        }
+        let path = "../../../lib"
+        for text in ["[core]\nworktree = \(path)\r\n", "[CORE] WorkTree=\"\(path)\" ; \"note\\\n", "[core]\nworktree = ../../../l\\\nib\n",
+                     "[core \"x\"]\nworktree = other\n[core]\nbare\nworktree = \(path)"] {
+            try fixture.write(text, to: gitDir + "/config")
+            XCTAssertEqual(try git("config"), path, text)
+            XCTAssertEqual(mode(gitDir, fixture.sandbox(submodule)), .readWrite, text)
+        }
+        for text in ["[core]\nworktree = \(path)\\\nrary\n", "[core]\nworktree = \(path)\u{2028}rary\n", "[core]\nworktree = \(path)\u{a0}\n",
+                     "[core]\nworktree = \(path)\u{b}rary\n", "[core]\neditor = x\\\nworktree = \(path)\n", "[core \"x\"]\nworktree = \(path)\n",
+                     "[core]\nworktree = \"\(path)\n", "[core]\nworktree = \(path)\\q\n", "[core]\nworktree = \(path)\n!\n"] {
+            try fixture.write(text, to: gitDir + "/config")
+            XCTAssertNotEqual(try git("config"), path, text)
+            assertOpensNothing(submodule, gitDir)
+        }
+        // config.worktree comes last, also when the extension has no value or the file is invalid.
+        try fixture.write("[core]\nworktree = \(path)\n[extensions]\nworktreeConfig\n", to: gitDir + "/config")
+        XCTAssertEqual(mode(gitDir, fixture.sandbox(submodule)), .readWrite)
+        for text in ["[core]\nworktree = ../../../library\n", "[core]\nworktree = \"\(path)\n"] {
+            try fixture.write(text, to: gitDir + "/config.worktree")
+            assertOpensNothing(submodule, gitDir)
+        }
     }
 
     func testASubmodule() throws {

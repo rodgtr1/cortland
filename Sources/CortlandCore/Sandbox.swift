@@ -352,7 +352,8 @@ public struct Sandbox: Sendable {
             // worktrees, or it could be a planted folder that names both.
             common = realPath(line.hasPrefix("/") ? line : join(gitDir, line))
             guard parent(gitDir) == join(common, "worktrees"),
-                  let dotGit = firstLine(join(gitDir, "gitdir")), name(dotGit) == ".git",
+                  let dotGit = (try? String(contentsOfFile: join(gitDir, "gitdir"), encoding: .utf8))?
+                      .trimmingCharacters(in: CharacterSet(charactersIn: "\r\n")), name(dotGit) == ".git",
                   // Relative to the git directory, with worktree.useRelativePaths.
                   realPath(parent(dotGit.hasPrefix("/") ? dotGit : join(gitDir, dotGit))) == workspace else { return nil }
         } else {
@@ -367,58 +368,121 @@ public struct Sandbox: Sendable {
     }
 
     /// A git directory's `core.worktree`. With extensions.worktreeConfig on, as
-    /// `git sparse-checkout` turns it, git keeps it in config.worktree.
+    /// `git sparse-checkout` turns it, git keeps it in config.worktree. Nil too
+    /// if git couldn't read either file.
     private static func coreWorktree(_ gitDir: String) -> String? {
-        let config = join(gitDir, "config")
-        if let on = configValue("worktreeconfig", in: "extensions", of: config), ["true", "yes", "on", "1"].contains(on.lowercased()),
-           let worktree = configValue("worktree", in: "core", of: join(gitDir, "config.worktree")) {
-            return worktree
+        guard let config = gitConfigValues(join(gitDir, "config")) else { return nil }
+        let own = join(gitDir, "config.worktree")
+        if let on = config["extensions.worktreeconfig"], !["false", "no", "off", "0", ""].contains(on.lowercased()),
+           FileManager.default.fileExists(atPath: own) {
+            guard let values = gitConfigValues(own) else { return nil }
+            if let worktree = values["core.worktree"] { return worktree }
         }
-        return configValue("worktree", in: "core", of: config)
+        return config["core.worktree"]
     }
 
-    /// `key` (in lowercase) in a git config file. The last one counts, as in git.
-    private static func configValue(_ key: String, in section: String, of file: String) -> String? {
-        guard let text = try? String(contentsOfFile: file, encoding: .utf8) else { return nil }
-        var inSection = false
-        var value: String?
-        for line in text.split(whereSeparator: \.isNewline) {
-            var line = line.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("["), let end = line.firstIndex(of: "]") {
-                inSection = line[..<end].dropFirst().lowercased() == section
-                line = line[line.index(after: end)...].trimmingCharacters(in: .whitespaces)
-            }
-            guard inSection, let equals = line.firstIndex(of: "="),
-                  line[..<equals].trimmingCharacters(in: .whitespaces).lowercased() == key else { continue }
-            value = unquoted(line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces))
+    /// A git config file's values by "section.key" in lowercase, without those of
+    /// subsections; the last of each counts. Read byte by byte as git does, since
+    /// any difference could name another folder. Nil if git would refuse the file.
+    private static func gitConfigValues(_ file: String) -> [String: String]? {
+        guard let data = FileManager.default.contents(atPath: file), !data.contains(0) else { return nil }
+        let newline = UInt8(ascii: "\n"), backslash = UInt8(ascii: "\\"), quote = UInt8(ascii: "\"")
+        let source = Array(data)
+        var bytes: [UInt8] = []
+        for (index, byte) in source.enumerated() {
+            if byte == UInt8(ascii: "\r"), index + 1 < source.count, source[index + 1] == newline { continue }
+            bytes.append(byte)
         }
-        return value
-    }
+        bytes.append(newline)
 
-    /// A git config value without its quotes, escapes and comment. Git quotes a
-    /// path with a # or ; in it.
-    private static func unquoted(_ text: String) -> String {
-        var value = "", spaces = ""
-        var quoted = false, escaped = false
-        for character in text {
-            if escaped {
-                value.append(["n": "\n", "t": "\t", "b": "\u{8}"][character] ?? character)
-                escaped = false
-            } else if !quoted, character == "#" || character == ";" {
-                break
-            } else if !quoted, character == " " || character == "\t" {
-                spaces.append(character)  // kept only if more follows
+        func isSpace(_ byte: UInt8) -> Bool { [0x20, 0x09, 0x0A, 0x0D].contains(byte) }
+        func isComment(_ byte: UInt8) -> Bool { byte == UInt8(ascii: "#") || byte == UInt8(ascii: ";") }
+        func isName(_ byte: UInt8) -> Bool {
+            byte == UInt8(ascii: "-") || (byte < 0x80 && Character(UnicodeScalar(byte)).isLetter)
+                || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+        }
+        var values: [String: String] = [:]
+        var section: String?  // nil in a subsection, and before the first section
+        var at = 0
+        while at < bytes.count {
+            if isSpace(bytes[at]) {
+                at += 1
+            } else if isComment(bytes[at]) {
+                while bytes[at] != newline { at += 1 }
+            } else if bytes[at] == UInt8(ascii: "[") {
+                at += 1
+                let start = at
+                while isName(bytes[at]) || bytes[at] == UInt8(ascii: ".") { at += 1 }
+                section = String(decoding: bytes[start..<at], as: UTF8.self).lowercased()
+                if bytes[at] != UInt8(ascii: "]") {  // [section "subsection"]
+                    section = nil
+                    while bytes[at] == 0x20 || bytes[at] == 0x09 { at += 1 }
+                    guard bytes[at] == quote else { return nil }
+                    at += 1
+                    while bytes[at] != quote {
+                        if bytes[at] == backslash { at += 1 }
+                        guard bytes[at] != newline else { return nil }
+                        at += 1
+                    }
+                    at += 1
+                    guard bytes[at] == UInt8(ascii: "]") else { return nil }
+                }
+                at += 1
             } else {
-                value += spaces
-                spaces = ""
-                switch character {
-                case "\\": escaped = true
-                case "\"": quoted.toggle()
-                default: value.append(character)
+                let start = at
+                while isName(bytes[at]) { at += 1 }
+                guard at > start else { return nil }
+                let key = String(decoding: bytes[start..<at], as: UTF8.self).lowercased()
+                while bytes[at] == 0x20 || bytes[at] == 0x09 { at += 1 }
+                var value: [UInt8] = []
+                if bytes[at] == newline {
+                    // A key alone is a true boolean, and no path.
+                    if section == "core", key == "worktree" { return nil }
+                    value = Array("true".utf8)
+                } else {
+                    guard bytes[at] == UInt8(ascii: "=") else { return nil }
+                    at += 1
+                    var spaces: [UInt8] = []  // kept only if more follows
+                    var quoted = false
+                    while bytes[at] != newline {
+                        let byte = bytes[at]
+                        at += 1
+                        if !quoted, isSpace(byte) {
+                            if !value.isEmpty { spaces.append(byte) }
+                            continue
+                        }
+                        if !quoted, isComment(byte) {
+                            while bytes[at] != newline { at += 1 }
+                            break
+                        }
+                        value += spaces
+                        spaces = []
+                        if byte == quote {
+                            quoted.toggle()
+                        } else if byte == backslash {
+                            switch bytes[at] {
+                            case newline:  // the value goes on in the next line
+                                guard at + 1 < bytes.count else { return nil }
+                            case UInt8(ascii: "n"): value.append(newline)
+                            case UInt8(ascii: "t"): value.append(0x09)
+                            case UInt8(ascii: "b"): value.append(0x08)
+                            case backslash, quote: value.append(bytes[at])
+                            default: return nil
+                            }
+                            at += 1
+                        } else {
+                            value.append(byte)
+                        }
+                    }
+                    if quoted { return nil }
+                }
+                if let section {
+                    guard let text = String(bytes: value, encoding: .utf8) else { return nil }
+                    values[section + "." + key] = text
                 }
             }
         }
-        return value
+        return values
     }
 
     private static func gitDirFromFile(_ dotGit: String) -> String? {

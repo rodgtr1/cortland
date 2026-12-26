@@ -129,6 +129,31 @@ final class SandboxLaunchTests: XCTestCase {
         }
     }
 
+    /// A path continued on the next line names the whole path's folder, not
+    /// the one its first line would.
+    func testAContinuedSubmodulePathIsReadWhole() throws {
+        try fixture.makeRepository()
+        try fixture.makeRepository(fixture.home + "/source")
+        try fixture.addSubmodule(fixture.home + "/source", "library")
+        let gitDir = fixture.workspace + "/.git/modules/library"
+        let text = try XCTUnwrap(fixture.read(gitDir + "/config"))
+        XCTAssertTrue(text.contains("worktree = ../../../library\n"), text)
+        try fixture.write(text.replacingOccurrences(of: "../../../library\n", with: "../../../lib\\\nrary\n"), to: gitDir + "/config")
+        try fixture.git("status", in: fixture.workspace + "/library")
+        try fixture.write("gitdir: ../.git/modules/library\n", to: fixture.workspace + "/lib/.git")
+        var config = SandboxConfig()
+        // Only the git directory, so neither folder is in the profile's path.
+        config.profiles = [.init(path: "~/work/.git", extraReadWrite: ["~/notes"], env: ["TOKEN"])]
+        for (folder, trusted) in [("library", true), ("lib", false)] {
+            let plan = plan(config, in: fixture.workspace + "/" + folder, environment: ["TOKEN=t"])
+            XCTAssertEqual(plan.sandbox?.root, fixture.workspace + "/" + folder)
+            let writable = plan.sandboxRules.filter { $0.mode == .readWrite }.map(\.path)
+            XCTAssertEqual(value("TOKEN", plan), trusted ? "t" : nil, folder)
+            XCTAssertEqual(writable.contains(fixture.home + "/notes"), trusted, folder)
+            XCTAssertEqual(writable.contains { $0.hasPrefix(fixture.workspace + "/.git") }, trusted, folder)
+        }
+    }
+
     func testTheNetworkIsTheRequestsElseTheConfigs() {
         var offline = SandboxConfig()
         offline.allowNetwork = false
