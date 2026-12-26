@@ -10,7 +10,8 @@ import Foundation
 //           review, blocked and stale items as cards, then unsent messages
 //   tracks: one per stack with an open item {stack, title, done, total,
 //           fixes_done, fixes_total, progress, worker, stations}
-//   loose:  items in no stack, as stations, each with its fixes (depth)
+//   loose:  items in no stack, as stations, each with its fixes (depth);
+//           an accepted one too while it waits for its base to have a PR
 //   units:  the draggable rows in display order
 //   past:   finished runs, newest first
 //   counts: {review, reviewing, blocked, stale, running, checking, open,
@@ -422,6 +423,9 @@ public enum QueuePanel {
             }
             needs.append(card)
         }
+        // Accepted loose items that can't have a PR until their base can, and what
+        // each waits for: nothing for you to do, so a station and no card.
+        var waitsForBase: [String: String] = [:]
         // A stack whose phases are all accepted: one card for its PR.
         var sortedNeeds: [JSONValue] = []
         for v in stacks {
@@ -447,6 +451,10 @@ public enum QueuePanel {
             let integ = st["integration"]?.objectValue ?? [:]
             if str(integ, "status") == "merged" { continue }
             let next = integ.isEmpty ? [:] : QueueNext.nextStep(integ, gh: gh)
+            if loose && str(next, "status") == "waiting" && (integ["pr"]?.objectValue ?? [:]).isEmpty {
+                waitsForBase[sid] = str(integ["base"]?.objectValue, "waits")
+                continue
+            }
             let onPr = str(next, "status") == "published"
             // The card's first line has the PR's number, so the meta line leaves it out.
             let pr = prLabel(sid)
@@ -572,7 +580,8 @@ public enum QueuePanel {
                     if st != "done" && st != "dropped" { anyOpen = true }
                     for f in (looseFixesOf[at] ?? []).reversed() { todo.append((f, depth + 1)) }
                 }
-                if !anyOpen { continue }
+                let waits = waitsForBase[id]
+                if !anyOpen && waits == nil { continue }
                 placedLoose.formUnion(inTree)
                 var fixes: [JSONValue] = []
                 var ids: [String] = []
@@ -584,6 +593,11 @@ public enum QueuePanel {
                     fixes.append(.object(f))
                 }
                 var s = station(id)
+                if let waits {
+                    s["role"] = .string("waiting")
+                    s["dot"] = .string(dotOf("waiting"))
+                    s["status"] = .string("Accepted · " + (waits.isEmpty ? "waits for its base" : waits.prefix(1).lowercased() + waits.dropFirst()))
+                }
                 s["fixes"] = .array(fixes)
                 loose.append(.object(s))
                 units.append(.object(["item": .string(id), "items": .array(ids.map { .string($0) })]))
