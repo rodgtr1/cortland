@@ -339,19 +339,86 @@ public struct Sandbox: Sendable {
     // MARK: - Git
 
     /// The main repository's git directory when `workspaceRoot` is a linked
-    /// worktree or a submodule (its .git is a file reading "gitdir: ...").
+    /// worktree or a submodule (its .git is a file reading "gitdir: ..."), and
+    /// the repository says so too: anyone can write a .git file naming any
+    /// repository, which would open it and give the pane its profile.
     static func gitCommonDir(workspaceRoot: String) -> String? {
-        guard let gitDir = gitDirFromFile(join(workspaceRoot, ".git")) else { return nil }
-        // A linked worktree's names the shared directory in `commondir`; a
-        // submodule's is its whole repository.
-        var common = gitDir
+        let workspace = realPath(workspaceRoot)
+        guard let gitDir = gitDirFromFile(join(workspace, ".git")).map({ realPath($0) }) else { return nil }
+        let common: String
         if let line = firstLine(join(gitDir, "commondir")), !line.isEmpty {
-            common = line.hasPrefix("/") ? line : join(gitDir, line)
+            // A linked worktree's names the shared directory in `commondir`, and
+            // the worktree's .git file in `gitdir`. It must be in the shared one's
+            // worktrees, or it could be a planted folder that names both.
+            common = realPath(line.hasPrefix("/") ? line : join(gitDir, line))
+            guard parent(gitDir) == join(common, "worktrees"),
+                  let dotGit = firstLine(join(gitDir, "gitdir")), name(dotGit) == ".git",
+                  // Relative to the git directory, with worktree.useRelativePaths.
+                  realPath(parent(dotGit.hasPrefix("/") ? dotGit : join(gitDir, dotGit))) == workspace else { return nil }
+        } else {
+            // A submodule's is its whole repository, and its config names the workspace.
+            common = gitDir
+            guard let worktree = coreWorktree(gitDir),
+                  realPath(worktree.hasPrefix("/") ? worktree : join(gitDir, worktree)) == workspace else { return nil }
         }
-        common = realPath(common)
         // Only what looks like a git directory: the file could name ~/.ssh.
         guard isFile(join(common, "HEAD")), isFolder(join(common, "objects")) else { return nil }
         return common
+    }
+
+    /// A git directory's `core.worktree`. With extensions.worktreeConfig on, as
+    /// `git sparse-checkout` turns it, git keeps it in config.worktree.
+    private static func coreWorktree(_ gitDir: String) -> String? {
+        let config = join(gitDir, "config")
+        if let on = configValue("worktreeconfig", in: "extensions", of: config), ["true", "yes", "on", "1"].contains(on.lowercased()),
+           let worktree = configValue("worktree", in: "core", of: join(gitDir, "config.worktree")) {
+            return worktree
+        }
+        return configValue("worktree", in: "core", of: config)
+    }
+
+    /// `key` (in lowercase) in a git config file. The last one counts, as in git.
+    private static func configValue(_ key: String, in section: String, of file: String) -> String? {
+        guard let text = try? String(contentsOfFile: file, encoding: .utf8) else { return nil }
+        var inSection = false
+        var value: String?
+        for line in text.split(whereSeparator: \.isNewline) {
+            var line = line.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("["), let end = line.firstIndex(of: "]") {
+                inSection = line[..<end].dropFirst().lowercased() == section
+                line = line[line.index(after: end)...].trimmingCharacters(in: .whitespaces)
+            }
+            guard inSection, let equals = line.firstIndex(of: "="),
+                  line[..<equals].trimmingCharacters(in: .whitespaces).lowercased() == key else { continue }
+            value = unquoted(line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces))
+        }
+        return value
+    }
+
+    /// A git config value without its quotes, escapes and comment. Git quotes a
+    /// path with a # or ; in it.
+    private static func unquoted(_ text: String) -> String {
+        var value = "", spaces = ""
+        var quoted = false, escaped = false
+        for character in text {
+            if escaped {
+                value.append(["n": "\n", "t": "\t", "b": "\u{8}"][character] ?? character)
+                escaped = false
+            } else if !quoted, character == "#" || character == ";" {
+                break
+            } else if !quoted, character == " " || character == "\t" {
+                spaces.append(character)  // kept only if more follows
+            } else {
+                value += spaces
+                spaces = ""
+                switch character {
+                case "\\": escaped = true
+                case "\"": quoted.toggle()
+                default: value.append(character)
+                }
+            }
+        }
+        return value
     }
 
     private static func gitDirFromFile(_ dotGit: String) -> String? {

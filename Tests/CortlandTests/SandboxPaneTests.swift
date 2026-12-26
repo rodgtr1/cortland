@@ -101,6 +101,34 @@ final class SandboxLaunchTests: XCTestCase {
         XCTAssertEqual(plan(config, in: fixture.home + "/work2").sandbox?.allowNetwork, true, "whole folder names")
     }
 
+    /// A .git file naming a repository that doesn't name the folder back gets
+    /// nothing of that repository's.
+    func testAProfileNeedsTheRepositoryToPointBack() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        let common = fixture.workspace + "/.git"
+        var config = SandboxConfig()
+        config.profiles = [.init(path: "~/work", extraReadWrite: ["~/notes"], env: ["TOKEN"])]
+        func gets(_ directory: String) -> (token: String?, writable: [String]) {
+            let plan = plan(config, in: directory, environment: ["TOKEN=t"])
+            XCTAssertEqual(plan.sandbox?.root, directory)
+            return (value("TOKEN", plan), plan.sandboxRules.filter { $0.mode == .readWrite }.map(\.path))
+        }
+        let real = gets(linked)
+        XCTAssertEqual(real.token, "t")
+        XCTAssertTrue(real.writable.contains(fixture.home + "/notes"))
+        XCTAssertTrue(real.writable.contains(common))
+
+        let planted = fixture.home + "/planted"
+        for target in [common + "/worktrees/linked", common] {
+            try fixture.write("gitdir: \(target)\n", to: planted + "/.git")
+            let got = gets(planted)
+            XCTAssertNil(got.token, target)
+            XCTAssertFalse(got.writable.contains(fixture.home + "/notes"), target)
+            XCTAssertEqual(got.writable.filter { $0.hasPrefix(common) }, [], target)
+        }
+    }
+
     func testTheNetworkIsTheRequestsElseTheConfigs() {
         var offline = SandboxConfig()
         offline.allowNetwork = false

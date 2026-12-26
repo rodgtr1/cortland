@@ -81,6 +81,11 @@ struct SandboxFixture {
         try git("commit", "-qm", "one", in: path)
     }
 
+    /// Adds the repository at `source` to the one in `folder` as a submodule.
+    func addSubmodule(_ source: String, _ path: String, in folder: String? = nil) throws {
+        try git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", source, path, in: folder)
+    }
+
     /// A linked worktree of the workspace, beside it.
     func makeWorktree() throws -> String {
         try git("worktree", "add", "-q", home + "/linked", "-b", "linked")
@@ -185,6 +190,95 @@ final class SandboxTests: XCTestCase {
         let sandbox = fixture.sandbox()
         XCTAssertNil(mode(fixture.home + "/notes", sandbox))
         XCTAssertEqual(mode(fixture.workspace + "/.git", sandbox), .readOnly)
+    }
+
+    /// The shared git directory only opens if the repository names the workspace back.
+    func testAnUnregisteredGitFileOpensNothing() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        let common = fixture.workspace + "/.git"
+        let planted = fixture.home + "/planted"
+        for target in [common + "/worktrees/linked", common] {
+            try fixture.write("gitdir: \(target)\n", to: planted + "/.git")
+            assertOpensNothing(planted, common)
+        }
+        // Its .git a link to the real worktree's.
+        try fixture.run(["/bin/rm", planted + "/.git"])
+        try FileManager.default.createSymbolicLink(atPath: planted + "/.git", withDestinationPath: linked + "/.git")
+        assertOpensNothing(planted, common)
+        // Its own metadata, naming both the repository and itself.
+        try fixture.run(["/bin/rm", planted + "/.git"])
+        try fixture.write("gitdir: meta\n", to: planted + "/.git")
+        try fixture.write(common + "\n", to: planted + "/meta/commondir")
+        try fixture.write(planted + "/.git\n", to: planted + "/meta/gitdir")
+        assertOpensNothing(planted, common)
+        // The real one still opens.
+        XCTAssertEqual(mode(common, fixture.sandbox(linked)), .readWrite)
+    }
+
+    private func assertOpensNothing(_ workspace: String, _ common: String, line: UInt = #line) {
+        let sandbox = fixture.sandbox(workspace)
+        XCTAssertEqual(sandbox.describe().filter { $0.path.hasPrefix(common) && $0.mode == .readWrite }, [], line: line)
+        XCTAssertEqual(mode(workspace, sandbox), .readWrite, line: line)
+    }
+
+    /// `git worktree move` updates both sides.
+    func testAMovedWorktree() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        try fixture.git("worktree", "move", linked, fixture.home + "/moved")
+        XCTAssertEqual(mode(fixture.workspace + "/.git", fixture.sandbox(fixture.home + "/moved")), .readWrite)
+    }
+
+    func testAWorktreeWithRelativePaths() throws {
+        try fixture.makeRepository()
+        let linked = fixture.home + "/linked"
+        try fixture.git("-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", linked, "-b", "linked")
+        let common = fixture.workspace + "/.git"
+        let pointer = try XCTUnwrap(fixture.read(common + "/worktrees/linked/gitdir"))
+        try XCTSkipIf(pointer.hasPrefix("/"), "this git is older than worktree.useRelativePaths")
+        XCTAssertEqual(mode(common, fixture.sandbox(linked)), .readWrite)
+        let planted = fixture.home + "/planted"
+        try fixture.write("gitdir: ../work/.git/worktrees/linked\n", to: planted + "/.git")
+        assertOpensNothing(planted, common)
+    }
+
+    /// `git sparse-checkout` moves core.worktree to config.worktree.
+    func testASubmoduleWithASparseCheckout() throws {
+        try fixture.makeRepository()
+        try fixture.makeRepository(fixture.home + "/lib")
+        try fixture.addSubmodule(fixture.home + "/lib", "lib")
+        let submodule = fixture.workspace + "/lib", gitDir = fixture.workspace + "/.git/modules/lib"
+        try fixture.git("sparse-checkout", "set", "sub", in: submodule)
+        XCTAssertEqual(fixture.read(gitDir + "/config")?.contains("worktree = "), false)
+        XCTAssertEqual(fixture.read(gitDir + "/config.worktree")?.contains("worktree = "), true)
+        let sandbox = fixture.sandbox(submodule)
+        XCTAssertEqual(mode(gitDir, sandbox), .readWrite)
+        XCTAssertEqual(mode(gitDir + "/config.worktree", sandbox), .readOnly)
+        let planted = fixture.home + "/planted"
+        try fixture.write("gitdir: \(gitDir)\n", to: planted + "/.git")
+        assertOpensNothing(planted, gitDir)
+        // Git reads config.worktree only with the extension on.
+        try fixture.git("config", "-f", gitDir + "/config", "extensions.worktreeConfig", "false")
+        assertOpensNothing(submodule, gitDir)
+    }
+
+    func testASubmodule() throws {
+        try fixture.makeRepository()
+        try fixture.makeRepository(fixture.home + "/lib")
+        // Git quotes the second's path in its config.
+        for path in ["libs/one", "odd #1; \"lib\""] {
+            try fixture.addSubmodule(fixture.home + "/lib", path)
+            let gitDir = fixture.workspace + "/.git/modules/" + path
+            let sandbox = fixture.sandbox(fixture.workspace + "/" + path)
+            _ = try compiled(sandbox)
+            XCTAssertEqual(mode(gitDir, sandbox), .readWrite, path)
+            XCTAssertEqual(mode(gitDir + "/config", sandbox), .readOnly, path)
+            XCTAssertNil(mode(fixture.workspace + "/.git", sandbox), "only the submodule's own")
+        }
+        let planted = fixture.home + "/planted"
+        try fixture.write("gitdir: \(fixture.workspace)/.git/modules/libs/one\n", to: planted + "/.git")
+        assertOpensNothing(planted, fixture.workspace + "/.git")
     }
 
     func testOffline() throws {
