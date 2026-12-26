@@ -77,11 +77,12 @@ extension DaemonServer {
     private static let driven: Set<String> = [
         "pane_focus", "pane_close", "pane_send_text", "pane_run", "pane_send_key", "pane_read", "pane_rename",
         "pane_split", "wait_output", "wait_children", "agent_status", "report_telemetry", "reset_telemetry", "show_diff",
+        "verify_run",
     ]
     private static let seen: Set<String> = [
         "pane_message", "wait_agent_status", "pane_sandbox_info", "pane_current", "agent_summary", "events",
     ]
-    private static let ownPaneByDefault: Set<String> = ["pane_current", "pane_sandbox_info", "wait_children"]
+    private static let ownPaneByDefault: Set<String> = ["pane_current", "pane_sandbox_info", "wait_children", "verify_run"]
 
     /// `request` as a restricted caller may make it: without the fields that
     /// aren't its to set, and with the pane it names found among those it may
@@ -91,7 +92,6 @@ extension DaemonServer {
         func refuse(_ why: String) -> Result<[String: JSONValue], SandboxCaller.Refusal> { .failure(.init(why)) }
         guard let caller = sandboxedCaller(client) else { return refuse(SandboxCaller.unknownPane(action)) }
         if SandboxCaller.refusedActions.contains(action) { return refuse(SandboxCaller.refusal(action)) }
-        if action == "verify_run" { return refuse(SandboxCaller.checksRefusal) }
         var req = request
         for field in Self.ignoredFields { req.removeValue(forKey: field) }
         // On a pane_close, the window's "even alone in its tab".

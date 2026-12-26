@@ -49,6 +49,18 @@ extension DaemonServer {
             let id = self.runCheckAsync(request, lock: lock, done: done)
             return { [weak self] in self?.cancelProcessAsync(id) }
         }
+        // Every session, ended ones too: what any sandboxed one wrote in a
+        // checkout runs only in its sandbox.
+        env.confine = { [weak self] root, pane in
+            guard let self else { return .success(nil) }
+            return Verify.Confinement.of(
+                root: root, pane: pane,
+                panes: self.orderedSessions().compactMap { s in
+                    s.sandbox.map { Verify.ConfinedPane(id: s.paneId, directory: s.currentCwd, sandbox: $0) }
+                },
+                config: self.sandboxConfig, home: self.daemonHomeDirectory(),
+                controlSocketPath: self.config.controlSocketPath ?? "", daemonSocketPath: self.config.socketPath)
+        }
         env.commandEnvironment = { [weak self] in self?.checkEnvironment() ?? [:] }
         // As mail: typed in once an agent is there to read it, kept until then.
         env.sendToAgent = { [weak self] pane, text in
@@ -159,7 +171,9 @@ extension DaemonServer {
             let id = nextTurnWatch
             nextTurnWatch += 1
             turnWatches[pane] = TurnWatch(id: id)
-            findRepositoryRootAsync(from: s.currentCwd) { [weak self] root in
+            // git runs there outside its sandbox: only where it can't write git's config.
+            let directory = s.sandbox?.gitConfigProtected == false ? "" : s.checkoutDirectory
+            findRepositoryRootAsync(from: directory) { [weak self] root in
                 guard let self, self.turnWatches[pane]?.id == id else { return }
                 guard let root, !root.isEmpty else {
                     self.turnWatches[pane]?.starting = false
@@ -355,7 +369,7 @@ extension DaemonServer {
     /// The session's checks, run here: `answer` gets the whole response.
     func runChecks(session s: Session, wait: Bool, answer: @escaping ([String: JSONValue]) -> Void) {
         let pane = s.paneId
-        findRepositoryRootAsync(from: s.currentCwd) { [weak self] root in
+        findRepositoryRootAsync(from: s.checkoutDirectory) { [weak self] root in
             guard let self else { return answer(ipcFail("cortlandd is ending")) }
             self.headlessChecks.runForPane(pane, root: root ?? "", wait: wait) { reply in
                 answer(Self.checksResponse(reply))

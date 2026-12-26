@@ -369,7 +369,7 @@ final class QueuePanelViewController: NSViewController {
         }
         if !model.loaded { return out + [QueueUI.label("Loading the queue\u{2026}", style: .body, wide: wide, color: AppTheme.secondaryText)] }
 
-        // The Mac has no sandbox yet: said wherever the queue is, in a line
+        // The sandbox is off: said wherever the queue is, in a line
         // under the header (full tab) or the runner's status (sidebar).
         if wide {
             out.append(makeFullWidth(wideHeaderBar()))
@@ -1832,6 +1832,9 @@ final class QueuePanelViewController: NSViewController {
         views.append(makeFullWidth(titleRow))
         let waits = waitsOnAnswer(it)
         if waits { views.append(answerSection(it, id: id, wide: wide)) }
+        if !drawerReadOnly, it["state"]?.stringValue == "blocked", it["blocked_kind"]?.stringValue == "sandbox" {
+            views.append(sandboxDeniedSection(it, id: id, wide: wide))
+        }
 
         var rows: [[NSView]] = []
         var keyLabels: [NSTextField] = []
@@ -1895,7 +1898,7 @@ final class QueuePanelViewController: NSViewController {
             }
             views.append(makeFullWidth(QueueUI.buttons(btns)))
         }
-        if !waits, let q = it["question"]?.stringValue, !q.isEmpty {
+        if !waits, it["blocked_kind"]?.stringValue != "sandbox", let q = it["question"]?.stringValue, !q.isEmpty {
             views.append(drawerSection("Question", content: [QueueUI.label(q, style: .body, wide: wide)], wide: wide))
         }
         let explain = it["checks_explain"]?.objectValue ?? [:]
@@ -1954,6 +1957,41 @@ final class QueuePanelViewController: NSViewController {
             views.append(evidenceSection(evidence, wide: wide))
         }
         return views
+    }
+
+    // MARK: - A sandbox denial
+
+    /// What the sandbox denied, and the two ways on, each a fresh run.
+    private func sandboxDeniedSection(_ it: Object, id: String, wide: Bool) -> NSView {
+        let denied = it["question"]?.stringValue ?? it["reason"]?.stringValue ?? ""
+        return drawerSection("The sandbox denied something", content: [
+            QueueUI.label(denied, style: .body, wide: wide),
+            QueueUI.label("Allow a folder for this item (it runs again with it writable), or run it again unsandboxed.",
+                          style: .secondary, wide: wide, color: AppTheme.secondaryText),
+            QueueUI.buttons([
+                queueButton("Allow a folder\u{2026}", primary: true, wide: wide) { [weak self] in
+                    self?.allowFolder(id, suggested: Self.deniedFolder(denied))
+                },
+                queueButton("Re-run unsandboxed", wide: wide) { [weak self] in
+                    self?.request(["action": "queue_retry", "id": id, "unsandboxed": true])
+                },
+            ]),
+        ], wide: wide)
+    }
+
+    /// The folder to offer for a denial: that of the first path it names.
+    static func deniedFolder(_ denied: String) -> String {
+        guard let found = denied.range(of: #"/[^\s:'"`)]+"#, options: .regularExpression) else { return "" }
+        let path = String(denied[found])
+        var isDir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
+        return exists && isDir.boolValue ? path : (path as NSString).deletingLastPathComponent
+    }
+
+    private func allowFolder(_ id: String, suggested: String) {
+        guard let path = askText("Allow a folder for \(id)", "Its sandbox can write this folder, and it runs again from the start.",
+                                 suggested)?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return }
+        request(["action": "queue_allow", "id": id, "path": path])
     }
 
     // MARK: - The answer box
@@ -2326,7 +2364,11 @@ final class QueuePanelViewController: NSViewController {
 
     /// One action on one item or stack; failures are said.
     func act(_ action: String, _ id: String) {
-        model.request(["action": action, "id": id]) { [weak self] ok, _, error in
+        request(["action": action, "id": id])
+    }
+
+    private func request(_ request: [String: Any]) {
+        model.request(request) { [weak self] ok, _, error in
             if !ok { self?.say(error, true) }
         }
     }

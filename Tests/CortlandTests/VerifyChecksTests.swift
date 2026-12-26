@@ -647,6 +647,53 @@ final class VerifyChecksTests: XCTestCase {
         XCTAssertEqual(runs, 6)
     }
 
+    /// A sandboxed agent's checkout: the commands get its profile and
+    /// environment, git never fingerprints it, and no pass is reused.
+    func testASandboxedPanesChecksRunInItsSandboxAndReuseNothing() throws {
+        let repo = try makeRepo("confined")
+        let root = Sandbox.realPath(repo.path)
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust.json").path, repo: repo)
+        rig.global = VerifyConfig(commands: [.named(name: "t", run: "true")])
+        XCTAssertEqual(finished(verify(rig, repo))?.reused, false)
+        XCTAssertEqual(finished(verify(rig, repo))?.reused, true, "not sandboxed yet")
+
+        let rules = [Sandbox.Rule(path: "/", mode: .readOnly), Sandbox.Rule(path: root, mode: .readWrite)]
+        let state = PaneLaunch.SandboxState(root: root, allowNetwork: true, gitConfigProtected: true, rules: rules)
+        var panes = [Verify.ConfinedPane(id: rig.pane.uuidString, directory: repo.path, sandbox: state)]
+        var requests: [Verify.SpawnRequest] = []
+        rig.model.environment.confine = { root, pane in
+            Verify.Confinement.of(root: root, pane: pane?.uuidString ?? "", panes: panes, config: SandboxConfig(),
+                                  home: "/Users/nobody", controlSocketPath: "/c.sock", daemonSocketPath: "/d.sock")
+        }
+        rig.model.environment.commandEnvironment = { ["PATH": "/usr/bin:/bin", "SECRET_TOKEN": "x"] }
+        rig.model.environment.fingerprint = { _ in
+            XCTFail("git ran in a sandboxed agent's checkout")
+            return nil
+        }
+        rig.model.environment.spawn = { request, _, done in
+            requests.append(request)
+            DispatchQueue.main.async { done(Verify.Ended(state: .passed, exitCode: 0, output: Data(), durationMs: 1)) }
+            return {}
+        }
+        for run in 1...2 {
+            let reply = finished(verify(rig, repo))
+            XCTAssertEqual(reply?.passed, 1)
+            XCTAssertEqual(reply?.reused, false)
+            XCTAssertEqual(requests.count, run)
+        }
+        XCTAssertEqual(requests[0].argv, ["/usr/bin/sandbox-exec", "-p", Sandbox(
+            rules: rules, allowNetwork: true, controlSocketPath: "/c.sock", daemonSocketPath: "/d.sock"
+        ).profile, "/bin/sh", "-c", "true"])
+        XCTAssertNil(requests[0].environment["SECRET_TOKEN"])
+        XCTAssertEqual(requests[0].environment["CORTLAND_VERIFY"], "1")
+
+        // Its rules aren't known: the checks don't run at all.
+        panes[0].sandbox.rules = []
+        guard case .failed(let why)? = verify(rig, repo) else { return XCTFail("it ran") }
+        XCTAssertTrue(why.contains("its sandbox's rules aren't known"), why)
+        XCTAssertEqual(requests.count, 2)
+    }
+
     func testAStoppedRunIsntReusedAndARunInProgressIsJoined() throws {
         let repo = try makeRepo("join")
         let count = temp.appendingPathComponent("count").path

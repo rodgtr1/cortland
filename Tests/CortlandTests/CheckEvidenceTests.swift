@@ -239,6 +239,10 @@ final class CheckEvidenceTests: XCTestCase {
                                                    withDestinationPath: "/etc/hosts")
         XCTAssertEqual(narrow().why, "docs/link is a link or a nested repository")
         try FileManager.default.removeItem(at: repo.appendingPathComponent("docs/link"))
+        // A nested repository in the index: refused before a diff looks in it.
+        try git(["update-index", "--add", "--cacheinfo", "160000,\(try git(["rev-parse", "HEAD"], in: repo)),docs/nested"], in: repo)
+        XCTAssertEqual(narrow().why, "its index has a nested repository")
+        try git(["update-index", "--force-remove", "docs/nested"], in: repo)
         // A check that isn't an executable file of the base.
         XCTAssertEqual(narrow(rules: [Verify.NarrowRule(name: "p", paths: ["docs/"], check: "scripts/plain")]).why,
                        "scripts/plain isn't an executable file of the pinned base commit")

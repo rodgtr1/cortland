@@ -2041,6 +2041,8 @@ extension DaemonServer {
     /// - Parameters:
     ///   - sandboxNetwork: nil for what `[sandbox]` says.
     ///   - within: the sandbox it never exceeds.
+    ///   - sandboxReadWrite, sandboxReadOnly: beside `[sandbox]` extra_rw and extra_ro.
+    ///   - extraEnvironment: more of its environment, as `NAME=value`.
     func spawnHeadlessSession(
         paneId: String,
         cwd: String,
@@ -2050,7 +2052,10 @@ extension DaemonServer {
         headless: Bool = false,
         sandboxed: Bool,
         sandboxNetwork: Bool? = nil,
-        within: PaneLaunch.SandboxState? = nil
+        within: PaneLaunch.SandboxState? = nil,
+        sandboxReadWrite: [String] = [],
+        sandboxReadOnly: [String] = [],
+        extraEnvironment: [String] = []
     ) -> Result<Session, DaemonError> {
         let baseEnv: [String]
         if !windowEnv.isEmpty {
@@ -2084,13 +2089,15 @@ extension DaemonServer {
             homeDirectory: home,
             command: command,
             baseEnvironment: baseEnv,
+            extraEnvironment: extraEnvironment,
             socketPath: config.controlSocketPath ?? "",
             termProgramVersion: windowTermProgramVersion,
             approvalMode: effectiveMode,
             approvalModeFilePath: modeFilePath,
             shimDirectoryPath: windowShimDirectoryPath ?? PaneLaunch.defaultShimDirectoryPath(home: home),
             sandbox: sandboxed ? PaneLaunch.SandboxRequest(
-                config: sandboxConfig, allowNetwork: sandboxNetwork, daemonSocketPath: config.socketPath, within: within
+                config: sandboxConfig, allowNetwork: sandboxNetwork, daemonSocketPath: config.socketPath, within: within,
+                extraReadWrite: sandboxReadWrite, extraReadOnly: sandboxReadOnly
             ) : nil
         ))
 

@@ -282,6 +282,18 @@ extension Queue {
         (dir as NSString).appendingPathComponent("reports/\(id)")
     }
 
+    /// Why a sandboxed run of `it` can't have the paths it allows; empty when
+    /// it can. The item file may name any: never the whole home, nor `/`.
+    public static func sandboxAllowError(_ it: QueueItem, home: String) -> String {
+        for path in it.sandboxAllow {
+            if !path.hasPrefix("/") { return "sandbox_allow: \(path) isn't an absolute path" }
+            if Sandbox.opensHome(path, home: home) {
+                return "sandbox_allow: \(path) would hand the sandbox your whole home: allow a folder inside it, or run it unsandboxed"
+            }
+        }
+        return ""
+    }
+
     /// One file in an item's evidence folder: `name` relative to the folder, `path` absolute.
     public struct EvidenceFile: Equatable, Sendable {
         public let path: String
@@ -568,7 +580,19 @@ extension Queue {
     /// The line on a worker's screen saying it hit a usage or rate limit;
     /// empty when there's none.
     public static func rateLimitLine(_ screen: String) -> String {
-        let pattern = #"(usage limit|hit your (usage )?limit|(5-hour|weekly|session|daily) limit|limit reached|rate[ _-]?limit(ed)?\b|too many requests|api error: 429|overloaded_error)"#
+        lastMatchingLine(screen, #"(usage limit|hit your (usage )?limit|(5-hour|weekly|session|daily) limit|limit reached|rate[ _-]?limit(ed)?\b|too many requests|api error: 429|overloaded_error)"#)
+    }
+
+    /// The line on a sandboxed worker's screen saying the sandbox refused it
+    /// something (Linux's wording, and Seatbelt's own); empty when there's none.
+    public static func sandboxDenialLine(_ screen: String) -> String {
+        lastMatchingLine(screen, #"(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|^sandbox-exec: |\bdeny\(1\))"#)
+    }
+
+    /// The last line of `screen` matching `pattern`. A narrow pane wraps a
+    /// message across rows, so the rows are also read run together, and the
+    /// text around the last match is returned.
+    private static func lastMatchingLine(_ screen: String, _ pattern: String) -> String {
         guard let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return "" }
         func matches(_ s: String) -> Bool { re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil }
         let lines = screen.components(separatedBy: "\n")

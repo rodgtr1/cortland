@@ -58,13 +58,18 @@ final class SessionRestoreTests: XCTestCase {
     }
 
     func testASandboxedPaneIsSavedAsOne() throws {
-        let sandbox = PaneLaunch.SandboxState(root: "/tmp/repo", allowNetwork: false, gitConfigProtected: true)
+        let sandbox = PaneLaunch.SandboxState(root: "/tmp/repo", allowNetwork: false, gitConfigProtected: true,
+                                              rules: [Sandbox.Rule(path: "/", mode: .readOnly)])
         let state = SessionState(tabs: [SessionTabState(
             panes: [SessionPaneState(type: "terminal", cwd: "/tmp", url: nil, sandbox: sandbox),
                     SessionPaneState(type: "terminal", cwd: "/tmp", url: nil)],
             activePaneIndex: 0, customTitle: nil
         )], activeTabIndex: 0)
         XCTAssertEqual(try roundTrip(state).tabs[0].panes.map(\.sandbox), [sandbox, nil])
+        // Saved before its rules were.
+        let old = try JSONDecoder().decode(PaneLaunch.SandboxState.self, from: Data(
+            #"{"root":"/tmp/repo","allowNetwork":false,"gitConfigProtected":true}"#.utf8))
+        XCTAssertEqual(old, sandbox.withoutRules)
         // A new shell in its place is as confined; any other's is as [sandbox] says.
         let choice = PaneSandboxChoice(running: sandbox)
         XCTAssertEqual(choice.sandboxed, true)

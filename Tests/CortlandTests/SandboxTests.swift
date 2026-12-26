@@ -6,6 +6,15 @@ import XCTest
 /// A home, a workspace and temporary folders to sandbox, all in one temporary
 /// folder. The user folder is one in it too: the real one holds them all, and
 /// would make everything here writable.
+extension PaneLaunch.SandboxState {
+    /// To compare how confined two are.
+    var withoutRules: Self {
+        var state = self
+        state.rules = []
+        return state
+    }
+}
+
 struct SandboxFixture {
     let root: String
     var home: String { root + "/home" }

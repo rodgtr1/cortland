@@ -447,8 +447,7 @@ enabled = true
 # retain_days = 14
 
 # [sandbox]
-# Experimental, and not finished: queue workers aren't sandboxed yet, and neither
-#   are the checks Cortland runs. cortland-ctl pane split --sandbox starts a
+# Experimental, and not finished. cortland-ctl pane split --sandbox starts a
 #   sandboxed pane. Its shell and agents write only its repository or worktree,
 #   temporary folders, caches and agent state (~/.claude, ~/.codex, ...), and
 #   never read ~/.ssh, ~/.aws, ~/.gnupg, your keychains or other credentials.
@@ -457,7 +456,9 @@ enabled = true
 # Sandboxed Claude can't read the login keychain, so log in once with /login in
 #   a sandboxed pane. The login is saved in ~/.claude/.credentials.json, and
 #   every later sandboxed pane and queue worker uses it.
-# enabled: true | false. New panes start sandboxed.
+# enabled: true | false. New panes start sandboxed, and so do queue workers
+#   (unless their item says sandbox: false). A sandboxed agent's checks run in
+#   its sandbox too.
 # enabled = false
 # auto_approve: true | false. Agent edits inside a sandboxed pane's workspace
 #   are approved without review (always_ask still asks).

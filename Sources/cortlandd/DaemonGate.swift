@@ -132,7 +132,7 @@ extension DaemonServer {
 
     /// The checkout a session's checks run in, or nil outside a repository.
     func gateCheckout(_ s: Session) -> String? {
-        let root = CheckGate.checkoutOf(s.currentCwd)
+        let root = CheckGate.checkoutOf(s.checkoutDirectory)
         return root.isEmpty ? nil : root
     }
 

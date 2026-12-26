@@ -77,6 +77,13 @@ public struct Sandbox: Sendable {
         self.rules = Self.rules(for: options)
     }
 
+    /// A sandbox a pane started with, from the rules kept of it (`describe`).
+    public init(rules: [Rule], allowNetwork: Bool, controlSocketPath: String, daemonSocketPath: String) {
+        self.options = Options(workspaceRoot: "", allowNetwork: allowNetwork, controlSocketPath: controlSocketPath,
+                               daemonSocketPath: daemonSocketPath)
+        self.rules = rules.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
+    }
+
     /// The rules, for `pane sandbox-info`: `[{path, mode}]`.
     public func describe() -> [Rule] { rules }
 
@@ -136,7 +143,7 @@ public struct Sandbox: Sendable {
         return out.sorted()
     }
 
-    private var modes: [String: Mode] { Dictionary(uniqueKeysWithValues: rules.map { ($0.path, $0.mode) }) }
+    private var modes: [String: Mode] { Dictionary(rules.map { ($0.path, $0.mode) }, uniquingKeysWith: { $1 }) }
 
     /// What the rules allow at `path`: the closest one's mode.
     private static func mode(of path: String, in modes: [String: Mode]) -> Mode? {
@@ -405,7 +412,7 @@ public struct Sandbox: Sendable {
 
     /// `path` as Seatbelt sees it, with every link followed, whether or not the
     /// end of it exists. (Foundation's own takes /private off /private/tmp.)
-    static func realPath(_ path: String, links: Int = 0) -> String {
+    public static func realPath(_ path: String, links: Int = 0) -> String {
         guard path.hasPrefix("/") else { return path }
         if let real = realpath(path, nil) {
             defer { free(real) }
@@ -436,6 +443,10 @@ public struct Sandbox: Sendable {
     static func isWithin(_ path: String, _ root: String) -> Bool {
         path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
     }
+
+    /// Making `path` writable would open all of `home`: it's home, or holds it,
+    /// as written or where it leads.
+    public static func opensHome(_ path: String, home: String) -> Bool { isWithin(realPath(home), realPath(path)) }
 
     static func isFolder(_ path: String) -> Bool {
         var folder: ObjCBool = false

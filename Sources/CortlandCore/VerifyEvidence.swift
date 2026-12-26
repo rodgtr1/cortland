@@ -363,11 +363,14 @@ extension Verify {
                 guard ancestor?.succeeded == true else { return no("its branch isn't made from the pinned base commit") }
                 // Entries marked assume-unchanged (lower case) or skip-worktree
                 // (S) hide their edits from a diff, and unmerged ones (M) have
-                // no one content.
-                run(["ls-files", "-v", "-z"]) { index in
+                // no one content. A nested repository (mode 160000) is
+                // refused before a diff looks at the files: looking inside it
+                // would run its own config, which a sandboxed agent can write.
+                run(["ls-files", "-s", "-v", "-z"]) { index in
                     guard let index, index.succeeded else { return no(unread) }
-                    for entry in index.stdout.split(separator: "\0") where entry.first != "H" {
-                        return no("its index has entries a diff doesn't show")
+                    for entry in index.stdout.split(separator: "\0") {  // "<tag> <mode> <id> <stage>\t<path>"
+                        if entry.first != "H" { return no("its index has entries a diff doesn't show") }
+                        if entry.dropFirst(2).hasPrefix("160000 ") { return no("its index has a nested repository") }
                     }
                     let diff = ["--raw", "-z", "--no-renames", "--no-ext-diff", "--no-relative", "--ignore-submodules=none"]
                     let sides: [[String]] = [

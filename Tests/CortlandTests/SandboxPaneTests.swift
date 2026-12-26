@@ -38,7 +38,7 @@ final class SandboxLaunchTests: XCTestCase {
         XCTAssertTrue(shell.args[1].hasPrefix("(version 1)\n"))
         XCTAssertTrue(shell.args[1].contains("(deny network-outbound (literal \"\(fixture.daemonSocket)\"))"))
         XCTAssertEqual(shell.workingDirectory, fixture.workspace + "/sub")
-        XCTAssertEqual(shell.sandbox, .init(root: fixture.workspace, allowNetwork: true, gitConfigProtected: true),
+        XCTAssertEqual(shell.sandbox?.withoutRules, .init(root: fixture.workspace, allowNetwork: true, gitConfigProtected: true),
                        "the workspace is the repository, not the folder in it")
         XCTAssertEqual(value("CORTLAND_SANDBOX", shell), "1")
         XCTAssertEqual(value("CORTLAND_SANDBOX_ROOT", shell), fixture.workspace)
@@ -112,7 +112,7 @@ final class SandboxLaunchTests: XCTestCase {
 
     func testTheHomeFolderIsNoWorkspace() throws {
         let plan = plan(in: fixture.home)
-        XCTAssertEqual(plan.sandbox, .init(root: "", allowNetwork: true, gitConfigProtected: false))
+        XCTAssertEqual(plan.sandbox?.withoutRules, .init(root: "", allowNetwork: true, gitConfigProtected: false))
         XCTAssertEqual(value("CORTLAND_SANDBOX_ROOT", plan), "")
         XCTAssertFalse(plan.sandboxRules.contains(.init(path: fixture.home, mode: .readWrite)))
     }
@@ -290,7 +290,7 @@ final class SandboxWindowSplitTests: XCTestCase {
         }
         XCTAssertEqual(try error(#"{"action":"approval_resolve","id":1,"accepted":true}"#), SandboxCaller.refusal("approval_resolve"))
         XCTAssertEqual(try error(#"{"action":"focus_attention"}"#), SandboxCaller.refusal("focus_attention"))
-        XCTAssertEqual(try error(#"{"action":"verify_run"}"#), SandboxCaller.checksRefusal)
+        XCTAssertEqual(try error(named("verify_run", plain)), SandboxCaller.paneRefusal)
         XCTAssertEqual(try error(#"{"action":"task_status","task":"tzzzz"}"#), "No task tzzzz")
         XCTAssertNotNil(try error(named("pane_split", boxed, #","cwd":"\#(fixture.home)""#)))
         let listed = try send(#"{"action":"pane_list"}"#, to: coordinator, from: caller).result?.panes
@@ -303,7 +303,7 @@ final class SandboxWindowSplitTests: XCTestCase {
         let new = try XCTUnwrap(host.tab.panes.first { $0.id != plain.id && $0.id != boxed.id })
         new.terminalViewController?.loadViewIfNeeded()
         new.terminalViewController?.view.layoutSubtreeIfNeeded()
-        XCTAssertEqual(new.terminalViewController?.sandbox, sandbox)
+        XCTAssertEqual(new.terminalViewController?.sandbox?.withoutRules, sandbox.withoutRules)
 
         // cortlandd says who asks: a pane this window doesn't know gets nothing.
         for (pane, known) in [(boxed.id.uuidString, true), (plain.id.uuidString, false), (UUID().uuidString, false)] {

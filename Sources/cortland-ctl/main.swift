@@ -975,6 +975,11 @@ struct CortlandCtl {
                 guard a == "--unsandboxed" else { throw CLIError("queue retry supports only --unsandboxed") }
                 request["unsandboxed"] = true
             }
+        case "allow":
+            request["action"] = "queue_allow"
+            try needId("an item id and a path")
+            if args.count != 3 { throw CLIError("queue allow takes an item id and one path") }
+            request["path"] = URL(fileURLWithPath: args[2]).standardizedFileURL.path
         case "send-back":
             request["action"] = "queue_send_back"
             try needId("an item id and your feedback")
@@ -1081,7 +1086,7 @@ struct CortlandCtl {
             request["action"] = "queue_" + sub
         default:
             throw CLIError("queue requires a subcommand: add | propose | proposal | list | show | why | ready | unready | resume | accept | "
-                + "send-back | decide | retry | recheck | update | verdict | answer | escalate | overrule | draft | set-lead | drop | "
+                + "send-back | decide | retry | allow | recheck | update | verdict | answer | escalate | overrule | draft | set-lead | drop | "
                 + "order | new | start | stop | status")
         }
         return request
@@ -1546,6 +1551,8 @@ struct CortlandCtl {
                                                            to its worker with your feedback
           queue retry <id> [--unsandboxed]                 yours: review|blocked|stale → ready: a fresh run, in a
                                                            new worktree and branch
+          queue allow <id> <path>                          yours, after "sandbox denied": let this item's
+                                                           sandbox write <path>, and run it again
           queue decide <id>                                while the agent reviews it: stop the reviewer, and
                                                            the item is yours
           queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->
@@ -1567,7 +1574,7 @@ struct CortlandCtl {
           queue new                                        a new spec from the template; prints its file
           queue … --repo <path>                            that repository's queue, not this folder's
                               ready, unready, drop, order, start, stop, resume, accept, send-back, decide, recheck,
-                              update, overrule and set-lead are the person's: not from an agent's pane
+                              allow, update, overrule and set-lead are the person's: not from an agent's pane
           extension validate <folder>                      check an extension folder (need not be installed);
                               runs its panel command once and prints errors and warnings
                               as JSON. Exits 1 when invalid.

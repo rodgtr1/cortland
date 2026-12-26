@@ -74,7 +74,7 @@ extension DaemonServer {
         let argv = (s.meta["argv"]?.arrayValue ?? []).compactMap(\.stringValue)
         var conversation = Queue.launchConversation(argv)
         if conversation.isEmpty { conversation = Queue.transcriptConversation(s.logPath ?? "") }
-        // No sandbox on the Mac: no workspace.
+        // Kept in the real home, sandboxed or not: no workspace of its own.
         return (conversation, "")
     }
 
@@ -621,7 +621,7 @@ extension DaemonServer {
         }
 
         // Else a new agent pane: [queue]'s worker, in the item's worktree,
-        // with the brief in a file it reads. (No sandbox on the Mac.)
+        // with the brief in a file it reads.
         var argv = queueSettings.worker.split(separator: " ").map(String.init)
         if argv.isEmpty {
             putBack()

@@ -1620,7 +1620,8 @@ extension MainWindowController: SidebarContainerDelegate {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             },
-            openFile: { [weak self] path in self?.openFileInEditor(URL(fileURLWithPath: path)) }
+            openFile: { [weak self] path in self?.openFileInEditor(URL(fileURLWithPath: path)) },
+            confine: { [weak self] root, pane in self?.verifyConfinement(root: root, pane: pane) ?? .success(nil) }
         )
         // cortlandd may have a headless worker's checks waiting for the answer.
         verifyModel.onTrustAnswered = { [weak self] in self?.automationCoordinator?.notifyDaemonVerifyAnswered() }
@@ -1689,6 +1690,29 @@ extension MainWindowController: SidebarContainerDelegate {
                 )
             }
         }
+    }
+
+    /// The sandbox the checks of `root` run in: a tab's, or a headless worker's.
+    private func verifyConfinement(root: String, pane: UUID?) -> Result<Verify.Confinement?, QueueError> {
+        var sandboxed = tabs.flatMap(\.panes).compactMap { pane in
+            pane.terminalViewController?.sandbox.map {
+                Verify.ConfinedPane(id: pane.id.uuidString, directory: pane.resolvedWorkingDirectory() ?? pane.currentDirectory,
+                                    sandbox: $0)
+            }
+        }
+        sandboxed += (automationCoordinator?.headless.all ?? []).compactMap { worker in
+            worker.sandbox.map { Verify.ConfinedPane(id: worker.paneID.uuidString, directory: worker.cwd, sandbox: $0) }
+        }
+        return Verify.Confinement.of(
+            root: root, pane: pane?.uuidString ?? "", panes: sandboxed, config: config.sandbox ?? SandboxConfig(),
+            home: NSHomeDirectory(), controlSocketPath: TerminalViewController.socketPath,
+            daemonSocketPath: DaemonPty.launcher?.socketPath ?? "")
+    }
+
+    /// Where the checks look for a pane's checkout: a sandboxed one's own
+    /// workspace, since where it says it is may be anywhere.
+    private func verifyDirectory(_ pane: PaneModel) -> String? {
+        pane.terminalViewController?.sandbox.map(\.root) ?? pane.resolvedWorkingDirectory()
     }
 
     /// Shows the question about a fetched verify.toml, one at a time, and
@@ -2476,7 +2500,7 @@ extension MainWindowController: AutomationHost {
     }
 
     func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void) {
-        guard let cwd = tabs.lazy.flatMap(\.panes).first(where: { $0.id == paneID })?.resolvedWorkingDirectory() else {
+        guard let cwd = tabs.lazy.flatMap(\.panes).first(where: { $0.id == paneID }).flatMap(verifyDirectory), !cwd.isEmpty else {
             done(.failed("That pane isn't in a git repository"))
             return
         }
@@ -2509,7 +2533,7 @@ extension MainWindowController: AutomationHost {
         let narrow = action == "verify_narrow_baseline" ? request["narrow"]?.stringValue ?? "" : ""
         if action == "verify_narrow_baseline" && narrow.isEmpty { return fail("no narrow check was named") }
         guard let paneID = (request["pane_id"]?.stringValue).flatMap(UUID.init(uuidString:)),
-              let cwd = tabs.lazy.flatMap(\.panes).first(where: { $0.id == paneID })?.resolvedWorkingDirectory() else {
+              let cwd = tabs.lazy.flatMap(\.panes).first(where: { $0.id == paneID }).flatMap(verifyDirectory), !cwd.isEmpty else {
             return fail("the worker's pane is gone")
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -2525,7 +2549,7 @@ extension MainWindowController: AutomationHost {
                     return
                 }
                 self.verifyModel.runBaseline(root: root ?? "", dir: dir, through: request["through"]?.intValue ?? 0,
-                                             narrow: narrow) { outcome in
+                                             narrow: narrow, pane: paneID) { outcome in
                     switch outcome {
                     case .failed(let why): fail(why)
                     case .ran(let result): ok(result)

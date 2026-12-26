@@ -282,7 +282,7 @@ extension DaemonServer {
 
         case "queue_ready", "queue_unready", "queue_drop", "queue_decide", "queue_accept", "queue_send_back",
              "queue_recheck", "queue_update_base", "queue_ask_agent", "queue_unsent_clear", "queue_overrule",
-             "queue_retry":
+             "queue_retry", "queue_allow":
             break
 
         // Change lead (docs/queue.md, "Change the lead"): yours, so never from
@@ -324,7 +324,7 @@ extension DaemonServer {
         }
         let single = targets.count == 1 && !isStack
         if !single && ["queue_decide", "queue_accept", "queue_send_back", "queue_recheck", "queue_update_base",
-                       "queue_ask_agent", "queue_unsent_clear", "queue_overrule", "queue_retry"].contains(action) {
+                       "queue_ask_agent", "queue_unsent_clear", "queue_overrule", "queue_retry", "queue_allow"].contains(action) {
             return fail("\(action.replacingOccurrences(of: "queue_", with: "")) is for one item, not a stack (\(id))")
         }
         switch action {
@@ -345,7 +345,7 @@ extension DaemonServer {
                 + "(Decide without the reviewer, or cortland-ctl queue decide \(it.id))"
         }
         let beingUpdated = single && queueRunner(root).updating.contains(targets[0].id)
-        if beingUpdated && ["queue_accept", "queue_send_back", "queue_retry"].contains(action) {
+        if beingUpdated && ["queue_accept", "queue_send_back", "queue_retry", "queue_allow"].contains(action) {
             return fail("\(targets[0].id) is being updated onto its base: try again once that's done")
         }
 
@@ -501,12 +501,25 @@ extension DaemonServer {
             reply(res)
             if !marked.isEmpty { changed() }
 
-        case "queue_retry":
+        case "queue_retry", "queue_allow":
             // A fresh run of an item in review, blocked or stale: a new
-            // worktree and branch, from its spec as it is now (`unsandboxed`:
-            // run it without the sandbox, which the Mac doesn't have yet).
+            // worktree and branch, from its spec as it is now. After a
+            // sandbox denial, `queue_allow` lets its sandbox write `path`
+            // (a running one's rules can't change), and `unsandboxed` runs
+            // it without one.
             var it = targets[0]
             let before = it
+            if action == "queue_allow" {
+                let path = Queue.cleanPath((req["path"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+                guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) else {
+                    return fail("queue allow needs an existing absolute path")
+                }
+                if Sandbox.opensHome(path, home: daemonHomeDirectory()) {
+                    return fail("\(path) would hand the sandbox your whole home: allow a folder inside it, or re-run the "
+                        + "item unsandboxed")
+                }
+                if !it.sandboxAllow.contains(path) { it.sandboxAllow.append(path) }
+            }
             if req["unsandboxed"]?.boolValue == true { it.sandbox = false }
             var error = ""
             if !Queue.apply(&it, .retry, error: &error) { return fail(error) }

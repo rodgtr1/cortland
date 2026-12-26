@@ -197,6 +197,10 @@ final class Session {
     /// How it's sandboxed; nil when it isn't.
     var sandbox: PaneLaunch.SandboxState? { PaneLaunch.SandboxState(meta: meta) }
 
+    /// Where git looks for its checkout: a sandboxed one's own workspace
+    /// ("" when it has none), since where it says it is may be anywhere.
+    var checkoutDirectory: String { sandbox?.root ?? currentCwd }
+
     /// What its pane was opened to run.
     var launchArgv: [String] { (meta["argv"]?.arrayValue ?? []).compactMap(\.stringValue) }
 

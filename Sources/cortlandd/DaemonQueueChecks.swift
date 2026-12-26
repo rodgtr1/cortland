@@ -150,7 +150,7 @@ extension DaemonServer {
         let file = Verify.readRepoFile(fileRoot)
         guard file.error.isEmpty, !file.settings.narrow.isEmpty else { return full("") }
         let canonical = (checkout as NSString).resolvingSymlinksInPath
-        let inDir = (CheckGate.checkoutOf(s.currentCwd) as NSString).resolvingSymlinksInPath
+        let inDir = (CheckGate.checkoutOf(s.checkoutDirectory) as NSString).resolvingSymlinksInPath
         guard inDir == canonical else { return full("its pane isn't in its worktree") }
         let busy = "other checks wait or run in its worktree"
         if gateBusy(checkout) { return full(busy) }
@@ -175,7 +175,7 @@ extension DaemonServer {
                 full(resp["error"]?.stringValue ?? "")
             }
             if self.ownsChecks(s) {
-                return self.findRepositoryRootAsync(from: s.currentCwd) { [weak self] root in
+                return self.findRepositoryRootAsync(from: s.checkoutDirectory) { [weak self] root in
                     guard let self else { return }
                     self.headlessChecks.runNarrow(call.pane, root: root ?? "", base: base) { reply in
                         answer(Self.checksResponse(reply))
@@ -218,7 +218,8 @@ extension DaemonServer {
         let pane = queueWorkerPane(item)
         guard !pane.isEmpty else { return unknown("the worker's pane is gone, so the base can't run as its checks did") }
         let key = BaseComparison.baselineKey(baseCommit: baseCommit, config: evidence.config,
-                                             environment: evidence.environment, sandboxed: false)
+                                             environment: evidence.environment,
+                                             sandboxed: findSession(paneId: pane)?.sandbox != nil)
         if let kept = Queue.loadBaseline(qdir, key: key, through: through) {
             let why = BaseComparison.baselineIncomparable(itemEvidence: evidence, outcome: .ran(kept),
                                                           baseCommit: baseCommit, through: through)
@@ -260,9 +261,9 @@ extension DaemonServer {
             call.launch = { [weak self] answer in
                 guard let self, let s = self.findSession(paneId: pane) else { return answer(ipcFail("the worker's pane is gone")) }
                 if self.ownsChecks(s) {
-                    return self.findRepositoryRootAsync(from: s.currentCwd) { [weak self] wroot in
+                    return self.findRepositoryRootAsync(from: s.checkoutDirectory) { [weak self] wroot in
                         guard let self else { return answer(ipcFail("cortlandd is ending")) }
-                        self.headlessChecks.runBaseline(root: wroot ?? "", dir: dir, through: through, narrow: narrow) { outcome in
+                        self.headlessChecks.runBaseline(root: wroot ?? "", dir: dir, through: through, narrow: narrow, pane: pane) { outcome in
                             switch outcome {
                             case .failed(let e): answer(ipcFail(e))
                             case .ran(let r): answer(ipcOk(Self.encodedJSON(r).objectValue ?? [:]))

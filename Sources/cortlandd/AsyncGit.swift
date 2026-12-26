@@ -307,7 +307,7 @@ extension DaemonServer {
         final class Box { var job: AsyncGitJob? }
         let box = Box()
         let id = runProcessAsync(
-            executable: "/bin/sh", arguments: ["-c", request.command], timeoutMs: request.timeoutSeconds * 1000,
+            executable: request.argv[0], arguments: Array(request.argv.dropFirst()), timeoutMs: request.timeoutSeconds * 1000,
             directory: request.directory, environment: env.map { "\($0.key)=\($0.value)" }, ownGroup: true,
             mergeOutput: true, keepTail: true, maxOutputBytes: Verify.maxOutputBytes, inheritFd: writeEnd
         ) { [weak self] result in
@@ -523,6 +523,7 @@ extension DaemonServer {
     // MARK: - Async worktree workflows (single-threaded, non-blocking)
 
     func findRepositoryRootAsync(from path: String, then completion: @escaping (String?) -> Void) {
+        guard !path.isEmpty else { return completion(nil) }  // git -C "" is cortlandd's own folder
         runGitAsync(arguments: ["-C", path, "rev-parse", "--show-toplevel"]) { result in
             guard result.succeeded else { completion(nil); return }
             let root = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)

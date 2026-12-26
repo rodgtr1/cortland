@@ -92,7 +92,7 @@ final class SandboxCallerTests: XCTestCase {
                 homeDirectory: fixture.home, baseEnvironment: [], socketPath: fixture.controlSocket, approvalMode: .ask,
                 approvalModeFilePath: fixture.home + "/approval-mode",
                 sandbox: .init(config: SandboxConfig(), allowNetwork: network, daemonSocketPath: fixture.daemonSocket, within: within)
-            )).sandbox
+            )).sandbox?.withoutRules
         }
         XCTAssertEqual(plan(within: state(fixture.workspace)), state(fixture.workspace), "not the nested repository")
         XCTAssertEqual(plan(within: state(fixture.workspace, network: false), network: true)?.allowNetwork, false)
@@ -324,7 +324,8 @@ while True:
         for action in SandboxCaller.refusedActions {
             XCTAssertEqual(try error(boxed, ["action": action]), SandboxCaller.refusal(action))
         }
-        XCTAssertEqual(try error(boxed, ["action": "verify_run"]), SandboxCaller.checksRefusal)
+        XCTAssertEqual(try error(boxed, ["action": "verify_run", "pane_id": plain]), SandboxCaller.paneRefusal)
+        XCTAssertEqual(try error(boxed, ["action": "verify_run", "wait": true]), "No window attached", "its own go to the window that runs them")
         XCTAssertEqual(try error(plain, ["action": "approval_list"]), "", "an ordinary pane isn't")
     }
 

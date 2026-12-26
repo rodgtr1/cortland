@@ -83,16 +83,22 @@ public enum PaneLaunch {
         /// it starts in, and no network or git config it doesn't have. Its
         /// root has every link followed.
         public var within: SandboxState?
+        /// Beside `[sandbox]` extra_rw and extra_ro, for this pane only.
+        public var extraReadWrite: [String]
+        public var extraReadOnly: [String]
 
         /// `within`'s workspace. Nil when it's a link by now: a pane in the
         /// folder above could have put it there, to have what it points to opened.
         var workspaceWithin: String? { within?.workspace.flatMap { Sandbox.realPath($0) == $0 ? $0 : nil } }
 
-        public init(config: SandboxConfig, allowNetwork: Bool? = nil, daemonSocketPath: String, within: SandboxState? = nil) {
+        public init(config: SandboxConfig, allowNetwork: Bool? = nil, daemonSocketPath: String, within: SandboxState? = nil,
+                    extraReadWrite: [String] = [], extraReadOnly: [String] = []) {
             self.config = config
             self.allowNetwork = allowNetwork
             self.daemonSocketPath = daemonSocketPath
             self.within = within
+            self.extraReadWrite = extraReadWrite
+            self.extraReadOnly = extraReadOnly
         }
     }
 
@@ -104,14 +110,29 @@ public enum PaneLaunch {
         public var allowNetwork: Bool
         /// The workspace is a repository whose git config the program can't write.
         public var gitConfigProtected: Bool
+        /// What it can read and write, for its checks to run the same way
+        /// (`Verify.Confinement`). They're kept because they can't be worked
+        /// out again later: the config and the repositories in the workspace
+        /// may have changed.
+        public var rules: [Sandbox.Rule]
 
         /// `root`, or nil when there's none.
         public var workspace: String? { root.isEmpty ? nil : root }
 
-        public init(root: String, allowNetwork: Bool, gitConfigProtected: Bool) {
+        public init(root: String, allowNetwork: Bool, gitConfigProtected: Bool, rules: [Sandbox.Rule] = []) {
             self.root = root
             self.allowNetwork = allowNetwork
             self.gitConfigProtected = gitConfigProtected
+            self.rules = rules
+        }
+
+        /// A window's saved pane from before `rules` has none.
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(root: try c.decode(String.self, forKey: .root),
+                      allowNetwork: try c.decode(Bool.self, forKey: .allowNetwork),
+                      gitConfigProtected: try c.decode(Bool.self, forKey: .gitConfigProtected),
+                      rules: try c.decodeIfPresent([Sandbox.Rule].self, forKey: .rules) ?? [])
         }
 
         /// Nil when `meta` is an unsandboxed session's.
@@ -119,7 +140,13 @@ public enum PaneLaunch {
             guard meta["sandbox"]?.boolValue == true else { return nil }
             self.init(root: meta["sandboxRoot"]?.stringValue ?? "",
                       allowNetwork: meta["sandboxAllowNetwork"]?.boolValue ?? false,
-                      gitConfigProtected: meta["sandboxGitConfigProtected"]?.boolValue ?? false)
+                      gitConfigProtected: meta["sandboxGitConfigProtected"]?.boolValue ?? false,
+                      rules: (meta["sandboxRules"]?.arrayValue ?? []).compactMap { rule in
+                          guard let path = rule.objectValue?["path"]?.stringValue,
+                                let mode = (rule.objectValue?["mode"]?.stringValue).flatMap(Sandbox.Mode.init(rawValue:))
+                          else { return nil }
+                          return Sandbox.Rule(path: path, mode: mode)
+                      })
         }
     }
 
@@ -133,11 +160,9 @@ public enum PaneLaunch {
         /// How it's sandboxed; nil when it isn't.
         public var sandbox: SandboxState?
         /// The rules it's sandboxed by, for `pane sandbox-info`.
-        public var sandboxRules: [Sandbox.Rule] = []
+        public var sandboxRules: [Sandbox.Rule] { sandbox?.rules ?? [] }
 
         /// What the session's `meta` says of the sandbox; empty without one.
-        /// The rules are kept because they can't be worked out again later: the
-        /// config and the repositories in the workspace may have changed.
         public var sandboxMeta: [String: JSONValue] {
             guard let sandbox else { return [:] }
             return [
@@ -532,7 +557,7 @@ public enum PaneLaunch {
 
     // MARK: - Sandbox
 
-    private static let sandboxExec = "/usr/bin/sandbox-exec"
+    static let sandboxExec = "/usr/bin/sandbox-exec"
     /// Shells that `-l` makes login shells, with other arguments after it.
     private static let shellsWithLoginFlag: Set<String> = ["sh", "bash", "zsh", "ksh", "dash", "fish", "nu"]
 
@@ -557,8 +582,8 @@ public enum PaneLaunch {
         let built = Sandbox(Sandbox.Options(
             workspaceRoot: project ?? home,
             allowNetwork: allowNetwork,
-            extraReadWrite: sandbox.config.extraReadWrite + (profile?.extraReadWrite ?? []),
-            extraReadOnly: sandbox.config.extraReadOnly + (profile?.extraReadOnly ?? []),
+            extraReadWrite: sandbox.config.extraReadWrite + (profile?.extraReadWrite ?? []) + sandbox.extraReadWrite,
+            extraReadOnly: sandbox.config.extraReadOnly + (profile?.extraReadOnly ?? []) + sandbox.extraReadOnly,
             home: home,
             temporaryDirectory: temporary ?? NSTemporaryDirectory(),
             controlSocketPath: request.socketPath,
@@ -566,7 +591,8 @@ public enum PaneLaunch {
         ))
         let state = SandboxState(root: project ?? "", allowNetwork: allowNetwork,
                                  gitConfigProtected: project != nil && built.gitConfigProtected
-                                     && sandbox.within?.gitConfigProtected != false)
+                                     && sandbox.within?.gitConfigProtected != false,
+                                 rules: built.describe())
         return (state, built)
     }
 
@@ -588,8 +614,7 @@ public enum PaneLaunch {
             environment: environment,
             workingDirectory: plan.workingDirectory,
             injectedCommand: plan.injectedCommand,
-            sandbox: sandbox.state,
-            sandboxRules: sandbox.sandbox.describe()
+            sandbox: sandbox.state
         )
     }
 }

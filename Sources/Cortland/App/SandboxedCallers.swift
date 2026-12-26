@@ -99,7 +99,7 @@ extension AutomationCoordinator {
         case .agentBusy: return refuse("agent_busy")
         case .agentDone: return refuse("agent_done")
         case .agentIdle: return refuse("agent_idle")
-        case .verifyRun: return .failure(.init(SandboxCaller.checksRefusal))
+        case .verifyRun(let ref, let wait): return pane(ref ?? own, mayDrive) { .verifyRun(paneID: $0, wait: wait) }
 
         case .newTab(let cwd):
             let fallback = automationPane(id: caller.paneID)?.pane.resolvedWorkingDirectory() ?? ""

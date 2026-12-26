@@ -1646,7 +1646,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                             hooks: agentStateDetector.hasExplicitStatus ? true : nil)
     }
 
-    private static var socketPath: String {
+    static var socketPath: String {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/cortland/cortland.sock").path
     }

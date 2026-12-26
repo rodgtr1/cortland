@@ -63,6 +63,9 @@ final class VerifyModel {
             Verify.headRevision(git: Verify.syncGit(root, timeout: 10)) { out = $0 }
             return out
         }
+        /// The sandbox a root's commands run in: `pane`'s, or that of another
+        /// sandboxed pane at work there. nil: none. Fails when they can't.
+        var confine: (_ root: String, _ pane: UUID?) -> Result<Verify.Confinement?, QueueError> = { _, _ in .success(nil) }
         /// Starts a command (`Verify.threadSpawner`); callbacks on the main thread.
         var spawn: Verify.Spawner = Verify.threadSpawner()
         /// What the commands run with: this process's environment with the
@@ -191,9 +194,11 @@ final class VerifyModel {
         let narrow: Verify.Narrowed?
         /// The rules it was decided with, to look again when it ends.
         let narrowRules: [Verify.NarrowRule]
+        /// The sandbox its commands run in; nil: none.
+        let confinement: Verify.Confinement?
 
         init(commands: [Verify.Command], seq: Int, reuse: Bool, evidence: Verify.Evidence, environment: [String: String],
-             narrow: Verify.Narrowed?, narrowRules: [Verify.NarrowRule]) {
+             narrow: Verify.Narrowed?, narrowRules: [Verify.NarrowRule], confinement: Verify.Confinement?) {
             self.commands = commands
             self.seq = seq
             self.reuse = reuse
@@ -201,6 +206,7 @@ final class VerifyModel {
             self.environment = environment
             self.narrow = narrow
             self.narrowRules = narrowRules
+            self.confinement = confinement
         }
 
         func stop() {
@@ -746,15 +752,24 @@ final class VerifyModel {
     private func start(_ r: Root, pane: UUID?, trigger: Trigger, reuse: Bool = true,
                        narrow: Verify.Narrowed? = nil) -> Bool {
         guard !r.settings.commands.isEmpty else { return false }
+        let confinement: Verify.Confinement?
+        switch environment.confine(r.root, pane ?? r.pane) {
+        case .success(let c): confinement = c
+        case .failure(let e):
+            r.status = .error
+            r.reason = e.message
+            return false
+        }
         let commands = narrow.map { [$0.rule.command] } ?? r.settings.commands
         var env = environment.commandEnvironment()
         env["NO_COLOR"] = "1"
         env["CORTLAND_VERIFY"] = "1"
+        if let confinement { env = confinement.environment(env) }
         var evidence = Verify.Evidence.starting(commands, timeoutSeconds: r.settings.timeoutSeconds,
                                                 lockWaitSeconds: r.settings.lockWaitSeconds, environment: env)
         evidence.narrow = narrow?.json
         let run = Run(commands: commands, seq: r.changeSeq, reuse: reuse, evidence: evidence, environment: env,
-                      narrow: narrow, narrowRules: r.settings.narrow)
+                      narrow: narrow, narrowRules: r.settings.narrow, confinement: confinement)
         r.reason = ""
         r.trigger = trigger
         if let pane { r.pane = pane }
@@ -767,6 +782,11 @@ final class VerifyModel {
         let root = r.root
         // The tree and commit first, before any command can read a file: a
         // pass is only ever recorded for files as they were when it began.
+        // Never for a sandboxed run (VerifySandbox.swift).
+        if confinement != nil {
+            DispatchQueue.main.async { [weak self] in self?.began(root, run: run, tree: nil, revision: "") }
+            return true
+        }
         let fingerprint = environment.fingerprint
         let revision = environment.revision
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -803,7 +823,7 @@ final class VerifyModel {
             Verify.CheckRunner.Options(commands: run.commands, directory: root, environment: run.environment,
                                        timeoutSeconds: r.settings.timeoutSeconds,
                                        lockWaitSeconds: r.settings.lockWaitSeconds),
-            spawn: environment.spawn, later: { work in
+            spawn: run.confinement?.spawner(environment.spawn) ?? environment.spawn, later: { work in
                 nonisolated(unsafe) let run = work
                 DispatchQueue.main.async { run() }
             })
@@ -1021,7 +1041,7 @@ final class VerifyModel {
             default:
                 guard start(r, pane: paneID, trigger: .control) else {
                     bump()
-                    return done(.failed("The checks couldn't start"))
+                    return done(.failed(r.status == .error ? r.reason : "The checks couldn't start"))
                 }
                 bump()
             }
@@ -1074,7 +1094,7 @@ final class VerifyModel {
                 }
                 guard self.start(r, pane: paneID, trigger: .control, narrow: got) else {
                     self.bump()
-                    return done(.failed("The checks couldn't start"))
+                    return done(.failed(r.status == .error ? r.reason : "The checks couldn't start"))
                 }
                 r.waiters.append(done)
                 self.bump()
@@ -1093,7 +1113,8 @@ final class VerifyModel {
     /// replayed, reused, kept or sent to anyone. `narrow`: the item's failure
     /// was that `narrow` rule's check, so it's what runs there too. A newer
     /// call for the same `dir` replaces this one, which gets an error.
-    func runBaseline(root rootIn: String, dir dirIn: String, through: Int, narrow: String = "",
+    /// `pane`: whose checks these repeat, in its sandbox if it has one.
+    func runBaseline(root rootIn: String, dir dirIn: String, through: Int, narrow: String = "", pane: UUID? = nil,
                      done: @escaping (Verify.BaselineOutcome) -> Void) {
         let dir = Verify.cleanPath(dirIn)
         let fail = { (why: String) in DispatchQueue.main.async { done(.failed(why)) } }
@@ -1119,9 +1140,18 @@ final class VerifyModel {
         var env = environment.commandEnvironment()
         env["NO_COLOR"] = "1"
         env["CORTLAND_VERIFY"] = "1"
+        var confinement: Verify.Confinement?
+        if let pane {
+            switch environment.confine(r.root, pane) {
+            case .success(let c): confinement = c?.opening(dir)
+            case .failure(let e): return fail(e.message)
+            }
+        }
+        if let confinement { env = confinement.environment(env) }
         let run = Verify.BaselineRun(
             directory: dir, commands: commands, through: through, timeoutSeconds: r.settings.timeoutSeconds,
-            lockWaitSeconds: r.settings.lockWaitSeconds, environment: env, spawn: environment.spawn,
+            lockWaitSeconds: r.settings.lockWaitSeconds, environment: env, sandboxed: confinement != nil,
+            spawn: confinement?.spawner(environment.spawn) ?? environment.spawn,
             git: Self.backgroundGit(dir), later: { work in
                 nonisolated(unsafe) let task = work
                 DispatchQueue.main.async { task() }
