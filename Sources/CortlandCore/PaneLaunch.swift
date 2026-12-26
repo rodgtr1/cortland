@@ -79,10 +79,14 @@ public enum PaneLaunch {
         public var allowNetwork: Bool?
         /// cortlandd's PTY socket, which the program can't reach.
         public var daemonSocketPath: String
-        /// The sandbox of the pane that asked for this one, which it never
-        /// exceeds: this workspace, whatever folder it starts in (a worktree
-        /// has its own here), and no network or git config it didn't have.
+        /// The sandbox this one never exceeds: this workspace, whatever folder
+        /// it starts in, and no network or git config it doesn't have. Its
+        /// root has every link followed.
         public var within: SandboxState?
+
+        /// `within`'s workspace. Nil when it's a link by now: a pane in the
+        /// folder above could have put it there, to have what it points to opened.
+        var workspaceWithin: String? { within?.workspace.flatMap { Sandbox.realPath($0) == $0 ? $0 : nil } }
 
         public init(config: SandboxConfig, allowNetwork: Bool? = nil, daemonSocketPath: String, within: SandboxState? = nil) {
             self.config = config
@@ -411,7 +415,17 @@ public enum PaneLaunch {
         let shell = request.shell.isEmpty ? defaultLoginShell() : request.shell
         let shellIdiom = "-" + (shell as NSString).lastPathComponent
 
-        let requestedDirectory = request.startDirectory ?? request.homeDirectory
+        var requestedDirectory = request.startDirectory ?? request.homeDirectory
+        if let sandbox = request.sandbox, sandbox.within != nil {
+            // Checked when it was asked for, but its caller may have changed it since.
+            let real = Sandbox.realPath(requestedDirectory)
+            let workspace = sandbox.workspaceWithin
+            if let workspace, Sandbox.isFolder(real), Sandbox.isWithin(real, workspace) {
+                requestedDirectory = real
+            } else {
+                requestedDirectory = workspace ?? request.homeDirectory
+            }
+        }
         var isDirectory: ObjCBool = false
         let workingDirectory: String
         if FileManager.default.fileExists(atPath: requestedDirectory, isDirectory: &isDirectory),
@@ -529,7 +543,7 @@ public enum PaneLaunch {
     ) -> (state: SandboxState, sandbox: Sandbox) {
         let home = request.homeDirectory
         // No project: the home folder or one holding it, which Sandbox doesn't open.
-        let project = (sandbox.within.map(\.workspace) ?? ApprovalPolicy.projectRoot(from: directory, home: home))
+        let project = (sandbox.within.map { _ in sandbox.workspaceWithin } ?? ApprovalPolicy.projectRoot(from: directory, home: home))
             .map { Sandbox.realPath($0) }
         let profile = project.flatMap { sandbox.config.profile(workspaceRoot: $0, home: home) }
 

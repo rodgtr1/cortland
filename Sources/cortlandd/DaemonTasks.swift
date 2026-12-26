@@ -1871,16 +1871,16 @@ extension DaemonServer {
             parent = callerPane
         }
 
-        // From a sandboxed pane: a pane as confined as it is, in its workspace,
-        // or in a worktree of its own repository.
+        // From a sandboxed pane: a pane in the workspace of the one it splits,
+        // offline if it is, or in a worktree of its own repository.
         var req = req
         var within: PaneLaunch.SandboxState?
         if client.restricted {
-            guard let caller = sandboxedCaller(client), mayDrive(client, source) else {
+            guard let caller = sandboxedCaller(client), let beside = source.sandbox, mayDrive(client, source) else {
                 failAndRollback(SandboxCaller.paneRefusal)
                 return
             }
-            within = caller.sandbox
+            within = branch == nil ? SandboxCaller.sandbox(splitting: beside, for: caller.sandbox) : caller.sandbox
             switch SandboxCaller.directory(for: caller.sandbox, requested: cwd, fallback: source.currentCwd,
                                            home: daemonHomeDirectory()) {
             case .success(let folder): cwd = folder
@@ -1981,9 +1981,7 @@ extension DaemonServer {
                 headless: headless,
                 sandboxed: req["sandbox"]?.boolValue ?? self.sandboxConfig.enabled,
                 sandboxNetwork: req["sandbox_network"]?.boolValue,
-                within: branch == nil ? within : within.map {
-                    PaneLaunch.SandboxState(root: finalCwd, allowNetwork: $0.allowNetwork, gitConfigProtected: $0.gitConfigProtected)
-                }
+                within: branch == nil ? within : within.map { SandboxCaller.sandbox(worktree: finalCwd, for: $0) }
             )
             switch spawnResult {
             case .failure(let err):
@@ -2042,7 +2040,7 @@ extension DaemonServer {
 
     /// - Parameters:
     ///   - sandboxNetwork: nil for what `[sandbox]` says.
-    ///   - within: the sandbox of the pane that asked for it.
+    ///   - within: the sandbox it never exceeds.
     func spawnHeadlessSession(
         paneId: String,
         cwd: String,

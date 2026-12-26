@@ -106,6 +106,19 @@ public enum SandboxCaller {
         return .success(inside(fallback) ?? caller.workspace ?? home)
     }
 
+    /// The sandbox a split a sandboxed caller asks for never exceeds: the
+    /// workspace of the pane it splits, offline if the caller is.
+    public static func sandbox(splitting source: PaneLaunch.SandboxState, for caller: PaneLaunch.SandboxState) -> PaneLaunch.SandboxState {
+        PaneLaunch.SandboxState(root: source.root, allowNetwork: caller.allowNetwork, gitConfigProtected: source.gitConfigProtected)
+    }
+
+    /// The same for a worktree of its own repository, once `worktreeRefusal`
+    /// has nothing against it: the worktree is the workspace.
+    public static func sandbox(worktree path: String, for caller: PaneLaunch.SandboxState) -> PaneLaunch.SandboxState {
+        PaneLaunch.SandboxState(root: Sandbox.realPath(path), allowNetwork: caller.allowNetwork,
+                                gitConfigProtected: caller.gitConfigProtected)
+    }
+
     /// The repository for a worktree opened beside a sandboxed pane, whoever
     /// asks: Cortland runs git there, outside the sandbox, so it's never the
     /// folder the pane is in, and only one whose git config it can't write.

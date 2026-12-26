@@ -364,6 +364,36 @@ final class SandboxWindowSplitTests: XCTestCase {
                        SandboxCaller.childrenRefusal)
     }
 
+    /// Asked for by a pane in the folder above, before it changes that folder.
+    func testASplitTakesTheWorkspaceOfThePaneItSplitsHereToo() throws {
+        try fixture.makeRepository()
+        let sub = fixture.workspace + "/sub"
+        try fixture.makeRepository(sub)
+        XCTAssertNotNil(try split(#","sandbox":true"#))
+        let coordinator = AutomationCoordinator(host: host)
+        let outer = try XCTUnwrap(host.tab.panes.last)
+        func open(_ source: PaneModel, _ folder: String, from caller: SandboxedCaller?, _ more: String = "") throws -> PaneModel {
+            let known = Set(host.tab.panes.map(\.id))
+            XCTAssertNil(try send(#"{"action":"pane_split","pane_id":"\#(source.id.uuidString)","direction":"down","sandbox":true,"cwd":"\#(folder)"\#(more)}"#,
+                                  to: coordinator, from: caller).error)
+            return try XCTUnwrap(host.tab.panes.first { !known.contains($0.id) })
+        }
+        func start(_ pane: PaneModel) -> PaneLaunch.SandboxState? {
+            pane.terminalViewController?.loadViewIfNeeded()
+            pane.terminalViewController?.view.layoutSubtreeIfNeeded()
+            return pane.terminalViewController?.sandbox
+        }
+        let inner = try open(outer, sub, from: nil, #","sandbox_network":false"#)
+        XCTAssertEqual(start(inner)?.workspace, sub)
+
+        let sandbox = try XCTUnwrap(outer.terminalViewController?.sandbox)
+        var offline = sandbox
+        offline.allowNetwork = false
+        let new = start(try open(inner, fixture.workspace, from: SandboxedCaller(paneID: outer.id, sandbox: offline), #","sandbox_network":true"#))
+        XCTAssertEqual(new?.workspace, sub, "whatever folder it asks for")
+        XCTAssertEqual(new?.allowNetwork, false, "offline as its caller is")
+    }
+
     func testALeadEndsOnlyWorkersItMayDriveHereToo() throws {
         try fixture.makeRepository()
         let sibling = try fixture.makeWorktree()
@@ -669,6 +699,22 @@ os.rename(request + ".tmp", request + ".rep")
         let env = try XCTUnwrap(fixture.read(out))
         XCTAssertTrue(env.contains("CORTLAND_SANDBOX_ROOT=\(fixture.workspace)\n"), env)
         XCTAssertFalse(env.contains("SPLIT_CANARY"), env)
+    }
+
+    func testASplitOfAnInnerPaneFromInside() throws {
+        let sub = fixture.workspace + "/sub"
+        try fixture.makeRepository(sub)
+        let (outer, _) = try split("--no-network")
+        let (inner, _) = try split("--no-network", "--cwd", sub)
+        XCTAssertEqual(try info(inner)["root"] as? String, sub)
+        let reply = try ask(outer, ["action": "pane_split", "pane_id": inner, "direction": "right", "headless": true,
+                                    "cwd": fixture.workspace, "sandbox_network": true])
+        let new = try XCTUnwrap((result(reply)["pane"] as? [String: Any])?["pane_id"] as? String)
+        XCTAssertEqual(try info(new)["root"] as? String, sub)
+        XCTAssertEqual(try info(new)["network"] as? Bool, false)
+        try type("echo in > in; echo inside-$?; pwd", in: new, until: "inside-0")
+        XCTAssertNotNil(fixture.read(sub + "/in"), "it starts in its workspace")
+        try type("echo out > \(fixture.workspace)/out; echo outside-$?", in: new, until: "outside-1")
     }
 
     func testAWorktreeSplitFromInside() throws {

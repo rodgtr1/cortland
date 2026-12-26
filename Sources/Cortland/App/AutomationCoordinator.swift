@@ -1600,11 +1600,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             completion(IPCResponse(ok: false, error: "Pane not found"))
             return
         }
-        // From a sandboxed pane: a pane as confined as it is, in its workspace,
-        // or in a worktree of its own repository.
+        // From a sandboxed pane: a pane in the workspace of the one it splits,
+        // offline if it is, or in a worktree of its own repository.
         var (cwd, sandbox) = (cwd, sandbox)
         if let sandboxedCaller {
-            guard mayDrive(sandboxedCaller, paneID) else {
+            guard mayDrive(sandboxedCaller, paneID), let source = context.pane.terminalViewController?.sandbox else {
                 completion(IPCResponse(ok: false, error: SandboxCaller.paneRefusal))
                 return
             }
@@ -1615,7 +1615,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 completion(IPCResponse(ok: false, error: refusal.message))
                 return
             }
-            sandbox = PaneSandboxChoice(sandboxed: true, allowNetwork: sandbox.allowNetwork, within: sandboxedCaller.sandbox)
+            sandbox = PaneSandboxChoice(
+                sandboxed: true, allowNetwork: sandbox.allowNetwork,
+                within: worktree == nil ? SandboxCaller.sandbox(splitting: source, for: sandboxedCaller.sandbox) : sandboxedCaller.sandbox
+            )
         }
         var parent: UUID?
         if report {
@@ -1678,7 +1681,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                         return
                     }
                     var sandbox = sandbox
-                    sandbox.within?.root = worktreePath
+                    sandbox.within = sandbox.within.map { SandboxCaller.sandbox(worktree: worktreePath, for: $0) }
                     self.completeSplit(paneID: paneID, direction: direction, cwd: worktreePath, command: command, focus: focus, name: name, sandbox: sandbox, sandboxedCaller: sandboxedCaller, onCreated: onCreated, completion: completion)
                 case .failure(let error):
                     completion(IPCResponse(ok: false, error: Self.worktreeErrorMessage(error)))

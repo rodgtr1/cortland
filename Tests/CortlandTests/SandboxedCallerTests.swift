@@ -101,6 +101,34 @@ final class SandboxCallerTests: XCTestCase {
         XCTAssertEqual(plan(within: state(""))?.workspace, nil)
     }
 
+    /// The folder was checked when the pane was asked for; its caller may have
+    /// changed it since.
+    func testItsFolderIsCheckedAgainAsItStarts() throws {
+        let work = fixture.workspace
+        for folder in ["/sub", "/gone", "/swapped"] { try fixture.makeFolder(work + folder) }
+        try fixture.makeFolder(fixture.home + "/out")
+        func plan(_ folder: String, within root: String) -> PaneLaunch.Plan {
+            PaneLaunch.build(PaneLaunch.Request(
+                paneID: UUID().uuidString, shell: "/bin/zsh", startDirectory: folder, homeDirectory: fixture.home,
+                baseEnvironment: [], socketPath: fixture.controlSocket, approvalMode: .ask,
+                approvalModeFilePath: fixture.home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket, within: state(root))
+            ))
+        }
+        XCTAssertEqual(plan(work + "/sub", within: work).workingDirectory, work + "/sub")
+        XCTAssertEqual(plan(work, within: work + "/sub").workingDirectory, work + "/sub", "above its workspace")
+        try FileManager.default.removeItem(atPath: work + "/gone")
+        XCTAssertEqual(plan(work + "/gone", within: work).workingDirectory, work)
+        try FileManager.default.removeItem(atPath: work + "/swapped")
+        try FileManager.default.createSymbolicLink(atPath: work + "/swapped", withDestinationPath: fixture.home + "/out")
+        XCTAssertEqual(plan(work + "/swapped", within: work).workingDirectory, work)
+
+        // The workspace itself, which a pane in the folder above could swap.
+        let swapped = plan(work + "/swapped", within: work + "/swapped")
+        XCTAssertEqual(swapped.sandbox?.workspace, nil, "never what the link points to")
+        XCTAssertEqual(swapped.workingDirectory, fixture.home)
+    }
+
     func testTheRepositoryOfASandboxedPane() throws {
         XCTAssertThrowsError(try Queue.sandboxedRoot(fixture.workspace).get(), "no repository")
         try fixture.makeRepository()
@@ -121,6 +149,7 @@ final class SandboxCallerTests: XCTestCase {
     }
 
     func testAWorktreeOnlyWhereCortlandMakesIt() {
+        XCTAssertEqual(SandboxCaller.sandbox(worktree: "/tmp", for: state(fixture.workspace)), state("/private/tmp"), "no link")
         let expected = WorktreeCore.worktreePath(forBranch: "b", repoRoot: fixture.workspace)
         XCTAssertNil(SandboxCaller.worktreeRefusal(branch: "b", path: expected, repository: fixture.workspace))
         XCTAssertNotNil(SandboxCaller.worktreeRefusal(branch: "b", path: fixture.home, repository: fixture.workspace))
@@ -326,6 +355,22 @@ while True:
 
         let current = try ask(boxed, ["action": "pane_current"])["result"] as? [String: Any]
         XCTAssertEqual((current?["pane"] as? [String: Any])?["pane_id"] as? String, boxed, "itself, not the focused pane")
+    }
+
+    func testASplitTakesTheWorkspaceOfThePaneItSplits() throws {
+        let sub = fixture.workspace + "/sub"
+        try fixture.makeFolder(sub)
+        let inner = try pane(sandboxRoot: sub)
+        // In a sandbox the new pane's program may not start, but its session says how it would.
+        func split(_ source: String, _ more: [String: Any] = [:]) throws -> [String: Any] {
+            let request: [String: Any] = ["action": "pane_split", "pane_id": source, "direction": "right"]
+            let reply = try ask(boxed, request.merging(more) { $1 })
+            return try XCTUnwrap((reply["result"] as? [String: Any])?["pane"] as? [String: Any], "\(reply)")
+        }
+        XCTAssertEqual(try split(inner)["sandbox_root"] as? String, sub)
+        XCTAssertEqual(try split(inner, ["cwd": fixture.workspace])["sandbox_root"] as? String, sub, "whatever folder it asks for")
+        XCTAssertEqual(try split(boxed, ["cwd": sub])["sandbox_root"] as? String, fixture.workspace)
+        XCTAssertEqual(try error(inner, ["action": "pane_split", "pane_id": boxed, "direction": "right"]), SandboxCaller.paneRefusal)
     }
 
     func testDiffsAndFolders() throws {
