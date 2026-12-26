@@ -853,10 +853,13 @@ final class VerifyModel {
         let narrow = run.narrow
         let rules = run.narrowRules
         let fileRoot = r.fileRoot
+        let sandboxed = run.confinement != nil
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let tree = identify ? fingerprint(root) : nil
             let commit = identify ? revision(root) : ""
-            let again = narrow.map { Verify.narrowFor(root, base: $0.base, rules: rules, fileRoot: fileRoot) }
+            let again = narrow.map {
+                Verify.narrowFor(root, base: $0.base, rules: rules, fileRoot: fileRoot, sandboxed: sandboxed)
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, let r = self.roots[root], r.run === run, !run.cancelled else { return }
                 if identify { run.evidence.ended(tree: tree ?? "", revision: commit) }
@@ -1079,11 +1082,12 @@ final class VerifyModel {
         }
         let rules = r.settings.narrow
         let fileRoot = r.fileRoot
+        let sandboxed = Verify.Confinement.applies(environment.confine(root, paneID))
         // Called back on the main thread only.
         nonisolated(unsafe) let done = done
         nonisolated(unsafe) let retry = again
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let got = Verify.narrowFor(root, base: base, rules: rules, fileRoot: fileRoot)
+            let got = Verify.narrowFor(root, base: base, rules: rules, fileRoot: fileRoot, sandboxed: sandboxed)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 guard got.ok else { return done(.failed(got.why)) }

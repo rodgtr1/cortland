@@ -194,8 +194,8 @@ final class CheckEvidenceTests: XCTestCase {
         let rules = Verify.readRepoFile(repo.path).settings.narrow
         XCTAssertEqual(rules.count, 1)
         var rulesIn = rules
-        func narrow(_ base: String = base, rules: [Verify.NarrowRule]? = nil) -> Verify.Narrowed {
-            Verify.narrowFor(repo.path, base: base, rules: rules ?? rulesIn, fileRoot: repo.path)
+        func narrow(_ base: String = base, rules: [Verify.NarrowRule]? = nil, sandboxed: Bool = false) -> Verify.Narrowed {
+            Verify.narrowFor(repo.path, base: base, rules: rules ?? rulesIn, fileRoot: repo.path, sandboxed: sandboxed)
         }
 
         XCTAssertEqual(narrow(rules: []).why, "its verify.toml narrows nothing")
@@ -239,9 +239,10 @@ final class CheckEvidenceTests: XCTestCase {
                                                    withDestinationPath: "/etc/hosts")
         XCTAssertEqual(narrow().why, "docs/link is a link or a nested repository")
         try FileManager.default.removeItem(at: repo.appendingPathComponent("docs/link"))
-        // A nested repository in the index: refused before a diff looks in it.
+        // A nested repository added: part of the change, and for a sandboxed agent refused before a diff looks in it.
         try git(["update-index", "--add", "--cacheinfo", "160000,\(try git(["rev-parse", "HEAD"], in: repo)),docs/nested"], in: repo)
-        XCTAssertEqual(narrow().why, "its index has a nested repository")
+        XCTAssertEqual(narrow().why, "docs/nested is a link or a nested repository")
+        XCTAssertEqual(narrow(sandboxed: true).why, "its index has a nested repository")
         try git(["update-index", "--force-remove", "docs/nested"], in: repo)
         // A check that isn't an executable file of the base.
         XCTAssertEqual(narrow(rules: [Verify.NarrowRule(name: "p", paths: ["docs/"], check: "scripts/plain")]).why,
@@ -256,10 +257,11 @@ final class CheckEvidenceTests: XCTestCase {
         let without = try commit(repo, "no verify.toml")
         try write("narrow = [{ paths = [\"docs\"], check = \"scripts/check-docs\" }]\n", ".cortland/verify.toml", in: repo)
         try write("# again\n", "docs/a.md", in: repo)
-        XCTAssertEqual(Verify.narrowFor(repo.path, base: without, rules: rules, fileRoot: repo.path).why,
+        XCTAssertEqual(Verify.narrowFor(repo.path, base: without, rules: rules, fileRoot: repo.path, sandboxed: false).why,
                        "its verify.toml isn't the pinned base's")
         // Read from another checkout (the main one's): it needn't be this base's.
-        let elsewhere = Verify.narrowFor(repo.path, base: without, rules: rules, fileRoot: temp.appendingPathComponent("main").path)
+        let elsewhere = Verify.narrowFor(repo.path, base: without, rules: rules, fileRoot: temp.appendingPathComponent("main").path,
+                                         sandboxed: false)
         XCTAssertTrue(elsewhere.ok, elsewhere.why)
     }
 
@@ -300,6 +302,49 @@ final class CheckEvidenceTests: XCTestCase {
         guard case .failed(let why)? = refused else { return XCTFail("\(String(describing: refused))") }
         XCTAssertEqual(why, "other.txt is outside docs/")
         XCTAssertEqual(try String(contentsOfFile: log, encoding: .utf8), "docs\nfull\n")
+    }
+
+    /// A submodule the base has already, and only docs changed: narrowed as
+    /// ever, but never in a sandboxed agent's checkout.
+    func testAnUnchangedSubmoduleStopsNarrowingOnlyForASandboxedAgent() throws {
+        let repo = try makeRepo("narrow-submodule")
+        try write("#!/bin/sh\n", "scripts/check-docs", in: repo, executable: true)
+        try write("""
+        commands = ["true"]
+        narrow = [{ paths = ["docs"], check = "scripts/check-docs" }]
+        """, ".cortland/verify.toml", in: repo)
+        let first = try commit(repo, "first")
+        try FileManager.default.createDirectory(at: repo.appendingPathComponent("vendor/lib"), withIntermediateDirectories: true)
+        try git(["update-index", "--add", "--cacheinfo", "160000,\(first),vendor/lib"], in: repo)
+        try git(["commit", "-qm", "submodule"], in: repo)
+        let base = try git(["rev-parse", "HEAD"], in: repo)
+        try write("# Docs\n", "docs/a.md", in: repo)
+        try git(["add", "docs"], in: repo)
+        try git(["commit", "-qm", "docs"], in: repo)
+
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust.json").path, repo: repo)
+        func run() -> VerifyModel.ControlReply? {
+            var reply: VerifyModel.ControlReply?
+            rig.model.runNarrow(rig.pane, root: repo.path, base: base) { reply = $0 }
+            spin("the narrow run") { reply != nil }
+            return reply
+        }
+        let s = try XCTUnwrap(finished(run()))
+        XCTAssertEqual(s.checks.map(\.name), ["check-docs"])
+        XCTAssertFalse(s.evidence.inputsChanged, "looked at again at its end, it's still covered")
+
+        let state = PaneLaunch.SandboxState(root: Sandbox.realPath(repo.path), allowNetwork: true, gitConfigProtected: true,
+                                            rules: [Sandbox.Rule(path: "/", mode: .readWrite)])
+        rig.model.environment.confine = { root, _ in
+            Verify.Confinement.of(root: root, own: state, panes: [], config: SandboxConfig(), home: "/Users/nobody",
+                                  controlSocketPath: "/c.sock", daemonSocketPath: "/d.sock")
+        }
+        guard case .failed(let why)? = run() else { return XCTFail("it was narrowed") }
+        XCTAssertEqual(why, "its index has a nested repository")
+        // One whose checks can't run is a sandboxed agent all the same.
+        rig.model.environment.confine = { _, _ in .failure(QueueError("no")) }
+        guard case .failed(let unknown)? = run() else { return XCTFail("it was narrowed") }
+        XCTAssertEqual(unknown, "its index has a nested repository")
     }
 
     func testANarrowRunWhoseChangeGrowsMidRunIsStale() throws {

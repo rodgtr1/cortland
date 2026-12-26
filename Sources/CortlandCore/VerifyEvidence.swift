@@ -336,7 +336,9 @@ extension Verify {
     /// `fileRoot` (where the verify.toml was read) being this checkout
     /// without the file being the base's own. One git command at a time
     /// (`git -C root`, run by the caller), so cortlandd runs it on its loop.
-    public static func narrowFor(_ root: String, base: String, rules: [NarrowRule], fileRoot: String,
+    /// `sandboxed`: a sandboxed agent works in `root` (`Confinement`), so any
+    /// nested repository there is enough to refuse it, changed or not.
+    public static func narrowFor(_ root: String, base: String, rules: [NarrowRule], fileRoot: String, sandboxed: Bool,
                                  git: @escaping GitEnvStep, done: @escaping (Narrowed) -> Void) {
         var n = Narrowed()
         n.base = base
@@ -363,14 +365,15 @@ extension Verify {
                 guard ancestor?.succeeded == true else { return no("its branch isn't made from the pinned base commit") }
                 // Entries marked assume-unchanged (lower case) or skip-worktree
                 // (S) hide their edits from a diff, and unmerged ones (M) have
-                // no one content. A nested repository (mode 160000) is
-                // refused before a diff looks at the files: looking inside it
-                // would run its own config, which a sandboxed agent can write.
+                // no one content. In a sandboxed agent's checkout, a nested
+                // repository (mode 160000) is refused before a diff looks at
+                // the files: looking inside it would run its own config, which
+                // that agent can write.
                 run(["ls-files", "-s", "-v", "-z"]) { index in
                     guard let index, index.succeeded else { return no(unread) }
                     for entry in index.stdout.split(separator: "\0") {  // "<tag> <mode> <id> <stage>\t<path>"
                         if entry.first != "H" { return no("its index has entries a diff doesn't show") }
-                        if entry.dropFirst(2).hasPrefix("160000 ") { return no("its index has a nested repository") }
+                        if sandboxed, entry.dropFirst(2).hasPrefix("160000 ") { return no("its index has a nested repository") }
                     }
                     let diff = ["--raw", "-z", "--no-renames", "--no-ext-diff", "--no-relative", "--ignore-submodules=none"]
                     let sides: [[String]] = [
@@ -470,10 +473,11 @@ extension Verify {
 
     /// `narrowFor`, each git command run in turn here; blocks, so never on
     /// the main thread.
-    public static func narrowFor(_ root: String, base: String, rules: [NarrowRule], fileRoot: String,
+    public static func narrowFor(_ root: String, base: String, rules: [NarrowRule], fileRoot: String, sandboxed: Bool,
                                  runner: ProcessRunning = ProcessRunner.shared) -> Narrowed {
         var out = Narrowed()
-        narrowFor(root, base: base, rules: rules, fileRoot: fileRoot, git: syncGit(root, runner: runner, timeout: 30)) { out = $0 }
+        narrowFor(root, base: base, rules: rules, fileRoot: fileRoot, sandboxed: sandboxed,
+                  git: syncGit(root, runner: runner, timeout: 30)) { out = $0 }
         return out
     }
 

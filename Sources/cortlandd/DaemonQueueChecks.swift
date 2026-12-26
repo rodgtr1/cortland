@@ -155,7 +155,8 @@ extension DaemonServer {
         let busy = "other checks wait or run in its worktree"
         if gateBusy(checkout) { return full(busy) }
         let rules = file.settings.narrow
-        Verify.narrowFor(checkout, base: base, rules: rules, fileRoot: fileRoot, git: { [weak self] args, env, next in
+        let sandboxed = Verify.Confinement.applies(headlessChecks.environment.confine(checkout, call.pane))
+        Verify.narrowFor(checkout, base: base, rules: rules, fileRoot: fileRoot, sandboxed: sandboxed, git: { [weak self] args, env, next in
             guard let self else { return next(nil) }
             self.headlessChecks.environment.gitEnv(checkout, args, env, next)
         }) { [weak self] n in

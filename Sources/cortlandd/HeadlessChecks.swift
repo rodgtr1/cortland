@@ -484,7 +484,8 @@ final class HeadlessChecks {
         let narrowed = { [weak self] in
             guard let self, let r = self.roots[root], r.run === run, !run.cancelled else { return }
             guard let narrow = run.narrow else { return self.complete(r) }
-            self.narrowFor(root, base: narrow.base, rules: run.narrowRules, fileRoot: r.fileRoot) { [weak self] again in
+            self.narrowFor(root, base: narrow.base, rules: run.narrowRules, fileRoot: r.fileRoot,
+                           sandboxed: run.confinement != nil) { [weak self] again in
                 guard let self, let r = self.roots[root], r.run === run, !run.cancelled else { return }
                 // Its one check says nothing about a change it no longer covers.
                 if !again.ok || again.head != narrow.head || again.rule != narrow.rule { run.evidence.inputsChanged = true }
@@ -499,9 +500,9 @@ final class HeadlessChecks {
         }
     }
 
-    private func narrowFor(_ root: String, base: String, rules: [Verify.NarrowRule], fileRoot: String,
+    private func narrowFor(_ root: String, base: String, rules: [Verify.NarrowRule], fileRoot: String, sandboxed: Bool,
                            done: @escaping (Verify.Narrowed) -> Void) {
-        Verify.narrowFor(root, base: base, rules: rules, fileRoot: fileRoot, git: { [weak self] args, env, next in
+        Verify.narrowFor(root, base: base, rules: rules, fileRoot: fileRoot, sandboxed: sandboxed, git: { [weak self] args, env, next in
             guard let self else { return next(nil) }
             self.environment.gitEnv(root, args, env, next)
         }, done: done)
@@ -774,7 +775,8 @@ final class HeadlessChecks {
             return done(.failed("its checks can't run (status: \(r.status.rawValue))"))
         }
         let rules = r.settings.narrow
-        narrowFor(root, base: base, rules: rules, fileRoot: r.fileRoot) { [weak self] got in
+        let sandboxed = Verify.Confinement.applies(environment.confine(root, pane))
+        narrowFor(root, base: base, rules: rules, fileRoot: r.fileRoot, sandboxed: sandboxed) { [weak self] got in
             guard let self else { return }
             guard got.ok else { return done(.failed(got.why)) }
             if self.roots[root]?.run != nil { return again() }  // started meanwhile

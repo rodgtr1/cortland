@@ -153,6 +153,32 @@ class QueueSandboxDaemonCase: XCTestCase {
         return try XCTUnwrap(reply["result"] as? [String: Any], "\(reply)")
     }
 
+    /// What runs for a report of a docs-only change, in a repository with a
+    /// submodule: "docs" (the narrow check) or "full".
+    fileprivate func checksOfADocsChange(sandbox: Bool) throws -> String? {
+        try fixture.write("#!/bin/sh\necho docs >> '\(marks)/ran'\n", to: repo + "/scripts/check-docs")
+        chmod(repo + "/scripts/check-docs", 0o755)
+        try fixture.write("""
+        commands = ["echo full >> '\(marks)/ran'"]
+        narrow = [{ paths = ["docs"], check = "scripts/check-docs" }]
+        """, to: repo + "/.cortland/verify.toml")
+        try fixture.git("add", ".")
+        let head = try fixture.run(["/usr/bin/git", "rev-parse", "HEAD"]).output.trimmingCharacters(in: .whitespacesAndNewlines)
+        try fixture.git("update-index", "--add", "--cacheinfo", "160000,\(head),vendor/lib")
+        try fixture.git("commit", "-qm", "checks and a submodule")
+        try start(sandbox: sandbox)
+        try fixture.write("""
+        mkdir -p docs && echo more > docs/a.md && git add docs && git commit -qm docs
+        "$ctl" report "Did it."
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .review)
+        XCTAssertEqual(item(id).checks, "pass")
+        return mark("ran")
+    }
+
     fileprivate func mark(_ name: String) -> String? { fixture.read(marks + "/" + name) }
 }
 
@@ -191,6 +217,10 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
         XCTAssertEqual(Queue.sandboxAllowError(it, home: fixture.home), "sandbox_allow: notes isn't an absolute path")
         it.sandboxAllow = [fixture.home + "/notes"]
         XCTAssertEqual(Queue.sandboxAllowError(it, home: fixture.home), "")
+    }
+
+    func testWithTheSandboxOffAnUnchangedSubmoduleStillNarrows() throws {
+        XCTAssertEqual(try checksOfADocsChange(sandbox: false), "docs\n")
     }
 
     /// `[sandbox] enabled = false`: a worker as before, its denials nobody's.
@@ -315,6 +345,10 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         }
         XCTAssertTrue(mark("denied")?.contains("Operation not permitted") == true, mark("denied") ?? "")
         XCTAssertFalse((mark("checkenv") ?? "SECRET_TOKEN").contains("SECRET_TOKEN"))
+    }
+
+    func testASandboxedWorkersSubmoduleTakesTheFullChecks() throws {
+        XCTAssertEqual(try checksOfADocsChange(sandbox: true), "full\n")
     }
 
     /// The worker's pane closes while cortlandd still asks git where its

@@ -62,6 +62,13 @@ extension Verify {
             ))
         }
 
+        /// Whether git must take care in a checkout for which `of` gave this:
+        /// a sandboxed agent works there, even if its checks can't run.
+        public static func applies(_ found: Result<Confinement?, QueueError>) -> Bool {
+            if case .success(nil) = found { return false }
+            return true
+        }
+
         /// The same sandbox for a base's checkout: `dir` is writable too, but
         /// not the file that says where its git data is, which git out here reads.
         public func opening(_ dir: String) -> Confinement {
