@@ -839,7 +839,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     private let sandboxChoice: PaneSandboxChoice
     /// How what runs here is sandboxed; nil when it isn't.
     private(set) var sandbox: PaneLaunch.SandboxState? {
-        didSet { Self.sandboxes[paneID] = sandbox }
+        didSet {
+            Self.sandboxes[paneID] = sandbox
+            if sandbox != oldValue { NotificationCenter.default.post(name: .paneSandboxChanged, object: self) }
+        }
     }
     /// Each pane's, closed ones too: checks asked for before one closed still
     /// run in its sandbox.
@@ -2742,4 +2745,9 @@ extension TerminalViewController: TerminalFindBarDelegate {
     func findBarDidClose(_ bar: TerminalFindBar) {
         hideFindBar()
     }
+}
+
+extension Notification.Name {
+    /// A terminal's `sandbox` changed; the object is its view controller.
+    static let paneSandboxChanged = Notification.Name("CortlandPaneSandboxChanged")
 }

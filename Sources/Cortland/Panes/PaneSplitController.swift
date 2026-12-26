@@ -1,4 +1,5 @@
 import Cocoa
+import CortlandCore
 
 protocol PaneSplitControllerDelegate: AnyObject {
     func paneSplitController(_ controller: PaneSplitController, didAddPane pane: PaneModel, at index: Int)
@@ -58,6 +59,9 @@ class PaneSplitController: NSViewController {
             self, selector: #selector(paneNameChanged(_:)), name: .paneNameChanged, object: nil
         )
         NotificationCenter.default.addObserver(
+            self, selector: #selector(paneSandboxChanged(_:)), name: .paneSandboxChanged, object: nil
+        )
+        NotificationCenter.default.addObserver(
             self, selector: #selector(themeDidChange), name: .themeDidChange, object: nil
         )
     }
@@ -69,6 +73,11 @@ class PaneSplitController: NSViewController {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func paneSandboxChanged(_ notification: Notification) {
+        guard panes.contains(where: { $0.terminalViewController === notification.object as AnyObject }) else { return }
+        updatePaneHeaders()
     }
 
     /// The header colors follow the theme.
@@ -211,10 +220,12 @@ class PaneSplitController: NSViewController {
 
     /// A split tab gives each terminal pane a header with its short id and
     /// name, so you can tell agents which pane you mean ("look at #482"). A
-    /// tab with one pane shows its short id on the tab instead.
+    /// tab with one pane shows its short id on the tab instead, unless that
+    /// pane is sandboxed: the header is where it says so.
     private func updatePaneHeaders() {
         for (pane, header) in paneHeaders {
-            let show = pane.paneType == .terminal && (panes.count > 1 || pane.taskTag != nil)
+            let sandbox = pane.terminalViewController?.sandbox
+            let show = pane.paneType == .terminal && (panes.count > 1 || pane.taskTag != nil || sandbox != nil)
             header.view.isHidden = !show
             header.paneAtTop.isActive = !show
             header.paneBelowHeader.isActive = show
@@ -225,7 +236,8 @@ class PaneSplitController: NSViewController {
                 shortID: pane.shortID,
                 name: pane.name,
                 fullID: pane.id.uuidString.lowercased(),
-                task: pane.taskTag
+                task: pane.taskTag,
+                sandbox: sandbox
             )
         }
     }
@@ -921,6 +933,7 @@ final class PaneHeaderView: NSView {
 
     private let label = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
+    private let sandboxLabel = NSTextField(labelWithString: "")
 
     init() {
         super.init(frame: .zero)
@@ -933,13 +946,20 @@ final class PaneHeaderView: NSView {
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.font = NSFont.systemFont(ofSize: 11)
         statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        addSubview(statusLabel)
+        sandboxLabel.font = NSFont.systemFont(ofSize: 10, weight: .medium)
+        sandboxLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        // A stack, so a hidden or empty one takes no room.
+        let trailing = NSStackView(views: [sandboxLabel, statusLabel])
+        trailing.spacing = 8
+        trailing.setHuggingPriority(.required, for: .horizontal)
+        trailing.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(trailing)
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: statusLabel.leadingAnchor, constant: -8),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailing.leadingAnchor, constant: -8),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            statusLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -38),
-            statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
+            trailing.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -38),
+            trailing.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
     }
 
@@ -947,7 +967,8 @@ final class PaneHeaderView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func update(shortID: String, name: String?, fullID: String, task: PaneTaskTag? = nil) {
+    func update(shortID: String, name: String?, fullID: String, task: PaneTaskTag? = nil,
+                sandbox: PaneLaunch.SandboxState? = nil) {
         let text = NSMutableAttributedString(string: "#\(shortID)", attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
             .foregroundColor: AppTheme.mutedText
@@ -966,6 +987,14 @@ final class PaneHeaderView: NSView {
         }
         label.attributedStringValue = text
         statusLabel.stringValue = task?.status ?? ""
+        statusLabel.isHidden = statusLabel.stringValue.isEmpty
+        sandboxLabel.isHidden = sandbox == nil
+        sandboxLabel.stringValue = sandbox.map { $0.allowNetwork ? "Sandboxed" : "Sandboxed · offline" } ?? ""
+        sandboxLabel.textColor = Theme.shared.current.blue
+        sandboxLabel.toolTip = sandbox.map {
+            "Runs in a sandbox: writes only \($0.root.isEmpty ? "temporary folders" : $0.root + ", temporary folders"), "
+                + "caches and agent state, and can't read your credentials."
+        }
         statusLabel.textColor = task.map { Self.color(for: $0.tone) } ?? AppTheme.mutedText
         toolTip = "Pane id \(fullID)"
         layer?.backgroundColor = Theme.shared.palette.mantle.cgColor

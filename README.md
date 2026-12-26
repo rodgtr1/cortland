@@ -291,6 +291,47 @@ Auto is not "never asks again". Cortland's own pane-control socket sits at
 once per session, and it is the sandbox working as configured. Full access is
 the mode that prompts for nothing.
 
+## Sandbox (experimental)
+
+A sandboxed pane runs its shell and agents in macOS's Seatbelt
+(`sandbox-exec`). Turn it on with **Preferences → Agents → Sandbox
+(experimental)**. New panes then start sandboxed, queue workers run sandboxed
+(unless their item says `sandbox: false`), and a tab's right-click menu offers
+**New Sandboxed Tab**, **Split Sandboxed Pane** and **Split Offline Sandboxed
+Pane**. A sandboxed pane's header says **Sandboxed**, or **Sandboxed ·
+offline**. Panes already open stay as they are. Sandboxed panes run only in
+`cortlandd`, Cortland's background service.
+
+What it blocks:
+
+- **Writing** anywhere but the pane's repository or worktree, temporary
+  folders, caches and agent state (`~/.claude`, `~/.codex` and the like).
+- **Reading** credentials, such as `~/.ssh`, `~/.aws`, `~/.gnupg`,
+  `~/.config/gh` and the keychain. The rest of your files stay readable.
+- **Changing what runs later outside the sandbox**: git's config and hooks,
+  and agents' settings, hooks and skills, are read-only.
+- **The network**, only for an offline pane, or for all of them with **Allow
+  network in sandboxed panes** off. Cortland's own socket stays reachable.
+
+Programs that use Apple's older TLS library can't open https inside. Sandboxed
+Claude can't read the keychain, so run `/login` once in a sandboxed pane.
+
+Agent edits inside a sandboxed pane's repository apply without asking; set
+`auto_approve = false` to review them. To allow another folder, add it in
+`~/.config/cortland/config.toml`, to `extra_rw` (read and write) or `extra_ro`
+(read only):
+
+```toml
+[sandbox]
+extra_rw = ["~/notes"]
+
+[[sandbox.profile]]          # for one repository and its worktrees
+path = "~/Repos/site"
+extra_ro = ["~/shared-assets"]
+```
+
+It applies to panes started after you save.
+
 ## Keyboard Shortcuts
 
 A few of the most-used ones; the full, always-current list is in the app
