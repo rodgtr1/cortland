@@ -373,12 +373,33 @@ public struct Sandbox: Sendable {
     private static func coreWorktree(_ gitDir: String) -> String? {
         guard let config = gitConfigValues(join(gitDir, "config")) else { return nil }
         let own = join(gitDir, "config.worktree")
-        if let on = config["extensions.worktreeconfig"], !["false", "no", "off", "0", ""].contains(on.lowercased()),
-           FileManager.default.fileExists(atPath: own) {
+        guard let extended = gitBool(config["extensions.worktreeconfig"] ?? "false") else { return nil }
+        if extended, FileManager.default.fileExists(atPath: own) {
             guard let values = gitConfigValues(own) else { return nil }
             if let worktree = values["core.worktree"] { return worktree }
         }
         return config["core.worktree"]
+    }
+
+    /// A git config boolean: a word, or a number as in C with k, m or g after
+    /// it. Nil if git would refuse it.
+    private static func gitBool(_ text: String) -> Bool? {
+        switch text.lowercased() {
+        case "true", "yes", "on": return true
+        case "false", "no", "off", "": return false
+        default: break
+        }
+        return text.withCString { start -> Bool? in
+            var end: UnsafeMutablePointer<CChar>?
+            errno = 0
+            let number = strtoimax(start, &end, 0)
+            guard errno == 0, let end, end != UnsafeMutablePointer(mutating: start) else { return nil }
+            let factors = ["": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30]
+            guard let factor = factors[String(cString: end).lowercased()] else { return nil }
+            let (value, overflow) = number.multipliedReportingOverflow(by: factor)
+            guard !overflow, value.magnitude <= UInt(Int32.max) else { return nil }
+            return value != 0
+        }
     }
 
     /// A git config file's values by "section.key" in lowercase, without those of
@@ -387,7 +408,8 @@ public struct Sandbox: Sendable {
     private static func gitConfigValues(_ file: String) -> [String: String]? {
         guard let data = FileManager.default.contents(atPath: file), !data.contains(0) else { return nil }
         let newline = UInt8(ascii: "\n"), backslash = UInt8(ascii: "\\"), quote = UInt8(ascii: "\"")
-        let source = Array(data)
+        // Git skips a byte order mark.
+        let source = Array(data.starts(with: [0xEF, 0xBB, 0xBF]) ? data.dropFirst(3) : data)
         var bytes: [UInt8] = []
         for (index, byte) in source.enumerated() {
             if byte == UInt8(ascii: "\r"), index + 1 < source.count, source[index + 1] == newline { continue }

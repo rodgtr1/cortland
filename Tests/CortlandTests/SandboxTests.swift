@@ -284,7 +284,8 @@ final class SandboxTests: XCTestCase {
         }
         let path = "../../../lib"
         for text in ["[core]\nworktree = \(path)\r\n", "[CORE] WorkTree=\"\(path)\" ; \"note\\\n", "[core]\nworktree = ../../../l\\\nib\n",
-                     "[core \"x\"]\nworktree = other\n[core]\nbare\nworktree = \(path)"] {
+                     "[core \"x\"]\nworktree = other\n[core]\nbare\nworktree = \(path)",
+                     "\u{feff}[core]\nworktree = \(path)\n"] {
             try fixture.write(text, to: gitDir + "/config")
             XCTAssertEqual(try git("config"), path, text)
             XCTAssertEqual(mode(gitDir, fixture.sandbox(submodule)), .readWrite, text)
@@ -296,6 +297,15 @@ final class SandboxTests: XCTestCase {
             XCTAssertNotEqual(try git("config"), path, text)
             assertOpensNothing(submodule, gitDir)
         }
+        // Whether it reads config.worktree, which names another folder here.
+        try fixture.write("[core]\nworktree = ../../../library\n", to: gitDir + "/config.worktree")
+        for value in ["00", "0x0", "0k", "+0", "\"\"", "OFF", "2", "-1", "01", "1k", "tRue", "2g", "08", "k", "maybe", "0x", "-9223372036854775808"] {
+            try fixture.write("[core]\nworktree = \(path)\n[extensions]\nworktreeConfig = \(value)\n", to: gitDir + "/config")
+            let answer = try fixture.run(["/usr/bin/git", "config", "-f", gitDir + "/config", "--bool", "extensions.worktreeConfig"])
+            let off = answer.status == 0 && answer.output == "false\n"
+            XCTAssertEqual(mode(gitDir, fixture.sandbox(submodule)), off ? .readWrite : nil, value)
+        }
+        try fixture.run(["/bin/rm", gitDir + "/config.worktree"])
         // config.worktree comes last, also when the extension has no value or the file is invalid.
         try fixture.write("[core]\nworktree = \(path)\n[extensions]\nworktreeConfig\n", to: gitDir + "/config")
         XCTAssertEqual(mode(gitDir, fixture.sandbox(submodule)), .readWrite)
