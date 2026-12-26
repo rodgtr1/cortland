@@ -30,6 +30,8 @@ struct PaneSandboxChoice {
     var sandboxed: Bool? = nil
     /// Nil: `[sandbox] allow_network`.
     var allowNetwork: Bool? = nil
+    /// The sandbox it never exceeds (`PaneLaunch.SandboxRequest.within`).
+    var within: PaneLaunch.SandboxState? = nil
     /// How the program the pane reopens is sandboxed.
     var running: PaneLaunch.SandboxState? = nil
 }
@@ -38,7 +40,7 @@ extension PaneSandboxChoice {
     /// For a pane that reopens a program: a new one in its place is sandboxed
     /// if that one was.
     init(running: PaneLaunch.SandboxState?) {
-        self.init(sandboxed: running == nil ? nil : true, allowNetwork: running?.allowNetwork, running: running)
+        self.init(sandboxed: running == nil ? nil : true, allowNetwork: running?.allowNetwork, within: running, running: running)
     }
 }
 

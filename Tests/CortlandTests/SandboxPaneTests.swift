@@ -217,12 +217,14 @@ final class SandboxWindowSplitTests: XCTestCase {
         fixture.remove()
     }
 
-    private func send(_ json: String, to coordinator: AutomationCoordinator) throws -> IPCResponse {
+    private func send(_ json: String, to coordinator: AutomationCoordinator,
+                      from caller: SandboxedCaller? = nil) throws -> IPCResponse {
         let request = try JSONDecoder().decode(IPCCommand.self, from: Data(json.utf8))
         guard case .command(let command) = IPCCommandType.parse(request) else { throw DaemonTestError("not parsed: \(json)") }
         let box = Box()
         let answered = expectation(description: "answered")
-        coordinator.ipcServer(IPCServer.shared, didReceiveCommand: command, onClientDisconnect: { _ in }) {
+        coordinator.ipcServer(IPCServer.shared, didReceiveCommand: command, fromProcess: 0, sandboxedCaller: caller,
+                              onClientDisconnect: { _ in }) {
             box.response = $0
             answered.fulfill()
         }
@@ -266,6 +268,48 @@ final class SandboxWindowSplitTests: XCTestCase {
         XCTAssertTrue(asked.allowNetwork)
         XCTAssertEqual(try split(#","sandbox":true,"sandbox_network":false"#)?.allowNetwork, false)
         XCTAssertNil(try split(""))
+    }
+
+    /// What the window lets a caller in a sandboxed pane do.
+    func testASandboxedCallerIsRestrictedHereToo() throws {
+        try fixture.makeRepository()
+        XCTAssertNotNil(try split(#","sandbox":true,"sandbox_network":false"#))
+        let (plain, boxed) = (host.tab.panes[0], try XCTUnwrap(host.tab.panes.last))
+        let sandbox = try XCTUnwrap(boxed.terminalViewController?.sandbox)
+        let caller = SandboxedCaller(paneID: boxed.id, sandbox: sandbox)
+        let coordinator = AutomationCoordinator(host: host)
+        func error(_ json: String) throws -> String? { try send(json, to: coordinator, from: caller).error }
+        func named(_ action: String, _ pane: PaneModel, _ more: String = "") -> String {
+            #"{"action":"\#(action)","pane_id":"\#(pane.id.uuidString)","text":"x","direction":"right"\#(more)}"#
+        }
+
+        for action in ["pane_send_text", "pane_run", "pane_read", "pane_close", "pane_focus", "pane_split", "pane_message"] {
+            XCTAssertEqual(try error(named(action, plain)), SandboxCaller.paneRefusal, action)
+        }
+        XCTAssertEqual(try error(#"{"action":"approval_resolve","id":1,"accepted":true}"#), SandboxCaller.refusal("approval_resolve"))
+        XCTAssertEqual(try error(#"{"action":"focus_attention"}"#), SandboxCaller.refusal("focus_attention"))
+        XCTAssertEqual(try error(#"{"action":"verify_run"}"#), SandboxCaller.checksRefusal)
+        XCTAssertEqual(try error(#"{"action":"task_status","task":"tzzzz"}"#), "No task tzzzz")
+        XCTAssertNotNil(try error(named("pane_split", boxed, #","cwd":"\#(fixture.home)""#)))
+        let listed = try send(#"{"action":"pane_list"}"#, to: coordinator, from: caller).result?.panes
+        XCTAssertEqual(listed?.map(\.paneID), [boxed.id.uuidString.lowercased()])
+
+        // A nested repository, which the sandbox could have made, and more than it has.
+        try fixture.makeFolder(fixture.workspace + "/nested/.git")
+        let more = #","cwd":"\#(fixture.workspace)/nested","command":["/usr/bin/true"],"sandbox":false,"sandbox_network":true"#
+        XCTAssertNil(try error(named("pane_split", boxed, more)))
+        let new = try XCTUnwrap(host.tab.panes.first { $0.id != plain.id && $0.id != boxed.id })
+        new.terminalViewController?.loadViewIfNeeded()
+        new.terminalViewController?.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(new.terminalViewController?.sandbox, sandbox)
+
+        // cortlandd says who asks: a pane this window doesn't know gets nothing.
+        for (pane, known) in [(boxed.id.uuidString, true), (plain.id.uuidString, false), (UUID().uuidString, false)] {
+            let message = ForwardRequestMessage(reqId: 1, restricted: true, peerPid: 1, callerPane: pane, request: [:])
+            if case .success(let found) = coordinator.sandboxedCaller(forwarded: message) {
+                XCTAssertTrue(known && found?.paneID == boxed.id)
+            } else { XCTAssertFalse(known) }
+        }
     }
 
     func testTheConfigSandboxesEverySplit() throws {
@@ -458,5 +502,107 @@ final class SandboxDaemonLiveTests: XCTestCase {
         try waitUntil("the old cortlandd exits") { !self.processes[0].isRunning }
         XCTAssertEqual(try info(pane) as NSDictionary, before as NSDictionary)
         try assertConfined(pane, "after")
+    }
+
+    // MARK: - Callers inside
+
+    /// Sends the request in a file to a socket, and writes the reply beside
+    /// it. `detached`: from a process that has left its pane's.
+    private static let sender = #"""
+import os, socket, sys, time
+path, request = sys.argv[1], sys.argv[2]
+if len(sys.argv) > 3:
+    if os.fork(): os._exit(0)
+    os.setsid()
+    if os.fork(): os._exit(0)
+    time.sleep(0.5)
+try:
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(path)
+    s.sendall(open(request, "rb").read() + b"\n")
+    reply = b""
+    while not reply.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk: break
+        reply += chunk
+except OSError as e: reply = str(e).encode()
+with open(request + ".tmp", "wb") as f: f.write(reply)
+os.rename(request + ".tmp", request + ".rep")
+"""#
+
+    /// The reply to `request`, sent by a program run in the sandboxed `pane`.
+    private func ask(_ pane: String, _ request: [String: Any], socket: String? = nil, detached: Bool = false) throws -> String {
+        let file = fixture.workspace + "/" + UUID().uuidString
+        try fixture.write(Self.sender, to: fixture.workspace + "/send.py")
+        try JSONSerialization.data(withJSONObject: request).write(to: URL(fileURLWithPath: file))
+        XCTAssertEqual(try ctl(["pane", "run", pane, "/usr/bin/python3 \(fixture.workspace)/send.py "
+            + "\(socket ?? fixture.controlSocket) \(file)" + (detached ? " detached" : "")]).status, 0)
+        try waitUntil("\(request) is answered") { self.fixture.read(file + ".rep") != nil }
+        return fixture.read(file + ".rep") ?? ""
+    }
+
+    private func assertHeldToItsSandbox(_ pane: String, line: UInt = #line) throws {
+        let drive = try ask(pane, ["action": "pane_send_text", "pane_id": Self.source, "text": "x"])
+        XCTAssertTrue(drive.contains(SandboxCaller.paneRefusal), drive, line: line)
+        let resolve = try ask(pane, ["action": "approval_resolve", "id": 1, "accepted": true])
+        XCTAssertTrue(resolve.contains(SandboxCaller.refusal("approval_resolve")), resolve, line: line)
+        let list = try ask(pane, ["action": "pane_list"])
+        XCTAssertTrue(list.contains(pane) && !list.contains(Self.source), list, line: line)
+        let detached = try ask(pane, ["action": "pane_list"], detached: true)
+        XCTAssertTrue(detached.contains(SandboxCaller.unknownPane("pane_list")), detached, line: line)
+        let direct = try ask(pane, ["action": "ping"], socket: fixture.daemonSocket)
+        XCTAssertTrue(direct.contains("Operation not permitted"), direct, line: line)
+    }
+
+    func testACallerInsideIsHeldToItsSandboxAcrossATakeover() throws {
+        let (pane, _) = try split("--sandbox")
+        try assertHeldToItsSandbox(pane)
+        try startDaemon("new", takeover: true)
+        try waitUntil("the old cortlandd exits") { !self.processes[0].isRunning }
+        try assertHeldToItsSandbox(pane)
+    }
+
+    func testASplitFromInsideIgnoresEnv() throws {
+        let (pane, _) = try split("--no-network")
+        let out = fixture.workspace + "/child.env"
+        let reply = try ask(pane, [
+            "action": "pane_split", "pane_id": pane, "direction": "right", "headless": true, "sandbox": false, "sandbox_network": true,
+            "env": ["SPLIT_CANARY=from-the-sandbox"], "sandbox_rw": [fixture.home],
+            "command": ["/bin/sh", "-c", "env > '\(out).tmp'; mv '\(out).tmp' '\(out)'; exec sleep 60"],
+        ])
+        let new = try XCTUnwrap(result(reply)["pane"] as? [String: Any])
+        let info = try info(try XCTUnwrap(new["pane_id"] as? String))
+        XCTAssertEqual(info["sandboxed"] as? Bool, true)
+        XCTAssertEqual(info["network"] as? Bool, false, "offline, as it is")
+        XCTAssertEqual(info["root"] as? String, fixture.workspace)
+        let rules = try XCTUnwrap(info["rules"] as? [[String: String]])
+        XCTAssertFalse(rules.contains(["path": fixture.home, "mode": "rw"]))
+        try waitUntil("it writes its environment") { self.fixture.read(out) != nil }
+        let env = try XCTUnwrap(fixture.read(out))
+        XCTAssertTrue(env.contains("CORTLAND_SANDBOX_ROOT=\(fixture.workspace)\n"), env)
+        XCTAssertFalse(env.contains("SPLIT_CANARY"), env)
+    }
+
+    func testAWorktreeSplitFromInside() throws {
+        let (pane, _) = try split("--sandbox")
+        let reply = try ask(pane, ["action": "pane_split", "pane_id": pane, "direction": "right", "worktree": "side"])
+        let new = try XCTUnwrap(result(reply)["pane"] as? [String: Any], reply)
+        let root = try XCTUnwrap(new["sandbox_root"] as? String)
+        XCTAssertEqual(root, WorktreeCore.worktreePath(forBranch: "side", repoRoot: fixture.workspace))
+        let id = try XCTUnwrap(new["pane_id"] as? String)
+        try type("echo in > \(root)/in; echo inside-$?", in: id, until: "inside-0")
+        try type("echo out > \(fixture.home)/out; echo outside-$?", in: id, until: "outside-1")
+    }
+
+    func testAStatusHookInsideIsHeard() throws {
+        let (pane, _) = try split("--sandbox")
+        // With no terminal, as Claude Code runs it, so it goes by the socket.
+        // It ends as soon as it has reported.
+        try fixture.write("""
+        import subprocess, sys
+        sys.exit(subprocess.call(["\(Self.binary("cortland-agent-status").path)", "busy"], stdin=subprocess.DEVNULL, start_new_session=True))
+        """, to: fixture.workspace + "/hook.py")
+        try type("CORTLAND_PANE_ID=\(pane) /usr/bin/python3 hook.py; echo hook-$?", in: pane, until: "hook-0")
+        try waitUntil("the pane is working") { try self.ctl(["pane", "list"]).output.contains("working") }
     }
 }

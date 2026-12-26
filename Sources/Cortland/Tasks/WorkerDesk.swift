@@ -592,19 +592,24 @@ extension AutomationCoordinator {
     }
 
     func handleTask(
-        _ command: TaskCommand, callerPID: pid_t, completion: @escaping @Sendable (IPCResponse) -> Void
+        _ command: TaskCommand, callerPID: pid_t, sandboxedCaller: SandboxedCaller? = nil, completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
         func fail(_ message: String) { completion(IPCResponse(ok: false, error: message)) }
         let invalid = { fail("Invalid arguments for command: \(command.action.rawValue)") }
-        let caller = callerPane(callerPID)
+        let caller = sandboxedCaller?.paneID ?? callerPane(callerPID)
         let text = command.text
         let isBlank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let taskID = command.task ?? ""
         let callerTask = caller.flatMap { desk.task(ofWorker: $0) }
         // Other workers can't steer a task's workers; its lead and the person can.
         func mayManage(_ task: TaskBoard.Task) -> Bool {
-            caller == task.leadPane || callerTask == nil
+            caller == task.leadPane || (callerTask == nil && sandboxedCaller == nil)
         }
+        // A sandboxed pane knows only the tasks it leads or works on.
+        func mayKnow(_ id: String) -> Bool {
+            sandboxedCaller == nil || desk.tasks[id]?.leadPane == caller || callerTask?.id == id
+        }
+        if !taskID.isEmpty, !mayKnow(taskID) { return fail("No task \(taskID)") }
         func who(_ task: TaskBoard.Task) -> String {
             caller == task.leadPane ? "lead" : "you"
         }
@@ -616,8 +621,13 @@ extension AutomationCoordinator {
                 return fail("task new must run inside a Cortland pane; that pane becomes the task's lead")
             }
             if callerTask != nil { return fail("A worker can't start a task of its own") }
-            let cwd = lead.resolvedWorkingDirectory() ?? FileManager.default.homeDirectoryForCurrentUser.path
-            let directory = TaskBoard.tasksDirectory(repositoryRoot: GitService().repositoryRoot(from: cwd), directory: cwd)
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            // A sandboxed pane's task file goes in its workspace, never where
+            // it says it is.
+            let confined = lead.terminalViewController?.sandbox.map { $0.workspace ?? home }
+            let cwd = confined ?? lead.resolvedWorkingDirectory() ?? home
+            let directory = TaskBoard.tasksDirectory(
+                repositoryRoot: confined ?? GitService().repositoryRoot(from: cwd), directory: cwd)
             let title = String((command.name ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80))
             var lastError: String?
             for _ in 0..<5 {
@@ -684,7 +694,7 @@ extension AutomationCoordinator {
             let lead = task.leadPane
             handlePaneSplit(
                 paneID: lead, direction: command.direction, cwd: command.cwd, command: argv, focus: false,
-                worktree: command.worktree, name: name, report: true, callerPID: callerPID,
+                worktree: command.worktree, name: name, report: true, callerPID: callerPID, sandboxedCaller: sandboxedCaller,
                 onCreated: { [weak self] pane in
                     guard let self, let index = self.desk.tasks[taskID]?.workerIndex(id: workerID) else { return }
                     self.desk.tasks[taskID]?.workers[index].paneID = pane.id
@@ -754,7 +764,7 @@ extension AutomationCoordinator {
 
         case .accept, .close:
             guard let ref = command.paneID, case .success(let workerPane) = resolvePane(ref),
-                  let (id, index) = desk.task(ofWorker: workerPane), var task = desk.tasks[id] else {
+                  let (id, index) = desk.task(ofWorker: workerPane), var task = desk.tasks[id], mayKnow(id) else {
                 return fail("That pane isn't a task's worker")
             }
             guard mayManage(task) else { return fail("Only the task's lead, or you, can do that") }

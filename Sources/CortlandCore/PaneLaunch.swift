@@ -79,11 +79,16 @@ public enum PaneLaunch {
         public var allowNetwork: Bool?
         /// cortlandd's PTY socket, which the program can't reach.
         public var daemonSocketPath: String
+        /// The sandbox of the pane that asked for this one, which it never
+        /// exceeds: this workspace, whatever folder it starts in (a worktree
+        /// has its own here), and no network or git config it didn't have.
+        public var within: SandboxState?
 
-        public init(config: SandboxConfig, allowNetwork: Bool? = nil, daemonSocketPath: String) {
+        public init(config: SandboxConfig, allowNetwork: Bool? = nil, daemonSocketPath: String, within: SandboxState? = nil) {
             self.config = config
             self.allowNetwork = allowNetwork
             self.daemonSocketPath = daemonSocketPath
+            self.within = within
         }
     }
 
@@ -524,7 +529,8 @@ public enum PaneLaunch {
     ) -> (state: SandboxState, sandbox: Sandbox) {
         let home = request.homeDirectory
         // No project: the home folder or one holding it, which Sandbox doesn't open.
-        let project = ApprovalPolicy.projectRoot(from: directory, home: home).map { Sandbox.realPath($0) }
+        let project = (sandbox.within.map(\.workspace) ?? ApprovalPolicy.projectRoot(from: directory, home: home))
+            .map { Sandbox.realPath($0) }
         let profile = project.flatMap { sandbox.config.profile(workspaceRoot: $0, home: home) }
 
         func name(_ entry: String) -> String { String(entry.prefix { $0 != "=" }) }
@@ -533,6 +539,7 @@ public enum PaneLaunch {
         let temporary = environment.first { $0.hasPrefix("TMPDIR=/") }.map { String($0.dropFirst("TMPDIR=".count)) }
 
         let allowNetwork = (sandbox.allowNetwork ?? sandbox.config.allowNetwork) && profile?.allowNetwork != false
+            && sandbox.within?.allowNetwork != false
         let built = Sandbox(Sandbox.Options(
             workspaceRoot: project ?? home,
             allowNetwork: allowNetwork,
@@ -544,7 +551,8 @@ public enum PaneLaunch {
             daemonSocketPath: sandbox.daemonSocketPath
         ))
         let state = SandboxState(root: project ?? "", allowNetwork: allowNetwork,
-                                 gitConfigProtected: project != nil && built.gitConfigProtected)
+                                 gitConfigProtected: project != nil && built.gitConfigProtected
+                                     && sandbox.within?.gitConfigProtected != false)
         return (state, built)
     }
 

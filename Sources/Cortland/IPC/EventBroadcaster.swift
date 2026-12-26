@@ -73,9 +73,13 @@ nonisolated struct CortlandEvent: Codable, Sendable {
 nonisolated struct EventFilter {
     var paneID: String?
     var type: String?
+    /// Only events about these panes: those a caller in a sandboxed pane could
+    /// see when it subscribed.
+    var panes: Set<String>?
 
     func matches(_ event: CortlandEvent) -> Bool {
         if event.type == "hello" { return true }
+        if let panes, !panes.contains(event.paneID ?? "") { return false }
         if let paneID, event.paneID != paneID { return false }
         if let type, event.type != type { return false }
         return true

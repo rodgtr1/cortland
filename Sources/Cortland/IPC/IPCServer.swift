@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CortlandCore
 import CortlandDaemonProtocol
 import CortlandIPCCore
 import CortlandTelemetryCore
@@ -904,11 +905,12 @@ protocol IPCServerDelegate: AnyObject {
     ///
     /// `callerPID` is the requesting process (from the socket, so it can't be
     /// claimed), or 0 when unknown. Task and worker verbs find the calling
-    /// pane from it.
+    /// pane from it. `sandboxedCaller` is that pane when it's sandboxed.
     func ipcServer(
         _ server: IPCServer,
         didReceiveCommand command: IPCCommandType,
         fromProcess callerPID: pid_t,
+        sandboxedCaller: SandboxedCaller?,
         onClientDisconnect registerDisconnect: @escaping (@escaping @Sendable () -> Void) -> Void,
         completion: @escaping @Sendable (IPCResponse) -> Void
     )
@@ -923,10 +925,19 @@ protocol IPCServerDelegate: AnyObject {
         protocolVersion: Int
     )
 
+    /// The sandboxed pane a request comes from, nil when it's from any other
+    /// caller, or why it's refused. Called on the main thread.
+    func sandboxedCaller(
+        process pid: pid_t, processSandboxed: Bool, action: String
+    ) -> Result<SandboxedCaller?, SandboxCaller.Refusal>
+
+    /// The panes `caller` may see, as events name them; nil for all.
+    func visiblePanes(_ caller: SandboxedCaller?) -> Set<String>?
+
     /// The id of the pane a short id, name, or tab title refers to, or the
     /// error saying why none does. Used for the `pane_id` filter of `events`,
     /// which is set up off the main thread; called on the main thread.
-    func ipcServer(_ server: IPCServer, resolvePaneReference reference: String) -> Result<UUID, PaneNames.ResolveError>
+    func ipcServer(_ server: IPCServer, resolvePaneReference reference: String, for caller: SandboxedCaller?) -> Result<UUID, PaneNames.ResolveError>
 }
 
 /// Coordinates a deferred IPC request between the two paths that can end it: the
@@ -1230,6 +1241,16 @@ nonisolated final class IPCServer: @unchecked Sendable {
     }
 
     private func handleClient(clientFD: Int32) {
+        // Who's asking, from the kernel: the worker and task verbs act for
+        // the pane this process runs in. Asked before anything is read, while
+        // the process is still there to ask about.
+        var callerPID: pid_t = 0
+        var pidLength = socklen_t(MemoryLayout<pid_t>.size)
+        if getsockopt(clientFD, SOL_LOCAL, LOCAL_PEERPID, &callerPID, &pidLength) != 0 {
+            callerPID = 0
+        }
+        let callerIsSandboxed = SandboxCaller.isSandboxed(pid: callerPID)
+
         // Read a single newline-terminated request. The client may keep its
         // write side open while waiting for the response, so reading to EOF
         // would deadlock.
@@ -1296,24 +1317,33 @@ nonisolated final class IPCServer: @unchecked Sendable {
             var noTimeout = timeval(tv_sec: 0, tv_usec: 0)
             setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size))
             var filter = Self.eventFilter(from: command)
-            if case .reference(let reference)? = PaneRef(command.paneID) {
-                // A short id, name, or tab title: the open panes live on the
-                // main thread, and the filter matches the id events carry.
-                let resolved: Result<UUID, PaneNames.ResolveError> = DispatchQueue.main.sync {
-                    MainActor.assumeIsolated {
-                        guard let delegate = self.delegate else { return .failure(PaneNames.ResolveError("No delegate")) }
-                        return delegate.ipcServer(self, resolvePaneReference: reference)
-                    }
+            // A short id, name, or tab title, and the panes a sandboxed caller
+            // may see: the open panes live on the main thread, and the filter
+            // matches the ids events carry.
+            let narrowed: Result<EventFilter, SandboxCaller.Refusal> = DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    guard let delegate = self.delegate else { return .failure(.init("No delegate")) }
+                    return delegate.sandboxedCaller(process: callerPID, processSandboxed: callerIsSandboxed, action: "events")
+                        .flatMap { caller in
+                            filter.panes = delegate.visiblePanes(caller)
+                            guard case .reference(let reference)? = PaneRef(command.paneID) else { return .success(filter) }
+                            return delegate.ipcServer(self, resolvePaneReference: reference, for: caller)
+                                .mapError { .init($0.message) }
+                                .map { id in
+                                    filter.paneID = id.uuidString.lowercased()
+                                    return filter
+                                }
+                        }
                 }
-                switch resolved {
-                case .success(let id):
-                    filter.paneID = id.uuidString.lowercased()
-                case .failure(let error):
-                    releaseEventSubscriberSlot()
-                    sendResponse(IPCResponse(ok: false, error: error.message), to: clientFD)
-                    close(clientFD)
-                    return
-                }
+            }
+            switch narrowed {
+            case .success(let found):
+                filter = found
+            case .failure(let refusal):
+                releaseEventSubscriberSlot()
+                sendResponse(IPCResponse(ok: false, error: refusal.message), to: clientFD)
+                close(clientFD)
+                return
             }
             let includeBacklog = command.backlog ?? true
             let reader = Thread { [weak self, filter] in
@@ -1337,14 +1367,6 @@ nonisolated final class IPCServer: @unchecked Sendable {
             reader.stackSize = 128 * 1024
             reader.start()
             return
-        }
-
-        // Who's asking, from the kernel: the worker and task verbs act for
-        // the pane this process runs in.
-        var callerPID: pid_t = 0
-        var pidLength = socklen_t(MemoryLayout<pid_t>.size)
-        if getsockopt(clientFD, SOL_LOCAL, LOCAL_PEERPID, &callerPID, &pidLength) != 0 {
-            callerPID = 0
         }
 
         let commandType: IPCCommandType
@@ -1386,9 +1408,20 @@ nonisolated final class IPCServer: @unchecked Sendable {
                     return
                 }
 
+                let caller: SandboxedCaller?
+                switch delegate.sandboxedCaller(process: callerPID, processSandboxed: callerIsSandboxed, action: command.action) {
+                case .success(let found):
+                    caller = found
+                case .failure(let refusal):
+                    self.sendResponse(IPCResponse(ok: false, error: refusal.message), to: clientFD)
+                    close(clientFD)
+                    return
+                }
+
                 // A stale helper still gets its report through — this only notes
                 // the version gap so the pane can say so once.
-                if let stale = IPCCommandType.staleAgentStatusReport(command) {
+                if let stale = IPCCommandType.staleAgentStatusReport(command),
+                   caller == nil || caller?.paneID == stale.paneID {
                     delegate.ipcServer(
                         self,
                         didReceiveStaleAgentStatusReport: stale.paneID,
@@ -1401,6 +1434,7 @@ nonisolated final class IPCServer: @unchecked Sendable {
                     self,
                     didReceiveCommand: commandType,
                     fromProcess: callerPID,
+                    sandboxedCaller: caller,
                     onClientDisconnect: { handler in pending.arm(handler) }
                 ) { [weak self] response in
                     guard pending.claim() else { return }

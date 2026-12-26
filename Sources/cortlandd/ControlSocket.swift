@@ -19,6 +19,10 @@ final class ControlClient {
 
     let fd: Int32
     let peerPid: pid_t
+    /// The pane it came from and what that lets it do, found as it connected:
+    /// by the time it's answered, its process may have ended.
+    let callerPane: String?
+    let standing: SandboxCaller.Standing
     var inbuf = Data()
     var outbox = ByteQueue()
     var mode: Mode
@@ -26,9 +30,13 @@ final class ControlClient {
     var closed = false
     var replied = false
 
-    init(fd: Int32, peerPid: pid_t, deadlineAt: Int) {
+    var restricted: Bool { standing != .unrestricted }
+
+    init(fd: Int32, peerPid: pid_t, callerPane: String?, standing: SandboxCaller.Standing, deadlineAt: Int) {
         self.fd = fd
         self.peerPid = peerPid
+        self.callerPane = callerPane
+        self.standing = standing
         self.mode = .readingRequest(deadlineAt: deadlineAt)
     }
 }
@@ -326,15 +334,17 @@ extension DaemonServer {
             setNonBlockingCloseOnExec(fd)
             var noSigpipe: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, socklen_t(MemoryLayout<Int32>.size))
-            var peerPid: pid_t = 0
-            var pidLen = socklen_t(MemoryLayout<pid_t>.size)
-            if getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPid, &pidLen) != 0 {
-                peerPid = 0
-            }
-            let client = ControlClient(fd: fd, peerPid: peerPid, deadlineAt: now() + Self.controlRequestTimeoutMs)
+            let client = controlClient(fd: fd, peerPid: Self.peerPid(of: fd), deadlineAt: now() + Self.controlRequestTimeoutMs)
             controlClients[fd] = client
             watch(fd, EVFILT_READ)
         }
+    }
+
+    /// The process at the other end; 0 when it can't be told.
+    static func peerPid(of fd: Int32) -> pid_t {
+        var pid: pid_t = 0
+        var length = socklen_t(MemoryLayout<pid_t>.size)
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 ? pid : 0
     }
 
     func readControl(_ client: ControlClient) {
@@ -778,7 +788,7 @@ extension DaemonServer {
         pendingForwards[reqId] = PendingForward(clientFd: client?.fd ?? -1, onResponse: onResponse)
         let msg = ForwardRequestMessage(
             reqId: reqId,
-            restricted: false,
+            restricted: client?.restricted ?? false,
             // cortlandd's own (no client): 0, which only it sends.
             peerPid: Int64(client?.peerPid ?? 0),
             callerPane: callerPane,
@@ -1148,7 +1158,8 @@ extension DaemonServer {
     func broadcastIpcEvent(_ event: [String: JSONValue]) {
         for client in Array(controlClients.values) {
             guard case .streamingEvents(let paneFilter, let typeFilter) = client.mode,
-                  ControlEvents.matches(event, paneFilter: paneFilter, typeFilter: typeFilter) else { continue }
+                  ControlEvents.matches(event, paneFilter: paneFilter, typeFilter: typeFilter),
+                  mayHear(client, event) else { continue }
             _ = streamLineControl(client, event)
         }
     }
@@ -1187,7 +1198,7 @@ extension DaemonServer {
             replyControl(client, ipcFail("Empty or invalid request"))
             return
         }
-        guard let root = try? JSONDecoder().decode([String: JSONValue].self, from: trimmedData),
+        guard var root = try? JSONDecoder().decode([String: JSONValue].self, from: trimmedData),
               let action = root["action"]?.stringValue, !action.isEmpty else {
             replyControl(client, ipcFail("Invalid JSON command"))
             return
@@ -1197,7 +1208,15 @@ extension DaemonServer {
             replyControl(client, ipcFail("Invalid arguments for command: \(action)"))
         }
 
-        let callerPaneId = callerPaneForPid(client.peerPid)
+        let callerPaneId = client.callerPane
+        if client.restricted {
+            switch restrict(root, action: action, from: client) {
+            case .success(let allowed): root = allowed
+            case .failure(let refusal):
+                replyControl(client, ipcFail(refusal.message))
+                return
+            }
+        }
 
         // A queue reviewer's pane takes no typing, keys or mail from an
         // agent's pane, its worker's included: the reviewer judges the work
@@ -1247,7 +1266,7 @@ extension DaemonServer {
                 paneId = uuid.uuidString.lowercased()
                 req["pane_id"] = .string(paneId)
             } else {
-                switch PaneNames.resolve(rawPane, in: paneDirectory()) {
+                switch PaneNames.resolve(rawPane, in: paneDirectory(for: client)) {
                 case .success(let resolved):
                     paneId = resolved
                     req["pane_id"] = .string(paneId)
@@ -1299,6 +1318,7 @@ extension DaemonServer {
                 for session in orderedSessions() {
                     let pid = session.paneId
                     if let paneFilter, paneFilter != pid { continue }
+                    guard maySee(client, session) else { continue }
                     if let typeFilter, typeFilter != "agent_state" { continue }
                     if let ev = lastAgentEventByPane[pid] {
                         if !streamLineControl(client, ev) { return }
@@ -1338,14 +1358,14 @@ extension DaemonServer {
         case "pane_list":
             let allIds = orderedSessions().filter { $0.exit == nil }.map(\.paneId)
             let panes: [JSONValue] = orderedSessions()
-                .filter { $0.exit == nil }
+                .filter { $0.exit == nil && maySee(client, $0) }
                 .map { .object(sessionPaneInfo($0, allIds: allIds)) }
             replyControl(client, ipcOk(["panes": .array(panes)]))
 
         case "agent_list":
             let nowMs = currentEpochMs()
             let agents: [JSONValue] = orderedSessions()
-                .filter { $0.exit == nil && $0.agentState != .idle }
+                .filter { $0.exit == nil && $0.agentState != .idle && maySee(client, $0) }
                 .map { .object(sessionAgentListItem($0, nowMs: nowMs)) }
             replyControl(client, ipcOk(["agents": .array(agents)]))
 
@@ -1367,7 +1387,8 @@ extension DaemonServer {
                 }
                 replyControl(client, ipcOk(["agents": .array([summary(s)])]))
             } else {
-                let agents = orderedSessions().filter { $0.exit == nil && $0.agentState != .idle }.map(summary)
+                let agents = orderedSessions()
+                    .filter { $0.exit == nil && $0.agentState != .idle && maySee(client, $0) }.map(summary)
                 replyControl(client, ipcOk(["agents": .array(agents)]))
             }
 
@@ -1375,7 +1396,7 @@ extension DaemonServer {
             let nowMs = currentEpochMs()
             var working = 0, ready = 0, done = 0
             var agents: [JSONValue] = []
-            for s in orderedSessions() where s.exit == nil && s.agentState != .idle {
+            for s in orderedSessions() where s.exit == nil && s.agentState != .idle && maySee(client, s) {
                 switch s.agentState {
                 case .working: working += 1
                 case .ready: ready += 1
@@ -1384,7 +1405,9 @@ extension DaemonServer {
                 }
                 agents.append(.object(sessionAgentListItem(s, nowMs: nowMs)))
             }
-            let approvals = parkedApprovals.count
+            let approvals = parkedApprovals.filter { entry in
+                !client.restricted || findSession(paneId: entry.paneId).map { maySee(client, $0) } == true
+            }.count
             replyControl(client, ipcOk([
                 "working": .number(Double(working)),
                 "ready": .number(Double(ready)),
@@ -1717,8 +1740,9 @@ extension DaemonServer {
         return sessions.values.first { $0.paneId == lower || $0.id.lowercased() == lower }
     }
 
-    func paneDirectory() -> [PaneNames.Pane] {
-        orderedSessions().filter { $0.exit == nil }.map { s in
+    /// - Parameter client: only the panes it may see.
+    func paneDirectory(for client: ControlClient? = nil) -> [PaneNames.Pane] {
+        orderedSessions().filter { s in s.exit == nil && client.map { maySee($0, s) } != false }.map { s in
             let alias = taskOfWorker(paneId: s.paneId).flatMap { tasks[$0.id]?.workers[$0.index].id }
                 ?? s.meta["worker"]?.stringValue ?? ""
             return PaneNames.Pane(
@@ -1794,10 +1818,10 @@ extension DaemonServer {
         return item.merging(sandboxFields(s)) { $1 }
     }
 
-    private func callerPaneForPid(_ pid: pid_t) -> String? {
+    func callerPaneForPid(_ pid: pid_t) -> String? {
         guard pid > 1 else { return nil }
         var pidToPane: [pid_t: String] = [:]
-        for s in sessions.values where s.pid > 0 {
+        for s in sessions.values where s.pid > 0 && s.exit == nil {
             pidToPane[s.pid] = s.paneId
         }
         guard !pidToPane.isEmpty else { return nil }

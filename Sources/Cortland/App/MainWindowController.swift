@@ -2467,6 +2467,10 @@ extension MainWindowController: AutomationHost {
         tabController.createNewTab(workingDirectory: workingDirectory)
     }
 
+    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) -> Bool {
+        tabController.createNewTab(workingDirectory: workingDirectory, sandbox: sandbox)
+    }
+
     func automationClosePane(_ pane: PaneModel) {
         tabController.closePanes([pane])
     }

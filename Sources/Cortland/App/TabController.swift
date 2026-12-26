@@ -154,14 +154,16 @@ final class TabController: NSObject {
     }
 
     @discardableResult
-    func createNewTab(workingDirectory: String? = nil, command: [String]? = nil, byUser: Bool = false) -> Bool {
+    func createNewTab(workingDirectory: String? = nil, command: [String]? = nil,
+                      sandbox: PaneSandboxChoice = PaneSandboxChoice(), byUser: Bool = false) -> Bool {
         let startDirectory = workingDirectory ?? currentWorkingDirectoryForNewTerminal()
             ?? PaneLaunch.configuredDirectory(
                 config.shell.defaultCwd, home: FileManager.default.homeDirectoryForCurrentUser.path)
 
         let tab = TabModel()
         if let firstPane = tab.panes.first {
-            firstPane.createTerminalViewController(config: config, initialDirectory: startDirectory, command: command)
+            firstPane.createTerminalViewController(config: config, initialDirectory: startDirectory, command: command,
+                                                   sandbox: sandbox)
         }
 
         return installTab(tab, byUser: byUser)

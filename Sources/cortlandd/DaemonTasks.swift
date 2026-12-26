@@ -542,6 +542,9 @@ extension DaemonServer {
             let leadId = task.leadPane.uuidString.lowercased()
             guard isAlive(pane: waiting.pane, inRepo: waiting.projectRoot),
                   let lead = findSession(paneId: leadId), lead.exit == nil,
+                  // A sandboxed pane may have written the file: leading an
+                  // unsandboxed worker would let it message and close that one.
+                  lead.sandbox == nil || findSession(paneId: paneId)?.sandbox != nil,
                   taskOfWorker(paneId: paneId) == nil,
                   (parentOf[paneId] ?? leadId) == leadId else { return true }
             tasks[task.id]?.workers[index].paneID = waiting.pane
@@ -1213,10 +1216,15 @@ extension DaemonServer {
         let callerTask = caller.isEmpty ? nil : taskOfWorker(paneId: caller)
 
         func mayManage(_ task: TaskBoard.Task) -> Bool {
-            callerUUID == task.leadPane || callerTask == nil
+            callerUUID == task.leadPane || (callerTask == nil && !client.restricted)
         }
         func who(_ task: TaskBoard.Task) -> String {
             callerUUID == task.leadPane ? "lead" : "you"
+        }
+
+        if !taskId.isEmpty, !mayKnow(client, task: taskId) {
+            replyControl(client, ipcFail("No task \(taskId)"))
+            return
         }
 
         switch action {
@@ -1236,7 +1244,10 @@ extension DaemonServer {
                 replyControl(client, ipcFail("A worker can't start a task of its own"))
                 return
             }
-            let rawCwd = lead.currentCwd
+            // A sandboxed pane's task file goes in its workspace, never where
+            // it says it is.
+            let confined = lead.sandbox.map { $0.workspace ?? daemonHomeDirectory() }
+            let rawCwd = confined ?? lead.currentCwd
             let cwd = (rawCwd.isEmpty || rawCwd == "~") ? NSHomeDirectory() : rawCwd
             let title = String((req["name"]?.stringValue ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80))
             let clientFd = client.fd
@@ -1265,7 +1276,9 @@ extension DaemonServer {
                 self.replyControl(c, ipcFail(lastError ?? "Couldn't choose a task id"))
             }
 
-            if !lead.repoRoot.isEmpty {
+            if let confined {
+                createTask(confined)
+            } else if !lead.repoRoot.isEmpty {
                 createTask(lead.repoRoot)
             } else {
                 findRepositoryRootAsync(from: cwd, then: createTask)
@@ -1458,7 +1471,11 @@ extension DaemonServer {
 
         case "task_accept", "task_close":
             let workerMatch = taskOfWorker(paneId: paneId) ?? findWorkerById(paneId)
-            guard !paneId.isEmpty, let (id, index) = workerMatch, var task = tasks[id] else {
+            guard !paneId.isEmpty, let (id, index) = workerMatch, var task = tasks[id], mayKnow(client, task: id) else {
+                if client.restricted, evictedTask(matching: paneId).map({ mayKnow(client, task: $0.id) }) != true {
+                    replyControl(client, ipcFail("That pane isn't a task's worker"))
+                    return
+                }
                 if let e = evictedTask(matching: paneId) { replyEvictedTask(client: client, action: action, record: e); return }
                 if windowClient != nil {
                     forwardToWindow(client, request: req, callerPane: callerPane)
@@ -1493,7 +1510,8 @@ extension DaemonServer {
                         "force": .bool(true),  // even alone in its tab
                     ]
                     let clientFd = client.fd
-                    forwardToWindow(client, request: closeReq, callerPane: callerPane) { [weak self] resp in
+                    // cortlandd's own request: a lead may close its worker, wherever its worktree is.
+                    forwardToWindow(nil, request: closeReq, callerPane: nil) { [weak self] resp in
                         guard let self else { return }
                         let noWindow = resp["no_window"]?.boolValue == true
                         if noWindow, let stillAlive = self.findSession(paneId: wp) {
@@ -1792,6 +1810,10 @@ extension DaemonServer {
             return
         }
 
+        // `headless`: no pane even with a window attached. The worker runs here,
+        // and the window lists it rather than opening it in a tab.
+        let headless = req["headless"]?.boolValue ?? false
+
         let branch = req["worktree"]?.stringValue
         if req["worktree"] != nil {
             guard let branch, WorktreeCore.isValidBranchName(branch) else {
@@ -1839,9 +1861,37 @@ extension DaemonServer {
             parent = callerPane
         }
 
-        // `headless`: no pane even with a window attached. The worker runs here,
-        // and the window lists it rather than opening it in a tab.
-        let headless = req["headless"]?.boolValue ?? false
+        // From a sandboxed pane: a pane as confined as it is, in its workspace,
+        // or in a worktree of its own repository.
+        var req = req
+        var within: PaneLaunch.SandboxState?
+        if client.restricted {
+            guard let caller = sandboxedCaller(client), mayDrive(client, source) else {
+                failAndRollback(SandboxCaller.paneRefusal)
+                return
+            }
+            within = caller.sandbox
+            switch SandboxCaller.directory(for: caller.sandbox, requested: cwd, fallback: source.currentCwd,
+                                           home: daemonHomeDirectory()) {
+            case .success(let folder): cwd = folder
+            case .failure(let refusal):
+                failAndRollback(refusal.message)
+                return
+            }
+            req["cwd"] = .string(cwd)
+            req["sandbox"] = .bool(true)
+        }
+        // Beside a sandboxed pane, git runs in its repository, not in the
+        // folder it's in, which its agent chooses.
+        var sandboxedRepo: String?
+        if branch != nil, let beside = source.sandbox {
+            switch within.map(SandboxCaller.worktreeRepository(for:)) ?? SandboxCaller.worktreeRepository(beside: beside) {
+            case .success(let repo): sandboxedRepo = repo
+            case .failure(let refusal):
+                failAndRollback(refusal.message)
+                return
+            }
+        }
 
         // With a window attached AND the source pane attached to it, forward the
         // visual split to the window so AppKit builds the split layout. Intercept
@@ -1920,7 +1970,10 @@ extension DaemonServer {
                 worktreeBranch: branch,
                 headless: headless,
                 sandboxed: req["sandbox"]?.boolValue ?? self.sandboxConfig.enabled,
-                sandboxNetwork: req["sandbox_network"]?.boolValue
+                sandboxNetwork: req["sandbox_network"]?.boolValue,
+                within: branch == nil ? within : within.map {
+                    PaneLaunch.SandboxState(root: finalCwd, allowNetwork: $0.allowNetwork, gitConfigProtected: $0.gitConfigProtected)
+                }
             )
             switch spawnResult {
             case .failure(let err):
@@ -1949,15 +2002,20 @@ extension DaemonServer {
         }
 
         if let branch {
-            let repoDir = !cleanSourceDir.isEmpty ? cleanSourceDir : cwd
+            let repoDir = sandboxedRepo ?? (!cleanSourceDir.isEmpty ? cleanSourceDir : cwd)
             guard !repoDir.isEmpty else {
                 failAndRollback(WorktreeCore.errorMessage(WorktreeError.notAGitRepository))
                 return
             }
-            ensureWorktreeAsync(forBranch: branch, directory: repoDir) { [weak self] result in
+            ensureWorktreeAsync(forBranch: branch, directory: repoDir, sandboxWritable: sandboxedRepo != nil) { [weak self] result in
                 guard let self else { return }
                 switch result {
                 case .success(let wtPath):
+                    if within != nil,
+                       let refusal = SandboxCaller.worktreeRefusal(branch: branch, path: wtPath, repository: repoDir) {
+                        failAndRollback(refusal.message)
+                        return
+                    }
                     finishHeadless(wtPath)
                 case .failure(let err):
                     rollbackWorker()
@@ -1972,7 +2030,9 @@ extension DaemonServer {
         finishHeadless(cwd.isEmpty ? cleanSourceDir : cwd)
     }
 
-    /// - Parameter sandboxNetwork: nil for what `[sandbox]` says.
+    /// - Parameters:
+    ///   - sandboxNetwork: nil for what `[sandbox]` says.
+    ///   - within: the sandbox of the pane that asked for it.
     func spawnHeadlessSession(
         paneId: String,
         cwd: String,
@@ -1981,7 +2041,8 @@ extension DaemonServer {
         worktreeBranch: String?,
         headless: Bool = false,
         sandboxed: Bool,
-        sandboxNetwork: Bool? = nil
+        sandboxNetwork: Bool? = nil,
+        within: PaneLaunch.SandboxState? = nil
     ) -> Result<Session, DaemonError> {
         let baseEnv: [String]
         if !windowEnv.isEmpty {
@@ -2021,7 +2082,7 @@ extension DaemonServer {
             approvalModeFilePath: modeFilePath,
             shimDirectoryPath: windowShimDirectoryPath ?? PaneLaunch.defaultShimDirectoryPath(home: home),
             sandbox: sandboxed ? PaneLaunch.SandboxRequest(
-                config: sandboxConfig, allowNetwork: sandboxNetwork, daemonSocketPath: config.socketPath
+                config: sandboxConfig, allowNetwork: sandboxNetwork, daemonSocketPath: config.socketPath, within: within
             ) : nil
         ))
 
@@ -2084,7 +2145,22 @@ extension DaemonServer {
     func handleWorktree(client: ControlClient, action: String, req: [String: JSONValue], callerPane: String?) {
         func invalid() { replyControl(client, ipcFail("Invalid arguments for command: \(action)")) }
         let directory: String
-        if let rawCwd = req["cwd"] {
+        // The folder git runs in for a sandboxed pane is its repository, not
+        // where it says it is.
+        let elsewhere = findSession(paneId: callerPane ?? "") ?? findSession(paneId: focusedPaneId)
+        if client.restricted {
+            guard let sandbox = sandboxedCaller(client)?.sandbox, let root = sandbox.workspace, sandbox.gitConfigProtected else {
+                replyControl(client, ipcFail(SandboxCaller.worktreeListRefusal))
+                return
+            }
+            directory = root
+        } else if req["cwd"] == nil, let sandbox = elsewhere?.sandbox {
+            guard let root = sandbox.workspace, sandbox.gitConfigProtected else {
+                replyControl(client, ipcFail(SandboxCaller.focusedWorktreeRefusal))
+                return
+            }
+            directory = root
+        } else if let rawCwd = req["cwd"] {
             guard let s = rawCwd.stringValue, let valid = validatedDirectory(s) else { invalid(); return }
             directory = valid
         } else if let callerPane, !callerPane.isEmpty,

@@ -196,6 +196,12 @@ extension DaemonServer {
     /// task names, else the caller's own repository (right after a restart,
     /// nothing may have loaded it yet). `done` gets "" when none does.
     func queueFindRoot(callerPane: String, _ matches: @escaping (String) -> Bool, _ done: @escaping (String) -> Void) {
+        // A sandboxed pane's own repository, never one its folder leads to.
+        if let sandbox = findSession(paneId: callerPane)?.sandbox {
+            guard let workspace = sandbox.workspace, case .success(let root) = Queue.sandboxedRoot(workspace),
+                  matches(root) else { return done("") }
+            return done(root)
+        }
         var roots = Array(queueRunners.keys)
         for t in tasks.values where !t.done && !t.queueRoot.isEmpty && !roots.contains(t.queueRoot) { roots.append(t.queueRoot) }
         for root in roots where matches(root) { return done(root) }

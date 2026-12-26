@@ -63,12 +63,14 @@ extension DaemonServer {
             }
             let text = req["text"]?.stringValue ?? ""
             // Validated as queue add would take it from this pane; nothing is created.
-            let check = queueAdd(root: root, req: ["text": .string(text)], agent: agent, adder: adder, dryRun: true)
+            let check = queueAdd(root: root, req: ["text": .string(text)], agent: agent, adder: adder,
+                                 restricted: client.restricted, dryRun: true)
             guard check["ok"]?.boolValue == true else { return reply(check) }
             var p = QueueProposal()
             p.id = Queue.newProposalId { FileManager.default.fileExists(atPath: Queue.proposalPath(qdir, $0)) }
             if p.id.isEmpty { return fail("Couldn't choose a proposal id") }
             p.pane = adder
+            p.restricted = client.restricted
             p.text = text
             p.created = Queue.now(ms: true)
             if case .failure(let e) = Queue.saveProposal(qdir, p) { return fail(e.message) }
@@ -183,7 +185,7 @@ extension DaemonServer {
         }
         // The proposing pane leads it, while it's open; else nobody does.
         var res = queueAdd(root: root, req: ["text": .string(p.text), "ready": .bool(ready)], agent: true,
-                           adder: live ? p.pane : "", person: person)
+                           adder: live ? p.pane : "", restricted: live && p.restricted, person: person)
         guard res["ok"]?.boolValue == true else { return reply(res) }
         Queue.removeProposal(qdir, p.id)
         var out = res["result"]?.objectValue ?? [:]

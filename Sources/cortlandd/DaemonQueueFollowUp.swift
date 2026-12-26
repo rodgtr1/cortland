@@ -257,7 +257,7 @@ extension DaemonServer {
             if agent && !check.note.isEmpty {
                 add["text"] = .string(raw.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + check.note)
             }
-            var res = self.queueAdd(root: root, req: add, agent: agent, adder: adder)
+            var res = self.queueAdd(root: root, req: add, agent: agent, adder: adder, restricted: client.restricted)
             if res["ok"]?.boolValue == true, !check.json.isEmpty, case .object(var out)? = res["result"] {
                 out["checked"] = .object(check.json)
                 res["result"] = .object(out)

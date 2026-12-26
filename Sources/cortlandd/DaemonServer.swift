@@ -680,6 +680,13 @@ final class DaemonServer {
                 close(fd)
                 continue
             }
+            // Only Cortland's own windows and daemons talk here. A sandboxed
+            // pane's profile denies it this path; this holds whatever the path.
+            if !SandboxCaller.selfSandboxed, SandboxCaller.isSandboxed(pid: Self.peerPid(of: fd)) {
+                DaemonLog.write("refused a connection from a sandboxed process")
+                close(fd)
+                continue
+            }
             setNonBlockingCloseOnExec(fd)
             clients[fd] = Client(fd: fd)
             idleSince = nil

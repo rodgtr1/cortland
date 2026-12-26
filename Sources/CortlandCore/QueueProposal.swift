@@ -12,8 +12,7 @@ public struct QueueProposal: Equatable, Sendable {
     public var id = ""  // "p7k2m"
     /// The proposing pane; empty from no pane.
     public var pane = ""
-    /// Proposed from a sandboxed pane (its lead: rule holds at Add). Never set
-    /// on the Mac (no sandbox yet), kept so the file reads the same.
+    /// Proposed from a sandboxed pane (its lead: rule holds at Add).
     public var restricted = false
     /// The plan, verbatim (one item, or stack: true).
     public var text = ""

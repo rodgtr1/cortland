@@ -550,9 +550,13 @@ extension DaemonServer {
         }
     }
 
+    /// - Parameter sandboxWritable: a sandboxed agent can write the files at
+    ///   `directory`. No hook runs, and nothing `.worktreeinclude` names is
+    ///   copied, since a link there could lead out of the sandbox.
     func ensureWorktreeAsync(
         forBranch branch: String,
         directory: String,
+        sandboxWritable: Bool = false,
         then completion: @escaping (Result<String, WorktreeError>) -> Void
     ) {
         guard WorktreeCore.isValidBranchName(branch) else {
@@ -582,9 +586,9 @@ extension DaemonServer {
                     currentDirectory: repoRoot
                 ) { [weak self] verify in
                     guard let self else { return }
-                    let addArgs = verify.succeeded
+                    let addArgs = (sandboxWritable ? ["-c", "core.hooksPath=/dev/null"] : []) + (verify.succeeded
                         ? ["worktree", "add", path, branch]
-                        : ["worktree", "add", "-b", branch, path]
+                        : ["worktree", "add", "-b", branch, path])
                     self.runGitAsync(
                         arguments: addArgs,
                         currentDirectory: repoRoot,
@@ -596,6 +600,7 @@ extension DaemonServer {
                             completion(.failure(.gitFailed(msg.isEmpty ? "git worktree add failed" : msg)))
                             return
                         }
+                        if sandboxWritable { return completion(.success(path)) }
                         self.copyWorktreeIncludedFilesAsync(repoRoot: repoRoot, into: path) {
                             completion(.success(path))
                         }
