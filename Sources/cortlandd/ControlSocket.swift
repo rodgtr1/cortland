@@ -1231,7 +1231,7 @@ extension DaemonServer {
             } else if let w = findWorkerById(raw), let t = tasks[w.id] {
                 target = t.workers[w.index].paneID?.uuidString.lowercased() ?? ""
             }
-            if !target.isEmpty, queueAgentDrivesReviewer(callerPane: callerPaneId, targetPane: target) {
+            if !target.isEmpty, queueAgentDrivesReviewer(callerPane: callerPaneId, restricted: client.restricted, targetPane: target) {
                 replyControl(client, ipcFail(Self.queueReviewerRefusal(action)))
                 return
             }

@@ -645,7 +645,7 @@ extension DaemonServer {
     // MARK: - Send it back
 
     func handleSendBack(client: ControlClient, paneId: String, text: String, callerPane: String?) {
-        guard let ref = taskOfWorker(paneId: paneId), var task = tasks[ref.id] else {
+        guard let ref = taskOfWorker(paneId: paneId), var task = tasks[ref.id], mayKnow(client, task: ref.id) else {
             replyControl(client, ipcFail("That pane isn't a task's worker"))
             return
         }
@@ -656,12 +656,12 @@ extension DaemonServer {
         let caller = callerPane ?? ""
         let callerTask = caller.isEmpty ? nil : taskOfWorker(paneId: caller)
         let lead = task.leadPane.uuidString.lowercased()
-        guard mayKnow(client, task: ref.id) else {
-            replyControl(client, ipcFail("That pane isn't a task's worker"))
-            return
-        }
         guard caller == lead || (callerTask == nil && !client.restricted) else {
             replyControl(client, ipcFail("Only the task's lead, or you, can do that"))
+            return
+        }
+        guard mayDrive(client, worker: task.workers[ref.index]) else {
+            replyControl(client, ipcFail(SandboxCaller.paneRefusal))
             return
         }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

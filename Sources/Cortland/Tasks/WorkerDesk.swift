@@ -764,6 +764,7 @@ extension AutomationCoordinator {
                 return fail("That pane isn't a task's worker")
             }
             guard mayManage(task) else { return fail("Only the task's lead, or you, can do that") }
+            guard mayDrive(sandboxedCaller, workerPane) else { return fail(SandboxCaller.paneRefusal) }
             if command.action == .accept {
                 task.workers[index].status = "accepted"
                 desk.tasks[id] = task
@@ -786,11 +787,16 @@ extension AutomationCoordinator {
                     return fail("Not done: \(blockers.joined(separator: "; ")). Pass --force to finish anyway.")
                 }
             }
+            // A sandboxed lead ends its task, but not a pane outside its sandbox.
+            let panes = task.workers.compactMap(\.paneID)
+            let closing = panes.filter { mayDrive(sandboxedCaller, $0) }
             task.summary = text.trimmingCharacters(in: .whitespacesAndNewlines)
             task.done = true
             desk.tasks[taskID] = task
-            logToTask(taskID, from: who(task), to: "", kind: "done", text: "Task finished; its workers' panes are closed.")
-            for paneID in task.workers.compactMap(\.paneID) { closeWorkerPane(paneID) }
+            logToTask(taskID, from: who(task), to: "", kind: "done", text: closing.count == panes.count
+                ? "Task finished; its workers' panes are closed."
+                : "Task finished; workers' panes outside its lead's sandbox stay open.")
+            for paneID in closing { closeWorkerPane(paneID) }
             var result = IPCResult()
             result.task = taskID
             result.file = task.file

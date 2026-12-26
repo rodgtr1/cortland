@@ -421,6 +421,83 @@ while True:
         XCTAssertEqual(try details(boxed, mate), [[:], [:]])
     }
 
+    /// Gives cortlandd `task`, as a window that had it would, then leaves.
+    private func adopt(_ task: TaskBoard.Task, lead: String) throws {
+        let window = try connect()
+        defer { window.close() }
+        let parents = task.workers.compactMap(\.paneID).map { ($0.uuidString.lowercased(), lead) }
+        try window.send(.windowAttach(WindowAttachRequest(
+            initialTasks: [JSONDecoder().decode(JSONValue.self, from: XCTUnwrap(TaskBoard.encodeJSON(task)))],
+            initialParentOf: Dictionary(uniqueKeysWithValues: parents)
+        )))
+        _ = try window.next { if case .windowAttachAck(let ack) = $0 { return ack } else { return nil } }
+    }
+
+    private func worker(_ id: String, _ pane: String, role: String) -> TaskBoard.Worker {
+        .init(id: id, paneID: UUID(uuidString: pane), role: role, part: "it", doneWhen: "", command: "claude", status: "waiting on lead")
+    }
+
+    /// Idle, so by its state alone it could be the person's shell.
+    func testAnIdleSandboxedPaneIsntThePersonToTheQueue() throws {
+        let (blocked, reviewer) = (try pane(sandboxRoot: fixture.workspace), try pane(sandboxRoot: fixture.workspace))
+        var item = QueueItem()
+        (item.id, item.title, item.state, item.reason) = ("qaaaa", "t", .blocked, "Which one?")
+        (item.task, item.workerId) = ("tqqqq", "tqqqq.1")
+        let folder = Queue.queueDir(fixture.workspace)
+        try fixture.makeFolder(folder)
+        try Queue.saveItem(folder, item).get()
+        var task = TaskBoard.Task(
+            id: "tqqqq", title: "Queue", request: "r", leadPane: UUID(), file: fixture.workspace + "/.cortland/tasks/tqqqq.md",
+            created: Date(), workers: [worker("tqqqq.1", blocked, role: "qaaaa"), worker("tqqqq.2", reviewer, role: "reviewer")], nextWorker: 3)
+        (task.queueItem, task.queueRoot) = ("qaaaa", fixture.workspace)
+        try adopt(task, lead: TaskBoard.queueLeadPrefix + fixture.workspace)
+
+        let before = fixture.read(Queue.itemPath(folder, "qaaaa"))
+        XCTAssertEqual(try error(boxed, ["action": "pane_message", "pane_id": blocked, "text": "The first"]), "")
+        XCTAssertEqual(fixture.read(Queue.itemPath(folder, "qaaaa")), before, "not an answer")
+        for (action, more) in [("pane_send_text", ["text": "x"]), ("pane_run", ["text": "x"]), ("pane_send_key", ["key": "enter"]),
+                               ("pane_message", ["text": "x"])] {
+            let request = ["action": action, "pane_id": reviewer].merging(more) { $1 }
+            XCTAssertTrue(try error(boxed, request).contains("into a queue reviewer's pane"), action)
+            XCTAssertEqual(try error(plain, request), "", action)
+        }
+        // Not that it's the queue's, either.
+        let back: [String: Any] = ["action": "task_send_back", "text": "x"]
+        for target in [blocked, mate] {
+            XCTAssertEqual(try error(boxed, back.merging(["pane_id": target]) { $1 }), "That pane isn't a task's worker")
+        }
+        XCTAssertTrue(try error(plain, back.merging(["pane_id": blocked]) { $1 }).contains("The queue sends back its own items"))
+
+        XCTAssertEqual(try error(plain, ["action": "pane_message", "pane_id": blocked, "text": "The first"]), "")
+        XCTAssertEqual(try Queue.loadItem(folder, "qaaaa").get().state, .running, "the person's is one")
+    }
+
+    func testALeadEndsOnlyWorkersItMayDrive() throws {
+        try fixture.makeFolder(fixture.home + "/sibling")
+        let far = try pane(sandboxRoot: fixture.home + "/sibling")
+        let (near, last) = (try pane(sandboxRoot: fixture.workspace), try pane(sandboxRoot: fixture.workspace))
+        try adopt(TaskBoard.Task(
+            id: "tk3f9", title: "Rename", request: "r", leadPane: try XCTUnwrap(UUID(uuidString: boxed)),
+            file: fixture.workspace + "/.cortland/tasks/tk3f9.md", created: Date(),
+            workers: [worker("tk3f9.1", far, role: "far"), worker("tk3f9.2", near, role: "near"), worker("tk3f9.3", last, role: "last")],
+            nextWorker: 4), lead: boxed)
+        for action in ["task_accept", "task_close"] {
+            for name in [far, "tk3f9.1"] {
+                XCTAssertEqual(try error(boxed, ["action": action, "pane_id": name, "force": true]), SandboxCaller.paneRefusal, action)
+            }
+            XCTAssertEqual(try error(boxed, ["action": action, "pane_id": near, "force": true]), "", action)
+        }
+        XCTAssertEqual(try error(boxed, ["action": "task_send_back", "pane_id": far, "text": "x"]), SandboxCaller.paneRefusal)
+        XCTAssertEqual(try error(boxed, ["action": "task_send_back", "pane_id": last, "text": "x"]), "")
+        try waitUntil("the near one closes") { try !self.listed(self.plain).contains(near) }
+        XCTAssertTrue(try listed(plain).isSuperset(of: [far, last]))
+
+        // The task ends, but not the pane it may not close.
+        XCTAssertEqual(try error(boxed, ["action": "task_done", "task": "tk3f9", "force": true]), "")
+        try waitUntil("the last one closes") { try !self.listed(self.plain).contains(last) }
+        XCTAssertTrue(try listed(plain).contains(far))
+    }
+
     func testTheQueueIsItsOwnRepositorysToReadAndPropose() throws {
         XCTAssertTrue(try error(boxed, ["action": "queue_start", "id": "qaaaa"]).contains("Not from an agent's pane"))
         XCTAssertEqual(try error(boxed, ["action": "queue_list"]), "")

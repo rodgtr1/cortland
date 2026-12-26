@@ -29,6 +29,13 @@ extension DaemonServer {
         return target === caller.session || SandboxCaller.mayDrive(caller.sandbox, target.sandbox)
     }
 
+    /// Whether it may end or judge `worker`, by the pane it runs in. One only
+    /// the window knows can't be checked here, so it may not.
+    func mayDrive(_ client: ControlClient, worker: TaskBoard.Worker) -> Bool {
+        guard client.restricted, let pane = worker.paneID?.uuidString.lowercased() else { return true }
+        return findSession(paneId: pane).map { mayDrive(client, $0) } ?? (windowClient == nil)
+    }
+
     /// The panes it may drive, the one it reports to, and its task's lead.
     func maySee(_ client: ControlClient, _ target: Session) -> Bool {
         guard client.restricted else { return true }

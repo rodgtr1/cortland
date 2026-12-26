@@ -645,15 +645,15 @@ extension DaemonServer {
         "Not allowed: \(action) into a queue reviewer's pane from an agent's pane (the reviewer judges the work on its own)"
     }
 
-    /// The caller (an agent's pane: one running an agent, or any task's
-    /// worker) would type or send into a queue reviewer's pane. The reviewer
+    /// The caller (an agent's pane: one running an agent, any task's worker,
+    /// or a sandboxed one, whatever it runs) would type or send into a queue reviewer's pane. The reviewer
     /// judges the work on its own: no worker steers it.
-    func queueAgentDrivesReviewer(callerPane: String?, targetPane: String) -> Bool {
+    func queueAgentDrivesReviewer(callerPane: String?, restricted: Bool, targetPane: String) -> Bool {
         guard let caller = callerPane, !caller.isEmpty, caller != targetPane,
               let ref = taskOfWorker(paneId: targetPane), let t = tasks[ref.id], !t.queueRoot.isEmpty,
               t.workers[ref.index].role == "reviewer" else { return false }
         let agentRunning = findSession(paneId: caller).map { $0.agentState != .idle } ?? false
-        return agentRunning || taskOfWorker(paneId: caller) != nil
+        return restricted || agentRunning || taskOfWorker(paneId: caller) != nil
     }
 
     // MARK: - Accept and send back

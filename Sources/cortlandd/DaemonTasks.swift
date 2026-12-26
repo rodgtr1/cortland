@@ -1488,6 +1488,10 @@ extension DaemonServer {
                 replyControl(client, ipcFail("Only the task's lead, or you, can do that"))
                 return
             }
+            guard mayDrive(client, worker: task.workers[index]) else {
+                replyControl(client, ipcFail(SandboxCaller.paneRefusal))
+                return
+            }
             if action == "task_accept" {
                 task.workers[index].status = "accepted"
                 tasks[id] = task
@@ -1510,7 +1514,8 @@ extension DaemonServer {
                         "force": .bool(true),  // even alone in its tab
                     ]
                     let clientFd = client.fd
-                    // cortlandd's own request: a lead may close its worker, wherever its worktree is.
+                    // cortlandd's own request, once checked above: the window
+                    // drops `force` from a sandboxed lead's.
                     forwardToWindow(nil, request: closeReq, callerPane: nil) { [weak self] resp in
                         guard let self else { return }
                         let noWindow = resp["no_window"]?.boolValue == true
@@ -1555,11 +1560,15 @@ extension DaemonServer {
             }
             let id = task.id
             let file = task.file
+            // A sandboxed lead ends its task, but not a pane outside its sandbox.
+            let closing = task.workers.filter { mayDrive(client, worker: $0) }
             task.summary = text.trimmingCharacters(in: .whitespacesAndNewlines)
             task.done = true
             tasks[id] = task
-            logToTask(id, from: who(task), to: "", kind: "done", text: "Task finished; its workers' panes are closed.")
-            for w in task.workers {
+            logToTask(id, from: who(task), to: "", kind: "done", text: closing.count == task.workers.count
+                ? "Task finished; its workers' panes are closed."
+                : "Task finished; workers' panes outside its lead's sandbox stay open.")
+            for w in closing {
                 guard let wp = w.paneID?.uuidString.lowercased() else { continue }
                 let s = findSession(paneId: wp)
                 // A headless worker has no pane to close, even when the agent view shows it.
@@ -1652,8 +1661,9 @@ extension DaemonServer {
             queueDraftSent(workerPane: paneId, id: drafted, text: text,
                            from: (req["queue_draft_by"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        // Your message to a blocked queue worker unblocks its item.
-        if toWorker == nil || fromWorker?.id != toWorker?.id { queueMessaged(paneId) }
+        // Your message to a blocked queue worker unblocks its item. A
+        // sandboxed pane's never does: it isn't you, whatever it runs.
+        if !client.restricted, toWorker == nil || fromWorker?.id != toWorker?.id { queueMessaged(paneId) }
         var setAside = false
         if let taskId, var task = tasks[taskId] {
             let to: String

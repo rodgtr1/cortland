@@ -185,7 +185,9 @@ final class SandboxWindowSplitTests: XCTestCase {
             if !tab.panes.contains(where: { $0.id == pane.id }) { tab.panes.append(pane) }
         }
         func paneSplitController(_ controller: PaneSplitController, didActivatePane pane: PaneModel, at index: Int) {}
-        func paneSplitController(_ controller: PaneSplitController, didClosePane pane: PaneModel, at index: Int) {}
+        func paneSplitController(_ controller: PaneSplitController, didClosePane pane: PaneModel, at index: Int) {
+            tab.panes.removeAll { $0.id == pane.id }
+        }
         var automationTabs: [TabModel] { [tab] }
         var activeAutomationTabID: UUID? { tab.id }
         var telemetryRates: [String: TelemetryRate] { [:] }
@@ -360,6 +362,42 @@ final class SandboxWindowSplitTests: XCTestCase {
         XCTAssertNotNil(try send(#"{"action":"pane_current","pane_id":"tk3f9.1"}"#, boxed).error)
         XCTAssertEqual(try send(#"{"action":"wait_children","pane_id":"\#(lead.id.uuidString)","timeout_ms":1}"#, boxed).error,
                        SandboxCaller.childrenRefusal)
+    }
+
+    func testALeadEndsOnlyWorkersItMayDriveHereToo() throws {
+        try fixture.makeRepository()
+        let sibling = try fixture.makeWorktree()
+        XCTAssertNotNil(try split(#","sandbox":true"#))
+        let coordinator = AutomationCoordinator(host: host)
+        let lead = try XCTUnwrap(host.tab.panes.last)
+        func open(in folder: String) throws -> PaneModel {
+            let known = Set(host.tab.panes.map(\.id))
+            XCTAssertNil(try send(#"{"action":"pane_split","pane_id":"\#(lead.id.uuidString)","direction":"down","sandbox":true,"cwd":"\#(folder)"}"#,
+                                  to: coordinator).error)
+            let pane = try XCTUnwrap(host.tab.panes.first { !known.contains($0.id) })
+            pane.terminalViewController?.loadViewIfNeeded()
+            pane.terminalViewController?.view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(pane.terminalViewController?.sandbox?.workspace, folder)
+            return pane
+        }
+        let (far, near, last) = (try open(in: sibling), try open(in: fixture.workspace), try open(in: fixture.workspace))
+        coordinator.desk.tasks["tk3f9"] = TaskBoard.Task(
+            id: "tk3f9", title: "Rename", request: "r", leadPane: lead.id, file: fixture.home + "/tk3f9.md", created: Date(),
+            workers: [far, near, last].enumerated().map { index, pane in
+                .init(id: "tk3f9.\(index + 1)", paneID: pane.id, role: "", part: "it", doneWhen: "", command: "claude", status: "reported")
+            })
+        let caller = SandboxedCaller(paneID: lead.id, sandbox: try XCTUnwrap(lead.terminalViewController?.sandbox))
+        func error(_ action: String, _ pane: PaneModel) throws -> String? {
+            try send(#"{"action":"\#(action)","pane_id":"\#(pane.id.uuidString)","task":"tk3f9","force":true}"#, to: coordinator, from: caller).error
+        }
+        for action in ["task_accept", "task_close"] {
+            XCTAssertEqual(try error(action, far), SandboxCaller.paneRefusal, action)
+            XCTAssertNil(try error(action, near), action)
+        }
+        XCTAssertEqual(host.tab.panes.map(\.id).filter { [far.id, near.id, last.id].contains($0) }.count, 2)
+        XCTAssertNil(try error("task_done", last))
+        XCTAssertTrue(host.tab.panes.contains { $0.id == far.id }, "not its to close")
+        XCTAssertFalse(host.tab.panes.contains { $0.id == last.id })
     }
 
     func testTheConfigSandboxesEverySplit() throws {
