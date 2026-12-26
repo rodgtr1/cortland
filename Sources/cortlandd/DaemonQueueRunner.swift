@@ -1227,6 +1227,11 @@ extension DaemonServer {
         guard case .success(let item) = Queue.loadItem(qdir, id) else { return done("No queue item \(id)") }
         let why = queueResumeError(root, item, automatic: automatic)
         if !why.isEmpty { return done(why) }
+        // The trust gate again, as in queueStart: the file may have been edited since the item started.
+        let trust = Queue.privilegedTrusted(queueTrustStore, root: root, item: item)
+        guard trust.ok else {
+            return done("\(id) \(trust.why). \(id) has run already, so Retry approves it instead, in a fresh run")
+        }
         guard var task = queueTaskOf(root, item.task) else {
             return done("\(id)'s task \(item.task) couldn't be read back: retry it instead")
         }

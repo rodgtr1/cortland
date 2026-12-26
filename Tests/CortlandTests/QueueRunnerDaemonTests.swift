@@ -743,6 +743,72 @@ while True:
         XCTAssertEqual(item(repo, id).reason, "the worker's pane closed before it reported; resumed 1 time already")
     }
 
+    /// What widens how an item runs, edited into its file once it started, is
+    /// held at resume as it is at the start.
+    func testResumeRefusesPrivilegedFieldsChangedSinceTheStartUntilTheyreApproved() throws {
+        try startDaemon(queue: "auto_resume = 0\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        let dir = Queue.queueDir(repo.path)
+        let id = try addReady(repo, "Fragile")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let (first, _) = try waitForRun(repo, id)
+        XCTAssertEqual(try ctl(["pane", "close", first], in: repo).code, 0)
+        try waitForState(repo, id, .review)
+
+        let launched = item(repo, id)
+        let changes: [(field: String, make: (inout QueueItem) -> Void)] = [
+            ("sandbox is set", { $0.sandbox = false }),
+            ("sandbox_allow is set", { $0.sandboxAllow = [self.root.path] }),
+        ]
+        for change in changes {
+            var edited = launched
+            change.make(&edited)
+            _ = Queue.saveItem(dir, edited)
+            let refused = try ctl(["queue", "resume", id], in: repo)
+            XCTAssertEqual(refused.code, 1)
+            XCTAssertTrue(refused.err.contains("needs your approval to run: \(change.field)"), refused.err)
+            XCTAssertEqual(item(repo, id).state, .review)
+            XCTAssertEqual(item(repo, id).workerId, launched.workerId)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path + "/runs"), [first + ".json"], "no other worker ran")
+
+        // As it was started, it resumes.
+        _ = Queue.saveItem(dir, launched)
+        XCTAssertEqual(try ctlJSON(["queue", "resume", id], in: repo)["resumed"] as? Bool, true)
+        let (second, _) = try waitForRun(repo, id)
+        XCTAssertNotEqual(second, first)
+        XCTAssertEqual(try ctl(["pane", "close", second], in: repo).code, 0)
+        try waitForState(repo, id, .review)
+
+        // Approved (your Retry unsandboxed), it resumes with the change.
+        _ = try ctlJSON(["queue", "retry", id, "--unsandboxed"], in: repo)
+        try waitForState(repo, id, .running)
+        let (third, _) = try waitForRun(repo, id)
+        XCTAssertEqual(try ctl(["pane", "close", third], in: repo).code, 0)
+        try waitForState(repo, id, .review)
+        XCTAssertFalse(item(repo, id).sandbox)
+        XCTAssertEqual(try ctlJSON(["queue", "resume", id], in: repo)["resumed"] as? Bool, true)
+        XCTAssertNotEqual(try waitForRun(repo, id).0, third)
+    }
+
+    func testAnUnapprovedChangeStopsAnAutomaticResume() throws {
+        try startDaemon(queue: "auto_resume = 1\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        let id = try addReady(repo, "Fragile")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let (pane, _) = try waitForRun(repo, id)
+        var edited = item(repo, id)
+        edited.sandbox = false
+        _ = Queue.saveItem(Queue.queueDir(repo.path), edited)
+        XCTAssertEqual(try ctl(["pane", "close", pane], in: repo).code, 0)
+        try waitForState(repo, id, .review)
+        XCTAssertTrue(item(repo, id).reason.contains("needs your approval to run: sandbox is set"), item(repo, id).reason)
+        XCTAssertEqual(item(repo, id).autoResumes, 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path + "/runs"), [pane + ".json"], "no other worker ran")
+    }
+
     // MARK: - Across a restart and a takeover
 
     func testARestartedCortlanddKeepsTheRunnerOnAndResumesTheGoneWorker() throws {
