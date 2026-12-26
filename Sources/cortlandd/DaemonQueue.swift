@@ -884,7 +884,10 @@ extension DaemonServer {
     /// `dryRun`: a proposal's check (queue_propose validates as add would and
     /// creates nothing). `person`: a proposal's Add, the agent's plan limited
     /// as from its pane, then the person's choices applied to each item.
-    func queueAdd(root: String, req: [String: JSONValue], agent: Bool, adder: String, restricted: Bool = false, dryRun: Bool = false,
+    /// `leaderless`: that pane has closed, so nobody leads it, whatever its
+    /// `lead:` says: another pane may have the name by now.
+    func queueAdd(root: String, req: [String: JSONValue], agent: Bool, adder: String, restricted: Bool = false,
+                  leaderless: Bool = false, dryRun: Bool = false,
                   person: ((inout QueueItem, Int) -> Void)? = nil) -> [String: JSONValue] {
         let qdir = Queue.queueDir(root)
         let taken: (String) -> Bool = {
@@ -944,6 +947,10 @@ extension DaemonServer {
             }
             if want.lowercased() == Queue.noLead {
                 lead = Queue.noLead
+                return ""
+            }
+            if leaderless {
+                lead = ""
                 return ""
             }
             let ownOnly = "lead: from a sandboxed pane, a stack's lead is that pane or none"

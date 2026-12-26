@@ -556,6 +556,54 @@ while True:
         XCTAssertEqual(try error(boxed, ["action": "queue_add", "text": "---\ntitle: t\nlead: none\n---\nDo it"]), "")
     }
 
+    /// A plan's `lead:` may be a name, which another pane can have by the time it's added.
+    func testAClosedProposersPlanHasNoLead() throws {
+        func rename(_ pane: String, _ name: String) throws {
+            XCTAssertEqual(try error(pane, ["action": "pane_rename", "pane_id": pane, "name": name]), "")
+        }
+        func propose(_ pane: String, stack: Bool) throws -> String {
+            let plan = stack ? "---\ntitle: t\nstack: true\nlead: planner\n---\n\n## Phase 1: a\nDo a.\n\n## Phase 2: b\nDo b.\n"
+                : "---\ntitle: t\nlead: planner\n---\nDo it\n"
+            let reply = try ask(pane, ["action": "queue_propose", "text": plan, "cwd": fixture.workspace])
+            return try XCTUnwrap((reply["result"] as? [String: Any])?["proposal"] as? String, "\(reply)")
+        }
+        func add(_ proposal: String) throws -> [String: Any] {
+            let reply = try ask(plain, ["action": "queue_proposal_add", "id": proposal, "cwd": fixture.workspace])
+            return try XCTUnwrap(reply["result"] as? [String: Any], "\(reply)")
+        }
+        for root in [fixture.workspace, nil] {
+            for stack in [false, true] {
+                let what = "\(root == nil ? "unsandboxed" : "sandboxed"), \(stack ? "a stack" : "one item")"
+                let proposer = try pane(sandboxRoot: root)
+                // An agent's pane, whose proposals are its own.
+                XCTAssertEqual(try error(proposer, ["action": "agent_status", "pane_id": proposer, "status": "busy", "protocol_version": 2]), "")
+                try rename(proposer, "planner")
+                XCTAssertEqual(try add(try propose(proposer, stack: stack))["lead"] as? String, proposer, "still open: \(what)")
+
+                let proposal = try propose(proposer, stack: stack)
+                if root != nil {
+                    // Open, but the name is another's: still only itself or none.
+                    try rename(proposer, "")
+                    try rename(mate, "planner")
+                    XCTAssertTrue(try error(plain, ["action": "queue_proposal_add", "id": proposal, "cwd": fixture.workspace])
+                        .contains("a stack's lead is that pane or none"), what)
+                    try rename(mate, "")
+                }
+                XCTAssertEqual(try error(plain, ["action": "pane_close", "pane_id": proposer]), "")
+                try waitUntil("it closes") { try !self.listed(self.plain).contains(proposer) }
+                try rename(mate, "planner")
+                let added = try add(proposal)
+                XCTAssertNil(added["lead"], what)
+                for id in try added["items"] as? [String] ?? [XCTUnwrap(added["id"] as? String)] {
+                    let item = try Queue.loadItem(Queue.queueDir(fixture.workspace), id).get()
+                    XCTAssertEqual(item.lead, "", what)
+                    XCTAssertEqual(item.leadConversation, "", what)
+                }
+                try rename(mate, "")
+            }
+        }
+    }
+
     func testWorktreesOnlyOfItsProtectedRepository() throws {
         XCTAssertEqual(try error(boxed, ["action": "worktree_list", "cwd": fixture.home + "/other"]), "", "its own, whatever it says")
         try fixture.write("#!/bin/sh\ntouch '\(fixture.home)/hooked'\n", to: fixture.workspace + "/.git/hooks/post-checkout")

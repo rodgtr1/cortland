@@ -185,7 +185,8 @@ extension DaemonServer {
         }
         // The proposing pane leads it, while it's open; else nobody does.
         var res = queueAdd(root: root, req: ["text": .string(p.text), "ready": .bool(ready)], agent: true,
-                           adder: live ? p.pane : "", restricted: live && p.restricted, person: person)
+                           adder: live ? p.pane : "", restricted: p.restricted,
+                           leaderless: !p.pane.isEmpty && !live, person: person)
         guard res["ok"]?.boolValue == true else { return reply(res) }
         Queue.removeProposal(qdir, p.id)
         var out = res["result"]?.objectValue ?? [:]
