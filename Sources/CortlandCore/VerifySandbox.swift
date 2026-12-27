@@ -23,7 +23,7 @@ extension Verify {
 
     /// The sandbox a checkout's commands run in.
     public struct Confinement {
-        private var rules: [Sandbox.Rule]
+        public private(set) var rules: [Sandbox.Rule]
         private let allowNetwork: Bool
         private let controlSocketPath: String
         private let daemonSocketPath: String

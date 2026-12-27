@@ -1,3 +1,4 @@
+import CortlandCore
 import CortlandDaemonProtocol
 import XCTest
 import AppKit
@@ -363,6 +364,24 @@ final class WorkerDeskTests: XCTestCase {
         // Kept in a tab, it has a pane: no longer headless.
         coordinator.headlessWorkerKept(headlessPane)
         XCTAssertNil(coordinator.headless[headlessPane])
+    }
+
+    /// The window takes care with git in a sandboxed session's workspace from
+    /// what cortlandd tells it, whatever the list both read says.
+    func testTheWindowNotesASandboxedSessionsCheckoutItself() throws {
+        let old = SandboxedCheckouts.path, folder = NSTemporaryDirectory() + "noted-\(UUID().uuidString)"
+        SandboxedCheckouts.path = folder + "/checkouts.json"
+        defer { SandboxedCheckouts.path = old }
+        func meta(_ workspace: String) -> JSONValue {
+            .object(["paneId": .string(UUID().uuidString), "sandbox": .bool(true), "sandboxRoot": .string(workspace)])
+        }
+        XCTAssertFalse(SandboxedGit.guards(folder + "/a"))
+        coordinator.handleDaemonStateEvent(["kind": .string("session_opened"), "sessionId": .string("a"), "meta": meta(folder + "/a")])
+        XCTAssertTrue(SandboxedGit.guards(folder + "/a"))
+        coordinator.hydrateFromDaemonSnapshot(["sessions": .object(["b": .object(["meta": meta(folder + "/b")])])])
+        XCTAssertTrue(SandboxedGit.guards(folder + "/b"))
+        XCTAssertFalse(SandboxedGit.guards(folder))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: SandboxedCheckouts.path))
     }
 
     func testStatusAcceptNoteAndDone() throws {

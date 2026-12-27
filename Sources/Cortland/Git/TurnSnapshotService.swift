@@ -296,6 +296,7 @@ nonisolated final class TurnSnapshotService: Sendable {
     func rewind(to commit: String, repositoryRoot: String) throws -> [TurnSnapshotChange] {
         let changes = try changesSinceSnapshot(commit: commit, repositoryRoot: repositoryRoot)
         try checkRestoreIsUnblocked(changes, repositoryRoot: repositoryRoot)
+        try checkRestoreIsUnfiltered(changes, from: commit, repositoryRoot: repositoryRoot)
 
         let tree = try writeWorkingTree(repositoryRoot: repositoryRoot)
         var commitArguments = ["commit-tree", tree, "-m", "Cortland rewind undo"]
@@ -317,6 +318,7 @@ nonisolated final class TurnSnapshotService: Sendable {
         }
         let changes = try changesSinceSnapshot(commit: undo, repositoryRoot: repositoryRoot)
         try checkRestoreIsUnblocked(changes, repositoryRoot: repositoryRoot)
+        try checkRestoreIsUnfiltered(changes, from: undo, repositoryRoot: repositoryRoot)
         try restoreWorkingTree(changes, from: undo, repositoryRoot: repositoryRoot)
         try git(["update-ref", "-d", Self.rewindUndoRef, undo], repositoryRoot: repositoryRoot)
     }
@@ -366,9 +368,10 @@ nonisolated final class TurnSnapshotService: Sendable {
             }
             let indexEnvironment = ["GIT_INDEX_FILE": tempIndex.path]
             try git(["read-tree", commit], repositoryRoot: repositoryRoot, environment: indexEnvironment)
-            for start in stride(from: 0, to: restored.count, by: max(checkoutBatchSize, 1)) {
-                let batch = Array(restored[start..<min(start + max(checkoutBatchSize, 1), restored.count)])
-                try git(["checkout-index", "-f", "--"] + batch, repositoryRoot: repositoryRoot, environment: indexEnvironment)
+            for batch in checkoutBatches(restored) {
+                // checkRestoreIsUnfiltered has passed: none is refused halfway.
+                try git(["checkout-index", "-f", "--"] + batch, repositoryRoot: repositoryRoot,
+                        environment: indexEnvironment.merging(SandboxedGit.checked) { $1 })
             }
             // Ask again under the snapshot's ignore rules, now restored.
             let others = try git(
@@ -399,6 +402,30 @@ nonisolated final class TurnSnapshotService: Sendable {
         let created = changes.filter { $0.status == .added && !$0.path.hasSuffix("/") }.map(\.path)
         if let blocker = Self.restoreBlocker(restored: restored, created: created, repositoryRoot: repositoryRoot) {
             throw TurnSnapshotError.restoreBlocked(path: blocker.path, isDirectory: blocker.isDirectory)
+        }
+    }
+
+    /// Where a sandboxed agent works, git doesn't write a file that uses a
+    /// filter (`SandboxedGit`): throws what it says, with nothing changed yet.
+    private func checkRestoreIsUnfiltered(_ changes: [TurnSnapshotChange], from commit: String, repositoryRoot: String) throws {
+        guard SandboxedGit.guards(repositoryRoot) else { return }
+        let restored = changes.filter { $0.status != .added }.map(\.path)
+        let tempIndex = FileManager.default.temporaryDirectory.appendingPathComponent("cortland-rewind-check-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: tempIndex)
+            try? FileManager.default.removeItem(atPath: tempIndex.path + ".lock")
+        }
+        let environment = ["GIT_INDEX_FILE": tempIndex.path]
+        try git(["read-tree", commit], repositoryRoot: repositoryRoot, environment: environment)
+        for batch in checkoutBatches(restored) {
+            try git(["checkout-index", "-f", "--"] + batch, repositoryRoot: repositoryRoot,
+                    environment: environment.merging(SandboxedGit.checking(against: commit)) { $1 })
+        }
+    }
+
+    private func checkoutBatches(_ paths: [String]) -> [[String]] {
+        stride(from: 0, to: paths.count, by: max(checkoutBatchSize, 1)).map {
+            Array(paths[$0..<min($0 + max(checkoutBatchSize, 1), paths.count)])
         }
     }
 

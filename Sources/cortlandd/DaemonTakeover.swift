@@ -454,7 +454,8 @@ extension DaemonServer {
             session.exit = (Int32(int("exitCode", -1)), now() - max(0, int("exitedAgoMs", 0)))
         }
         sessions[id] = session
-        rememberSandboxedCheckout(session)
+        // It runs already. A window notes it too, from the session's meta.
+        do { try Self.rememberSandboxedCheckout(session.meta) } catch { DaemonLog.write("\(error)") }
         guard live else { return }
         setNonBlockingCloseOnExec(session.master)
         watch(session.master, EVFILT_READ)

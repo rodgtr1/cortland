@@ -984,6 +984,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             NotificationCenter.default.post(name: .paneProofsChanged, object: nil)
         }
         if let sessions = snapshot["sessions"]?.objectValue {
+            for session in sessions.values { noteSandboxedCheckout(session.objectValue?["meta"]) }
             headless.load(sessions: sessions, here: panesHere)
             headlessWorkersChanged()
             for (_, val) in sessions {
@@ -1066,9 +1067,17 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         ApprovalQueue.shared.syncFromDaemon(entries)
     }
 
+    /// The window runs git in a sandboxed session's workspace with care, even
+    /// if cortlandd couldn't note it where both read it.
+    private func noteSandboxedCheckout(_ meta: JSONValue?) {
+        guard let sandbox = PaneLaunch.SandboxState(meta: meta?.objectValue ?? [:]), let workspace = sandbox.workspace else { return }
+        SandboxedCheckouts.note(workspace, rules: sandbox.rules)
+    }
+
     /// Internal for unit tests.
     func handleDaemonStateEvent(_ event: [String: JSONValue]) {
         guard let kind = event["kind"]?.stringValue else { return }
+        if kind == "session_opened" { noteSandboxedCheckout(event["meta"]) }
         if headless.apply(event, here: panesHere) { headlessWorkersChanged() }
         switch kind {
         case "agent_state":

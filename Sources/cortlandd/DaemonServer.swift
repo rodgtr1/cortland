@@ -869,9 +869,9 @@ final class DaemonServer {
     }
 
     /// From here on, git run in its workspace takes care (`SandboxedGit`).
-    func rememberSandboxedCheckout(_ session: Session) {
-        guard let sandbox = session.sandbox, let workspace = sandbox.workspace else { return }
-        SandboxedCheckouts.remember(workspace, gitConfigProtected: sandbox.gitConfigProtected)
+    static func rememberSandboxedCheckout(_ meta: [String: JSONValue]?) throws {
+        guard let sandbox = PaneLaunch.SandboxState(meta: meta ?? [:]), let workspace = sandbox.workspace else { return }
+        try SandboxedCheckouts.remember(workspace, rules: sandbox.rules)
     }
 
     func registerSpawnedSession(id: String, child: PtySpawn.Child, request: SpawnRequest) -> Session {
@@ -879,7 +879,6 @@ final class DaemonServer {
                               replayCapacity: request.replayCapacity ?? config.replayBytes)
         nextOrder += 1
         sessions[id] = session
-        rememberSandboxedCheckout(session)
         watch(child.master, EVFILT_READ)
         if change(UInt(child.pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, UInt32(NOTE_EXIT)) != 0 {
             unreaped.insert(child.pid)
@@ -891,6 +890,13 @@ final class DaemonServer {
         var id = (request.sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if id.isEmpty || sessions[id] != nil { id = UUID().uuidString.lowercased() }
 
+        do {
+            try Self.rememberSandboxedCheckout(request.meta)
+        } catch {
+            DaemonLog.write("\(error); a sandboxed program wasn't started")
+            send(.spawned(SpawnedReply(ok: false, error: "\(error)")), to: client)
+            return
+        }
         let child: PtySpawn.Child
         do {
             child = try PtySpawn.start(request)

@@ -1153,7 +1153,7 @@ final class VerifyModel {
         }
         if let confinement {
             env = confinement.environment(env)
-            SandboxedCheckouts.remember(dir, gitConfigProtected: true)
+            do { try SandboxedCheckouts.remember(dir, rules: confinement.rules) } catch { return fail("\(error)") }
         }
         let run = Verify.BaselineRun(
             directory: dir, commands: commands, through: through, timeoutSeconds: r.settings.timeoutSeconds,

@@ -1,17 +1,27 @@
 import Darwin
 import Foundation
 
-/// The checkouts a sandboxed agent has worked in, on this Mac. What it wrote
-/// stays when its pane closes, and cortlandd and the window both run git
-/// there, so they're kept in a file: in Cortland's config folder, which no
-/// sandbox can write.
+/// The checkouts a sandboxed agent has worked in, on this Mac, and what each
+/// one's sandbox could write. What it wrote stays when its pane closes, and
+/// cortlandd and the window both run git there, so they're kept in a file: in
+/// Cortland's config folder, which no sandbox can write.
 public enum SandboxedCheckouts {
+    /// By path, whether it and what's in it can be written, unless a path
+    /// inside it says otherwise. Nowhere else can.
+    typealias Writable = [String: Bool]
+
+    /// Why a checkout couldn't be noted. Nothing sandboxed may start there:
+    /// the other process would run git in it as in any other.
+    public struct NotNoted: Error, CustomStringConvertible {
+        public let description: String
+    }
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var chosenPath: String?
-    /// Kept here too, should the file not be writable.
-    nonisolated(unsafe) private static var remembered: [String: Bool] = [:]
+    /// What this process knows of, whatever the file says.
+    nonisolated(unsafe) private static var noted: [String: Writable] = [:]
 
-    /// The file: `{"<folder>": <its git config is protected>}`. Tests choose their own.
+    /// The file: `{"<folder>": {"<path>": <can be written>}}`. Tests choose their own.
     public static var path: String {
         get {
             let home = ProcessInfo.processInfo.environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
@@ -20,60 +30,98 @@ public enum SandboxedCheckouts {
         set {
             lock.withLock {
                 chosenPath = newValue
-                remembered = [:]
+                noted = [:]
             }
         }
     }
 
-    /// Notes a workspace as something sandboxed starts in it.
-    /// `gitConfigProtected`: the sandbox can't write its git config. Once it
-    /// could, that config isn't trusted again.
-    public static func remember(_ folder: String, gitConfigProtected: Bool) {
+    /// Notes a sandbox's workspace for this process and, in the file, for
+    /// every other. Call it before the sandboxed program starts.
+    public static func remember(_ folder: String, rules: [Sandbox.Rule]) throws {
+        note(folder, rules: rules)
         guard folder.hasPrefix("/") else { return }
         let folder = Sandbox.realPath(folder), path = path
-        lock.withLock { remembered[folder] = gitConfigProtected && remembered[folder] != false }
+        func fail(_ what: String) -> NotNoted {
+            NotNoted(description: "Cortland can't \(what) \(path), where it notes the checkouts sandboxed agents work in")
+        }
         try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
                                                  withIntermediateDirectories: true)
         // cortlandd and the window may write at once.
         let fd = open(path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        if fd >= 0 { flock(fd, LOCK_EX) }
-        defer { if fd >= 0 { close(fd) } }
-        let before = read(path)
+        guard fd >= 0 else { throw fail("write") }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw fail("write") }
+        guard let before = read(path) else { throw fail("read") }
         var now = before.filter { FileManager.default.fileExists(atPath: $0.key) }
-        now[folder] = gitConfigProtected && now[folder] != false
+        now[folder] = merged(writable(folder, rules), now[folder] ?? [:])
         guard now != before else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try? encoder.encode(now).write(to: URL(fileURLWithPath: path), options: .atomic)
+        do { try encoder.encode(now).write(to: URL(fileURLWithPath: path), options: .atomic) } catch { throw fail("write") }
     }
 
-    private static func read(_ path: String) -> [String: Bool] {
-        FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode([String: Bool].self, from: $0) } ?? [:]
+    /// Notes a sandbox's workspace for this process only.
+    public static func note(_ folder: String, rules: [Sandbox.Rule]) {
+        guard folder.hasPrefix("/") else { return }
+        let folder = Sandbox.realPath(folder), new = writable(folder, rules)
+        lock.withLock { noted[folder] = merged(new, noted[folder] ?? [:]) }
     }
 
-    /// Whose git config a command in a sandboxed checkout reads.
+    /// nil: there is a file, but it can't be read.
+    private static func read(_ path: String) -> [String: Writable]? {
+        var info = stat()
+        if lstat(path, &info) != 0, errno == ENOENT { return [:] }
+        return FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode([String: Writable].self, from: $0) }
+    }
+
+    private static func writable(_ folder: String, _ rules: [Sandbox.Rule]) -> Writable {
+        var out = Writable(rules.map { ($0.path, $0.mode == .readWrite) }, uniquingKeysWith: { $1 })
+        // Rules that aren't known protect nothing in it.
+        if out[folder] == nil { out[folder] = true }
+        let all = out
+        return all.filter { $0.value || isWritable(($0.key as NSString).deletingLastPathComponent, in: all) }
+    }
+
+    private static func isWritable(_ path: String, in all: Writable) -> Bool {
+        var path = path
+        while path != "/", !path.isEmpty {
+            if let can = all[path] { return can }
+            path = (path as NSString).deletingLastPathComponent
+        }
+        return all["/"] ?? false
+    }
+
+    /// What either could write: one kept from a path may follow one that wasn't.
+    private static func merged(_ a: Writable, _ b: Writable) -> Writable {
+        a.merging(b) { $0 || $1 }.filter { $0.value || !isWritable($0.key, in: a) && !isWritable($0.key, in: b) }
+    }
+
+    /// Whose repository a command in a sandboxed checkout is for.
     enum Repository: String {
-        /// The workspace's, which the agent can't write.
-        case own
-        /// One the agent can: a repository nested in the workspace, or a
-        /// workspace that wasn't a repository when its pane started.
+        case workspace
+        /// One nested in the workspace, which the agent may have made.
         case nested
+        /// The file can't be read, so any checkout may be a sandboxed one.
+        case unknown
     }
 
-    /// nil: `folder` isn't in a sandboxed checkout.
-    static func repository(at folder: String) -> Repository? {
-        let folder = Sandbox.realPath(folder)
-        let all = read(path).merging(lock.withLock { remembered }) { $0 && $1 }
-        let holding = all.filter { Sandbox.isWithin(folder, $0.key) }
-        guard let workspace = holding.keys.max(by: { $0.utf8.count < $1.utf8.count }) else { return nil }
-        guard !holding.values.contains(false) else { return .nested }
+    /// nil: `folder` isn't in a sandboxed checkout. `writable`: what any of
+    /// the sandboxes could write.
+    static func repository(at folder: String) -> (kind: Repository, writable: Writable)? {
+        let folder = Sandbox.realPath(folder), mine = lock.withLock { noted }
+        guard let file = read(path) else { return (.unknown, [:]) }
+        let all = file.merging(mine) { merged($0, $1) }
+        guard let workspace = all.keys.filter({ Sandbox.isWithin(folder, $0) }).max(by: { $0.utf8.count < $1.utf8.count }) else {
+            return nil
+        }
+        let writable = all.values.reduce([:]) { merged($0, $1) }
         var at = folder
         while at != workspace {
             var info = stat()
-            if lstat(at + "/.git", &info) == 0 { return .nested }
+            if lstat(at + "/.git", &info) == 0 { return (.nested, writable) }
             at = (at as NSString).deletingLastPathComponent
         }
-        return .own
+        return (.workspace, writable)
     }
 }
 
@@ -90,7 +138,8 @@ public enum SandboxedCheckouts {
 /// - A command that needs no other program can't start one: its process limit
 ///   is 0. So a config that changes between being read here and by git, or one
 ///   this doesn't know of, runs nothing either.
-/// - Those that do (a push, a rebase) run only with a config the agent can't write.
+/// - Those that do (a push, a rebase, a signed commit) run only when the agent
+///   can't write any config file git reads for them, included ones too.
 /// - Without its filters git would write git-lfs's pointers in place of files,
 ///   or whole files in place of pointers. A command that would is refused.
 public enum SandboxedGit {
@@ -119,8 +168,23 @@ public enum SandboxedGit {
             repository = SandboxedCheckouts.repository(at: path)
         }
         guard let repository else { return plain }
-        return ("/bin/bash", ["-p", "-c", script, "cortland-git", repository.rawValue, String(at)] + arguments)
+        let rules = repository.writable.sorted { $0.key < $1.key }.map { ($0.value ? "w" : "r") + $0.key }
+        return ("/bin/bash", ["-p", "-c", script, "cortland-git", repository.kind.rawValue, String(at), String(rules.count)]
+            + rules + arguments)
     }
+
+    /// Whether git in `directory` takes this care.
+    public static func guards(_ directory: String) -> Bool { SandboxedCheckouts.repository(at: directory) != nil }
+
+    /// For a `checkout` or `checkout-index`, where `guards`: it writes
+    /// nothing, and is refused if a file it would write uses a filter, by the
+    /// attributes here or those of `commit`. Ask for each command of a change
+    /// before the first, so none is refused halfway.
+    public static func checking(against commit: String) -> [String: String] { [filtersVariable: "check:" + commit] }
+    /// For the same command once that passed: the attributes files it writes
+    /// don't change the answer.
+    public static let checked = [filtersVariable: "checked"]
+    private static let filtersVariable = "CORTLAND_GIT_FILTERS"
 
     /// `environment` for another program that runs git in `directory` (gh,
     /// which only asks it about branches and remotes).
@@ -158,10 +222,14 @@ public enum SandboxedGit {
     ]
 
     /// $1: `Repository`. $2: how many of git's own options come before the
-    /// command. bash -p reads no startup file and takes no functions from the
+    /// command. $3: how many `Writable` entries follow, each "w" or "r" and
+    /// its path. Then git's arguments. bash -p reads no startup file and takes no functions from the
     /// environment.
-    private static let script = #"""
-    kind=$1 count=$2; shift 2
+    private static var script: String { scriptText.replacingOccurrences(
+        of: "UNREADABLE", with: SandboxedCheckouts.path.replacingOccurrences(of: "'", with: "")) }
+    private static let scriptText = #"""
+    kind=$1 count=$2 rules=("${@:4:$3}"); shift $((3 + $3))
+    step=$CORTLAND_GIT_FILTERS; unset CORTLAND_GIT_FILTERS
     globals=("${@:1:count}"); shift "$count"
     command=$1; shift
     # git itself: /usr/bin/git is a stand-in that may start others to find it.
@@ -170,14 +238,91 @@ public enum SandboxedGit {
     alone() { (ulimit -u 0; exec "$real" ${globals[@]+"${globals[@]}"} "$@"); }
     fail() { printf 'Cortland did not run git %s: %s\n' "$command" "$1" >&2; exit 128; }
 
+    # Whether a sandbox can write $1, which has no links in it: the closest rule says.
+    can_write() {
+        local rule path best=-1 can=
+        for rule in ${rules[@]+"${rules[@]}"}; do
+            path=${rule#?}; [ "$path" = / ] && path=
+            case $1/ in
+            "$path"/*) [ ${#path} -gt $best ] && best=${#path} can=${rule%"${rule#?}"} ;;
+            esac
+        done
+        [ "$can" = w ]
+    }
+    # Whether one can change what's at $1, or any link on the way to it.
+    can_change() {
+        local left=${1#/}/ at= part hops=0 target
+        while [ -n "$left" ]; do
+            part=${left%%/*} left=${left#*/}
+            case $part in
+            ''|.) continue ;;
+            ..) at=${at%/*}; continue ;;
+            esac
+            if [ -L "$at/$part" ]; then
+                can_write "$at/$part" && return 0
+                hops=$((hops + 1)); [ $hops -gt 32 ] && return 0
+                target=$(readlink "$at/$part") || return 0
+                case $target in /*) at= ;; esac
+                left=$target/$left
+            else
+                at=$at/$part
+            fi
+        done
+        can_write "$(/bin/realpath "$at" 2>/dev/null || printf %s "$at")"
+    }
+    # The first config file git reads here that a sandbox can write. One an
+    # include names counts whether or not it's there, or its condition holds:
+    # the agent could change either after this looks.
+    writable_config() {
+        local top origin key value file at=0 i files=()
+        top=$(alone rev-parse --path-format=absolute --show-toplevel 2>/dev/null) || { printf 'its git config'; return; }
+        while IFS= read -r -d '' origin && IFS= read -r -d '' key; do
+            case $origin in file:*) ;; *) continue ;; esac
+            file=${origin#file:}
+            case $file in /*) ;; *) file=$top/$file ;; esac
+            for i in ${files[@]+"${files[@]}"}; do [ "$i" = "$file" ] && continue 2; done
+            files+=("$file")
+        done < <(alone config --null --show-origin --name-only --list)
+        [ ${#files[@]} -eq 0 ] && { printf 'its git config'; return; }
+        while [ $at -lt ${#files[@]} ]; do
+            file=${files[$at]}; at=$((at + 1))
+            if [ $at -gt 100 ] || can_change "$file"; then printf %s "$file"; return; fi
+            [ -e "$file" ] || continue
+            while IFS= read -r -d '' value; do
+                value=${value#*$'\n'}
+                case $value in
+                /*) ;;
+                '~/'*) value=$HOME/${value#??} ;;
+                '~'*|'%('*) printf %s "$value"; return ;;
+                *) value=${file%/*}/$value ;;
+                esac
+                for i in "${files[@]}"; do [ "$i" = "$value" ] && continue 2; done
+                files+=("$value")
+            done < <(alone config --file "$file" --null --get-regexp '^include(if\..*)?\.path$')
+        done
+    }
+
     starts=
     case $command in
-    rebase|merge|pull|push|fetch|ls-remote) starts=1 ;;
-    commit) [ "$kind" = own ] && starts=1 ;;
+    rebase|merge|pull|push|fetch|ls-remote|commit) starts=1 ;;
     worktree) case $1 in add|remove) starts=1 ;; esac ;;
     esac
-    if [ -n "$starts" ] && [ "$kind" != own ]; then
-        fail 'a sandboxed agent works here and can write this repository'\''s git config, which chooses programs git runs. Run it in a terminal.'
+    if [ -n "$starts" ]; then
+        why=
+        case $kind in
+        unknown) why='it can'\''t read UNREADABLE, which says where sandboxed agents work' ;;
+        nested) why='a sandboxed agent works here and can write this repository'\''s git config, which chooses programs git runs' ;;
+        *)
+            file=$(writable_config)
+            [ -n "$file" ] && why="a sandboxed agent works here and can write ${file//$'\n'/ }, git config that chooses programs git runs" ;;
+        esac
+        if [ -n "$why" ]; then
+            # An unsigned commit needs none of them.
+            if [ "$command" != commit ] || [ "$(alone config --type=bool commit.gpgsign)" = true ]; then
+                fail "$why. Run it in a terminal."
+            fi
+            starts=
+        fi
     fi
 
     # In the environment rather than -c, which can't take a name with "=" in it.
@@ -268,7 +413,12 @@ public enum SandboxedGit {
             done
             find_filtered "${rest[1]:-HEAD}"
             refuse_filtered ;;
-        checkout:*|checkout-index:*) find_filtered; refuse_filtered ${paths[@]+"${paths[@]}"} ;;
+        checkout:*|checkout-index:*)
+            if [ "$step" != checked ]; then
+                find_filtered
+                case $step in check:*) find_filtered "${step#check:}" ;; esac
+                refuse_filtered ${paths[@]+"${paths[@]}"}
+            fi ;;
         add:*)
             # Into an index of Cortland's own, a file goes as it is.
             if [ -z "$GIT_INDEX_FILE" ]; then find_filtered; refuse_filtered ${paths[@]+"${paths[@]}"}; fi ;;
@@ -277,6 +427,8 @@ public enum SandboxedGit {
             [ ${#filtered[@]} -gt 0 ] && printf 'NOTE%s\n' "$(names)" >&2 ;;
         esac
     fi
+
+    case $step in check:*) exit 0 ;; esac
 
     case $command in
     status|diff|diff-index|diff-files)

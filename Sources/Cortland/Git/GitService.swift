@@ -358,6 +358,17 @@ nonisolated final class GitService: Sendable {
         try runGit(arguments, repositoryRoot: repositoryRoot, allowOptionalLocks: allowOptionalLocks, timeout: timeout)
     }
 
+    /// What git would say to refuse a `checkout` among `commands` where a
+    /// sandboxed agent works (`SandboxedGit`); nil when it wouldn't.
+    func refusal(of commands: [[String]], repositoryRoot: String) throws -> String? {
+        guard SandboxedGit.guards(repositoryRoot) else { return nil }
+        for arguments in commands where arguments.first == "checkout" {
+            let result = try runGit(arguments, repositoryRoot: repositoryRoot, extra: SandboxedGit.checking(against: "HEAD"))
+            if !result.succeeded { return result.stderr.trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+        return nil
+    }
+
     /// `git status` that runs nothing a repository chose: a dirty submodule
     /// would be checked with its own clean filters, which anything an agent
     /// writes into the checkout could set. (`runGit` turns fsmonitor off.)
@@ -488,9 +499,10 @@ nonisolated final class GitService: Sendable {
         _ arguments: [String],
         repositoryRoot: String,
         allowOptionalLocks: Bool = true,
-        timeout: TimeInterval = ProcessRunner.defaultTimeout
+        timeout: TimeInterval = ProcessRunner.defaultTimeout,
+        extra: [String: String] = [:]
     ) throws -> ProcessResult {
-        var environment = ProcessInfo.processInfo.environment
+        var environment = ProcessInfo.processInfo.environment.merging(extra) { $1 }
         if !allowOptionalLocks {
             environment["GIT_OPTIONAL_LOCKS"] = "0"
         }

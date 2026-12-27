@@ -51,7 +51,8 @@ struct GitTrap {
         let list = home + "/.config/cortland/sandboxed-checkouts.json"
         try FileManager.default.createDirectory(atPath: (list as NSString).deletingLastPathComponent,
                                                 withIntermediateDirectories: true)
-        try JSONEncoder().encode([Sandbox.realPath(folder): true]).write(to: URL(fileURLWithPath: list))
+        let folder = Sandbox.realPath(folder)
+        try JSONEncoder().encode([folder: [folder: true, folder + "/.git/config": false]]).write(to: URL(fileURLWithPath: list))
     }
 
     /// Makes git read `f` again.
@@ -119,8 +120,12 @@ final class SandboxedGitTests: XCTestCase {
                                                    "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.invalid"])
     }
 
-    private func sandboxed(gitConfigProtected: Bool = true) {
-        SandboxedCheckouts.remember(work, gitConfigProtected: gitConfigProtected)
+    /// As a sandboxed pane in `folder` (the workspace) leaves it.
+    private func sandboxed(_ folder: String? = nil, gitConfigProtected: Bool = true) throws {
+        let folder = folder ?? work
+        let config = ["config", "config.worktree"].map { Sandbox.Rule(path: folder + "/.git/" + $0, mode: .readOnly) }
+        try SandboxedCheckouts.remember(folder, rules: [Sandbox.Rule(path: "/", mode: .readOnly), Sandbox.Rule(path: folder, mode: .readWrite)]
+            + (gitConfigProtected ? config : []))
     }
 
     /// Every kind of look the window and cortlandd take at `folder`, by name.
@@ -167,7 +172,7 @@ final class SandboxedGitTests: XCTestCase {
             }
             XCTAssertTrue(sprung.isSuperset(of: ["filter", "fsmonitor"]), "the trap works: \(sprung)")
 
-            sandboxed()
+            try sandboxed()
             for (name, look) in looks(folder) {
                 trap.touch(nested)
                 _ = trap.sprung()
@@ -179,7 +184,7 @@ final class SandboxedGitTests: XCTestCase {
 
     /// A nested repository's new commit is still a change, and is staged.
     func testANestedRepositorysNewCommitIsSeenAndStaged() throws {
-        sandboxed()
+        try sandboxed()
         try GitTrap.git(nested, "-c", "core.fsmonitor=false", "commit", "-q", "--allow-empty", "-m", "two")
         _ = trap.sprung()
         XCTAssertEqual(try GitService().status(repositoryRoot: work).map(\.path), ["nested"])
@@ -196,7 +201,7 @@ final class SandboxedGitTests: XCTestCase {
 
     /// A program this doesn't switch off by name can't start either.
     func testGitCantStartAnyProgram() throws {
-        sandboxed()
+        try sandboxed()
         let script = "alias.x"
         try GitTrap.git(work, "config", script, "!touch '\(root)/alias'")
         XCTAssertFalse(try git(work, "x").succeeded)
@@ -210,7 +215,7 @@ final class SandboxedGitTests: XCTestCase {
             try write("#!/bin/sh\necho hook >> '\(trap.marker)'\n", "hooks/" + name)
             chmod(work + "/hooks/" + name, 0o755)
         }
-        sandboxed()
+        try sandboxed()
         XCTAssertTrue(try git(work, "commit", "--allow-empty", "-m", "two").succeeded)
         XCTAssertTrue(try git(work, "worktree", "add", "-q", root + "/other").succeeded)
         XCTAssertTrue(try git(work, "rebase", "--onto", "HEAD", "HEAD~1").succeeded)
@@ -219,7 +224,7 @@ final class SandboxedGitTests: XCTestCase {
 
     /// Where the agent can write the config, git that needs other programs doesn't run.
     func testAPushOrRebaseNeedsAConfigTheAgentCantWrite() throws {
-        sandboxed()
+        try sandboxed()
         for arguments in [["push"], ["rebase", "main"], ["fetch"], ["worktree", "add", root + "/x"]] {
             let result = try ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/git"),
                                                       arguments: ["-C", nested] + arguments)
@@ -228,8 +233,8 @@ final class SandboxedGitTests: XCTestCase {
         XCTAssertTrue(try git(work, "rebase", "main").succeeded)
 
         // Once it could, that config is never trusted again.
-        sandboxed(gitConfigProtected: false)
-        sandboxed()
+        try sandboxed(gitConfigProtected: false)
+        try sandboxed()
         XCTAssertFalse(try git(work, "rebase", "main").succeeded)
         XCTAssertEqual(trap.sprung(), [])
     }
@@ -248,8 +253,8 @@ final class SandboxedGitTests: XCTestCase {
         try write("two\n", "a.bin")
         try write("two\n", "file.txt")
         _ = trap.sprung()
-        sandboxed()
-        SandboxedCheckouts.remember(root + "/plain", gitConfigProtected: true)
+        try sandboxed()
+        try sandboxed(root + "/plain")
 
         let refused = [["add", "-A"], ["add", "."], ["add", "--", "a.bin"], ["checkout", "--", "a.bin"], ["rebase", "main"],
                        ["merge", "other"], ["worktree", "add", root + "/x", "other"], ["worktree", "add", "-b", "y", root + "/y"]]
@@ -279,8 +284,217 @@ final class SandboxedGitTests: XCTestCase {
         XCTAssertEqual(trap.sprung(), [])
     }
 
+    /// Commits in `folder`, signed as git's config says, and pushes: what the config ran.
+    private func whatSigningAndPushingRun(_ folder: String) throws -> (ran: Set<String>, commit: ProcessResult, push: ProcessResult) {
+        _ = trap.sprung()
+        let commit = try git(folder, "commit", "--allow-empty", "-m", "signed")
+        let push = try git(folder, "push", "ssh://nowhere.invalid/x", "HEAD")
+        return (trap.sprung(), commit, push)
+    }
+
+    /// The workspace's config is protected, but includes a file the agent can
+    /// write, or make: directly, on a condition, through another, or a link.
+    func testAProtectedConfigThatIncludesAFileOfTheAgentsRunsNothing() throws {
+        let theirs = "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = \(root)/sign\n[core]\n\tsshCommand = \(root)/ssh\n"
+        for name in ["sign", "ssh"] {
+            try "#!/bin/sh\necho \(name) >> '\(trap.marker)'\nexit 1\n".write(toFile: root + "/" + name, atomically: true, encoding: .utf8)
+            chmod(root + "/" + name, 0o755)
+        }
+        try write(theirs, "team.gitconfig")
+        try "[include]\n\tpath = work/team.gitconfig\n".write(toFile: root + "/between", atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: root + "/link", withDestinationPath: work + "/team.gitconfig")
+        let includes = [("include.path", "../team.gitconfig"), ("include.path", root + "/between"), ("include.path", root + "/link"),
+                        ("includeIf.onbranch:main.path", work + "/team.gitconfig")]
+        for (key, value) in includes {
+            SandboxedCheckouts.path = root + "/none.json"
+            try GitTrap.git(work, "config", key, value)
+            XCTAssertEqual(try whatSigningAndPushingRun(work).ran, ["sign", "ssh"], "with no sandbox, \(key) \(value)")
+
+            SandboxedCheckouts.path = root + "/checkouts.json"
+            try sandboxed()
+            let (ran, commit, push) = try whatSigningAndPushingRun(work)
+            XCTAssertEqual(ran, [], "\(key) \(value)")
+            for (name, result) in [("commit", commit), ("push", push)] {
+                XCTAssertTrue(result.stderr.hasPrefix("Cortland did not run git \(name): a sandboxed agent works here and can write "),
+                              "\(key) \(value): \(result.stderr)")
+                XCTAssertTrue(result.stderr.contains("team.gitconfig") || result.stderr.contains("/link"), result.stderr)
+            }
+            XCTAssertFalse(try git(work, "rebase", "main").succeeded)
+            try GitTrap.git(work, "config", "--unset-all", key)
+        }
+
+        // Not there yet, or for another branch: the agent could change that once git runs.
+        for (key, value) in [("include.path", "../later"), ("includeIf.onbranch:other.path", "../team.gitconfig")] {
+            try GitTrap.git(work, "config", key, value)
+            XCTAssertFalse(try git(work, "rebase", "main").succeeded, key)
+            // Nothing signs this one, so it needs no program.
+            XCTAssertTrue(try git(work, "commit", "--allow-empty", "-m", "unsigned").succeeded, key)
+            try GitTrap.git(work, "config", "--unset-all", key)
+        }
+
+        // One no sandbox can write is the person's own: it's used.
+        try theirs.write(toFile: root + "/mine", atomically: true, encoding: .utf8)
+        try GitTrap.git(work, "config", "include.path", root + "/mine")
+        XCTAssertEqual(try whatSigningAndPushingRun(work).ran, ["sign", "ssh"])
+        // Until some sandbox could.
+        try SandboxedCheckouts.remember(root + "/nowhere", rules: [Sandbox.Rule(path: root + "/mine", mode: .readWrite)])
+        XCTAssertEqual(try whatSigningAndPushingRun(work).ran, [])
+    }
+
+    /// Asked from a folder inside, and in a linked worktree, whose config is elsewhere.
+    func testTheConfigIsFoundFromAnywhereInACheckout() throws {
+        try FileManager.default.createDirectory(atPath: work + "/a/b", withIntermediateDirectories: true)
+        try GitTrap.git(work, "worktree", "add", "-q", "-b", "linked", root + "/linked")
+        // By the rules panes really get.
+        for folder in [work, root + "/linked"] {
+            let sandbox = Sandbox(Sandbox.Options(workspaceRoot: folder, controlSocketPath: "", daemonSocketPath: ""))
+            try SandboxedCheckouts.remember(folder, rules: sandbox.describe())
+        }
+        for folder in [work + "/a/b", root + "/linked"] {
+            let result = try git(folder, "rebase", "HEAD")
+            XCTAssertTrue(result.succeeded, "\(folder): \(result.stderr)")
+        }
+        try write("", "team.gitconfig")
+        try GitTrap.git(work, "config", "include.path", "../team.gitconfig")
+        for folder in [work + "/a/b", root + "/linked"] {
+            XCTAssertTrue(try git(folder, "rebase", "HEAD").stderr.contains("team.gitconfig"), folder)
+        }
+    }
+
+    /// A checkout that can't be noted is an error, for its program not to
+    /// start, and this process still takes care there.
+    func testACheckoutThatCantBeNotedIsAnError() throws {
+        let folder = root + "/readonly"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        SandboxedCheckouts.path = folder + "/checkouts.json"
+        chmod(folder, 0o500)
+        defer { chmod(folder, 0o700) }
+        XCTAssertThrowsError(try sandboxed()) { XCTAssertTrue("\($0)".contains(folder + "/checkouts.json"), "\($0)") }
+        XCTAssertTrue(SandboxedGit.guards(work))
+        XCTAssertFalse(SandboxedGit.guards(root))
+    }
+
+    /// With a list that can't be read, any checkout may be a sandboxed one.
+    func testAListThatCantBeReadGuardsEveryCheckout() throws {
+        let list = SandboxedCheckouts.path
+        for bad in ["not json", "{\"/a\": 3}"] {
+            try bad.write(toFile: list, atomically: true, encoding: .utf8)
+            SandboxedCheckouts.path = list
+            trap.touch(nested)
+            _ = trap.sprung()
+            XCTAssertTrue(try git(work, "status", "--porcelain").succeeded)
+            XCTAssertTrue(try git(nested, "status", "--porcelain").succeeded)
+            XCTAssertEqual(trap.sprung(), [])
+            let push = try git(work, "push")
+            XCTAssertTrue(push.stderr.contains("it can't read \(list)"), push.stderr)
+            XCTAssertThrowsError(try sandboxed())
+            XCTAssertEqual(try String(contentsOfFile: list, encoding: .utf8), bad, "it's left as it was")
+        }
+    }
+
+    // MARK: - Changes made in several steps
+
+    /// Commits ten files, with a `z.bin` that uses a filter by `attributes`.
+    private func makeFiltered(_ attributes: String) throws -> [String] {
+        let names = (0..<10).map { "a\($0).txt" } + ["z.bin"]
+        for name in names { try write("one\n", name) }
+        try write(attributes, ".gitattributes")
+        try GitTrap.git(work, "add", "--", ".gitattributes", "a0.txt", "a1.txt", "a2.txt", "a3.txt", "a4.txt", "a5.txt", "a6.txt",
+                        "a7.txt", "a8.txt", "a9.txt", "z.bin")
+        try GitTrap.git(work, "commit", "-qm", "files")
+        try GitTrap.git(work, "config", "filter.trap.clean", "'\(root)/trap' filter")
+        return names
+    }
+
+    private func contents() throws -> [String: String] {
+        var out: [String: String] = [:]
+        for name in try FileManager.default.subpathsOfDirectory(atPath: work) where !name.hasPrefix(".git/") && !name.hasPrefix("nested/") {
+            out[name] = (try? String(contentsOfFile: work + "/" + name, encoding: .utf8)) ?? "folder"
+        }
+        return out
+    }
+
+    /// The filtered file is in the last batch, and a created one is in a
+    /// restored one's way, which goes before the first.
+    func testARewindThatWouldWriteAFilteredFileChangesNothing() throws {
+        // The attributes that name the filter: here now, or only in the snapshot.
+        for nowToo in [true, false] {
+            let names = try makeFiltered("*.bin filter=trap\n")
+            try sandboxed()
+            let service = TurnSnapshotService(checkoutBatchSize: 3)
+            let snapshot = try service.takeSnapshot(paneID: UUID(), repositoryRoot: work)
+            for name in names { try write("two\n", name) }
+            if !nowToo { try write("", ".gitattributes") }
+            try FileManager.default.removeItem(atPath: work + "/a0.txt")
+            try FileManager.default.createDirectory(atPath: work + "/a0.txt", withIntermediateDirectories: true)
+            try write("made\n", "a0.txt/made")
+            let before = try contents()
+
+            XCTAssertThrowsError(try service.rewind(to: snapshot.commit, repositoryRoot: work)) {
+                XCTAssertTrue("\($0.localizedDescription)".contains("these files use one: z.bin"), "\($0)")
+            }
+            XCTAssertEqual(try contents(), before)
+            XCTAssertNil(try service.rewindUndoCommit(repositoryRoot: work))
+
+            // With no sandbox it's restored, as before.
+            SandboxedCheckouts.path = root + "/none.json"
+            try service.rewind(to: snapshot.commit, repositoryRoot: work)
+            XCTAssertEqual(try contents()["z.bin"], "one\n")
+            XCTAssertEqual(try contents()["a0.txt"], "one\n")
+            SandboxedCheckouts.path = root + "/checkouts.json"
+            try GitTrap.git(work, "reset", "-q", "--hard", "HEAD~1")
+        }
+        _ = trap.sprung()
+    }
+
+    /// An undo is checked first as well, and keeps its ref to try again.
+    func testAnUndoThatWouldWriteAFilteredFileChangesNothing() throws {
+        _ = try makeFiltered("")
+        try sandboxed()
+        let service = TurnSnapshotService(checkoutBatchSize: 3)
+        let snapshot = try service.takeSnapshot(paneID: UUID(), repositoryRoot: work)
+        for name in ["a1.txt", "a2.txt", "a3.txt", "a4.txt", "z.bin"] { try write("two\n", name) }
+        try service.rewind(to: snapshot.commit, repositoryRoot: work)
+        XCTAssertEqual(try contents()["z.bin"], "one\n", "no file uses a filter: rewound")
+        try write("*.bin filter=trap\n", ".gitattributes")
+        let before = try contents()
+        XCTAssertThrowsError(try service.undoRewind(repositoryRoot: work))
+        XCTAssertEqual(try contents(), before)
+        XCTAssertNotNil(try service.rewindUndoCommit(repositoryRoot: work))
+        try write("", ".gitattributes")
+        try service.undoRewind(repositoryRoot: work)
+        XCTAssertEqual(try contents()["z.bin"], "two\n")
+        XCTAssertEqual(trap.sprung(), [])
+    }
+
+    /// Discarding a rename removes the new file, then writes the old one.
+    @MainActor
+    func testADiscardedRenameOfAFilteredFileChangesNothing() throws {
+        _ = try makeFiltered("*.bin filter=trap\n")
+        try GitTrap.git(work, "mv", "z.bin", "moved.txt")
+        let model = GitStatusModel()
+        func discard() throws -> (ok: Bool, why: String?) {
+            var outcome: (Bool, String?)?
+            model.discard(path: "moved.txt", in: work) { outcome = ($0, $1) }
+            let end = Date() + 20
+            while outcome == nil, Date() < end { RunLoop.main.run(until: Date() + 0.02) }
+            return try XCTUnwrap(outcome)
+        }
+        try sandboxed()
+        let before = try contents()
+        let refused = try discard()
+        XCTAssertFalse(refused.ok)
+        XCTAssertTrue(refused.why?.contains("these files use one: z.bin") == true, refused.why ?? "")
+        XCTAssertEqual(try contents(), before)
+
+        SandboxedCheckouts.path = root + "/none.json"
+        XCTAssertTrue(try discard().ok)
+        XCTAssertEqual(try contents()["z.bin"], "one\n")
+        XCTAssertNil(try contents()["moved.txt"])
+    }
+
     func testOtherCheckoutsRunGitAsAsked() throws {
-        sandboxed()
+        try sandboxed()
         for folder in [root, root + "/working"] {
             let command = SandboxedGit.command(["-C", folder, "status"], directory: nil)
             XCTAssertEqual(command.executable, "/usr/bin/git")
