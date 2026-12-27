@@ -252,7 +252,9 @@ final class DaemonTakeoverTests: XCTestCase {
     /// program isn't really sandboxed here (SandboxDaemonLiveTests' is).
     func testASandboxedSessionIsStillSandboxedAfterwards() throws {
         let pane = "11111111-2222-4333-8444-555555555555", plain = "21111111-2222-4333-8444-555555555555"
-        let rules: JSONValue = .array([.object(["path": .string(root.path + "/work"), "mode": .string("rw")])])
+        let rules: JSONValue = .array([("/", "ro"), ("/secret", "deny"), (root.path + "/work", "rw")].map {
+            .object(["path": .string($0.0), "mode": .string($0.1)])
+        })
         try startDaemon(build: "old")
         try waitForBuild("old")
         let first = try client()
@@ -268,8 +270,8 @@ final class DaemonTakeoverTests: XCTestCase {
         func check(_ when: String) throws {
             let info = try result(["action": "pane_sandbox_info", "pane_id": pane])
             XCTAssertEqual(info as NSDictionary, [
-                "pane_id": pane, "sandboxed": true, "network": false, "root": root.path + "/work",
-                "rules": [["path": root.path + "/work", "mode": "rw"]],
+                "pane_id": pane, "sandboxed": true, "network": false, "network_mode": "offline", "root": root.path + "/work",
+                "mounts": [["path": "/", "mode": "ro"], ["path": "/secret", "mode": "none"], ["path": root.path + "/work", "mode": "rw"]],
             ], when)
             XCTAssertEqual(try result(["action": "pane_sandbox_info", "pane_id": plain]) as NSDictionary,
                            ["pane_id": plain, "sandboxed": false], when)

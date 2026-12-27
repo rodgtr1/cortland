@@ -933,7 +933,9 @@ final class PaneHeaderView: NSView {
 
     private let label = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
-    private let sandboxLabel = NSTextField(labelWithString: "")
+    /// "Sandboxed · open network". A click shows what that means.
+    private let sandboxBadge = LinkLabelButton(title: "", target: nil, action: nil)
+    private(set) var sandboxPopover: NSPopover?
 
     init() {
         super.init(frame: .zero)
@@ -946,10 +948,12 @@ final class PaneHeaderView: NSView {
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.font = NSFont.systemFont(ofSize: 11)
         statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        sandboxLabel.font = NSFont.systemFont(ofSize: 10, weight: .medium)
-        sandboxLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        sandboxBadge.isBordered = false
+        sandboxBadge.target = self
+        sandboxBadge.action = #selector(toggleSandboxInfo)
+        sandboxBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         // A stack, so a hidden or empty one takes no room.
-        let trailing = NSStackView(views: [sandboxLabel, statusLabel])
+        let trailing = NSStackView(views: [sandboxBadge, statusLabel])
         trailing.spacing = 8
         trailing.setHuggingPriority(.required, for: .horizontal)
         trailing.translatesAutoresizingMaskIntoConstraints = false
@@ -988,17 +992,51 @@ final class PaneHeaderView: NSView {
         label.attributedStringValue = text
         statusLabel.stringValue = task?.status ?? ""
         statusLabel.isHidden = statusLabel.stringValue.isEmpty
-        sandboxLabel.isHidden = sandbox == nil
-        sandboxLabel.stringValue = sandbox.map { $0.allowNetwork ? "Sandboxed" : "Sandboxed · offline" } ?? ""
-        sandboxLabel.textColor = Theme.shared.current.blue
-        sandboxLabel.toolTip = sandbox.map {
-            "Runs in a sandbox: writes only \($0.root.isEmpty ? "temporary folders" : $0.root + ", temporary folders"), "
-                + "caches, agent state and any extra_rw folders. Can't read the keychain or folders such as ~/.ssh, "
-                + "but can read agent logins and .env files."
-        }
+        sandboxBadge.isHidden = sandbox == nil
+        sandboxBadge.attributedTitle = NSAttributedString(
+            string: sandbox.map { $0.allowNetwork ? "Sandboxed · open network" : "Sandboxed · offline" } ?? "",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+                .foregroundColor: Theme.shared.current.blue
+            ])
+        sandboxBadge.toolTip = sandbox.map(Self.sandboxAbout)
         statusLabel.textColor = task.map { Self.color(for: $0.tone) } ?? AppTheme.mutedText
         toolTip = "Pane id \(fullID)"
         layer?.backgroundColor = Theme.shared.palette.mantle.cgColor
+    }
+
+    /// Where a sandboxed pane can write, what it can read, and its network.
+    static func sandboxAbout(_ sandbox: PaneLaunch.SandboxState) -> String {
+        "Runs in a sandbox: writes only in \(sandbox.workspace.map { $0 + ", " } ?? "")temporary folders, "
+            + "caches, agents' folders and any extra_rw folders. Can't read the keychain or folders such as ~/.ssh, "
+            + "but can read the rest of your files, agent logins included.\n"
+            + (sandbox.allowNetwork ? "Network: open. It can reach any host, and this machine's localhost."
+                                    : "Network: offline.")
+    }
+
+    @objc private func toggleSandboxInfo() {
+        if let sandboxPopover, sandboxPopover.isShown { return sandboxPopover.close() }
+        let text = NSTextField(wrappingLabelWithString: sandboxBadge.toolTip ?? "")
+        text.font = NSFont.systemFont(ofSize: 12)
+        text.preferredMaxLayoutWidth = 380
+        text.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(text)
+        NSLayoutConstraint.activate([
+            text.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            text.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+            text.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            text.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            text.widthAnchor.constraint(equalToConstant: 380)
+        ])
+        let controller = NSViewController()
+        controller.view = content
+        controller.preferredContentSize = content.fittingSize
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = controller
+        sandboxPopover = popover
+        popover.show(relativeTo: sandboxBadge.bounds, of: sandboxBadge, preferredEdge: .maxY)
     }
 }
 

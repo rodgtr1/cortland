@@ -298,8 +298,9 @@ A sandboxed pane runs its shell and agents in macOS's Seatbelt
 (experimental)**. New panes then start sandboxed, queue workers run sandboxed
 (unless their item says `sandbox: false`), and a tab's right-click menu offers
 **New Sandboxed Tab**, **Split Sandboxed Pane** and **Split Offline Sandboxed
-Pane**. A sandboxed pane's header says **Sandboxed**, or **Sandboxed ·
-offline**. Panes already open stay as they are. Sandboxed panes run only in
+Pane**. A sandboxed pane's header says **Sandboxed · open network** or
+**Sandboxed · offline**; click it to see where the pane can write and what its
+network reaches. Panes already open stay as they are. Sandboxed panes run only in
 `cortlandd`, Cortland's background service.
 
 What it blocks:
@@ -310,18 +311,39 @@ What it blocks:
   writable instead (never your home folder or one above it).
 - **Reading** the keychain and known credential paths, such as `~/.ssh`,
   `~/.aws`, `~/.gnupg` and `~/.config/gh` (unless you list one in `extra_rw` or
-  `extra_ro`). The rest of your files stay readable, including agent logins
-  (in `~/.codex` and `~/.claude`) and a project's `.env` files.
+  `extra_ro`).
 - **Changing what runs later outside the sandbox**: git's config and hooks,
   and agents' settings, hooks and skills, are read-only.
 - **The network**, only for an offline pane, or for all of them with **Allow
   network in sandboxed panes** off. Cortland's own socket stays reachable.
 
+What a sandboxed pane can still reach:
+
+- **The rest of your files**, to read. The sandbox blocks the paths above and
+  leaves everything else in your home folder readable, `.env` files included.
+- **Agents' own folders** (`~/.claude`, `~/.codex` and the like), with their
+  logins and the transcripts of your other projects.
+- **Secrets in shell and tool settings**: shell startup files and the likes of
+  `~/.config/git`, `~/.cargo` and `~/.npmrc`, with any token or saved login in
+  them, and a token embedded in a git remote's URL.
+- **The network**, on by default, so an agent misled by something it reads
+  could send out anything it can read. It also reaches services on this
+  machine's localhost and your local network, such as databases, dev servers
+  and Ollama. `allow_network = false` stops all of this, but a cloud agent then
+  can't work.
+- **The repository's other branches.** A linked worktree shares its
+  repository's `.git`. Config and hooks there are read-only, but an agent can
+  still change other branches.
+
+`cortland-ctl pane sandbox-info` lists every path with a rule, and whether the
+pane can write it (`rw`), only read it (`ro`) or neither (`none`).
+
 Programs that use Apple's older TLS library can't open https inside. Sandboxed
 Claude can't read the keychain, so run `/login` once in a sandboxed pane.
 
-Agent edits inside a sandboxed pane's repository apply without asking; set
-`auto_approve = false` to review them. To allow another folder, add it in
+Agent edits inside a sandboxed pane's repository apply without asking; turn
+**Auto-approve edits in sandboxed panes** off (`auto_approve = false`) to review
+them. To allow another folder, add it in
 `~/.config/cortland/config.toml`, to `extra_rw` (read and write) or `extra_ro`
 (read only):
 

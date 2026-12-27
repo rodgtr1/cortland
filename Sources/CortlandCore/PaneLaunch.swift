@@ -119,6 +119,9 @@ public enum PaneLaunch {
         /// `root`, or nil when there's none.
         public var workspace: String? { root.isEmpty ? nil : root }
 
+        /// `network_mode` in `pane_sandbox_info`, under the Linux app's names.
+        public var networkMode: String { allowNetwork ? "open" : "offline" }
+
         public init(root: String, allowNetwork: Bool, gitConfigProtected: Bool, rules: [Sandbox.Rule] = []) {
             self.root = root
             self.allowNetwork = allowNetwork

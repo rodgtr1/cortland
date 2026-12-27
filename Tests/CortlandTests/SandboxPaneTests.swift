@@ -627,7 +627,10 @@ final class SandboxDaemonLiveTests: XCTestCase {
         return (try XCTUnwrap(pane["pane_id"] as? String), pane)
     }
 
-    private func info(_ pane: String) throws -> [String: Any] { try result(ctl(["pane", "sandbox-info", pane]).output) }
+    private func info(_ pane: String) throws -> [String: Any] {
+        let output = try ctl(["pane", "sandbox-info", pane]).output
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any], output)
+    }
 
     /// Types `command` in the pane, and waits for its screen to have `expected`.
     private func type(_ command: String, in pane: String, until expected: String) throws {
@@ -663,15 +666,17 @@ final class SandboxDaemonLiveTests: XCTestCase {
         XCTAssertEqual(info["pane_id"] as? String, pane)
         XCTAssertEqual(info["sandboxed"] as? Bool, true)
         XCTAssertEqual(info["network"] as? Bool, true)
+        XCTAssertEqual(info["network_mode"] as? String, "open")
         XCTAssertEqual(info["root"] as? String, fixture.workspace)
-        let rules = try XCTUnwrap(info["rules"] as? [[String: String]])
-        XCTAssertTrue(rules.contains(["path": fixture.workspace, "mode": "rw"]))
-        XCTAssertTrue(rules.contains(["path": fixture.workspace + "/.git/config", "mode": "ro"]))
-        XCTAssertTrue(rules.contains(["path": fixture.home + "/.ssh", "mode": "deny"]))
+        XCTAssertEqual(Set(info.keys), ["pane_id", "sandboxed", "network", "network_mode", "root", "mounts"])
+        let mounts = try XCTUnwrap(info["mounts"] as? [[String: String]])
+        XCTAssertTrue(mounts.contains(["path": "/", "mode": "ro"]))
+        XCTAssertTrue(mounts.contains(["path": fixture.workspace, "mode": "rw"]))
+        XCTAssertTrue(mounts.contains(["path": fixture.workspace + "/.git/config", "mode": "ro"]))
+        XCTAssertTrue(mounts.contains(["path": fixture.home + "/.ssh", "mode": "none"]))
+        XCTAssertEqual(Set(mounts.compactMap { $0["mode"] }), ["rw", "ro", "none"])
 
-        let source = try self.info(Self.source)
-        XCTAssertEqual(source["sandboxed"] as? Bool, false)
-        XCTAssertEqual(Set(source.keys), ["pane_id", "sandboxed"])
+        XCTAssertEqual(try self.info(Self.source) as NSDictionary, ["pane_id": Self.source, "sandboxed": false])
         let (plain, _) = try split()
         try type("echo out > ~/plain; echo plain-$?", in: plain, until: "plain-0")
     }
@@ -683,6 +688,7 @@ final class SandboxDaemonLiveTests: XCTestCase {
         let info = try info(pane)
         XCTAssertEqual(info["sandboxed"] as? Bool, true)
         XCTAssertEqual(info["network"] as? Bool, false)
+        XCTAssertEqual(info["network_mode"] as? String, "offline")
         try waitUntil("the connection is denied") {
             try self.ctl(["pane", "read", pane]).output.contains("Operation not permitted")
         }
@@ -773,8 +779,8 @@ os.rename(request + ".tmp", request + ".rep")
         XCTAssertEqual(info["sandboxed"] as? Bool, true)
         XCTAssertEqual(info["network"] as? Bool, false, "offline, as it is")
         XCTAssertEqual(info["root"] as? String, fixture.workspace)
-        let rules = try XCTUnwrap(info["rules"] as? [[String: String]])
-        XCTAssertFalse(rules.contains(["path": fixture.home, "mode": "rw"]))
+        let mounts = try XCTUnwrap(info["mounts"] as? [[String: String]])
+        XCTAssertFalse(mounts.contains(["path": fixture.home, "mode": "rw"]))
         try waitUntil("it writes its environment") { self.fixture.read(out) != nil }
         let env = try XCTUnwrap(fixture.read(out))
         XCTAssertTrue(env.contains("CORTLAND_SANDBOX_ROOT=\(fixture.workspace)\n"), env)

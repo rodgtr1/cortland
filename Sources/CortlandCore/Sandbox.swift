@@ -1,3 +1,4 @@
+import CortlandDaemonProtocol
 import Darwin
 import Foundation
 
@@ -66,6 +67,12 @@ public struct Sandbox: Sendable {
             self.path = path
             self.mode = mode
         }
+
+        /// As `pane_sandbox_info` lists it. A path that can't be read or written
+        /// has mode "none", which Linux doesn't have: there it's left out.
+        public var mount: JSONValue {
+            .object(["path": .string(path), "mode": .string(mode == .deny ? "none" : mode.rawValue)])
+        }
     }
 
     /// By path, so a folder always comes before what's inside it.
@@ -84,7 +91,7 @@ public struct Sandbox: Sendable {
         self.rules = rules.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
     }
 
-    /// The rules, for `pane sandbox-info`: `[{path, mode}]`.
+    /// The rules, for `pane sandbox-info`.
     public func describe() -> [Rule] { rules }
 
     // MARK: - Profile

@@ -150,8 +150,7 @@ class QueueSandboxDaemonCase: XCTestCase {
 
     /// `pane sandbox-info` of the item's worker.
     fileprivate func sandboxInfo(_ id: String) throws -> [String: Any] {
-        let reply = try json(ctl("pane", "sandbox-info", workerPane(id)))
-        return try XCTUnwrap(reply["result"] as? [String: Any], "\(reply)")
+        try json(ctl("pane", "sandbox-info", workerPane(id)))
     }
 
     /// What runs for a report of a docs-only change, in a repository with a

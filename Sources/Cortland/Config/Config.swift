@@ -450,8 +450,17 @@ enabled = true
 # Experimental, and not finished. cortland-ctl pane split --sandbox starts a
 #   sandboxed pane. Its shell and agents write only its repository or worktree,
 #   temporary folders, caches and agent state (~/.claude, ~/.codex, ...), and
-#   never read ~/.ssh, ~/.aws, ~/.gnupg, your keychains or other credentials.
-#   Programs that use SecureTransport, Apple's older TLS library, can't open
+#   never read ~/.ssh, ~/.aws, ~/.gnupg, your keychains or the other known
+#   credential folders, unless you add them below. The rest of your files stay
+#   readable, among them:
+#   - agents' own folders (~/.claude, ~/.codex, ...), with their logins and the
+#     transcripts of your other projects;
+#   - shell startup files and tools' settings (~/.config/git, ~/.cargo,
+#     ~/.npmrc, ...), with any secrets in them, .env files, and a token embedded
+#     in a git remote's URL.
+# A linked worktree shares its repository's .git: config and hooks are
+#   read-only, but an agent can still change other branches there.
+# Programs that use SecureTransport, Apple's older TLS library, can't open
 #   https in a sandbox.
 # Sandboxed Claude can't read the login keychain, so log in once with /login in
 #   a sandboxed pane. The login is saved in ~/.claude/.credentials.json, and
@@ -464,7 +473,11 @@ enabled = true
 #   are approved without review (always_ask still asks).
 #   With approval mode "ask", agents started there also run in "auto".
 # auto_approve = true
-# allow_network: true | false. Sandboxed panes keep network access.
+# allow_network: true | false. Sandboxed panes keep network access, so an agent
+#   misled by something it reads could send out anything it can read. They also
+#   reach services on this machine's localhost and the local network (databases,
+#   dev servers, Ollama). false stops all of this, but a cloud agent then can't
+#   work.
 # allow_network = true
 # extra_rw, extra_ro: more paths to write or read, e.g. ["~/notes"]. ~ is your
 #   home.
