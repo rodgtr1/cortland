@@ -1324,6 +1324,28 @@ extension DaemonServer {
                                     conversation: item.workerConversation,
                                     prompt: automatic ? Queue.autoResumePrompt(item, why: gone) : Queue.resumePrompt(item))
         guard !argv.isEmpty else { return done("No resume command for \(id)'s worker") }
+        // No login: it waits on you, its conversation and worktree kept for Resume.
+        if queueLacksLogin(item.worktree, item) {
+            var blocked = item
+            blocked.state = .blocked
+            blocked.reason = Queue.loginStartReason
+            // Its running time stops here.
+            if item.state == .running {
+                blocked = item
+                Queue.apply(&blocked, .ask, reason: Queue.loginStartReason)
+            }
+            if case .failure(let e) = Queue.saveItem(qdir, blocked) { return done(e.message) }
+            logToTask(task.id, from: "Cortland", to: "you", kind: "note",
+                      text: "\(id)'s worker couldn't be resumed: \(Queue.loginStartReason)")
+            queueNeedsYou(root, blocked, pane: "")
+            return done(Queue.loginStartReason)
+        }
+        // Feedback kept from a send back that found no login goes now.
+        var feedback = feedback
+        let unsent = Queue.unsentFeedbackPath(qdir, id)
+        if feedback.isEmpty && Queue.blockedKind(item) == "login" {
+            feedback = (try? String(contentsOfFile: unsent, encoding: .utf8)) ?? ""
+        }
         guard queueHasWindow || !automatic else { return done("No Cortland window is open") }
         let run = queueRunner(root)
         run.resuming.insert(id)
@@ -1374,6 +1396,7 @@ extension DaemonServer {
             deliverMail(to: pane, envelope: AgentMail.wrap(from: by, feedback,
                                                            attributes: [("task", task.id), ("kind", "feedback")]))
             logToTask(task.id, from: by, to: workerId, kind: "feedback", text: feedback)
+            try? FileManager.default.removeItem(atPath: unsent)
         }
         run.workerSeen.insert(id)
         queueRecordConversation(pane)

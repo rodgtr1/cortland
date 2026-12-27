@@ -64,7 +64,10 @@ class QueueSandboxDaemonCase: XCTestCase {
 
     fileprivate func start(sandbox: Bool, check: String = "true", named: [(name: String, run: String)] = [],
                            apiKey: String? = nil, allowKey: Bool = true,
-                           profiles: [(path: String, env: String)] = []) throws {
+                           profiles: [(path: String, env: String)] = [], autoResume: Int? = nil) throws {
+        // With a conversation to resume, for the tests that resume.
+        let session = autoResume == nil ? "" : " --session-id 1234abcd-5678"
+        let resume = autoResume.map { "auto_resume = \($0)\n" } ?? ""
         let profiled = profiles.map { "[[sandbox.profile]]\npath = \"\($0.path)\"\nenv = [\($0.env)]\n" }.joined()
         let commands = named.isEmpty ? "\"\(check)\"" : named.map { "{ name = \"\($0.name)\", run = \"\($0.run)\" }" }.joined(separator: ", ")
         try fixture.write("""
@@ -77,9 +80,9 @@ class QueueSandboxDaemonCase: XCTestCase {
         \(profiled)[verify]
         commands = [\(commands)]
         [queue]
-        worker = "\(fixture.root)/bin/claude"
+        worker = "\(fixture.root)/bin/claude\(session)"
         review = "off"
-
+        \(resume)
         """, to: config)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.binary("cortlandd"))
@@ -300,13 +303,17 @@ class QueueSandboxDaemonCase: XCTestCase {
 
     /// cortlandd ends, and the next starts with `[sandbox] enabled` as given.
     fileprivate func restart(sandbox: Bool) throws {
+        stop()
+        try start(sandbox: sandbox, named: mergeChecks)
+    }
+
+    fileprivate func stop() {
         window?.close()
         window = nil
         for process in processes where process.isRunning {
             process.terminate()
             process.waitUntilExit()
         }
-        try start(sandbox: sandbox, named: mergeChecks)
     }
 
     /// An item whose worker, started by the queue, committed and reported;
@@ -426,6 +433,74 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
         try waitFor(id, .blocked)
         XCTAssertEqual(item(id).reason, Queue.loginStartReason)
         XCTAssertNil(mark("said"), "its worker ran")
+    }
+
+    /// A worker that ran, whose cortlandd restarts with the sandbox on and no
+    /// login: its resume is refused onto the card, and works once there is one.
+    private func runThenLoseTheLogin(autoResume: Int) throws -> (id: String, before: QueueItem) {
+        try start(sandbox: false, autoResume: autoResume)
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .running)
+        try waitUntil("its conversation is known") { !self.item(id).workerConversation.isEmpty }
+        let before = item(id)
+        usleep(1_500_000)  // older than the next cortlandd: its session is gone, not yet to open
+        stop()
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true, autoResume: autoResume)
+        return (id, before)
+    }
+
+    private func assertBlockedForLogin(_ id: String, _ before: QueueItem) throws {
+        try waitFor(id, .blocked)
+        let it = item(id)
+        XCTAssertEqual(it.reason, Queue.loginStartReason)
+        XCTAssertEqual(Queue.blockedKind(it), "login")
+        XCTAssertEqual(it.workerId, before.workerId, "a worker started")
+        XCTAssertEqual(it.workerConversation, before.workerConversation)
+        XCTAssertEqual(it.worktree, before.worktree)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: it.worktree))
+        let shown = try json(ctl("queue", "show", id))
+        XCTAssertEqual(shown["blocked_kind"] as? String, "login", "\(shown)")
+        XCTAssertNil(shown["pane"])
+    }
+
+    private func logInAndResume(_ id: String, _ before: QueueItem) throws {
+        try fixture.write(#"{"claudeAiOauth": {}}"#, to: credentials)
+        let resumed = try ctl("queue", "resume", id)
+        XCTAssertEqual(resumed.status, 0, resumed.output)
+        XCTAssertNotEqual(item(id).workerId, before.workerId)
+        XCTAssertNotEqual(Queue.blockedKind(item(id)), "login")
+    }
+
+    func testAnAutomaticResumeWithNoLoginBlocksTheItem() throws {
+        let (id, before) = try runThenLoseTheLogin(autoResume: 1)
+        try assertBlockedForLogin(id, before)
+        try logInAndResume(id, before)
+    }
+
+    func testAResumeOrSendBackWithNoLoginBlocksTheItem() throws {
+        let (id, before) = try runThenLoseTheLogin(autoResume: 0)
+        try waitFor(id, .review)
+        let refused = try ctl("queue", "resume", id)
+        XCTAssertNotEqual(refused.status, 0)
+        XCTAssertTrue(refused.output.contains("can't read the keychain"), refused.output)
+        try assertBlockedForLogin(id, before)
+        // Again, still with none: nothing changes.
+        XCTAssertNotEqual(try ctl("queue", "resume", id).status, 0)
+        try assertBlockedForLogin(id, before)
+        try logInAndResume(id, before)
+
+        // A send back that finds no login keeps its feedback for the resume.
+        try waitFor(id, .review)
+        let again = item(id)
+        try FileManager.default.removeItem(atPath: credentials)
+        _ = try ctl("queue", "send-back", id, "Make it blue.")
+        try assertBlockedForLogin(id, again)
+        let unsent = Queue.unsentFeedbackPath(Queue.queueDir(repo), id)
+        try waitUntil("its feedback is kept") { self.fixture.read(unsent) == "Make it blue." }
+        try logInAndResume(id, again)
+        XCTAssertNil(fixture.read(unsent), "delivered with the resume")
     }
 
     func testAnUnsandboxedClaudeStartsWithNoLogin() throws {

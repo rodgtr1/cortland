@@ -611,6 +611,8 @@ final class QueuePanelTests: XCTestCase {
              "reason": Queue.loginBlockedReason("448", claude: true), "pane": "1eca7ec9-6065-4c99-ba7b-4eeab1301071"],
             ["id": "q2", "state": "blocked", "title": "Never started", "blocked_kind": "login",
              "reason": Queue.loginStartReason],
+            ["id": "q3", "state": "blocked", "title": "Couldn't resume", "blocked_kind": "login",
+             "reason": Queue.loginStartReason, "worktree": "/r/repo.worktrees/q3"],
         ]
         for wide in [true, false] {
             let d = FakeDaemon()
@@ -627,6 +629,11 @@ final class QueuePanelTests: XCTestCase {
             XCTAssertTrue(shown.contains { $0.contains("run /login there") }, "\(shown)")
             XCTAssertTrue(shown.contains { $0.contains("can't read the keychain") }, "\(shown)")
             XCTAssertNotNil(button(vc.view, "Answer\u{2026}"), "wide \(wide)")
+            d.replies["queue_resume"] = ["ok": true, "result": [:] as [String: Any]]
+            d.asked = []
+            try XCTUnwrap(button(vc.view, "Resume"), "wide \(wide)").performClick(nil)
+            XCTAssertEqual(d.asked.first?["id"] as? String, "q3")
+            XCTAssertEqual(d.asked.first?["action"] as? String, "queue_resume")
 
             vc.view.wantsLayer = true
             vc.view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor

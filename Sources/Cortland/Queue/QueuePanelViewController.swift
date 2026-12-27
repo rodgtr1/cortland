@@ -1302,6 +1302,9 @@ final class QueuePanelViewController: NSViewController {
                 }
                 out.append(queueButton("Open", wide: wide) { [weak self] in self?.openItem(id) })
             }
+            if resumesAfterLogin(c) {
+                out.append(queueButton("Resume", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_resume", id) })
+            }
             out.append(queueButton("Retry", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_retry", id) })
             return out
         case "stale":
@@ -1319,6 +1322,13 @@ final class QueuePanelViewController: NSViewController {
 
     /// Its worker was stopped at the queue's time limit, and Resume carries it on.
     private func timedOut(_ it: Object) -> Bool { !(it["timed_out"]?.stringValue ?? "").isEmpty }
+
+    /// Its worker ended and couldn't be resumed with no login: Resume, once
+    /// there is one. A live worker is answered instead, and one never started has no run.
+    private func resumesAfterLogin(_ it: Object) -> Bool {
+        it["state"]?.stringValue == "blocked" && it["blocked_kind"]?.stringValue == "login"
+            && (it["pane"]?.stringValue ?? "").isEmpty && !(it["worktree"]?.stringValue ?? "").isEmpty
+    }
 
     /// "Evidence" on a stack's card that has some: opens its latest phase with evidence, at its Evidence.
     private func evidenceButton(_ c: Object, wide: Bool) -> NSView? {
@@ -1781,6 +1791,7 @@ final class QueuePanelViewController: NSViewController {
             add("Retry", "queue_retry")
             add("Drop", "queue_drop")
         case "blocked", "stale":
+            if resumesAfterLogin(it) { add("Resume", "queue_resume") }
             add("Retry", "queue_retry")
             add("Drop", "queue_drop")
         default:
