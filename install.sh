@@ -23,6 +23,17 @@ if pgrep -x "Cortland" > /dev/null; then
     echo "ℹ️  Cortland is running — staging update in place (quit with Keep Sessions and reopen to switch)."
 fi
 
+# An update Sparkle has already staged waits in a launchd job for Cortland to
+# quit, then installs over whatever is in /Applications: the build going in
+# below. Stop that job. Its label (Sparkle's SUInstallerLauncher.m) names this
+# bundle id, so nothing else matches.
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${BUILD_DIR}/${APP_NAME}/Contents/Info.plist")"
+UPDATE_JOB="gui/$(id -u)/${BUNDLE_ID}-sparkle-updater"
+if launchctl print "${UPDATE_JOB}" > /dev/null 2>&1; then
+    launchctl bootout "${UPDATE_JOB}"
+    echo "🛑 Stopped a pending Cortland update, so it won't replace this build when you quit."
+fi
+
 # Stage into a sibling folder and swap atomically so replacing the bundle while
 # Cortland is running never leaves /Applications/Cortland.app half-written.
 # ditto, not cp: Sparkle.framework is a versioned bundle held together by

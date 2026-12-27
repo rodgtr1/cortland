@@ -192,6 +192,74 @@ final class SoftwareUpdateTests: XCTestCase {
         XCTAssertFalse(AppDelegate.leavesForegroundToQuit(installsUpdate: false, keepsSessions: false))
     }
 
+    // MARK: - Automatic install
+
+    /// A bundle whose `Info.plist` was written by the lines of `build-app.sh`
+    /// that copy and stamp it, for someone who turned automatic install on.
+    /// Its own bundle ID keeps Sparkle off the real Cortland's preferences.
+    private func builtBundle(release: Bool) throws -> Bundle {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(contentsOf: root.appendingPathComponent("build-app.sh"), encoding: .utf8)
+        let start = try XCTUnwrap(script.range(of: "cp \"Info.plist\""))
+        let end = try XCTUnwrap(script.range(of: "\nfi\n", range: start.lowerBound..<script.endIndex))
+
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("build-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: temp) }
+        let app = temp.appendingPathComponent("Cortland.app")
+        try FileManager.default.createDirectory(
+            at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+
+        let bash = Process()
+        bash.executableURL = URL(fileURLWithPath: "/bin/bash")
+        bash.arguments = ["-ec", String(script[start.lowerBound..<end.upperBound])]
+        bash.currentDirectoryURL = root
+        bash.environment = ProcessInfo.processInfo.environment.merging([
+            "BUILD_DIR": temp.path, "BUNDLE_NAME": "Cortland.app", "RELEASE": release ? "1" : "0",
+        ]) { $1 }
+        try bash.run()
+        bash.waitUntilExit()
+        XCTAssertEqual(bash.terminationStatus, 0)
+
+        let plistURL = app.appendingPathComponent("Contents/Info.plist")
+        let plist = try XCTUnwrap(NSMutableDictionary(contentsOf: plistURL))
+        if release {
+            XCTAssertEqual(plist, NSMutableDictionary(dictionary: try repoInfoPlist), "a release ships Info.plist as it is")
+        }
+        plist["CFBundleIdentifier"] = "app.cortland.test.\(UUID().uuidString)"
+        plist["SUEnableAutomaticChecks"] = true
+        plist["SUAutomaticallyUpdate"] = true
+        try plist.write(to: plistURL)
+        return try XCTUnwrap(Bundle(url: app))
+    }
+
+    @MainActor
+    private func updater(for bundle: Bundle) -> SPUUpdater {
+        SPUUpdater(hostBundle: bundle, applicationBundle: bundle,
+                   userDriver: SPUStandardUserDriver(hostBundle: bundle, delegate: nil), delegate: nil)
+    }
+
+    @MainActor
+    func testAutomaticInstallIsOffForANonReleaseBuild() throws {
+        let bundle = try builtBundle(release: false)
+        let updater = updater(for: bundle)
+        XCTAssertFalse(updater.automaticallyDownloadsUpdates)
+        XCTAssertFalse(updater.allowsAutomaticUpdates, "the update window must not offer it either")
+
+        // Checks go on, by hand and on schedule, and each build keeps its own version.
+        XCTAssertTrue(updater.automaticallyChecksForUpdates)
+        XCTAssertTrue(SoftwareUpdateSettings(infoDictionary: bundle.infoDictionary).isConfigured)
+        XCTAssertNotEqual(bundle.infoDictionary?["CFBundleVersion"] as? String,
+                          try repoInfoPlist["CFBundleVersion"] as? String)
+    }
+
+    @MainActor
+    func testAutomaticInstallIsUnchangedForAReleaseBuild() throws {
+        let updater = updater(for: try builtBundle(release: true))
+        XCTAssertTrue(updater.automaticallyDownloadsUpdates)
+        XCTAssertTrue(updater.allowsAutomaticUpdates)
+    }
+
     // MARK: - Appcast shape
 
     /// A golden copy of what `scripts/make-appcast.sh` emits, captured from a
