@@ -24,12 +24,14 @@ if pgrep -x "Cortland" > /dev/null; then
 fi
 
 # An update Sparkle has already staged waits in a launchd job for Cortland to
-# quit, then installs over whatever is in /Applications: the build going in
-# below. Stop that job. Its label (Sparkle's SUInstallerLauncher.m) names this
-# bundle id, so nothing else matches.
-BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${BUILD_DIR}/${APP_NAME}/Contents/Info.plist")"
-UPDATE_JOB="gui/$(id -u)/${BUNDLE_ID}-sparkle-updater"
-if launchctl print "${UPDATE_JOB}" > /dev/null 2>&1; then
+# quit, then installs over whatever is in /Applications. If the build going in
+# is one that automatic updates must not replace (build-app.sh), stop that job.
+# Its label (Sparkle's SUInstallerLauncher.m) names this bundle id, so nothing
+# else matches. A release leaves the update be.
+NEW_PLIST="${BUILD_DIR}/${APP_NAME}/Contents/Info.plist"
+UPDATE_JOB="gui/$(id -u)/$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${NEW_PLIST}")-sparkle-updater"
+if [ "$(/usr/libexec/PlistBuddy -c "Print :SUAllowsAutomaticUpdates" "${NEW_PLIST}" 2>/dev/null)" = "false" ] \
+    && launchctl print "${UPDATE_JOB}" > /dev/null 2>&1; then
     launchctl bootout "${UPDATE_JOB}"
     echo "🛑 Stopped a pending Cortland update, so it won't replace this build when you quit."
 fi

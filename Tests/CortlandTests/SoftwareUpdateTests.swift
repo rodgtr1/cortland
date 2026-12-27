@@ -260,6 +260,42 @@ final class SoftwareUpdateTests: XCTestCase {
         XCTAssertTrue(updater.allowsAutomaticUpdates)
     }
 
+    /// Runs the lines of `install.sh` that deal with a staged update, for this
+    /// build, with a `launchctl` that has the job and only writes down its calls.
+    private func launchctlCalls(installing bundle: Bundle) throws -> [String] {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(contentsOf: root.appendingPathComponent("install.sh"), encoding: .utf8)
+        let start = try XCTUnwrap(script.range(of: "NEW_PLIST="))
+        let end = try XCTUnwrap(script.range(of: "\nfi\n", range: start.lowerBound..<script.endIndex))
+
+        let temp = bundle.bundleURL.deletingLastPathComponent()
+        let stub = temp.appendingPathComponent("launchctl"), calls = temp.appendingPathComponent("calls")
+        try "#!/bin/bash\necho \"$*\" >> \"$CALLS\"\n".write(to: stub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+        try "".write(to: calls, atomically: true, encoding: .utf8)
+
+        let bash = Process()
+        bash.executableURL = URL(fileURLWithPath: "/bin/bash")
+        bash.arguments = ["-ec", String(script[start.lowerBound..<end.upperBound])]
+        bash.environment = ["PATH": "\(temp.path):/usr/bin:/bin", "CALLS": calls.path,
+                            "BUILD_DIR": temp.path, "APP_NAME": "Cortland.app"]
+        try bash.run()
+        bash.waitUntilExit()
+        XCTAssertEqual(bash.terminationStatus, 0)
+        return try String(contentsOf: calls, encoding: .utf8).split(separator: "\n").map(String.init)
+    }
+
+    func testInstallingANonReleaseBuildStopsAStagedUpdate() throws {
+        let bundle = try builtBundle(release: false)
+        let job = "gui/\(getuid())/\(try XCTUnwrap(bundle.bundleIdentifier))-sparkle-updater"
+        XCTAssertEqual(try launchctlCalls(installing: bundle), ["print \(job)", "bootout \(job)"])
+    }
+
+    func testInstallingAReleaseBuildLeavesAStagedUpdateBe() throws {
+        XCTAssertEqual(try launchctlCalls(installing: try builtBundle(release: true)), [])
+    }
+
     // MARK: - Appcast shape
 
     /// A golden copy of what `scripts/make-appcast.sh` emits, captured from a
