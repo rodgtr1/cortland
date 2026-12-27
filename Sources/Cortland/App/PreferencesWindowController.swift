@@ -80,6 +80,10 @@ class PreferencesWindowController: NSWindowController {
     /// `[alarm] enabled`, and the warnings ignored (`RiskCenter`).
     private var alarmEnabledCheckbox: NSButton!
     private var queueEnabledCheckbox: NSButton!
+    private var sandboxEnabledCheckbox: NSButton!
+    private var sandboxNetworkCheckbox: NSButton!
+    /// Where a changed setting is saved. A test points it elsewhere.
+    var configPath = "~/.config/cortland/config.toml"
     private var riskIgnoredHeading: NSTextField!
     private var riskIgnoredError: NSTextField!
     private let riskIgnoredStack = NSStackView()
@@ -523,6 +527,37 @@ class PreferencesWindowController: NSWindowController {
         form.fieldLabel("Work queue", gapAbove: 30)
         form.checkbox(queueEnabledCheckbox, gapAbove: 10)
         form.fullWidth(queueHelp, gapAbove: 6)
+
+        sandboxEnabledCheckbox = NSButton(
+            checkboxWithTitle: "Sandbox (experimental)",
+            target: self,
+            action: #selector(sandboxEnabledChanged(_:))
+        )
+        sandboxEnabledCheckbox.font = NSFont.systemFont(ofSize: 13)
+        let sandboxHelp = Self.wrappingLabel(
+            "Queue workers run sandboxed when it's on, and new panes start sandboxed. A sandboxed pane writes only its repository or worktree (outside a repository, the folder it starts in), temporary folders, caches, agent state and any extra_rw folders. It can't read the keychain or folders such as ~/.ssh and ~/.aws, but it can read agent logins (in ~/.codex, for one) and a project's .env files. Agent edits in its workspace apply without asking (auto_approve under [sandbox] in config.toml).",
+            fontSize: 11,
+            maxLines: 8,
+            preferredWidth: 420
+        )
+        sandboxNetworkCheckbox = NSButton(
+            checkboxWithTitle: "Allow network in sandboxed panes",
+            target: self,
+            action: #selector(sandboxNetworkChanged(_:))
+        )
+        sandboxNetworkCheckbox.font = NSFont.systemFont(ofSize: 13)
+        let sandboxNetworkHelp = Self.wrappingLabel(
+            "Agents need the network to reach their model. Turn off to open new sandboxed panes offline.",
+            fontSize: 11,
+            maxLines: 3,
+            preferredWidth: 420
+        )
+
+        form.fieldLabel("Sandbox", gapAbove: 30)
+        form.checkbox(sandboxEnabledCheckbox, gapAbove: 10)
+        form.fullWidth(sandboxHelp, gapAbove: 6)
+        form.checkbox(sandboxNetworkCheckbox, gapAbove: 14)
+        form.fullWidth(sandboxNetworkHelp, gapAbove: 6)
 
         showChangesOnAgentDonePopup = NSPopUpButton()
         showChangesOnAgentDonePopup.addItems(withTitles: Self.showChangesOnAgentDoneOptions.map(\.title))
@@ -1131,6 +1166,9 @@ class PreferencesWindowController: NSWindowController {
         secondOpinionSkillCheckbox.state = (config.skills?.secondOpinion ?? true) ? .on : .off
 
         queueEnabledCheckbox.state = config.queueEnabled ? .on : .off
+        let sandbox = config.sandbox ?? SandboxConfig()
+        sandboxEnabledCheckbox.state = sandbox.enabled ? .on : .off
+        sandboxNetworkCheckbox.state = sandbox.allowNetwork ? .on : .off
         alarmEnabledCheckbox.state = config.alarmEnabled ? .on : .off
         reloadRiskIgnores()
 
@@ -1228,6 +1266,24 @@ class PreferencesWindowController: NSWindowController {
     @objc private func queueEnabledChanged(_ sender: NSButton) {
         let enabled = sender.state == .on
         mutateConfig { Self.settingQueueEnabled(enabled, in: &$0) }
+        mainWindowController?.applyRuntimeConfig(config)
+    }
+
+    @objc private func sandboxEnabledChanged(_ sender: NSButton) {
+        setSandbox(\.enabled, to: sender.state == .on)
+    }
+
+    @objc private func sandboxNetworkChanged(_ sender: NSButton) {
+        setSandbox(\.allowNetwork, to: sender.state == .on)
+    }
+
+    /// Adds a `[sandbox]` section only if absent, so its other keys stay.
+    private func setSandbox(_ key: WritableKeyPath<SandboxConfig, Bool>, to value: Bool) {
+        mutateConfig {
+            var sandbox = $0.sandbox ?? SandboxConfig()
+            sandbox[keyPath: key] = value
+            $0.sandbox = sandbox
+        }
         mainWindowController?.applyRuntimeConfig(config)
     }
 
@@ -1783,14 +1839,14 @@ class PreferencesWindowController: NSWindowController {
     /// running config is left as-is, so a broken config isn't overwritten with
     /// defaults (M3); the user is told once why the change didn't stick.
     private func mutateConfig(_ apply: (inout Config) -> Void) {
-        var fresh = Config.load()
+        var fresh = Config.load(from: configPath)
         guard !fresh.loadDidFail else {
             warnBrokenConfigOnce()
             return
         }
         apply(&fresh)
         config = fresh
-        fresh.save()
+        fresh.save(to: configPath)
     }
 
     private func warnBrokenConfigOnce() {

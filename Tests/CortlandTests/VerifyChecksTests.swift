@@ -647,6 +647,120 @@ final class VerifyChecksTests: XCTestCase {
         XCTAssertEqual(runs, 6)
     }
 
+    /// A sandboxed agent's checkout: the commands get its profile and
+    /// environment, git never fingerprints it, and no pass is reused.
+    func testASandboxedPanesChecksRunInItsSandboxAndReuseNothing() throws {
+        let repo = try makeRepo("confined")
+        let root = Sandbox.realPath(repo.path)
+        let rig = Rig(trustPath: temp.appendingPathComponent("trust.json").path, repo: repo)
+        rig.global = VerifyConfig(commands: [.named(name: "t", run: "true")])
+        XCTAssertEqual(finished(verify(rig, repo))?.reused, false)
+        XCTAssertEqual(finished(verify(rig, repo))?.reused, true, "not sandboxed yet")
+
+        let rules = [Sandbox.Rule(path: "/", mode: .readOnly), Sandbox.Rule(path: root, mode: .readWrite)]
+        let state = PaneLaunch.SandboxState(root: root, allowNetwork: true, gitConfigProtected: true, rules: rules)
+        var panes = [Verify.ConfinedPane(id: rig.pane.uuidString, directory: repo.path, sandbox: state)]
+        var requests: [Verify.SpawnRequest] = []
+        rig.model.environment.confine = { root, pane in
+            Verify.Confinement.of(root: root, own: panes.first { $0.id == pane?.uuidString }?.sandbox, panes: panes, config: SandboxConfig(),
+                                  home: "/Users/nobody", controlSocketPath: "/c.sock", daemonSocketPath: "/d.sock")
+        }
+        rig.model.environment.commandEnvironment = { ["PATH": "/usr/bin:/bin", "SECRET_TOKEN": "x"] }
+        rig.model.environment.fingerprint = { _ in
+            XCTFail("git ran in a sandboxed agent's checkout")
+            return nil
+        }
+        rig.model.environment.spawn = { request, _, done in
+            requests.append(request)
+            DispatchQueue.main.async { done(Verify.Ended(state: .passed, exitCode: 0, output: Data(), durationMs: 1)) }
+            return {}
+        }
+        for run in 1...2 {
+            let reply = finished(verify(rig, repo))
+            XCTAssertEqual(reply?.passed, 1)
+            XCTAssertEqual(reply?.reused, false)
+            XCTAssertEqual(requests.count, run)
+        }
+        XCTAssertEqual(requests[0].argv, ["/usr/bin/sandbox-exec", "-p", Sandbox(
+            rules: rules, allowNetwork: true, controlSocketPath: "/c.sock", daemonSocketPath: "/d.sock"
+        ).profile, "/bin/sh", "-c", "true"])
+        XCTAssertNil(requests[0].environment["SECRET_TOKEN"])
+        XCTAssertEqual(requests[0].environment["CORTLAND_VERIFY"], "1")
+
+        // Its rules aren't known: the checks don't run at all.
+        panes[0].sandbox.rules = []
+        guard case .failed(let why)? = verify(rig, repo) else { return XCTFail("it ran") }
+        XCTAssertTrue(why.contains("its sandbox's rules aren't known"), why)
+        XCTAssertEqual(requests.count, 2)
+    }
+
+    /// The only sandboxed pane closes while its verify.toml is still being
+    /// looked up: what it asked for, its turn's and `narrow` checks run in its
+    /// sandbox or not at all.
+    func testChecksOfAPaneThatClosedMeanwhileStayInItsSandbox() throws {
+        for ask in ["control", "turn", "narrow", "baseline"] {
+            let repo = try makeRepo("closed-" + ask)
+            try writeVerifyFile("""
+            commands = ["true"]
+            narrow = [{ paths = ["docs"], check = "check-docs" }]
+            """, in: repo)
+            try "#!/bin/sh\n".write(to: repo.appendingPathComponent("check-docs"), atomically: true, encoding: .utf8)
+            chmod(repo.appendingPathComponent("check-docs").path, 0o755)
+            _ = try Self.git(["add", "."], in: repo)
+            _ = try Self.git(["commit", "-qm", "checks"], in: repo)
+            let root = Sandbox.realPath(repo.path)
+            let base = try Self.git(["rev-parse", "HEAD"], in: repo).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rig = Rig(trustPath: temp.appendingPathComponent("trust-\(ask).json").path, repo: repo)
+            let state = PaneLaunch.SandboxState(root: root, allowNetwork: true, gitConfigProtected: true,
+                                                rules: [Sandbox.Rule(path: root, mode: .readWrite)])
+            var open = [Verify.ConfinedPane(id: rig.pane.uuidString, directory: repo.path, sandbox: state)]
+            let kept = [rig.pane: state]
+            var requests: [Verify.SpawnRequest] = []
+            var lookedUp = 0
+            rig.model.environment.confine = { root, pane in
+                lookedUp += 1
+                XCTAssertTrue(open.isEmpty, "\(ask): it was closed first")
+                return Verify.Confinement.of(root: root, own: pane.flatMap { kept[$0] }, panes: open, config: SandboxConfig(),
+                                             home: "/Users/nobody", controlSocketPath: "/c.sock", daemonSocketPath: "/d.sock")
+            }
+            rig.model.environment.fingerprint = { _ in
+                XCTFail("git ran in a sandboxed agent's checkout")
+                return nil
+            }
+            rig.model.environment.spawn = { request, _, done in
+                requests.append(request)
+                DispatchQueue.main.async { done(Verify.Ended(state: .passed, exitCode: 0, output: Data(), durationMs: 1)) }
+                return {}
+            }
+            var answered = false
+            switch ask {
+            case "turn": rig.model.turnFinished(pane: rig.pane, root: repo.path)
+            case "narrow":
+                try FileManager.default.createDirectory(at: repo.appendingPathComponent("docs"), withIntermediateDirectories: true)
+                try "x\n".write(to: repo.appendingPathComponent("docs/a.md"), atomically: true, encoding: .utf8)
+                _ = try Self.git(["add", "."], in: repo)
+                _ = try Self.git(["commit", "-qm", "docs"], in: repo)
+                rig.model.runNarrow(rig.pane, root: repo.path, base: base) { _ in answered = true }
+            case "baseline":
+                // Refused while the lookup is on; asked for again after it, below.
+                rig.model.runBaseline(root: repo.path, dir: repo.path, through: 1, pane: rig.pane) { _ in answered = true }
+            default: rig.model.runForPane(rig.pane, root: repo.path, wait: true) { _ in answered = true }
+            }
+            XCTAssertEqual(lookedUp, 0, "\(ask): still being looked up")
+            open = []
+            if ask == "baseline" {
+                let dir = temp.appendingPathComponent("base-checkout")
+                _ = try Self.git(["worktree", "add", "-q", "--detach", dir.path, base], in: repo)
+                settle(rig.model, repo.path) { rig.model.state(for: repo.path).status == .idle }
+                answered = false
+                rig.model.runBaseline(root: repo.path, dir: dir.path, through: 1, pane: rig.pane) { _ in answered = true }
+            }
+            settle(rig.model, repo.path) { ask == "turn" ? !requests.isEmpty : answered }
+            XCTAssertTrue(requests.allSatisfy { $0.profile != nil }, "\(ask): it ran unconfined")
+            XCTAssertEqual(requests.count, 1, ask)
+        }
+    }
+
     func testAStoppedRunIsntReusedAndARunInProgressIsJoined() throws {
         let repo = try makeRepo("join")
         let count = temp.appendingPathComponent("count").path

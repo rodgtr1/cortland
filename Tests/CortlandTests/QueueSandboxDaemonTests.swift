@@ -1,0 +1,483 @@
+import CortlandCore
+import CortlandDaemonProtocol
+import Darwin
+import Foundation
+import XCTest
+
+/// A cortlandd of its own with a repository's queue, and a worker (a script
+/// named claude) that runs `step`, a shell script each test writes.
+class QueueSandboxDaemonCase: XCTestCase {
+    fileprivate var fixture: SandboxFixture!
+    private var processes: [Process] = []
+    private var window: DaemonTestClient?
+
+    fileprivate var repo: String { fixture.workspace }
+    /// Where the worker and its checks leave what they saw: `extra_rw` opens it.
+    fileprivate var marks: String { fixture.root + "/marks" }
+    fileprivate var config: String { fixture.root + "/config.toml" }
+
+    fileprivate static func binary(_ name: String) -> String {
+        Bundle(for: QueueSandboxDaemonCase.self).bundleURL.deletingLastPathComponent().appendingPathComponent(name).path
+    }
+
+    override func setUpWithError() throws {
+        fixture = try SandboxFixture(in: "/tmp")
+        try fixture.makeRepository()
+        try fixture.git("config", "user.name", "Ada Person")
+        try fixture.git("config", "user.email", "ada@example.invalid")
+        try fixture.write("""
+        #!/bin/sh
+        r='\(marks)'
+        ctl='\(Self.binary("cortland-ctl"))'
+        # What an agent's hook says of its state.
+        say() { /usr/bin/printf '{"action":"agent_status","status":"%s","protocol_version":2,"pane_id":"%s"}\\n' \
+            "$1" "$CORTLAND_PANE_ID" | /usr/bin/nc -U "$CORTLAND_SOCKET_PATH" > /dev/null; }
+        say busy
+        sleep 0.5
+        . "$r/step" 2>&1 | tee "$r/said"
+        while :; do sleep 1; done
+
+        """, to: fixture.root + "/bin/claude")
+        chmod(fixture.root + "/bin/claude", 0o755)
+        try fixture.write("", to: marks + "/step")
+    }
+
+    override func tearDown() {
+        window?.close()
+        if let fixture, let fd = try? DaemonSocket.connect(fixture.daemonSocket) {
+            let client = DaemonTestClient(fd: fd)
+            if (try? client.hello()) != nil {
+                try? client.send(.killAll)
+                _ = try? client.next()
+            }
+            client.close()
+        }
+        for process in processes where process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
+        fixture?.remove()
+    }
+
+    fileprivate func start(sandbox: Bool, check: String = "true") throws {
+        try fixture.write("""
+        [approval]
+        mode = "ask"
+        [sandbox]
+        enabled = \(sandbox)
+        extra_rw = ["\(marks)"]
+        [verify]
+        commands = ["\(check)"]
+        [queue]
+        worker = "\(fixture.root)/bin/claude"
+        review = "off"
+
+        """, to: config)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Self.binary("cortlandd"))
+        process.arguments = ["--socket", fixture.daemonSocket, "--control-socket", fixture.controlSocket, "--config", config]
+        // Nothing from the environment: no CORTLAND_ variable of a running Cortland's.
+        process.environment = ["HOME": fixture.home, "PATH": "/usr/bin:/bin", "TMPDIR": fixture.userFolder + "/T",
+                               "SECRET_TOKEN": "leaked", "CORTLAND_DAEMON_BUILD_ID": "one"]
+        process.currentDirectoryURL = URL(fileURLWithPath: fixture.root)
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        processes.append(process)
+        try waitUntil("cortlandd answers") {
+            DaemonSocket.isControlSocketAlive(self.fixture.controlSocket) && (try? DaemonSocket.connect(self.fixture.daemonSocket))
+                .map { close($0) } != nil
+        }
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(fixture.daemonSocket))
+        window = client
+        try client.hello()
+        try client.send(.windowAttach(WindowAttachRequest(controlSocketPath: fixture.controlSocket, configPath: config)))
+        _ = try client.next { if case .windowAttachAck = $0 { return true } else { return nil } }
+    }
+
+    fileprivate func waitUntil(_ what: @autoclosure () -> String, timeout: TimeInterval = 30, _ condition: () throws -> Bool) throws {
+        let deadline = Date() + timeout
+        while Date() < deadline {
+            if try condition() { return }
+            usleep(50_000)
+        }
+        throw DaemonTestError("timed out waiting until \(what()): \(mark("said") ?? "the worker said nothing")")
+    }
+
+    fileprivate func ctl(_ arguments: String...) throws -> (status: Int32, output: String) { try ctl(arguments) }
+
+    fileprivate func ctl(_ arguments: [String]) throws -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Self.binary("cortland-ctl"))
+        process.arguments = arguments
+        process.currentDirectoryURL = URL(fileURLWithPath: repo)
+        process.environment = ["HOME": fixture.home, "PATH": "/usr/bin:/bin", "CORTLAND_SOCKET_PATH": fixture.controlSocket]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    fileprivate func json(_ reply: (status: Int32, output: String), line: UInt = #line) throws -> [String: Any] {
+        XCTAssertEqual(reply.status, 0, reply.output, line: line)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(reply.output.utf8)) as? [String: Any], reply.output, line: line)
+    }
+
+    fileprivate func addReady() throws -> String {
+        try XCTUnwrap(json(ctl("queue", "add", "--title", "Thing", "--done-when", "It works.", "--ready", "Do it."))["id"] as? String)
+    }
+
+    fileprivate func item(_ id: String) -> QueueItem {
+        guard case .success(let it) = Queue.loadItem(Queue.queueDir(repo), id) else { return QueueItem(id: id) }
+        return it
+    }
+
+    fileprivate func waitFor(_ id: String, _ state: QueueState) throws {
+        try waitUntil("\(id) is \(state.rawValue), not \(item(id).state.rawValue) (\(item(id).reason))") { self.item(id).state == state }
+    }
+
+    /// The pane of the item's worker.
+    fileprivate func workerPane(_ id: String) throws -> String {
+        let it = item(id)
+        let file = TaskBoard.tasksDirectory(repositoryRoot: repo, directory: repo).appendingPathComponent(it.task + ".md").path
+        let worker = TaskBoard.loadFullTask(fromFile: file, expectedID: it.task)?.workers.first { $0.id == it.workerId }
+        return try XCTUnwrap(worker?.paneID).uuidString.lowercased()
+    }
+
+    /// `pane sandbox-info` of the item's worker.
+    fileprivate func sandboxInfo(_ id: String) throws -> [String: Any] {
+        let reply = try json(ctl("pane", "sandbox-info", workerPane(id)))
+        return try XCTUnwrap(reply["result"] as? [String: Any], "\(reply)")
+    }
+
+    /// What runs for a report of a docs-only change, in a repository with a
+    /// submodule: "docs" (the narrow check) or "full".
+    fileprivate func checksOfADocsChange(sandbox: Bool) throws -> String? {
+        try fixture.write("#!/bin/sh\necho docs >> '\(marks)/ran'\n", to: repo + "/scripts/check-docs")
+        chmod(repo + "/scripts/check-docs", 0o755)
+        try fixture.write("""
+        commands = ["echo full >> '\(marks)/ran'"]
+        narrow = [{ paths = ["docs"], check = "scripts/check-docs" }]
+        """, to: repo + "/.cortland/verify.toml")
+        try fixture.git("add", ".")
+        let head = try fixture.run(["/usr/bin/git", "rev-parse", "HEAD"]).output.trimmingCharacters(in: .whitespacesAndNewlines)
+        try fixture.git("update-index", "--add", "--cacheinfo", "160000,\(head),vendor/lib")
+        try fixture.git("commit", "-qm", "checks and a submodule")
+        try start(sandbox: sandbox)
+        try fixture.write("""
+        mkdir -p docs && echo more > docs/a.md && git add docs && git commit -qm docs
+        "$ctl" report "Did it."
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .review)
+        XCTAssertEqual(item(id).checks, "pass")
+        return mark("ran")
+    }
+
+    /// Two whole turns of a worker, the first with its report, the second only
+    /// a change. A filter there from before the first says where git takes a
+    /// fingerprint (only that has an index of its own): the folders it did.
+    fileprivate func fingerprintsOfWholeTurns(sandbox: Bool) throws -> (folders: Set<String>, worktree: String) {
+        try fixture.write("* filter=mark\n", to: repo + "/.gitattributes")
+        try fixture.git("add", ".gitattributes")
+        try fixture.git("commit", "-qm", "attributes")
+        try fixture.git("config", "filter.mark.clean", "test -z \"$GIT_INDEX_FILE\" || pwd -P >> '\(marks)/fingerprinted'; cat")
+        try start(sandbox: sandbox, check: "echo run >> '\(marks)/runs'")
+        try fixture.write("""
+        echo one > work.txt
+        git add work.txt && git commit -qm work
+        "$ctl" report "Did it."
+        say done
+        while [ ! -e "$r/go" ]; do sleep 0.1; done
+        say busy
+        sleep 0.5
+        echo two > work.txt
+        say done
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .review)
+        XCTAssertEqual(item(id).checks, "pass", "the report's checks ran")
+        sleep(2)  // what the first turn's end started is through
+        let before = mark("runs") ?? ""
+        try fixture.write("", to: marks + "/go")
+        try waitUntil("the second turn's end ran the checks") { (self.mark("runs") ?? "").count > before.count }
+        sleep(1)
+        XCTAssertEqual(mark("runs"), before + "run\n", "once")
+        let folders = (mark("fingerprinted") ?? "").split(separator: "\n").map(String.init)
+        return (Set(folders), Sandbox.realPath(item(id).worktree))
+    }
+
+    fileprivate func mark(_ name: String) -> String? { fixture.read(marks + "/" + name) }
+}
+
+/// What needs no sandbox to start, so it runs in .cortland/test's.
+final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
+    func testAnUnapprovedUnsandboxedItemIsHeld() throws {
+        try start(sandbox: true)
+        XCTAssertEqual(try json(ctl("queue", "status"))["sandboxed"] as? Bool, true)
+        let id = try addReady()
+        let path = Queue.itemPath(Queue.queueDir(repo), id)
+        try XCTUnwrap(fixture.read(path)).replacingOccurrences(of: "state: ready\n", with: "state: ready\nsandbox: false\n")
+            .write(toFile: path, atomically: true, encoding: .utf8)
+        _ = try ctl("queue", "start")
+        try waitFor(id, .draft)
+        XCTAssertTrue(item(id).reason.contains("sandbox is set in the item file"), item(id).reason)
+        XCTAssertTrue(item(id).task.isEmpty)
+    }
+
+    func testAnAllowedPathIsNeverTheHome() throws {
+        try start(sandbox: true)
+        let id = try addReady()
+        XCTAssertTrue(try ctl("queue", "allow", id, fixture.root + "/nowhere").output.contains("needs an existing absolute path"))
+        try FileManager.default.createSymbolicLink(atPath: fixture.root + "/link", withDestinationPath: fixture.home)
+        for path in ["/", fixture.home, fixture.root + "/link"] {
+            let refused = try ctl("queue", "allow", id, path)
+            XCTAssertTrue(refused.output.contains("would hand the sandbox your whole home"), refused.output)
+        }
+        XCTAssertTrue(try ctl("queue", "allow", id, fixture.home + "/.ssh").output.contains("can't retry an item that's ready"))
+        XCTAssertEqual(item(id).sandboxAllow, [])
+
+        // Named in the item file, it's refused as the item starts.
+        var it = item(id)
+        it.sandboxAllow = [fixture.home]
+        XCTAssertTrue(Queue.sandboxAllowError(it, home: fixture.home).contains("your whole home"))
+        it.sandboxAllow = ["notes"]
+        XCTAssertEqual(Queue.sandboxAllowError(it, home: fixture.home), "sandbox_allow: notes isn't an absolute path")
+        it.sandboxAllow = [fixture.home + "/notes"]
+        XCTAssertEqual(Queue.sandboxAllowError(it, home: fixture.home), "")
+    }
+
+    func testWithTheSandboxOffAnUnchangedSubmoduleStillNarrows() throws {
+        XCTAssertEqual(try checksOfADocsChange(sandbox: false), "docs\n")
+    }
+
+    func testWithTheSandboxOffAWholeTurnIsFingerprinted() throws {
+        let seen = try fingerprintsOfWholeTurns(sandbox: false)
+        XCTAssertTrue(seen.folders.contains(seen.worktree), "\(seen)")
+    }
+
+    /// `[sandbox] enabled = false`: a worker as before, its denials nobody's.
+    func testWithTheSandboxOffNothingChanges() throws {
+        try start(sandbox: false, check: "echo run >> '\(marks)/runs'")
+        XCTAssertEqual(try json(ctl("queue", "status"))["sandboxed"] as? Bool, false)
+        try fixture.write("""
+        echo "author=$GIT_AUTHOR_NAME" > "$r/env"
+        "$ctl" verify --wait > "$r/first"
+        "$ctl" verify --wait > "$r/second"
+        echo 'touch: /x: Operation not permitted'
+        sleep 0.5
+        say done
+        touch "$r/over"
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("its turn ended") { self.mark("over") != nil }
+        XCTAssertEqual(try sandboxInfo(id)["sandboxed"] as? Bool, false)
+        XCTAssertEqual(mark("env"), "author=\n")
+        XCTAssertEqual(mark("runs"), "run\n", "the second reused the first's pass")
+        XCTAssertTrue(mark("second")?.contains("\"reused\"") == true, mark("second") ?? "")
+        sleep(1)
+        XCTAssertEqual(item(id).state, .running)
+    }
+}
+
+/// Workers and checks in the real sandbox. Not inside another one (as
+/// .cortland/test is): run it with swift test, outside Cortland's panes' sockets.
+final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let probe = try fixture.run(["/usr/bin/sandbox-exec", "-p", fixture.sandbox().profile, "/usr/bin/true"])
+        try XCTSkipIf(probe.output.contains("sandbox_apply: Operation not permitted"),
+                      "already in a sandbox: run this class outside one")
+    }
+
+    func testADefaultItemsWorkerRunsSandboxedAndCommits() throws {
+        try start(sandbox: true)
+        try fixture.write("""
+        env > "$r/env"
+        echo work > work.txt
+        { git add work.txt && git commit -qm work; } > "$r/commit" 2>&1
+        git log -1 --format='%an <%ae>|%s' > "$r/log" 2>&1
+        echo proof > "$(dirname "$(git rev-parse --git-common-dir)")/.cortland/queue/reports/$(cat "$r/id")/shot.txt"
+        for f in "$(dirname "$(git rev-parse --git-common-dir)")"/.cortland/tasks/*.md; do echo x >> "$f"; done 2> "$r/task"
+        touch "$r/over"
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        try fixture.write(id, to: marks + "/id")
+        _ = try ctl("queue", "start")
+        try waitUntil("the worker is through") { self.mark("over") != nil }
+        let info = try sandboxInfo(id)
+        XCTAssertEqual(info["sandboxed"] as? Bool, true, "\(info)")
+        XCTAssertEqual(info["root"] as? String, Sandbox.realPath(item(id).worktree))
+        XCTAssertEqual(mark("commit"), "")
+        XCTAssertEqual(mark("log"), "Ada Person <ada@example.invalid>|work\n")
+        let environment = mark("env") ?? ""
+        XCTAssertTrue(environment.contains("GIT_COMMITTER_EMAIL=ada@example.invalid\n"), environment)
+        XCTAssertFalse(environment.contains("SECRET_TOKEN"))
+        XCTAssertEqual(fixture.read(Queue.evidenceDir(Queue.queueDir(repo), id) + "/shot.txt"), "proof\n")
+        XCTAssertTrue(mark("task")?.lowercased().contains("operation not permitted") == true, mark("task") ?? "")
+    }
+
+    func testADenialBlocksTheItemUntilItsFolderIsAllowedOrItRunsUnsandboxed() throws {
+        try start(sandbox: true)
+        try fixture.write("""
+        cat "$HOME/.ssh/id_test" && touch "$r/read"
+        sleep 0.5
+        say done
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .blocked)
+        XCTAssertEqual(Queue.blockedKind(item(id)), "sandbox")
+        XCTAssertTrue(item(id).reason.hasPrefix("sandbox denied: "), item(id).reason)
+        XCTAssertTrue(item(id).reason.contains(".ssh/id_test"), item(id).reason)
+        XCTAssertNil(mark("read"))
+
+        // Allowed, a fresh run can use it.
+        let first = item(id).workerId
+        let allowed = try json(ctl("queue", "allow", id, fixture.home + "/.ssh"))
+        XCTAssertEqual((allowed["sandbox_allow"] as? [String])?.map { Sandbox.realPath($0) }, [fixture.home + "/.ssh"])
+        try waitUntil("the second run read it") { self.mark("read") != nil }
+        try waitUntil("the second run is on the item") { self.item(id).state == .running && self.item(id).workerId != first }
+        XCTAssertEqual(try sandboxInfo(id)["sandboxed"] as? Bool, true)
+
+        // Unsandboxed, it needs no folder.
+        _ = try ctl("queue", "drop", id)
+        try FileManager.default.removeItem(atPath: marks + "/read")
+        let other = try addReady()
+        try waitFor(other, .blocked)
+        XCTAssertEqual(try json(ctl("queue", "retry", other, "--unsandboxed"))["sandbox"] as? Bool, false)
+        try waitUntil("the unsandboxed run read it") { self.mark("read") != nil }
+        try waitFor(other, .running)
+        XCTAssertEqual(try sandboxInfo(other)["sandboxed"] as? Bool, false)
+    }
+
+    /// The worker's own `verify`, twice on the same files.
+    func testItsChecksRunInItsSandboxAndNeverReuseAPass() throws {
+        let check = "echo run >> '\(marks)/runs'; env > '\(marks)/checkenv'; "
+            + "cat '\(fixture.home)/.ssh/id_test' 2> '\(marks)/denied'; true"
+        try start(sandbox: true, check: check)
+        try fixture.write("""
+        "$ctl" verify --wait > "$r/first"
+        "$ctl" verify --wait > "$r/second"
+        touch "$r/over"
+
+        """, to: marks + "/step")
+        _ = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("both runs ended") { self.mark("over") != nil }
+        XCTAssertEqual(mark("runs"), "run\nrun\n", mark("said") ?? "")
+        for name in ["first", "second"] {
+            let reply = try json((0, mark(name) ?? ""))
+            XCTAssertEqual(reply["passed"] as? Int, 1, "\(reply)")
+            XCTAssertNil(reply["reused"])
+            XCTAssertEqual((reply["evidence"] as? [String: Any])?["tree"] as? String, "", "no fingerprint")
+        }
+        XCTAssertTrue(mark("denied")?.contains("Operation not permitted") == true, mark("denied") ?? "")
+        XCTAssertFalse((mark("checkenv") ?? "SECRET_TOKEN").contains("SECRET_TOKEN"))
+    }
+
+    func testAWholeTurnOfASandboxedWorkerRunsItsChecksWithNoFingerprint() throws {
+        XCTAssertEqual(try fingerprintsOfWholeTurns(sandbox: true).folders, [])
+    }
+
+    func testASandboxedWorkersSubmoduleTakesTheFullChecks() throws {
+        XCTAssertEqual(try checksOfADocsChange(sandbox: true), "full\n")
+    }
+
+    /// The worker's pane closes while cortlandd still asks git where its
+    /// checkout is: its checks stay in its sandbox. Git is held by a named
+    /// pipe that worktree's config includes, and a filter says when a
+    /// fingerprint is taken.
+    func testAPaneThatClosesBeforeItsChecksStartLeavesThemInItsSandbox() throws {
+        let check = "echo run >> '\(marks)/runs'; cat '\(fixture.home)/.ssh/id_test' > '\(marks)/leaked'; true"
+        try start(sandbox: true, check: check)
+        try fixture.write("""
+        echo '* filter=mark' > .gitattributes
+        touch "$r/over"
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("the worker is through") { self.mark("over") != nil }
+        let pane = try workerPane(id)
+        sleep(1)  // its turn's start is noted
+
+        // Only a fingerprint has an index of its own: the worktree list runs git status there too.
+        try fixture.git("config", "filter.mark.clean", "test -z \"$GIT_INDEX_FILE\" || touch '\(marks)/fingerprinted'; cat")
+        try fixture.git("config", "extensions.worktreeConfig", "true")
+        let config = repo + "/.git/worktrees/" + (item(id).worktree as NSString).lastPathComponent + "/config.worktree"
+        let pipe = fixture.root + "/pipe"
+        XCTAssertEqual(mkfifo(pipe, 0o600), 0)
+        try fixture.write("[include]\n\tpath = \(pipe)\n", to: config)
+
+        // Opens once git reads the other end, which waits until it closes.
+        func hold() -> Int32 { open(pipe, O_WRONLY | O_NONBLOCK) }
+        // Read once `answered` is fulfilled.
+        nonisolated(unsafe) var reply = (status: Int32(-1), output: "it didn't run")
+        let answered = expectation(description: "verify is answered")
+        nonisolated(unsafe) let test = self
+        DispatchQueue.global().async {
+            if let got = try? test.ctl(["verify", "--pane", pane, "--wait"]) { reply = got }
+            answered.fulfill()
+        }
+        var held: Int32 = -1
+        try waitUntil("git is held") {
+            held = hold()
+            return held >= 0
+        }
+        XCTAssertNil(mark("runs"))
+        XCTAssertEqual(try self.ctl(["pane", "close", pane]).status, 0)
+        try waitUntil("the pane is gone") { try self.ctl(["pane", "sandbox-info", pane]).status != 0 }
+        try fixture.write("", to: config)
+        close(held)
+        let end = Date() + 5
+        while Date() < end, mark("runs") == nil {
+            let more = hold()
+            if more >= 0 { close(more) }
+            RunLoop.main.run(until: Date() + 0.02)
+        }
+        wait(for: [answered], timeout: 20)
+        XCTAssertEqual(mark("runs"), "run\n", reply.output)
+        XCTAssertEqual(mark("leaked"), "", "the check read what its sandbox hides")
+        XCTAssertNil(mark("fingerprinted"), "git ran in the agent's checkout outside its sandbox")
+    }
+
+    /// A failure is compared with the base, whose checks run in the worker's
+    /// sandbox too, in a checkout of their own.
+    func testTheBasesChecksRunInTheWorkersSandbox() throws {
+        let check = "pwd >> '\(marks)/ran'; cat '\(fixture.home)/.ssh/id_test' 2>> '\(marks)/denied'; "
+            + "touch built && rm built && test ! -f broken"
+        try start(sandbox: true, check: check)
+        try fixture.write("""
+        touch broken
+        git add broken && git commit -qm broken
+        "$ctl" report "Did it."
+        touch "$r/over"
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        let baselines = (Queue.queueDir(repo) as NSString).appendingPathComponent("reports/baselines")
+        func kept() -> [String] {
+            ((try? FileManager.default.subpathsOfDirectory(atPath: baselines)) ?? []).filter { $0.hasSuffix(".json") }
+        }
+        try waitUntil("the base's result is kept: \(mark("ran") ?? "nothing ran")") { !kept().isEmpty }
+        let result = try XCTUnwrap(fixture.read(baselines + "/" + kept()[0]))
+        XCTAssertTrue(result.replacingOccurrences(of: " ", with: "").contains("\"sandboxed\":true"), result)
+        let ran = (mark("ran") ?? "").split(separator: "\n").map(String.init)
+        XCTAssertTrue(ran.contains { $0 == Sandbox.realPath(item(id).worktree) }, "\(ran)")
+        XCTAssertTrue(ran.contains { $0 != Sandbox.realPath(item(id).worktree) }, "\(ran)")
+        XCTAssertEqual((mark("denied") ?? "").components(separatedBy: "Operation not permitted").count - 1, ran.count)
+    }
+}

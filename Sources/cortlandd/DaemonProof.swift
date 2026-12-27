@@ -72,6 +72,8 @@ extension DaemonServer {
 
     private func proofRoot(_ s: Session?) -> String {
         guard let s else { return "" }
+        // git runs there outside its sandbox: only where it can't write git's config.
+        if let sandbox = s.sandbox { return sandbox.gitConfigProtected ? sandbox.root : "" }
         return !s.repoRoot.isEmpty ? s.repoRoot : s.currentCwd
     }
 
@@ -134,6 +136,10 @@ extension DaemonServer {
             p = try Proof.fromJSON(req["proof"]?.objectValue ?? [:])
         } catch {
             replyControl(client, ipcFail("\(error)"))
+            return
+        }
+        if client.restricted, p.parts.contains(where: { $0.runs || $0.shoots }) {
+            replyControl(client, ipcFail(SandboxCaller.proofRefusal))
             return
         }
         let caller = callerPane ?? ""
@@ -639,7 +645,7 @@ extension DaemonServer {
     // MARK: - Send it back
 
     func handleSendBack(client: ControlClient, paneId: String, text: String, callerPane: String?) {
-        guard let ref = taskOfWorker(paneId: paneId), var task = tasks[ref.id] else {
+        guard let ref = taskOfWorker(paneId: paneId), var task = tasks[ref.id], mayKnow(client, task: ref.id) else {
             replyControl(client, ipcFail("That pane isn't a task's worker"))
             return
         }
@@ -650,8 +656,12 @@ extension DaemonServer {
         let caller = callerPane ?? ""
         let callerTask = caller.isEmpty ? nil : taskOfWorker(paneId: caller)
         let lead = task.leadPane.uuidString.lowercased()
-        guard caller == lead || callerTask == nil else {
+        guard caller == lead || (callerTask == nil && !client.restricted) else {
             replyControl(client, ipcFail("Only the task's lead, or you, can do that"))
+            return
+        }
+        guard mayDrive(client, worker: task.workers[ref.index]) else {
+            replyControl(client, ipcFail(SandboxCaller.paneRefusal))
             return
         }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

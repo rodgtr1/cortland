@@ -743,6 +743,184 @@ while True:
         XCTAssertEqual(item(repo, id).reason, "the worker's pane closed before it reported; resumed 1 time already")
     }
 
+    /// What widens how an item runs, edited into its file once it started, is
+    /// held at resume as it is at the start.
+    func testResumeRefusesPrivilegedFieldsChangedSinceTheStartUntilTheyreApproved() throws {
+        try startDaemon(queue: "auto_resume = 0\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        let dir = Queue.queueDir(repo.path)
+        let id = try addReady(repo, "Fragile")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let (first, _) = try waitForRun(repo, id)
+        XCTAssertEqual(try ctl(["pane", "close", first], in: repo).code, 0)
+        try waitForState(repo, id, .review)
+
+        let launched = item(repo, id)
+        let changes: [(field: String, make: (inout QueueItem) -> Void)] = [
+            ("sandbox is set", { $0.sandbox = false }),
+            ("sandbox_allow is set", { $0.sandboxAllow = [self.root.path] }),
+        ]
+        for change in changes {
+            var edited = launched
+            change.make(&edited)
+            _ = Queue.saveItem(dir, edited)
+            let refused = try ctl(["queue", "resume", id], in: repo)
+            XCTAssertEqual(refused.code, 1)
+            XCTAssertTrue(refused.err.contains("needs your approval to run: \(change.field)"), refused.err)
+            XCTAssertEqual(item(repo, id).state, .review)
+            XCTAssertEqual(item(repo, id).workerId, launched.workerId)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path + "/runs"), [first + ".json"], "no other worker ran")
+
+        // As it was started, it resumes.
+        _ = Queue.saveItem(dir, launched)
+        XCTAssertEqual(try ctlJSON(["queue", "resume", id], in: repo)["resumed"] as? Bool, true)
+        let (second, _) = try waitForRun(repo, id)
+        XCTAssertNotEqual(second, first)
+        XCTAssertEqual(try ctl(["pane", "close", second], in: repo).code, 0)
+        try waitForState(repo, id, .review)
+
+        // Approved (your Retry unsandboxed), it resumes with the change.
+        _ = try ctlJSON(["queue", "retry", id, "--unsandboxed"], in: repo)
+        try waitForState(repo, id, .running)
+        let (third, _) = try waitForRun(repo, id)
+        XCTAssertEqual(try ctl(["pane", "close", third], in: repo).code, 0)
+        try waitForState(repo, id, .review)
+        XCTAssertFalse(item(repo, id).sandbox)
+        XCTAssertEqual(try ctlJSON(["queue", "resume", id], in: repo)["resumed"] as? Bool, true)
+        XCTAssertNotEqual(try waitForRun(repo, id).0, third)
+    }
+
+    func testAnUnapprovedChangeStopsAnAutomaticResume() throws {
+        try startDaemon(queue: "auto_resume = 1\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        let id = try addReady(repo, "Fragile")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let (pane, _) = try waitForRun(repo, id)
+        var edited = item(repo, id)
+        edited.sandbox = false
+        _ = Queue.saveItem(Queue.queueDir(repo.path), edited)
+        XCTAssertEqual(try ctl(["pane", "close", pane], in: repo).code, 0)
+        try waitForState(repo, id, .review)
+        XCTAssertTrue(item(repo, id).reason.contains("needs your approval to run: sandbox is set"), item(repo, id).reason)
+        XCTAssertEqual(item(repo, id).autoResumes, 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path + "/runs"), [pane + ".json"], "no other worker ran")
+    }
+
+    /// Another repository, with `branch` checked out in its main folder and in
+    /// a worktree, whose git filter leaves a mark when git looks at its files.
+    private func makeOtherRepo(branch: String) throws -> (worktree: String, mark: String) {
+        let other = root.appendingPathComponent("other"), worktree = root.path + "/other-worktree"
+        let mark = root.path + "/other-ran"
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        for args in [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"]] {
+            try git(other, args)
+        }
+        try "* filter=mark\n".write(toFile: other.path + "/.gitattributes", atomically: true, encoding: .utf8)
+        try git(other, ["add", "."])
+        try git(other, ["commit", "-q", "-m", "init"])
+        XCTAssertEqual(try git(other, ["worktree", "add", "-q", "-b", branch, worktree]).code, 0)
+        try git(other, ["config", "filter.mark.clean", "touch '\(mark)'; cat"])
+        // Same size, another time: git status reads the file again, through the filter.
+        func touch(_ at: TimeInterval) throws {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: at)],
+                                                  ofItemAtPath: worktree + "/.gitattributes")
+        }
+        try touch(1_000_000_000)
+        try git(URL(fileURLWithPath: worktree), ["status", "--porcelain"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mark), "git status there runs its filter")
+        try FileManager.default.removeItem(atPath: mark)
+        try touch(1_100_000_000)
+        return (worktree, mark)
+    }
+
+    /// Every field of the item file that says where a resumed worker runs, or
+    /// which run it carries on, must be what the queue started it with.
+    func testResumeRefusesARunTheQueueDidntStart() throws {
+        try startDaemon(queue: "auto_resume = 0\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        let dir = Queue.queueDir(repo.path)
+        let id = try addReady(repo, "Fragile"), otherId = try addReady(repo, "Second")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        for i in [id, otherId] {
+            let (pane, _) = try waitForRun(repo, i)
+            XCTAssertEqual(try ctl(["pane", "close", pane], in: repo).code, 0)
+            try waitForState(repo, i, .review)
+        }
+        let launched = item(repo, id), second = item(repo, otherId)
+        let elsewhere = try makeOtherRepo(branch: launched.branch)
+        func runs() throws -> Int { try FileManager.default.contentsOfDirectory(atPath: root.path + "/runs").count }
+
+        let notItsWorktree = "isn't the worktree of \(id)'s branch", notItsRun = "isn't what its run was started with"
+        let changes: [(what: String, refusal: String, make: (inout QueueItem) -> Void)] = [
+            ("another repository", notItsWorktree, { $0.worktree = elsewhere.worktree }),
+            ("the main checkout", notItsWorktree, { $0.worktree = repo.path; $0.branch = "main" }),
+            ("another item's worktree", notItsWorktree, { $0.worktree = second.worktree }),
+            ("another branch", notItsWorktree, { $0.branch = "main" }),
+            ("another item's worktree and branch", "branch, base or merge_target in the item file \(notItsRun)",
+             { $0.worktree = second.worktree; $0.branch = second.branch }),
+            ("another base", notItsRun, { $0.base = "elsewhere" }),
+            ("something to merge", notItsRun, { $0.mergeTarget = "elsewhere" }),
+            ("another item's run", "task or worker in the item file \(notItsRun)",
+             { $0.task = second.task; $0.workerId = second.workerId }),
+            ("another worker", "task or worker in the item file \(notItsRun)", { $0.workerId = "\(launched.task).9" }),
+            ("another conversation", "conversation in the item file \(notItsRun)", { $0.workerConversation = "claude:9999abcd-5678" }),
+        ]
+        for change in changes {
+            var edited = launched
+            change.make(&edited)
+            _ = Queue.saveItem(dir, edited)
+            let refused = try ctl(["queue", "resume", id], in: repo)
+            XCTAssertEqual(refused.code, 1, change.what)
+            XCTAssertTrue(refused.err.contains(change.refusal), "\(change.what): \(refused.err)")
+            XCTAssertEqual(item(repo, id).state, .review, change.what)
+            XCTAssertEqual(try runs(), 2, "\(change.what): no worker ran")
+        }
+
+        // Send back resumes a gone worker too; its feedback is kept.
+        var edited = launched
+        edited.worktree = elsewhere.worktree
+        _ = Queue.saveItem(dir, edited)
+        let sent = try ctl(["queue", "send-back", id, "Try again."], in: repo)
+        XCTAssertEqual(sent.code, 1)
+        XCTAssertTrue(sent.err.contains(notItsWorktree) && sent.err.contains("feedback wasn't delivered"), sent.err)
+        XCTAssertEqual(try runs(), 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: elsewhere.mark), "git ran in the other repository")
+
+        _ = Queue.saveItem(dir, launched)
+        XCTAssertEqual(try ctlJSON(["queue", "resume", id], in: repo)["resumed"] as? Bool, true)
+        let resumed = try waitForRun(repo, id)
+        XCTAssertEqual(resumed.run.cwd, realPath(launched.worktree))
+
+        // With that one at work, the one before it isn't resumed beside it.
+        _ = Queue.saveItem(dir, launched)
+        let again = try ctl(["queue", "resume", id], in: repo)
+        XCTAssertEqual(again.code, 1)
+        XCTAssertTrue(again.err.contains("still running"), again.err)
+    }
+
+    func testAnAutomaticResumeNeverRunsInAnotherRepository() throws {
+        try startDaemon(queue: "auto_resume = 1\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        let id = try addReady(repo, "Fragile")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let (pane, _) = try waitForRun(repo, id)
+        let elsewhere = try makeOtherRepo(branch: item(repo, id).branch)
+        var edited = item(repo, id)
+        edited.worktree = elsewhere.worktree
+        _ = Queue.saveItem(Queue.queueDir(repo.path), edited)
+        XCTAssertEqual(try ctl(["pane", "close", pane], in: repo).code, 0)
+        try waitForState(repo, id, .review)
+        XCTAssertTrue(item(repo, id).reason.contains("isn't the worktree of \(id)'s branch"), item(repo, id).reason)
+        XCTAssertEqual(item(repo, id).autoResumes, 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path + "/runs"), [pane + ".json"], "no other worker ran")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: elsewhere.mark), "git ran in the other repository")
+    }
+
     // MARK: - Across a restart and a takeover
 
     func testARestartedCortlanddKeepsTheRunnerOnAndResumesTheGoneWorker() throws {

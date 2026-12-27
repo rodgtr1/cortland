@@ -575,6 +575,33 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertFalse(texts(vc.view).contains(QueuePanelViewController.sandboxNotice))
     }
 
+    func testASandboxDenialOffersAFolderAndAnUnsandboxedRun() throws {
+        let d = FakeDaemon()
+        let reason = "sandbox denied: cat: /etc/hosts.d/secret: Operation not permitted"
+        let it: [String: Any] = ["id": "q1", "state": "blocked", "title": "D", "reason": reason, "blocked_kind": "sandbox"]
+        d.replies["queue_show"] = ["ok": true, "result": it.merging(["question": reason]) { $1 }]
+        let (vc, _) = panel(d, items: [it], status: ["sandboxed": true])
+        vc.openDrawer("q1")
+        let shown = texts(vc.view)
+        XCTAssertTrue(shown.contains("THE SANDBOX DENIED SOMETHING"), "\(shown)")
+        var asked: [String] = []
+        vc.askText = { _, _, initial in
+            asked.append(initial)
+            return "/srv/data"
+        }
+        try XCTUnwrap(button(vc.view, "Allow a folder\u{2026}")).performClick(nil)
+        XCTAssertEqual(asked, ["/etc/hosts.d"])
+        XCTAssertEqual(d.asked.last { $0["action"] as? String == "queue_allow" }?["path"] as? String, "/srv/data")
+        try XCTUnwrap(button(vc.view, "Re-run unsandboxed")).performClick(nil)
+        XCTAssertEqual(d.asked.last { $0["action"] as? String == "queue_retry" }?["unsandboxed"] as? Bool, true)
+        // Blocked on anything else: neither.
+        let d2 = FakeDaemon()
+        let (other, _) = panel(d2, items: [["id": "q1", "state": "blocked", "title": "D", "reason": "idle without reporting",
+                                                      "blocked_kind": "idle"]], status: ["sandboxed": true])
+        other.openDrawer("q1")
+        XCTAssertNil(button(other.view, "Re-run unsandboxed"))
+    }
+
     func testRunnerAddAndPlanWork() {
         let d = FakeDaemon()
         let (vc, spy) = panel(d, items: [["id": "q1", "state": "draft", "title": "D"]],

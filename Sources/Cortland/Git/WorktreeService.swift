@@ -29,8 +29,8 @@ nonisolated struct WorktreeService: Sendable {
         self.core = WorktreeCore(runner: git.runner)
     }
 
-    func ensureWorktree(forBranch branch: String, directory: String) throws -> String {
-        try core.ensureWorktree(forBranch: branch, directory: directory)
+    func ensureWorktree(forBranch branch: String, directory: String, sandboxWritable: Bool = false) throws -> String {
+        try core.ensureWorktree(forBranch: branch, directory: directory, sandboxWritable: sandboxWritable)
     }
 
     func removeWorktree(forBranch branch: String, directory: String, force: Bool = false) throws -> String {

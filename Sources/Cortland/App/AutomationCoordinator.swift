@@ -23,6 +23,7 @@ protocol AutomationHost: DiffApprovalHost {
     func automationSplitController(forTab tabID: UUID) -> PaneSplitController?
     /// Returns false when the tab cap refused the tab.
     func automationCreateNewTab(workingDirectory: String?) -> Bool
+    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) -> Bool
     /// Closes the pane without asking, and its tab if it's alone there.
     func automationClosePane(_ pane: PaneModel)
     func automationOpenFile(_ url: URL)
@@ -45,6 +46,7 @@ protocol AutomationHost: DiffApprovalHost {
 
 extension AutomationHost {
     var diffContextLines: Int { DiffConfig().contextLines }
+    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) -> Bool { false }
     func automationClosePane(_ pane: PaneModel) {}
     func automationRaiseAttention(paneID: UUID?, approvals: Bool) {}
     func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {}
@@ -225,16 +227,19 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     // MARK: - Pane names and short ids
 
     /// Every open pane as the resolver sees it, in tab and pane order.
-    func paneDirectory() -> [PaneNames.Pane] {
+    /// - Parameter caller: only the panes it may see, by the worker ids it may know.
+    func paneDirectory(for caller: SandboxedCaller? = nil) -> [PaneNames.Pane] {
         guard let host else { return [] }
         return host.automationTabs.flatMap { tab in
-            tab.panes.map {
+            tab.panes.filter { maySee(caller, $0.id) }.map {
                 PaneNames.Pane(
                     id: $0.id.uuidString.lowercased(),
                     name: $0.name ?? "",
                     tabID: tab.id.uuidString.lowercased(),
                     tabTitle: tab.title,
-                    alias: desk.task(ofWorker: $0.id).flatMap { desk.tasks[$0.id]?.workers[$0.index].id } ?? ""
+                    alias: desk.task(ofWorker: $0.id).flatMap {
+                        mayKnow(caller, task: $0.id) ? desk.tasks[$0.id]?.workers[$0.index].id : nil
+                    } ?? ""
                 )
             }
         }
@@ -242,12 +247,13 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     /// The pane id `ref` names. An id passes through untouched, so each
     /// handler keeps its own not-found message for it.
-    func resolvePane(_ ref: PaneRef) -> Result<UUID, PaneNames.ResolveError> {
+    /// - Parameter caller: only the panes it may see answer to a name.
+    func resolvePane(_ ref: PaneRef, for caller: SandboxedCaller? = nil) -> Result<UUID, PaneNames.ResolveError> {
         switch ref {
         case .id(let id):
             return .success(id)
         case .reference(let reference):
-            return PaneNames.resolve(reference, in: paneDirectory(), allIDs: PaneModel.liveIDs).flatMap { id in
+            return PaneNames.resolve(reference, in: paneDirectory(for: caller), allIDs: PaneModel.liveIDs).flatMap { id in
                 UUID(uuidString: id).map { .success($0) } ?? .failure(PaneNames.ResolveError("Pane not found"))
             }
         }
@@ -303,7 +309,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         return nil
     }
 
-    private func automationPaneInfo(tab: TabModel, pane: PaneModel, controller: PaneSplitController) -> IPCPaneInfo {
+    /// - Parameter caller: who asks; the pane's tasks are left out unless it may know them.
+    private func automationPaneInfo(tab: TabModel, pane: PaneModel, controller: PaneSplitController,
+                                    for caller: SandboxedCaller?) -> IPCPaneInfo {
         let type: String
         switch pane.paneType {
         case .terminal: type = "terminal"
@@ -312,7 +320,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .queue: type = "queue"
         }
         let pid = pane.terminalViewController?.shellProcessID ?? 0
-        let workerRef = desk.task(ofWorker: pane.id)
+        let workerRef = desk.task(ofWorker: pane.id).flatMap { mayKnow(caller, task: $0.id) ? $0 : nil }
         let worker = workerRef.flatMap { desk.tasks[$0.id]?.workers[$0.index] }
         return IPCPaneInfo(
             paneID: pane.id.uuidString.lowercased(),
@@ -330,7 +338,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             worker: worker?.id,
             role: worker.flatMap { $0.role.isEmpty ? nil : $0.role },
             taskStatus: worker?.status,
-            leads: desk.tasks.values.first { $0.leadPane == pane.id && !$0.done }?.id
+            leads: desk.tasks.values.first { $0.leadPane == pane.id && !$0.done && mayKnow(caller, task: $0.id) }?.id,
+            sandboxed: pane.terminalViewController?.sandbox != nil,
+            sandboxRoot: pane.terminalViewController?.sandbox?.workspace
         )
     }
 
@@ -352,11 +362,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         paneReportedAgent[paneID] = known
     }
 
-    private func allAutomationPaneInfo() -> [IPCPaneInfo] {
+    private func allAutomationPaneInfo(_ sandboxedCaller: SandboxedCaller?) -> [IPCPaneInfo] {
         guard let host else { return [] }
         return host.automationTabs.flatMap { tab -> [IPCPaneInfo] in
             guard let controller = host.automationSplitController(forTab: tab.id) else { return [] }
-            return tab.panes.map { automationPaneInfo(tab: tab, pane: $0, controller: controller) }
+            return tab.panes.filter { maySee(sandboxedCaller, $0.id) }
+                .map { automationPaneInfo(tab: tab, pane: $0, controller: controller, for: sandboxedCaller) }
         }
     }
 
@@ -576,14 +587,15 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         onClientDisconnect registerDisconnect: @escaping (@escaping @Sendable () -> Void) -> Void,
         completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
-        ipcServer(server, didReceiveCommand: command, fromProcess: 0,
+        ipcServer(server, didReceiveCommand: command, fromProcess: 0, sandboxedCaller: nil,
                   onClientDisconnect: registerDisconnect, completion: completion)
     }
 
     func ipcServer(
         _ server: IPCServer,
-        didReceiveCommand command: IPCCommandType,
+        didReceiveCommand requested: IPCCommandType,
         fromProcess callerPID: pid_t,
+        sandboxedCaller: SandboxedCaller?,
         onClientDisconnect registerDisconnect: @escaping (@escaping @Sendable () -> Void) -> Void,
         completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
@@ -593,11 +605,18 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         // approval, waits, worktree git shell-outs). `registerDisconnect` is wired
         // for show_diff, which can park indefinitely on a human, and
         // wait_children, whose waiter must not outlive its client.
+        var command = requested
+        if let sandboxedCaller {
+            switch restrict(requested, from: sandboxedCaller) {
+            case .success(let allowed): command = allowed
+            case .failure(let refusal): return completion(IPCResponse(ok: false, error: refusal.message))
+            }
+        }
         switch command {
         case .ping:
             handlePing(completion: completion)
         case .newTab(let cwd):
-            handleNewTab(cwd: cwd, completion: completion)
+            handleNewTab(cwd: cwd, sandboxedCaller: sandboxedCaller, completion: completion)
         case .showDiff(let paneID, let path, let old, let new):
             handleShowDiff(paneID: paneID, path: path, old: old, new: new,
                            registerDisconnect: registerDisconnect, completion: completion)
@@ -612,16 +631,16 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .agentStatus(let paneID, let status):
             handleAgentStatus(paneID: paneID, status: status, completion: completion)
         case .paneList:
-            handlePaneList(completion: completion)
+            handlePaneList(sandboxedCaller: sandboxedCaller, completion: completion)
         case .agentList:
-            handleAgentList(completion: completion)
+            handleAgentList(sandboxedCaller: sandboxedCaller, completion: completion)
         case .agentSummary(let ref):
             var target: UUID?
             if let ref {
                 guard let resolved = resolvedPaneID(ref, orFail: completion) else { return }
                 target = resolved
             }
-            handleAgentSummary(paneID: target, completion: completion)
+            handleAgentSummary(paneID: target, sandboxedCaller: sandboxedCaller, completion: completion)
         case .focusAttention:
             handleFocusAttention(completion: completion)
         case .paneCurrent(let requestedPaneID):
@@ -630,10 +649,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 guard let resolved = resolvedPaneID(requestedPaneID, orFail: completion) else { return }
                 paneID = resolved
             }
-            handlePaneCurrent(paneID: paneID, completion: completion)
-        case .paneSplit(let ref, let direction, let cwd, let command, let focus, let worktree, let name, let report):
+            handlePaneCurrent(paneID: paneID, sandboxedCaller: sandboxedCaller, completion: completion)
+        case .paneSplit(let ref, let direction, let cwd, let command, let focus, let worktree, let name, let report, let sandbox, let sandboxNetwork):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
-            handlePaneSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, worktree: worktree, name: name, report: report, callerPID: callerPID, completion: completion)
+            handlePaneSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, worktree: worktree, name: name, report: report, sandbox: PaneSandboxChoice(sandboxed: sandbox, allowNetwork: sandboxNetwork), callerPID: callerPID, sandboxedCaller: sandboxedCaller, completion: completion)
         case .paneMessage(let ref, let text):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneMessage(to: paneID, text: text, callerPID: callerPID, completion: completion)
@@ -646,13 +665,13 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             handleWaitChildren(lead: lead, timeoutMS: timeoutMS, callerPID: callerPID,
                                registerDisconnect: registerDisconnect, completion: completion)
         case .task(let taskCommand):
-            handleTask(taskCommand, callerPID: callerPID, completion: completion)
+            handleTask(taskCommand, callerPID: callerPID, sandboxedCaller: sandboxedCaller, completion: completion)
         case .paneRename(let ref, let name):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
-            handlePaneRename(paneID: paneID, name: name, completion: completion)
+            handlePaneRename(paneID: paneID, name: name, sandboxedCaller: sandboxedCaller, completion: completion)
         case .paneFocus(let ref):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
-            handlePaneFocus(paneID: paneID, completion: completion)
+            handlePaneFocus(paneID: paneID, sandboxedCaller: sandboxedCaller, completion: completion)
         case .paneClose(let ref, let force):
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handlePaneClose(paneID: paneID, force: force, completion: completion)
@@ -675,7 +694,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             guard let paneID = resolvedPaneID(ref, orFail: completion) else { return }
             handleWaitOutput(paneID: paneID, match: match, timeoutMS: timeoutMS, completion: completion)
         case .worktreeList(let cwd):
-            handleWorktreeList(cwd: cwd, completion: completion)
+            handleWorktreeList(cwd: cwd, sandboxedCaller: sandboxedCaller, completion: completion)
         case .worktreeRemove(let branch, let cwd, let force):
             handleWorktreeRemove(branch: branch, cwd: cwd, force: force, completion: completion)
         case .worktreePrune(let cwd):
@@ -1234,6 +1253,13 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             }
             return
         }
+        let caller: SandboxedCaller?
+        switch sandboxedCaller(forwarded: msg) {
+        case .success(let found): caller = found
+        case .failure(let refusal):
+            sendForwardReply(reqId: reqId, response: IPCResponse(ok: false, error: refusal.message))
+            return
+        }
         guard let data = try? JSONEncoder().encode(msg.request),
               let command = try? JSONDecoder().decode(IPCCommand.self, from: data) else {
             sendForwardReply(reqId: reqId, response: IPCResponse(ok: false, error: "Invalid JSON command"))
@@ -1245,6 +1271,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 IPCServer.shared,
                 didReceiveCommand: parsed,
                 fromProcess: pid_t(msg.peerPid),
+                sandboxedCaller: caller,
                 onClientDisconnect: { _ in },
                 completion: { [weak self] response in
                     DispatchQueue.main.async {
@@ -1306,8 +1333,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         completion(IPCResponse(ok: true, result: result))
     }
 
-    private func handleNewTab(cwd: String?, completion: @escaping @Sendable (IPCResponse) -> Void) {
-        if host?.automationCreateNewTab(workingDirectory: cwd) == true {
+    private func handleNewTab(cwd: String?, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
+        let opened = sandboxedCaller.map {
+            host?.automationCreateNewTab(workingDirectory: cwd, sandbox: PaneSandboxChoice(sandboxed: true, within: $0.sandbox))
+        } ?? host?.automationCreateNewTab(workingDirectory: cwd)
+        if opened == true {
             completion(IPCResponse(ok: true))
         } else {
             completion(IPCResponse(ok: false, error: "Tab limit (\(Limits.maxTabs)) reached; close a tab first"))
@@ -1393,11 +1423,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         terminal.noteStaleAgentStatusHelper(reportedVersion: protocolVersion)
     }
 
-    func ipcServer(_ server: IPCServer, resolvePaneReference reference: String) -> Result<UUID, PaneNames.ResolveError> {
-        resolvePane(.reference(reference))
+    func ipcServer(_ server: IPCServer, resolvePaneReference reference: String,
+                   for caller: SandboxedCaller?) -> Result<UUID, PaneNames.ResolveError> {
+        resolvePane(.reference(reference), for: caller)
     }
 
-    private func handlePaneRename(paneID: UUID, name: String, completion: @escaping @Sendable (IPCResponse) -> Void) {
+    private func handlePaneRename(paneID: UUID, name: String, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
         guard let context = automationPane(id: paneID) else {
             completion(IPCResponse(ok: false, error: "Pane not found"))
             return
@@ -1407,16 +1438,16 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             return
         }
         completion(IPCResponse(result: IPCResult(
-            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller)
+            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller, for: sandboxedCaller)
         )))
     }
 
-    private func handlePaneList(completion: @escaping @Sendable (IPCResponse) -> Void) {
-        completion(IPCResponse(result: IPCResult(panes: allAutomationPaneInfo())))
+    private func handlePaneList(sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
+        completion(IPCResponse(result: IPCResult(panes: allAutomationPaneInfo(sandboxedCaller))))
     }
 
-    private func handleAgentList(completion: @escaping @Sendable (IPCResponse) -> Void) {
-        completion(IPCResponse(result: IPCResult(agents: allAgentInfo())))
+    private func handleAgentList(sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
+        completion(IPCResponse(result: IPCResult(agents: allAgentInfo(sandboxedCaller))))
     }
 
     /// Fleet status for every pane with agent activity — the wire twin of the
@@ -1424,12 +1455,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// idle tabs too): a listed row always names a working, ready, or done
     /// agent. Model and cost come from the same per-pane telemetry the dashboard
     /// reads, so this adds no new tracking.
-    private func allAgentInfo() -> [IPCAgentInfo] {
+    private func allAgentInfo(_ sandboxedCaller: SandboxedCaller?) -> [IPCAgentInfo] {
         guard let host else { return [] }
         let now = Date()
         return host.automationTabs.flatMap { tab -> [IPCAgentInfo] in
             tab.panes.compactMap { pane -> IPCAgentInfo? in
-                guard pane.agentState != .idle else { return nil }
+                guard pane.agentState != .idle, maySee(sandboxedCaller, pane.id) else { return nil }
                 return agentInfo(tab: tab, pane: pane, now: now)
             }
         }
@@ -1446,7 +1477,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             sinceS: max(0, Int(now.timeIntervalSince(pane.agentStateChangedAt))),
             costUSD: usage?.estimatedCostUSD(rates: telemetryRates),
             worktree: pane.isInWorktree ? pane.gitBranch : nil,
-            name: pane.name
+            name: pane.name,
+            sandboxed: pane.terminalViewController?.sandbox != nil,
+            sandboxRoot: pane.terminalViewController?.sandbox?.workspace
         )
     }
 
@@ -1454,7 +1487,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// named pane's even when idle, with the session's title, the directory,
     /// repository and branch, the last reply (read off the main thread), and
     /// a ready agent's question from its screen.
-    private func handleAgentSummary(paneID: UUID?, completion: @escaping @Sendable (IPCResponse) -> Void) {
+    private func handleAgentSummary(paneID: UUID?, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
         var targets: [(tab: TabModel, pane: PaneModel)] = []
         if let paneID {
             guard let context = automationPane(id: paneID) else {
@@ -1464,7 +1497,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             targets = [(context.tab, context.pane)]
         } else {
             targets = (host?.automationTabs ?? []).flatMap { tab in
-                tab.panes.filter { $0.agentState != .idle }.map { (tab, $0) }
+                tab.panes.filter { $0.agentState != .idle && maySee(sandboxedCaller, $0.id) }.map { (tab, $0) }
             }
         }
         struct Pending {
@@ -1534,14 +1567,14 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         completion(IPCResponse(result: result))
     }
 
-    private func handlePaneCurrent(paneID: UUID?, completion: @escaping @Sendable (IPCResponse) -> Void) {
+    private func handlePaneCurrent(paneID: UUID?, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
         let context = paneID.map { automationPane(id: $0) } ?? activeAutomationContext()
         guard let context else {
             completion(IPCResponse(ok: false, error: "Pane not found"))
             return
         }
         completion(IPCResponse(result: IPCResult(
-            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller)
+            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller, for: sandboxedCaller)
         )))
     }
 
@@ -1557,7 +1590,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         worktree: String?,
         name: String?,
         report: Bool = false,
+        sandbox: PaneSandboxChoice = PaneSandboxChoice(),
         callerPID: pid_t = 0,
+        sandboxedCaller: SandboxedCaller? = nil,
         onCreated: (@MainActor (PaneModel) -> Void)? = nil,
         completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
@@ -1565,9 +1600,29 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             completion(IPCResponse(ok: false, error: "Pane not found"))
             return
         }
+        // From a sandboxed pane: a pane in the workspace of the one it splits,
+        // offline if it is, or in a worktree of its own repository.
+        var (cwd, sandbox) = (cwd, sandbox)
+        if let sandboxedCaller {
+            guard mayDrive(sandboxedCaller, paneID), let source = context.pane.terminalViewController?.sandbox else {
+                completion(IPCResponse(ok: false, error: SandboxCaller.paneRefusal))
+                return
+            }
+            switch SandboxCaller.directory(for: sandboxedCaller.sandbox, requested: cwd,
+                                           fallback: context.pane.resolvedWorkingDirectory() ?? "", home: NSHomeDirectory()) {
+            case .success(let folder): cwd = folder
+            case .failure(let refusal):
+                completion(IPCResponse(ok: false, error: refusal.message))
+                return
+            }
+            sandbox = PaneSandboxChoice(
+                sandboxed: true, allowNetwork: sandbox.allowNetwork,
+                within: worktree == nil ? SandboxCaller.sandbox(splitting: source, for: sandboxedCaller.sandbox) : sandboxedCaller.sandbox
+            )
+        }
         var parent: UUID?
         if report {
-            guard let caller = callerPane(callerPID) else {
+            guard let caller = sandboxedCaller?.paneID ?? callerPane(callerPID) else {
                 completion(IPCResponse(ok: false, error: "report needs the request to come from inside a Cortland pane"))
                 return
             }
@@ -1585,16 +1640,36 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             return
         }
         guard let branch = worktree else {
-            completeSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, name: name, onCreated: onCreated, completion: completion)
+            completeSplit(paneID: paneID, direction: direction, cwd: cwd, command: command, focus: focus, name: name, sandbox: sandbox, sandboxedCaller: sandboxedCaller, onCreated: onCreated, completion: completion)
             return
         }
         // Creating the worktree shells out to git (checks out files), so do
         // it off the main thread, then hop back to perform the UI split in
         // the resulting directory.
-        let repoDirectory = context.pane.resolvedWorkingDirectory()
+        var repoDirectory = context.pane.resolvedWorkingDirectory()
             ?? cwd ?? FileManager.default.currentDirectoryPath
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try WorktreeService().ensureWorktree(forBranch: branch, directory: repoDirectory) }
+        // Beside a sandboxed pane, git runs in its repository, not in the
+        // folder it's in, which its agent chooses.
+        let beside = context.pane.terminalViewController?.sandbox
+        if let beside {
+            switch sandboxedCaller.map({ SandboxCaller.worktreeRepository(for: $0.sandbox) })
+                ?? SandboxCaller.worktreeRepository(beside: beside) {
+            case .success(let repository): repoDirectory = repository
+            case .failure(let refusal):
+                completion(IPCResponse(ok: false, error: refusal.message))
+                return
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, repoDirectory, sandbox] in
+            let result = Result {
+                let path = try WorktreeService().ensureWorktree(forBranch: branch, directory: repoDirectory,
+                                                                sandboxWritable: beside != nil)
+                if sandboxedCaller != nil,
+                   let refusal = SandboxCaller.worktreeRefusal(branch: branch, path: path, repository: repoDirectory) {
+                    throw refusal
+                }
+                return path
+            }
             DispatchQueue.main.async {
                 switch result {
                 case .success(let worktreePath):
@@ -1605,7 +1680,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                         completion(IPCResponse(ok: false, error: "Window closed before split completed"))
                         return
                     }
-                    self.completeSplit(paneID: paneID, direction: direction, cwd: worktreePath, command: command, focus: focus, name: name, onCreated: onCreated, completion: completion)
+                    var sandbox = sandbox
+                    sandbox.within = sandbox.within.map { SandboxCaller.sandbox(worktree: worktreePath, for: $0) }
+                    self.completeSplit(paneID: paneID, direction: direction, cwd: worktreePath, command: command, focus: focus, name: name, sandbox: sandbox, sandboxedCaller: sandboxedCaller, onCreated: onCreated, completion: completion)
                 case .failure(let error):
                     completion(IPCResponse(ok: false, error: Self.worktreeErrorMessage(error)))
                 }
@@ -1613,13 +1690,13 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         }
     }
 
-    private func handlePaneFocus(paneID: UUID, completion: @escaping @Sendable (IPCResponse) -> Void) {
+    private func handlePaneFocus(paneID: UUID, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
         guard let context = automationPane(id: paneID), context.controller.focusPane(id: paneID) else {
             completion(IPCResponse(ok: false, error: "Pane not found"))
             return
         }
         completion(IPCResponse(result: IPCResult(
-            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller)
+            pane: automationPaneInfo(tab: context.tab, pane: context.pane, controller: context.controller, for: sandboxedCaller)
         )))
     }
 
@@ -1760,8 +1837,19 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         }
     }
 
-    private func handleWorktreeList(cwd: String?, completion: @escaping @Sendable (IPCResponse) -> Void) {
-        let directory = worktreeDirectory(cwd: cwd)
+    private func handleWorktreeList(cwd: String?, sandboxedCaller: SandboxedCaller?,
+                                    completion: @escaping @Sendable (IPCResponse) -> Void) {
+        let directory: String
+        if let sandbox = sandboxedCaller?.sandbox {
+            guard let root = sandbox.workspace, sandbox.gitConfigProtected else {
+                completion(IPCResponse(ok: false, error: SandboxCaller.worktreeListRefusal))
+                return
+            }
+            directory = root
+        } else {
+            guard let found = worktreeDirectory(cwd: cwd, orFail: completion) else { return }
+            directory = found
+        }
         // Listing runs `git worktree list --porcelain`, so shell out off the
         // main thread and hop back to reply, matching the other worktree verbs.
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1831,7 +1919,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         force: Bool,
         completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
-        let directory = worktreeDirectory(cwd: cwd)
+        guard let directory = worktreeDirectory(cwd: cwd, orFail: completion) else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try WorktreeService().removeWorktree(forBranch: branch, directory: directory, force: force) }
             DispatchQueue.main.async {
@@ -1846,7 +1934,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     }
 
     private func handleWorktreePrune(cwd: String?, completion: @escaping @Sendable (IPCResponse) -> Void) {
-        let directory = worktreeDirectory(cwd: cwd)
+        guard let directory = worktreeDirectory(cwd: cwd, orFail: completion) else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try WorktreeService().pruneWorktrees(directory: directory) }
             DispatchQueue.main.async {
@@ -1992,8 +2080,17 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     /// Resolves the directory a worktree command operates from: an explicit
     /// `--cwd`, else the active pane's working directory, else the process cwd.
-    private func worktreeDirectory(cwd: String?) -> String {
-        cwd
+    /// A sandboxed pane's is its repository, not where it says it is; nil
+    /// after answering that it has none.
+    private func worktreeDirectory(cwd: String?, orFail completion: @escaping @Sendable (IPCResponse) -> Void) -> String? {
+        if cwd == nil, let sandbox = activeAutomationContext()?.pane.terminalViewController?.sandbox {
+            guard let root = sandbox.workspace, sandbox.gitConfigProtected else {
+                completion(IPCResponse(ok: false, error: SandboxCaller.focusedWorktreeRefusal))
+                return nil
+            }
+            return root
+        }
+        return cwd
             ?? activeAutomationContext()?.pane.resolvedWorkingDirectory()
             ?? FileManager.default.currentDirectoryPath
     }
@@ -2010,6 +2107,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         command: [String]?,
         focus: Bool,
         name: String?,
+        sandbox: PaneSandboxChoice,
+        sandboxedCaller: SandboxedCaller?,
         onCreated: (@MainActor (PaneModel) -> Void)? = nil,
         completion: @escaping @Sendable (IPCResponse) -> Void
     ) {
@@ -2022,6 +2121,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             targetPaneID: paneID,
             initialDirectory: cwd,
             command: command,
+            sandbox: sandbox,
             focus: focus
         ) else {
             completion(IPCResponse(ok: false, error: "Unable to split pane (the tab may be at its pane limit)"))
@@ -2033,11 +2133,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         if let name { renamePane(pane, to: name) }
         onCreated?(pane)
         completion(IPCResponse(result: IPCResult(
-            pane: automationPaneInfo(tab: context.tab, pane: pane, controller: context.controller)
+            pane: automationPaneInfo(tab: context.tab, pane: pane, controller: context.controller, for: sandboxedCaller)
         )))
     }
 
     private static func worktreeErrorMessage(_ error: Error) -> String {
-        WorktreeCore.errorMessage(error)
+        if let refusal = error as? SandboxCaller.Refusal { return refusal.message }
+        return WorktreeCore.errorMessage(error)
     }
 }

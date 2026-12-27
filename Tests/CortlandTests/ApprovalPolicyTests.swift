@@ -85,6 +85,18 @@ final class ApprovalPolicyTests: XCTestCase {
         ))
     }
 
+    func testASandboxedPanesWorkspaceIsApproved() {
+        func decide(_ path: String, alwaysAsk: [String] = [], sandboxRoot: String? = "/code/app") -> ApprovalPolicy.Decision {
+            ApprovalPolicy.decide(path: path, mode: .ask, autoAllow: [], alwaysAsk: alwaysAsk, session: SessionApprovals(),
+                                  sandboxRoot: sandboxRoot)
+        }
+        XCTAssertEqual(decide("/code/app/a.swift"), .allow)
+        XCTAssertEqual(decide("/code/app2/a.swift"), .ask(.askMode))
+        XCTAssertEqual(decide("/code/app/../other/a.swift"), .ask(.askMode))
+        XCTAssertEqual(decide("/code/app/.env", alwaysAsk: ["*.env"]), .ask(.alwaysAsk))
+        XCTAssertEqual(decide("/code/app/a.swift", sandboxRoot: nil), .ask(.askMode))
+    }
+
     func testAskSaysWhy() {
         func reason(_ path: String, _ mode: ApprovalMode, project: String? = "/code/app", evidence: String? = nil,
                     alwaysAsk: [String] = []) -> String? {

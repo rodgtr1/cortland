@@ -15,6 +15,9 @@ enum AgentApprovalState {
     /// Canonical provider-neutral mode used by the shell integration fallback.
     static var mode: ApprovalMode = .ask
 
+    /// `[sandbox] auto_approve`, for the mode sandboxed panes read.
+    static var sandboxAutoApprove = true
+
     /// The `--permission-mode` value for Cortland-launched `claude` sessions,
     /// or `nil` for normal prompting.
     static var claudePermissionMode: String?
@@ -36,7 +39,7 @@ enum AgentApprovalState {
     }
 
     static func persistMode(to url: URL = modeFileURL) throws {
-        try PaneLaunch.persistApprovalMode(mode, to: url)
+        try PaneLaunch.persistApprovalModes(mode, sandboxAutoApprove: sandboxAutoApprove, to: url)
     }
 
     /// Restores `url` to the persistent config mode (clearing any per-session

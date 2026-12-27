@@ -307,7 +307,7 @@ extension DaemonServer {
         final class Box { var job: AsyncGitJob? }
         let box = Box()
         let id = runProcessAsync(
-            executable: "/bin/sh", arguments: ["-c", request.command], timeoutMs: request.timeoutSeconds * 1000,
+            executable: request.argv[0], arguments: Array(request.argv.dropFirst()), timeoutMs: request.timeoutSeconds * 1000,
             directory: request.directory, environment: env.map { "\($0.key)=\($0.value)" }, ownGroup: true,
             mergeOutput: true, keepTail: true, maxOutputBytes: Verify.maxOutputBytes, inheritFd: writeEnd
         ) { [weak self] result in
@@ -523,6 +523,7 @@ extension DaemonServer {
     // MARK: - Async worktree workflows (single-threaded, non-blocking)
 
     func findRepositoryRootAsync(from path: String, then completion: @escaping (String?) -> Void) {
+        guard !path.isEmpty else { return completion(nil) }  // git -C "" is cortlandd's own folder
         runGitAsync(arguments: ["-C", path, "rev-parse", "--show-toplevel"]) { result in
             guard result.succeeded else { completion(nil); return }
             let root = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -550,9 +551,13 @@ extension DaemonServer {
         }
     }
 
+    /// - Parameter sandboxWritable: a sandboxed agent can write the files at
+    ///   `directory`. No hook runs, and nothing `.worktreeinclude` names is
+    ///   copied, since a link there could lead out of the sandbox.
     func ensureWorktreeAsync(
         forBranch branch: String,
         directory: String,
+        sandboxWritable: Bool = false,
         then completion: @escaping (Result<String, WorktreeError>) -> Void
     ) {
         guard WorktreeCore.isValidBranchName(branch) else {
@@ -582,9 +587,9 @@ extension DaemonServer {
                     currentDirectory: repoRoot
                 ) { [weak self] verify in
                     guard let self else { return }
-                    let addArgs = verify.succeeded
+                    let addArgs = (sandboxWritable ? ["-c", "core.hooksPath=/dev/null"] : []) + (verify.succeeded
                         ? ["worktree", "add", path, branch]
-                        : ["worktree", "add", "-b", branch, path]
+                        : ["worktree", "add", "-b", branch, path])
                     self.runGitAsync(
                         arguments: addArgs,
                         currentDirectory: repoRoot,
@@ -596,6 +601,7 @@ extension DaemonServer {
                             completion(.failure(.gitFailed(msg.isEmpty ? "git worktree add failed" : msg)))
                             return
                         }
+                        if sandboxWritable { return completion(.success(path)) }
                         self.copyWorktreeIncludedFilesAsync(repoRoot: repoRoot, into: path) {
                             completion(.success(path))
                         }

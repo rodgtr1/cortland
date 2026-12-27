@@ -210,7 +210,7 @@ final class QueuePanelModel {
     var repoName: String { (root as NSString).lastPathComponent }
     var runnerOn: Bool { status["running"]?.boolValue == true }
     var defaultWorker: String { status["default_worker"]?.stringValue ?? "" }
-    /// The Mac has no sandbox yet: workers run unsandboxed in their worktree.
+    /// `[sandbox]` is off: workers run unsandboxed in their worktree.
     var unsandboxed: Bool { status["sandboxed"]?.boolValue != true }
     var counts: Object { view["counts"]?.objectValue ?? [:] }
     /// Nothing at all in the queue: the empty state.

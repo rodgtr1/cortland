@@ -47,10 +47,36 @@ extension DaemonServer {
         // drafts and read, nothing more: a planning agent fills the queue,
         // only you start, accept or send back.
         // So is the pane of a fix's agent, whatever its agent says of itself.
-        let agent = (callerSession.map { $0.runsAgent || Queue.startsFix($0.launchArgv) } ?? false) || (!caller.isEmpty && taskOfWorker(paneId: caller) != nil)
+        // A sandboxed pane counts as one, whatever runs in it.
+        let agent = client.restricted || (callerSession.map { $0.runsAgent || Queue.startsFix($0.launchArgv) } ?? false) || (!caller.isEmpty && taskOfWorker(paneId: caller) != nil)
         if agent && !Queue.agentMay(action) {
             replyControl(client, ipcFail("Not from an agent's pane: there, the queue only adds drafts, proposes "
                 + "plans and reads (add, propose, list, show, status)"))
+            return
+        }
+        // The planning agent's pane leads what it adds; a task's worker's
+        // pane doesn't, and you (no agent) lead nothing.
+        // A proposal records the same pane: it leads what the person adds from it.
+        let adder = (action == "queue_add" || action == "queue_propose") && (callerSession?.runsAgent ?? false)
+            && taskOfWorker(paneId: caller) == nil ? caller : ""
+        // A sandboxed pane has its own repository's queue, and no other.
+        if client.restricted {
+            guard let workspace = sandboxedCaller(client)?.sandbox.workspace else {
+                replyControl(client, ipcFail("A sandboxed pane without a workspace has no queue"))
+                return
+            }
+            switch Queue.sandboxedRoot(workspace) {
+            case .failure(let why):
+                replyControl(client, ipcFail("No queue for this sandboxed pane: \(why.message). A sandboxed pane can only use "
+                    + "its own repository's queue; tell the person."))
+            case .success(let root):
+                if let named = req["repo"]?.stringValue, !named.isEmpty,
+                   !SandboxCaller.isOwnRepository(named, root: root, workspace: workspace) {
+                    replyControl(client, ipcFail("A sandboxed pane can only use its own repository's queue (\(root)), not \(named)"))
+                    return
+                }
+                queueAction(client: client, action: action, req: req, root: root, agent: agent, adder: adder)
+            }
             return
         }
         // Which repository ("Which queue"): the one it names (--repo), else
@@ -68,11 +94,6 @@ extension DaemonServer {
             replyControl(client, ipcFail("Invalid arguments for command: \(action) (cwd: an absolute directory in the repository)"))
             return
         }
-        // The planning agent's pane leads what it adds; a task's worker's
-        // pane doesn't, and you (no agent) lead nothing.
-        // A proposal records the same pane: it leads what the person adds from it.
-        let adder = (action == "queue_add" || action == "queue_propose") && (callerSession?.runsAgent ?? false)
-            && taskOfWorker(paneId: caller) == nil ? caller : ""
         let fromPane = !caller.isEmpty
         runGitAsync(arguments: ["rev-parse", "--path-format=absolute", "--git-common-dir"], currentDirectory: dir) {
             [weak self] result in
@@ -158,7 +179,7 @@ extension DaemonServer {
             if Self.queueFixKeys.contains(where: { req[$0] != nil }) {
                 return queueAddFix(client: client, req: req, root: root, agent: agent, adder: adder)
             }
-            let out = queueAdd(root: root, req: req, agent: agent, adder: adder)
+            let out = queueAdd(root: root, req: req, agent: agent, adder: adder, restricted: client.restricted)
             replyControl(client, out)
             if out["ok"]?.boolValue == true { changed() }
             return
@@ -261,7 +282,7 @@ extension DaemonServer {
 
         case "queue_ready", "queue_unready", "queue_drop", "queue_decide", "queue_accept", "queue_send_back",
              "queue_recheck", "queue_update_base", "queue_ask_agent", "queue_unsent_clear", "queue_overrule",
-             "queue_retry":
+             "queue_retry", "queue_allow":
             break
 
         // Change lead (docs/queue.md, "Change the lead"): yours, so never from
@@ -303,7 +324,7 @@ extension DaemonServer {
         }
         let single = targets.count == 1 && !isStack
         if !single && ["queue_decide", "queue_accept", "queue_send_back", "queue_recheck", "queue_update_base",
-                       "queue_ask_agent", "queue_unsent_clear", "queue_overrule", "queue_retry"].contains(action) {
+                       "queue_ask_agent", "queue_unsent_clear", "queue_overrule", "queue_retry", "queue_allow"].contains(action) {
             return fail("\(action.replacingOccurrences(of: "queue_", with: "")) is for one item, not a stack (\(id))")
         }
         switch action {
@@ -324,7 +345,7 @@ extension DaemonServer {
                 + "(Decide without the reviewer, or cortland-ctl queue decide \(it.id))"
         }
         let beingUpdated = single && queueRunner(root).updating.contains(targets[0].id)
-        if beingUpdated && ["queue_accept", "queue_send_back", "queue_retry"].contains(action) {
+        if beingUpdated && ["queue_accept", "queue_send_back", "queue_retry", "queue_allow"].contains(action) {
             return fail("\(targets[0].id) is being updated onto its base: try again once that's done")
         }
 
@@ -480,12 +501,25 @@ extension DaemonServer {
             reply(res)
             if !marked.isEmpty { changed() }
 
-        case "queue_retry":
+        case "queue_retry", "queue_allow":
             // A fresh run of an item in review, blocked or stale: a new
-            // worktree and branch, from its spec as it is now (`unsandboxed`:
-            // run it without the sandbox, which the Mac doesn't have yet).
+            // worktree and branch, from its spec as it is now. After a
+            // sandbox denial, `queue_allow` lets its sandbox write `path`
+            // (a running one's rules can't change), and `unsandboxed` runs
+            // it without one.
             var it = targets[0]
             let before = it
+            if action == "queue_allow" {
+                let path = Queue.cleanPath((req["path"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+                guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) else {
+                    return fail("queue allow needs an existing absolute path")
+                }
+                if Sandbox.opensHome(path, home: daemonHomeDirectory()) {
+                    return fail("\(path) would hand the sandbox your whole home: allow a folder inside it, or re-run the "
+                        + "item unsandboxed")
+                }
+                if !it.sandboxAllow.contains(path) { it.sandboxAllow.append(path) }
+            }
             if req["unsandboxed"]?.boolValue == true { it.sandbox = false }
             var error = ""
             if !Queue.apply(&it, .retry, error: &error) { return fail(error) }
@@ -863,7 +897,10 @@ extension DaemonServer {
     /// `dryRun`: a proposal's check (queue_propose validates as add would and
     /// creates nothing). `person`: a proposal's Add, the agent's plan limited
     /// as from its pane, then the person's choices applied to each item.
-    func queueAdd(root: String, req: [String: JSONValue], agent: Bool, adder: String, dryRun: Bool = false,
+    /// `leaderless`: that pane has closed, so nobody leads it, whatever its
+    /// `lead:` says: another pane may have the name by now.
+    func queueAdd(root: String, req: [String: JSONValue], agent: Bool, adder: String, restricted: Bool = false,
+                  leaderless: Bool = false, dryRun: Bool = false,
                   person: ((inout QueueItem, Int) -> Void)? = nil) -> [String: JSONValue] {
         let qdir = Queue.queueDir(root)
         let taken: (String) -> Bool = {
@@ -925,9 +962,17 @@ extension DaemonServer {
                 lead = Queue.noLead
                 return ""
             }
+            if leaderless {
+                lead = ""
+                return ""
+            }
+            let ownOnly = "lead: from a sandboxed pane, a stack's lead is that pane or none"
             switch PaneNames.resolve(want, in: paneDirectory()) {
-            case .success(let id): lead = id
+            case .success(let id):
+                if restricted, id != adder { return ownOnly }
+                lead = id
             case .failure(let err):
+                if restricted { return ownOnly }
                 // A pane id stays the lead even when its pane has closed.
                 guard UUID(uuidString: want) != nil else { return "lead: \(want): \(err.message)" }
                 lead = want.lowercased()

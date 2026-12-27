@@ -520,7 +520,7 @@ extension DaemonServer {
             setNonBlockingCloseOnExec(fd)
             var noSigpipe: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, socklen_t(MemoryLayout<Int32>.size))
-            let control = ControlClient(fd: fd, peerPid: pid_t(o["peerPid"]?.intValue ?? 0), deadlineAt: now())
+            let control = controlClient(fd: fd, peerPid: pid_t(o["peerPid"]?.intValue ?? 0), deadlineAt: now())
             control.mode = .parkedApproval(id: id)
             controlClients[fd] = control
             watch(fd, EVFILT_READ)

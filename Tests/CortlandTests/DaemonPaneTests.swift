@@ -548,6 +548,58 @@ final class DaemonPaneTests: XCTestCase {
         waitUntilNoSessions()
     }
 
+    // MARK: - Sandboxed panes
+
+    private func sandboxedPane() throws -> Pane {
+        let model = PaneModel()
+        panes.append(model)
+        model.createTerminalViewController(config: Config(), initialDirectory: root.path,
+                                           command: ["/usr/bin/touch", root.appendingPathComponent("ran").path],
+                                           sandbox: PaneSandboxChoice(sandboxed: true))
+        let terminal = try XCTUnwrap(model.terminalViewController)
+        terminal.loadViewIfNeeded()
+        terminal.view.setFrameSize(NSSize(width: 900, height: 600))
+        terminal.view.layoutSubtreeIfNeeded()
+        let view = try XCTUnwrap(terminal.view.subviews.compactMap { $0 as? LocalProcessTerminalView }.first)
+        return Pane(model: model, terminal: terminal, view: view)
+    }
+
+    /// Never run in this process, however cortlandd is missing.
+    func testASandboxedPaneFailsWithoutCortlandd() throws {
+        let setups: [(String, () throws -> Void)] = [
+            ("turned off", { DaemonPty.launcher = nil }),
+            ("missing", { self.useSocket(self.socketPath, binary: self.root.appendingPathComponent("nothing").path) }),
+            ("cannot spawn", { self.useSocket(self.socketPath); try self.startDaemon(limit: "ulimit -u 1") }),
+        ]
+        for (name, setUp) in setups {
+            try setUp()
+            let exit = expectation(forNotification: .terminalProcessDidExit, object: nil) { $0.userInfo?["exitCode"] as? Int == 127 }
+            let pane = try sandboxedPane()
+            wait(for: [exit], timeout: 20)
+            waitForText("This pane didn't start", in: pane)
+            pane.terminal.send(text: "touch typed\n")
+            RunLoop.main.run(until: Date() + 0.3)
+            XCTAssertFalse(pane.view.process.running, name)
+            XCTAssertFalse(pane.terminal.isProcessRunning, name)
+            XCTAssertNotNil(pane.terminal.sandbox, "\(name): it comes back sandboxed")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("ran").path), name)
+        }
+    }
+
+    /// cortlandd hears that it's sandboxed (its program may not start here: the
+    /// tests can run in a sandbox, which can't hold another).
+    func testASandboxedPanesSessionSaysSo() throws {
+        try startDaemon()
+        let watcher = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        defer { watcher.close() }
+        try watcher.hello()
+        let pane = try sandboxedPane()
+        XCTAssertEqual(pane.terminal.sandbox?.workspace, "/private" + root.path)
+        XCTAssertEqual(pane.terminal.sandbox?.allowNetwork, true)
+        waitUntil("cortlandd ran it") { pane.terminal.shellProcessID > 0 }
+        XCTAssertFalse(pane.view.process.running)
+    }
+
     // MARK: - A daemon that exits as a pane connects
 
     /// Closes its first connections before HelloAck, then passes the rest on.

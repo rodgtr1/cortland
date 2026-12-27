@@ -248,6 +248,69 @@ final class DaemonTakeoverTests: XCTestCase {
         XCTAssertEqual(code, -1, "an adopted program's exit code can't be read, as on Linux")
     }
 
+    /// What a sandboxed pane may do is decided from its session's meta. Its
+    /// program isn't really sandboxed here (SandboxDaemonLiveTests' is).
+    func testASandboxedSessionIsStillSandboxedAfterwards() throws {
+        let pane = "11111111-2222-4333-8444-555555555555", plain = "21111111-2222-4333-8444-555555555555"
+        let rules: JSONValue = .array([.object(["path": .string(root.path + "/work"), "mode": .string("rw")])])
+        try startDaemon(build: "old")
+        try waitForBuild("old")
+        let first = try client()
+        _ = try spawn(first, id: pane, meta: [
+            "paneId": .string(pane), "sandbox": .bool(true), "sandboxRoot": .string(root.path + "/work"),
+            "sandboxAllowNetwork": .bool(false), "sandboxGitConfigProtected": .bool(true), "sandboxRules": rules,
+        ])
+        _ = try spawn(try client(), id: plain, meta: ["paneId": .string(plain)])
+
+        func result(_ request: [String: Any]) throws -> [String: Any] {
+            try XCTUnwrap(try control(request)["result"] as? [String: Any])
+        }
+        func check(_ when: String) throws {
+            let info = try result(["action": "pane_sandbox_info", "pane_id": pane])
+            XCTAssertEqual(info as NSDictionary, [
+                "pane_id": pane, "sandboxed": true, "network": false, "root": root.path + "/work",
+                "rules": [["path": root.path + "/work", "mode": "rw"]],
+            ], when)
+            XCTAssertEqual(try result(["action": "pane_sandbox_info", "pane_id": plain]) as NSDictionary,
+                           ["pane_id": plain, "sandboxed": false], when)
+            for id in [pane, plain] {
+                _ = try control(["action": "agent_status", "pane_id": id, "status": "busy", "protocol_version": 2])
+            }
+            for (action, key) in [("pane_list", "panes"), ("agent_list", "agents")] {
+                let rows = try XCTUnwrap(try result(["action": action])[key] as? [[String: Any]])
+                let row = try XCTUnwrap(rows.first { $0["pane_id"] as? String == pane }, "\(when): \(action)")
+                XCTAssertEqual(row["sandboxed"] as? Bool, true, "\(when): \(action)")
+                XCTAssertEqual(row["sandbox_root"] as? String, root.path + "/work", "\(when): \(action)")
+                let other = try XCTUnwrap(rows.first { $0["pane_id"] as? String == plain }, "\(when): \(action)")
+                XCTAssertEqual(other["sandboxed"] as? Bool, false, "\(when): \(action)")
+                XCTAssertNil(other["sandbox_root"], "\(when): \(action)")
+            }
+            // Its workspace needs no review; the rest of the disk, and other panes, do.
+            func edit(_ path: String, _ id: String) throws -> Int32 {
+                try openControl(["action": "show_diff", "pane_id": id, "path": path, "old": "a", "new": "b"])
+            }
+            XCTAssertEqual(readReply(try edit(root.path + "/work/a", pane))?["accepted"] as? Bool, true, when)
+            let before = try approvals().count
+            _ = try edit(root.path + "/b", pane)
+            _ = try edit(root.path + "/work/a", plain)
+            try waitUntil("both wait for review (\(when))") { try self.approvals().count == before + 2 }
+        }
+        try check("before")
+        try startDaemon(build: "new", takeover: true)
+        try waitForBuild("new")
+        try check("after")
+    }
+
+    func testSandboxAutoApproveCanBeTurnedOff() throws {
+        try "[approval]\nmode = \"ask\"\n[sandbox]\nauto_approve = false\n".write(toFile: configPath, atomically: true, encoding: .utf8)
+        try startDaemon(build: "one")
+        try waitForBuild("one")
+        let pane = "11111111-2222-4333-8444-555555555555"
+        _ = try spawn(try client(), id: pane, meta: ["paneId": .string(pane), "sandbox": .bool(true), "sandboxRoot": .string(root.path)])
+        _ = try openControl(["action": "show_diff", "pane_id": pane, "path": root.path + "/a", "old": "a", "new": "b"])
+        try waitUntil("it waits for review") { try self.approvals().count == 1 }
+    }
+
     func testOutputWrittenWhileNobodyIsAttachedIsKeptAcrossTheTakeover() throws {
         let old = try startDaemon(build: "old")
         try waitForBuild("old")

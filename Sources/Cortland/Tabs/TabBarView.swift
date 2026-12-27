@@ -1,5 +1,18 @@
 import Cocoa
 
+/// The sandboxed things a tab's menu opens.
+enum SandboxedOpen: CaseIterable {
+    case tab, split, offlineSplit
+
+    var title: String {
+        switch self {
+        case .tab: return "New Sandboxed Tab"
+        case .split: return "Split Sandboxed Pane"
+        case .offlineSplit: return "Split Offline Sandboxed Pane"
+        }
+    }
+}
+
 protocol TabBarDelegate: AnyObject {
     func tabBar(_ tabBar: TabBarView, didSelectTab index: Int)
     func tabBar(_ tabBar: TabBarView, didCloseTab index: Int)
@@ -7,6 +20,9 @@ protocol TabBarDelegate: AnyObject {
     func tabBar(_ tabBar: TabBarView, didRenameTab index: Int, to title: String?)
     func tabBar(_ tabBar: TabBarView, didRequestFreshSessionForTab index: Int)
     func tabBar(_ tabBar: TabBarView, didRequestRenamePaneForTab index: Int)
+    /// Whether tab menus offer sandboxed tabs and panes: `[sandbox] enabled`.
+    var tabBarOffersSandbox: Bool { get }
+    func tabBar(_ tabBar: TabBarView, didRequest sandboxed: SandboxedOpen, forTab index: Int)
 }
 
 /// Tab buttons forward mouse-downs to the tab bar so it can distinguish a
@@ -591,31 +607,55 @@ class TabBarView: NSView {
             return
         }
 
+        NSMenu.popUpContextMenu(menu(forTab: button.tag), with: event, for: self)
+    }
+
+    /// A tab's right-click menu.
+    func menu(forTab index: Int) -> NSMenu {
         let menu = NSMenu()
         let renameItem = NSMenuItem(title: "Rename Tab…", action: #selector(renameTabMenuClicked(_:)), keyEquivalent: "")
         renameItem.target = self
-        renameItem.tag = button.tag
+        renameItem.tag = index
         menu.addItem(renameItem)
 
         // Only terminal panes take names, so a tab without one gets no item.
-        if tabs[safe: button.tag]?.panes.contains(where: { $0.paneType == .terminal }) == true {
+        let hasTerminal = tabs[safe: index]?.panes.contains(where: { $0.paneType == .terminal }) == true
+        if hasTerminal {
             let renamePaneItem = NSMenuItem(title: "Rename Pane…", action: #selector(renamePaneMenuClicked(_:)), keyEquivalent: "")
             renamePaneItem.target = self
-            renamePaneItem.tag = button.tag
+            renamePaneItem.tag = index
             menu.addItem(renamePaneItem)
         }
 
         let freshSessionItem = NSMenuItem(title: "Continue in Fresh Session…", action: #selector(freshSessionMenuClicked(_:)), keyEquivalent: "")
         freshSessionItem.target = self
-        freshSessionItem.tag = button.tag
+        freshSessionItem.tag = index
         menu.addItem(freshSessionItem)
+
+        if delegate?.tabBarOffersSandbox == true {
+            menu.addItem(.separator())
+            // The agent view takes no splits.
+            let splits = hasTerminal && tabs[safe: index]?.isAgentView != true
+            for open in SandboxedOpen.allCases where open == .tab || splits {
+                let item = NSMenuItem(title: open.title, action: #selector(sandboxMenuClicked(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = index
+                item.representedObject = open
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+        }
 
         let closeItem = NSMenuItem(title: "Close Tab", action: #selector(closeTabMenuClicked(_:)), keyEquivalent: "")
         closeItem.target = self
-        closeItem.tag = button.tag
+        closeItem.tag = index
         menu.addItem(closeItem)
+        return menu
+    }
 
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    @objc private func sandboxMenuClicked(_ sender: NSMenuItem) {
+        guard let open = sender.representedObject as? SandboxedOpen else { return }
+        delegate?.tabBar(self, didRequest: open, forTab: sender.tag)
     }
 
     @objc private func renameTabMenuClicked(_ sender: NSMenuItem) {

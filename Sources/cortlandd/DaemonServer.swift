@@ -194,6 +194,13 @@ final class Session {
         return ""
     }
 
+    /// How it's sandboxed; nil when it isn't.
+    var sandbox: PaneLaunch.SandboxState? { PaneLaunch.SandboxState(meta: meta) }
+
+    /// Where git looks for its checkout: a sandboxed one's own workspace
+    /// ("" when it has none), since where it says it is may be anywhere.
+    var checkoutDirectory: String { sandbox?.root ?? currentCwd }
+
     /// What its pane was opened to run.
     var launchArgv: [String] { (meta["argv"]?.arrayValue ?? []).compactMap(\.stringValue) }
 
@@ -370,6 +377,9 @@ final class DaemonServer {
 
     // Checks for sessions with no pane (DaemonChecks.swift).
     var headlessChecksModel: HeadlessChecks?
+    /// How forgotten sessions were sandboxed, by pane: checks asked for before
+    /// one went still run in its sandbox.
+    var closedSandboxes: [String: PaneLaunch.SandboxState] = [:]
     /// Each pane's checks as windows were last told, by pane.
     var checksShown: [String: HeadlessChecks.PaneStatus] = [:]
     /// Turns under way in sessions cortlandd checks, by pane.
@@ -379,6 +389,8 @@ final class DaemonServer {
     var checksLater: [() -> Void] = []
     /// config.toml's [verify] table.
     var verifyConfig: VerifyConfig?
+    /// config.toml's [sandbox] table.
+    var sandboxConfig = SandboxConfig()
     /// Heavy checks: at most `[queue] heavy_checks` at once per repository
     /// (DaemonGate.swift).
     var checkGate = CheckGate()
@@ -672,6 +684,13 @@ final class DaemonServer {
             }
             guard DaemonSocket.peerIsSameUser(fd) else {
                 DaemonLog.write("refused a connection from another user")
+                close(fd)
+                continue
+            }
+            // Only Cortland's own windows and daemons talk here. A sandboxed
+            // pane's profile denies it this path; this holds whatever the path.
+            if !SandboxCaller.selfSandboxed, SandboxCaller.isSandboxed(pid: Self.peerPid(of: fd)) {
+                DaemonLog.write("refused a connection from a sandboxed process")
                 close(fd)
                 continue
             }
@@ -1129,6 +1148,7 @@ final class DaemonServer {
     /// Forgets the session, hanging up its child if it is still running.
     func destroy(_ session: Session, paneStillOpen: Bool = false) {
         let wasPresent = sessions.removeValue(forKey: session.id) != nil
+        if let sandbox = session.sandbox { closedSandboxes[session.paneId] = sandbox }
         forget(session.id)
         session.client = nil
         if session.pid > 0 {

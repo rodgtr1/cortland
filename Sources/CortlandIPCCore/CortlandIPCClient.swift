@@ -104,10 +104,14 @@ public final class CortlandIPCClient {
         return try? JSONSerialization.jsonObject(with: response) as? [String: Any]
     }
 
-    /// Connect, write one command, close. No reply expected (telemetry reports).
+    /// Connect, write one command, close. The reply isn't read (telemetry
+    /// reports), but it's waited for, up to a second: Cortland tells which pane
+    /// a request comes from by its process, which must not have ended by then.
     @discardableResult
     public func sendFireAndForget(_ command: [String: Any]) -> Bool {
         guard let fd = openConnection(command, halfCloseWrite: true) else { return false }
+        var reply = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        _ = poll(&reply, 1, 1000)
         close(fd)
         return true
     }

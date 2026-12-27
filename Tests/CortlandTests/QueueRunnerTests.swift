@@ -294,6 +294,12 @@ final class QueueRunnerTests: XCTestCase {
     func testAUsageLimitLineIsFound() {
         XCTAssertFalse(Queue.rateLimitLine("…\nClaude usage limit reached. Your limit will reset at 5pm.\n").isEmpty)
         XCTAssertEqual(Queue.rateLimitLine("all tests passed\n"), "")
+        for denial in ["touch: /etc/x: Operation not permitted", "sandbox-exec: execvp() of 'x' failed",
+                       "Sandbox: git(812) deny(1) file-write-create /etc/x", "Error: EACCES, open '/x'"] {
+            XCTAssertEqual(Queue.sandboxDenialLine("one\n\(denial)\n\n> \n"), denial)
+        }
+        XCTAssertEqual(Queue.sandboxDenialLine("touch: /x: Operation not permi\ntted"), "touch: /x: Operation not permitted")
+        XCTAssertEqual(Queue.sandboxDenialLine("all tests passed\n"), "")
     }
 
     func testAnAPIErrorLineIsFound() {

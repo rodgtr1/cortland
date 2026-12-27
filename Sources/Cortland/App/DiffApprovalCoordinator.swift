@@ -21,6 +21,13 @@ protocol DiffApprovalHost: AnyObject {
     /// can't be resolved (no id, or already closed). Used to scope the Auto
     /// modes to the pane's project, and worktree auto-approve to its checkout.
     func workingDirectory(forPane paneID: UUID?) -> String?
+    /// The workspace of a sandboxed pane, where `[sandbox] auto_approve` lets
+    /// its agent edit; nil for any other pane, or with that off.
+    func approvedSandboxWorkspace(forPane paneID: UUID?) -> String?
+}
+
+extension DiffApprovalHost {
+    func approvedSandboxWorkspace(forPane paneID: UUID?) -> String? { nil }
 }
 
 /// Owns hook diff-approval policy: silent allows, per-pane "approve & remember"
@@ -179,6 +186,7 @@ final class DiffApprovalCoordinator {
             autoAllow: config.autoAllow,
             alwaysAsk: config.alwaysAsk,
             session: sessionApprovals[pane] ?? SessionApprovals(),
+            sandboxRoot: host?.approvedSandboxWorkspace(forPane: pane),
             workingRoot: worktreeRoot(forPane: pane, config: config),
             worktreeAutoApprove: config.worktreeAutoApprove,
             projectRoot: projectRoot(forPane: pane),

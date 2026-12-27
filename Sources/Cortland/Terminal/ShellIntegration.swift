@@ -223,9 +223,12 @@ codex() {
     # approval requests, for the status hooks Codex spawns: the auto-reviewer
     # answers without the human typing, so its PermissionRequest is not a cue to
     # report "needs input".
+    # Codex's own sandbox can't start inside Cortland's.
+    local writable=workspace-write
+    [[ "$CORTLAND_SANDBOX" == 1 ]] && writable=danger-full-access
     case "$mode" in
-        auto) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
-        review) CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review command codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review "$@" ;;
+        auto) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox "$writable" --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+        review) CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review command codex --sandbox "$writable" --ask-for-approval on-request -c approvals_reviewer=auto_review "$@" ;;
         bypass) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox danger-full-access --ask-for-approval never "$@" ;;
         *) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
     esac
@@ -339,9 +342,12 @@ codex() {
     # approval requests, for the status hooks Codex spawns: the auto-reviewer
     # answers without the human typing, so its PermissionRequest is not a cue to
     # report "needs input".
+    # Codex's own sandbox can't start inside Cortland's.
+    local writable=workspace-write
+    [[ "$CORTLAND_SANDBOX" == 1 ]] && writable=danger-full-access
     case "$mode" in
-        auto) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
-        review) CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review command codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review "$@" ;;
+        auto) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox "$writable" --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+        review) CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review command codex --sandbox "$writable" --ask-for-approval on-request -c approvals_reviewer=auto_review "$@" ;;
         bypass) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox danger-full-access --ask-for-approval never "$@" ;;
         *) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
     esac
@@ -449,11 +455,14 @@ done
 # See the interactive wrapper: the status hooks Codex spawns inherit this, and
 # it is the only way they can tell a machine-answered approval request from one
 # the human has to answer.
+# Codex's own sandbox can't start inside Cortland's.
+writable=workspace-write
+[ "$CORTLAND_SANDBOX" = 1 ] && writable=danger-full-access
 case "$mode" in
     auto) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
-        exec codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+        exec codex --sandbox "$writable" --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
     review) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review
-        exec codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review "$@" ;;
+        exec codex --sandbox "$writable" --ask-for-approval on-request -c approvals_reviewer=auto_review "$@" ;;
     bypass) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
         exec codex --sandbox danger-full-access --ask-for-approval never "$@" ;;
     *) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user

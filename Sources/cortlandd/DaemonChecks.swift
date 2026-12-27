@@ -17,6 +17,9 @@ struct TurnWatch {
     /// began; nil until known, or when it couldn't be had.
     var startTree: String?
     var starting = true
+    /// A sandboxed queue worker's: no git looks at its tree out here, so its
+    /// turn counts as one that changed files.
+    var unseen = false
     /// The turn ended before its start was known.
     var finishPending = false
     /// When it ended.
@@ -48,6 +51,18 @@ extension DaemonServer {
             }
             let id = self.runCheckAsync(request, lock: lock, done: done)
             return { [weak self] in self?.cancelProcessAsync(id) }
+        }
+        // Every session, ended ones too: what any sandboxed one wrote in a
+        // checkout runs only in its sandbox.
+        env.confine = { [weak self] root, pane in
+            guard let self else { return .failure(QueueError("cortlandd is ending")) }
+            return Verify.Confinement.of(
+                root: root, own: self.findSession(paneId: pane)?.sandbox ?? self.closedSandboxes[pane],
+                panes: self.orderedSessions().compactMap { s in
+                    s.sandbox.map { Verify.ConfinedPane(id: s.paneId, directory: s.currentCwd, sandbox: $0) }
+                },
+                config: self.sandboxConfig, home: self.daemonHomeDirectory(),
+                controlSocketPath: self.config.controlSocketPath ?? "", daemonSocketPath: self.config.socketPath)
         }
         env.commandEnvironment = { [weak self] in self?.checkEnvironment() ?? [:] }
         // As mail: typed in once an agent is there to read it, kept until then.
@@ -158,8 +173,16 @@ extension DaemonServer {
         if s.hookAuthoritative, next == .working, previous == .done || previous == .idle {
             let id = nextTurnWatch
             nextTurnWatch += 1
+            // git runs there outside its sandbox: only where it can't write git's config.
+            let directory = s.sandbox?.gitConfigProtected == false ? "" : s.checkoutDirectory
+            if isSandboxedQueueWorker(s) {
+                // Its workspace is its worktree, spelled as findRepositoryRootAsync does.
+                let root = directory.isEmpty ? "" : URL(fileURLWithPath: directory).standardizedFileURL.path
+                turnWatches[pane] = TurnWatch(id: id, root: root, starting: false, unseen: true)
+                return
+            }
             turnWatches[pane] = TurnWatch(id: id)
-            findRepositoryRootAsync(from: s.currentCwd) { [weak self] root in
+            findRepositoryRootAsync(from: directory) { [weak self] root in
                 guard let self, self.turnWatches[pane]?.id == id else { return }
                 guard let root, !root.isEmpty else {
                     self.turnWatches[pane]?.starting = false
@@ -191,12 +214,21 @@ extension DaemonServer {
         finishTurn(pane: pane, watch: watch)
     }
 
+    private func isSandboxedQueueWorker(_ s: Session) -> Bool {
+        guard s.sandbox != nil, let ref = taskOfWorker(paneId: s.paneId) else { return false }
+        return tasks[ref.id]?.queueRoot.isEmpty == false
+    }
+
     private func turnStartKnown(pane: String, id: Int) {
         guard let watch = turnWatches[pane], watch.id == id, watch.finishPending else { return }
         finishTurn(pane: pane, watch: watch)
     }
 
     private func finishTurn(pane: String, watch: TurnWatch) {
+        if watch.unseen, !watch.root.isEmpty {
+            turnWatches[pane] = nil
+            return headlessChecks.turnFinished(pane: pane, root: watch.root, endedAt: watch.endedAt)
+        }
         guard let start = watch.startTree, !watch.root.isEmpty else {
             turnWatches[pane] = nil
             headlessChecks.releaseHeld(pane: pane)
@@ -355,7 +387,7 @@ extension DaemonServer {
     /// The session's checks, run here: `answer` gets the whole response.
     func runChecks(session s: Session, wait: Bool, answer: @escaping ([String: JSONValue]) -> Void) {
         let pane = s.paneId
-        findRepositoryRootAsync(from: s.currentCwd) { [weak self] root in
+        findRepositoryRootAsync(from: s.checkoutDirectory) { [weak self] root in
             guard let self else { return answer(ipcFail("cortlandd is ending")) }
             self.headlessChecks.runForPane(pane, root: root ?? "", wait: wait) { reply in
                 answer(Self.checksResponse(reply))

@@ -88,7 +88,7 @@ extension DaemonServer {
         let argv = (s.meta["argv"]?.arrayValue ?? []).compactMap(\.stringValue)
         var conversation = Queue.launchConversation(argv)
         if conversation.isEmpty { conversation = Queue.transcriptConversation(s.logPath ?? "") }
-        // No sandbox on the Mac: no workspace.
+        // Kept in the real home, sandboxed or not: no workspace of its own.
         return (conversation, "")
     }
 
@@ -210,6 +210,12 @@ extension DaemonServer {
     /// task names, else the caller's own repository (right after a restart,
     /// nothing may have loaded it yet). `done` gets "" when none does.
     func queueFindRoot(callerPane: String, _ matches: @escaping (String) -> Bool, _ done: @escaping (String) -> Void) {
+        // A sandboxed pane's own repository, never one its folder leads to.
+        if let sandbox = findSession(paneId: callerPane)?.sandbox {
+            guard let workspace = sandbox.workspace, case .success(let root) = Queue.sandboxedRoot(workspace),
+                  matches(root) else { return done("") }
+            return done(root)
+        }
         var roots = Array(queueRunners.keys)
         for t in tasks.values where !t.done && !t.queueRoot.isEmpty && !roots.contains(t.queueRoot) { roots.append(t.queueRoot) }
         for root in roots where matches(root) { return done(root) }
@@ -629,7 +635,7 @@ extension DaemonServer {
         }
 
         // Else a new agent pane: [queue]'s worker, in the item's worktree,
-        // with the brief in a file it reads. (No sandbox on the Mac.)
+        // with the brief in a file it reads.
         var argv = queueSettings.worker.split(separator: " ").map(String.init)
         if argv.isEmpty {
             putBack()
@@ -668,7 +674,8 @@ extension DaemonServer {
         let cwd = item.worktree.isEmpty ? root : item.worktree
         queueTrustAgyWorktree(root: root, worktree: cwd, argv: argv)
         switch spawnHeadlessSession(paneId: paneId, cwd: cwd, command: argv, name: "",
-                                    worktreeBranch: item.branch.isEmpty ? nil : item.branch, headless: true) {
+                                    worktreeBranch: item.branch.isEmpty ? nil : item.branch, headless: true,
+                                    sandboxed: false) {
         case .failure(let e):
             putBack()
             return ipcFail("Couldn't open an agent's pane: \(e.description)")

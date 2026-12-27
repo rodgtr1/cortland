@@ -62,7 +62,10 @@ public struct WorktreeCore: Sendable {
         )
     }
 
-    public func ensureWorktree(forBranch branch: String, directory: String) throws -> String {
+    /// - Parameter sandboxWritable: a sandboxed agent can write the files at
+    ///   `directory`. No hook runs, and nothing `.worktreeinclude` names is
+    ///   copied, since a link there could lead out of the sandbox.
+    public func ensureWorktree(forBranch branch: String, directory: String, sandboxWritable: Bool = false) throws -> String {
         guard Self.isValidBranchName(branch) else {
             throw WorktreeError.gitFailed("invalid branch name: \(branch)")
         }
@@ -86,9 +89,9 @@ public struct WorktreeCore: Sendable {
             repositoryRoot: repoRoot,
             arguments: ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]
         ).succeeded
-        let arguments = exists
+        let arguments = (sandboxWritable ? ["-c", "core.hooksPath=/dev/null"] : []) + (exists
             ? ["worktree", "add", path, branch]
-            : ["worktree", "add", "-b", branch, path]
+            : ["worktree", "add", "-b", branch, path])
 
         let result = try runGit(repositoryRoot: repoRoot, arguments: arguments)
         guard result.succeeded else {
@@ -96,7 +99,7 @@ public struct WorktreeCore: Sendable {
             throw WorktreeError.gitFailed(message.isEmpty ? "git worktree add failed" : message)
         }
 
-        copyIncludedFiles(repoRoot: repoRoot, into: path)
+        if !sandboxWritable { copyIncludedFiles(repoRoot: repoRoot, into: path) }
         return path
     }
 

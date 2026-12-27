@@ -1,0 +1,108 @@
+import Cocoa
+import CortlandCore
+import XCTest
+@testable import Cortland
+
+/// Preferences > Agents > Sandbox: `[sandbox] enabled` and `allow_network`,
+/// and what turning it on shows.
+@MainActor
+final class PreferencesSandboxTests: XCTestCase {
+    private var path: String!
+
+    override func setUp() async throws {
+        path = NSTemporaryDirectory() + "sandbox-prefs-\(UUID().uuidString)/config.toml"
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent)
+    }
+
+    private func button(_ title: String, _ preferences: PreferencesWindowController) throws -> NSButton {
+        let tabs = try XCTUnwrap(preferences.window?.contentViewController as? NSTabViewController)
+        let view = try XCTUnwrap(tabs.tabViewItems.first { $0.label == "Agents" }?.viewController?.view)
+        return try XCTUnwrap(SidebarPanelFixtures.all(view, NSButton.self).first { $0.title == title })
+    }
+
+    func testTheSwitchesWriteTheConfig() throws {
+        try FileManager.default.createDirectory(
+            atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try """
+        [sandbox]
+        auto_approve = false
+        extra_rw = ["~/notes"]
+
+        [[sandbox.profile]]
+        path = "~/Repos/site"
+        """.write(toFile: path, atomically: true, encoding: .utf8)
+        let preferences = PreferencesWindowController(config: Config.load(from: path))
+        defer { preferences.close() }
+        preferences.configPath = path
+
+        let enabled = try button("Sandbox (experimental)", preferences)
+        let network = try button("Allow network in sandboxed panes", preferences)
+        XCTAssertEqual(enabled.state, .off)
+        XCTAssertEqual(network.state, .on)
+
+        enabled.performClick(nil)
+        network.performClick(nil)
+        var saved = try XCTUnwrap(Config.load(from: path).sandbox)
+        XCTAssertTrue(saved.enabled)
+        XCTAssertFalse(saved.allowNetwork)
+        XCTAssertFalse(saved.autoApprove, "the other keys stay")
+        XCTAssertEqual(saved.extraReadWrite, ["~/notes"])
+        XCTAssertEqual(saved.profiles?.map(\.path), ["~/Repos/site"])
+
+        enabled.performClick(nil)
+        network.performClick(nil)
+        saved = try XCTUnwrap(Config.load(from: path).sandbox)
+        XCTAssertFalse(saved.enabled)
+        XCTAssertTrue(saved.allowNetwork)
+    }
+
+    func testTheTabMenuOffersSandboxedPanesOnlyWhenTheSandboxIsOn() {
+        final class Host: TabBarDelegate {
+            var tabBarOffersSandbox = false
+            var asked: [SandboxedOpen] = []
+            func tabBar(_ tabBar: TabBarView, didSelectTab index: Int) {}
+            func tabBar(_ tabBar: TabBarView, didCloseTab index: Int) {}
+            func tabBar(_ tabBar: TabBarView, didMoveTab fromIndex: Int, to toIndex: Int) {}
+            func tabBar(_ tabBar: TabBarView, didRenameTab index: Int, to title: String?) {}
+            func tabBar(_ tabBar: TabBarView, didRequestFreshSessionForTab index: Int) {}
+            func tabBar(_ tabBar: TabBarView, didRequestRenamePaneForTab index: Int) {}
+            func tabBar(_ tabBar: TabBarView, didRequest open: SandboxedOpen, forTab index: Int) { asked.append(open) }
+        }
+        let host = Host()
+        let bar = TabBarView(frame: NSRect(x: 0, y: 0, width: 600, height: 30))
+        bar.delegate = host
+        bar.updateTabs([TabModel()], activeIndex: 0)
+        let titles = ["New Sandboxed Tab", "Split Sandboxed Pane", "Split Offline Sandboxed Pane"]
+        XCTAssertTrue(bar.menu(forTab: 0).items.allSatisfy { !titles.contains($0.title) })
+
+        host.tabBarOffersSandbox = true
+        let menu = bar.menu(forTab: 0)
+        for title in titles {
+            let index = menu.indexOfItem(withTitle: title)
+            XCTAssertGreaterThanOrEqual(index, 0, title)
+            if index >= 0 { menu.performActionForItem(at: index) }
+        }
+        XCTAssertEqual(host.asked, [.tab, .split, .offlineSplit])
+
+        let agentView = TabModel()
+        agentView.isAgentView = true
+        bar.updateTabs([agentView], activeIndex: 0)
+        XCTAssertEqual(bar.menu(forTab: 0).items.map(\.title).filter(titles.contains), ["New Sandboxed Tab"])
+    }
+
+    func testAPaneHeaderSaysItIsSandboxed() {
+        let header = PaneHeaderView()
+        func labels(_ sandbox: PaneLaunch.SandboxState?) -> [String] {
+            header.update(shortID: "1", name: nil, fullID: "x", sandbox: sandbox)
+            return SidebarPanelFixtures.all(header, NSTextField.self).filter { !$0.isHidden }.map(\.stringValue)
+        }
+        var state = PaneLaunch.SandboxState(root: "/tmp/w", allowNetwork: true, gitConfigProtected: true)
+        XCTAssertTrue(labels(state).contains("Sandboxed"))
+        state.allowNetwork = false
+        XCTAssertTrue(labels(state).contains("Sandboxed · offline"))
+        XCTAssertFalse(labels(nil).contains { $0.hasPrefix("Sandboxed") })
+    }
+}

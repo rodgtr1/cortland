@@ -32,6 +32,9 @@ final class HeadlessChecks {
         /// Starts one check command (`sh -c`, in its own process group, with
         /// CORTLAND_LOCK_FD); its callbacks come on the loop, and the cancel
         /// it returns kills its group.
+        /// The sandbox a root's commands run in: `pane`'s, or that of another
+        /// sandboxed pane at work there. nil: none. Fails when they can't.
+        var confine: (_ root: String, _ pane: String) -> Result<Verify.Confinement?, QueueError> = { _, _ in .success(nil) }
         var spawn: Verify.Spawner = { _, _, done in
             done(Verify.Ended(state: .failed, exitCode: -1, output: Data(), durationMs: 0))
             return {}
@@ -92,15 +95,18 @@ final class HeadlessChecks {
         /// Only its `narrow` check runs, decided against this base.
         let narrow: Verify.Narrowed?
         let narrowRules: [Verify.NarrowRule]
+        /// The sandbox its commands run in; nil: none.
+        let confinement: Verify.Confinement?
 
         init(commands: [Verify.Command], seq: Int, evidence: Verify.Evidence, env: [String: String],
-             narrow: Verify.Narrowed?, narrowRules: [Verify.NarrowRule]) {
+             narrow: Verify.Narrowed?, narrowRules: [Verify.NarrowRule], confinement: Verify.Confinement?) {
             self.commands = commands
             self.seq = seq
             self.evidence = evidence
             self.env = env
             self.narrow = narrow
             self.narrowRules = narrowRules
+            self.confinement = confinement
         }
     }
 
@@ -377,15 +383,24 @@ final class HeadlessChecks {
     @discardableResult
     private func start(_ r: Root, pane: String?, trigger: Trigger, narrow: Verify.Narrowed? = nil) -> Bool {
         guard !r.settings.commands.isEmpty else { return false }
+        let confinement: Verify.Confinement?
+        switch environment.confine(r.root, pane ?? r.pane ?? "") {
+        case .success(let c): confinement = c
+        case .failure(let e):
+            r.status = .error
+            r.reason = e.message
+            return false
+        }
         let commands = narrow.map { [$0.rule.command] } ?? r.settings.commands
         var env = environment.commandEnvironment()
         env["NO_COLOR"] = "1"
         env["CORTLAND_VERIFY"] = "1"
+        if let confinement { env = confinement.environment(env) }
         var evidence = Verify.Evidence.starting(commands, timeoutSeconds: r.settings.timeoutSeconds,
                                                 lockWaitSeconds: r.settings.lockWaitSeconds, environment: env)
         evidence.narrow = narrow?.json
         let run = Run(commands: commands, seq: r.changeSeq, evidence: evidence, env: env, narrow: narrow,
-                      narrowRules: r.settings.narrow)
+                      narrowRules: r.settings.narrow, confinement: confinement)
         r.reason = ""
         r.trigger = trigger
         if let pane { r.pane = pane }
@@ -399,6 +414,7 @@ final class HeadlessChecks {
         // pass is only ever recorded for files as they were when it began.
         environment.later { [weak self, weak run] in
             guard let self, let run, !run.cancelled else { return }
+            if run.confinement != nil { return self.began(root, run: run, tree: nil, revision: "") }
             self.identify(root) { [weak self, weak run] tree, revision in
                 guard let self, let run else { return }
                 self.environment.later { [weak self] in self?.began(root, run: run, tree: tree, revision: revision) }
@@ -408,11 +424,8 @@ final class HeadlessChecks {
     }
 
     /// The working tree (`fingerprint`) and the commit checked out in `root`.
+    /// Never for a sandboxed run (VerifySandbox.swift).
     private func identify(_ root: String, _ done: @escaping (String?, String) -> Void) {
-        // Once the Mac sandboxes agents, a sandboxed run must skip this, as
-        // Linux does (verify.cpp, "A sandboxed agent's checkout isn't
-        // fingerprinted"): its git add -A goes into a nested repository and
-        // runs that repository's clean filter.
         environment.fingerprint(root) { [weak self] tree in
             guard let self else { return }
             Verify.headRevision(git: { [weak self] args, env, next in
@@ -448,7 +461,7 @@ final class HeadlessChecks {
             Verify.CheckRunner.Options(commands: run.commands, directory: root, environment: run.env,
                                        timeoutSeconds: r.settings.timeoutSeconds,
                                        lockWaitSeconds: r.settings.lockWaitSeconds),
-            spawn: environment.spawn, later: environment.later)
+            spawn: run.confinement?.spawner(environment.spawn) ?? environment.spawn, later: environment.later)
         runner.onChange = { [weak self, weak run, weak runner] in
             guard let self, let run, let runner, self.roots[root]?.run === run else { return }
             self.roots[root]?.checks = runner.checks
@@ -471,7 +484,8 @@ final class HeadlessChecks {
         let narrowed = { [weak self] in
             guard let self, let r = self.roots[root], r.run === run, !run.cancelled else { return }
             guard let narrow = run.narrow else { return self.complete(r) }
-            self.narrowFor(root, base: narrow.base, rules: run.narrowRules, fileRoot: r.fileRoot) { [weak self] again in
+            self.narrowFor(root, base: narrow.base, rules: run.narrowRules, fileRoot: r.fileRoot,
+                           sandboxed: run.confinement != nil) { [weak self] again in
                 guard let self, let r = self.roots[root], r.run === run, !run.cancelled else { return }
                 // Its one check says nothing about a change it no longer covers.
                 if !again.ok || again.head != narrow.head || again.rule != narrow.rule { run.evidence.inputsChanged = true }
@@ -486,9 +500,9 @@ final class HeadlessChecks {
         }
     }
 
-    private func narrowFor(_ root: String, base: String, rules: [Verify.NarrowRule], fileRoot: String,
+    private func narrowFor(_ root: String, base: String, rules: [Verify.NarrowRule], fileRoot: String, sandboxed: Bool,
                            done: @escaping (Verify.Narrowed) -> Void) {
-        Verify.narrowFor(root, base: base, rules: rules, fileRoot: fileRoot, git: { [weak self] args, env, next in
+        Verify.narrowFor(root, base: base, rules: rules, fileRoot: fileRoot, sandboxed: sandboxed, git: { [weak self] args, env, next in
             guard let self else { return next(nil) }
             self.environment.gitEnv(root, args, env, next)
         }, done: done)
@@ -661,7 +675,7 @@ final class HeadlessChecks {
             case .idle, .done:
                 guard start(r, pane: pane, trigger: .control) else {
                     changed()
-                    return done(.failed("The checks couldn't start"))
+                    return done(.failed(r.status == .error ? r.reason : "The checks couldn't start"))
                 }
                 changed()
             }
@@ -761,7 +775,8 @@ final class HeadlessChecks {
             return done(.failed("its checks can't run (status: \(r.status.rawValue))"))
         }
         let rules = r.settings.narrow
-        narrowFor(root, base: base, rules: rules, fileRoot: r.fileRoot) { [weak self] got in
+        let sandboxed = Verify.Confinement.applies(environment.confine(root, pane))
+        narrowFor(root, base: base, rules: rules, fileRoot: r.fileRoot, sandboxed: sandboxed) { [weak self] got in
             guard let self else { return }
             guard got.ok else { return done(.failed(got.why)) }
             if self.roots[root]?.run != nil { return again() }  // started meanwhile
@@ -771,7 +786,7 @@ final class HeadlessChecks {
             }
             guard self.start(r, pane: pane, trigger: .control, narrow: got) else {
                 self.changed()
-                return done(.failed("The checks couldn't start"))
+                return done(.failed(r.status == .error ? r.reason : "The checks couldn't start"))
             }
             r.waiters.append(done)
             self.changed()
@@ -785,7 +800,8 @@ final class HeadlessChecks {
     /// `through` commands (or the `narrow` rule's check), with the checks'
     /// environment, timeout and lock budget. Nothing is replayed, reused,
     /// kept or sent. A newer call for the same `dir` replaces this one.
-    func runBaseline(root rootIn: String, dir dirIn: String, through: Int, narrow: String = "",
+    /// `pane`: whose checks these repeat, in its sandbox if it has one.
+    func runBaseline(root rootIn: String, dir dirIn: String, through: Int, narrow: String = "", pane: String = "",
                      done: @escaping (Verify.BaselineOutcome) -> Void) {
         let dir = Verify.cleanPath(dirIn)
         let fail = { [weak self] (why: String) in
@@ -814,9 +830,18 @@ final class HeadlessChecks {
         var env = environment.commandEnvironment()
         env["NO_COLOR"] = "1"
         env["CORTLAND_VERIFY"] = "1"
+        var confinement: Verify.Confinement?
+        if !pane.isEmpty {
+            switch environment.confine(r.root, pane) {
+            case .success(let c): confinement = c?.opening(dir)
+            case .failure(let e): return fail(e.message)
+            }
+        }
+        if let confinement { env = confinement.environment(env) }
         let run = Verify.BaselineRun(
             directory: dir, commands: commands, through: through, timeoutSeconds: r.settings.timeoutSeconds,
-            lockWaitSeconds: r.settings.lockWaitSeconds, environment: env, spawn: environment.spawn,
+            lockWaitSeconds: r.settings.lockWaitSeconds, environment: env, sandboxed: confinement != nil,
+            spawn: confinement?.spawner(environment.spawn) ?? environment.spawn,
             git: { [weak self] args, env, next in
                 guard let self else { return next(nil) }
                 self.environment.gitEnv(dir, args, env, next)

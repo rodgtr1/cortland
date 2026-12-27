@@ -17,6 +17,13 @@ extension Verify {
         public var environment: [String: String]
         public var timeoutSeconds: Int
         public var lockWaitSeconds: Int
+        /// The Seatbelt profile it runs under (`Confinement`); nil: unsandboxed.
+        public var profile: String?
+
+        /// What to start: `sh -c`, in its sandbox.
+        public var argv: [String] {
+            (profile.map { [PaneLaunch.sandboxExec, "-p", $0] } ?? []) + ["/bin/sh", "-c", command]
+        }
 
         public init(command: String, directory: String, environment: [String: String], timeoutSeconds: Int,
                     lockWaitSeconds: Int) {
@@ -423,11 +430,11 @@ final class CheckProcess: @unchecked Sendable {
             &attributes,
             Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)
         )
-        let argv = ["/bin/sh", "-c", request.command]
+        let argv = request.argv
         let envp = env.map { "\($0.key)=\($0.value)" }
         var child: pid_t = 0
         let status = Self.withCStrings(argv) { cArgv in
-            Self.withCStrings(envp) { cEnvp in posix_spawn(&child, "/bin/sh", &actions, &attributes, cArgv, cEnvp) }
+            Self.withCStrings(envp) { cEnvp in posix_spawn(&child, argv[0], &actions, &attributes, cArgv, cEnvp) }
         }
         close(outFds[1])
         // The command has its copy; with this one closed, the pipe ends when it does.

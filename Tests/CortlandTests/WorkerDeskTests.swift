@@ -146,7 +146,7 @@ final class WorkerDeskTests: XCTestCase {
     // MARK: - Parsing
 
     func testParsesWorkerAndTaskVerbs() throws {
-        guard case let .paneSplit(_, _, _, _, focus, _, _, report) = IPCCommandType.from(try decode(
+        guard case let .paneSplit(_, _, _, _, focus, _, _, report, _, _) = IPCCommandType.from(try decode(
             #"{"action":"pane_split","pane_id":"lead","direction":"right","focus":false,"report":true,"command":["swift","test"]}"#
         )) else { return XCTFail("Expected paneSplit") }
         XCTAssertTrue(report)

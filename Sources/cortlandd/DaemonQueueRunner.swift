@@ -10,8 +10,8 @@ import TOMLKit
 // in runner.json and handed to a newer cortlandd (`--takeover`) in the
 // handoff's `queue` slot. It starts ready items in panel order, at most
 // [queue] max_running at once, each on its own branch queue/<id>-<slug> and
-// worktree, after the trust gate. On the Mac a worker runs unsandboxed in its
-// worktree (no sandbox until after 1.0), as a headless worker of cortlandd's:
+// worktree, after the trust gate. With [sandbox] enabled, a worker runs in its
+// worktree's sandbox unless its item says sandbox: false. It's a headless worker of cortlandd's:
 // the window lists it in the Agents inbox, Keep as tab opens it. Starts wait
 // for a window, as on Linux.
 //
@@ -310,8 +310,7 @@ extension DaemonServer {
             "has_checks": .bool(queueRepoHasChecks(root)),
             "default_worker": .string(queueSettings.worker),
             "retain_days": .number(Double(queueSettings.retainDays)),
-            // The Mac has no sandbox yet: queue workers run unsandboxed in their worktree.
-            "sandboxed": .bool(false),
+            "sandboxed": .bool(sandboxConfig.enabled),
         ]
         if !run.why.isEmpty { o["why"] = .string(run.why) }
         if !run.paused.isEmpty { o["paused_why"] = .string(run.paused) }
@@ -587,15 +586,17 @@ extension DaemonServer {
                     .trimmingCharacters(in: .whitespacesAndNewlines)], currentDirectory: root) { [weak self] pinned in
                     guard let self else { return }
                     let baseCommit = pinned.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.queueLaunch(root, item: item, base: base, branch: branch, deps: deps, made: made,
-                                     baseCommit: baseCommit)
+                    self.queueWorkerIdentity(root, item) { [weak self] identity in
+                        self?.queueLaunch(root, item: item, base: base, branch: branch, deps: deps, made: made,
+                                          baseCommit: baseCommit, identity: identity)
+                    }
                 }
             }
         }
     }
 
     private func queueLaunch(_ root: String, item: QueueItem, base: QueueBase, branch: String, deps: [QueueItem],
-                             made: Bool, baseCommit: String) {
+                             made: Bool, baseCommit: String, identity: [String]) {
         let qdir = Queue.queueDir(root)
         func giveUp(_ why: String) {
             queueCouldntStart(root, id: item.id, branch: branch, made: made, at: baseCommit, why: why)
@@ -652,7 +653,7 @@ extension DaemonServer {
             self.pushTaskChange(changed: task)
 
             let spawned = self.queueSpawnWorker(root, task: &task, item: planned, argv: argv, brief: true,
-                                                worktree: worktree, branch: branch, evidence: evidence)
+                                                worktree: worktree, branch: branch, evidence: evidence, identity: identity)
             guard case .success(let pane) = spawned else {
                 if case .failure(let e) = spawned {
                     task.done = true
@@ -729,11 +730,30 @@ extension DaemonServer {
         if !log.isEmpty { DaemonLog.write(log) }
     }
 
+    /// Whether `item`'s worker runs in the sandbox.
+    func queueSandboxes(_ item: QueueItem) -> Bool { item.sandbox && sandboxConfig.enabled }
+
+    /// The person's git identity, as GIT_AUTHOR_* and GIT_COMMITTER_*, for a
+    /// sandboxed worker, whose git may not be able to read it. Empty for any
+    /// other worker, or when git has no name or email.
+    private func queueWorkerIdentity(_ root: String, _ item: QueueItem, then: @escaping ([String]) -> Void) {
+        guard queueSandboxes(item) else { return then([]) }
+        runGitAsync(arguments: ["config", "user.name"], currentDirectory: root) { [weak self] name in
+            guard let self else { return }
+            self.runGitAsync(arguments: ["config", "user.email"], currentDirectory: root) { email in
+                let (name, email) = (name.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+                                     email.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+                guard !name.isEmpty, !email.isEmpty else { return then([]) }
+                then(["AUTHOR", "COMMITTER"].flatMap { ["GIT_\($0)_NAME=\(name)", "GIT_\($0)_EMAIL=\(email)"] })
+            }
+        }
+    }
+
     /// A worker of `task` for `item`, started by cortlandd in its worktree
     /// with no pane (the window lists it), its parent the queue. Returns its
     /// pane id, or why it couldn't start.
     func queueSpawnWorker(_ root: String, task: inout TaskBoard.Task, item: QueueItem, argv baseArgv: [String], brief: Bool,
-                          worktree: String, branch: String, evidence: String) -> Result<String, QueueError> {
+                          worktree: String, branch: String, evidence: String, identity: [String]) -> Result<String, QueueError> {
         var worker = TaskBoard.Worker(
             id: "\(task.id).\(task.nextWorker)", paneID: nil, role: item.id,
             part: Queue.workerPart(item, evidence: evidence), doneWhen: Queue.workerDoneWhen(item),
@@ -749,8 +769,23 @@ extension DaemonServer {
         let taken = orderedSessions().map(\.paneId)
         let paneId = PaneNames.newPaneID(taken: taken).uuidString.lowercased()
         queueTrustAgyWorktree(root: root, worktree: worktree, argv: baseArgv)
-        switch spawnHeadlessSession(paneId: paneId, cwd: worktree, command: argv, name: name,
-                                    worktreeBranch: branch, headless: true) {
+        let sandboxed = queueSandboxes(item)
+        if sandboxed {
+            let refused = Queue.sandboxAllowError(item, home: daemonHomeDirectory())
+            if !refused.isEmpty { return .failure(QueueError(refused)) }
+            // It's writable in there: the queue's own folder, not what a link in its place leads to.
+            let own = Queue.evidenceDir(Sandbox.realPath(Queue.queueDir(root)), item.id)
+            try? FileManager.default.createDirectory(atPath: evidence, withIntermediateDirectories: true)
+            var isDir: ObjCBool = false
+            guard Sandbox.realPath(evidence) == own, FileManager.default.fileExists(atPath: own, isDirectory: &isDir),
+                  isDir.boolValue else { return .failure(QueueError("couldn't make its evidence folder \(evidence)")) }
+        }
+        switch spawnHeadlessSession(
+            paneId: paneId, cwd: worktree, command: argv, name: name, worktreeBranch: branch, headless: true,
+            sandboxed: sandboxed, sandboxReadWrite: item.sandboxAllow + [evidence],
+            sandboxReadOnly: [TaskBoard.tasksDirectory(repositoryRoot: root, directory: root).path],
+            extraEnvironment: identity
+        ) {
         case .failure(let e):
             return .failure(QueueError(e.description))
         case .success(let session):
@@ -914,8 +949,8 @@ extension DaemonServer {
         queueChanged(root)
     }
 
-    /// Its turn ended with no report: a usage limit pauses the runner;
-    /// otherwise its idle clock starts.
+    /// Its turn ended with no report: a usage limit pauses the runner; what
+    /// its sandbox denied, or an API error, blocks the item; otherwise its idle clock starts.
     func queueTurnEnded(_ root: String, _ item: inout QueueItem, pane: String) {
         guard let s = findSession(paneId: pane) else { return }
         let screen = recentRead(of: s, since: nil, lineLimit: 20).text
@@ -928,6 +963,16 @@ extension DaemonServer {
             queueSaveRunner(root)
             queueSkipCheckWait(&item)
             if Queue.apply(&item, .ask, reason: "\(Queue.limitReason): \(limit)") {
+                _ = Queue.saveItem(Queue.queueDir(root), item)
+                queueNeedsYou(root, item, pane: pane)
+            }
+            queueChanged(root)
+            return
+        }
+        let denied = s.sandbox == nil ? "" : Queue.sandboxDenialLine(screen)
+        if !denied.isEmpty {
+            queueSkipCheckWait(&item)
+            if Queue.apply(&item, .ask, reason: "\(Queue.sandboxReason): \(denied)") {
                 _ = Queue.saveItem(Queue.queueDir(root), item)
                 queueNeedsYou(root, item, pane: pane)
             }
@@ -1088,8 +1133,26 @@ extension DaemonServer {
             self.queueWorkerToReview(root, id, reason: reason)
         }
         guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return lookedAt(false) }
-        runGitAsync(arguments: ["status", "--porcelain", "--ignore-submodules=dirty"], currentDirectory: path) { res in
-            lookedAt(res.succeeded && !res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        queueWorktreeError(root, item) { [weak self] wrong in
+            // git status runs what a repository's config names: only in the item's own worktree.
+            guard let self, wrong.isEmpty else { return lookedAt(false) }
+            self.runGitAsync(arguments: ["status", "--porcelain", "--ignore-submodules=dirty"], currentDirectory: path) { res in
+                lookedAt(res.succeeded && !res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    /// Why the item's worktree isn't the one registered for its branch in the
+    /// queue's own repository; "" when it is. Asked in `root`, never in the
+    /// folder the item file names.
+    private func queueWorktreeError(_ root: String, _ it: QueueItem, then: @escaping (String) -> Void) {
+        runGitAsync(arguments: ["worktree", "list", "--porcelain"], currentDirectory: root) { res in
+            let path = Sandbox.realPath(it.worktree)
+            // The first is the main checkout: never an item's.
+            let own = res.succeeded && WorktreeCore.parseWorktrees(porcelain: res.stdout).dropFirst()
+                .contains { $0.branch == it.branch && Sandbox.realPath($0.path) == path }
+            then(own ? "" : "\(it.worktree) isn't the worktree of \(it.id)'s branch (\(it.branch)) in this repository, so its "
+                + "worker can't be resumed there: retry it instead")
         }
     }
 
@@ -1122,8 +1185,14 @@ extension DaemonServer {
         if conversation.isEmpty { conversation = Queue.transcriptConversation(s.logPath ?? "") }
         guard !conversation.isEmpty else { return }
         let qdir = Queue.queueDir(root)
-        guard case .success(var item) = Queue.loadItem(qdir, w.role), item.task == t.id, item.workerId == w.id,
-              item.workerConversation != conversation || !item.workerWorkspace.isEmpty else { return }
+        guard case .success(var item) = Queue.loadItem(qdir, w.role), item.task == t.id, item.workerId == w.id else { return }
+        if w.conversation != conversation {
+            var kept = t
+            kept.workers[ref.index].conversation = conversation
+            tasks[t.id] = kept
+            saveTask(kept)
+        }
+        guard item.workerConversation != conversation || !item.workerWorkspace.isEmpty else { return }
         item.workerConversation = conversation
         item.workerWorkspace = ""
         _ = Queue.saveItem(qdir, item)
@@ -1167,14 +1236,50 @@ extension DaemonServer {
     /// `done` gets "" once it runs, else why not.
     func queueResumeItem(_ root: String, _ id: String, by: String, feedback: String = "", gone: String = "",
                          done: @escaping (String) -> Void) {
+        guard case .success(let item) = Queue.loadItem(Queue.queueDir(root), id) else { return done("No queue item \(id)") }
+        let why = queueResumeError(root, item, automatic: !gone.isEmpty)
+        if !why.isEmpty { return done(why) }
+        let run = queueRunner(root)
+        run.resuming.insert(id)
+        queueWorktreeError(root, item) { [weak self] wrong in
+            guard let self, wrong.isEmpty else {
+                run.resuming.remove(id)
+                return done(wrong)
+            }
+            self.queueWorkerIdentity(root, item) { [weak self] identity in
+                run.resuming.remove(id)
+                self?.queueResumeItem(root, id, checked: item, by: by, feedback: feedback, gone: gone, identity: identity,
+                                      done: done)
+            }
+        }
+    }
+
+    /// `checked`: the item as its worktree was looked at.
+    private func queueResumeItem(_ root: String, _ id: String, checked: QueueItem, by: String, feedback: String, gone: String,
+                                 identity: [String], done: @escaping (String) -> Void) {
         let automatic = !gone.isEmpty
         let qdir = Queue.queueDir(root)
+        // Judged again: git was asked for the identity in between.
         guard case .success(let item) = Queue.loadItem(qdir, id) else { return done("No queue item \(id)") }
         let why = queueResumeError(root, item, automatic: automatic)
         if !why.isEmpty { return done(why) }
+        guard item.worktree == checked.worktree, item.branch == checked.branch else {
+            return done("\(id) changed while its worker was resuming")
+        }
+        // The trust gate again, as in queueStart: the file may have been edited since the item started.
+        let trust = Queue.privilegedTrusted(queueTrustStore, root: root, item: item)
+        guard trust.ok else {
+            return done("\(id) \(trust.why). \(id) has run already, so Retry approves it instead, in a fresh run")
+        }
         guard var task = queueTaskOf(root, item.task) else {
             return done("\(id)'s task \(item.task) couldn't be read back: retry it instead")
         }
+        let mismatch = Queue.resumeMismatch(item, task: task, root: root)
+        if !mismatch.isEmpty { return done(mismatch) }
+        // An earlier worker named in the file, while a later one is at work there.
+        guard !task.workers.contains(where: { w in
+            w.role == id && w.paneID.flatMap { findSession(paneId: $0.uuidString.lowercased()) }.map { $0.exit == nil } == true
+        }) else { return done("\(id)'s worker is still running: open it from the Agents inbox") }
         let argv = Queue.resumeArgv(Queue.workerArgv(item, fallback: queueSettings.worker),
                                     conversation: item.workerConversation,
                                     prompt: automatic ? Queue.autoResumePrompt(item, why: gone) : Queue.resumePrompt(item))
@@ -1184,7 +1289,7 @@ extension DaemonServer {
         run.resuming.insert(id)
         let oldWorker = item.workerId
         let spawned = queueSpawnWorker(root, task: &task, item: item, argv: argv, brief: false, worktree: item.worktree,
-                                       branch: item.branch, evidence: Queue.evidenceDir(qdir, id))
+                                       branch: item.branch, evidence: Queue.evidenceDir(qdir, id), identity: identity)
         run.resuming.remove(id)
         let pane: String
         switch spawned {
