@@ -653,8 +653,16 @@ extension Queue {
             }
             // A blank row starts nothing: the next one does.
             if bare(lines[i]).isEmpty { continue }
-            let joined = bare(rows.joined())
-            if joined.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+            func says(_ text: String, _ pattern: String) -> Bool {
+                text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+            }
+            // Either of Claude's on its own is the whole line: no words go on below.
+            let alone = rows.indices.contains { end in
+                let after = end + 1 < lines.count ? trimmed(lines[end + 1]) : ""
+                return says(bare(lines[i...end].joined()), #"^(notloggedin|pleaserun/login)\.?$"#)
+                    && after.first.map { !$0.isLetter && !$0.isNumber } != false
+            }
+            if alone || says(bare(rows.joined()), pattern) {
                 let text = rows.prefix { !trimmed($0).isEmpty }.map { trimmed($0) }.joined(separator: " ")
                 return String(simplified(text).prefix(300))
             }

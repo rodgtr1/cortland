@@ -63,7 +63,9 @@ class QueueSandboxDaemonCase: XCTestCase {
     }
 
     fileprivate func start(sandbox: Bool, check: String = "true", named: [(name: String, run: String)] = [],
-                           apiKey: String? = nil) throws {
+                           apiKey: String? = nil, allowKey: Bool = true,
+                           profiles: [(path: String, env: String)] = []) throws {
+        let profiled = profiles.map { "[[sandbox.profile]]\npath = \"\($0.path)\"\nenv = [\($0.env)]\n" }.joined()
         let commands = named.isEmpty ? "\"\(check)\"" : named.map { "{ name = \"\($0.name)\", run = \"\($0.run)\" }" }.joined(separator: ", ")
         try fixture.write("""
         [approval]
@@ -71,8 +73,8 @@ class QueueSandboxDaemonCase: XCTestCase {
         [sandbox]
         enabled = \(sandbox)
         extra_rw = ["\(marks)"]
-        env = ["ANTHROPIC_API_KEY"]
-        [verify]
+        env = [\(allowKey ? "\"ANTHROPIC_API_KEY\"" : "")]
+        \(profiled)[verify]
         commands = [\(commands)]
         [queue]
         worker = "\(fixture.root)/bin/claude"
@@ -370,6 +372,9 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
         XCTAssertEqual(item(id).task, "")
         XCTAssertEqual(item(id).branch, "")
         XCTAssertNil(mark("said"), "its worker ran")
+        try waitUntil("the worktree it made is gone") {
+            (try? FileManager.default.contentsOfDirectory(atPath: repo + ".worktrees"))?.isEmpty != false
+        }
 
         try fixture.write(#"{"claudeAiOauth": {}}"#, to: credentials)
         _ = try json(ctl("queue", "retry", id))
@@ -399,6 +404,28 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
         _ = try ctl("queue", "start")
         try waitUntil("\(id) starts, not \(item(id).state.rawValue) (\(item(id).reason))") { !self.item(id).workerId.isEmpty }
         XCTAssertNotEqual(Queue.blockedKind(item(id)), "login")
+    }
+
+    /// The worktree's profile decides, as at launch, not the main checkout's.
+    func testAKeyTheWorktreesProfileAllowsStartsIt() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true, apiKey: "not-a-real-key", allowKey: false,
+                  profiles: [(repo + ".worktrees", "\"ANTHROPIC_API_KEY\"")])
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("\(id) starts, not \(item(id).state.rawValue) (\(item(id).reason))") { !self.item(id).workerId.isEmpty }
+        XCTAssertNotEqual(Queue.blockedKind(item(id)), "login")
+    }
+
+    func testAKeyTheWorktreesProfileKeepsOutIsNoLogin() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true, apiKey: "not-a-real-key", allowKey: false,
+                  profiles: [(repo + ".worktrees", ""), (repo, "\"ANTHROPIC_API_KEY\"")])
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .blocked)
+        XCTAssertEqual(item(id).reason, Queue.loginStartReason)
+        XCTAssertNil(mark("said"), "its worker ran")
     }
 
     func testAnUnsandboxedClaudeStartsWithNoLogin() throws {

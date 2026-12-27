@@ -567,16 +567,6 @@ extension DaemonServer {
             queueChanged(root)
             return
         }
-        // A Claude that can't log in isn't started: it would only say so.
-        if queueLacksLogin(root, item) {
-            item.state = .blocked
-            item.reason = Queue.loginStartReason
-            _ = Queue.saveItem(qdir, item)
-            DaemonLog.write("queue \(root): \(item.id) not started: no login a sandboxed Claude can read")
-            queueNeedsYou(root, item, pane: "")
-            queueTick(root)
-            return
-        }
         run.starting.insert(item.id)
         DaemonLog.write("queue \(root): starting \(item.id) on \(branch) from \(base.branch) at \(base.commit.prefix(12))")
 
@@ -627,6 +617,16 @@ extension DaemonServer {
             }
             guard self.queueStillPicked(qdir, item) else { return giveUp("\(item.id) changed while it was starting") }
             guard self.queueHasWindow else { return giveUp("the Cortland window closed while it was starting") }
+            // A Claude that can't log in isn't started: it would only say so.
+            // Asked of its worktree, whose sandbox profile it would get.
+            if self.queueLacksLogin(worktree, item) {
+                var blocked = item
+                blocked.state = .blocked
+                blocked.reason = Queue.loginStartReason
+                _ = Queue.saveItem(qdir, blocked)
+                self.queueNeedsYou(root, blocked, pane: "")
+                return giveUp(Queue.loginStartReason)  // removes what this launch made
+            }
 
             var planned = item
             planned.branch = branch
@@ -745,11 +745,14 @@ extension DaemonServer {
     func queueSandboxes(_ item: QueueItem) -> Bool { item.sandbox && sandboxConfig.enabled }
 
     /// Whether `item`'s worker would be a sandboxed Claude with no login.
-    private func queueLacksLogin(_ root: String, _ item: QueueItem) -> Bool {
+    private func queueLacksLogin(_ worktree: String, _ item: QueueItem) -> Bool {
         guard queueSandboxes(item), Queue.isClaude(Queue.workerArgv(item, fallback: queueSettings.worker)) else { return false }
         let home = daemonHomeDirectory()
         let base = windowEnv.isEmpty ? ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" } : windowEnv
-        let keep = sandboxConfig.env + (sandboxConfig.profile(workspaceRoot: root, home: home)?.env ?? [])
+        // The profile PaneLaunch picks for a worker starting there.
+        let project = ApprovalPolicy.projectRoot(from: worktree, home: home).map { Sandbox.realPath($0) }
+        let profile = project.flatMap { sandboxConfig.profile(workspaceRoot: $0, home: home) }
+        let keep = sandboxConfig.env + (profile?.env ?? [])
         func name(_ entry: String) -> String { String(entry.prefix { $0 != "=" }) }
         let dropped = Set(Sandbox.environmentToUnset(base.map(name), keep: keep))
         return !Queue.sandboxedClaudeHasLogin(home: home, environment: base.filter { !dropped.contains(name($0)) })
@@ -792,7 +795,7 @@ extension DaemonServer {
         let paneId = PaneNames.newPaneID(taken: taken).uuidString.lowercased()
         queueTrustAgyWorktree(root: root, worktree: worktree, argv: baseArgv)
         let sandboxed = queueSandboxes(item)
-        if queueLacksLogin(root, item) { return .failure(QueueError(Queue.loginStartReason)) }
+        if queueLacksLogin(worktree, item) { return .failure(QueueError(Queue.loginStartReason)) }
         if sandboxed {
             let refused = Queue.sandboxAllowError(item, home: daemonHomeDirectory())
             if !refused.isEmpty { return .failure(QueueError(refused)) }

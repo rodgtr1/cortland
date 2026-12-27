@@ -306,6 +306,8 @@ final class QueueRunnerTests: XCTestCase {
         let box = "\n\n\u{256D}\u{2500}\u{2500}\u{256E}\n\u{2502} > \u{2502}\n\u{2570}\u{2500}\u{2500}\u{256F}\n  ? for shortcuts\n"
         for screen in ["> Do it\n  \u{23BF}  Not logged in \u{00B7} Please run /login",
                        "\u{23FA} Not logged in \u{00B7} Run /login",
+                       "  \u{23BF}  Not logged in", "Please run /login", "Not logged in.",
+                       "  \u{23BF}  Not\n     logged\n     in", "Please run\n/login", "Please run /lo\ngin",
                        "Please run /login \u{00B7} API Error: 401 authentication_error",
                        // Narrow rows: wrapped at a word, and through one.
                        "  \u{23BF}  Not logged\n     in \u{00B7} Please\n     run /login",
@@ -315,11 +317,13 @@ final class QueueRunnerTests: XCTestCase {
                        "Error: authentication required. Run 'agy' to log in, then retry."] {
             XCTAssertFalse(Queue.loginLine(screen + box).isEmpty, screen)
         }
+        XCTAssertEqual(Queue.loginLine("> Do it\n  Not logged in\n\u{256D}\u{2500}\u{256E}\n"), "Not logged in \u{256D}\u{2500}\u{256E}")
         XCTAssertEqual(Queue.loginLine("> Do it\n  Not logged in \u{00B7} Please\n  run /login\n\n> \n"),
                        "Not logged in \u{00B7} Please run /login")
         for screen in ["all tests passed", "I added a check for \"Not logged in \u{00B7} Please run /login\".",
                        "  42 +    print(\"Not logged in \u{00B7} Please run /login\")",
-                       "+ Not logged in \u{00B7} Please run /login", "Not logged in to the registry, so I skipped the push."] {
+                       "+ Not logged in \u{00B7} Please run /login", "Not logged in to the registry, so I skipped the push.",
+                       "Not logged in\nto the registry, so I skipped the push.", "Please run /login\nbefore you push."] {
             XCTAssertEqual(Queue.loginLine(screen + box), "", screen)
         }
         var it = QueueItem(id: "q1")
