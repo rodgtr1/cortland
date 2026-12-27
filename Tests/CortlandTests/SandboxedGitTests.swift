@@ -1025,6 +1025,47 @@ final class SandboxedGitTests: XCTestCase {
             XCTAssertTrue(said.contains("these files use one: a.bin"), "\(what): \(said)")
             try assertNothingWasMade(branchKept: exists, what)
         }
+
+        // A relative path is from the new worktree: there's no such file from here.
+        try FileManager.default.removeItem(atPath: root + "/attributes")
+        let beside = (addedPath as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: beside, withIntermediateDirectories: true)
+        try "*.bin filter=trap\n".write(toFile: beside + "/attrs", atomically: true, encoding: .utf8)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: work + "/../attrs"))
+        for path in ["../attrs", "./../attrs"] {
+            try eachWorktree(config: filterConfig + "[core]\n\tattributesFile = \(path)\n", plain: ["filter"], guarded: assertRefused)
+        }
+    }
+
+    /// HEAD in the new worktree's config is its own commit, not this checkout's.
+    func testAttributesFromATreeBeforeTheNewBranchsCommitCount() throws {
+        try GitTrap.git(work, "checkout", "-q", "-b", "ahead")
+        try commitFiltered()
+        try commitFiltered("")
+        try GitTrap.git(work, "checkout", "-q", "main")
+        let mine = root + "/mine.gitconfig"
+        try GitTrap.git(work, "config", "includeIf.onbranch:new.path", mine)
+        try withDaemon { pane in
+            for tree in ["HEAD~1", "@~1"] {
+                try (filterConfig + "[attr]\n\ttree = \(tree)\n").write(toFile: mine, atomically: true, encoding: .utf8)
+                for maker in Maker.allCases {
+                    try? FileManager.default.removeItem(atPath: SandboxedCheckouts.path)
+                    SandboxedCheckouts.path = SandboxedCheckouts.path
+                    try GitTrap.git(work, "branch", "new", "ahead")
+                    _ = trap.sprung()
+                    XCTAssertEqual(try add(maker, pane), "")
+                    XCTAssertEqual(trap.sprung(), ["filter"], "with no sandbox, \(tree) \(maker)")
+                    try removeAdded()
+
+                    try sandboxed()
+                    try GitTrap.git(work, "branch", "new", "ahead")
+                    _ = trap.sprung()
+                    try assertRefused(true, "\(tree) \(maker)", add(maker, pane))
+                    XCTAssertEqual(trap.sprung(), [])
+                    try removeAdded()
+                }
+            }
+        }
     }
 
     private func assertRefused(_ exists: Bool, _ what: String, _ said: String) throws {

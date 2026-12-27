@@ -583,6 +583,21 @@ public enum SandboxedGit {
                     || printf 'whatever uses filter %s\0' "$f")
         done
     }
+    # The file a new worktree at $made takes $1, a core.attributesFile, to be.
+    # It isn't there yet, so the way out of it is worked out by name.
+    from_made() {
+        local path=${1#:(optional)} at=$made
+        case $path in ''|/*|'~'*|'%('*) printf %s "$path"; return ;; esac
+        while :; do
+            case $path in
+            /*) path=${path#/} ;;
+            ./*) path=${path#./} ;;
+            ../*) path=${path#../} at=${at%/*} ;;
+            *) break ;;
+            esac
+        done
+        printf %s "$at/$path"
+    }
     names() {
         local out= i=0 path
         for path in "${filtered[@]}"; do
@@ -638,12 +653,20 @@ public enum SandboxedGit {
             commit=${rest[1]:-HEAD}
             # Its config can name other attributes than this checkout's, or
             # leave git's default where this one's doesn't.
+            made=${rest[0]%/}
+            case $made in /*) ;; *) fail "it needs the worktree's full path" ;; esac
+            made=$(/bin/realpath "${made%/*}/" 2>/dev/null || printf %s "${made%/*}")/${made##*/}
             sources=("$commit") attributes=("${XDG_CONFIG_HOME:-$HOME/.config}/git/attributes")
             for file in "${files[@]}"; do
                 [ -e "$file" ] || continue
-                while IFS= read -r -d '' value; do attributes+=("$value"); done \
+                while IFS= read -r -d '' value; do attributes+=("$(from_made "$value")"); done \
                     < <(alone config --file "$file" --null --get-all core.attributesFile)
                 while IFS= read -r -d '' value; do
+                    # Its HEAD is the commit it's made at.
+                    case $value in
+                    HEAD|HEAD[~^:]*) value=$commit${value#HEAD} ;;
+                    @|@[~^:]*) value=$commit${value#@} ;;
+                    esac
                     # One that isn't there is no attributes at all.
                     alone rev-parse --verify --quiet "$value^{tree}" >/dev/null 2>&1 && sources+=("$value")
                 done < <(alone config --file "$file" --null --get-all attr.tree)
