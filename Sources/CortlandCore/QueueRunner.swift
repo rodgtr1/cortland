@@ -672,26 +672,52 @@ extension Queue {
     }
 
     /// Whether a sandboxed Claude, which can't read the keychain, has a way
-    /// to log in: a login saved in its credentials file, or a key or provider
-    /// in `environment` (what reaches the sandbox) or its settings. Only the
-    /// names of keys are looked at, never a token.
+    /// to log in: a login saved in its credentials file, or a key that isn't
+    /// empty in `environment` (what reaches the sandbox) or its settings.
+    /// A provider switch (Bedrock, Vertex) is no credential.
     public static func sandboxedClaudeHasLogin(home: String, environment: [String]) -> Bool {
-        let auth = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
-                    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]
+        let keys = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+        func filled(_ value: Any?) -> Bool { !trimmed(value as? String ?? "").isEmpty }
         let set = environment.compactMap { entry -> (String, String)? in
-            guard let eq = entry.firstIndex(of: "="), entry.index(after: eq) != entry.endIndex else { return nil }
+            guard let eq = entry.firstIndex(of: "=") else { return nil }
             return (String(entry[..<eq]), String(entry[entry.index(after: eq)...]))
         }
-        if set.contains(where: { auth.contains($0.0) }) { return true }
-        let folder = set.last { $0.0 == "CLAUDE_CONFIG_DIR" }?.1 ?? home + "/.claude"
-        func object(_ name: String) -> [String: Any] {
-            guard let data = FileManager.default.contents(atPath: folder + "/" + name) else { return [:] }
-            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        if set.contains(where: { keys.contains($0.0) && filled($0.1) }) { return true }
+        let own = set.last { $0.0 == "CLAUDE_CONFIG_DIR" }?.1 ?? ""
+        let folder = own.isEmpty ? home + "/.claude" : own
+        if let data = FileManager.default.contents(atPath: folder + "/.credentials.json"),
+           hasTopLevelKey("claudeAiOauth", in: data) { return true }
+        guard let data = FileManager.default.contents(atPath: folder + "/settings.json"),
+              let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+        if filled(settings["apiKeyHelper"]) { return true }
+        let env = settings["env"] as? [String: Any]
+        return keys.contains { filled(env?[$0]) }
+    }
+
+    /// Whether the JSON object in `data` has `key` itself (not nested). No
+    /// value is decoded: a credentials file's tokens never become strings.
+    private static func hasTopLevelKey(_ key: String, in data: Data) -> Bool {
+        let bytes = [UInt8](data), wanted = [UInt8](key.utf8)
+        let space: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
+        var depth = 0, i = 0
+        guard bytes.first(where: { !space.contains($0) }) == UInt8(ascii: "{") else { return false }
+        while i < bytes.count {
+            switch bytes[i] {
+            case UInt8(ascii: "{"), UInt8(ascii: "["): depth += 1
+            case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
+            case UInt8(ascii: "\""):
+                let start = i + 1
+                i = start
+                while i < bytes.count && bytes[i] != UInt8(ascii: "\"") { i += bytes[i] == UInt8(ascii: "\\") ? 2 : 1 }
+                guard i < bytes.count else { return false }
+                // A key is the string a colon follows.
+                if depth == 1 && bytes[start..<i].elementsEqual(wanted)
+                    && bytes[(i + 1)...].first(where: { !space.contains($0) }) == UInt8(ascii: ":") { return true }
+            default: break
+            }
+            i += 1
         }
-        if object(".credentials.json")["claudeAiOauth"] != nil { return true }
-        let settings = object("settings.json")
-        if settings["apiKeyHelper"] != nil { return true }
-        return (settings["env"] as? [String: Any])?.keys.contains { auth.contains($0) } == true
+        return false
     }
 
     // MARK: - Resume

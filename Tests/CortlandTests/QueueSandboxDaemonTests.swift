@@ -62,7 +62,8 @@ class QueueSandboxDaemonCase: XCTestCase {
         fixture?.remove()
     }
 
-    fileprivate func start(sandbox: Bool, check: String = "true", named: [(name: String, run: String)] = []) throws {
+    fileprivate func start(sandbox: Bool, check: String = "true", named: [(name: String, run: String)] = [],
+                           apiKey: String? = nil) throws {
         let commands = named.isEmpty ? "\"\(check)\"" : named.map { "{ name = \"\($0.name)\", run = \"\($0.run)\" }" }.joined(separator: ", ")
         try fixture.write("""
         [approval]
@@ -70,6 +71,7 @@ class QueueSandboxDaemonCase: XCTestCase {
         [sandbox]
         enabled = \(sandbox)
         extra_rw = ["\(marks)"]
+        env = ["ANTHROPIC_API_KEY"]
         [verify]
         commands = [\(commands)]
         [queue]
@@ -83,6 +85,7 @@ class QueueSandboxDaemonCase: XCTestCase {
         // Nothing from the environment: no CORTLAND_ variable of a running Cortland's.
         process.environment = ["HOME": fixture.home, "PATH": "/usr/bin:/bin", "TMPDIR": fixture.userFolder + "/T",
                                "SECRET_TOKEN": "leaked", "CORTLAND_DAEMON_BUILD_ID": "one"]
+        if let apiKey { process.environment?["ANTHROPIC_API_KEY"] = apiKey }
         process.currentDirectoryURL = URL(fileURLWithPath: fixture.root)
         process.standardError = FileHandle.nullDevice
         try process.run()
@@ -370,6 +373,30 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
 
         try fixture.write(#"{"claudeAiOauth": {}}"#, to: credentials)
         _ = try json(ctl("queue", "retry", id))
+        try waitUntil("\(id) starts, not \(item(id).state.rawValue) (\(item(id).reason))") { !self.item(id).workerId.isEmpty }
+        XCTAssertNotEqual(Queue.blockedKind(item(id)), "login")
+    }
+
+    func testEmptyKeysAndProviderSwitchesAreNoLogin() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true, apiKey: "")
+        let id = try addReady()
+        for (n, settings) in [#"{"env": {"ANTHROPIC_API_KEY": ""}}"#, #"{"apiKeyHelper": ""}"#,
+                              #"{"env": {"CLAUDE_CODE_USE_VERTEX": "0"}}"#].enumerated() {
+            try fixture.write(settings, to: fixture.home + "/.claude/settings.json")
+            _ = n == 0 ? try ctl("queue", "start") : try ctl("queue", "retry", id)
+            try waitFor(id, .blocked)
+            XCTAssertEqual(item(id).reason, Queue.loginStartReason, settings)
+            XCTAssertEqual(item(id).task, "", settings)
+            XCTAssertNil(mark("said"), "its worker ran: \(settings)")
+        }
+    }
+
+    func testAKeyThatReachesTheSandboxStartsIt() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true, apiKey: "not-a-real-key")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
         try waitUntil("\(id) starts, not \(item(id).state.rawValue) (\(item(id).reason))") { !self.item(id).workerId.isEmpty }
         XCTAssertNotEqual(Queue.blockedKind(item(id)), "login")
     }

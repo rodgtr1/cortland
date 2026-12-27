@@ -347,6 +347,20 @@ final class QueueRunnerTests: XCTestCase {
         try write(#"{"mcpOAuth": {}}"#, ".credentials.json")
         XCTAssertFalse(has(), "a file with no Claude login")
         XCTAssertFalse(has(["ANTHROPIC_API_KEY=", "PATH=/usr/bin"]))
+        XCTAssertFalse(has(["CLAUDE_CODE_USE_BEDROCK=1", "CLAUDE_CODE_USE_VERTEX=0"]), "a switch is no credential")
+        for other in [#"{"mcpOAuth": {"claudeAiOauth": {}}}"#, #"{"note": "claudeAiOauth"}"#,
+                      #"["claudeAiOauth"]"#, #"{"note": "a \" quote: {", "x": 1}"#] {
+            try write(other, ".credentials.json")
+            XCTAssertFalse(has(), other)
+        }
+        try write(#"{"note": "a \" quote: {", "claudeAiOauth" : {}}"#, ".credentials.json")
+        XCTAssertTrue(has())
+        try write("{}", ".credentials.json")
+        for empty in [#"{"apiKeyHelper": ""}"#, #"{"env": {"ANTHROPIC_API_KEY": ""}}"#,
+                      #"{"env": {"CLAUDE_CODE_USE_VERTEX": "0"}}"#, #"{"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}"#] {
+            try write(empty, "settings.json")
+            XCTAssertFalse(has(), empty)
+        }
         XCTAssertTrue(has(["ANTHROPIC_API_KEY=test"]))
         try write(#"{"claudeAiOauth": {}}"#, ".credentials.json")
         XCTAssertTrue(has())
