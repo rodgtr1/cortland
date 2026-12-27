@@ -101,6 +101,80 @@ final class SandboxLaunchTests: XCTestCase {
         XCTAssertEqual(plan(config, in: fixture.home + "/work2").sandbox?.allowNetwork, true, "whole folder names")
     }
 
+    /// A .git file naming a repository that doesn't name the folder back gets
+    /// nothing of that repository's.
+    func testAProfileNeedsTheRepositoryToPointBack() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        let common = fixture.workspace + "/.git"
+        var config = SandboxConfig()
+        config.profiles = [.init(path: "~/work", extraReadWrite: ["~/notes"], env: ["TOKEN"])]
+        func gets(_ directory: String) -> (token: String?, writable: [String]) {
+            let plan = plan(config, in: directory, environment: ["TOKEN=t"])
+            XCTAssertEqual(plan.sandbox?.root, directory)
+            return (value("TOKEN", plan), plan.sandboxRules.filter { $0.mode == .readWrite }.map(\.path))
+        }
+        let real = gets(linked)
+        XCTAssertEqual(real.token, "t")
+        XCTAssertTrue(real.writable.contains(fixture.home + "/notes"))
+        XCTAssertTrue(real.writable.contains(common))
+
+        let planted = fixture.home + "/planted"
+        for target in [common + "/worktrees/linked", common] {
+            try fixture.write("gitdir: \(target)\n", to: planted + "/.git")
+            let got = gets(planted)
+            XCTAssertNil(got.token, target)
+            XCTAssertFalse(got.writable.contains(fixture.home + "/notes"), target)
+            XCTAssertEqual(got.writable.filter { $0.hasPrefix(common) }, [], target)
+        }
+    }
+
+    /// A path continued on the next line names the whole path's folder, not
+    /// the one its first line would.
+    func testAContinuedSubmodulePathIsReadWhole() throws {
+        try fixture.makeRepository()
+        try fixture.makeRepository(fixture.home + "/source")
+        try fixture.addSubmodule(fixture.home + "/source", "library")
+        let gitDir = fixture.workspace + "/.git/modules/library"
+        let text = try XCTUnwrap(fixture.read(gitDir + "/config"))
+        XCTAssertTrue(text.contains("worktree = ../../../library\n"), text)
+        try fixture.write(text.replacingOccurrences(of: "../../../library\n", with: "../../../lib\\\nrary\n"), to: gitDir + "/config")
+        try fixture.git("status", in: fixture.workspace + "/library")
+        assertOnlyTheSubmoduleIsTrusted("library", not: "lib")
+    }
+
+    /// Git reads config.worktree only with extensions.worktreeConfig on, and 00 is off.
+    func testAStaleWorktreeConfigIsNotRead() throws {
+        try fixture.makeRepository()
+        try fixture.makeRepository(fixture.home + "/source")
+        try fixture.addSubmodule(fixture.home + "/source", "library")
+        let gitDir = fixture.workspace + "/.git/modules/library"
+        try fixture.write("[core]\nworktree = ../../../lib\n", to: gitDir + "/config.worktree")
+        try fixture.git("config", "-f", gitDir + "/config", "extensions.worktreeConfig", "00")
+        assertOnlyTheSubmoduleIsTrusted("library", not: "lib")
+        // On, it's the other way round.
+        try fixture.git("config", "-f", gitDir + "/config", "extensions.worktreeConfig", "01")
+        assertOnlyTheSubmoduleIsTrusted("lib", not: "library")
+    }
+
+    /// Of two folders whose .git files name the submodule `library`'s git directory.
+    private func assertOnlyTheSubmoduleIsTrusted(_ real: String, not other: String, line: UInt = #line) {
+        for folder in [real, other] {
+            XCTAssertNoThrow(try fixture.write("gitdir: ../.git/modules/library\n", to: fixture.workspace + "/\(folder)/.git"), line: line)
+        }
+        var config = SandboxConfig()
+        // Only the git directory, so neither folder is in the profile's path.
+        config.profiles = [.init(path: "~/work/.git", extraReadWrite: ["~/notes"], env: ["TOKEN"])]
+        for (folder, trusted) in [(real, true), (other, false)] {
+            let plan = plan(config, in: fixture.workspace + "/" + folder, environment: ["TOKEN=t"])
+            XCTAssertEqual(plan.sandbox?.root, fixture.workspace + "/" + folder, line: line)
+            let writable = plan.sandboxRules.filter { $0.mode == .readWrite }.map(\.path)
+            XCTAssertEqual(value("TOKEN", plan), trusted ? "t" : nil, folder, line: line)
+            XCTAssertEqual(writable.contains(fixture.home + "/notes"), trusted, folder, line: line)
+            XCTAssertEqual(writable.contains { $0.hasPrefix(fixture.workspace + "/.git") }, trusted, folder, line: line)
+        }
+    }
+
     func testTheNetworkIsTheRequestsElseTheConfigs() {
         var offline = SandboxConfig()
         offline.allowNetwork = false
