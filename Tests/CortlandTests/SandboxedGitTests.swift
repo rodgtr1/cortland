@@ -945,11 +945,20 @@ final class SandboxedGitTests: XCTestCase {
 
     /// Both ways of making one, on a branch that's there and one that isn't,
     /// with `config` in a file only the new worktree includes, by its branch
-    /// and by its folder. `guarded` gets what to say and what `add` said.
-    private func eachWorktree(config: String, plain: Set<String>, guarded: (Bool, String, String) throws -> Void) throws {
+    /// and by its folder. `current`: config for this checkout's branch alone.
+    /// `homeAttributes`: git's default file of them. `guarded` gets what to say and what `add` said.
+    private func eachWorktree(config: String, current: String? = nil, homeAttributes: String? = nil, plain: Set<String>, guarded: (Bool, String, String) throws -> Void) throws {
         let mine = root + "/mine.gitconfig"
+        if let current {
+            try current.write(toFile: root + "/main.gitconfig", atomically: true, encoding: .utf8)
+            try GitTrap.git(work, "config", "includeIf.onbranch:main.path", root + "/main.gitconfig")
+        }
         try config.write(toFile: mine, atomically: true, encoding: .utf8)
         try withDaemon { pane in
+            if let homeAttributes {
+                try FileManager.default.createDirectory(atPath: root + "/home/.config/git", withIntermediateDirectories: true)
+                try homeAttributes.write(toFile: root + "/home/.config/git/attributes", atomically: true, encoding: .utf8)
+            }
             for condition in ["onbranch:new", "gitdir:**/worktrees/new"] {
                 try GitTrap.git(work, "config", "includeIf.\(condition).path", mine)
                 XCTAssertNil(try? GitTrap.git(work, "config", "--get-regexp", "^(filter|hook)\\."), "this checkout has none of it")
@@ -1015,6 +1024,74 @@ final class SandboxedGitTests: XCTestCase {
         try eachWorktree(config: filterConfig + "[core]\n\tattributesFile = \(root)/attributes\n", plain: ["filter"]) { exists, what, said in
             XCTAssertTrue(said.contains("these files use one: a.bin"), "\(what): \(said)")
             try assertNothingWasMade(branchKept: exists, what)
+        }
+    }
+
+    private func assertRefused(_ exists: Bool, _ what: String, _ said: String) throws {
+        XCTAssertTrue(said.contains("these files use one: a.bin. Run it in a terminal. The filter: trap."), "\(what): \(said)")
+        try assertNothingWasMade(branchKept: exists, what)
+    }
+
+    /// This branch's config turns git's default attributes off; the new one's doesn't.
+    func testGitsDefaultAttributesCountWhereOnlyThisBranchReplacesThem() throws {
+        try commitFiltered("")
+        try eachWorktree(config: filterConfig, current: "[core]\n\tattributesFile = /dev/null\n",
+                         homeAttributes: "*.bin filter=trap\n", plain: ["filter"], guarded: assertRefused)
+    }
+
+    /// The new worktree's config takes attributes from another commit.
+    func testAttributesFromATreeOnlyTheNewWorktreesConfigNamesCount() throws {
+        try commitFiltered()
+        try GitTrap.git(work, "tag", "attributes")
+        try commitFiltered("")
+        try eachWorktree(config: filterConfig + "[attr]\n\ttree = attributes\n", plain: ["filter"], guarded: assertRefused)
+    }
+
+    /// And matches them in either case, where this checkout doesn't.
+    func testAttributesMatchedInEitherCaseCount() throws {
+        try commitFiltered("*.BIN filter=trap\n")
+        try GitTrap.git(work, "config", "core.ignoreCase", "false")
+        try eachWorktree(config: filterConfig + "[core]\n\tignoreCase = true\n", plain: ["filter"], guarded: assertRefused)
+    }
+
+    /// Each file can be read alone, but not as git would read them together.
+    func testAWorktreeWhoseIncludesGitCantFollowIsRefused() throws {
+        func chain(_ length: Int) throws -> String {
+            for i in 1...length {
+                let next = i < length ? "[include]\n\tpath = \(root)/chain\(i + 1)\n" : hookConfig
+                try next.write(toFile: root + "/chain\(i)", atomically: true, encoding: .utf8)
+            }
+            return root + "/chain1"
+        }
+        let itself = root + "/itself", one = root + "/one", two = root + "/two", empty = root + "/empty"
+        for (path, text) in [(itself, "[include]\n\tpath = \(itself)\n"), (one, "[include]\n\tpath = \(two)\n"),
+                             (two, "[include]\n\tpath = \(one)\n"), (empty, "[include]\n\tpath\n")] {
+            try text.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+        try withDaemon { pane in
+            for path in [itself, one, empty, try chain(11)] {
+                try GitTrap.git(work, "config", "includeIf.onbranch:new.path", path)
+                XCTAssertThrowsError(try GitTrap.git(work, "worktree", "add", "-q", "-b", "new", addedPath), "git can't read \(path)")
+                try removeAdded()
+                try sandboxed()
+                for maker in Maker.allCases {
+                    for exists in [true, false] {
+                        if exists { try GitTrap.git(work, "branch", "new") }
+                        let said = try add(maker, pane)
+                        XCTAssertTrue(said.contains("Cortland did not run git worktree: git can't read \(root)/"), "\(path): \(said)")
+                        try assertNothingWasMade(branchKept: exists, "\(path) \(maker) \(exists)")
+                        try removeAdded()
+                    }
+                }
+            }
+            // As deep as git goes.
+            try GitTrap.git(work, "config", "includeIf.onbranch:new.path", try chain(10))
+            _ = trap.sprung()
+            for maker in Maker.allCases {
+                XCTAssertEqual(try add(maker, pane), "")
+                XCTAssertEqual(trap.sprung(), [])
+                try removeAdded()
+            }
         }
     }
 

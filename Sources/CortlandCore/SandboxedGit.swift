@@ -278,10 +278,11 @@ public enum SandboxedGit {
     # Sets $writable to the first config file git reads here that a sandbox can
     # write, or nothing, and then $files to all of them. One an include names
     # counts whether or not it's there, or its condition holds: the agent could
-    # change either after this looks.
-    writable= files=()
+    # change either after this looks. $unread: one git couldn't read if every
+    # condition held, by an include of no file or more than 10 deep, as in a loop.
+    writable= files=() unread=
     writable_config() {
-        local origin key value file at=0 i
+        local origin key value file at=0 i from=() to=() depth=() deeper=1
         writable='its git config'
         [ -n "$top" ] || return
         while IFS= read -r -d '' origin && IFS= read -r -d '' key; do
@@ -297,6 +298,7 @@ public enum SandboxedGit {
             if [ $at -gt 100 ] || can_change "$file"; then writable=$file; return; fi
             [ -e "$file" ] || continue
             while IFS= read -r -d '' value; do
+                case $value in *$'\n'*) ;; *) unread=$file; continue ;; esac
                 value=${value#*$'\n'}
                 case $value in
                 /*) ;;
@@ -307,11 +309,23 @@ public enum SandboxedGit {
                     case $command:$file in worktree:*/config.worktree) writable=$value; return ;; esac
                     value=${file%/*}/$value ;;
                 esac
-                for i in "${files[@]}"; do [ "$i" = "$value" ] && continue 2; done
-                files+=("$value")
+                i=0
+                while [ $i -lt ${#files[@]} ] && [ "${files[$i]}" != "$value" ]; do i=$((i + 1)); done
+                files[$i]=$value
+                [ -e "$value" ] && from+=($((at - 1))) to+=($i)
             done < <(alone config --file "$file" --null --get-regexp '^include(if\..*)?\.path$')
         done
         writable=
+        # The deepest each can be: a loop only ever gets deeper.
+        while [ -n "$deeper" ] && [ -z "$unread" ]; do
+            deeper=
+            for ((i = 0; i < ${#from[@]}; i++)); do
+                at=$((${depth[${from[$i]}]:-0} + 1))
+                [ $at -gt ${depth[${to[$i]}]:-0} ] || continue
+                depth[${to[$i]}]=$at deeper=1
+                [ $at -gt 10 ] && unread=${files[${to[$i]}]} && break
+            done
+        done
     }
 
     # What a program git would start comes to: $theirs says so when it's in the
@@ -517,6 +531,7 @@ public enum SandboxedGit {
         local file
         alone config --null --name-only --get-regexp '^(filter|hook|merge)\.'
         [ "$command:$1" = worktree:add ] || return
+        [ -n "$unread" ] && printf 'failed %s\0' "$unread"
         for file in "${files[@]}"; do
             [ -e "$file" ] || continue
             # 1: it has none.
@@ -547,12 +562,15 @@ public enum SandboxedGit {
     done < <(named_settings "$@")
 
     # The files that use a filter there is: those here, or with $1 those of a commit.
-    # $used: the filters they use. $2: another file of attributes.
+    # $used: the filters they use. $2: where the attributes come from instead
+    # of $1. $3, if given: another file of attributes.
     filtered=() used=()
     find_filtered() {
         local f path had seen of=() from=()
-        [ -n "$2" ] && of=(-c "core.attributesFile=$2")
-        [ -n "$1" ] && of+=("--attr-source=$1") from=("--with-tree=$1")
+        # A new worktree's config may match them in either case.
+        [ "$command" = worktree ] && of=(-c core.ignoreCase=true)
+        [ $# -gt 2 ] && of+=(-c "core.attributesFile=$3")
+        [ -n "$1" ] && of+=("--attr-source=${2:-$1}") from=("--with-tree=$1")
         [ "$command" = add ] && from=(-co --exclude-standard)
         for f in ${filters[@]+"${filters[@]}"}; do
             while IFS= read -r -d '' path; do
@@ -617,13 +635,22 @@ public enum SandboxedGit {
                 if [ -n "$skip" ]; then skip=; continue; fi
                 case $a in -b) skip=1 ;; -*) ;; *) rest+=("$a") ;; esac
             done
-            find_filtered "${rest[1]:-HEAD}"
-            # Its config can name other attributes as well.
+            commit=${rest[1]:-HEAD}
+            # Its config can name other attributes than this checkout's, or
+            # leave git's default where this one's doesn't.
+            sources=("$commit") attributes=("${XDG_CONFIG_HOME:-$HOME/.config}/git/attributes")
             for file in "${files[@]}"; do
                 [ -e "$file" ] || continue
+                while IFS= read -r -d '' value; do attributes+=("$value"); done \
+                    < <(alone config --file "$file" --null --get-all core.attributesFile)
                 while IFS= read -r -d '' value; do
-                    [ -n "$value" ] && find_filtered "${rest[1]:-HEAD}" "$value"
-                done < <(alone config --file "$file" --null --get-all core.attributesFile)
+                    # One that isn't there is no attributes at all.
+                    alone rev-parse --verify --quiet "$value^{tree}" >/dev/null 2>&1 && sources+=("$value")
+                done < <(alone config --file "$file" --null --get-all attr.tree)
+            done
+            for source in "${sources[@]}"; do
+                find_filtered "$commit" "$source"
+                for value in "${attributes[@]}"; do find_filtered "$commit" "$source" "$value"; done
             done
             refuse_filtered ;;
         checkout:*|checkout-index:*)
