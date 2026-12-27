@@ -1115,7 +1115,13 @@ final class QueuePanelViewController: NSViewController {
         if let w = c["weakened"]?.stringValue, !w.isEmpty {
             views.append(QueueUI.label("\u{26A0} \(w)", style: .secondary, wide: wide, color: AppTheme.warning))
         }
-        if let n = c["lead_note"]?.stringValue, !n.isEmpty {
+        if role == "blocked", let reply = QueueLeadAdvice(c["lead_advice"]?.objectValue)?.reply {
+            let heading = QueueUI.label("The lead proposes an answer", style: .heading, wide: wide, color: AppTheme.accent)
+            let body = QueueUI.label(reply.text, style: .body, wide: wide)
+            body.maximumNumberOfLines = 3
+            body.cell?.truncatesLastVisibleLine = true
+            views.append(makeFullWidth(QueueUI.callout(QueueUI.vstack([heading, body], spacing: 4), tone: AppTheme.accent)))
+        } else if let n = c["lead_note"]?.stringValue, !n.isEmpty {
             views.append(QueueUI.label("Lead: \(n)", style: .body, wide: wide))
         }
         if role == "blocked" { views += draftViews(QueueDraft(c["draft"]?.objectValue), wide: wide) }
@@ -1280,11 +1286,15 @@ final class QueuePanelViewController: NSViewController {
         case "blocked":
             var out: [NSView] = []
             if let pane = c["pane"]?.stringValue, UUID(uuidString: pane) != nil {
-                out.append(queueButton("Answer\u{2026}", primary: true, wide: wide) { [weak self] in self?.answer(id, pane: pane) })
                 let draft = QueueDraft(c["draft"]?.objectValue)
                 let another = draft.hasReply
                 // With a reply from the lead, the answer is a click away.
                 let hasLeadReply = QueueLeadAdvice(c["lead_advice"]?.objectValue)?.reply != nil
+                // An agent's draft on the card is what the box opens with, not the lead's reply.
+                let opensLeadReply = hasLeadReply && draft.shown == nil
+                out.append(queueButton(opensLeadReply ? "Review the lead's answer\u{2026}" : "Answer\u{2026}", primary: true, wide: wide) { [weak self] in
+                    self?.answer(id, pane: pane)
+                })
                 if !draft.isAsking && (another || !hasLeadReply) {
                     out.append(queueButton(another ? "Get a second opinion" : "Ask an agent", wide: wide) { [weak self] in
                         self?.askAgent(id, another: another)

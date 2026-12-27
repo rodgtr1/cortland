@@ -144,8 +144,8 @@ final class QueueDraftTests: XCTestCase {
 
     /// Clicks Answer… and sends `text` from the box (nil closes the drawer).
     /// What the box opened with.
-    private func answer(_ vc: QueuePanelViewController, _ text: String?) throws -> String? {
-        try click(vc, "Answer\u{2026}")
+    private func answer(_ vc: QueuePanelViewController, _ text: String?, button: String = "Answer\u{2026}") throws -> String? {
+        try click(vc, button)
         let box = try XCTUnwrap(vc.answerBox)
         XCTAssertTrue(vc.view.window?.firstResponder === box.textView, "the box has the focus")
         let opened = box.text
@@ -740,6 +740,7 @@ final class QueueDraftTests: XCTestCase {
     private static let backgroundShown = "The dashboard's totals come from projects_active.\u{2028}Export reads projects."
     private static let reply = "1. CSV by default.\n2. Leave archived projects out."
     private static let proposed = "Proposed by the lead, not sent: edit it, then send"
+    private static let review = "Review the lead's answer\u{2026}"
     private static let yours = "The decision is yours. The worker hasn't been told any of this: it gets only what you send."
 
     /// A question the lead passed on, with its escalation as cortlandd logs it.
@@ -805,7 +806,7 @@ final class QueueDraftTests: XCTestCase {
     func testTheBackgroundIsBehindAToggleClosedForEachQuestion() throws {
         let d = advised(background: Self.background)
         let vc = panel(d)
-        try click(vc, "Answer\u{2026}")
+        try click(vc, Self.review)
         settle(vc)
         XCTAssertFalse(drawerLabels(vc).contains(Self.backgroundShown))
         // Opening it, with the focus in the box, leaves the drawer where it is.
@@ -919,12 +920,12 @@ final class QueueDraftTests: XCTestCase {
     func testTheCardsAnswerOpensWithTheLeadsReply() throws {
         let d = advised()
         let vc = panel(d)
-        XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Open", "Retry"])
+        XCTAssertEqual(buttons(vc), [Self.review, "Open", "Retry"])
         XCTAssertEqual(d.asked("queue_show").count, d.asked("queue_list").count, "one read has the draft and the advice")
-        XCTAssertEqual(try answer(vc, nil), Self.reply)
+        XCTAssertEqual(try answer(vc, nil, button: Self.review), Self.reply)
         vc.openDrawer("q2")
         type(vc, "Mine.")
-        XCTAssertEqual(try answer(vc, nil), "Mine.")
+        XCTAssertEqual(try answer(vc, nil, button: Self.review), "Mine.")
         // Another agent's draft is on the card: Answer… starts from that.
         d.draft = Self.green
         vc.openDrawer("q2")
@@ -933,6 +934,29 @@ final class QueueDraftTests: XCTestCase {
         vc.model.refresh()
         XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Get a second opinion", "Open", "Retry"])
         XCTAssertEqual(try answer(vc, nil), "Green, as the spec's mockup shows.")
+    }
+
+    func testTheCardSaysTheLeadProposedAnAnswer() throws {
+        let heading = "The lead proposes an answer"
+        let note = "Lead: The lead escalated: Two decisions are yours, as the spec\u{2026}"
+        for wide in [false, true] {
+            let d = advised()
+            let vc = panel(d, wide: wide)
+            XCTAssertTrue(labels(vc).contains(heading))
+            XCTAssertTrue(labels(vc).contains(Self.reply))
+            XCTAssertFalse(labels(vc).contains { $0.hasPrefix("Lead: ") }, "the lead shows once")
+            XCTAssertEqual(buttons(vc), [Self.review, "Open", "Retry"])
+
+            // Advice with no reply, then no advice: the card is as before.
+            for advice in [["text": Self.adviceText, "at": "2026-12-15T10:02:00Z"], nil] {
+                d.advice = advice
+                vc.model.refresh()
+                settle(vc)
+                XCTAssertFalse(labels(vc).contains(heading))
+                XCTAssertTrue(labels(vc).contains(note))
+                XCTAssertEqual(buttons(vc), ["Answer\u{2026}", "Ask an agent", "Open", "Retry"])
+            }
+        }
     }
 
     func testMarkdownKeepsLineBreaksListsAndCode() {
@@ -1010,6 +1034,40 @@ final class QueueDraftTests: XCTestCase {
                     }
                     guard size == 13 else { continue }
                     try save(vc.view, to: folder.appendingPathComponent("blocked-\(name)-\(wide ? "tab" : "sidebar").png"))
+                }
+            }
+        }
+    }
+
+    /// The card with a long reply from the lead: three lines of it at most, its button
+    /// inside the panel at each sidebar text size, and saved at 13 and 24.
+    func testTheLeadsAnswerOnTheCardRendersInTheSidebarAndTheTab() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-draft")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let long = "1. CSV by default, since it opens everywhere and the export has no formatting to keep.\n"
+            + "2. Leave archived projects out, as the dashboard does, so its totals and the export's agree.\n"
+            + "3. Name the file after the workspace and the day.\n4. Keep the column order of the table."
+        for size in [10, 13, 24] as [Double] {
+            setSize(size)
+            for wide in [false, true] {
+                for state in ["reply", "no-reply", "reply-and-draft"] {
+                    let d = advised(reply: state == "no-reply" ? nil : long)
+                    if state == "reply-and-draft" { d.draft = Self.green }
+                    let vc = panel(d, wide: wide)
+                    let body = SidebarPanelFixtures.all(vc.view, NSTextField.self).first { $0.stringValue == long }
+                    XCTAssertEqual(body == nil, state == "no-reply")
+                    if let body {
+                        let line = NSLayoutManager().defaultLineHeight(for: try XCTUnwrap(body.font))
+                        XCTAssertGreaterThan(body.frame.height, line * 1.5)
+                        XCTAssertLessThan(body.frame.height, line * 3.5)
+                    }
+                    let title = state == "reply" ? Self.review : "Answer\u{2026}"
+                    let button = try XCTUnwrap(SidebarPanelFixtures.all(vc.view, NSButton.self).first { $0.title == title })
+                    let f = button.convert(button.bounds, to: vc.view)
+                    XCTAssertTrue(f.minX >= 0 && f.maxX <= vc.view.bounds.width + 0.5, "\(size): \(f)")
+                    guard size != 10 else { continue }
+                    let name = "blocked-lead-\(state)-\(wide ? "tab" : "sidebar")\(size == 13 ? "" : "-large-text")"
+                    try save(vc.view, to: folder.appendingPathComponent(name + ".png"))
                 }
             }
         }
