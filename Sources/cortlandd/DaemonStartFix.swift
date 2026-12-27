@@ -62,7 +62,9 @@ extension QI {
             if !st.ok { return "couldn't look at \(w.path): \(lastLine(st.err, "git status failed"))" }
             let files = Queue.porcelainEntries(st.out).map(\.path)
             if !files.isEmpty {
+                let filters = SandboxedGit.filterNote(st.err)
                 return "\(w.path) has uncommitted changes (\(Queue.uncommittedList(files))). Commit or remove them first"
+                    + (filters.isEmpty ? "" : ". \(filters)")
             }
         }
         return ""

@@ -868,11 +868,18 @@ final class DaemonServer {
         send(.helloAck(HelloAck(serverVersion: version, ok: true, text: Self.buildId)), to: client)
     }
 
+    /// From here on, git run in its workspace takes care (`SandboxedGit`).
+    func rememberSandboxedCheckout(_ session: Session) {
+        guard let sandbox = session.sandbox, let workspace = sandbox.workspace else { return }
+        SandboxedCheckouts.remember(workspace, gitConfigProtected: sandbox.gitConfigProtected)
+    }
+
     func registerSpawnedSession(id: String, child: PtySpawn.Child, request: SpawnRequest) -> Session {
         let session = Session(id: id, order: nextOrder, child: child, request: request,
                               replayCapacity: request.replayCapacity ?? config.replayBytes)
         nextOrder += 1
         sessions[id] = session
+        rememberSandboxedCheckout(session)
         watch(child.master, EVFILT_READ)
         if change(UInt(child.pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, UInt32(NOTE_EXIT)) != 0 {
             unreaped.insert(child.pid)

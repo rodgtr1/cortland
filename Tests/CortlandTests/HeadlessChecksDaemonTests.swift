@@ -482,6 +482,41 @@ while True:
         XCTAssertEqual(runs, 1)
     }
 
+    func testASandboxedWorkersTurnRunsNothingFromItsCheckout() throws {
+        XCTAssertEqual(try whatATurnRuns(sandboxed: true), [])
+    }
+
+    func testAnUnsandboxedWorkersTurnRunsGitAsBefore() throws {
+        let ran = try whatATurnRuns(sandboxed: false)
+        // These calls turn fsmonitor off everywhere, so only the filter is left to run.
+        XCTAssertEqual(ran, ["filter"])
+    }
+
+    /// Two turns of a worker that isn't the queue's, one that changes a file
+    /// and one that doesn't, with a `GitTrap` nested in its checkout.
+    private func whatATurnRuns(sandboxed: Bool) throws -> Set<String> {
+        try startDaemon(config: verifyTable())
+        let repo = try makeRepo()
+        let trap = try GitTrap(in: root.path)
+        try trap.makeRepository(at: repo.path + "/nested")
+        try git(repo, ["add", "nested"])
+        try git(repo, ["commit", "-q", "-m", "a nested repository"])
+        if sandboxed { try GitTrap.noteSandboxed(repo.path, home: root.path) }
+        let (lead, task) = try startLead(in: repo)
+        let worker = try startWorker(lead: lead, task: task)
+        try report(worker)
+        trap.touch(repo.path + "/nested")
+        _ = trap.sprung()
+        try turn(worker, in: repo)
+        try waitUntil("the checks run") { runs == 1 }
+        try waitUntil("the failure goes back to the worker") { mailCount(worker) == 1 }
+        trap.touch(repo.path + "/nested")
+        try turn(worker, in: repo, edit: false)
+        usleep(1_500_000)
+        XCTAssertEqual(runs, 1, "a turn that changes nothing isn't checked")
+        return trap.sprung()
+    }
+
     func testChecksRunWithAWindowAndFailuresGoBackUntilMaxAutoRounds() throws {
         try startDaemon(config: verifyTable("max_auto_rounds = 2\n"))
         let repo = try makeRepo()

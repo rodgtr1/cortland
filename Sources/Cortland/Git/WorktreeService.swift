@@ -98,7 +98,9 @@ nonisolated struct WorktreeService: Sendable {
             throw WorktreeError.gitFailed("unable to read status of the primary checkout")
         }
         guard status.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw WorktreeError.primaryHasUncommittedChanges
+            let filters = SandboxedGit.filterNote(status.stderr)
+            throw filters.isEmpty ? WorktreeError.primaryHasUncommittedChanges
+                : WorktreeError.gitFailed("The main checkout has uncommitted changes. \(filters)")
         }
 
         let result = try git.run(repositoryRoot: primaryRoot, arguments: ["merge", "--no-stat", branch])

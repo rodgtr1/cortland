@@ -491,13 +491,13 @@ extension Queue {
             put("accepted_commit", it.acceptedCommit)
             put("finished", it.finished)
             phases.append(.object(o))
-            if it.worktreeNote == uncommittedNote {
+            if it.worktreeNote.hasPrefix(uncommittedNote) {
                 uncommitted.append(.object(["id": .string(id), "label": .string("Phase \(n + 1) · \(withoutPhase(it.title))")]))
             }
         }
         for id in r.fixes {
             guard let it = byId[id] else { continue }
-            if it.worktreeNote == uncommittedNote {
+            if it.worktreeNote.hasPrefix(uncommittedNote) {
                 uncommitted.append(.object(["id": .string(id), "label": .string("Fix · \(it.title)")]))
             }
             var f: [String: JSONValue] = [

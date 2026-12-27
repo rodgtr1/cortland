@@ -416,16 +416,9 @@ final class ProofCardPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let isWorker = !worker.isEmpty
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             func git(_ args: [String]) -> String {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-                p.arguments = ["-C", root] + args
-                let out = Pipe()
-                p.standardOutput = out
-                p.standardError = FileHandle.nullDevice
-                guard (try? p.run()) != nil else { return "" }
-                let data = out.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                let r = try? ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: SandboxedGit.executable),
+                                                      arguments: ["-C", root] + args)
+                return (r?.stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             }
             let gitDir = git(["rev-parse", "--absolute-git-dir"])
             let common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"])

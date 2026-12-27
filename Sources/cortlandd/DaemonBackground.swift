@@ -106,8 +106,10 @@ enum BGProcess {
     static func run(_ executable: String, _ args: [String], dir: String, env: [String: String], timeoutMs: Int,
                     keepBytes: Int = 0, timedOut: String) -> BGRun {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: executable)
-        task.arguments = args
+        var program = (executable: executable, arguments: args)
+        if executable == SandboxedGit.executable { program = SandboxedGit.command(args, directory: dir) }
+        task.executableURL = URL(fileURLWithPath: program.executable)
+        task.arguments = program.arguments
         if !dir.isEmpty { task.currentDirectoryURL = URL(fileURLWithPath: dir) }
         task.environment = env
         let out = Pipe(), err = Pipe()
@@ -186,6 +188,7 @@ enum BGProcess {
         var env = base
         for k in ["GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "NO_COLOR"] { env[k] = "1" }
         env["GIT_TERMINAL_PROMPT"] = "0"
+        env = SandboxedGit.environment(env, directory: dir)
         return run(program, args, dir: dir, env: env, timeoutMs: timeoutMs, keepBytes: keepBytes, timedOut: "gh timed out")
     }
 }

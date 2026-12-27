@@ -22,7 +22,8 @@ extension DaemonServer {
         let qdir = Queue.queueDir(root)
         guard case .success(let item) = Queue.loadItem(qdir, id) else { return }
         run.committing.insert(id)
-        let looked: (Bool, [String], String) -> Void = { [weak self] ok, files, error in
+        // `why`: git's error, or when it could look, what puts its answer in doubt.
+        let looked: (Bool, [String], String) -> Void = { [weak self] ok, files, why in
             guard let self else { return }
             run.committing.remove(id)
             // Retried, stopped or timed out meanwhile: this report is over.
@@ -31,7 +32,7 @@ extension DaemonServer {
                let i = t.workerIndex(id: it.workerId), let pane = t.workers[i].paneID?.uuidString.lowercased() {
                 it.commitRounds += 1
                 _ = Queue.saveItem(qdir, it)
-                let text = Queue.uncommittedMessage(files)
+                let text = Queue.uncommittedMessage(files, filters: why)
                 t.workers[i].status = "working"
                 self.tasks[task] = t
                 self.saveTask(t)
@@ -43,7 +44,7 @@ extension DaemonServer {
             }
             // Couldn't look: the checks run as before, and the review and you see why.
             it.uncommitted = ok ? files : []
-            it.commitNote = ok ? "" : "couldn't check for uncommitted changes: \(error)"
+            it.commitNote = ok ? "" : "couldn't check for uncommitted changes: \(why)"
             self.queueSkipCheckWait(&it)
             guard Queue.apply(&it, .report) else { return }
             it.reported = Queue.now(ms: true)
@@ -66,7 +67,7 @@ extension DaemonServer {
                 let e = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 return looked(false, [], e.isEmpty ? "git status failed" : e)
             }
-            looked(true, Queue.porcelainEntries(res.stdout).map(\.path), "")
+            looked(true, Queue.porcelainEntries(res.stdout).map(\.path), SandboxedGit.filterNote(res.stderr))
         }
     }
 
@@ -744,8 +745,10 @@ extension DaemonServer {
             }
             let files = Queue.porcelainEntries(st.stdout).map(\.path)
             if !files.isEmpty {
+                let filters = SandboxedGit.filterNote(st.stderr)
                 return finish("\(iid)'s worktree has uncommitted changes (\(Queue.uncommittedList(files))): commit or remove them "
-                    + "first; Cortland never discards them, and checks of them wouldn't stand for its commit",
+                    + "first; Cortland never discards them, and checks of them wouldn't stand for its commit"
+                    + (filters.isEmpty ? "" : ". \(filters)"),
                               "refused", files, "", "", itemBase)
             }
             guard update else { return finish("", "", [], "", "", itemBase) }

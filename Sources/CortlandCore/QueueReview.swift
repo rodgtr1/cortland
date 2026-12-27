@@ -118,9 +118,10 @@ extension Queue {
         return out
     }
 
-    public static func uncommittedMessage(_ files: [String]) -> String {
+    /// `filters`: why some may not be changed (`SandboxedGit.filterNote`).
+    public static func uncommittedMessage(_ files: [String], filters: String = "") -> String {
         "You left uncommitted changes: \(uncommittedList(files)). Commit them, or delete them if they're scratch, then "
-            + "report again with cortland-ctl report."
+            + "report again with cortland-ctl report." + (filters.isEmpty ? "" : " \(filters): if that's all it is, just report again.")
     }
 
     public static func checksOutcome(_ checks: [Verify.CheckJSON]) -> QueueChecksOutcome {

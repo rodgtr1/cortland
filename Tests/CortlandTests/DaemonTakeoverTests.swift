@@ -295,10 +295,18 @@ final class DaemonTakeoverTests: XCTestCase {
             _ = try edit(root.path + "/work/a", plain)
             try waitUntil("both wait for review (\(when))") { try self.approvals().count == before + 2 }
         }
+        // Its workspace is noted, for git run there outside the sandbox (SandboxedGit).
+        let work = root.appendingPathComponent("work"), list = root.path + "/.config/cortland/sandboxed-checkouts.json"
+        func noted() -> [String: Bool]? {
+            FileManager.default.contents(atPath: list).flatMap { try? JSONDecoder().decode([String: Bool].self, from: $0) }
+        }
         try check("before")
+        XCTAssertEqual(noted(), [Sandbox.realPath(work.path): true])
+        try FileManager.default.removeItem(atPath: list)
         try startDaemon(build: "new", takeover: true)
         try waitForBuild("new")
         try check("after")
+        XCTAssertEqual(noted(), [Sandbox.realPath(work.path): true])
     }
 
     func testSandboxAutoApproveCanBeTurnedOff() throws {

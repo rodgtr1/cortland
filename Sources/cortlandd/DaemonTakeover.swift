@@ -454,6 +454,7 @@ extension DaemonServer {
             session.exit = (Int32(int("exitCode", -1)), now() - max(0, int("exitedAgoMs", 0)))
         }
         sessions[id] = session
+        rememberSandboxedCheckout(session)
         guard live else { return }
         setNonBlockingCloseOnExec(session.master)
         watch(session.master, EVFILT_READ)
