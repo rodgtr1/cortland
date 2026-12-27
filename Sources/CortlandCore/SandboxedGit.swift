@@ -563,12 +563,12 @@ public enum SandboxedGit {
 
     # The files that use a filter there is: those here, or with $1 those of a commit.
     # $used: the filters they use. $2: where the attributes come from instead
-    # of $1. $3, if given: another file of attributes.
-    filtered=() used=()
+    # of $1. $3, if given: another file of attributes. $fold, if set: whether
+    # they match in either case.
+    filtered=() used=() fold=
     find_filtered() {
         local f path had seen of=() from=()
-        # A new worktree's config may match them in either case.
-        [ "$command" = worktree ] && of=(-c core.ignoreCase=true)
+        [ -n "$fold" ] && of=(-c "core.ignoreCase=$fold")
         [ $# -gt 2 ] && of+=(-c "core.attributesFile=$3")
         [ -n "$1" ] && of+=("--attr-source=${2:-$1}") from=("--with-tree=$1")
         [ "$command" = add ] && from=(-co --exclude-standard)
@@ -648,9 +648,12 @@ public enum SandboxedGit {
                     alone rev-parse --verify --quiet "$value^{tree}" >/dev/null 2>&1 && sources+=("$value")
                 done < <(alone config --file "$file" --null --get-all attr.tree)
             done
-            for source in "${sources[@]}"; do
-                find_filtered "$commit" "$source"
-                for value in "${attributes[@]}"; do find_filtered "$commit" "$source" "$value"; done
+            # Nor is one way of matching case enough: a rule can undo another.
+            for fold in true false; do
+                for source in "${sources[@]}"; do
+                    find_filtered "$commit" "$source"
+                    for value in "${attributes[@]}"; do find_filtered "$commit" "$source" "$value"; done
+                done
             done
             refuse_filtered ;;
         checkout:*|checkout-index:*)

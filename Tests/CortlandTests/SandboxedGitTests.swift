@@ -1054,6 +1054,17 @@ final class SandboxedGitTests: XCTestCase {
         try eachWorktree(config: filterConfig + "[core]\n\tignoreCase = true\n", plain: ["filter"], guarded: assertRefused)
     }
 
+    /// A later rule, in the other case, that takes the filter away again only
+    /// where case doesn't matter.
+    func testAttributesMatchedInTheirOwnCaseCount() throws {
+        try commitFiltered("*.bin filter=trap\n*.BIN -filter\n")
+        try GitTrap.git(work, "config", "core.ignoreCase", "false")
+        try eachWorktree(config: filterConfig, plain: ["filter"], guarded: assertRefused)
+        // And where only the new worktree tells them apart.
+        try GitTrap.git(work, "config", "core.ignoreCase", "true")
+        try eachWorktree(config: filterConfig + "[core]\n\tignoreCase = false\n", plain: ["filter"], guarded: assertRefused)
+    }
+
     /// Each file can be read alone, but not as git would read them together.
     func testAWorktreeWhoseIncludesGitCantFollowIsRefused() throws {
         func chain(_ length: Int) throws -> String {
