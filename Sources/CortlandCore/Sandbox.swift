@@ -35,13 +35,13 @@ public struct Sandbox: Sendable {
         public var controlSocketPath: String
         /// cortlandd's PTY socket: never reachable, since it controls every session.
         public var daemonSocketPath: String
-        /// The pane's own Claude Code folder (`makeClaudeFolder`), if it has one.
-        public var claudeFolder: String?
+        /// Where the pane starts, for whose conversations it sees. Nil: the workspace.
+        public var workingDirectory: String?
 
         public init(workspaceRoot: String, allowNetwork: Bool = true, extraReadWrite: [String] = [],
                     extraReadOnly: [String] = [], home: String = NSHomeDirectory(),
                     temporaryDirectory: String = NSTemporaryDirectory(), userFolder: String = Sandbox.userFolder,
-                    controlSocketPath: String, daemonSocketPath: String, claudeFolder: String? = nil) {
+                    controlSocketPath: String, daemonSocketPath: String, workingDirectory: String? = nil) {
             self.workspaceRoot = workspaceRoot
             self.allowNetwork = allowNetwork
             self.extraReadWrite = extraReadWrite
@@ -51,7 +51,7 @@ public struct Sandbox: Sendable {
             self.userFolder = userFolder
             self.controlSocketPath = controlSocketPath
             self.daemonSocketPath = daemonSocketPath
-            self.claudeFolder = claudeFolder
+            self.workingDirectory = workingDirectory
         }
     }
 
@@ -79,7 +79,7 @@ public struct Sandbox: Sendable {
     }
 
     /// By path, so a folder always comes before what's inside it.
-    private let rules: [Rule]
+    private var rules: [Rule]
     private let options: Options
 
     public init(_ options: Options) {
@@ -113,9 +113,7 @@ public struct Sandbox: Sendable {
             }
         }
         // Programs look at each folder on the way to one, to resolve its path.
-        if let folder = Self.claudeFolder(in: rules) {
-            lines.append("(allow file-read-metadata (literal \(Self.quoted(Self.parent(folder)))))")
-        }
+        for path in foldersOnTheWay { lines.append("(allow file-read-metadata (literal \(Self.quoted(path))))") }
         // Terminals made in here (script, tmux, an agent's own), and no others.
         lines.append(#"(allow file-write* (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))"#)
         // Seatbelt checks a rename against the folder's own path, not what's in
@@ -139,6 +137,20 @@ public struct Sandbox: Sendable {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    /// The denied folders that something open is in.
+    private var foldersOnTheWay: [String] {
+        let modes = modes
+        var out: Set<String> = []
+        for rule in rules where rule.mode != .deny {
+            var folder = Self.parent(rule.path)
+            while folder != "/", Self.mode(of: folder, in: modes) == .deny {
+                out.insert(folder)
+                folder = Self.parent(folder)
+            }
+        }
+        return out.sorted()
+    }
+
     /// Folders that can't be moved or removed: the writable ones, and those in
     /// them that lead to something protected.
     private var pinnedFolders: [String] {
@@ -158,6 +170,24 @@ public struct Sandbox: Sendable {
     }
 
     private var modes: [String: Mode] { Dictionary(rules.map { ($0.path, $0.mode) }, uniquingKeysWith: { $1 }) }
+
+    /// What the rules allow at `path`.
+    func mode(of path: String) -> Mode? { Self.mode(of: path, in: modes) }
+
+    /// Opens the pane's own folder for Claude Code and Pi (`makeAgentFolder`).
+    mutating func openAgentFolder(_ folder: String) {
+        var modes = modes
+        modes[folder] = .readWrite
+        // Links to settings, which would be the pane's own if replaced.
+        for item in Self.agentConfig where item.hasPrefix(".claude/") || item.hasPrefix(".pi/") {
+            modes[Self.join(folder, item)] = .readOnly
+        }
+        rules = Self.sorted(modes)
+    }
+
+    private static func sorted(_ modes: [String: Mode]) -> [Rule] {
+        modes.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }.map { Rule(path: $0.key, mode: $0.value) }
+    }
 
     /// What the rules allow at `path`: the closest one's mode.
     private static func mode(of path: String, in modes: [String: Mode]) -> Mode? {
@@ -264,15 +294,22 @@ public struct Sandbox: Sendable {
         ".pi/agent/themes", ".pi/agent/AGENTS.md", ".pi/agent/SYSTEM.md",
     ]
 
-    /// What agents run later without asking: Claude Code sources its
-    /// shell-snapshots and session-env before a command and starts what jobs and
-    /// daemon describe, and Codex sources its shell_snapshots. Linux gives each
-    /// sandbox private copies. Here Claude Code's are in the pane's own folder
-    /// (`makeClaudeFolder`); Codex (0.180.0) works without: commands only lose
-    /// the shell's functions and aliases.
-    private static let agentRunState = [
-        ".claude/shell-snapshots", ".claude/session-env", ".claude/jobs", ".claude/daemon", ".codex/shell_snapshots",
-    ]
+    /// What Claude Code keeps for all projects together, and runs without. A
+    /// sandbox has its own, as on Linux, in the pane's folder (`makeAgentFolder`).
+    /// It runs some of it later without asking: it sources shell-snapshots and
+    /// session-env before a command, and starts what jobs and daemon describe. The
+    /// rest holds other projects' content: whole copies of ~/.claude.json
+    /// (backups), files as they were before edits, large pastes and images, plans
+    /// and task lists, running sessions and editors with their folders and keys,
+    /// logs and reports.
+    private static let claudePrivate = [
+        "shell-snapshots", "session-env", "jobs", "daemon", "backups", "file-history", "paste-cache", "image-cache",
+        "plans", "tasks", "todos", "teams", "sessions", "ide", "debug", "telemetry", "usage-data",
+    ].map { ".claude/" + $0 }
+
+    /// Codex sources these before a command. It (0.180.0) works without: commands
+    /// only lose the shell's functions and aliases.
+    private static let agentRunState = [".codex/shell_snapshots"]
 
     /// Agent folders whose own scripts (a status line command, say) are read-only too.
     private static let agentFolders = [
@@ -364,9 +401,15 @@ public struct Sandbox: Sendable {
             for path in credentialPaths(item.split(separator: "/"), in: home) { protect(path, .deny) }
         }
         // Every project's settings, the copies Claude Code makes of them, and
-        // those of other panes. A pane has its own (`makeClaudeFolder`).
+        // those of other panes. A pane has its own (`makeAgentFolder`).
         let claudeStates = contents(of: home).keys.filter { $0.hasPrefix(".claude.json") }
-        for item in claudeStates + [".claude.json", ".claude/backups"] { protect(join(home, item), .deny) }
+        for item in claudeStates + [".claude.json", ".claude/history.jsonl"] + claudePrivate { protect(join(home, item), .deny) }
+        // Every project's conversations. Pi used here for the first time makes its
+        // own folder in home, since it has none in the pane's then.
+        let sessions = SandboxSessions.stores(sessionWorkspace(for: options))
+        for agent in SandboxSessions.Agent.allCases where agent == .claude || isFolder(join(home, agent.folder)) {
+            protect(join(home, agent.store), .deny)
+        }
         protect(claudeFolders(home: home), .deny)
         let sensitive = modes.filter { $0.value == .deny }.keys
 
@@ -402,14 +445,39 @@ public struct Sandbox: Sendable {
             if let around, around != path, modes[around] == .deny { modes[path] = nil }
         }
 
-        if let folder = options.claudeFolder {
-            modes[folder] = .readWrite
-            // Links to settings, which would be the pane's own if replaced.
-            for item in agentConfig where item.hasPrefix(".claude/") { modes[join(folder, item)] = .readOnly }
+        // The workspace's own conversations, among every project's.
+        for store in sessions {
+            for folder in store.folders { modes[folder] = .readWrite }
+            let opened = chosen.filter { isWithin($0, store.parent) }
+            for file in store.foreign where !opened.contains(where: { isWithin(file, $0) }) {
+                modes[file] = .deny
+                modes[SandboxSessions.beside(file)] = .deny
+            }
         }
 
-        return modes.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }.map { Rule(path: $0.key, mode: $0.value) }
+        return sorted(modes)
     }
+
+    /// Whose conversations a pane sees.
+    static func sessionWorkspace(for options: Options) -> SandboxSessions.Workspace {
+        let home = realPath(options.home), workspace = realPath(options.workspaceRoot)
+        let directory = realPath(options.workingDirectory ?? options.workspaceRoot)
+        guard workspace.hasPrefix("/"), !isWithin(home, workspace) else {
+            return .init(home: home, root: "", workingDirectory: directory)
+        }
+        var main: String?
+        // A submodule's git directory is a repository of its own; a linked
+        // worktree's is inside the one it shares.
+        if let common = gitCommonDir(workspaceRoot: workspace),
+           gitDirFromFile(join(workspace, ".git")).map({ realPath($0) }) != common {
+            main = checkout(of: common)
+        }
+        return .init(home: home, root: workspace, workingDirectory: directory, mainCheckout: main)
+    }
+
+    /// Where Claude Code files what belongs to a linked worktree's repository:
+    /// the main checkout, or a bare repository's own folder.
+    static func checkout(of commonDir: String) -> String { name(commonDir) == ".git" ? parent(commonDir) : commonDir }
 
     // MARK: - Git
 
@@ -685,21 +753,29 @@ public struct Sandbox: Sendable {
 
     /// What's in `path`, by name, and whether it's a folder. A link isn't one.
     /// Read directly, since a workspace can hold hundreds of thousands of files.
-    private static func contents(of path: String) -> [String: Bool] {
+    static func contents(of path: String) -> [String: Bool] {
         guard let folder = opendir(path) else { return [:] }
         defer { closedir(folder) }
         var out: [String: Bool] = [:]
-        while let entry = readdir(folder) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
-            }
-            if name == "." || name == ".." { continue }
-            var isFolder = entry.pointee.d_type == DT_DIR
-            if entry.pointee.d_type == DT_UNKNOWN {  // some network volumes
+        for (name, type) in names(folder) {
+            var isFolder = type == DT_DIR
+            if type == DT_UNKNOWN {  // some network volumes
                 var info = stat()
                 isFolder = lstat(join(path, name), &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
             }
             out[name] = isFolder
+        }
+        return out
+    }
+
+    /// What's in an open folder, and each one's type as listed.
+    static func names(_ folder: UnsafeMutablePointer<DIR>) -> [(name: String, type: Int32)] {
+        var out: [(name: String, type: Int32)] = []
+        while let entry = readdir(folder) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
+            }
+            if name != ".", name != ".." { out.append((name, Int32(entry.pointee.d_type))) }
         }
         return out
     }

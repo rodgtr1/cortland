@@ -1570,7 +1570,11 @@ extension DaemonServer {
                     session.telemetryUsage = nil
                 }
             }
-            let logPath = req["log_path"]?.stringValue ?? ""
+            var logPath = req["log_path"]?.stringValue ?? ""
+            if let sandbox = session?.sandbox, logPath.count <= 4096 {
+                // In the pane's own folder, which goes when the pane does.
+                logPath = Sandbox.realTranscript(logPath, in: sandbox.rules)
+            }
             let agent = req["agent"]?.stringValue ?? ""
             if let session {
                 if !logPath.isEmpty && logPath.count <= 4096 {

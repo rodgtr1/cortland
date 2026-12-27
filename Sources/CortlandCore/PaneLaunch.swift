@@ -582,8 +582,7 @@ public enum PaneLaunch {
 
         let allowNetwork = (sandbox.allowNetwork ?? sandbox.config.allowNetwork) && profile?.allowNetwork != false
             && sandbox.within?.allowNetwork != false
-        let claude = Sandbox.makeClaudeFolder(home: home, workspace: project, directory: directory)
-        let built = Sandbox(Sandbox.Options(
+        let options = Sandbox.Options(
             workspaceRoot: project ?? home,
             allowNetwork: allowNetwork,
             extraReadWrite: sandbox.config.extraReadWrite + (profile?.extraReadWrite ?? []) + sandbox.extraReadWrite,
@@ -592,13 +591,17 @@ public enum PaneLaunch {
             temporaryDirectory: temporary ?? NSTemporaryDirectory(),
             controlSocketPath: request.socketPath,
             daemonSocketPath: sandbox.daemonSocketPath,
-            claudeFolder: claude.folder
-        ))
+            workingDirectory: directory
+        )
+        let sessions = Sandbox.sessionWorkspace(for: options)
+        SandboxSessions.makeFolders(sessions)
+        var built = Sandbox(options)
+        let notice = Sandbox.makeAgentFolder(home: home, workspace: project, directory: directory, sessions: sessions, in: &built)
         let state = SandboxState(root: project ?? "", allowNetwork: allowNetwork,
                                  gitConfigProtected: project != nil && built.gitConfigProtected
                                      && sandbox.within?.gitConfigProtected != false,
                                  rules: built.describe())
-        return (state, built, claude.notice)
+        return (state, built, notice)
     }
 
     /// `plan`, run by sandbox-exec, which replaces itself with the program.
@@ -611,6 +614,9 @@ public enum PaneLaunch {
         // Not when the person has a folder of their own (`[sandbox] env`).
         if !environment.contains(where: { $0.hasPrefix("CLAUDE_CONFIG_DIR=") }) {
             for (key, value) in Sandbox.claudeEnvironment(in: sandbox.state.rules) { environment.append("\(key)=\(value)") }
+        }
+        if !environment.contains(where: { $0.hasPrefix("PI_CODING_AGENT_DIR=") }) {
+            for (key, value) in Sandbox.piEnvironment(in: sandbox.state.rules) { environment.append("\(key)=\(value)") }
         }
         environment.append("CORTLAND_SANDBOX=1")
         environment.append("CORTLAND_SANDBOX_ROOT=\(sandbox.state.root)")

@@ -5,21 +5,23 @@ import Foundation
 // headers among them, in ~/.claude.json. Linux mounts a private copy over it.
 // Seatbelt can't put one path in place of another, so a sandboxed pane gets a
 // Claude Code folder of its own, which CLAUDE_CONFIG_DIR names: the copy, and
-// links to what's in ~/.claude. It's for one start of one pane, and its changes
-// to the copy are discarded with it.
+// links to what's in ~/.claude. Pi gets one too (PI_CODING_AGENT_DIR). Of each
+// one's conversations, there are links to the workspace's (`SandboxSessions`).
+// The folder is for one start of one pane. Conversations in it are put in the real
+// place; the rest, with the changes to the copy, is discarded with it.
 
 extension Sandbox {
     /// Holds each sandboxed pane's Claude Code folder. No pane can read another's.
     static func claudeFolders(home: String) -> String { realPath(home) + claudeFoldersInHome }
     private static let claudeFoldersInHome = "/Library/Application Support/Cortland/sandbox"
 
-    /// In ~/.claude, what a sandbox has privately, as on Linux: what Claude Code
-    /// runs later without asking, and whole copies of ~/.claude.json. The login
-    /// isn't linked either: Claude Code finds it by `claudeEnvironment`, and
-    /// would put a file of its own in place of a link.
-    private static let claudePrivate: Set<String> = [
-        "shell-snapshots", "session-env", "jobs", "daemon", "backups", ".credentials.json",
-    ]
+    /// Not linked: Claude Code finds its login by `claudeEnvironment`, and would
+    /// put a file of its own in place of a link.
+    private static let claudeLogin = ".credentials.json"
+
+    /// Linked even before they're there, so a login or an answer made in a sandbox
+    /// is kept: Pi writes these through a link.
+    private static let piFiles = ["auth.json", "mcp-auth.json", "trust.json", "models-store.json"]
 
     /// The pane's own folder among `rules`, if it has one.
     public static func claudeFolder(in rules: [Rule]) -> String? {
@@ -38,10 +40,18 @@ extension Sandbox {
         return ["CLAUDE_CONFIG_DIR": folder + "/.claude", "CLAUDE_SECURESTORAGE_CONFIG_DIR": home + "/.claude"]
     }
 
-    /// Makes a folder for a pane starting in `directory`, for `Options.claudeFolder`.
-    /// `notice` is for the person: why there's no folder, or no settings in it.
+    /// What makes Pi use the folder among `rules`, if it has one there.
+    public static func piEnvironment(in rules: [Rule]) -> [String: String] {
+        guard let folder = claudeFolder(in: rules), isFolder(folder + "/.pi/agent") else { return [:] }
+        return ["PI_CODING_AGENT_DIR": folder + "/.pi/agent"]
+    }
+
+    /// Makes a folder for a pane starting in `directory`, and opens it in `sandbox`,
+    /// whose rules say what it links to.
     /// - Parameter workspace: nil when the pane has none (the home folder).
-    static func makeClaudeFolder(home: String, workspace: String?, directory: String) -> (folder: String?, notice: String?) {
+    /// - Returns: for the person: why there's no folder, or no settings in it.
+    static func makeAgentFolder(home: String, workspace: String?, directory: String, sessions: SandboxSessions.Workspace,
+                                in sandbox: inout Sandbox) -> String? {
         let files = FileManager.default
         let home = realPath(home), real = home + "/.claude", state = home + "/.claude.json"
         let folder = claudeFolders(home: home) + "/" + UUID().uuidString.lowercased()
@@ -49,41 +59,123 @@ extension Sandbox {
         removeOldClaudeFolders(home: home)
         do {
             try files.createDirectory(atPath: own, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            if isFolder(real) {
-                // Conversations and prompts outlive the pane, also the first ones.
-                try files.createDirectory(atPath: real + "/projects", withIntermediateDirectories: true)
-                let names = Set(try files.contentsOfDirectory(atPath: real)).union(["history.jsonl"])
-                for name in names.subtracting(claudePrivate) where !name.hasPrefix(".claude.json") {
-                    try files.createSymbolicLink(atPath: own + "/" + name, withDestinationPath: real + "/" + name)
-                }
+            try JSONEncoder().encode(sessions).write(to: URL(fileURLWithPath: workspaceFile(folder)))
+            for agent in SandboxSessions.Agent.allCases where agent == .claude || isFolder(home + "/" + agent.folder) {
+                try linkAgent(agent, home: home, into: folder, sandbox)
             }
-            guard files.fileExists(atPath: state) else { return (folder, nil) }
-            let copy = claudeState(files.contents(atPath: state), workspace: workspace, home: home, directory: directory)
-            guard files.createFile(atPath: own + "/.claude.json", contents: copy.data, attributes: [.posixPermissions: 0o600]) else {
-                throw CocoaError(.fileWriteUnknown)
+            if !files.fileExists(atPath: own + "/history.jsonl"), !SandboxSessions.isLink(own + "/history.jsonl") {
+                try create(own + "/history.jsonl", SandboxSessions.prompts(sessions))
             }
-            return (folder, copy.problem.map {
+            var problem: String?
+            if files.fileExists(atPath: state) {
+                let copy = claudeState(files.contents(atPath: state), workspace: workspace, home: home, directory: directory)
+                try create(own + "/.claude.json", copy.data)
+                problem = copy.problem
+            }
+            sandbox.openAgentFolder(folder)
+            return problem.map {
                 "Claude Code starts here without your settings from ~/.claude.json, which couldn't be read (\($0))."
-            })
+            }
         } catch {
             try? files.removeItem(atPath: folder)
-            return (nil, "Claude Code can't start here: its private folder couldn't be made (\(error.localizedDescription)).")
+            try? files.removeItem(atPath: workspaceFile(folder))
+            return "Claude Code can't start here: its private folder couldn't be made (\(error.localizedDescription))."
+        }
+
+        func create(_ path: String, _ data: Data) throws {
+            guard files.createFile(atPath: path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
         }
     }
 
-    /// Deletes the folder among `rules`, once its pane's program has ended.
-    public static func removeClaudeFolder(in rules: [Rule]) {
-        if let folder = claudeFolder(in: rules) { try? FileManager.default.removeItem(atPath: folder) }
+    /// Links the pane's folder for `agent` to what's in the real one and isn't denied.
+    private static func linkAgent(_ agent: SandboxSessions.Agent, home: String, into folder: String, _ sandbox: Sandbox) throws {
+        let files = FileManager.default
+        let real = home + "/" + agent.folder, own = folder + "/" + agent.folder, store = folder + "/" + agent.store
+        let parent = realPath(home + "/" + agent.store)
+        try files.createDirectory(atPath: own, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        func opened(_ path: String) -> Bool { sandbox.mode(of: realPath(path)) != .deny }
+
+        var names = Set(contents(of: real).keys)
+        if isFolder(real) { names.formUnion(agent == .claude ? ["history.jsonl"] : piFiles) }
+        names.subtract([(agent.store as NSString).lastPathComponent, claudeLogin])
+        for name in names where !name.hasPrefix(".claude.json") && opened(real + "/" + name) {
+            try files.createSymbolicLink(atPath: own + "/" + name, withDestinationPath: real + "/" + name)
+        }
+
+        // The person may have opened every project's (`extra_ro`, `extra_rw`).
+        if opened(parent) { return try files.createSymbolicLink(atPath: store, withDestinationPath: parent) }
+        try files.createDirectory(atPath: store, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var linked: [String] = []
+        for rule in sandbox.describe() where rule.mode != .deny && isWithin(rule.path, parent) {
+            // By path, so a folder comes before what's in it.
+            if linked.contains(where: { isWithin(rule.path, $0) }) { continue }
+            linked.append(rule.path)
+            let link = store + rule.path.dropFirst(parent.count)
+            try files.createDirectory(atPath: (link as NSString).deletingLastPathComponent, withIntermediateDirectories: true,
+                                      attributes: [.posixPermissions: 0o700])
+            try files.createSymbolicLink(atPath: link, withDestinationPath: rule.path)
+        }
     }
 
-    /// Those left when the Mac went down: nothing from before it started still runs.
+    /// Beside the pane's folder, where the pane can't change it: whose conversations are in it.
+    private static func workspaceFile(_ folder: String) -> String { folder + ".json" }
+
+    @discardableResult
+    private static func publish(_ folder: String, closing: Bool) -> (complete: Bool, targets: [String: String]) {
+        let workspace = FileManager.default.contents(atPath: workspaceFile(folder))
+            .flatMap { try? JSONDecoder().decode(SandboxSessions.Workspace.self, from: $0) }
+        return SandboxSessions.publish(folder, workspace: workspace, closing: closing)
+    }
+
+    /// Where a conversation the pane reports in its folder among `rules` really is,
+    /// putting it there first if need be. As it was if that isn't known yet.
+    public static func realTranscript(_ path: String, in rules: [Rule]) -> String {
+        guard let folder = claudeFolder(in: rules) else { return path }
+        for agent in SandboxSessions.Agent.allCases {
+            let store = folder + "/" + agent.store
+            guard path.hasPrefix(store + "/") else { continue }
+            let parts = path.dropFirst(store.count + 1).split(separator: "/", maxSplits: 1).map(String.init)
+            guard parts.count == 2, !path.contains("/../") else { return path }
+            // <home>/Library/Application Support/Cortland/sandbox/<uuid>
+            let home = String(((folder as NSString).deletingLastPathComponent).dropLast(claudeFoldersInHome.count))
+            if SandboxSessions.isLink(store) || SandboxSessions.isLink(store + "/" + parts[0]) { return home + "/" + agent.store + "/" + parts.joined(separator: "/") }
+            guard let target = publish(folder, closing: false).targets[agent.store + "/" + parts[0]] else { return path }
+            let real = home + "/" + agent.store + "/" + (target as NSString).lastPathComponent + "/" + parts[1]
+            return FileManager.default.fileExists(atPath: real) ? real : path
+        }
+        return path
+    }
+
+    /// Deletes the folder among `rules`, once its pane's program has ended and its
+    /// conversations are in place.
+    public static func removeClaudeFolder(in rules: [Rule]) {
+        if let folder = claudeFolder(in: rules) { removeClaudeFolder(folder) }
+    }
+
+    private static func removeClaudeFolder(_ folder: String) {
+        guard publish(folder, closing: true).complete else {
+            // Kept for its conversations, and tried again at a later start.
+            SandboxSessions.removeState(in: folder)
+            return
+        }
+        try? FileManager.default.removeItem(atPath: folder)
+        try? FileManager.default.removeItem(atPath: workspaceFile(folder))
+    }
+
+    /// Those left when the Mac went down: nothing from before it started still
+    /// runs. In the others, conversations are put in place.
     private static func removeOldClaudeFolders(home: String) {
         var booted = timeval(), size = MemoryLayout<timeval>.stride
         guard sysctlbyname("kern.boottime", &booted, &size, nil, 0) == 0, booted.tv_sec > 0 else { return }
         for folder in folders(in: claudeFolders(home: home)) {
             var info = stat()
-            if lstat(folder, &info) == 0, info.st_birthtimespec.tv_sec < booted.tv_sec {
-                try? FileManager.default.removeItem(atPath: folder)
+            guard lstat(folder, &info) == 0 else { continue }
+            if info.st_birthtimespec.tv_sec < booted.tv_sec {
+                removeClaudeFolder(folder)
+            } else {
+                publish(folder, closing: false)
             }
         }
     }
@@ -102,8 +194,7 @@ extension Sandbox {
         let rootFolder = workspace.map { realPath($0) }
         var own: Set<String> = [rootFolder ?? realPath(home), directory, realPath(directory)]
         if let workspace, let common = gitCommonDir(workspaceRoot: workspace) {
-            // A bare repository's are under its own folder.
-            own.insert((common as NSString).lastPathComponent == ".git" ? (common as NSString).deletingLastPathComponent : common)
+            own.insert(checkout(of: common))
         }
         func isOwn(_ path: String) -> Bool {
             own.contains(path) || rootFolder.map { isWithin(path, $0) } == true

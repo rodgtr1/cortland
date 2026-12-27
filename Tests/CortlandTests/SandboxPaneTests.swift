@@ -750,6 +750,34 @@ final class SandboxDaemonLiveTests: XCTestCase {
         try assertConfined(pane, "after")
     }
 
+    /// Begun in a folder without conversations when the pane started: put in the
+    /// real place once the agent says where it is, and when the pane ends.
+    func testAPanesLaterConversationsAreKept() throws {
+        let (pane, _) = try split("--sandbox")
+        let projects = fixture.home + "/.claude/projects/"
+        func begin(_ folder: String, _ id: String) throws -> String {
+            let name = String((fixture.workspace + "/" + folder).map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
+            try type("d=\"$CLAUDE_CONFIG_DIR/projects/\(name)\"; mkdir -p $d; echo '{\"cwd\":\"\(fixture.workspace)/\(folder)\"}' > $d/\(id).jsonl; echo \(id)-$?",
+                     in: pane, until: "\(id)-0")
+            return projects + name + "/\(id).jsonl"
+        }
+        let first = try begin("one", "first")
+        XCTAssertNil(fixture.read(first))
+        let helper = Self.binary("cortland-telemetry").path
+        try type("echo '{\"hook_event_name\":\"SessionStart\",\"transcript_path\":\"'$d'/first.jsonl\"}' | '\(helper)'", in: pane, until: "ready$")
+        try waitUntil("the reported one is in place") { self.fixture.read(first) != nil }
+        try type("echo more >> $d/first.jsonl; echo more-$?", in: pane, until: "more-0")
+        XCTAssertEqual(fixture.read(first)?.hasSuffix("more\n"), true, "the same file")
+
+        let last = try begin("two", "last")
+        XCTAssertNil(fixture.read(last))
+        XCTAssertEqual(try ctl(["pane", "run", pane, "exit"]).status, 0)
+        try waitUntil("the last one is in place") { self.fixture.read(last) != nil }
+        try waitUntil("the pane's folder is gone") {
+            try FileManager.default.contentsOfDirectory(atPath: self.fixture.home + "/Library/Application Support/Cortland/sandbox").isEmpty
+        }
+    }
+
     // MARK: - Callers inside
 
     /// Sends the request in a file to a socket, and writes the reply beside

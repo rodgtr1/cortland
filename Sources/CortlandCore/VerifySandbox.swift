@@ -117,6 +117,7 @@ extension Verify {
             var env = environment
             for name in Sandbox.environmentToUnset(Array(env.keys), keep: keptVariables + ["NO_COLOR"]) { env[name] = nil }
             if env["CLAUDE_CONFIG_DIR"] == nil { env.merge(Sandbox.claudeEnvironment(in: rules)) { $1 } }
+            if env["PI_CODING_AGENT_DIR"] == nil { env.merge(Sandbox.piEnvironment(in: rules)) { $1 } }
             return env.merging(Sandbox.environmentToSet) { own, _ in own }
         }
 

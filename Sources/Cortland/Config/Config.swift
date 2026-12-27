@@ -453,8 +453,9 @@ enabled = true
 #   never read ~/.ssh, ~/.aws, ~/.gnupg, your keychains or the other known
 #   credential folders, unless you add them below. The rest of your files stay
 #   readable, among them:
-#   - agents' own folders (~/.claude, ~/.codex, ...), with their logins and the
-#     transcripts of your other projects;
+#   - agents' own folders (~/.claude, ~/.codex, ...), with their logins. Of
+#     Claude Code's and Pi's conversations, only this project's; of other
+#     agents', all;
 #   - shell startup files and tools' settings (~/.config/git/config,
 #     ~/.cargo/config.toml, ~/.npmrc, ...), with any secrets in them, .env files,
 #     and a token embedded in a git remote's URL. Logins those tools save in a
@@ -485,7 +486,8 @@ enabled = true
 # allow_network = true
 # extra_rw, extra_ro: more paths to write or read, e.g. ["~/notes"]. ~ is your
 #   home. A saved login (above) is only readable when you name the file itself,
-#   not its folder.
+#   not its folder. "~/.claude/projects" shows every project's Claude Code
+#   conversations.
 # extra_rw = []
 # extra_ro = []
 # env: environment variables passed in. Only an allowlist (PATH, HOME, LANG,

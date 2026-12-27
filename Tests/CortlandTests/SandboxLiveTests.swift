@@ -1,5 +1,5 @@
-import CortlandCore
 import XCTest
+@testable import CortlandCore
 
 /// Commands run under the real profile with sandbox-exec, in a temporary home.
 /// macOS doesn't allow a sandbox in a sandbox, so these are skipped where the
@@ -41,7 +41,7 @@ final class SandboxLiveTests: XCTestCase {
         try fixture.makeFolder(home + "/notes")
         try assertWorks("echo two > file.txt && mkdir sub && echo x > sub/new && rm -r sub")
         XCTAssertEqual(fixture.read(fixture.workspace + "/file.txt"), "two\n")
-        try assertWorks("echo x > \"$TMPDIR/t\" && echo x > ~/Library/Caches/c && echo x > ~/.claude/history.jsonl")
+        try assertWorks("echo x > \"$TMPDIR/t\" && echo x > ~/Library/Caches/c && echo x > ~/.claude/stats-cache.json")
         try assertDenied("echo {} > ~/.claude.json")
         try assertWorks("mkdir ~/.cache ~/.pi && echo x > ~/.cache/c && echo x > /dev/null")
         try assertDenied("echo x > ~/outside")
@@ -208,12 +208,11 @@ final class SandboxLiveTests: XCTestCase {
         cat settings.json
         rm settings.json 2>&1 | grep -c 'Operation not permitted'
         echo '{"saved":1}' > new && mv new .claude.json && cat .claude.json
-        mkdir -p projects/p shell-snapshots backups && echo said > projects/p/s.jsonl && echo prompt >> history.jsonl && echo SAVED
+        mkdir -p shell-snapshots backups && echo x > shell-snapshots/s && echo prompt >> history.jsonl && echo SAVED
         """)
         XCTAssertEqual(output, own + "/.claude\n1\n1\n1\n1\n{}\n1\n{\"saved\":1}\nSAVED\n")
-        // Conversations and prompts are the real ones; the rest is the pane's own.
-        XCTAssertEqual(fixture.read(home + "/.claude/projects/p/s.jsonl"), "said\n")
-        XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), "prompt\n")
+        // These are the pane's own.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/.claude/history.jsonl"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/.claude/shell-snapshots"))
 
         // Unreadable: nothing of it goes in, and the pane says so.
@@ -222,6 +221,116 @@ final class SandboxLiveTests: XCTestCase {
             XCTAssertTrue(output.contains("without your settings from ~/.claude.json, which couldn't be read"), output)
             XCTAssertTrue(output.hasSuffix("START\n{}\n"), output)
         }
+    }
+
+    /// As panes are really started, in two projects and a linked worktree: each has
+    /// its own Claude Code and Pi conversations and prompts, and no other project's.
+    func testConversationsAreOnlyThisProjects() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other"
+        try fixture.makeRepository()
+        let tree = try fixture.makeWorktree()
+        for folder in [app + "/src", app + "/new", app + "/old", app + "-old", app + "/x", app + ".x", other, home + "/.pi/agent"] {
+            try fixture.makeFolder(folder)
+        }
+        typealias Agent = SandboxSessions.Agent
+        func file(_ agent: Agent, _ cwd: String, _ id: String) -> String {
+            home + "/" + agent.store + "/" + agent.name(cwd) + "/" + id + ".jsonl"
+        }
+        func line(_ cwd: String, _ text: String) -> String { "{\"cwd\":\"\(cwd)\",\"text\":\"\(text)\"}\n" }
+        for (cwd, text) in [(app, "MINE-ROOT"), (app + "/src", "MINE-SRC"), (tree, "TREE"), (other, "OTHER"), (app + "-old", "SIMILAR"),
+                            (home + "/work_b", "GONE")] {  // no longer on disk
+            for agent in Agent.allCases { try fixture.write(line(cwd, text), to: file(agent, cwd, text)) }
+        }
+        // app.x has the name of app/x: one folder for both.
+        XCTAssertEqual(Agent.claude.name(app + ".x"), Agent.claude.name(app + "/x"))
+        try fixture.write(line(app + ".x", "DOT"), to: file(.claude, app + ".x", "dot"))
+        // A path with the very name of the workspace's shares its folder.
+        let twin = (home as NSString).deletingLastPathComponent + "/home-work"
+        XCTAssertEqual(Agent.claude.name(twin), Agent.claude.name(app))
+        try fixture.write(line(twin, "TWIN"), to: file(.claude, twin, "twin"))
+        let twinResult = (file(.claude, twin, "twin") as NSString).deletingPathExtension + "/tool-results/1.txt"
+        try fixture.write("TWIN", to: twinResult)
+        let memory = home + "/.claude/projects/" + Agent.claude.name(app) + "/memory/MEMORY.md"
+        try fixture.write("MEMORY-MAIN\n", to: memory)
+        let history = [("OTHER-PROMPT", other), ("MY-PROMPT", app), ("SIMILAR-PROMPT", app + "-old"), ("TREE-PROMPT", tree)]
+            .map { "{\"display\":\"\($0)\",\"project\":\"\($1)\"}\n" }.joined()
+        try fixture.write(history, to: home + "/.claude/history.jsonl")
+        for item in ["file-history/s", "paste-cache", "plans", "tasks/s", "sessions", "jobs"] {
+            try fixture.write("STATE-OF-ALL\n", to: home + "/.claude/" + item + "/f")
+        }
+
+        var config = SandboxConfig()
+        func pane(_ folder: String, _ script: String) throws -> (status: Int32, output: String) {
+            let plan = PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: folder, homeDirectory: home,
+                command: ["/bin/sh", "-c", script],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: config, daemonSocketPath: fixture.daemonSocket)))
+            let result = try fixture.run(["/usr/bin/env", "-i"] + plan.environment + [plan.executable] + plan.args, in: folder)
+            Sandbox.removeClaudeFolder(in: plan.sandboxRules)  // what cortlandd does when it ends
+            return result
+        }
+        // Through the agents' folders and by the real paths.
+        let everything = """
+        for d in "$CLAUDE_CONFIG_DIR" "$PI_CODING_AGENT_DIR" ~/.claude ~/.pi; do ls -RAL "$d"; find -L "$d" -type f -exec cat {} +; done 2>/dev/null; true
+        """
+        let words = ["MINE-ROOT", "MINE-SRC", "TREE", "OTHER", "SIMILAR", "GONE", "DOT", "TWIN", "MEMORY-MAIN", "MY-PROMPT",
+                     "OTHER-PROMPT", "SIMILAR-PROMPT", "TREE-PROMPT", "STATE-OF-ALL"]
+        func seen(_ folder: String) throws -> Set<String> {
+            let output = try pane(folder, everything).output
+            if folder != other, config.extraReadOnly.isEmpty, config.extraReadWrite.isEmpty {
+                XCTAssertFalse(output.contains(Agent.claude.name(other)), "not even its name: \(output)")
+            }
+            return Set(words.filter { word in output.contains(word + "\"") || output.contains(word + "\n") })
+        }
+        XCTAssertEqual(try seen(app), ["MINE-ROOT", "MINE-SRC", "MEMORY-MAIN", "MY-PROMPT"])
+        XCTAssertEqual(try seen(app + "/src"), ["MINE-ROOT", "MINE-SRC", "MEMORY-MAIN", "MY-PROMPT"])
+        XCTAssertEqual(try seen(other), ["OTHER", "OTHER-PROMPT"])
+        // A worktree: its own, and of the main checkout only Claude Code's memory.
+        XCTAssertEqual(try seen(tree), ["TREE", "TREE-PROMPT", "MEMORY-MAIN"])
+        XCTAssertEqual(try seen(home), [], "no workspace, so no project's")
+        XCTAssertEqual(try pane(tree, "echo KEPT >> '\(memory)'").status, 0)
+        XCTAssertEqual(fixture.read(memory), "MEMORY-MAIN\nKEPT\n")
+
+        // By name, the others can't be read, written, replaced or listed.
+        for path in [file(.claude, other, "OTHER"), file(.pi, other, "OTHER"), file(.claude, app + "-old", "SIMILAR"),
+                     file(.claude, app + ".x", "dot"), file(.claude, twin, "twin"), twinResult, home + "/.claude/plans/f",
+                     home + "/.claude/history.jsonl"] {
+            for script in ["cat '\(path)'", "echo x >> '\(path)'", "rm '\(path)'", "ln '\(path)' ./copy"] {
+                let result = try pane(app, script)
+                XCTAssertNotEqual(result.status, 0, script)
+                XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)")
+            }
+        }
+        XCTAssertTrue(try pane(app, "ls ~/.claude/projects; ls ~/.pi/agent/sessions").output.components(separatedBy: "not permitted").count == 3)
+        XCTAssertNotEqual(try pane(app, "ln -s ~/other ~/.claude/projects/planted").status, 0)
+        XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), history)
+
+        // An addition is in the real file at once.
+        for agent in Agent.allCases {
+            let folder = agent == .claude ? "\"$CLAUDE_CONFIG_DIR\"/projects/" : "\"$PI_CODING_AGENT_DIR\"/sessions/"
+            XCTAssertEqual(try pane(app, "echo MORE >> \(folder)'\(agent.name(app))/MINE-ROOT.jsonl' && tail -1 '\(file(agent, app, "MINE-ROOT"))'").output, "MORE\n")
+            // One begun in a folder without any yet: there once the pane has ended, and in the next pane.
+            let begin = "mkdir -p \(folder)'\(agent.name(app + "/new"))' && echo '\(line(app + "/new", "LATER").dropLast())' > \(folder)'\(agent.name(app + "/new"))/later.jsonl'"
+            XCTAssertEqual(try pane(app, begin).output, "")
+            XCTAssertEqual(fixture.read(file(agent, app + "/new", "later")), line(app + "/new", "LATER"))
+            XCTAssertEqual(try pane(app, "cat \(folder)'\(agent.name(app + "/new"))/later.jsonl'").output, line(app + "/new", "LATER"))
+        }
+
+        // The person's extras open what's hidden, in the agents' folders too.
+        config.extraReadOnly = [(file(.claude, other, "OTHER") as NSString).deletingLastPathComponent, "~/.claude/plans"]
+        XCTAssertEqual(try pane(app, "cd \"$CLAUDE_CONFIG_DIR\" && cat 'projects/\(Agent.claude.name(other))/OTHER.jsonl' plans/f").output,
+                       line(other, "OTHER") + "STATE-OF-ALL\n")
+        XCTAssertNotEqual(try pane(app, "echo x >> '\(file(.claude, other, "OTHER"))'").status, 0)
+        XCTAssertEqual(try seen(app), ["MINE-ROOT", "MINE-SRC", "MEMORY-MAIN", "MY-PROMPT", "OTHER", "STATE-OF-ALL"])
+        config.extraReadOnly = ["~/.claude"]
+        XCTAssertEqual(try seen(app), ["MINE-ROOT", "MINE-SRC", "MEMORY-MAIN", "MY-PROMPT"], "not enough")
+        config.extraReadOnly = []
+        config.extraReadWrite = ["~/.claude/projects", "~/.claude/history.jsonl"]
+        XCTAssertEqual(try seen(app).subtracting(["STATE-OF-ALL"]), Set(words).subtracting(["STATE-OF-ALL"]))
+        XCTAssertEqual(try pane(app, "cd \"$CLAUDE_CONFIG_DIR\" && echo MORE >> 'projects/\(Agent.claude.name(other))/OTHER.jsonl'").status, 0)
+        XCTAssertEqual(fixture.read(file(.claude, other, "OTHER")), line(other, "OTHER") + "MORE\n")
     }
 
     func testALinkDoesNotOpenACredential() throws {

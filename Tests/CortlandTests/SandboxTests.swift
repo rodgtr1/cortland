@@ -157,12 +157,13 @@ final class SandboxTests: XCTestCase {
                      ".codex", ".gemini", ".agents", ".pi", ".cortland"] {
             XCTAssertTrue(text.contains("(deny file-write* (subpath \"\(work)/\(item)\"))\n"), item)
         }
-        for item in [".claude/settings.json", ".claude/hooks", ".claude/shell-snapshots", ".claude/session-env",
+        for item in [".claude/settings.json", ".claude/hooks",
                      ".codex/config.toml", ".codex/shell_snapshots", ".pi/agent/SYSTEM.md"] {
             XCTAssertTrue(text.contains("(deny file-write* (subpath \"\(home)/\(item)\"))\n"), item)
         }
         for item in [".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".config/gh", ".docker", ".password-store",
                      ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains", ".claude.json", ".claude/backups",
+                     ".claude/shell-snapshots", ".claude/file-history", ".claude/history.jsonl", ".claude/projects",
                      "Library/Application Support/Cortland/sandbox"] {
             XCTAssertTrue(text.contains("(deny file-read* file-write* (subpath \"\(home)/\(item)\"))\n"), item)
         }
@@ -513,10 +514,10 @@ final class SandboxTests: XCTestCase {
 
     func testAgentScriptsAreReadOnly() throws {
         try fixture.write("#!/bin/sh\n", to: fixture.home + "/.claude/statusline.sh")
-        try fixture.write("{}\n", to: fixture.home + "/.claude/history.jsonl")
+        try fixture.write("{}\n", to: fixture.home + "/.claude/stats-cache.json")
         let sandbox = fixture.sandbox()
         XCTAssertEqual(mode(fixture.home + "/.claude/statusline.sh", sandbox), .readOnly)
-        XCTAssertNil(mode(fixture.home + "/.claude/history.jsonl", sandbox))
+        XCTAssertNil(mode(fixture.home + "/.claude/stats-cache.json", sandbox))
     }
 
     func testDescribeIsPathsAndModes() throws {
