@@ -1,4 +1,6 @@
 import CortlandCore
+import CortlandDaemonProtocol
+import Darwin
 import Foundation
 import XCTest
 @testable import Cortland
@@ -843,6 +845,238 @@ final class SandboxedGitTests: XCTestCase {
             XCTAssertEqual(try answers(), plain, state)
         }
         XCTAssertEqual(trap.sprung(), [])
+    }
+
+    // MARK: - Making a worktree, whose branch or folder has config of its own
+
+    private enum Maker: CaseIterable { case core, daemon }
+
+    private var controlSocket: String { root + "/c" }
+    private var daemonSocket: String { root + "/d" }
+    private var addedPath: String { WorktreeCore.worktreePath(forBranch: "new", repoRoot: work) }
+
+    /// This process and the cortlandd it starts, with a home folder of their
+    /// own and one list of sandboxed checkouts. Calls `body` with the pane
+    /// cortlandd has in the checkout.
+    private func withDaemon(_ body: (String) throws -> Void) throws {
+        let home = root + "/home", oldHome = getenv("HOME").map { String(cString: $0) }
+        try FileManager.default.createDirectory(atPath: home + "/.config/cortland", withIntermediateDirectories: true)
+        setenv("HOME", home, 1)
+        defer { if let oldHome { setenv("HOME", oldHome, 1) } else { unsetenv("HOME") } }
+        SandboxedCheckouts.path = home + "/.config/cortland/sandboxed-checkouts.json"
+        try "".write(toFile: root + "/config.toml", atomically: true, encoding: .utf8)
+
+        let daemon = Process()
+        daemon.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("cortlandd")
+        daemon.arguments = ["--socket", daemonSocket, "--control-socket", controlSocket, "--config", root + "/config.toml",
+                            "--idle-timeout", "60000"]
+        daemon.environment = ["HOME": home, "PATH": "/usr/bin:/bin"]
+        daemon.currentDirectoryURL = URL(fileURLWithPath: root)
+        daemon.standardError = FileHandle.nullDevice
+        try daemon.run()
+        defer {
+            daemon.terminate()
+            daemon.waitUntilExit()
+        }
+        let end = Date() + 10
+        while !(DaemonSocket.isControlSocketAlive(daemonSocket) && DaemonSocket.isControlSocketAlive(controlSocket)) {
+            guard Date() < end else { return XCTFail("cortlandd never listened") }
+            usleep(20_000)
+        }
+
+        let pane = UUID().uuidString.lowercased(), fd = try DaemonSocket.connect(daemonSocket)
+        defer { close(fd) }
+        let hello = try DaemonMessage.hello(version: DaemonProtocol.protocolVersion).encoded()
+        let spawn = try DaemonMessage.spawn(SpawnRequest(
+            sessionId: pane, program: "/bin/cat", args: [], cwd: work, env: ["PATH=/usr/bin:/bin", "HOME=" + home],
+            replaceEnv: true, cols: 80, rows: 24, meta: ["paneId": .string(pane), "cwd": .string(work)])).encoded()
+        try FileHandle(fileDescriptor: fd).write(contentsOf: hello + spawn)
+        while !"\(try ask(["action": "pane_list"]))".contains(pane) {
+            guard Date() < end else { return XCTFail("cortlandd never had the pane") }
+            usleep(20_000)
+        }
+        try body(pane)
+    }
+
+    /// cortlandd's answer on its control socket.
+    private func ask(_ request: [String: Any]) throws -> [String: Any] {
+        let fd = try DaemonSocket.connect(controlSocket), handle = FileHandle(fileDescriptor: fd)
+        defer { close(fd) }
+        var timeout = timeval(tv_sec: 30, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        try handle.write(contentsOf: JSONSerialization.data(withJSONObject: request) + Data("\n".utf8))
+        shutdown(fd, SHUT_WR)
+        let answer = try handle.readToEnd() ?? Data()
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: answer) as? [String: Any])
+    }
+
+    /// Makes a worktree on the branch "new": why it wasn't, "" when it was.
+    private func add(_ maker: Maker, _ pane: String, sandboxWritable: Bool = false) throws -> String {
+        switch maker {
+        case .core:
+            do {
+                let path = try WorktreeCore().ensureWorktree(forBranch: "new", directory: work, sandboxWritable: sandboxWritable)
+                XCTAssertEqual(Sandbox.realPath(path), addedPath)
+                return ""
+            } catch CortlandCore.WorktreeError.gitFailed(let why) { return why }
+        case .daemon:
+            let answer = try ask(["action": "pane_split", "pane_id": pane, "direction": "right", "worktree": "new",
+                                  "command": ["/bin/cat"]])
+            if answer["ok"] as? Bool == true { return "" }
+            return try XCTUnwrap(answer["error"] as? String)
+        }
+    }
+
+    /// Takes away the worktree and the branch, if they're there.
+    private func removeAdded() throws {
+        if FileManager.default.fileExists(atPath: addedPath) {
+            try GitTrap.git(work, "worktree", "remove", "--force", addedPath)
+        }
+        if try !GitTrap.git(work, "branch", "--list", "new").isEmpty { try GitTrap.git(work, "branch", "-D", "new") }
+        _ = trap.sprung()
+    }
+
+    private func assertNothingWasMade(branchKept: Bool, _ what: String) throws {
+        XCTAssertFalse(FileManager.default.fileExists(atPath: addedPath), what)
+        XCTAssertEqual(try GitTrap.git(work, "worktree", "list", "--porcelain").components(separatedBy: "worktree ").count, 2, what)
+        XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: work + "/.git/worktrees")) ?? [], [], what)
+        XCTAssertEqual(try !GitTrap.git(work, "branch", "--list", "new").isEmpty, branchKept, what)
+    }
+
+    /// Both ways of making one, on a branch that's there and one that isn't,
+    /// with `config` in a file only the new worktree includes, by its branch
+    /// and by its folder. `guarded` gets what to say and what `add` said.
+    private func eachWorktree(config: String, plain: Set<String>, guarded: (Bool, String, String) throws -> Void) throws {
+        let mine = root + "/mine.gitconfig"
+        try config.write(toFile: mine, atomically: true, encoding: .utf8)
+        try withDaemon { pane in
+            for condition in ["onbranch:new", "gitdir:**/worktrees/new"] {
+                try GitTrap.git(work, "config", "includeIf.\(condition).path", mine)
+                XCTAssertNil(try? GitTrap.git(work, "config", "--get-regexp", "^(filter|hook)\\."), "this checkout has none of it")
+                for maker in Maker.allCases {
+                    for exists in [true, false] {
+                        let what = "\(condition), \(maker), \(exists ? "an existing branch" : "-b")"
+                        try? FileManager.default.removeItem(atPath: SandboxedCheckouts.path)
+                        SandboxedCheckouts.path = SandboxedCheckouts.path
+                        if exists { try GitTrap.git(work, "branch", "new") }
+                        _ = trap.sprung()
+                        XCTAssertEqual(try add(maker, pane), "", what)
+                        XCTAssertEqual(trap.sprung(), plain, "with no sandbox, \(what)")
+                        try removeAdded()
+
+                        try sandboxed()
+                        if exists { try GitTrap.git(work, "branch", "new") }
+                        _ = trap.sprung()
+                        let said = try add(maker, pane)
+                        XCTAssertEqual(trap.sprung(), [], what)
+                        try guarded(exists, what, said)
+                        try removeAdded()
+                    }
+                }
+                try GitTrap.git(work, "config", "--unset", "includeIf.\(condition).path")
+            }
+        }
+    }
+
+    private var filterConfig: String { "[filter \"trap\"]\n\tsmudge = '\(root)/trap' filter\n" }
+    /// Apple's git 2.54 asks this checkout's config for post-checkout, and the new worktree's for the other.
+    private var hookConfig: String {
+        "[hook \"trap\"]\n\tcommand = '\(root)/trap' hook\n\tevent = post-checkout\n\tevent = post-index-change\n"
+    }
+
+    private func commitFiltered(_ attributes: String = "*.bin filter=trap\n") throws {
+        try write(attributes, ".gitattributes")
+        try write("one\n", "a.bin")
+        try GitTrap.git(work, "add", "--", ".gitattributes", "a.bin")
+        try GitTrap.git(work, "commit", "-qm", "filtered")
+    }
+
+    func testAHookOnlyTheNewWorktreesConfigDefinesDoesntRun() throws {
+        // A filter no file uses is no reason to refuse.
+        try eachWorktree(config: hookConfig + filterConfig, plain: ["hook"]) { _, what, said in
+            XCTAssertEqual(said, "", what)
+            XCTAssertEqual(try String(contentsOfFile: addedPath + "/file.txt", encoding: .utf8), "one\n", what)
+        }
+    }
+
+    func testAFilterOnlyTheNewWorktreesConfigDefinesIsRefused() throws {
+        try commitFiltered()
+        try eachWorktree(config: hookConfig + filterConfig, plain: ["hook", "filter"]) { exists, what, said in
+            XCTAssertTrue(said.contains("Cortland did not run git worktree: a sandboxed agent works in this checkout, so git's filters "
+                + "are off here, and these files use one: a.bin. Run it in a terminal. The filter: trap."), "\(what): \(said)")
+            try assertNothingWasMade(branchKept: exists, what)
+        }
+    }
+
+    /// The attributes that name the filter can be config of its own too.
+    func testAttributesOnlyTheNewWorktreesConfigNamesCount() throws {
+        try commitFiltered("")
+        try "*.bin filter=trap\n".write(toFile: root + "/attributes", atomically: true, encoding: .utf8)
+        try eachWorktree(config: filterConfig + "[core]\n\tattributesFile = \(root)/attributes\n", plain: ["filter"]) { exists, what, said in
+            XCTAssertTrue(said.contains("these files use one: a.bin"), "\(what): \(said)")
+            try assertNothingWasMade(branchKept: exists, what)
+        }
+    }
+
+    /// Whether they set a filter or a hook, git can't say: broken, closed, and
+    /// one whose path would lead elsewhere from the new worktree's own config.
+    func testAWorktreeWhoseConfigCantBeReadIsRefused() throws {
+        let mine = root + "/mine.gitconfig"
+        try GitTrap.git(work, "config", "includeIf.onbranch:new.path", mine)
+        try withDaemon { pane in
+            try sandboxed()
+            for (text, mode) in [("[hook\n", 0o644), (hookConfig, 0)] {
+                try? FileManager.default.removeItem(atPath: mine)
+                try text.write(toFile: mine, atomically: true, encoding: .utf8)
+                chmod(mine, mode_t(mode))
+                for maker in Maker.allCases {
+                    let said = try add(maker, pane)
+                    XCTAssertTrue(said.contains("git can't read \(mine), which may set filters or hooks for the new worktree"), said)
+                    try assertNothingWasMade(branchKept: false, "\(maker) \(text)")
+                }
+            }
+            try GitTrap.git(work, "config", "--unset", "includeIf.onbranch:new.path")
+            try GitTrap.git(work, "config", "extensions.worktreeConfig", "true")
+            try GitTrap.git(work, "config", "--worktree", "include.path", "../../elsewhere")
+            for maker in Maker.allCases {
+                let said = try add(maker, pane)
+                XCTAssertTrue(said.contains("a sandboxed agent works here and can write ../../elsewhere"), said)
+                try assertNothingWasMade(branchKept: false, "\(maker)")
+            }
+            XCTAssertTrue(try git(work, "rebase", "main").succeeded, "only a new worktree has a copy of it")
+        }
+        XCTAssertEqual(trap.sprung(), [])
+    }
+
+    /// The person's own, in a checkout nothing sandboxed works in.
+    func testThePersonsPostCheckoutHookRunsOnce() throws {
+        let hooks = root + "/hooks"
+        try FileManager.default.createDirectory(atPath: hooks, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: work + "/.git/hooks", withIntermediateDirectories: true)
+        func ran() -> String {
+            defer { _ = trap.sprung() }
+            return (try? String(contentsOfFile: trap.marker, encoding: .utf8)) ?? ""
+        }
+        try withDaemon { pane in
+            for folder in [work + "/.git/hooks", hooks] {
+                let hook = folder + "/post-checkout"
+                try "#!/bin/sh\necho \"$PWD $3\" >> '\(trap.marker)'\n".write(toFile: hook, atomically: true, encoding: .utf8)
+                chmod(hook, 0o755)
+                if folder == hooks { try GitTrap.git(work, "config", "core.hooksPath", hooks) }
+                for maker in Maker.allCases {
+                    for exists in [true, false] {
+                        if exists { try GitTrap.git(work, "branch", "new") }
+                        _ = ran()
+                        XCTAssertEqual(try add(maker, pane), "")
+                        XCTAssertEqual(ran(), addedPath + " 1\n", "\(folder) \(maker) \(exists)")
+                        try removeAdded()
+                    }
+                }
+                XCTAssertEqual(try add(.core, pane, sandboxWritable: true), "")
+                XCTAssertEqual(ran(), "", folder)
+                try removeAdded()
+            }
+        }
     }
 
     func testOtherCheckoutsRunGitAsAsked() throws {
