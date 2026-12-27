@@ -33,6 +33,9 @@ public enum TaskBoard {
         /// A queue worker's conversation ("claude:<id>"), as its session had
         /// it: what a resume of it must match. Empty until known.
         public var conversation = ""
+        /// Whether a queue worker started in a sandbox: a resume of it does
+        /// too. Nil for one from before this was kept.
+        public var sandboxed: Bool?
 
         public init(
             id: String,
@@ -155,6 +158,7 @@ public enum TaskBoard {
         public var proofAsked: Bool?
         public var changed: [String]?
         public var conversation: String?
+        public var sandboxed: Bool?
 
         public init(from worker: Worker) {
             id = worker.id
@@ -168,6 +172,7 @@ public enum TaskBoard {
             proofAsked = worker.proofAsked ? true : nil
             changed = worker.changed
             conversation = worker.conversation.isEmpty ? nil : worker.conversation
+            sandboxed = worker.sandboxed
         }
 
         public init(from decoder: Decoder) throws {
@@ -183,6 +188,7 @@ public enum TaskBoard {
             proofAsked = try? c.decodeIfPresent(Bool.self, forKey: .proofAsked)
             changed = try? c.decodeIfPresent([String].self, forKey: .changed)
             conversation = try? c.decodeIfPresent(String.self, forKey: .conversation)
+            sandboxed = try? c.decodeIfPresent(Bool.self, forKey: .sandboxed)
         }
 
         public func toWorker() -> Worker {
@@ -199,6 +205,7 @@ public enum TaskBoard {
                 changed: changed
             )
             worker.conversation = conversation ?? ""
+            worker.sandboxed = sandboxed
             return worker
         }
     }

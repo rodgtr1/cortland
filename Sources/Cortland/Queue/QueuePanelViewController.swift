@@ -24,7 +24,7 @@ protocol QueuePanelDelegate: AnyObject {
 final class QueuePanelViewController: NSViewController {
     typealias Object = [String: JSONValue]
 
-    static let sandboxNotice = "Queue workers on the Mac run without a sandbox, each in its own worktree."
+    static let sandboxNotice = "This Mac has no sandbox-exec, so sandboxed queue items can't start."
 
     struct ProposalState {
         var mode: String
@@ -369,7 +369,7 @@ final class QueuePanelViewController: NSViewController {
         }
         if !model.loaded { return out + [QueueUI.label("Loading the queue\u{2026}", style: .body, wide: wide, color: AppTheme.secondaryText)] }
 
-        // The sandbox is off: said wherever the queue is, in a line
+        // It can't sandbox: said wherever the queue is, in a line
         // under the header (full tab) or the runner's status (sidebar).
         if wide {
             out.append(makeFullWidth(wideHeaderBar()))
@@ -470,7 +470,7 @@ final class QueuePanelViewController: NSViewController {
         return head
     }
 
-    /// "Queue workers on the Mac run without a sandbox, …" in one quiet line.
+    /// `sandboxNotice` in one quiet line.
     private func sandboxNoticeLine(wide: Bool) -> NSTextField {
         let line = QueueUI.label(Self.sandboxNotice, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false)
         line.identifier = NSUserInterfaceItemIdentifier("queueSandboxNotice")
@@ -623,7 +623,7 @@ final class QueuePanelViewController: NSViewController {
             let s = $0["suggested"]?.objectValue?["review_by"]?.stringValue ?? ""
             return (!s.isEmpty && isListedCommand(s, in: p)) ? s : ""
         }
-        let state = ProposalState(mode: mode, review: review, sandbox: !model.unsandboxed, workers: workers, reviewers: reviewers)
+        let state = ProposalState(mode: mode, review: review, sandbox: true, workers: workers, reviewers: reviewers)
         proposalStates[id] = state
         return state
     }
@@ -764,32 +764,28 @@ final class QueuePanelViewController: NSViewController {
             QueueFlowView(views: reviewChips, hSpacing: 6, vSpacing: 6),
         ], spacing: 6)
 
-        if !model.unsandboxed {
-            let suggestedNoSandbox = phases.contains { $0["suggested"]?.objectValue?["sandbox"]?.boolValue == false }
-            let sandboxChips: [NSView] = [
-                QueuePillButton("on", selected: state.sandbox, wide: wide, tip: "Workers write only their worktree") { [weak self] in
-                    guard let self else { return }
-                    var s = self.ensureProposalState(p)
-                    s.sandbox = true
-                    self.proposalStates[id] = s
-                    self.rebuild()
-                },
-                QueuePillButton("off", selected: !state.sandbox, fromAgent: suggestedNoSandbox, wide: wide, tip: "Workers run with your full access") { [weak self] in
-                    guard let self else { return }
-                    var s = self.ensureProposalState(p)
-                    s.sandbox = false
-                    self.proposalStates[id] = s
-                    self.rebuild()
-                },
-            ]
-            let sandboxCol = QueueUI.vstack([
-                QueueUI.label("Sandbox", style: .heading, wide: wide, color: AppTheme.secondaryText, wraps: false),
-                QueueFlowView(views: sandboxChips, hSpacing: 6, vSpacing: 6),
-            ], spacing: 6)
-            views.append(makeFullWidth(twoColumnOrStacked(left: reviewCol, right: sandboxCol, wide: wide)))
-        } else {
-            views.append(makeFullWidth(reviewCol))
-        }
+        let suggestedNoSandbox = phases.contains { $0["suggested"]?.objectValue?["sandbox"]?.boolValue == false }
+        let sandboxChips: [NSView] = [
+            QueuePillButton("on", selected: state.sandbox, wide: wide, tip: "Workers write only their worktree") { [weak self] in
+                guard let self else { return }
+                var s = self.ensureProposalState(p)
+                s.sandbox = true
+                self.proposalStates[id] = s
+                self.rebuild()
+            },
+            QueuePillButton("off", selected: !state.sandbox, fromAgent: suggestedNoSandbox, wide: wide, tip: "Workers run with your full access") { [weak self] in
+                guard let self else { return }
+                var s = self.ensureProposalState(p)
+                s.sandbox = false
+                self.proposalStates[id] = s
+                self.rebuild()
+            },
+        ]
+        let sandboxCol = QueueUI.vstack([
+            QueueUI.label("Sandbox", style: .heading, wide: wide, color: AppTheme.secondaryText, wraps: false),
+            QueueFlowView(views: sandboxChips, hSpacing: 6, vSpacing: 6),
+        ], spacing: 6)
+        views.append(makeFullWidth(twoColumnOrStacked(left: reviewCol, right: sandboxCol, wide: wide)))
 
         // Per-phase specs, done-when, paths, worker & reviewer chips.
         for (idx, ph) in phases.enumerated() {

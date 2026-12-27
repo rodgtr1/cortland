@@ -59,6 +59,7 @@ class QueueSandboxDaemonCase: XCTestCase {
         fixture?.remove()
     }
 
+    /// `sandbox`: `[sandbox] enabled`, which is for new panes.
     fileprivate func start(sandbox: Bool, check: String = "true", named: [(name: String, run: String)] = []) throws {
         let commands = named.isEmpty ? "\"\(check)\"" : named.map { "{ name = \"\($0.name)\", run = \"\($0.run)\" }" }.joined(separator: ", ")
         try fixture.write("""
@@ -70,8 +71,9 @@ class QueueSandboxDaemonCase: XCTestCase {
         [verify]
         commands = [\(commands)]
         [queue]
-        worker = "\(fixture.root)/bin/claude"
+        worker = "\(fixture.root)/bin/claude --session-id 1234abcd-5678"
         review = "off"
+        auto_resume = 0
 
         """, to: config)
         let process = Process()
@@ -127,8 +129,11 @@ class QueueSandboxDaemonCase: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(reply.output.utf8)) as? [String: Any], reply.output, line: line)
     }
 
-    fileprivate func addReady() throws -> String {
-        try XCTUnwrap(json(ctl("queue", "add", "--title", "Thing", "--done-when", "It works.", "--ready", "Do it."))["id"] as? String)
+    /// `sandbox`: false for an item that says `sandbox: false`.
+    fileprivate func addReady(sandbox: Bool = true) throws -> String {
+        let spec = fixture.root + "/spec.md"
+        try fixture.write("---\ntitle: Thing\ndone_when: It works.\n\(sandbox ? "" : "sandbox: false\n")---\nDo it.\n", to: spec)
+        return try XCTUnwrap(json(ctl("queue", "add", "--file", spec, "--ready"))["id"] as? String)
     }
 
     fileprivate func item(_ id: String) -> QueueItem {
@@ -140,12 +145,16 @@ class QueueSandboxDaemonCase: XCTestCase {
         try waitUntil("\(id) is \(state.rawValue), not \(item(id).state.rawValue) (\(item(id).reason))") { self.item(id).state == state }
     }
 
-    /// The pane of the item's worker.
-    fileprivate func workerPane(_ id: String) throws -> String {
+    /// The item's worker, as its task has it.
+    fileprivate func worker(_ id: String) throws -> TaskBoard.Worker {
         let it = item(id)
         let file = TaskBoard.tasksDirectory(repositoryRoot: repo, directory: repo).appendingPathComponent(it.task + ".md").path
-        let worker = TaskBoard.loadFullTask(fromFile: file, expectedID: it.task)?.workers.first { $0.id == it.workerId }
-        return try XCTUnwrap(worker?.paneID).uuidString.lowercased()
+        return try XCTUnwrap(TaskBoard.loadFullTask(fromFile: file, expectedID: it.task)?.workers.first { $0.id == it.workerId })
+    }
+
+    /// The pane of the item's worker.
+    fileprivate func workerPane(_ id: String) throws -> String {
+        try XCTUnwrap(worker(id).paneID).uuidString.lowercased()
     }
 
     /// `pane sandbox-info` of the item's worker.
@@ -166,13 +175,13 @@ class QueueSandboxDaemonCase: XCTestCase {
         let head = try fixture.run(["/usr/bin/git", "rev-parse", "HEAD"]).output.trimmingCharacters(in: .whitespacesAndNewlines)
         try fixture.git("update-index", "--add", "--cacheinfo", "160000,\(head),vendor/lib")
         try fixture.git("commit", "-qm", "checks and a submodule")
-        try start(sandbox: sandbox)
+        try start(sandbox: false)
         try fixture.write("""
         mkdir -p docs && echo more > docs/a.md && git add docs && git commit -qm docs
         "$ctl" report "Did it."
 
         """, to: marks + "/step")
-        let id = try addReady()
+        let id = try addReady(sandbox: sandbox)
         _ = try ctl("queue", "start")
         try waitFor(id, .review)
         XCTAssertEqual(item(id).checks, "pass")
@@ -187,7 +196,7 @@ class QueueSandboxDaemonCase: XCTestCase {
         try fixture.git("add", ".gitattributes")
         try fixture.git("commit", "-qm", "attributes")
         try fixture.git("config", "filter.mark.clean", "test -z \"$GIT_INDEX_FILE\" || pwd -P >> '\(marks)/fingerprinted'; cat")
-        try start(sandbox: sandbox, check: "echo run >> '\(marks)/runs'")
+        try start(sandbox: false, check: "echo run >> '\(marks)/runs'")
         try fixture.write("""
         echo one > work.txt
         git add work.txt && git commit -qm work
@@ -200,7 +209,7 @@ class QueueSandboxDaemonCase: XCTestCase {
         say done
 
         """, to: marks + "/step")
-        let id = try addReady()
+        let id = try addReady(sandbox: sandbox)
         _ = try ctl("queue", "start")
         try waitFor(id, .review)
         XCTAssertEqual(item(id).checks, "pass", "the report's checks ran")
@@ -291,25 +300,49 @@ class QueueSandboxDaemonCase: XCTestCase {
 
     /// cortlandd ends, and the next starts with `[sandbox] enabled` as given.
     fileprivate func restart(sandbox: Bool) throws {
+        stop()
+        try start(sandbox: sandbox, named: mergeChecks)
+    }
+
+    fileprivate func stop() {
         window?.close()
         window = nil
         for process in processes where process.isRunning {
             process.terminate()
             process.waitUntilExit()
         }
-        try start(sandbox: sandbox, named: mergeChecks)
+    }
+
+    /// The item's worker is gone, and it's in review.
+    fileprivate func closeWorker(_ id: String) throws {
+        _ = try ctl("pane", "close", workerPane(id))
+        try waitFor(id, .review)
+    }
+
+    /// A split made with no word on a sandbox.
+    fileprivate func newPane() throws -> [String: Any] {
+        let source = UUID().uuidString.lowercased()
+        // Not the window's: cortlandd would leave the split to that.
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(fixture.daemonSocket))
+        try client.hello()
+        try client.send(.spawn(SpawnRequest(
+            program: "/bin/sleep", args: ["60"], cwd: repo, cols: 80, rows: 24, meta: ["paneId": .string(source)])))
+        try waitUntil("the pane to split is there") { try self.ctl("pane", "sandbox-info", source).status == 0 }
+        client.close()
+        let made = try json(ctl("pane", "split", source, "--exec", "/bin/sleep", "60"))
+        return try XCTUnwrap((made["result"] as? [String: Any])?["pane"] as? [String: Any], "\(made)")
     }
 
     /// An item whose worker, started by the queue, committed and reported;
     /// then accepted, its worktree removed, and no list of sandboxed checkouts left.
-    fileprivate func ranAndAccepted() throws -> QueueItem {
+    fileprivate func ranAndAccepted(sandbox: Bool = true) throws -> QueueItem {
         try fixture.write("""
         echo work > work.txt
         git add work.txt && git commit -qm work
         "$ctl" report "Did it."
 
         """, to: marks + "/step")
-        let id = try addReady()
+        let id = try addReady(sandbox: sandbox)
         _ = try ctl("queue", "start")
         try waitUntil("\(id) is reported") { self.item(id).state == .review }
         _ = try ctl("queue", "stop")
@@ -416,8 +449,10 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
     /// Run with the sandbox off, checked with it on: as it ran.
     func testTurningTheSandboxOnLeavesEarlierWorksMergeChecksAsTheyWere() throws {
         try startWithMergeChecks(sandbox: false)
-        let it = try ranAndAccepted()
+        var it = try ranAndAccepted(sandbox: false)
         XCTAssertEqual(it.ranSandboxed, "false")
+        it.sandbox = true  // as a run from before queue workers were sandboxed whatever [sandbox] says
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), it) else { return XCTFail("it wasn't saved") }
         try restart(sandbox: true)
         let got = try mergeCheck(it)
         XCTAssertEqual(Set(got.states.values), ["passed"], got.output)
@@ -505,19 +540,111 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
         XCTAssertTrue(sandboxed("q9999", [item("q3333")]), "nothing is known of it")
     }
 
-    func testWithTheSandboxOffAnUnchangedSubmoduleStillNarrows() throws {
+    func testAnUnsandboxedItemsUnchangedSubmoduleStillNarrows() throws {
         XCTAssertEqual(try checksOfADocsChange(sandbox: false), "docs\n")
     }
 
-    func testWithTheSandboxOffAWholeTurnIsFingerprinted() throws {
+    func testAnUnsandboxedItemsWholeTurnIsFingerprinted() throws {
         let seen = try fingerprintsOfWholeTurns(sandbox: false)
         XCTAssertTrue(seen.folders.contains(seen.worktree), "\(seen)")
     }
 
-    /// `[sandbox] enabled = false`: a worker as before, its denials nobody's.
-    func testWithTheSandboxOffNothingChanges() throws {
+    /// `[sandbox] enabled` is for new panes: a queue worker is sandboxed
+    /// with it off, and its item says when it isn't. In .cortland/test's
+    /// sandbox its program can't start, but how it was to run is known;
+    /// `QueueSandboxLiveTests` has one that does.
+    func testAWorkerIsSandboxedWhenNewPanesArent() throws {
+        try start(sandbox: false)
+        XCTAssertEqual(try json(ctl("queue", "status"))["sandboxed"] as? Bool, true)
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("it started") { !self.item(id).ranSandboxed.isEmpty }
+        XCTAssertEqual(item(id).ranSandboxed, "true")
+        XCTAssertEqual(try worker(id).sandboxed, true)
+
+        let plain = try newPane()
+        XCTAssertEqual(plain["sandboxed"] as? Bool, false, "an ordinary new pane")
+    }
+
+    /// The other way: an item's `sandbox: false` holds with new panes sandboxed.
+    func testAnItemThatOptsOutIsntSandboxedWhenNewPanesAre() throws {
+        try start(sandbox: true)
+        let id = try addReady(sandbox: false)
+        _ = try ctl("queue", "start")
+        try waitUntil("it started") { !self.item(id).ranSandboxed.isEmpty }
+        XCTAssertEqual(item(id).ranSandboxed, "false")
+        XCTAssertEqual(try worker(id).sandboxed, false)
+        XCTAssertEqual(try newPane()["sandboxed"] as? Bool, true, "a new pane")
+    }
+
+    /// From before queue workers were sandboxed whatever `[sandbox]` says: the
+    /// item doesn't opt out, and only `ran_sandboxed` says how it ran.
+    func testARunFromBeforeResumesUnsandboxedAsItBegan() throws {
+        try start(sandbox: false)
+        try fixture.write("touch \"$r/ran-$CORTLAND_PANE_ID\"\n", to: marks + "/step")
+        let id = try addReady(sandbox: false)
+        _ = try ctl("queue", "start")
+        try waitFor(id, .running)
+        try closeWorker(id)
+        var it = item(id)
+        XCTAssertEqual(it.ranSandboxed, "false")
+        it.sandbox = true
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), it) else { return XCTFail("it wasn't saved") }
+        stop()  // its task is read back from the file, which had no such field
+        let file = TaskBoard.tasksDirectory(repositoryRoot: repo, directory: repo).appendingPathComponent(it.task + ".md").path
+        let kept = try XCTUnwrap(fixture.read(file))
+        XCTAssertTrue(kept.contains(#""sandboxed":false,"#), kept)
+        try fixture.write(kept.replacingOccurrences(of: #""sandboxed":false,"#, with: ""), to: file)
+
+        // Twice: with what the item says, then with what the resumed worker's task does.
+        try start(sandbox: true)
+        for _ in 0..<2 {
+            XCTAssertEqual(try json(ctl("queue", "resume", id))["resumed"] as? Bool, true)
+            XCTAssertEqual(try worker(id).sandboxed, false)
+            let pane = try workerPane(id)
+            try waitUntil("the resumed worker runs") { self.mark("ran-" + pane) != nil }
+            XCTAssertEqual(item(id).ranSandboxed, "false")
+            try closeWorker(id)
+        }
+
+        // A fresh run is as the item says now.
+        _ = try ctl("queue", "start")
+        _ = try ctl("queue", "retry", id)
+        try waitUntil("it ran again") { self.item(id).ranSandboxed == "true" }
+        XCTAssertEqual(try worker(id).sandboxed, true)
+    }
+
+    func testASandboxedRunResumesSandboxedWhateverChangedSince() throws {
+        try start(sandbox: true)
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("it started") { !self.item(id).ranSandboxed.isEmpty }
+        try closeWorker(id)
+        stop()
+        try start(sandbox: false)
+        var opened = item(id)
+        opened.sandbox = false
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), opened) else { return XCTFail("it wasn't saved") }
+        let refused = try ctl("queue", "resume", id)
+        XCTAssertTrue(refused.output.contains("needs your approval to run: sandbox is set"), refused.output)
+        opened.sandbox = true
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), opened) else { return XCTFail("it wasn't saved") }
+
+        // Its file can't say it ran otherwise: its task knows.
+        for edited in ["true", "false", ""] {
+            var it = item(id)
+            it.ranSandboxed = edited
+            guard case .success = Queue.saveItem(Queue.queueDir(repo), it) else { return XCTFail("it wasn't saved") }
+            XCTAssertEqual(try json(ctl("queue", "resume", id))["resumed"] as? Bool, true, edited)
+            XCTAssertEqual(try worker(id).sandboxed, true, edited)
+            XCTAssertEqual(item(id).ranSandboxed, "true", edited)
+            try closeWorker(id)
+        }
+    }
+
+    /// An item that says `sandbox: false`: a worker as before, its denials nobody's.
+    func testAnUnsandboxedItemsWorkerRunsAsBefore() throws {
         try start(sandbox: false, check: "echo run >> '\(marks)/runs'")
-        XCTAssertEqual(try json(ctl("queue", "status"))["sandboxed"] as? Bool, false)
         try fixture.write("""
         echo "author=$GIT_AUTHOR_NAME" > "$r/env"
         "$ctl" verify --wait > "$r/first"
@@ -528,7 +655,7 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
         touch "$r/over"
 
         """, to: marks + "/step")
-        let id = try addReady()
+        let id = try addReady(sandbox: false)
         _ = try ctl("queue", "start")
         try waitUntil("its turn ended") { self.mark("over") != nil }
         XCTAssertEqual(try sandboxInfo(id)["sandboxed"] as? Bool, false)
@@ -551,7 +678,7 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
     }
 
     func testADefaultItemsWorkerRunsSandboxedAndCommits() throws {
-        try start(sandbox: true)
+        try start(sandbox: false)
         try fixture.write("""
         env > "$r/env"
         echo work > work.txt
@@ -579,7 +706,7 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
     }
 
     func testADenialBlocksTheItemUntilItsFolderIsAllowedOrItRunsUnsandboxed() throws {
-        try start(sandbox: true)
+        try start(sandbox: false)
         try fixture.write("""
         cat "$HOME/.ssh/id_test" && touch "$r/read"
         sleep 0.5
@@ -617,7 +744,7 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
     func testItsChecksRunInItsSandboxAndNeverReuseAPass() throws {
         let check = "echo run >> '\(marks)/runs'; env > '\(marks)/checkenv'; "
             + "cat '\(fixture.home)/.ssh/id_test' 2> '\(marks)/denied'; true"
-        try start(sandbox: true, check: check)
+        try start(sandbox: false, check: check)
         try fixture.write("""
         "$ctl" verify --wait > "$r/first"
         "$ctl" verify --wait > "$r/second"
@@ -709,7 +836,7 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
     func testTheBasesChecksRunInTheWorkersSandbox() throws {
         let check = "pwd >> '\(marks)/ran'; cat '\(fixture.home)/.ssh/id_test' 2>> '\(marks)/denied'; "
             + "touch built && rm built && test ! -f broken"
-        try start(sandbox: true, check: check)
+        try start(sandbox: false, check: check)
         try fixture.write("""
         touch broken
         git add broken && git commit -qm broken

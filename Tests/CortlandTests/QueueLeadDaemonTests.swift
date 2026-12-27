@@ -368,7 +368,7 @@ for line in sys.stdin:
     /// An item you add, ready, led by `lead` (front matter lead:).
     private func addLed(_ repo: URL, lead pane: String, title: String = "Button") throws -> String {
         let spec = root.appendingPathComponent("spec-\(UUID().uuidString.prefix(4)).md")
-        try "---\ntitle: \(title)\nlead: \(pane)\ndone_when: It works.\n---\nRestyle the \(title.lowercased()).\n"
+        try "---\ntitle: \(title)\nlead: \(pane)\ndone_when: It works.\nsandbox: false\n---\nRestyle the \(title.lowercased()).\n"
             .write(to: spec, atomically: true, encoding: .utf8)
         let added = try ctlJSON(["queue", "add", "--file", spec.path, "--ready"], in: repo)
         XCTAssertEqual(added["lead"] as? String, pane)
@@ -689,7 +689,7 @@ for line in sys.stdin:
         try startDaemon()
         let repo = try makeRepo()
         let spec = root.appendingPathComponent("spec.md")
-        try "---\ntitle: Button\nlead: none\ndone_when: It works.\n---\nRestyle it.\n".write(to: spec, atomically: true, encoding: .utf8)
+        try "---\ntitle: Button\nlead: none\ndone_when: It works.\nsandbox: false\n---\nRestyle it.\n".write(to: spec, atomically: true, encoding: .utf8)
         let id = try XCTUnwrap(try ctlJSON(["queue", "add", "--file", spec.path, "--ready"], in: repo)["id"] as? String)
         _ = try startAndAsk(repo, id)
         XCTAssertEqual(item(repo, id).leadNote, "", "no lead: no note")

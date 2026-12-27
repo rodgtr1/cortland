@@ -251,8 +251,11 @@ while True:
 
     /// A ready item, added by you (so what it runs with is approved).
     private func addReady(_ repo: URL, _ title: String) throws -> String {
-        let added = try ctlJSON(["queue", "add", "--title", title, "--done-when", "The thing works.", "--ready",
-                                 "Do \(title)."], in: repo)
+        // Not sandboxed: the tests run in a sandbox, where no other can start (QueueSandboxDaemonTests has those).
+        let spec = root.appendingPathComponent("spec-\(UUID().uuidString.prefix(8)).md")
+        try "---\ntitle: \(title)\ndone_when: The thing works.\nsandbox: false\n---\nDo \(title).\n"
+            .write(to: spec, atomically: true, encoding: .utf8)
+        let added = try ctlJSON(["queue", "add", "--file", spec.path, "--ready"], in: repo)
         return try XCTUnwrap(added["id"] as? String)
     }
 
@@ -756,9 +759,11 @@ while True:
         XCTAssertEqual(try ctl(["pane", "close", first], in: repo).code, 0)
         try waitForState(repo, id, .review)
 
-        let launched = item(repo, id)
+        var launched = item(repo, id)
+        launched.sandbox = true  // as its run would be from before queue workers were sandboxed
+        _ = Queue.saveItem(dir, launched)
         let changes: [(field: String, make: (inout QueueItem) -> Void)] = [
-            ("sandbox is set", { $0.sandbox = false }),
+            // Its sandbox: false was approved; QueueSandboxDaemonTests has one that wasn't.
             ("sandbox_allow is set", { $0.sandboxAllow = [self.root.path] }),
         ]
         for change in changes {
@@ -800,11 +805,11 @@ while True:
         _ = try ctlJSON(["queue", "start"], in: repo)
         let (pane, _) = try waitForRun(repo, id)
         var edited = item(repo, id)
-        edited.sandbox = false
+        edited.sandboxAllow = [root.path]
         _ = Queue.saveItem(Queue.queueDir(repo.path), edited)
         XCTAssertEqual(try ctl(["pane", "close", pane], in: repo).code, 0)
         try waitForState(repo, id, .review)
-        XCTAssertTrue(item(repo, id).reason.contains("needs your approval to run: sandbox is set"), item(repo, id).reason)
+        XCTAssertTrue(item(repo, id).reason.contains("needs your approval to run: sandbox, sandbox_allow are set"), item(repo, id).reason)
         XCTAssertEqual(item(repo, id).autoResumes, 0)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path + "/runs"), [pane + ".json"], "no other worker ran")
     }

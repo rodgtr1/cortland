@@ -210,8 +210,8 @@ final class QueuePanelModel {
     var repoName: String { (root as NSString).lastPathComponent }
     var runnerOn: Bool { status["running"]?.boolValue == true }
     var defaultWorker: String { status["default_worker"]?.stringValue ?? "" }
-    /// `[sandbox]` is off: workers run unsandboxed in their worktree.
-    var unsandboxed: Bool { status["sandboxed"]?.boolValue != true }
+    /// cortlandd can't sandbox, so an item can't start unless it says `sandbox: false`.
+    var unsandboxed: Bool { status["sandboxed"]?.boolValue == false }
     var counts: Object { view["counts"]?.objectValue ?? [:] }
     /// Nothing at all in the queue: the empty state.
     var isEmpty: Bool { itemsById.isEmpty && proposals.isEmpty }

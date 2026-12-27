@@ -310,7 +310,7 @@ extension DaemonServer {
             "has_checks": .bool(queueRepoHasChecks(root)),
             "default_worker": .string(queueSettings.worker),
             "retain_days": .number(Double(queueSettings.retainDays)),
-            "sandboxed": .bool(sandboxConfig.enabled),
+            "sandboxed": .bool(PaneLaunch.canSandbox),
         ]
         if !run.why.isEmpty { o["why"] = .string(run.why) }
         if !run.paused.isEmpty { o["paused_why"] = .string(run.paused) }
@@ -586,7 +586,7 @@ extension DaemonServer {
                     .trimmingCharacters(in: .whitespacesAndNewlines)], currentDirectory: root) { [weak self] pinned in
                     guard let self else { return }
                     let baseCommit = pinned.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.queueWorkerIdentity(root, item) { [weak self] identity in
+                    self.queueWorkerIdentity(root, sandboxed: item.sandbox) { [weak self] identity in
                         self?.queueLaunch(root, item: item, base: base, branch: branch, deps: deps, made: made,
                                           baseCommit: baseCommit, identity: identity)
                     }
@@ -653,7 +653,8 @@ extension DaemonServer {
             self.pushTaskChange(changed: task)
 
             let spawned = self.queueSpawnWorker(root, task: &task, item: planned, argv: argv, brief: true,
-                                                worktree: worktree, branch: branch, evidence: evidence, identity: identity)
+                                                worktree: worktree, branch: branch, evidence: evidence, identity: identity,
+                                                sandboxed: item.sandbox)
             guard case .success(let pane) = spawned else {
                 if case .failure(let e) = spawned {
                     task.done = true
@@ -731,14 +732,20 @@ extension DaemonServer {
         if !log.isEmpty { DaemonLog.write(log) }
     }
 
-    /// Whether `item`'s worker runs in the sandbox.
-    func queueSandboxes(_ item: QueueItem) -> Bool { item.sandbox && sandboxConfig.enabled }
+    /// Whether `item`'s worker, resumed, runs in the sandbox: as its run
+    /// started, whatever the item or `[sandbox]` says now. Its task has that,
+    /// not the item file, which may have been edited since; a run from before
+    /// the task did has only the item's word.
+    private func queueResumesSandboxed(_ root: String, _ item: QueueItem) -> Bool {
+        queueTaskOf(root, item.task)?.workers.first { $0.id == item.workerId }?.sandboxed
+            ?? Queue.ranSandboxed(item, enabled: sandboxConfig.enabled)
+    }
 
     /// The person's git identity, as GIT_AUTHOR_* and GIT_COMMITTER_*, for a
     /// sandboxed worker, whose git may not be able to read it. Empty for any
     /// other worker, or when git has no name or email.
-    private func queueWorkerIdentity(_ root: String, _ item: QueueItem, then: @escaping ([String]) -> Void) {
-        guard queueSandboxes(item) else { return then([]) }
+    private func queueWorkerIdentity(_ root: String, sandboxed: Bool, then: @escaping ([String]) -> Void) {
+        guard sandboxed else { return then([]) }
         runGitAsync(arguments: ["config", "user.name"], currentDirectory: root) { [weak self] name in
             guard let self else { return }
             self.runGitAsync(arguments: ["config", "user.email"], currentDirectory: root) { email in
@@ -754,7 +761,8 @@ extension DaemonServer {
     /// with no pane (the window lists it), its parent the queue. Returns its
     /// pane id, or why it couldn't start.
     func queueSpawnWorker(_ root: String, task: inout TaskBoard.Task, item: QueueItem, argv baseArgv: [String], brief: Bool,
-                          worktree: String, branch: String, evidence: String, identity: [String]) -> Result<String, QueueError> {
+                          worktree: String, branch: String, evidence: String, identity: [String],
+                          sandboxed: Bool) -> Result<String, QueueError> {
         var worker = TaskBoard.Worker(
             id: "\(task.id).\(task.nextWorker)", paneID: nil, role: item.id,
             part: Queue.workerPart(item, evidence: evidence), doneWhen: Queue.workerDoneWhen(item),
@@ -770,8 +778,10 @@ extension DaemonServer {
         let taken = orderedSessions().map(\.paneId)
         let paneId = PaneNames.newPaneID(taken: taken).uuidString.lowercased()
         queueTrustAgyWorktree(root: root, worktree: worktree, argv: baseArgv)
-        let sandboxed = queueSandboxes(item)
         if sandboxed {
+            guard PaneLaunch.canSandbox else {
+                return .failure(QueueError("this Mac has no sandbox-exec, so its worker can't run sandboxed"))
+            }
             let refused = Queue.sandboxAllowError(item, home: daemonHomeDirectory())
             if !refused.isEmpty { return .failure(QueueError(refused)) }
             // It's writable in there: the queue's own folder, not what a link in its place leads to.
@@ -793,6 +803,7 @@ extension DaemonServer {
             session.meta["repoRoot"] = .string(root)
             worker.paneID = UUID(uuidString: session.paneId)
             worker.status = "working"
+            worker.sandboxed = session.sandbox != nil
             task.nextWorker += 1
             task.workers.append(worker)
             tasks[task.id] = task
@@ -1247,7 +1258,7 @@ extension DaemonServer {
                 run.resuming.remove(id)
                 return done(wrong)
             }
-            self.queueWorkerIdentity(root, item) { [weak self] identity in
+            self.queueWorkerIdentity(root, sandboxed: self.queueResumesSandboxed(root, item)) { [weak self] identity in
                 run.resuming.remove(id)
                 self?.queueResumeItem(root, id, checked: item, by: by, feedback: feedback, gone: gone, identity: identity,
                                       done: done)
@@ -1290,7 +1301,8 @@ extension DaemonServer {
         run.resuming.insert(id)
         let oldWorker = item.workerId
         let spawned = queueSpawnWorker(root, task: &task, item: item, argv: argv, brief: false, worktree: item.worktree,
-                                       branch: item.branch, evidence: Queue.evidenceDir(qdir, id), identity: identity)
+                                       branch: item.branch, evidence: Queue.evidenceDir(qdir, id), identity: identity,
+                                       sandboxed: queueResumesSandboxed(root, item))
         run.resuming.remove(id)
         let pane: String
         switch spawned {

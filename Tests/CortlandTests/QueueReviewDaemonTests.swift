@@ -258,8 +258,11 @@ while True:
 
     /// A ready item, added by you, and the runner on: its worker runs.
     private func startItem(_ repo: URL, _ title: String = "Sort the results") throws -> (id: String, pane: String) {
-        let added = try ctlJSON(["queue", "add", "--title", title, "--done-when", "The thing works.", "--ready",
-                                 "Do \(title)."], in: repo)
+        // Not sandboxed: the tests run in a sandbox, where no other can start (QueueSandboxDaemonTests has those).
+        let spec = root.appendingPathComponent("spec-\(UUID().uuidString.prefix(8)).md")
+        try "---\ntitle: \(title)\ndone_when: The thing works.\nsandbox: false\n---\nDo \(title).\n"
+            .write(to: spec, atomically: true, encoding: .utf8)
+        let added = try ctlJSON(["queue", "add", "--file", spec.path, "--ready"], in: repo)
         let id = try XCTUnwrap(added["id"] as? String)
         try id.write(to: root.appendingPathComponent("rid"), atomically: true, encoding: .utf8)
         _ = try ctlJSON(["queue", "start"], in: repo)
@@ -389,7 +392,8 @@ while True:
         try """
         ---
         title: Resolve conflicts with main
-        state: ready
+        state: draft
+        sandbox: false
         after: [qaaaa]
         created: 2026-12-20T11:00:00.000Z
         fix_of: qaaaa
@@ -398,6 +402,7 @@ while True:
         Merge that exact commit into this branch.
 
         """.write(toFile: dir.appendingPathComponent("qmmmm.md"), atomically: true, encoding: .utf8)
+        _ = try ctlJSON(["queue", "ready", "qmmmm"], in: repo)
         _ = try ctlJSON(["queue", "start"], in: repo)
         var pane = ""
         try waitUntil("its worker runs") {
@@ -1063,7 +1068,7 @@ while True:
         try attachWindow(headlessChecks: true)
         let repo = try makeRepo(files: Self.pyTest)
         let spec = root.appendingPathComponent("spec.md")
-        try "---\ntitle: Drop the old test\nweakened_tests: allow\n---\nDrop it.\n".write(to: spec, atomically: true, encoding: .utf8)
+        try "---\ntitle: Drop the old test\nweakened_tests: allow\nsandbox: false\n---\nDrop it.\n".write(to: spec, atomically: true, encoding: .utf8)
         let id = try XCTUnwrap(try ctlJSON(["queue", "add", "--file", spec.path, "--ready"], in: repo)["id"] as? String)
         try id.write(to: root.appendingPathComponent("rid"), atomically: true, encoding: .utf8)
         _ = try ctlJSON(["queue", "start"], in: repo)

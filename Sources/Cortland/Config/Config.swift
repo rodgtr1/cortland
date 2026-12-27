@@ -465,9 +465,9 @@ enabled = true
 # Sandboxed Claude can't read the login keychain, so log in once with /login in
 #   a sandboxed pane. The login is saved in ~/.claude/.credentials.json, and
 #   every later sandboxed pane and queue worker uses it.
-# enabled: true | false. New panes start sandboxed, and so do queue workers
-#   (unless their item says sandbox: false). A sandboxed agent's checks run in
-#   its sandbox too.
+# enabled: true | false. New panes start sandboxed. When false, ordinary panes
+#   aren't sandboxed; queue workers still are, unless their item says not to
+#   (sandbox: false). A sandboxed agent's checks run in its sandbox too.
 # enabled = false
 # auto_approve: true | false. Agent edits inside a sandboxed pane's workspace
 #   are approved without review (always_ask still asks).

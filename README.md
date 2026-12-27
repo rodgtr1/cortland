@@ -294,9 +294,10 @@ the mode that prompts for nothing.
 ## Sandbox (experimental)
 
 A sandboxed pane runs its shell and agents in macOS's Seatbelt
-(`sandbox-exec`). Turn it on with **Preferences → Agents → Sandbox
-(experimental)**. New panes then start sandboxed, queue workers run sandboxed
-(unless their item says `sandbox: false`), and a tab's right-click menu offers
+(`sandbox-exec`). Ordinary panes aren't sandboxed unless you turn on
+**Preferences → Agents → Sandbox new panes by default** (`[sandbox] enabled =
+true`); queue workers always are, unless their item says `sandbox: false`. With
+it on, new tabs and splits start sandboxed, and a tab's right-click menu offers
 **New Sandboxed Tab**, **Split Sandboxed Pane** and **Split Offline Sandboxed
 Pane**. A sandboxed pane's header says **Sandboxed · open network** or
 **Sandboxed · offline**; click it to see where the pane can write and what its
