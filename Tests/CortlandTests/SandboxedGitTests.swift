@@ -55,6 +55,20 @@ struct GitTrap {
         try JSONEncoder().encode([folder: [folder: true, folder + "/.git/config": false]]).write(to: URL(fileURLWithPath: list))
     }
 
+    /// Adds a worktree of `repository` at `path`, on a branch of its name,
+    /// with a filter only its own config has. git has yet to look at `f` again.
+    func makeWorktree(of repository: String, at path: String) throws {
+        try Self.git(repository, "config", "extensions.worktreeConfig", "true")
+        try Self.git(repository, "worktree", "add", "-q", "-b", (path as NSString).lastPathComponent, path)
+        try "one\n".write(toFile: path + "/f", atomically: true, encoding: .utf8)
+        try "f filter=trap\n".write(toFile: path + "/.gitattributes", atomically: true, encoding: .utf8)
+        try Self.git(path, "add", "-A")
+        try Self.git(path, "commit", "-qm", "f")
+        try Self.git(path, "config", "--worktree", "filter.trap.clean", "'\(script)' filter")
+        touch(path)
+        _ = sprung()
+    }
+
     /// Makes git read `f` again.
     func touch(_ path: String) {
         try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100 - .random(in: 0...1_000_000))],
@@ -491,6 +505,126 @@ final class SandboxedGitTests: XCTestCase {
         XCTAssertTrue(try discard().ok)
         XCTAssertEqual(try contents()["z.bin"], "one\n")
         XCTAssertNil(try contents()["moved.txt"])
+    }
+
+    // MARK: - Removing a worktree, and nested repositories that are gone
+
+    private func remove(_ branch: String, force: Bool = false) -> String {
+        do {
+            _ = try WorktreeCore().removeWorktree(forBranch: branch, directory: work, force: force)
+            return ""
+        } catch CortlandCore.WorktreeError.gitFailed(let why) {
+            return why
+        } catch { return "\(error)" }
+    }
+
+    /// Asked of the main checkout, which nothing sandboxed works in, it looks
+    /// at the worktree by that one's config.
+    func testRemovingAWorktreeRunsNothingItsOwnConfigNames() throws {
+        for guarded in [false, true] {
+            SandboxedCheckouts.path = root + "/\(guarded).json"
+            let name = guarded ? "boxed" : "plain", path = root + "/" + name
+            try trap.makeWorktree(of: work, at: path)
+            XCTAssertNil(try? GitTrap.git(work, "config", "filter.trap.clean"), "only the worktree's config has it")
+            if guarded { try sandboxed(path) }
+
+            // Changed and untracked files keep it, and what's in them.
+            for file in ["f", "new"] {
+                try "two\n".write(toFile: path + "/" + file, atomically: true, encoding: .utf8)
+                let why = remove(name)
+                XCTAssertTrue(why.hasPrefix("fatal: '\(path)' contains modified or untracked files, use --force to delete it"), why)
+                XCTAssertEqual(why.contains("a file that uses one (f) can show as changed when it isn't"), guarded, why)
+                XCTAssertEqual(try String(contentsOfFile: path + "/" + file, encoding: .utf8), "two\n")
+                if file == "f" { try "one\n".write(toFile: path + "/f", atomically: true, encoding: .utf8) }
+            }
+            try FileManager.default.removeItem(atPath: path + "/new")
+            trap.touch(path)
+            _ = trap.sprung()
+            XCTAssertEqual(remove(name), "")
+            XCTAssertEqual(trap.sprung(), guarded ? [] : ["filter"])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+            XCTAssertFalse(try GitTrap.git(work, "worktree", "list").contains(path))
+        }
+    }
+
+    /// What git won't remove, or only if forced, is as it was.
+    func testRemovingAWorktreeIsRefusedAsBefore() throws {
+        var answers: [[String]] = []
+        for guarded in [false, true] {
+            SandboxedCheckouts.path = root + "/\(guarded).json"
+            var said: [String] = []
+            for state in ["submodule", "locked", "no .git", "gone"] {
+                let path = root + "/w"
+                try GitTrap.git(work, "worktree", "add", "-q", "-B", "w", path)
+                if guarded { try sandboxed(path) }
+                switch state {
+                case "submodule":
+                    try FileManager.default.removeItem(atPath: path + "/nested")
+                    try FileManager.default.copyItem(atPath: nested, toPath: path + "/nested")
+                case "locked": try GitTrap.git(work, "worktree", "lock", path)
+                case "no .git": try FileManager.default.removeItem(atPath: path + "/.git")
+                default: try FileManager.default.removeItem(atPath: path)
+                }
+                _ = trap.sprung()
+                said.append(remove("w"))
+                XCTAssertEqual(trap.sprung(), [], state)
+                XCTAssertEqual(FileManager.default.fileExists(atPath: path), state != "gone", state)
+                if state == "locked" { try GitTrap.git(work, "worktree", "unlock", path) }
+                if state == "no .git" { try FileManager.default.removeItem(atPath: path) }
+                if state != "gone" { XCTAssertEqual(remove("w", force: true), "", state) }
+                XCTAssertEqual(trap.sprung(), [], "forced: \(state)")
+            }
+            answers.append(said)
+        }
+        XCTAssertEqual(answers[1], answers[0])
+        XCTAssertTrue(answers[0][0].contains("containing submodules"), answers[0][0])
+        XCTAssertEqual(answers[0][3], "")
+    }
+
+    /// A nested repository the index has, gone or something else by now, is
+    /// staged, fingerprinted and snapshotted as git does with no sandbox.
+    func testANestedRepositoryThatIsGoneIsStagedAndSnapshotted() throws {
+        let states: [(String, (String) throws -> Void)] = [
+            ("gone", { _ in }),
+            ("a file", { try "x\n".write(toFile: $0, atomically: true, encoding: .utf8) }),
+            ("an empty folder", { try FileManager.default.createDirectory(atPath: $0, withIntermediateDirectories: true) }),
+            ("a folder of files", {
+                try FileManager.default.createDirectory(atPath: $0, withIntermediateDirectories: true)
+                try "x\n".write(toFile: $0 + "/x", atomically: true, encoding: .utf8)
+            }),
+        ]
+        for (state, make) in states {
+            try? FileManager.default.removeItem(atPath: nested)
+            try make(nested)
+            try write("\(state)\n", "file.txt")
+            func answers() throws -> [String] {
+                var out = [Verify.treeFingerprint(work) ?? "none", "\(try GitService().status(repositoryRoot: work).map(\.path))"]
+                let service = TurnSnapshotService()
+                let snapshot = try service.takeSnapshot(paneID: UUID(), repositoryRoot: work)
+                out.append(try GitTrap.git(work, "ls-tree", "-r", snapshot.commit))
+                out.append("\(try service.changesSinceSnapshot(commit: "HEAD", repositoryRoot: work).map { "\($0.status) \($0.path)" })")
+                let stagings: [() throws -> Bool] = [
+                    { try GitService().stage(path: "nested", repositoryRoot: self.work) },
+                    { try self.git(self.work, "add", "-A").succeeded }, { try self.git(self.work, "add", ".").succeeded },
+                ]
+                for stage in stagings {
+                    out.append("\(try stage())" + (try GitTrap.git(work, "ls-files", "-s")))
+                    try GitTrap.git(work, "reset", "-q")
+                }
+                return out
+            }
+            SandboxedCheckouts.path = root + "/none.json"
+            let plain = try answers()
+            if state == "gone" {
+                XCTAssertFalse(plain[2].contains("nested"), plain[2])
+                XCTAssertTrue(plain[4].hasPrefix("true"), plain[4])
+                XCTAssertFalse(plain[4].contains("nested"), plain[4])
+            }
+            SandboxedCheckouts.path = root + "/checkouts.json"
+            try sandboxed()
+            XCTAssertEqual(try answers(), plain, state)
+        }
+        XCTAssertEqual(trap.sprung(), [])
     }
 
     func testOtherCheckoutsRunGitAsAsked() throws {

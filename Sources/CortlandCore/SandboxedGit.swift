@@ -305,7 +305,7 @@ public enum SandboxedGit {
     starts=
     case $command in
     rebase|merge|pull|push|fetch|ls-remote|commit) starts=1 ;;
-    worktree) case $1 in add|remove) starts=1 ;; esac ;;
+    worktree) [ "$1" = add ] && starts=1 ;;
     esac
     if [ -n "$starts" ]; then
         why=
@@ -323,6 +323,18 @@ public enum SandboxedGit {
             fi
             starts=
         fi
+    fi
+
+    # Removing a worktree, git runs git status there, by that worktree's own
+    # config. So that's asked here instead, and then git told to go ahead.
+    asked=(${globals[@]+"${globals[@]}"}) removing=
+    if [ "$command:$1" = worktree:remove ]; then
+        removing=${!#}
+        for a in "$@"; do case $a in -f|--force) removing= ;; esac; done
+        case $removing in ''|/*) ;; *) fail "it needs the worktree's full path" ;; esac
+        # With no .git there, it's git that says so.
+        [ -e "$removing/.git" ] || removing=
+        [ -n "$removing" ] && globals=(-C "$removing")
     fi
 
     # In the environment rather than -c, which can't take a name with "=" in it.
@@ -430,6 +442,28 @@ public enum SandboxedGit {
 
     case $step in check:*) exit 0 ;; esac
 
+    if [ -n "$removing" ]; then
+        # git's own checks, in its words. Its status looks inside nested
+        # repositories, but only once it has refused those in the index.
+        dir=$(alone rev-parse --path-format=absolute --git-dir) || exit 128
+        held=$(ls -A "$dir/modules" 2>/dev/null)
+        while IFS= read -r -d '' entry; do
+            case $entry in '160000 '*) [ -e "$removing/${entry#*$'\t'}/.git" ] && held=1 ;; esac
+        done < <(alone ls-files -s -z)
+        if [ -n "$held" ]; then
+            printf 'fatal: working trees containing submodules cannot be moved or removed\n' >&2; exit 128
+        fi
+        changed=$(alone status --porcelain --ignore-submodules=dirty) || exit 128
+        if [ -n "$changed" ]; then
+            printf "fatal: '%s' contains modified or untracked files, use --force to delete it\n" "$removing" >&2
+            find_filtered
+            [ ${#filtered[@]} -gt 0 ] && printf "A sandboxed agent works there, so git's filters are off, and a file that uses one (%s) can show as changed when it isn't\n" "$(names)" >&2
+            exit 128
+        fi
+        globals=(${asked[@]+"${asked[@]}"})
+        set -- remove --force "$removing"
+    fi
+
     case $command in
     status|diff|diff-index|diff-files)
         kept=(--ignore-submodules=dirty) dashes=
@@ -443,7 +477,8 @@ public enum SandboxedGit {
     diff-tree|log|show) set -- --no-ext-diff --no-textconv "$@" ;;
     add)
         # add looks inside each nested repository in the index. update-index
-        # only takes the commit it's at, which is all add would store.
+        # only takes the commit it's at, which is all add would store, or
+        # that it's gone.
         links=()
         while IFS= read -r -d '' entry; do
             case $entry in '160000 '*) links+=("${entry#*$'\t'}") ;; esac
@@ -455,7 +490,7 @@ public enum SandboxedGit {
             for a in ${paths[@]+"${paths[@]}"}; do
                 own=
                 for link in "${links[@]}"; do
-                    if [ -n "$all" ] || [ "$a" = "$link" ]; then alone update-index -- "$link" || exit; fi
+                    if [ -n "$all" ] || [ "$a" = "$link" ]; then alone update-index --remove -- "$link" || exit; fi
                     [ "$a" = "$link" ] && own=1
                 done
                 [ -z "$own" ] && left+=("$a")

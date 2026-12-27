@@ -549,6 +549,29 @@ while True:
         XCTAssertTrue(FileManager.default.fileExists(atPath: cleanMark))
     }
 
+    /// cortlandd's own removal, with a filter only that worktree's config has.
+    func testRemovingASandboxedWorktreeRunsNothingItsOwnConfigNames() throws {
+        try startDaemon()
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo(), trap = try GitTrap(in: root.path)
+        for sandboxed in [false, true] {
+            let name = sandboxed ? "boxed" : "plain", path = realPath(root.path) + "/" + name
+            try trap.makeWorktree(of: repo.path, at: path)
+            if sandboxed { try GitTrap.noteSandboxed(path, home: root.path) }
+            try "two\n".write(toFile: path + "/new", atomically: true, encoding: .utf8)
+            let kept = try ctl(["worktree", "remove", name, "--cwd", repo.path], in: repo)
+            XCTAssertNotEqual(kept.code, 0)
+            XCTAssertTrue(kept.err.contains("contains modified or untracked files"), kept.err)
+            try FileManager.default.removeItem(atPath: path + "/new")
+            trap.touch(path)
+            _ = trap.sprung()
+            let removed = try ctl(["worktree", "remove", name, "--cwd", repo.path], in: repo)
+            XCTAssertEqual(removed.code, 0, removed.err)
+            XCTAssertEqual(trap.sprung(), sandboxed ? [] : ["filter"])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        }
+    }
+
     func testNothingRunsFromASandboxedWorkersCheckout() throws {
         XCTAssertEqual(try whatRunsWhileAnItemIsLookedAt(sandboxed: true), [])
     }
