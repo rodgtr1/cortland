@@ -311,7 +311,13 @@ What it blocks:
   writable instead (never your home folder or one above it).
 - **Reading** the keychain and known credential paths, such as `~/.ssh`,
   `~/.aws`, `~/.gnupg` and `~/.config/gh` (unless you list one in `extra_rw` or
-  `extra_ro`).
+  `extra_ro`). Logins that git, Cargo, mise and npm save in a file of their own
+  (such as `~/.config/git/credentials` and `~/.cargo/credentials.toml`) can't be
+  read either. To allow one, name that file in `extra_ro` or `extra_rw`; naming
+  the folder it's in isn't enough.
+- **Your other projects' entries in `~/.claude.json`**, with their MCP servers.
+  Claude Code gets a private copy with only this project's entry. What it
+  changes there is discarded when the pane closes.
 - **Changing what runs later outside the sandbox**: git's config and hooks,
   and agents' settings, hooks and skills, are read-only.
 - **The network**, only for an offline pane, or for all of them with **Allow
@@ -323,9 +329,13 @@ What a sandboxed pane can still reach:
   leaves everything else in your home folder readable, `.env` files included.
 - **Agents' own folders** (`~/.claude`, `~/.codex` and the like), with their
   logins and the transcripts of your other projects.
-- **Secrets in shell and tool settings**: shell startup files and the likes of
-  `~/.config/git`, `~/.cargo` and `~/.npmrc`, with any token or saved login in
-  them, and a token embedded in a git remote's URL.
+- **Secrets in shell and tool settings.** Shell startup files are readable, so
+  secrets exported in them are too. So are tools' settings files, such as
+  `~/.config/git/config`, `~/.cargo/config.toml` and `~/.npmrc`, with any token
+  written in them, and a token embedded in a git remote's URL.
+- **Your user-level MCP servers.** The MCP servers you added for all projects
+  (`claude mcp add --scope user`) stay in the pane's copy of `~/.claude.json`,
+  with their `env` and headers, since you chose them for every project.
 - **The network**, on by default, so an agent misled by something it reads
   could send out anything it can read. It also reaches services on this
   machine's localhost and your local network, such as databases, dev servers

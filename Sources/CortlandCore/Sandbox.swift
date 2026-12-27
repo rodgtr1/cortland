@@ -35,11 +35,13 @@ public struct Sandbox: Sendable {
         public var controlSocketPath: String
         /// cortlandd's PTY socket: never reachable, since it controls every session.
         public var daemonSocketPath: String
+        /// The pane's own Claude Code folder (`makeClaudeFolder`), if it has one.
+        public var claudeFolder: String?
 
         public init(workspaceRoot: String, allowNetwork: Bool = true, extraReadWrite: [String] = [],
                     extraReadOnly: [String] = [], home: String = NSHomeDirectory(),
                     temporaryDirectory: String = NSTemporaryDirectory(), userFolder: String = Sandbox.userFolder,
-                    controlSocketPath: String, daemonSocketPath: String) {
+                    controlSocketPath: String, daemonSocketPath: String, claudeFolder: String? = nil) {
             self.workspaceRoot = workspaceRoot
             self.allowNetwork = allowNetwork
             self.extraReadWrite = extraReadWrite
@@ -49,6 +51,7 @@ public struct Sandbox: Sendable {
             self.userFolder = userFolder
             self.controlSocketPath = controlSocketPath
             self.daemonSocketPath = daemonSocketPath
+            self.claudeFolder = claudeFolder
         }
     }
 
@@ -108,6 +111,10 @@ public struct Sandbox: Sendable {
                 lines.append("(deny file-write* \(path))")
             case .deny: lines.append("(deny file-read* file-write* \(path))")
             }
+        }
+        // Programs look at each folder on the way to one, to resolve its path.
+        if let folder = Self.claudeFolder(in: rules) {
+            lines.append("(allow file-read-metadata (literal \(Self.quoted(Self.parent(folder)))))")
         }
         // Terminals made in here (script, tmux, an agent's own), and no others.
         lines.append(#"(allow file-write* (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))"#)
@@ -200,9 +207,38 @@ public struct Sandbox: Sendable {
         ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains",
     ]
 
+    /// Files that hold nothing but logins and tokens, or (an npmrc) are where a
+    /// login is saved, in folders whose settings stay readable. Never readable
+    /// unless extra_ro or extra_rw names the file itself. `*` is any one folder.
+    /// Linux's list, and where fnm and pnpm keep the same on a Mac. Settings
+    /// that may also hold a token (~/.cargo/config.toml, git's config) aren't
+    /// here: the tools don't work as the person set them up without those.
+    private static let credentialFiles = [
+        ".cargo/credentials.toml", ".cargo/credentials",
+        ".config/git/credentials",
+        // mise's own tokens, and the key that decrypts secrets in its settings.
+        ".config/mise/github_tokens.toml", ".config/mise/gitlab_tokens.toml", ".config/mise/forgejo_tokens.toml",
+        ".config/mise/age.txt",
+        // Cargo's home when asdf installs Rust.
+        ".asdf/installs/rust/*/credentials.toml", ".asdf/installs/rust/*/credentials",
+        // `npm login --location=global`, for each installed Node.
+        ".npm-global/etc/npmrc", ".nvm/versions/node/*/etc/npmrc", ".local/share/mise/installs/node/*/etc/npmrc",
+        ".local/share/fnm/node-versions/*/installation/etc/npmrc", ".fnm/node-versions/*/installation/etc/npmrc",
+        "Library/Application Support/fnm/node-versions/*/installation/etc/npmrc",
+        ".volta/tools/image/node/*/etc/npmrc", ".asdf/installs/nodejs/*/etc/npmrc",
+        ".local/share/pnpm/nodejs/*/etc/npmrc", "Library/pnpm/nodejs/*/etc/npmrc",
+    ]
+
+    /// The paths a `credentialFiles` entry names, there or not.
+    private static func credentialPaths(_ entry: some Collection<Substring>, in folder: String) -> [String] {
+        guard let first = entry.first else { return isFolder(folder) ? [] : [folder] }
+        let names = first == "*" ? contents(of: folder).keys.filter { isFolder(join(folder, $0)) } : [String(first)]
+        return names.flatMap { credentialPaths(entry.dropFirst(), in: join(folder, $0)) }
+    }
+
     /// Agent state and login, and the caches agents and build tools need.
     private static let homeReadWrite = [
-        ".claude", ".claude.json", ".codex", ".gemini", ".pi", ".antigravity", ".cache", "Library/Caches",
+        ".claude", ".codex", ".gemini", ".pi", ".antigravity", ".cache", "Library/Caches",
     ]
 
     /// Inside the agent folders: settings, hooks, instructions, skills, plugins
@@ -231,9 +267,9 @@ public struct Sandbox: Sendable {
     /// What agents run later without asking: Claude Code sources its
     /// shell-snapshots and session-env before a command and starts what jobs and
     /// daemon describe, and Codex sources its shell_snapshots. Linux gives each
-    /// sandbox private copies. Seatbelt can't, but both CLIs work without them
-    /// (Claude Code 2.1.358, Codex 0.180.0): commands only lose the shell's
-    /// functions and aliases.
+    /// sandbox private copies. Here Claude Code's are in the pane's own folder
+    /// (`makeClaudeFolder`); Codex (0.180.0) works without: commands only lose
+    /// the shell's functions and aliases.
     private static let agentRunState = [
         ".claude/shell-snapshots", ".claude/session-env", ".claude/jobs", ".claude/daemon", ".codex/shell_snapshots",
     ]
@@ -324,6 +360,14 @@ public struct Sandbox: Sendable {
         }
         let ownRules = Set(modes.keys)
         for item in sensitiveHomePaths { protect(join(home, item), .deny) }
+        for item in credentialFiles {
+            for path in credentialPaths(item.split(separator: "/"), in: home) { protect(path, .deny) }
+        }
+        // Every project's settings, the copies Claude Code makes of them, and
+        // those of other panes. A pane has its own (`makeClaudeFolder`).
+        let claudeStates = contents(of: home).keys.filter { $0.hasPrefix(".claude.json") }
+        for item in claudeStates + [".claude.json", ".claude/backups"] { protect(join(home, item), .deny) }
+        protect(claudeFolders(home: home), .deny)
         let sensitive = modes.filter { $0.value == .deny }.keys
 
         // The person's own additions, which may be what's otherwise kept out.
@@ -335,7 +379,18 @@ public struct Sandbox: Sendable {
                 return full.hasPrefix("/") ? realPath(full) : nil
             }
         }
-        let readOnly = extras(options.extraReadOnly), readWrite = extras(options.extraReadWrite)
+        /// A credential that's a link is denied by its own name too.
+        func links(_ paths: [String]) -> [String] {
+            paths.compactMap { path in
+                let trimmed = path.trimmingCharacters(in: .whitespaces)
+                let full = trimmed.hasPrefix("~/") ? join(home, String(trimmed.dropFirst(2))) : trimmed
+                guard full.hasPrefix("/") else { return nil }
+                let link = join(realPath(parent(full)), name(full))
+                return link != realPath(full) && modes[link] == .deny ? link : nil
+            }
+        }
+        let readOnly = extras(options.extraReadOnly) + links(options.extraReadOnly + options.extraReadWrite)
+        let readWrite = extras(options.extraReadWrite)
         for path in readOnly where modes[path] == nil || modes[path] == .deny { modes[path] = .readOnly }
         for path in readWrite { modes[path] = .readWrite }
 
@@ -345,6 +400,12 @@ public struct Sandbox: Sendable {
         for path in ownRules.subtracting(chosen) {
             let around = (Array(sensitive) + chosen).filter { isWithin(path, $0) }.max { $0.utf8.count < $1.utf8.count }
             if let around, around != path, modes[around] == .deny { modes[path] = nil }
+        }
+
+        if let folder = options.claudeFolder {
+            modes[folder] = .readWrite
+            // Links to settings, which would be the pane's own if replaced.
+            for item in agentConfig where item.hasPrefix(".claude/") { modes[join(folder, item)] = .readOnly }
         }
 
         return modes.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }.map { Rule(path: $0.key, mode: $0.value) }
@@ -643,7 +704,7 @@ public struct Sandbox: Sendable {
         return out
     }
 
-    private static func folders(in path: String) -> [String] {
+    static func folders(in path: String) -> [String] {
         contents(of: path).filter(\.value).keys.sorted().map { join(path, $0) }
     }
 

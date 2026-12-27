@@ -41,8 +41,8 @@ final class SandboxLiveTests: XCTestCase {
         try fixture.makeFolder(home + "/notes")
         try assertWorks("echo two > file.txt && mkdir sub && echo x > sub/new && rm -r sub")
         XCTAssertEqual(fixture.read(fixture.workspace + "/file.txt"), "two\n")
-        try assertWorks("echo x > \"$TMPDIR/t\" && echo x > ~/Library/Caches/c && echo x > ~/.claude/history.jsonl && echo {} > ~/.claude.json")
-        try assertWorks("echo {} > \"$TMPDIR/j\" && mv \"$TMPDIR/j\" ~/.claude.json")
+        try assertWorks("echo x > \"$TMPDIR/t\" && echo x > ~/Library/Caches/c && echo x > ~/.claude/history.jsonl")
+        try assertDenied("echo {} > ~/.claude.json")
         try assertWorks("mkdir ~/.cache ~/.pi && echo x > ~/.cache/c && echo x > /dev/null")
         try assertDenied("echo x > ~/outside")
         try assertDenied("echo x > ~/notes/n")
@@ -60,6 +60,168 @@ final class SandboxLiveTests: XCTestCase {
         let extra = fixture.sandbox(ro: ["~/.ssh"])
         try assertWorks("cat ~/.ssh/id_test", extra)
         try assertDenied("echo x > ~/.ssh/config", extra)
+    }
+
+    /// Logins saved in tools' folders can't be read by any path, while the
+    /// settings beside them can, in the same sandbox.
+    func testSavedLoginsCannotBeRead() throws {
+        let home = fixture.home, node = ".nvm/versions/node/v24"
+        // Each login, and a file beside it that must stay readable.
+        let files = [
+            (".cargo/credentials.toml", ".cargo/config.toml"), (".cargo/credentials", ".cargo/config.toml"),
+            (".config/git/credentials", ".config/git/config"),
+            (".config/mise/github_tokens.toml", ".config/mise/config.toml"), (".config/mise/gitlab_tokens.toml", ".config/mise/config.toml"),
+            (".config/mise/forgejo_tokens.toml", ".config/mise/config.toml"), (".config/mise/age.txt", ".config/mise/config.toml"),
+            (".asdf/installs/rust/1.90/credentials.toml", ".asdf/installs/rust/1.90/config.toml"),
+            (".asdf/installs/rust/1.90/credentials", ".asdf/installs/rust/1.90/config.toml"),
+            (".npm-global/etc/npmrc", ".npm-global/lib/x"), (node + "/etc/npmrc", node + "/bin/node"),
+            (".local/share/mise/installs/node/24/etc/npmrc", ".local/share/mise/installs/node/24/bin/node"),
+            (".local/share/fnm/node-versions/v24/installation/etc/npmrc", ".local/share/fnm/node-versions/v24/installation/bin/node"),
+            (".fnm/node-versions/v24/installation/etc/npmrc", ".fnm/node-versions/v24/installation/bin/node"),
+            ("Library/Application Support/fnm/node-versions/v24/installation/etc/npmrc",
+             "Library/Application Support/fnm/node-versions/v24/installation/bin/node"),
+            (".volta/tools/image/node/24/etc/npmrc", ".volta/tools/image/node/24/bin/node"),
+            (".asdf/installs/nodejs/24/etc/npmrc", ".asdf/installs/nodejs/24/bin/node"),
+            (".local/share/pnpm/nodejs/24/etc/npmrc", ".local/share/pnpm/nodejs/24/bin/node"),
+            ("Library/pnpm/nodejs/24/etc/npmrc", "Library/pnpm/nodejs/24/bin/node"),
+        ]
+        for (login, settings) in files {
+            try fixture.write("LOGIN-SECRET\n", to: home + "/" + login)
+            try fixture.write("SETTINGS\n", to: home + "/" + settings)
+        }
+        func assertHidden(_ sandbox: Sandbox, line: UInt = #line) throws {
+            let script = files.map { "cat ~/'\($0)' 2>&1 | grep -o 'Operation not permitted'; cat ~/'\($1)'" }.joined(separator: "\n")
+            XCTAssertEqual(try sh(script, sandbox).output.split(separator: "\n"),
+                           files.flatMap { _ in ["Operation not permitted", "SETTINGS"] }, line: line)
+            // Everything that can be read, so also by another name.
+            let all = try sh("grep -rs LOGIN-SECRET \"$HOME\"; grep -rs -m1 SETTINGS ~/.cargo; echo RAN", sandbox).output
+            XCTAssertTrue(all.contains("config.toml:SETTINGS") && all.hasSuffix("RAN\n"), all, line: line)
+            XCTAssertFalse(all.contains("LOGIN-SECRET"), all, line: line)
+        }
+        let plain = fixture.sandbox()
+        try assertHidden(plain)
+        // One saved again, as git and cargo do it: a new file put in its place.
+        for login in [".config/git/credentials", ".cargo/credentials.toml"] {
+            try fixture.run(["/bin/rm", home + "/" + login])
+            XCTAssertNotEqual(try sh("cat ~/\(login)", plain).status, 0)
+            try fixture.write("LOGIN-SECRET\n", to: home + "/" + login)
+        }
+        try assertHidden(plain)
+        // The folder around one doesn't open it, nor does a workspace that holds it.
+        try assertHidden(fixture.sandbox(rw: ["~/.cargo", "~/.config"], ro: ["~/.nvm", "~/.local"]))
+        try assertHidden(fixture.sandbox(home + "/.config"))
+        try assertWorks("echo x > ~/.cargo/new", fixture.sandbox(rw: ["~/.cargo"]))
+        try assertDenied("mv ~/.cargo/credentials.toml ~/.cargo/c", fixture.sandbox(rw: ["~/.cargo"]))
+        // Naming the file does, and only it.
+        for (login, _) in files {
+            let named = fixture.sandbox(ro: ["~/" + login])
+            XCTAssertEqual(try sh("cat ~/'\(login)'", named).output, "LOGIN-SECRET\n", login)
+            try assertDenied("echo x >> ~/'\(login)'", named)
+            try assertDenied("cat ~/\(login == files[0].0 ? files[1].0 : files[0].0)", named)
+        }
+        try assertWorks("echo LOGIN-SECRET > ~/.cargo/credentials", fixture.sandbox(rw: ["~/.cargo/credentials"]))
+
+        // As dotfile managers have them: a link to the file, and to its folder.
+        let kept = fixture.home + "/dotfiles"
+        try fixture.makeFolder(kept)
+        for name in [".cargo/credentials.toml", ".config/git"] {
+            let target = kept + "/" + (name as NSString).lastPathComponent
+            try FileManager.default.moveItem(atPath: home + "/" + name, toPath: target)
+            try FileManager.default.createSymbolicLink(atPath: home + "/" + name, withDestinationPath: target)
+        }
+        for sandbox in [fixture.sandbox(), fixture.sandbox(kept), fixture.sandbox(ro: ["~/dotfiles"])] {
+            try assertHidden(sandbox)
+            try assertDenied("cat ~/dotfiles/credentials.toml", sandbox)
+            try assertDenied("cat ~/dotfiles/git/credentials", sandbox)
+        }
+        for login in [".cargo/credentials.toml", ".config/git/credentials"] {
+            for named in [fixture.sandbox(ro: ["~/" + login]), fixture.sandbox(rw: ["~/" + login])] {
+                XCTAssertEqual(try sh("cat ~/\(login)", named).output, "LOGIN-SECRET\n", login)
+            }
+        }
+    }
+
+    /// As a pane is really started: Claude Code's state has this project and
+    /// the person's own MCP servers, and no other project.
+    func testClaudeStateHasOnlyThisProject() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        let home = fixture.home, repo = fixture.workspace, other = home + "/OTHER-PROJECT"
+        let state = home + "/.claude.json", backup = home + "/.claude/backups/.claude.json.backup.1"
+        func server(_ secret: String) -> [String: Any] { ["s": ["command": "x", "env": ["TOKEN": secret]]] }
+        let real = String(decoding: try JSONSerialization.data(withJSONObject: [
+            "numStartups": 7, "mcpServers": server("USER-LEVEL"),
+            "githubRepoPaths": ["me/mine": [repo, other], "me/other": [other]], "otherHostRepoPaths": ["me/other": other],
+            "projects": [
+                repo: ["mcpServers": server("MINE"), "hasTrustDialogAccepted": true],
+                repo + "/src": ["note": "SUBFOLDER"], repo + "-2": ["mcpServers": server("OTHER-SECRET")],
+                other: ["mcpServers": server("OTHER-SECRET"), "hasTrustDialogAccepted": true],
+                home: ["mcpServers": server("OTHER-SECRET"), "hasTrustDialogAccepted": true],
+            ],
+        ] as [String: Any]), as: UTF8.self)
+        try fixture.makeFolder(repo + "/src")
+        try fixture.write("{}\n", to: home + "/.claude/settings.json")
+
+        func start(_ content: String, in folder: String, _ script: String) throws -> (output: String, folder: String) {
+            try fixture.write(content, to: state)
+            try fixture.write(content, to: backup)
+            let plan = PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: folder, homeDirectory: home,
+                command: ["/bin/sh", "-c", script],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)))
+            let result = try fixture.run(["/usr/bin/env", "-i"] + plan.environment + [plan.executable] + plan.args, in: folder)
+            XCTAssertEqual(fixture.read(state), content, "never the real file")
+            XCTAssertEqual(fixture.read(backup), content)
+            return (result.output, try XCTUnwrap(Sandbox.claudeFolder(in: plan.sandboxRules)))
+        }
+        let show = "echo START; cat \"$CLAUDE_CONFIG_DIR/.claude.json\""
+        for folder in [repo, repo + "/src", linked] {
+            let (output, own) = try start(real, in: folder, show)
+            XCTAssertFalse(output.contains("OTHER"), output)
+            let json = try XCTUnwrap(output.range(of: "START\n")).upperBound
+            let got = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(output[json...].utf8)) as? [String: Any])
+            XCTAssertEqual(got["numStartups"] as? Int, 7)
+            XCTAssertEqual(got["mcpServers"] as? NSDictionary, server("USER-LEVEL") as NSDictionary)
+            let kept = try XCTUnwrap(got["projects"] as? [String: NSDictionary])
+            XCTAssertEqual(kept[repo], ["mcpServers": server("MINE"), "hasTrustDialogAccepted": true] as NSDictionary, folder)
+            XCTAssertEqual(kept[home], ["hasTrustDialogAccepted": true], "of a folder around it, only that it's trusted")
+            XCTAssertEqual(Set(kept.keys), Set([repo, home] + (folder == linked ? [] : [repo + "/src"])))
+            XCTAssertEqual(got["githubRepoPaths"] as? NSDictionary, ["me/mine": [repo]])
+            XCTAssertNil(got["otherHostRepoPaths"])
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: own + "/.claude/.claude.json")[.posixPermissions] as? Int, 0o600)
+        }
+        // The home folder is no workspace: no project's settings.
+        let atHome = try start(real, in: home, show).output
+        XCTAssertTrue(atHome.contains("USER-LEVEL"), atHome)
+        XCTAssertFalse(atHome.contains("MINE") || atHome.contains("SUBFOLDER"), atHome)
+
+        // Beside the copy: the real files, their backups and another pane's
+        // folder are out of reach, and settings are read but not replaced.
+        let (_, elsewhere) = try start(real, in: repo, "true")
+        let (output, own) = try start(real, in: repo, """
+        cd "$CLAUDE_CONFIG_DIR" && /bin/pwd -P
+        for f in "$HOME/.claude.json" "$HOME/.claude/backups/.claude.json.backup.1" '\(elsewhere)/.claude/.claude.json'; do
+          cat "$f" 2>&1 | grep -c 'Operation not permitted'; done
+        ls '\((elsewhere as NSString).deletingLastPathComponent)' 2>&1 | grep -c 'Operation not permitted'
+        cat settings.json
+        rm settings.json 2>&1 | grep -c 'Operation not permitted'
+        echo '{"saved":1}' > new && mv new .claude.json && cat .claude.json
+        mkdir -p projects/p shell-snapshots backups && echo said > projects/p/s.jsonl && echo prompt >> history.jsonl && echo SAVED
+        """)
+        XCTAssertEqual(output, own + "/.claude\n1\n1\n1\n1\n{}\n1\n{\"saved\":1}\nSAVED\n")
+        // Conversations and prompts are the real ones; the rest is the pane's own.
+        XCTAssertEqual(fixture.read(home + "/.claude/projects/p/s.jsonl"), "said\n")
+        XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), "prompt\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/.claude/shell-snapshots"))
+
+        // Unreadable: nothing of it goes in, and the pane says so.
+        for broken in [String(real.dropLast(5)), "[\"OTHER-SECRET\"]", ""] {
+            let output = try start(broken, in: repo, show).output
+            XCTAssertTrue(output.contains("without your settings from ~/.claude.json, which couldn't be read"), output)
+            XCTAssertTrue(output.hasSuffix("START\n{}\n"), output)
+        }
     }
 
     func testALinkDoesNotOpenACredential() throws {

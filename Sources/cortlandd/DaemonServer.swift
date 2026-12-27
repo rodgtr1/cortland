@@ -380,6 +380,8 @@ final class DaemonServer {
     /// How forgotten sessions were sandboxed, by pane: checks asked for before
     /// one went still run in its sandbox.
     var closedSandboxes: [String: PaneLaunch.SandboxState] = [:]
+    /// Those of `dying`, by pid.
+    private var dyingSandboxes: [pid_t: PaneLaunch.SandboxState] = [:]
     /// Each pane's checks as windows were last told, by pane.
     var checksShown: [String: HeadlessChecks.PaneStatus] = [:]
     /// Turns under way in sessions cortlandd checks, by pane.
@@ -1117,6 +1119,7 @@ final class DaemonServer {
         session.pid = 0
         closeMaster(session)
         clearDraft(for: session)
+        if let sandbox = session.sandbox { Sandbox.removeClaudeFolder(in: sandbox.rules) }
 
         if session.isCommandPane {
             transitionAgentState(session, to: .done, hookAuthoritative: session.hookAuthoritative, emitWorkerEvent: false)
@@ -1161,7 +1164,11 @@ final class DaemonServer {
     /// Forgets the session, hanging up its child if it is still running.
     func destroy(_ session: Session, paneStillOpen: Bool = false) {
         let wasPresent = sessions.removeValue(forKey: session.id) != nil
-        if let sandbox = session.sandbox { closedSandboxes[session.paneId] = sandbox }
+        if let sandbox = session.sandbox {
+            closedSandboxes[session.paneId] = sandbox
+            // Claude Code saves its state as it's hung up: `reapDying` has this once it's gone.
+            if session.pid > 0 { dyingSandboxes[session.pid] = sandbox }
+        }
         forget(session.id)
         session.client = nil
         if session.pid > 0 {
@@ -1232,7 +1239,12 @@ final class DaemonServer {
                 child.foreground = 0
                 child.killed = true
             }
-            if child.reaped, child.foreground == 0 { dying.remove(at: index) } else { dying[index] = child }
+            if child.reaped, child.foreground == 0 {
+                dying.remove(at: index)
+                if let sandbox = dyingSandboxes.removeValue(forKey: child.pid) { Sandbox.removeClaudeFolder(in: sandbox.rules) }
+            } else {
+                dying[index] = child
+            }
         }
     }
 

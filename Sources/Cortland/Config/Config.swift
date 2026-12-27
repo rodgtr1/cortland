@@ -455,9 +455,13 @@ enabled = true
 #   readable, among them:
 #   - agents' own folders (~/.claude, ~/.codex, ...), with their logins and the
 #     transcripts of your other projects;
-#   - shell startup files and tools' settings (~/.config/git, ~/.cargo,
-#     ~/.npmrc, ...), with any secrets in them, .env files, and a token embedded
-#     in a git remote's URL.
+#   - shell startup files and tools' settings (~/.config/git/config,
+#     ~/.cargo/config.toml, ~/.npmrc, ...), with any secrets in them, .env files,
+#     and a token embedded in a git remote's URL. Logins those tools save in a
+#     file of their own (~/.config/git/credentials, ~/.cargo/credentials.toml,
+#     ...) stay out;
+#   - your user-level MCP servers' settings from ~/.claude.json, with their env
+#     and headers. Your other projects' entries there stay out.
 # A linked worktree shares its repository's .git: config and hooks are
 #   read-only, but an agent can still change other branches there.
 # Programs that use SecureTransport, Apple's older TLS library, can't open
@@ -480,7 +484,8 @@ enabled = true
 #   work.
 # allow_network = true
 # extra_rw, extra_ro: more paths to write or read, e.g. ["~/notes"]. ~ is your
-#   home.
+#   home. A saved login (above) is only readable when you name the file itself,
+#   not its folder.
 # extra_rw = []
 # extra_ro = []
 # env: environment variables passed in. Only an allowlist (PATH, HOME, LANG,

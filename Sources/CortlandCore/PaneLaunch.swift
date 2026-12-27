@@ -568,7 +568,7 @@ public enum PaneLaunch {
     /// out of `environment`, the pane's inherited one.
     private static func preparedSandbox(
         _ sandbox: SandboxRequest, for request: Request, in directory: String, environment: inout [String]
-    ) -> (state: SandboxState, sandbox: Sandbox) {
+    ) -> (state: SandboxState, sandbox: Sandbox, notice: String?) {
         let home = request.homeDirectory
         // No project: the home folder or one holding it, which Sandbox doesn't open.
         let project = (sandbox.within.map { _ in sandbox.workspaceWithin } ?? ApprovalPolicy.projectRoot(from: directory, home: home))
@@ -582,6 +582,7 @@ public enum PaneLaunch {
 
         let allowNetwork = (sandbox.allowNetwork ?? sandbox.config.allowNetwork) && profile?.allowNetwork != false
             && sandbox.within?.allowNetwork != false
+        let claude = Sandbox.makeClaudeFolder(home: home, workspace: project, directory: directory)
         let built = Sandbox(Sandbox.Options(
             workspaceRoot: project ?? home,
             allowNetwork: allowNetwork,
@@ -590,29 +591,36 @@ public enum PaneLaunch {
             home: home,
             temporaryDirectory: temporary ?? NSTemporaryDirectory(),
             controlSocketPath: request.socketPath,
-            daemonSocketPath: sandbox.daemonSocketPath
+            daemonSocketPath: sandbox.daemonSocketPath,
+            claudeFolder: claude.folder
         ))
         let state = SandboxState(root: project ?? "", allowNetwork: allowNetwork,
                                  gitConfigProtected: project != nil && built.gitConfigProtected
                                      && sandbox.within?.gitConfigProtected != false,
                                  rules: built.describe())
-        return (state, built)
+        return (state, built, claude.notice)
     }
 
     /// `plan`, run by sandbox-exec, which replaces itself with the program.
-    private static func sandboxed(_ plan: Plan, in sandbox: (state: SandboxState, sandbox: Sandbox)?) -> Plan {
+    private static func sandboxed(_ plan: Plan, in sandbox: (state: SandboxState, sandbox: Sandbox, notice: String?)?) -> Plan {
         guard let sandbox else { return plan }
         var environment = plan.environment
         for (key, value) in Sandbox.environmentToSet where !environment.contains(where: { $0.hasPrefix(key + "=") }) {
             environment.append("\(key)=\(value)")
         }
+        // Not when the person has a folder of their own (`[sandbox] env`).
+        if !environment.contains(where: { $0.hasPrefix("CLAUDE_CONFIG_DIR=") }) {
+            for (key, value) in Sandbox.claudeEnvironment(in: sandbox.state.rules) { environment.append("\(key)=\(value)") }
+        }
         environment.append("CORTLAND_SANDBOX=1")
         environment.append("CORTLAND_SANDBOX_ROOT=\(sandbox.state.root)")
         // sandbox-exec names the program by its path, so "-zsh" can't say it's a login shell.
         let login = shellsWithLoginFlag.contains((plan.executable as NSString).lastPathComponent) ? ["-l"] : []
+        // Printed in the pane, before its program starts.
+        let say = sandbox.notice.map { ["/bin/sh", "-c", #"printf '\n  %s\n\n' "$0"; exec "$@""#, $0] } ?? []
         return Plan(
             executable: sandboxExec,
-            args: ["-p", sandbox.sandbox.profile, plan.executable] + login + plan.args,
+            args: ["-p", sandbox.sandbox.profile] + say + [plan.executable] + login + plan.args,
             execName: (sandboxExec as NSString).lastPathComponent,
             environment: environment,
             workingDirectory: plan.workingDirectory,

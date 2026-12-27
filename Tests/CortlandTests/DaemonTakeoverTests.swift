@@ -252,13 +252,18 @@ final class DaemonTakeoverTests: XCTestCase {
     /// program isn't really sandboxed here (SandboxDaemonLiveTests' is).
     func testASandboxedSessionIsStillSandboxedAfterwards() throws {
         let pane = "11111111-2222-4333-8444-555555555555", plain = "21111111-2222-4333-8444-555555555555"
-        let rules: JSONValue = .array([("/", "ro"), ("/secret", "deny"), (root.path + "/work", "rw")].map {
+        // Its Claude Code folder, which goes when it ends.
+        let claude = root.path + "/Library/Application Support/Cortland/sandbox/31111111-2222-4333-8444-555555555555"
+        try FileManager.default.createDirectory(atPath: claude + "/.claude", withIntermediateDirectories: true)
+        let rules: JSONValue = .array([("/", "ro"), ("/secret", "deny"), (claude, "rw"), (root.path + "/work", "rw")].map {
             .object(["path": .string($0.0), "mode": .string($0.1)])
         })
         try startDaemon(build: "old")
         try waitForBuild("old")
         let first = try client()
-        _ = try spawn(first, id: pane, meta: [
+        // Saves its state as it's hung up, as Claude Code does.
+        let saves = "trap 'mkdir -p \"\(claude)/.claude\" && echo x > \"\(claude)/.claude/f\"; echo x > saved; exit' HUP; while :; do sleep 0.1; done"
+        _ = try spawn(first, id: pane, args: ["-c", saves], meta: [
             "paneId": .string(pane), "sandbox": .bool(true), "sandboxRoot": .string(root.path + "/work"),
             "sandboxAllowNetwork": .bool(false), "sandboxGitConfigProtected": .bool(true), "sandboxRules": rules,
         ])
@@ -271,7 +276,8 @@ final class DaemonTakeoverTests: XCTestCase {
             let info = try result(["action": "pane_sandbox_info", "pane_id": pane])
             XCTAssertEqual(info as NSDictionary, [
                 "pane_id": pane, "sandboxed": true, "network": false, "network_mode": "offline", "root": root.path + "/work",
-                "mounts": [["path": "/", "mode": "ro"], ["path": "/secret", "mode": "none"], ["path": root.path + "/work", "mode": "rw"]],
+                "mounts": [["path": "/", "mode": "ro"], ["path": "/secret", "mode": "none"], ["path": claude, "mode": "rw"],
+                           ["path": root.path + "/work", "mode": "rw"]],
             ], when)
             XCTAssertEqual(try result(["action": "pane_sandbox_info", "pane_id": plain]) as NSDictionary,
                            ["pane_id": plain, "sandboxed": false], when)
@@ -310,6 +316,10 @@ final class DaemonTakeoverTests: XCTestCase {
         try waitForBuild("new")
         try check("after")
         XCTAssertEqual(noted(), [Sandbox.realPath(work.path)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: claude), "kept through a takeover")
+        try client().send(.killAll)
+        try waitUntil("it saved its state") { FileManager.default.fileExists(atPath: self.root.path + "/saved") }
+        try waitUntil("its Claude Code folder is gone") { !FileManager.default.fileExists(atPath: claude) }
     }
 
     /// The window would run git in its checkout as in any other.

@@ -231,6 +231,48 @@ final class SandboxLaunchTests: XCTestCase {
         }
     }
 
+    /// Claude Code's own folder for the pane, and the login it shares.
+    func testClaudeCodeGetsAFolderOfItsOwn() throws {
+        let real = fixture.home + "/.claude"
+        for name in ["settings.json", ".credentials.json"] { try fixture.write("{}", to: real + "/" + name) }
+        try fixture.makeFolder(real + "/backups")
+        let first = plan(), second = plan()
+        let folder = try XCTUnwrap(Sandbox.claudeFolder(in: first.sandboxRules))
+        XCTAssertNotEqual(folder, Sandbox.claudeFolder(in: second.sandboxRules))
+        XCTAssertEqual(value("CLAUDE_CONFIG_DIR", first), folder + "/.claude")
+        XCTAssertEqual(value("CLAUDE_SECURESTORAGE_CONFIG_DIR", first), real)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder + "/.claude").sorted(),
+                       ["history.jsonl", "projects", "settings.json"], "no copy of a file that isn't there")
+        XCTAssertNil(value("CLAUDE_CONFIG_DIR", plan(sandboxed: false)))
+
+        // Its checks use it too; a folder the person chose stays theirs.
+        let confinement = try XCTUnwrap(Verify.Confinement.of(
+            root: fixture.workspace, own: first.sandbox, panes: [], config: SandboxConfig(), home: fixture.home,
+            controlSocketPath: fixture.controlSocket, daemonSocketPath: fixture.daemonSocket).get())
+        XCTAssertEqual(confinement.environment(["PATH": "/bin"])["CLAUDE_CONFIG_DIR"], folder + "/.claude")
+        var config = SandboxConfig()
+        config.env = ["CLAUDE_CONFIG_DIR"]
+        let chosen = plan(config, environment: ["CLAUDE_CONFIG_DIR=/theirs"])
+        XCTAssertEqual(value("CLAUDE_CONFIG_DIR", chosen), "/theirs")
+        XCTAssertNil(value("CLAUDE_SECURESTORAGE_CONFIG_DIR", chosen))
+
+        Sandbox.removeClaudeFolder(in: first.sandboxRules)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+        XCTAssertEqual(fixture.read(real + "/settings.json"), "{}", "only the link to it")
+        // A folder that isn't one of these is never deleted.
+        XCTAssertNil(Sandbox.claudeFolder(in: [.init(path: fixture.workspace, mode: .readWrite)]))
+    }
+
+    /// Left by a Mac that went down: from before it last started.
+    func testOldClaudeFoldersAreRemoved() throws {
+        let folder = try XCTUnwrap(Sandbox.claudeFolder(in: plan().sandboxRules))
+        _ = plan()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder), "another pane's")
+        try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: folder)
+        _ = plan()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+    }
+
     func testMetaSaysHowItIsSandboxed() throws {
         try fixture.makeRepository()
         let plan = plan(network: false)

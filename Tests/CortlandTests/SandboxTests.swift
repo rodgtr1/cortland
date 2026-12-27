@@ -148,7 +148,7 @@ final class SandboxTests: XCTestCase {
         (allow file-read* file-write* (subpath "/private/tmp"))
         """), text)
         XCTAssertFalse(text.contains("(subpath \"/dev\")"))
-        for path in [work, fixture.userFolder, fixture.userFolder + "/T", home + "/.claude", home + "/.claude.json",
+        for path in [work, fixture.userFolder, fixture.userFolder + "/T", home + "/.claude",
                      home + "/.codex", home + "/.gemini", home + "/.pi", home + "/.antigravity", home + "/.cache",
                      home + "/Library/Caches", work + "/.cortland/handoffs"] {
             XCTAssertTrue(text.contains("(allow file-read* file-write* (subpath \"\(path)\"))\n"), path)
@@ -162,7 +162,8 @@ final class SandboxTests: XCTestCase {
             XCTAssertTrue(text.contains("(deny file-write* (subpath \"\(home)/\(item)\"))\n"), item)
         }
         for item in [".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".config/gh", ".docker", ".password-store",
-                     ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains"] {
+                     ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains", ".claude.json", ".claude/backups",
+                     "Library/Application Support/Cortland/sandbox"] {
             XCTAssertTrue(text.contains("(deny file-read* file-write* (subpath \"\(home)/\(item)\"))\n"), item)
         }
         for path in [work, work + "/.git", home + "/.claude", home + "/.cache"] {
@@ -433,6 +434,30 @@ final class SandboxTests: XCTestCase {
         XCTAssertEqual(mode(home + "/.aws/config", sandbox), .readOnly)
         XCTAssertEqual(mode(home + "/.config/gh", sandbox), .deny, "the folder around it isn't it")
         XCTAssertFalse(sandbox.describe().contains { $0.path.contains("relative") })
+    }
+
+    /// Each file by itself, there yet or not, and only where its tool would keep it.
+    func testSavedLogins() throws {
+        let home = fixture.home
+        for folder in [".nvm/versions/node/v24", ".local/share/mise/installs/node/24", ".local/share/fnm/node-versions/v24/installation",
+                       ".fnm/node-versions/v24/installation", "Library/Application Support/fnm/node-versions/v24/installation",
+                       ".volta/tools/image/node/24", ".asdf/installs/nodejs/24", ".local/share/pnpm/nodejs/24", "Library/pnpm/nodejs/24"] {
+            try fixture.makeFolder(home + "/" + folder)
+            XCTAssertEqual(mode(home + "/" + folder + "/etc/npmrc", fixture.sandbox()), .deny, folder)
+        }
+        try fixture.makeFolder(home + "/.asdf/installs/rust/1.90")
+        // A folder in a login's place isn't one: denying it could deny anything it leads to.
+        try fixture.makeFolder(home + "/.config/mise/age.txt")
+        let sandbox = fixture.sandbox(rw: ["~/.cargo"], ro: ["~/.config/git/credentials"])
+        _ = try compiled(sandbox)
+        for file in [".cargo/credentials", ".cargo/credentials.toml", ".config/mise/github_tokens.toml", ".config/mise/gitlab_tokens.toml",
+                     ".config/mise/forgejo_tokens.toml", ".asdf/installs/rust/1.90/credentials.toml",
+                     ".asdf/installs/rust/1.90/credentials", ".npm-global/etc/npmrc"] {
+            XCTAssertEqual(mode(home + "/" + file, sandbox), .deny, file)
+        }
+        XCTAssertEqual(mode(home + "/.cargo", sandbox), .readWrite)
+        XCTAssertEqual(mode(home + "/.config/git/credentials", sandbox), .readOnly)
+        XCTAssertNil(mode(home + "/.config/mise/age.txt", sandbox))
     }
 
     /// Home itself as the workspace would open up all of it.
