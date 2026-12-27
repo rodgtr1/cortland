@@ -534,9 +534,22 @@ final class RiskScanTests: XCTestCase {
         }
     }
 
+    /// Until the test ends, git reads no one's own config: a scratch HOME
+    /// and no system file, for setup and for every read.
+    private func useScratchHome() throws {
+        let values: [String: String?] = ["HOME": try makeTemp().path, "XDG_CONFIG_HOME": nil,
+                                         "GIT_CONFIG_GLOBAL": nil, "GIT_CONFIG_NOSYSTEM": "1"]
+        for (name, value) in values {
+            let old = getenv(name).map { String(cString: $0) }
+            addTeardownBlock { if let old { setenv(name, old, 1) } else { unsetenv(name) } }
+            if let value { setenv(name, value, 1) } else { unsetenv(name) }
+        }
+    }
+
     /// A folder can become a sandboxed checkout in the middle of a turn, and
     /// git there is then given `core.hooksPath` and more by Cortland.
     func testHooksIgnoreWhatASandboxedCheckoutsGitIsGiven() throws {
+        try useScratchHome()
         let oldPath = SandboxedCheckouts.path
         defer { SandboxedCheckouts.path = oldPath }
         let checkouts = try makeTemp().path + "/checkouts.json"
@@ -550,6 +563,9 @@ final class RiskScanTests: XCTestCase {
                 try Self.git(["config", "hook.mine.command", "echo hi"], in: repo)
                 try Self.git(["config", "hook.mine.event", "pre-commit"], in: repo)
             }
+            // Exit 1: the live runner finds no hook config but the repository's.
+            XCTAssertEqual(RiskGitRunner.live(repo, ["config", "--get-regexp", "^(core\\.hookspath$|hook\\.)"])?.terminationStatus,
+                           configured ? 0 : 1)
             let before = RiskScan.captureHooks(root: repo)
             XCTAssertTrue(before.ok)
             XCTAssertFalse(SandboxedGit.guards(repo))
@@ -565,6 +581,7 @@ final class RiskScanTests: XCTestCase {
     }
 
     func testHooksStillWarnInASandboxedCheckout() throws {
+        try useScratchHome()
         let oldPath = SandboxedCheckouts.path
         defer { SandboxedCheckouts.path = oldPath }
         SandboxedCheckouts.path = try makeTemp().path + "/checkouts.json"
