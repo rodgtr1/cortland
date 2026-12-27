@@ -9,12 +9,17 @@ import TOMLKit
 final class VerifyChecksTests: XCTestCase {
     private var temp: URL!
 
+    private var oldCheckouts = ""
+
     override func setUpWithError() throws {
         temp = FileManager.default.temporaryDirectory.appendingPathComponent("verify-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        oldCheckouts = SandboxedCheckouts.path
+        SandboxedCheckouts.path = temp.appendingPathComponent("checkouts.json").path
     }
 
     override func tearDownWithError() throws {
+        SandboxedCheckouts.path = oldCheckouts
         try? FileManager.default.removeItem(at: temp)
     }
 
