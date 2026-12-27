@@ -404,12 +404,9 @@ public struct Sandbox: Sendable {
         // those of other panes. A pane has its own (`makeAgentFolder`).
         let claudeStates = contents(of: home).keys.filter { $0.hasPrefix(".claude.json") }
         for item in claudeStates + [".claude.json", ".claude/history.jsonl"] + claudePrivate { protect(join(home, item), .deny) }
-        // Every project's conversations. Pi used here for the first time makes its
-        // own folder in home, since it has none in the pane's then.
+        // Every project's conversations, also before there are any.
         let sessions = SandboxSessions.stores(sessionWorkspace(for: options))
-        for agent in SandboxSessions.Agent.allCases where agent == .claude || isFolder(join(home, agent.folder)) {
-            protect(join(home, agent.store), .deny)
-        }
+        for agent in SandboxSessions.Agent.allCases { protect(join(home, agent.store), .deny) }
         protect(claudeFolders(home: home), .deny)
         let sensitive = modes.filter { $0.value == .deny }.keys
 

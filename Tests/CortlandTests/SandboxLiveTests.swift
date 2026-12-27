@@ -333,6 +333,47 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertEqual(fixture.read(file(.claude, other, "OTHER")), line(other, "OTHER") + "MORE\n")
     }
 
+    /// Panes in two projects, both open before either agent has ever been used:
+    /// what one then begins, the other can't read or change.
+    func testConversationsAreOnlyThisProjectsFromTheFirst() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other"
+        try FileManager.default.removeItem(atPath: home + "/.claude")
+        try fixture.makeFolder(other)
+        func open(_ folder: String) -> PaneLaunch.Plan {
+            PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: folder, homeDirectory: home,
+                command: ["/bin/sh", "-c", "eval \"$SCRIPT\""],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)))
+        }
+        func run(_ script: String, _ pane: PaneLaunch.Plan) throws -> (status: Int32, output: String) {
+            try fixture.run(["/usr/bin/env", "-i"] + pane.environment + ["SCRIPT=" + script, pane.executable] + pane.args,
+                            in: pane.workingDirectory)
+        }
+        let first = open(app), second = open(other)
+        for (agent, folder) in [(SandboxSessions.Agent.claude, "\"$CLAUDE_CONFIG_DIR\"/projects"), (.pi, "\"$PI_CODING_AGENT_DIR\"/sessions")] {
+            let file = folder + "/" + agent.name(app) + "/a.jsonl", real = home + "/" + agent.store + "/" + agent.name(app) + "/a.jsonl"
+            XCTAssertEqual(try run("mkdir -p \(folder)/\(agent.name(app)) && echo '{\"cwd\":\"\(app)\"}' > \(file)", first).output, "")
+            // The first pane has reported it, so it's in the real place.
+            let own = try XCTUnwrap(Sandbox.claudeFolder(in: first.sandboxRules)) + "/" + agent.store + "/" + agent.name(app) + "/a.jsonl"
+            XCTAssertEqual(Sandbox.realTranscript(own, in: first.sandboxRules), real)
+            for path in [real, own] {
+                for script in ["cat '\(path)'", "echo x >> '\(path)'", "rm '\(path)'"] {
+                    let result = try run(script, second)
+                    XCTAssertNotEqual(result.status, 0, script)
+                    XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)")
+                }
+            }
+            // Resumed where it began, and in a later pane, it's the same file.
+            XCTAssertEqual(try run("echo again >> \(file)", first).output, "")
+            let later = open(app)
+            XCTAssertEqual(try run("echo later >> \(file); cat \(file)", later).output, "{\"cwd\":\"\(app)\"}\nagain\nlater\n")
+            XCTAssertEqual(try run("cat \(file)", first).output, "{\"cwd\":\"\(app)\"}\nagain\nlater\n")
+            Sandbox.removeClaudeFolder(in: later.sandboxRules)
+        }
+    }
+
     func testALinkDoesNotOpenACredential() throws {
         try FileManager.default.createSymbolicLink(atPath: fixture.workspace + "/.envrc",
                                                    withDestinationPath: fixture.home + "/.ssh/id_test")

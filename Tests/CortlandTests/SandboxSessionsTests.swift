@@ -27,11 +27,11 @@ final class SandboxSessionsTests: XCTestCase {
     /// A pane's own folder, as the pane would find it.
     private func pane(_ workspace: SandboxSessions.Workspace? = nil) throws -> (folder: String, rules: [Sandbox.Rule]) {
         let w = workspace ?? self.workspace
-        var sandbox = Sandbox(.init(workspaceRoot: w.root, home: home, temporaryDirectory: fixture.userFolder + "/T",
-                                    userFolder: fixture.userFolder, controlSocketPath: "", daemonSocketPath: "",
-                                    workingDirectory: w.workingDirectory))
-        SandboxSessions.makeFolders(w)
-        XCTAssertNil(Sandbox.makeAgentFolder(home: home, workspace: w.root, directory: w.workingDirectory, sessions: w, in: &sandbox))
+        let (sandbox, notice) = Sandbox.forPane(
+            .init(workspaceRoot: w.root, home: home, temporaryDirectory: fixture.userFolder + "/T", userFolder: fixture.userFolder,
+                  controlSocketPath: "", daemonSocketPath: "", workingDirectory: w.workingDirectory),
+            workspace: w.root, directory: w.workingDirectory)
+        XCTAssertNil(notice)
         return (try XCTUnwrap(Sandbox.claudeFolder(in: sandbox.describe())), sandbox.describe())
     }
 
@@ -103,13 +103,20 @@ final class SandboxSessionsTests: XCTestCase {
         XCTAssertFalse(isThere(pane.folder + "/.claude/.claude.json"))
     }
 
-    /// What a pane left behind is put in place when the next one starts.
+    /// What a pane left behind is put in place when the next one starts, which has it too.
     func testConversationsLeftBehindArePutInPlace() throws {
         let left = try pane()
         let own = left.folder + "/.claude/projects/" + Agent.claude.name(app + "/deep")
-        try fixture.write(talk(app + "/deep"), to: own + "/left.jsonl")
-        _ = try pane()
-        XCTAssertTrue(isThere(real(.claude, app + "/deep", "left.jsonl")))
+        for agent in Agent.allCases {
+            try fixture.write(talk(app + "/deep"), to: left.folder + "/" + agent.store + "/" + agent.name(app + "/deep") + "/left.jsonl")
+        }
+        let next = try pane()
+        for agent in Agent.allCases {
+            let folder = "/" + agent.store + "/" + agent.name(app + "/deep")
+            XCTAssertTrue(isThere(home + folder + "/left.jsonl"))
+            XCTAssertEqual(fixture.read(next.folder + folder + "/left.jsonl"), talk(app + "/deep"), "through its own folder")
+            XCTAssertTrue(next.rules.contains(.init(path: home + folder, mode: .readWrite)), "and its rules allow it")
+        }
         XCTAssertTrue(isThere(left.folder), "it may still run")
         try fixture.write(talk(app + "/deep"), to: own + "/last.jsonl")
         try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: left.folder)
@@ -118,13 +125,21 @@ final class SandboxSessionsTests: XCTestCase {
         XCTAssertFalse(isThere(left.folder))
     }
 
-    /// The first conversation ever, before there's a ~/.claude.
+    /// The first conversation ever, before there's a ~/.claude or ~/.pi, and Pi's first login.
     func testTheFirstConversationIsKept() throws {
-        try FileManager.default.removeItem(atPath: home + "/.claude")
-        let pane = try pane()
-        try fixture.write(talk(app), to: pane.folder + "/.claude/projects/" + Agent.claude.name(app) + "/first.jsonl")
+        for folder in ["/.claude", "/.pi"] { try FileManager.default.removeItem(atPath: home + folder) }
+        let pane = try pane(), second = try self.pane()
+        XCTAssertFalse(isThere(home + "/.pi"), "Cortland takes that for Pi being installed")
+        for agent in Agent.allCases {
+            try fixture.write(talk(app), to: pane.folder + "/" + agent.store + "/" + agent.name(app) + "/first.jsonl")
+        }
+        try fixture.write("LOGIN", to: pane.folder + "/.pi/agent/auth.json")
+        try fixture.write("ANOTHER", to: second.folder + "/.pi/agent/auth.json")
         Sandbox.removeClaudeFolder(in: pane.rules)
-        XCTAssertEqual(fixture.read(real(.claude, app, "first.jsonl")), talk(app))
+        for agent in Agent.allCases { XCTAssertEqual(fixture.read(real(agent, app, "first.jsonl")), talk(app)) }
+        Sandbox.removeClaudeFolder(in: second.rules)
+        XCTAssertEqual(fixture.read(home + "/.pi/agent/auth.json"), "LOGIN", "never replaced")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: Sandbox.claudeFolders(home: home)), [])
     }
 
     /// A link the sandbox made leads nowhere from here, whichever folder it's in place of.

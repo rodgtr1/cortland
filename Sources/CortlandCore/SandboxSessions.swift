@@ -181,6 +181,15 @@ enum SandboxSessions {
         // Where nothing in the sandbox reaches: beside the pane's folder.
         var staging: (path: String, held: Descriptor)?
         defer { if let staging { rmdir(staging.path) } }
+        func makeStaging() -> Descriptor? {
+            if staging == nil {
+                var template = Array((paneFolder + ".XXXXXX").utf8CString)
+                guard mkdtemp(&template) != nil else { return nil }
+                let path = String(decoding: template.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                staging = openFolder(path).map { (path, $0) }
+            }
+            return staging?.held
+        }
 
         for agent in Agent.allCases {
             // The pane can put a link anywhere in its folder.
@@ -206,19 +215,26 @@ enum SandboxSessions {
                 }
                 let target = own ? real : parent + agent.name(w.root.isEmpty ? w.workingDirectory : w.root)
                 makeFolder(target)
-                if staging == nil {
-                    var template = Array((paneFolder + ".XXXXXX").utf8CString)
-                    if mkdtemp(&template) != nil {
-                        let path = String(decoding: template.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
-                        staging = openFolder(path).map { (path, $0) }
-                    }
-                }
-                guard let staging, let to = openFolder(target) else {
+                guard let staging = makeStaging(), let to = openFolder(target) else {
                     complete = false
                     continue
                 }
                 targets[agent.store + "/" + name] = target
-                if !link(from, into: to, by: staging.held, closing: closing) { complete = false }
+                if !link(from, into: to, by: staging, closing: closing) { complete = false }
+            }
+        }
+
+        // Pi's login and answers, from before it had a folder in home. One that's
+        // there by now is kept.
+        if let w = workspace, let from = Descriptor(openat(pane.fd, Agent.pi.folder, folderFlags | O_NOFOLLOW_ANY)) {
+            let real = w.home + "/" + Agent.pi.folder
+            for name in Sandbox.piFiles where (info(name, in: from)?.st_mode ?? 0) & S_IFMT == S_IFREG && !exists(real + "/" + name) {
+                makeFolder(real)
+                guard let staging = makeStaging(), let to = openFolder(Sandbox.realPath(real)),
+                      link(name, in: from, into: to, by: staging, closing: closing) else {
+                    complete = false
+                    continue
+                }
             }
         }
         return (complete, targets)
@@ -248,28 +264,24 @@ enum SandboxSessions {
                 if let source = openFolder(name, in: from), let target = openFolder(name, in: to),
                    link(source, into: target, by: staging, closing: closing, depth: depth + 1) { continue }
                 complete = false
-            } else if here.st_mode & S_IFMT == S_IFREG {
-                let staged = UUID().uuidString
-                guard linkat(from.fd, name, staging.fd, staged, 0) == 0 else {
-                    complete = false  // gone since
-                    continue
-                }
-                defer { unlinkat(staging.fd, staged, 0) }
-                guard let file = info(staged, in: staging), file.st_mode & S_IFMT == S_IFREG else {
-                    complete = false  // swapped since
-                    continue
-                }
-                if linkat(staging.fd, staged, to.fd, name, 0) == 0 { continue }
-                if errno == EXDEV {
-                    if !closing || !copy(staged, in: staging, to: name, in: to) { complete = false }
-                } else if let there = info(name, in: to), there.st_ino == file.st_ino, there.st_dev == file.st_dev {
-                    continue
-                } else {
-                    complete = false  // another file of that name: neither is lost
-                }
+            } else if here.st_mode & S_IFMT == S_IFREG, !link(name, in: from, into: to, by: staging, closing: closing) {
+                complete = false
             }
         }
         return complete
+    }
+
+    /// The same for one file. False when it's gone or swapped since, or another
+    /// file has its name in `to`: neither is lost.
+    private static func link(_ name: String, in from: Descriptor, into to: Descriptor, by staging: Descriptor, closing: Bool) -> Bool {
+        let staged = UUID().uuidString
+        guard linkat(from.fd, name, staging.fd, staged, 0) == 0 else { return false }
+        defer { unlinkat(staging.fd, staged, 0) }
+        guard let file = info(staged, in: staging), file.st_mode & S_IFMT == S_IFREG else { return false }
+        if linkat(staging.fd, staged, to.fd, name, 0) == 0 { return true }
+        if errno == EXDEV { return closing && copy(staged, in: staging, to: name, in: to) }
+        guard let there = info(name, in: to) else { return false }
+        return there.st_ino == file.st_ino && there.st_dev == file.st_dev
     }
 
     /// For agents' folders on another volume than the pane's: a hard link can't
@@ -441,7 +453,7 @@ enum SandboxSessions {
     private static func modified(_ path: String) -> Int { linkInfo(path)?.st_mtimespec.tv_sec ?? 0 }
 
     /// With the folders above it, private like the agents' own.
-    private static func makeFolder(_ path: String) {
+    static func makeFolder(_ path: String) {
         guard path != "/", !exists(path) else { return }
         makeFolder((path as NSString).deletingLastPathComponent)
         mkdir(path, 0o700)

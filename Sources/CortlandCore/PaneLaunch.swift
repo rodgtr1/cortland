@@ -593,10 +593,7 @@ public enum PaneLaunch {
             daemonSocketPath: sandbox.daemonSocketPath,
             workingDirectory: directory
         )
-        let sessions = Sandbox.sessionWorkspace(for: options)
-        SandboxSessions.makeFolders(sessions)
-        var built = Sandbox(options)
-        let notice = Sandbox.makeAgentFolder(home: home, workspace: project, directory: directory, sessions: sessions, in: &built)
+        let (built, notice) = Sandbox.forPane(options, workspace: project, directory: directory)
         let state = SandboxState(root: project ?? "", allowNetwork: allowNetwork,
                                  gitConfigProtected: project != nil && built.gitConfigProtected
                                      && sandbox.within?.gitConfigProtected != false,

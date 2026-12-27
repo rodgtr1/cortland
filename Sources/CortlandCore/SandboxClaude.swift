@@ -20,8 +20,9 @@ extension Sandbox {
     private static let claudeLogin = ".credentials.json"
 
     /// Linked even before they're there, so a login or an answer made in a sandbox
-    /// is kept: Pi writes these through a link.
-    private static let piFiles = ["auth.json", "mcp-auth.json", "trust.json", "models-store.json"]
+    /// is kept: Pi writes these through a link. Where Pi hasn't been used yet, the
+    /// pane's are put in place as conversations are (`SandboxSessions.publish`).
+    static let piFiles = ["auth.json", "mcp-auth.json", "trust.json", "models-store.json"]
 
     /// The pane's own folder among `rules`, if it has one.
     public static func claudeFolder(in rules: [Rule]) -> String? {
@@ -40,6 +41,17 @@ extension Sandbox {
         return ["CLAUDE_CONFIG_DIR": folder + "/.claude", "CLAUDE_SECURESTORAGE_CONFIG_DIR": home + "/.claude"]
     }
 
+    /// The sandbox for a pane starting in `directory`, with a folder of its own.
+    static func forPane(_ options: Options, workspace: String?, directory: String) -> (sandbox: Sandbox, notice: String?) {
+        // First, so what other panes began is among the folders this one gets.
+        removeOldClaudeFolders(home: options.home)
+        let sessions = sessionWorkspace(for: options)
+        SandboxSessions.makeFolders(sessions)
+        var sandbox = Sandbox(options)
+        let notice = makeAgentFolder(home: options.home, workspace: workspace, directory: directory, sessions: sessions, in: &sandbox)
+        return (sandbox, notice)
+    }
+
     /// What makes Pi use the folder among `rules`, if it has one there.
     public static func piEnvironment(in rules: [Rule]) -> [String: String] {
         guard let folder = claudeFolder(in: rules), isFolder(folder + "/.pi/agent") else { return [:] }
@@ -50,17 +62,16 @@ extension Sandbox {
     /// whose rules say what it links to.
     /// - Parameter workspace: nil when the pane has none (the home folder).
     /// - Returns: for the person: why there's no folder, or no settings in it.
-    static func makeAgentFolder(home: String, workspace: String?, directory: String, sessions: SandboxSessions.Workspace,
+    private static func makeAgentFolder(home: String, workspace: String?, directory: String, sessions: SandboxSessions.Workspace,
                                 in sandbox: inout Sandbox) -> String? {
         let files = FileManager.default
         let home = realPath(home), real = home + "/.claude", state = home + "/.claude.json"
         let folder = claudeFolders(home: home) + "/" + UUID().uuidString.lowercased()
         let own = folder + "/.claude"
-        removeOldClaudeFolders(home: home)
         do {
             try files.createDirectory(atPath: own, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try JSONEncoder().encode(sessions).write(to: URL(fileURLWithPath: workspaceFile(folder)))
-            for agent in SandboxSessions.Agent.allCases where agent == .claude || isFolder(home + "/" + agent.folder) {
+            for agent in SandboxSessions.Agent.allCases {
                 try linkAgent(agent, home: home, into: folder, sandbox)
             }
             if !files.fileExists(atPath: own + "/history.jsonl"), !SandboxSessions.isLink(own + "/history.jsonl") {
@@ -105,7 +116,10 @@ extension Sandbox {
         }
 
         // The person may have opened every project's (`extra_ro`, `extra_rw`).
-        if opened(parent) { return try files.createSymbolicLink(atPath: store, withDestinationPath: parent) }
+        if opened(parent) {
+            SandboxSessions.makeFolder(parent)
+            return try files.createSymbolicLink(atPath: store, withDestinationPath: parent)
+        }
         try files.createDirectory(atPath: store, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var linked: [String] = []
         for rule in sandbox.describe() where rule.mode != .deny && isWithin(rule.path, parent) {
