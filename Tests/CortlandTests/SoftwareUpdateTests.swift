@@ -1,3 +1,4 @@
+import Sparkle
 import XCTest
 @testable import Cortland
 
@@ -142,6 +143,157 @@ final class SoftwareUpdateTests: XCTestCase {
         XCTAssertFalse(settings(feed: "https://example.com/a.xml", key: "not base64!!").isConfigured)
         XCTAssertFalse(settings(feed: "https://example.com/a.xml", key: "c2hvcnQ=").isConfigured)
         XCTAssertFalse(settings(feed: "https://example.com/a.xml", key: "").isConfigured)
+    }
+
+    // MARK: - Quitting into an install
+
+    func testAnUpdateInstallsOnQuitOnceTheInstallerHasIt() {
+        var pending = PendingInstall()
+        XCTAssertFalse(pending.installsOnQuit)
+        pending.installerHasUpdate()
+        XCTAssertTrue(pending.installsOnQuit)
+        pending.skipped()
+        XCTAssertFalse(pending.installsOnQuit)
+    }
+
+    /// A later check that finds nothing, or can't reach the feed, doesn't stop
+    /// the installer that waits; an error of its own does.
+    func testOnlyInstallerErrorsCallOffTheInstall() {
+        for error in [SUError.noUpdateError, .appcastError, .downloadError] {
+            var pending = PendingInstall()
+            pending.installerHasUpdate()
+            pending.failed(code: Int(error.rawValue))
+            XCTAssertTrue(pending.installsOnQuit, "\(error)")
+        }
+        for error in [SUError.unarchivingError, .signatureError, .validationError, .installationError, .installationCanceledError] {
+            var pending = PendingInstall()
+            pending.installerHasUpdate()
+            pending.failed(code: Int(error.rawValue))
+            XCTAssertFalse(pending.installsOnQuit, "\(error)")
+        }
+    }
+
+    /// Sparkle finds its delegate methods by name, so a misspelled one is silent.
+    @MainActor
+    func testSparkleTellsTheUpdater() {
+        let updater = SoftwareUpdater.shared
+        for name in ["updater:didExtractUpdate:", "updater:willInstallUpdate:",
+                     "updater:userDidMakeChoice:forUpdate:state:", "updater:didAbortWithError:"] {
+            XCTAssertTrue(updater.responds(to: Selector(name)), name)
+        }
+    }
+
+    /// Every other quit stays as it was.
+    @MainActor
+    func testLeavesTheForegroundOnlyToInstallWithSessionsKept() {
+        XCTAssertTrue(AppDelegate.leavesForegroundToQuit(installsUpdate: true, keepsSessions: true))
+        XCTAssertFalse(AppDelegate.leavesForegroundToQuit(installsUpdate: false, keepsSessions: true))
+        XCTAssertFalse(AppDelegate.leavesForegroundToQuit(installsUpdate: true, keepsSessions: false))
+        XCTAssertFalse(AppDelegate.leavesForegroundToQuit(installsUpdate: false, keepsSessions: false))
+    }
+
+    // MARK: - Automatic install
+
+    /// A bundle whose `Info.plist` was written by the lines of `build-app.sh`
+    /// that copy and stamp it, for someone who turned automatic install on.
+    /// Its own bundle ID keeps Sparkle off the real Cortland's preferences.
+    private func builtBundle(release: Bool) throws -> Bundle {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(contentsOf: root.appendingPathComponent("build-app.sh"), encoding: .utf8)
+        let start = try XCTUnwrap(script.range(of: "cp \"Info.plist\""))
+        let end = try XCTUnwrap(script.range(of: "\nfi\n", range: start.lowerBound..<script.endIndex))
+
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("build-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: temp) }
+        let app = temp.appendingPathComponent("Cortland.app")
+        try FileManager.default.createDirectory(
+            at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+
+        let bash = Process()
+        bash.executableURL = URL(fileURLWithPath: "/bin/bash")
+        bash.arguments = ["-ec", String(script[start.lowerBound..<end.upperBound])]
+        bash.currentDirectoryURL = root
+        bash.environment = ProcessInfo.processInfo.environment.merging([
+            "BUILD_DIR": temp.path, "BUNDLE_NAME": "Cortland.app", "RELEASE": release ? "1" : "0",
+        ]) { $1 }
+        try bash.run()
+        bash.waitUntilExit()
+        XCTAssertEqual(bash.terminationStatus, 0)
+
+        let plistURL = app.appendingPathComponent("Contents/Info.plist")
+        let plist = try XCTUnwrap(NSMutableDictionary(contentsOf: plistURL))
+        if release {
+            XCTAssertEqual(plist, NSMutableDictionary(dictionary: try repoInfoPlist), "a release ships Info.plist as it is")
+        }
+        plist["CFBundleIdentifier"] = "app.cortland.test.\(UUID().uuidString)"
+        plist["SUEnableAutomaticChecks"] = true
+        plist["SUAutomaticallyUpdate"] = true
+        try plist.write(to: plistURL)
+        return try XCTUnwrap(Bundle(url: app))
+    }
+
+    @MainActor
+    private func updater(for bundle: Bundle) -> SPUUpdater {
+        SPUUpdater(hostBundle: bundle, applicationBundle: bundle,
+                   userDriver: SPUStandardUserDriver(hostBundle: bundle, delegate: nil), delegate: nil)
+    }
+
+    @MainActor
+    func testAutomaticInstallIsOffForANonReleaseBuild() throws {
+        let bundle = try builtBundle(release: false)
+        let updater = updater(for: bundle)
+        XCTAssertFalse(updater.automaticallyDownloadsUpdates)
+        XCTAssertFalse(updater.allowsAutomaticUpdates, "the update window must not offer it either")
+
+        // Checks go on, by hand and on schedule, and each build keeps its own version.
+        XCTAssertTrue(updater.automaticallyChecksForUpdates)
+        XCTAssertTrue(SoftwareUpdateSettings(infoDictionary: bundle.infoDictionary).isConfigured)
+        XCTAssertNotEqual(bundle.infoDictionary?["CFBundleVersion"] as? String,
+                          try repoInfoPlist["CFBundleVersion"] as? String)
+    }
+
+    @MainActor
+    func testAutomaticInstallIsUnchangedForAReleaseBuild() throws {
+        let updater = updater(for: try builtBundle(release: true))
+        XCTAssertTrue(updater.automaticallyDownloadsUpdates)
+        XCTAssertTrue(updater.allowsAutomaticUpdates)
+    }
+
+    /// Runs the lines of `install.sh` that deal with a staged update, for this
+    /// build, with a `launchctl` that has the job and only writes down its calls.
+    private func launchctlCalls(installing bundle: Bundle) throws -> [String] {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(contentsOf: root.appendingPathComponent("install.sh"), encoding: .utf8)
+        let start = try XCTUnwrap(script.range(of: "NEW_PLIST="))
+        let end = try XCTUnwrap(script.range(of: "\nfi\n", range: start.lowerBound..<script.endIndex))
+
+        let temp = bundle.bundleURL.deletingLastPathComponent()
+        let stub = temp.appendingPathComponent("launchctl"), calls = temp.appendingPathComponent("calls")
+        try "#!/bin/bash\necho \"$*\" >> \"$CALLS\"\n".write(to: stub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+        try "".write(to: calls, atomically: true, encoding: .utf8)
+
+        let bash = Process()
+        bash.executableURL = URL(fileURLWithPath: "/bin/bash")
+        bash.arguments = ["-ec", String(script[start.lowerBound..<end.upperBound])]
+        bash.environment = ["PATH": "\(temp.path):/usr/bin:/bin", "CALLS": calls.path,
+                            "BUILD_DIR": temp.path, "APP_NAME": "Cortland.app"]
+        try bash.run()
+        bash.waitUntilExit()
+        XCTAssertEqual(bash.terminationStatus, 0)
+        return try String(contentsOf: calls, encoding: .utf8).split(separator: "\n").map(String.init)
+    }
+
+    func testInstallingANonReleaseBuildStopsAStagedUpdate() throws {
+        let bundle = try builtBundle(release: false)
+        let job = "gui/\(getuid())/\(try XCTUnwrap(bundle.bundleIdentifier))-sparkle-updater"
+        XCTAssertEqual(try launchctlCalls(installing: bundle), ["print \(job)", "bootout \(job)"])
+    }
+
+    func testInstallingAReleaseBuildLeavesAStagedUpdateBe() throws {
+        XCTAssertEqual(try launchctlCalls(installing: try builtBundle(release: true)), [])
     }
 
     // MARK: - Appcast shape
