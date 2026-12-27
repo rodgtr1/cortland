@@ -79,6 +79,39 @@ extension Verify {
             return out
         }
 
+        /// A sandbox of its own for the checks in `dir`, a disposable worktree
+        /// no pane works in: `dir` is the workspace, with what `config` opens
+        /// for it, and the repository's git data is only read, so they can't
+        /// move a ref. Looks through all of `dir`.
+        /// - Parameter environment: what the commands would run with.
+        public static func ofWorktree(_ dir: String, config: SandboxConfig, home: String, environment: [String: String],
+                                      controlSocketPath: String, daemonSocketPath: String) -> Result<Confinement, QueueError> {
+            let dir = Sandbox.realPath(dir)
+            guard let common = Sandbox.gitCommonDir(workspaceRoot: dir) else {
+                return .failure(QueueError("\(dir) doesn't say where its git data is"))
+            }
+            let profile = config.profile(workspaceRoot: dir, home: home)
+            let allowNetwork = config.allowNetwork && profile?.allowNetwork != false
+            let temporary = environment["TMPDIR"].flatMap { $0.hasPrefix("/") ? $0 : nil }
+            var rules = Sandbox(Sandbox.Options(
+                workspaceRoot: dir, allowNetwork: allowNetwork,
+                extraReadWrite: config.extraReadWrite + (profile?.extraReadWrite ?? []),
+                extraReadOnly: config.extraReadOnly + (profile?.extraReadOnly ?? []),
+                home: home, temporaryDirectory: temporary ?? NSTemporaryDirectory(),
+                controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath
+            )).describe()
+            guard rules.contains(Sandbox.Rule(path: dir, mode: .readWrite)) else {
+                return .failure(QueueError("\(dir) can't be a sandbox's workspace"))
+            }
+            // Whatever opened it, `config` too.
+            rules.removeAll { $0.mode == .readWrite && Sandbox.isWithin($0.path, common) || $0.path == common }
+            rules.append(Sandbox.Rule(path: common, mode: .readOnly))
+            return .success(Confinement(
+                rules: rules, allowNetwork: allowNetwork, controlSocketPath: controlSocketPath,
+                daemonSocketPath: daemonSocketPath, keptVariables: config.env + (profile?.env ?? [])
+            ))
+        }
+
         /// What of `environment` the commands get, as a sandboxed pane does.
         public func environment(_ environment: [String: String]) -> [String: String] {
             var env = environment

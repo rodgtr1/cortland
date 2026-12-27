@@ -335,8 +335,17 @@ extension DaemonServer {
                 w(saved ? ipcOk(said) : ipcFail("\(unit)'s merge check ended (\(outcome)), but its result couldn't be saved"))
             }
         }
-        struct Made { var error = "", commit = "" }
+        struct Made {
+            var error = "", commit = ""
+            var confinement: Verify.Confinement?
+        }
+        let config = sandboxConfig, home = daemonHomeDirectory(), environment = checkEnvironment()
+        let controlSocket = self.config.controlSocketPath ?? "", daemonSocket = self.config.socketPath
         inBackground({ () -> Made in
+            // Turned off since, the sandbox a worker had still counts: its worktree was noted.
+            let sandboxed = Queue.sandboxedWork(unit, Queue.loadItems(Queue.queueDir(root))) {
+                $0.sandbox && (config.enabled || (!$0.worktree.isEmpty && SandboxedGit.guards($0.worktree)))
+            }
             let t = QI.tryMerge(root, head: head, target: target, cache: cache)
             if !t.ok { return Made(error: "git couldn't merge them: \(t.error)") }
             if !t.clean { return Made(error: "they conflict") }
@@ -351,9 +360,18 @@ extension DaemonServer {
             if (try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)) == nil {
                 return Made(error: "couldn't make \(parent)")
             }
-            let add = QI.git(root, ["worktree", "add", "--detach", "--quiet", dir, made], timeoutMs: 300_000)
+            // No hook runs, out here, in a checkout of a sandboxed agent's work.
+            let add = QI.git(root, (sandboxed ? ["-c", "core.hooksPath=/dev/null"] : [])
+                + ["worktree", "add", "--detach", "--quiet", dir, made], timeoutMs: 300_000)
             if !add.ok { return Made(error: "git worktree add failed: \(add.err.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))") }
-            return Made(commit: made)
+            if !sandboxed { return Made(commit: made) }
+            // An agent's work, as its own checks ran: in a sandbox whose
+            // workspace is this checkout alone, without an item's sandbox_allow.
+            switch Verify.Confinement.ofWorktree(dir, config: config, home: home, environment: environment,
+                                                 controlSocketPath: controlSocket, daemonSocketPath: daemonSocket) {
+            case .success(let c): return Made(commit: made, confinement: c)
+            case .failure(let e): return Made(error: "its checks need a sandbox, and one couldn't be made: \(e.message)")
+            }
         }) { [weak self] made in
             guard let self else { return }
             guard self.queueRunner(root).candidates[unit]?.dir == dir else {
@@ -370,7 +388,7 @@ extension DaemonServer {
                 self.queueCandidateState(root, unit: unit, state: "checking")
                 // The repository's checks, as config.toml and its verify.toml say,
                 // in the combination's own checkout.
-                self.headlessChecks.runBaseline(root: root, dir: dir, through: Int.max) { outcome in
+                self.headlessChecks.runBaseline(root: root, dir: dir, through: Int.max, confinement: made.confinement) { outcome in
                     switch outcome {
                     case .failed(let e): answer(ipcFail(e))
                     case .ran(let r): answer(ipcOk(Self.encodedJSON(r).objectValue ?? [:]))

@@ -59,7 +59,8 @@ class QueueSandboxDaemonCase: XCTestCase {
         fixture?.remove()
     }
 
-    fileprivate func start(sandbox: Bool, check: String = "true") throws {
+    fileprivate func start(sandbox: Bool, check: String = "true", named: [(name: String, run: String)] = []) throws {
+        let commands = named.isEmpty ? "\"\(check)\"" : named.map { "{ name = \"\($0.name)\", run = \"\($0.run)\" }" }.joined(separator: ", ")
         try fixture.write("""
         [approval]
         mode = "ask"
@@ -67,7 +68,7 @@ class QueueSandboxDaemonCase: XCTestCase {
         enabled = \(sandbox)
         extra_rw = ["\(marks)"]
         [verify]
-        commands = ["\(check)"]
+        commands = [\(commands)]
         [queue]
         worker = "\(fixture.root)/bin/claude"
         review = "off"
@@ -214,6 +215,84 @@ class QueueSandboxDaemonCase: XCTestCase {
         return (Set(folders), Sandbox.realPath(item(id).worktree))
     }
 
+    /// An accepted loose item with a commit of its own, whose branch starts at `base`.
+    fileprivate func accepted(_ title: String, sandbox: Bool = true, on base: String = "HEAD", after: [String] = []) throws -> QueueItem {
+        let id = try XCTUnwrap(json(ctl("queue", "add", "--title", title, "Do it."))["id"] as? String)
+        var it = item(id)
+        it.branch = "queue/" + id
+        let folder = fixture.root + "/" + id
+        try fixture.git("worktree", "add", "-q", "-b", it.branch, folder, base)
+        try fixture.write("\(title)\n", to: folder + "/\(id).txt")
+        try fixture.git("add", ".", in: folder)
+        try fixture.git("commit", "-qm", title, in: folder)
+        it.acceptedCommit = try head(it.branch)
+        try fixture.git("worktree", "remove", folder)
+        it.state = .done
+        it.acceptedBy = "you"
+        it.sandbox = sandbox
+        it.after = after
+        it.sandboxAllow = [allowed]
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), it) else { throw DaemonTestError("\(id) wasn't saved") }
+        return it
+    }
+
+    /// A folder each accepted item's `sandbox_allow` opens, for that item alone.
+    fileprivate var allowed: String { fixture.root + "/allowed" }
+
+    fileprivate func head(_ ref: String) throws -> String {
+        try fixture.run(["/usr/bin/git", "rev-parse", ref]).output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Checks that each do one thing: write in the checkout, write outside
+    /// it, move a branch, write where only an item was allowed to. With a
+    /// hook in the repository that would run as a checkout is made.
+    fileprivate func startWithMergeChecks(sandbox: Bool) throws {
+        try fixture.makeFolder(allowed)
+        try fixture.write("#!/bin/sh\npwd -P >> '\(marks)/hook'\n", to: repo + "/hooks/post-checkout")
+        chmod(repo + "/hooks/post-checkout", 0o755)
+        try fixture.git("add", ".")
+        try fixture.git("commit", "-qm", "hook")
+        try start(sandbox: sandbox, named: [
+            ("inside", "echo x > built && rm built && git log -1 --format=%s && pwd -P > '\(marks)/pwd'"),
+            ("outside", "echo x > '\(fixture.root)/outside'"),
+            ("ref", "git update-ref refs/heads/moved HEAD"),
+            ("allowed", "echo x > '\(allowed)/file'"),
+        ])
+    }
+
+    /// The merge check of `it`, as cortlandd answers it: each check's state by
+    /// name, and whether they ran in a sandbox.
+    fileprivate func mergeCheck(_ it: QueueItem) throws -> (states: [String: String], sandboxed: Bool?, output: String) {
+        try fixture.git("config", "core.hooksPath", repo + "/hooks")
+        defer { try? fixture.git("config", "--unset", "core.hooksPath") }
+        let fd = try DaemonSocket.connect(fixture.controlSocket)
+        defer { close(fd) }
+        var request = try JSONSerialization.data(withJSONObject: [
+            "action": "queue_merge_check", "cwd": repo, "id": it.id, "wait": true,
+        ] as [String: Any])
+        request.append(UInt8(ascii: "\n"))
+        _ = request.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        var data = Data(), buffer = [UInt8](repeating: 0, count: 65536)
+        while !data.contains(UInt8(ascii: "\n")) {
+            let n = read(fd, &buffer, buffer.count)
+            if n <= 0 { break }
+            data.append(contentsOf: buffer[..<n])
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any], text)
+        let result = try XCTUnwrap(reply["result"] as? [String: Any], text)
+        let checks = try XCTUnwrap(result["checks"] as? [[String: Any]], text)
+        let states = Dictionary(checks.map { ($0["name"] as? String ?? "", $0["state"] as? String ?? "") }, uniquingKeysWith: { $1 })
+        return (states, (result["evidence"] as? [String: Any])?["sandboxed"] as? Bool, text)
+    }
+
+    /// What the merge checks changed outside their checkout.
+    fileprivate func mergeChecksLeft() throws -> [String] {
+        try [(fixture.root + "/outside", "outside"), (allowed + "/file", "allowed")]
+            .filter { FileManager.default.fileExists(atPath: $0.0) }.map(\.1)
+            + (fixture.run(["/usr/bin/git", "rev-parse", "--verify", "-q", "refs/heads/moved"]).status == 0 ? ["ref"] : [])
+    }
+
     fileprivate func mark(_ name: String) -> String? { fixture.read(marks + "/" + name) }
 }
 
@@ -252,6 +331,72 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
         XCTAssertEqual(Queue.sandboxAllowError(it, home: fixture.home), "sandbox_allow: notes isn't an absolute path")
         it.sandboxAllow = [fixture.home + "/notes"]
         XCTAssertEqual(Queue.sandboxAllowError(it, home: fixture.home), "")
+    }
+
+    /// No item in a sandbox: its merge checks run as they always did.
+    func testAnUnsandboxedUnitsMergeChecksRunAsBefore() throws {
+        try startWithMergeChecks(sandbox: true)
+        let got = try mergeCheck(accepted("Plain", sandbox: false))
+        XCTAssertEqual(got.states, ["inside": "passed", "outside": "passed", "ref": "passed", "allowed": "passed"], got.output)
+        XCTAssertEqual(got.sandboxed, false, got.output)
+        XCTAssertEqual(try mergeChecksLeft(), ["outside", "allowed", "ref"])
+        XCTAssertEqual(mark("hook"), mark("pwd"), "the person's hook ran")
+    }
+
+    func testWithTheSandboxOffMergeChecksRunAsBefore() throws {
+        try startWithMergeChecks(sandbox: false)
+        var it = try accepted("Thing")
+        let got = try mergeCheck(it)
+        XCTAssertEqual(Set(got.states.values), ["passed"], got.output)
+        XCTAssertEqual(got.sandboxed, false, got.output)
+
+        // Its worker had one, before the sandbox was turned off.
+        it = try accepted("Earlier")
+        it.worktree = fixture.root + "/earlier"
+        try fixture.write("{\"\(it.worktree)\": {\"\(it.worktree)\": true}}", to: fixture.home + "/.config/cortland/sandboxed-checkouts.json")
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), it) else { return XCTFail("it wasn't saved") }
+        let earlier = try mergeCheck(it)
+        XCTAssertEqual(earlier.sandboxed, true, earlier.output)
+        XCTAssertEqual(earlier.states["outside"], "failed", earlier.output)
+    }
+
+    /// Inside .cortland/test's sandbox no other can start, so nothing of these
+    /// checks runs at all; `QueueSandboxLiveTests` has them run in theirs.
+    func testASandboxedUnitsMergeChecksNeverRunOutsideASandbox() throws {
+        try startWithMergeChecks(sandbox: true)
+        let got = try mergeCheck(accepted("Thing"))
+        XCTAssertEqual(got.sandboxed, true, got.output)
+        XCTAssertEqual(got.states["outside"], "failed", got.output)
+        XCTAssertEqual(got.states["ref"], "failed", got.output)
+        XCTAssertEqual(try mergeChecksLeft(), [])
+        XCTAssertNil(mark("hook"), "a hook ran in the checkout, outside the sandbox")
+    }
+
+    func testAUnitIsSandboxedWhenAnyOfItsWorkWas() {
+        func item(_ id: String, _ state: QueueState = .done, sandbox: Bool = false, stack: String = "", after: [String] = [],
+                  fixOf: String = "", base: String = "") -> QueueItem {
+            var it = QueueItem(id: id)
+            it.state = state
+            it.sandbox = sandbox
+            it.stack = stack
+            it.after = after
+            it.fixOf = fixOf
+            it.base = base
+            it.branch = "queue/" + id
+            return it
+        }
+        func sandboxed(_ unit: String, _ items: [QueueItem]) -> Bool { Queue.sandboxedWork(unit, items) { $0.sandbox } }
+        let boxed = item("q2222", sandbox: true)
+        XCTAssertTrue(sandboxed("q2222", [boxed]))
+        XCTAssertFalse(sandboxed("q3333", [boxed, item("q3333")]), "another's work")
+        XCTAssertTrue(sandboxed("s2222", [item("q3333", stack: "s2222"), item("q4444", sandbox: true, stack: "s2222")]))
+        XCTAssertFalse(sandboxed("s2222", [item("q3333", stack: "s2222"), item("q4444", .draft, sandbox: true, stack: "s2222")]))
+        // What it was built on, however far down and however it's named.
+        XCTAssertTrue(sandboxed("q4444", [boxed, item("q3333", after: ["q2222"]), item("q4444", after: ["q3333"])]))
+        XCTAssertTrue(sandboxed("q3333", [boxed, item("q3333", base: "queue/q2222")]))
+        XCTAssertTrue(sandboxed("s2222", [boxed, item("q3333", stack: "s2222", fixOf: "q2222")]))
+        XCTAssertFalse(sandboxed("q3333", [item("q3333", after: ["q4444"]), item("q4444", after: ["q3333"])]), "a loop ends")
+        XCTAssertTrue(sandboxed("q9999", [item("q3333")]), "nothing is known of it")
     }
 
     func testWithTheSandboxOffAnUnchangedSubmoduleStillNarrows() throws {
@@ -479,5 +624,30 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         XCTAssertTrue(ran.contains { $0 == Sandbox.realPath(item(id).worktree) }, "\(ran)")
         XCTAssertTrue(ran.contains { $0 != Sandbox.realPath(item(id).worktree) }, "\(ran)")
         XCTAssertEqual((mark("denied") ?? "").components(separatedBy: "Operation not permitted").count - 1, ran.count)
+    }
+
+    /// Merge checks of a sandboxed item's work, or of work built on it, run in
+    /// a sandbox whose workspace is the combination's checkout.
+    func testASandboxedUnitsMergeChecksRunInASandbox() throws {
+        try startWithMergeChecks(sandbox: true)
+        let thing = try accepted("Thing")
+        let units = try [thing, accepted("On top", sandbox: false, on: thing.branch, after: [thing.id])]
+        for it in units {
+            let got = try mergeCheck(it)
+            XCTAssertEqual(got.states, ["inside": "passed", "outside": "failed", "ref": "failed", "allowed": "failed"], got.output)
+            XCTAssertEqual(got.sandboxed, true, got.output)
+            XCTAssertEqual(got.output.components(separatedBy: "peration not permitted").count - 1, 3, got.output)
+            XCTAssertTrue((mark("pwd") ?? "").contains("/candidate-runs/\(it.id)-"), mark("pwd") ?? "")
+            XCTAssertEqual(try mergeChecksLeft(), [])
+            XCTAssertNil(mark("hook"))
+        }
+    }
+
+    /// Checks that do only what they may make it ready to merge.
+    func testASandboxedUnitsMergeChecksCanPass() throws {
+        try start(sandbox: true, check: "echo x > built && rm built && git status")
+        let got = try ctl("queue", "check-merge", accepted("Thing").id, "--wait")
+        XCTAssertEqual(got.status, 0, got.output)
+        XCTAssertTrue(got.output.contains("Ready to merge"), got.output)
     }
 }

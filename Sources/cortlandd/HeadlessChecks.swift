@@ -801,7 +801,9 @@ final class HeadlessChecks {
     /// environment, timeout and lock budget. Nothing is replayed, reused,
     /// kept or sent. A newer call for the same `dir` replaces this one.
     /// `pane`: whose checks these repeat, in its sandbox if it has one.
+    /// `confinement`: the sandbox they run in when they're no pane's.
     func runBaseline(root rootIn: String, dir dirIn: String, through: Int, narrow: String = "", pane: String = "",
+                     confinement given: Verify.Confinement? = nil,
                      done: @escaping (Verify.BaselineOutcome) -> Void) {
         let dir = Verify.cleanPath(dirIn)
         let fail = { [weak self] (why: String) in
@@ -830,7 +832,7 @@ final class HeadlessChecks {
         var env = environment.commandEnvironment()
         env["NO_COLOR"] = "1"
         env["CORTLAND_VERIFY"] = "1"
-        var confinement: Verify.Confinement?
+        var confinement = given
         if !pane.isEmpty {
             switch environment.confine(r.root, pane) {
             case .success(let c): confinement = c?.opening(dir)

@@ -39,6 +39,23 @@ public struct QueueCandidateFacts: Equatable, Sendable {
 extension Queue {
     private static func jstr(_ o: [String: JSONValue], _ k: String) -> String { o[k]?.stringValue ?? "" }
 
+    /// Whether any of the work a unit's accepted commit holds was an agent's
+    /// in a sandbox (`ran`): its items', and those of everything they were
+    /// built on.
+    public static func sandboxedWork(_ unit: String, _ items: [QueueItem], ran: (QueueItem) -> Bool) -> Bool {
+        var todo = items.filter { $0.state == .done && unitIdOf($0, items) == unit }
+        if todo.isEmpty { return true }  // nothing known of it: in a sandbox
+        var seen: Set<String> = []
+        while let it = todo.popLast() {
+            guard seen.insert(it.id).inserted else { continue }
+            if ran(it) { return true }
+            todo += items.filter {
+                it.after.contains($0.id) || it.fixOf == $0.id || (!$0.branch.isEmpty && it.base == $0.branch)
+            }
+        }
+        return false
+    }
+
     static func conflictWhy(_ kind: String) -> String {
         switch kind {
         case "contents": return "both changed the same lines"
