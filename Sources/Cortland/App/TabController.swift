@@ -442,7 +442,12 @@ final class TabController: NSObject {
         saveSession()
         // Kept, the agent view's worker runs on headless; ended, KillAll ends it.
         for tab in tabs where tab.isAgentView { tab.panes.forEach { $0.detach() } }
-        return DaemonPty.QuitPlan(keepRunning: keepsSessionsOnQuit ?? config.sessions?.keepRunningOnQuit ?? true)
+        return DaemonPty.QuitPlan(keepRunning: willKeepSessionsOnQuit)
+    }
+
+    /// The person's answer on quitting, else `keep_running_on_quit`.
+    var willKeepSessionsOnQuit: Bool {
+        keepsSessionsOnQuit ?? config.sessions?.keepRunningOnQuit ?? true
     }
 
     // MARK: - Sessions in cortlandd

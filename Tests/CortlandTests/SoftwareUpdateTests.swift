@@ -1,3 +1,4 @@
+import Sparkle
 import XCTest
 @testable import Cortland
 
@@ -142,6 +143,53 @@ final class SoftwareUpdateTests: XCTestCase {
         XCTAssertFalse(settings(feed: "https://example.com/a.xml", key: "not base64!!").isConfigured)
         XCTAssertFalse(settings(feed: "https://example.com/a.xml", key: "c2hvcnQ=").isConfigured)
         XCTAssertFalse(settings(feed: "https://example.com/a.xml", key: "").isConfigured)
+    }
+
+    // MARK: - Quitting into an install
+
+    func testAnUpdateInstallsOnQuitOnceTheInstallerHasIt() {
+        var pending = PendingInstall()
+        XCTAssertFalse(pending.installsOnQuit)
+        pending.installerHasUpdate()
+        XCTAssertTrue(pending.installsOnQuit)
+        pending.skipped()
+        XCTAssertFalse(pending.installsOnQuit)
+    }
+
+    /// A later check that finds nothing, or can't reach the feed, doesn't stop
+    /// the installer that waits; an error of its own does.
+    func testOnlyInstallerErrorsCallOffTheInstall() {
+        for error in [SUError.noUpdateError, .appcastError, .downloadError] {
+            var pending = PendingInstall()
+            pending.installerHasUpdate()
+            pending.failed(code: Int(error.rawValue))
+            XCTAssertTrue(pending.installsOnQuit, "\(error)")
+        }
+        for error in [SUError.unarchivingError, .signatureError, .validationError, .installationError, .installationCanceledError] {
+            var pending = PendingInstall()
+            pending.installerHasUpdate()
+            pending.failed(code: Int(error.rawValue))
+            XCTAssertFalse(pending.installsOnQuit, "\(error)")
+        }
+    }
+
+    /// Sparkle finds its delegate methods by name, so a misspelled one is silent.
+    @MainActor
+    func testSparkleTellsTheUpdater() {
+        let updater = SoftwareUpdater.shared
+        for name in ["updater:didExtractUpdate:", "updater:willInstallUpdate:",
+                     "updater:userDidMakeChoice:forUpdate:state:", "updater:didAbortWithError:"] {
+            XCTAssertTrue(updater.responds(to: Selector(name)), name)
+        }
+    }
+
+    /// Every other quit stays as it was.
+    @MainActor
+    func testLeavesTheForegroundOnlyToInstallWithSessionsKept() {
+        XCTAssertTrue(AppDelegate.leavesForegroundToQuit(installsUpdate: true, keepsSessions: true))
+        XCTAssertFalse(AppDelegate.leavesForegroundToQuit(installsUpdate: false, keepsSessions: true))
+        XCTAssertFalse(AppDelegate.leavesForegroundToQuit(installsUpdate: true, keepsSessions: false))
+        XCTAssertFalse(AppDelegate.leavesForegroundToQuit(installsUpdate: false, keepsSessions: false))
     }
 
     // MARK: - Appcast shape

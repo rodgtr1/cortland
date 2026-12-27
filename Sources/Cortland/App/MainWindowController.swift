@@ -424,6 +424,8 @@ class MainWindowController: NSWindowController {
         return runConfirmation(confirmation, dirtyEditors: editors)
     }
 
+    var keepsSessionsOnQuit: Bool { tabController.willKeepSessionsOnQuit }
+
     private func keepOrEndConfirmation() -> CloseConfirmation? {
         .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: closingPanes, headless: headlessWorkers),
                              confirmSessionClose: config.behavior.confirmClose)

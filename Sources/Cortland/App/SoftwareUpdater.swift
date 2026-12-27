@@ -46,17 +46,39 @@ nonisolated struct SoftwareUpdateSettings: Sendable, Equatable {
     }
 }
 
+/// Whether quitting now installs an update: Sparkle's installer has one and
+/// waits for this app to exit, then replaces the bundle.
+nonisolated struct PendingInstall: Sendable, Equatable {
+    private(set) var installsOnQuit = false
+
+    /// Sparkle's installer has the update, to install on quit or on Install and Relaunch.
+    mutating func installerHasUpdate() { installsOnQuit = true }
+
+    /// The person chose Skip This Version, which cancels the installer.
+    mutating func skipped() { installsOnQuit = false }
+
+    /// An update cycle ended with this `SUError` code. Unpacking, checking and
+    /// installing errors (3000 to 4999) end the installer. The others, such as
+    /// "no update found" on a later check, leave a waiting one be.
+    mutating func failed(code: Int) {
+        if (3000..<5000).contains(code) { installsOnQuit = false }
+    }
+}
+
 /// Owns the Sparkle updater for the app's lifetime.
 ///
 /// Sparkle's defaults are kept as they come: it asks on first launch before
 /// checking anything, checks on its own schedule after that, and always shows
 /// the user the release notes and an Install button. Nothing installs silently.
-final class SoftwareUpdater {
+final class SoftwareUpdater: NSObject {
     static let shared = SoftwareUpdater()
 
     private var controller: SPUStandardUpdaterController?
 
-    private init() {}
+    private var pendingInstall = PendingInstall()
+
+    /// Quitting now installs an update.
+    var installsUpdateOnQuit: Bool { pendingInstall.installsOnQuit }
 
     /// Starts the updater if this build is configured for it. Safe to call once
     /// from `applicationDidFinishLaunching`; later calls are ignored.
@@ -69,11 +91,11 @@ final class SoftwareUpdater {
             return
         }
 
-        // startingUpdater: true kicks off Sparkle's own scheduling. The nil
-        // delegates take Sparkle's stock UI and consent behavior.
+        // startingUpdater: true kicks off Sparkle's own scheduling. UI and
+        // consent are Sparkle's stock ones; the delegate only listens.
         controller = SPUStandardUpdaterController(
             startingUpdater: true,
-            updaterDelegate: nil,
+            updaterDelegate: self,
             userDriverDelegate: nil
         )
         Log.info("Software updates on (feed \(settings.feedURL ?? "?"))", category: "update")
@@ -89,5 +111,25 @@ final class SoftwareUpdater {
     /// "you're up to date" as well as an available update.
     func checkForUpdates() {
         controller?.updater.checkForUpdates()
+    }
+}
+
+extension SoftwareUpdater: SPUUpdaterDelegate {
+    func updater(_ updater: SPUUpdater, didExtractUpdate item: SUAppcastItem) {
+        pendingInstall.installerHasUpdate()
+    }
+
+    /// Also covers an update whose installer an earlier run of the app started.
+    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        pendingInstall.installerHasUpdate()
+    }
+
+    func updater(_ updater: SPUUpdater, userDidMake choice: SPUUserUpdateChoice,
+                 forUpdate updateItem: SUAppcastItem, state: SPUUserUpdateState) {
+        if choice == .skip { pendingInstall.skipped() }
+    }
+
+    func updater(_ updater: SPUUpdater, didAbortWithError error: any Error) {
+        pendingInstall.failed(code: (error as NSError).code)
     }
 }

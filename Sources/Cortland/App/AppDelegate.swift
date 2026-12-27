@@ -130,6 +130,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         mainWindowController?.resetSessionApprovalModeForQuit()
         mainWindowController?.detachDaemonControlClient()
         IPCServer.shared.stop()
+        if Self.leavesForegroundToQuit(
+            installsUpdate: SoftwareUpdater.shared.installsUpdateOnQuit,
+            keepsSessions: DaemonPty.launcher != nil && mainWindowController?.keepsSessionsOnQuit ?? true
+        ) {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    /// When a foreground app exits and leaves processes running, macOS looks its
+    /// bundle up to see whether they may stay. While Sparkle moves the new app
+    /// in, there can be no bundle to find, and macOS then ends cortlandd and
+    /// every session. It ignores what an app that isn't in the foreground leaves.
+    /// Only for this quit: on others the check, and the person's background
+    /// permission for Cortland, apply.
+    static func leavesForegroundToQuit(installsUpdate: Bool, keepsSessions: Bool) -> Bool {
+        installsUpdate && keepsSessions
     }
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
