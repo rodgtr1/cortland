@@ -59,7 +59,8 @@ if [ "${RELEASE:-0}" != "1" ]; then
     fi
     /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_ID}" "${BUILD_DIR}/${BUNDLE_NAME}/Contents/Info.plist"
     # Sparkle usually ranks a commit hash below a release number, so it must not
-    # install a release over this build by itself. Checking by hand still works.
+    # install a release over this build by itself. Checks go on, and offer only a
+    # release with a higher CFBundleShortVersionString (SoftwareUpdater.swift).
     /usr/libexec/PlistBuddy -c "Add :SUAllowsAutomaticUpdates bool false" "${BUILD_DIR}/${BUNDLE_NAME}/Contents/Info.plist"
     echo "🏷️  Stamped CFBundleVersion: ${BUILD_ID}"
 fi

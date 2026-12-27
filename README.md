@@ -573,8 +573,9 @@ Two paths, each complete on its own:
   re-running `scripts/install-agent-status-hooks` for you, against the app bundle
   it just installed, so there is no second release build. If you never opted in,
   it changes nothing and prints the one line telling you how.
-  A build you made yourself is never replaced by an automatic update;
-  **Check for Updates…** still offers the latest release.
+  A build you made yourself is never replaced by an automatic update.
+  It is offered a release only when that release's version number is higher than
+  its own.
 - **Installed .app**: launch it. On launch Cortland replaces any `~/.local/bin`
   helper that differs from the one this build ships (atomically, so a hook firing
   mid-swap never sees a partial binary), re-syncs the installed `cortland-panes`
