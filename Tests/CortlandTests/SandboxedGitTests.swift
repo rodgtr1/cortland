@@ -355,6 +355,224 @@ final class SandboxedGitTests: XCTestCase {
         XCTAssertEqual(try whatSigningAndPushingRun(work).ran, [])
     }
 
+    // MARK: - Programs a protected config names
+
+    /// A web server that wants a login, for git to ask a credential helper.
+    private func startServer() throws -> (Process, String) {
+        let script = """
+        import http.server
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(401); self.send_header("WWW-Authenticate", "Basic realm=x")
+                self.send_header("Content-Length", "0"); self.end_headers()
+            def log_message(self, *a): pass
+        s = http.server.HTTPServer(("127.0.0.1", 0), H)
+        print(s.server_port, flush=True)
+        s.serve_forever()
+        """
+        let process = Process(), out = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-c", script]
+        process.standardOutput = out
+        try process.run()
+        let port = String(decoding: out.fileHandleForReading.availableData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (process, "http://127.0.0.1:\(port)/x")
+    }
+
+    private func makeProgram(_ path: String) throws {
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try "#!/bin/sh\necho ran >> '\(trap.marker)'\nexit 1\n".write(toFile: path, atomically: true, encoding: .utf8)
+        chmod(path, 0o755)
+    }
+
+    /// The config is protected, and names a program the agent can write.
+    func testAProgramASandboxCanWriteIsNeverRun() throws {
+        let (server, url) = try startServer()
+        defer { server.terminate() }
+        let tool = work + "/tools/tool", shared = root + "/shared/tool"
+        try makeProgram(tool)
+        try makeProgram(shared)
+        try makeProgram(root + "/shared/bin/ssh")
+        try FileManager.default.createSymbolicLink(atPath: root + "/link", withDestinationPath: tool)
+
+        let commit = ["commit", "--allow-empty", "-m", "x"], ssh = ["push", "ssh://nowhere.invalid/x", "HEAD"], http = ["ls-remote", url]
+        let sign = [("commit.gpgsign", "true")]
+        // What's set, in the config or the environment; the command that runs it; the setting and path the refusal names.
+        let cases: [(config: [(String, String)], env: [String: String], command: [String], names: String, path: String)] = [
+            (sign + [("gpg.program", tool)], [:], commit, "gpg.program", tool),
+            (sign + [("gpg.program", root + "/link")], [:], commit, "gpg.program", root + "/link"),
+            (sign + [("gpg.program", shared)], [:], commit, "gpg.program", shared),
+            (sign + [("gpg.format", "x509"), ("gpg.x509.program", tool)], [:], commit, "gpg.x509.program", tool),
+            (sign + [("gpg.format", "ssh"), ("gpg.ssh.program", tool), ("user.signingkey", "key::ssh-ed25519 AAAA")], [:], commit, "gpg.ssh.program", tool),
+            (sign + [("gpg.format", "ssh"), ("gpg.ssh.defaultKeyCommand", tool)], [:], commit, "gpg.ssh.defaultKeyCommand", tool),
+            ([("core.sshCommand", tool)], [:], ssh, "core.sshCommand", tool),
+            ([("core.sshCommand", "tools/tool -v")], [:], ssh, "core.sshCommand", tool),
+            ([("core.sshCommand", "sh '\(tool)' -v")], [:], ssh, "core.sshCommand", tool),
+            ([("core.sshCommand", "A=b exec \(shared)")], [:], ssh, "core.sshCommand", shared),
+            ([], ["GIT_SSH_COMMAND": tool + " -v"], ssh, "GIT_SSH_COMMAND", tool),
+            ([], ["GIT_SSH": tool], ssh, "GIT_SSH", tool),
+            ([], ["PATH": root + "/shared/bin:/usr/bin:/bin"], ssh, "ssh, on PATH", root + "/shared/bin/ssh"),
+            ([("credential.helper", tool)], [:], http, "credential.helper", tool),
+            ([("credential.helper", "!\(tool) x")], [:], http, "credential.helper", tool),
+            ([("credential.http://127.0.0.1.helper", ""), ("credential.http://127.0.0.1.useHttpPath", "false"),
+              ("credential.helper", tool)], [:], http, "credential.helper", tool),
+            ([], ["GIT_ASKPASS": tool], http, "GIT_ASKPASS", tool),
+            ([("core.askPass", tool)], [:], http, "core.askPass", tool),
+            ([("core.gitProxy", tool)], [:], ["ls-remote", "git://nowhere.invalid/x"], "core.gitProxy", tool),
+            ([("protocol.ext.allow", "always"), ("remote.r.url", "ext::\(tool) %S")], [:], ["fetch", "r"], "remote.r.url", tool),
+        ]
+        for (at, test) in cases.enumerated() {
+            for (key, value) in test.config { try GitTrap.git(work, "config", key, value) }
+            // As cortlandd starts it: ProcessRunner has a GIT_ASKPASS of its own.
+            func run() throws -> (ran: Set<String>, error: String) {
+                _ = trap.sprung()
+                var env = ["GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "T",
+                           "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
+                           "PATH": "/usr/bin:/bin", "HOME": root, "TMPDIR": root]
+                env.merge(test.env) { $1 }
+                let command = SandboxedGit.command(["-C", work] + test.command, directory: nil), process = Process(), error = Pipe()
+                process.executableURL = URL(fileURLWithPath: command.executable)
+                process.arguments = command.arguments
+                process.environment = env
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = error
+                try process.run()
+                let said = error.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                return (trap.sprung(), String(decoding: said, as: UTF8.self))
+            }
+            let what = "\(at): \(test.names) \(test.config) \(test.env)"
+            SandboxedCheckouts.path = root + "/none.json"
+            let plain = try run()
+            XCTAssertEqual(plain.ran, ["ran"], "with no sandbox, \(what): \(plain.error)")
+            SandboxedCheckouts.path = root + "/checkouts.json"
+            try sandboxed()
+            try SandboxedCheckouts.remember(root + "/shared", rules: [])
+            let (ran, error) = try run()
+            XCTAssertEqual(ran, [], what)
+            XCTAssertEqual(error, "Cortland did not run git \(test.command[0]): git here would run \(test.path) (\(test.names)), "
+                + "and a sandboxed agent can write there. Run it in a terminal.\n", what)
+            for key in Set(test.config.map(\.0)) { try GitTrap.git(work, "config", "--unset-all", key) }
+        }
+    }
+
+    /// Commit and Push in the window.
+    @MainActor
+    func testTheWindowsCommitAndPushRunNoProgramOfTheAgents() throws {
+        let tool = work + "/tools/tool"
+        try makeProgram(tool)
+        try GitTrap.git(work, "remote", "add", "origin", "ssh://nowhere.invalid/x")
+        try GitTrap.git(work, "config", "push.default", "current")
+        for (key, value) in [("commit.gpgsign", "true"), ("gpg.program", tool), ("core.sshCommand", tool),
+                             ("user.name", "T"), ("user.email", "t@example.invalid")] {
+            try GitTrap.git(work, "config", key, value)
+        }
+        for guarded in [false, true] {
+            SandboxedCheckouts.path = root + "/\(guarded).json"
+            if guarded { try sandboxed() }
+            try write("\(guarded)\n", "file.txt")
+            try GitTrap.git(work, "add", "file.txt")
+            _ = trap.sprung()
+            let model = GitStatusModel()
+            model.showRepository(work)
+            func wait(_ start: (@escaping @MainActor (Bool, String?) -> Void) -> Void) throws -> String {
+                var outcome: (Bool, String?)?
+                start { outcome = ($0, $1) }
+                let end = Date() + 20
+                while outcome == nil, Date() < end { RunLoop.main.run(until: Date() + 0.02) }
+                let (ok, why) = try XCTUnwrap(outcome)
+                XCTAssertFalse(ok)
+                return why ?? ""
+            }
+            for (name, setting) in [("commit", "gpg.program"), ("push", "gpg.program")] {
+                let why = try wait { done in name == "commit" ? model.commit(message: "x", completion: done) : model.push(completion: done) }
+                XCTAssertEqual(trap.sprung(), guarded ? [] : ["ran"], "\(name): \(why)")
+                XCTAssertEqual(why.contains("git here would run \(tool) (\(setting))"), guarded, "\(name): \(why)")
+            }
+        }
+    }
+
+    /// These need more than a command to run them; they're refused by name.
+    func testOtherSettingsThatNameAProgramAreRefused() throws {
+        let tool = work + "/tool"
+        try makeProgram(tool)
+        try sandboxed()
+        for key in ["core.alternateRefsCommand", "uploadpack.packObjectsHook", "gc.recentObjectsHook", "remote.r.receivepack"] {
+            try GitTrap.git(work, "config", key, tool)
+            let result = try git(work, "rebase", "main")
+            XCTAssertTrue(result.stderr.contains("git here would run \(tool) (\(key))"), "\(key): \(result.stderr)")
+            // Nothing signs a commit: it starts no program.
+            XCTAssertTrue(try git(work, "commit", "--allow-empty", "-m", "x").succeeded, key)
+            try GitTrap.git(work, "config", "--unset", key)
+        }
+        // It can't be told what this runs.
+        try GitTrap.git(work, "config", "credential.helper", "!f() { echo password=$TOKEN; }; f")
+        let result = try git(work, "rebase", "main")
+        XCTAssertTrue(result.stderr.contains("credential.helper is a shell command with variables in it"), result.stderr)
+        XCTAssertEqual(trap.sprung(), [])
+    }
+
+    /// The person's own, wherever a sandbox can't write, still run.
+    func testProgramsNoSandboxCanWriteStillRun() throws {
+        let mine = root + "/bin/mine"
+        try makeProgram(mine)
+        try makeProgram(root + "/bin/ssh")
+        try makeProgram(root + "/planted/ssh")
+        try sandboxed()
+        try SandboxedCheckouts.remember(root + "/planted", rules: [])
+        for (key, value) in [("core.sshCommand", mine), ("core.sshCommand", "A=b \(mine) -o BatchMode=yes"), ("core.sshCommand", "sh -c '\(mine)'")] {
+            try GitTrap.git(work, "config", key, value)
+            XCTAssertEqual(try whatSigningAndPushingRun(work).ran, ["ran"], value)
+            try GitTrap.git(work, "config", "--unset", key)
+        }
+        for value in ["osxkeychain", "!gh auth git-credential", "store --file \(root)/x", "!$HOME/none x"] {
+            try GitTrap.git(work, "config", "credential.helper", value)
+            let result = try git(work, "rebase", "main")
+            XCTAssertTrue(result.succeeded, "\(value): \(result.stderr)")
+        }
+        // An earlier helper that a later, empty one drops isn't used.
+        try GitTrap.git(work, "config", "credential.helper", work + "/dropped")
+        try GitTrap.git(work, "config", "--add", "credential.helper", "")
+        XCTAssertTrue(try git(work, "rebase", "main").succeeded)
+
+        // The first ssh on PATH is the person's: one an agent has further on changes nothing.
+        let result = try ProcessRunner.shared.run(
+            executableURL: URL(fileURLWithPath: "/usr/bin/git"), arguments: ["-C", work, "push", "ssh://nowhere.invalid/x", "HEAD"],
+            environment: ["PATH": "\(root)/bin:\(root)/planted:/usr/bin:/bin"])
+        XCTAssertFalse(result.stderr.contains("Cortland did not run"), result.stderr)
+        XCTAssertEqual(trap.sprung(), ["ran"])
+    }
+
+    /// A push to a repository on this Mac runs the hooks it has.
+    func testAPushToARepositoryASandboxCanWriteRunsNoHook() throws {
+        for name in ["theirs", "mine"] {
+            let remote = root + "/" + name + ".git"
+            try GitTrap.git(root, "init", "-q", "--bare", remote)
+            try "#!/bin/sh\necho ran >> '\(trap.marker)'\n".write(toFile: remote + "/hooks/post-receive", atomically: true, encoding: .utf8)
+            chmod(remote + "/hooks/post-receive", 0o755)
+            try GitTrap.git(work, "remote", "add", name, name == "mine" ? "file://" + remote : remote)
+        }
+        XCTAssertTrue(try git(work, "push", "theirs", "HEAD:refs/heads/a").succeeded)
+        XCTAssertEqual(trap.sprung(), ["ran"])
+
+        try sandboxed()
+        try SandboxedCheckouts.remember(root + "/theirs.git", rules: [])
+        for push in [["push", "theirs", "HEAD:refs/heads/b"], ["push", "-u", "theirs", "HEAD:refs/heads/b"]] {
+            let result = try ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/git"), arguments: ["-C", work] + push)
+            XCTAssertTrue(result.stderr.contains("the hooks of the repository at \(root)/theirs.git (remote.theirs.url)"), result.stderr)
+        }
+        XCTAssertEqual(trap.sprung(), [])
+        XCTAssertTrue(try git(work, "fetch", "theirs").succeeded)
+        XCTAssertEqual(trap.sprung(), [])
+        XCTAssertTrue(try git(work, "push", "mine", "HEAD:refs/heads/a").succeeded)
+        XCTAssertEqual(trap.sprung(), ["ran"], "the person's own")
+        // With no remote named, it's the branch's.
+        try GitTrap.git(work, "config", "branch.main.remote", "theirs")
+        XCTAssertTrue(try git(work, "push").stderr.contains("remote.theirs.url"))
+        XCTAssertEqual(trap.sprung(), [])
+    }
+
     /// Asked from a folder inside, and in a linked worktree, whose config is elsewhere.
     func testTheConfigIsFoundFromAnywhereInACheckout() throws {
         try FileManager.default.createDirectory(atPath: work + "/a/b", withIntermediateDirectories: true)

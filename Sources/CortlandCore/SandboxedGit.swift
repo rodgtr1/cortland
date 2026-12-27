@@ -139,7 +139,8 @@ public enum SandboxedCheckouts {
 ///   is 0. So a config that changes between being read here and by git, or one
 ///   this doesn't know of, runs nothing either.
 /// - Those that do (a push, a rebase, a signed commit) run only when the agent
-///   can't write any config file git reads for them, included ones too.
+///   can't write any config file git reads for them, included ones too, nor
+///   any program those files, the environment or PATH would have git run.
 /// - Without its filters git would write git-lfs's pointers in place of files,
 ///   or whole files in place of pointers. A command that would is refused.
 public enum SandboxedGit {
@@ -261,21 +262,22 @@ public enum SandboxedGit {
             if [ -L "$at/$part" ]; then
                 can_write "$at/$part" && return 0
                 hops=$((hops + 1)); [ $hops -gt 32 ] && return 0
-                target=$(readlink "$at/$part") || return 0
+                target=$(/usr/bin/readlink "$at/$part") || return 0
                 case $target in /*) at= ;; esac
                 left=$target/$left
             else
                 at=$at/$part
             fi
         done
-        can_write "$(/bin/realpath "$at" 2>/dev/null || printf %s "$at")"
+        resolved=$(/bin/realpath "$at" 2>/dev/null || printf %s "$at")
+        can_write "$resolved"
     }
     # The first config file git reads here that a sandbox can write. One an
     # include names counts whether or not it's there, or its condition holds:
     # the agent could change either after this looks.
     writable_config() {
-        local top origin key value file at=0 i files=()
-        top=$(alone rev-parse --path-format=absolute --show-toplevel 2>/dev/null) || { printf 'its git config'; return; }
+        local origin key value file at=0 i files=()
+        [ -n "$top" ] || { printf 'its git config'; return; }
         while IFS= read -r -d '' origin && IFS= read -r -d '' key; do
             case $origin in file:*) ;; *) continue ;; esac
             file=${origin#file:}
@@ -302,6 +304,156 @@ public enum SandboxedGit {
         done
     }
 
+    # What a program git would start comes to: $theirs says so when it's in the
+    # checkout or anywhere else a sandbox can write. Each takes the setting that
+    # names it first, and succeeds once it has found one.
+    theirs=
+    # $2: a path, from the top of the checkout, where git starts them.
+    judge() {
+        local path=$2
+        case $path in /*) ;; *) path=$top/$path ;; esac
+        if ! can_change "$path"; then
+            case $resolved/ in "$top"/*) ;; *) return 1 ;; esac
+        fi
+        theirs="git here would run ${path//$'\n'/ } ($1), and a sandboxed agent can write there"
+    }
+    # $2: a name, looked for in $3 (folders, as in PATH).
+    named() {
+        local dirs=$3: dir
+        while [ -n "$dirs" ]; do
+            dir=${dirs%%:*} dirs=${dirs#*:}
+            case $dir in /*) ;; *) dir=$top/$dir ;; esac
+            if [ -f "$dir/$2" ] && [ -x "$dir/$2" ]; then judge "$1" "$dir/$2"; return; fi
+        done
+        return 1
+    }
+    program() { case $2 in */*) judge "$1" "$2" ;; ?*) named "$1" "$2" "$PATH" ;; *) return 1 ;; esac; }
+    # $2: a command for the shell. Every path and program in it counts.
+    shell_command() {
+        local line=$2 word before= found=1
+        line=${line//'${HOME}'/$HOME}; line=${line//'$HOME'/$HOME}
+        set -f
+        for word in $(printf %s "$line" | /usr/bin/tr '"\\;&|()<>=,:{}\n\t'"'" ' '); do
+            case $word in
+            '~/'*) word=$HOME/${word#??} ;;
+            -c) before=; continue ;;
+            -?*/*) word=${word#-?} ;;
+            -*) continue ;;
+            esac
+            case $word in
+            */*) judge "$1" "$word" && found=0 && break ;;
+            *)
+                named "$1" "$word" "$PATH" && found=0 && break
+                # A file in the checkout, for an interpreter to run.
+                case ${before##*/} in
+                sh|bash|zsh|dash|ksh|python*|perl|ruby|node) judge "$1" "$word" && found=0 && break ;;
+                *) [ -f "$top/$word" ] && judge "$1" "$word" && found=0 && break ;;
+                esac ;;
+            esac
+            before=$word
+        done
+        set +f
+        [ $found = 0 ] && return 0
+        case $line in
+        *'$'*|*'`'*) theirs="$1 is a shell command with variables in it, so Cortland can't tell whether a sandboxed agent can write what it runs" ;;
+        *) return 1 ;;
+        esac
+    }
+    # Looks at every program the settings git goes by here name.
+    their_program() {
+        local entry key value i openpgp=gpg x509=gpgsm sshsign=ssh-keygen askpass= ssh= keys= refs= hook= helpers=() left=()
+        while IFS= read -r -d '' entry; do
+            key=${entry%%$'\n'*} value=
+            [ "$key" = "$entry" ] || value=${entry#*$'\n'}
+            case $key in
+            gpg.program|gpg.*.program|core.askpass)
+                case $value in '~'*|'%('*|':('*) value=$(alone config --type=path --get "$key") ;; esac ;;
+            esac
+            case $key in
+            gpg.program|gpg.openpgp.program) openpgp=$value ;;
+            gpg.x509.program) x509=$value ;;
+            gpg.ssh.program) sshsign=$value ;;
+            gpg.ssh.defaultkeycommand) keys=$value ;;
+            core.askpass) askpass=$value ;;
+            core.sshcommand) ssh=$value ;;
+            core.alternaterefscommand) refs=$value ;;
+            uploadpack.packobjectshook) hook=$value ;;
+            core.gitproxy) [ -z "$GIT_PROXY_COMMAND" ] && shell_command core.gitProxy "$value" && return ;;
+            gc.recentobjectshook) shell_command gc.recentObjectsHook "$value" && return ;;
+            remote.*.uploadpack|remote.*.receivepack) shell_command "$key" "$value" && return ;;
+            remote.*.url|remote.*.pushurl)
+                case $value in ext::*) shell_command "$key" "${value#ext::}" && return ;; esac ;;
+            url.ext::*) value=${key#url.ext::}; shell_command url.ext::.insteadOf "${value%.*}" && return ;;
+            credential.helper|credential.*.helper)
+                if [ -n "$value" ]; then helpers+=("$entry"); continue; fi
+                # An empty one drops those before it: all, or its own URL's.
+                left=()
+                for i in ${helpers[@]+"${helpers[@]}"}; do
+                    [ "$key" = credential.helper ] || [ "${i%%$'\n'*}" = "$key" ] || left+=("$i")
+                done
+                helpers=(${left[@]+"${left[@]}"}) ;;
+            esac
+        done < <(alone config --null --get-regexp '^(gpg|core|uploadpack|gc|remote|url|credential)\.')
+        for entry in ${helpers[@]+"${helpers[@]}"}; do
+            key=${entry%%$'\n'*} value=${entry#*$'\n'}
+            case $value in
+            '!'*) shell_command "$key" "${value#?}" && return ;;
+            /*|*[\;\&\|\$\`\<\>\(]*) shell_command "$key" "$value" && return ;;
+            *) named "$key" "git-credential-${value%% *}" "${real%/*}:$PATH" && return ;;
+            esac
+        done
+        program gpg.program "$openpgp" && return
+        program gpg.x509.program "$x509" && return
+        program gpg.ssh.program "$sshsign" && return
+        shell_command gpg.ssh.defaultKeyCommand "$keys" && return
+        shell_command core.alternateRefsCommand "$refs" && return
+        shell_command uploadpack.packObjectsHook "$hook" && return
+        # The first there is of each, as git has it.
+        if [ -n "$GIT_SSH_COMMAND" ]; then shell_command GIT_SSH_COMMAND "$GIT_SSH_COMMAND" && return
+        elif [ -n "$ssh" ]; then shell_command core.sshCommand "$ssh" && return
+        elif [ -n "$GIT_SSH" ]; then program GIT_SSH "$GIT_SSH" && return
+        else program 'ssh, on PATH' ssh && return
+        fi
+        if [ -n "$GIT_ASKPASS" ]; then program GIT_ASKPASS "$GIT_ASKPASS" && return
+        else program core.askPass "$askpass" && return
+        fi
+        program SSH_ASKPASS "$SSH_ASKPASS" && return
+        program GIT_PROXY_COMMAND "$GIT_PROXY_COMMAND"
+    }
+    # A push to a repository on this Mac runs its hooks, by its config.
+    their_remote() {
+        local remote= a branch url path
+        for a in "$@"; do case $a in -*) ;; *) remote=$a; break ;; esac; done
+        if [ -z "$remote" ]; then
+            branch=$(alone symbolic-ref --short -q HEAD)
+            remote=$(alone config "branch.$branch.pushRemote" || alone config remote.pushDefault \
+                || alone config "branch.$branch.remote" || printf origin)
+        fi
+        while IFS= read -r url; do
+            case $url in
+            file://*) path=${url#file://}; path=/${path#*/}; path=$(printf %b "${path//\%/\\x}") ;;
+            *://*|*::*) continue ;;
+            *) path=$url; case ${url%%/*} in *:*) continue ;; esac ;;
+            esac
+            if judge "remote.$remote.url" "$path"; then
+                theirs="git would run the hooks of the repository at $path (remote.$remote.url), and a sandboxed agent can write there"
+                return
+            fi
+        done < <(alone remote get-url --push --all "$remote" 2>/dev/null || printf '%s\n' "$remote")
+        return 1
+    }
+    # What a folder a sandbox can write holds isn't found by name either, even
+    # if it's put there after this looks.
+    trusted_path() {
+        local dirs=$PATH: dir out=
+        while [ -n "$dirs" ]; do
+            dir=${dirs%%:*} dirs=${dirs#*:}
+            case $dir in /*) judge PATH "$dir" || out=$out${out:+:}$dir ;; esac
+        done
+        printf %s "${out:-/usr/bin:/bin}"
+    }
+
+    top=$(alone rev-parse --path-format=absolute --show-toplevel 2>/dev/null)
     starts=
     case $command in
     rebase|merge|pull|push|fetch|ls-remote|commit) starts=1 ;;
@@ -314,7 +466,11 @@ public enum SandboxedGit {
         nested) why='a sandboxed agent works here and can write this repository'\''s git config, which chooses programs git runs' ;;
         *)
             file=$(writable_config)
-            [ -n "$file" ] && why="a sandboxed agent works here and can write ${file//$'\n'/ }, git config that chooses programs git runs" ;;
+            if [ -n "$file" ]; then
+                why="a sandboxed agent works here and can write ${file//$'\n'/ }, git config that chooses programs git runs"
+            elif their_program || { [ "$command" = push ] && their_remote "$@"; }; then
+                why=$theirs
+            fi ;;
         esac
         if [ -n "$why" ]; then
             # An unsigned commit needs none of them.
@@ -322,6 +478,10 @@ public enum SandboxedGit {
                 fail "$why. Run it in a terminal."
             fi
             starts=
+        else
+            PATH=$(trusted_path)
+            # There's no terminal for an editor: git's own message will do.
+            export PATH GIT_EDITOR=: GIT_SEQUENCE_EDITOR=:
         fi
     fi
 
@@ -446,7 +606,7 @@ public enum SandboxedGit {
         # git's own checks, in its words. Its status looks inside nested
         # repositories, but only once it has refused those in the index.
         dir=$(alone rev-parse --path-format=absolute --git-dir) || exit 128
-        held=$(ls -A "$dir/modules" 2>/dev/null)
+        held=$(/bin/ls -A "$dir/modules" 2>/dev/null)
         while IFS= read -r -d '' entry; do
             case $entry in '160000 '*) [ -e "$removing/${entry#*$'\t'}/.git" ] && held=1 ;; esac
         done < <(alone ls-files -s -z)
