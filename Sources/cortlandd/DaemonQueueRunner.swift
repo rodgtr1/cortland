@@ -567,6 +567,16 @@ extension DaemonServer {
             queueChanged(root)
             return
         }
+        // A Claude that can't log in isn't started: it would only say so.
+        if queueLacksLogin(root, item) {
+            item.state = .blocked
+            item.reason = Queue.loginStartReason
+            _ = Queue.saveItem(qdir, item)
+            DaemonLog.write("queue \(root): \(item.id) not started: no login a sandboxed Claude can read")
+            queueNeedsYou(root, item, pane: "")
+            queueTick(root)
+            return
+        }
         run.starting.insert(item.id)
         DaemonLog.write("queue \(root): starting \(item.id) on \(branch) from \(base.branch) at \(base.commit.prefix(12))")
 
@@ -734,6 +744,17 @@ extension DaemonServer {
     /// Whether `item`'s worker runs in the sandbox.
     func queueSandboxes(_ item: QueueItem) -> Bool { item.sandbox && sandboxConfig.enabled }
 
+    /// Whether `item`'s worker would be a sandboxed Claude with no login.
+    private func queueLacksLogin(_ root: String, _ item: QueueItem) -> Bool {
+        guard queueSandboxes(item), Queue.isClaude(Queue.workerArgv(item, fallback: queueSettings.worker)) else { return false }
+        let home = daemonHomeDirectory()
+        let base = windowEnv.isEmpty ? ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" } : windowEnv
+        let keep = sandboxConfig.env + (sandboxConfig.profile(workspaceRoot: root, home: home)?.env ?? [])
+        func name(_ entry: String) -> String { String(entry.prefix { $0 != "=" }) }
+        let dropped = Set(Sandbox.environmentToUnset(base.map(name), keep: keep))
+        return !Queue.sandboxedClaudeHasLogin(home: home, environment: base.filter { !dropped.contains(name($0)) })
+    }
+
     /// The person's git identity, as GIT_AUTHOR_* and GIT_COMMITTER_*, for a
     /// sandboxed worker, whose git may not be able to read it. Empty for any
     /// other worker, or when git has no name or email.
@@ -771,6 +792,7 @@ extension DaemonServer {
         let paneId = PaneNames.newPaneID(taken: taken).uuidString.lowercased()
         queueTrustAgyWorktree(root: root, worktree: worktree, argv: baseArgv)
         let sandboxed = queueSandboxes(item)
+        if queueLacksLogin(root, item) { return .failure(QueueError(Queue.loginStartReason)) }
         if sandboxed {
             let refused = Queue.sandboxAllowError(item, home: daemonHomeDirectory())
             if !refused.isEmpty { return .failure(QueueError(refused)) }
@@ -924,7 +946,7 @@ extension DaemonServer {
             case "working":
                 queueWorkerActive(root, workerId: w.id, itemId: item.id)
                 let kind = Queue.blockedKind(item)
-                if (kind == "prompt" || kind == "idle" || kind == "api_error"), Queue.apply(&item, .answer) {
+                if ["prompt", "idle", "api_error", "login"].contains(kind), Queue.apply(&item, .answer) {
                     _ = Queue.saveItem(qdir, item)
                     queueChanged(root)
                 }
@@ -950,8 +972,9 @@ extension DaemonServer {
         queueChanged(root)
     }
 
-    /// Its turn ended with no report: a usage limit pauses the runner; what
-    /// its sandbox denied, or an API error, blocks the item; otherwise its idle clock starts.
+    /// Its turn ended with no report: a usage limit pauses the runner; no
+    /// login, what its sandbox denied, or an API error blocks the item;
+    /// otherwise its idle clock starts.
     func queueTurnEnded(_ root: String, _ item: inout QueueItem, pane: String) {
         guard let s = findSession(paneId: pane) else { return }
         let screen = recentRead(of: s, since: nil, lineLimit: 20).text
@@ -965,6 +988,19 @@ extension DaemonServer {
             queueSkipCheckWait(&item)
             if Queue.apply(&item, .ask, reason: "\(Queue.limitReason): \(limit)") {
                 _ = Queue.saveItem(Queue.queueDir(root), item)
+                queueNeedsYou(root, item, pane: pane)
+            }
+            queueChanged(root)
+            return
+        }
+        // Not logged in: yours to fix, so never the lead's.
+        if !Queue.loginLine(screen).isEmpty {
+            queueSkipCheckWait(&item)
+            let claude = Queue.isClaude(Queue.workerArgv(item, fallback: queueSettings.worker))
+            if Queue.apply(&item, .ask, reason: Queue.loginBlockedReason(shortIdOf(paneId: pane), claude: claude)) {
+                _ = Queue.saveItem(Queue.queueDir(root), item)
+                logToTask(item.task, from: "Cortland", to: "you", kind: "note",
+                          text: "\(item.workerId)'s turn ended not logged in. Log in in its pane, then answer it to go on.")
                 queueNeedsYou(root, item, pane: pane)
             }
             queueChanged(root)

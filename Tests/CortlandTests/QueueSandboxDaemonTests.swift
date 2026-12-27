@@ -15,6 +15,7 @@ class QueueSandboxDaemonCase: XCTestCase {
     /// Where the worker and its checks leave what they saw: `extra_rw` opens it.
     fileprivate var marks: String { fixture.root + "/marks" }
     fileprivate var config: String { fixture.root + "/config.toml" }
+    fileprivate var credentials: String { fixture.home + "/.claude/.credentials.json" }
 
     fileprivate static func binary(_ name: String) -> String {
         Bundle(for: QueueSandboxDaemonCase.self).bundleURL.deletingLastPathComponent().appendingPathComponent(name).path
@@ -40,6 +41,8 @@ class QueueSandboxDaemonCase: XCTestCase {
         """, to: fixture.root + "/bin/claude")
         chmod(fixture.root + "/bin/claude", 0o755)
         try fixture.write("", to: marks + "/step")
+        // A login a sandboxed Claude can read: without one it isn't started.
+        try fixture.write(#"{"claudeAiOauth": {}}"#, to: credentials)
     }
 
     override func tearDown() {
@@ -351,6 +354,33 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
         try waitFor(id, .draft)
         XCTAssertTrue(item(id).reason.contains("sandbox is set in the item file"), item(id).reason)
         XCTAssertTrue(item(id).task.isEmpty)
+    }
+
+    func testASandboxedClaudeWithNoLoginIsNotStartedUntilThereIsOne() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true)
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .blocked)
+        XCTAssertEqual(item(id).reason, Queue.loginStartReason)
+        XCTAssertEqual(Queue.blockedKind(item(id)), "login")
+        XCTAssertEqual(item(id).task, "")
+        XCTAssertEqual(item(id).branch, "")
+        XCTAssertNil(mark("said"), "its worker ran")
+
+        try fixture.write(#"{"claudeAiOauth": {}}"#, to: credentials)
+        _ = try json(ctl("queue", "retry", id))
+        try waitUntil("\(id) starts, not \(item(id).state.rawValue) (\(item(id).reason))") { !self.item(id).workerId.isEmpty }
+        XCTAssertNotEqual(Queue.blockedKind(item(id)), "login")
+    }
+
+    func testAnUnsandboxedClaudeStartsWithNoLogin() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: false)
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .running)
+        XCTAssertFalse(item(id).workerId.isEmpty)
     }
 
     func testAnAllowedPathIsNeverTheHome() throws {

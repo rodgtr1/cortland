@@ -288,6 +288,7 @@ public enum QueuePanel {
                 case "limit": return "Blocked · usage limit"
                 case "idle": return "Blocked · idle without reporting"
                 case "api_error": return "Blocked · API error"
+                case "login": return "Blocked · not logged in"
                 default: break
                 }
                 if !str(o, "lead_asked").isEmpty {

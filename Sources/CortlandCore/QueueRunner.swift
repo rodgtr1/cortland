@@ -141,9 +141,13 @@ extension Queue {
     public static let limitReason = "usage limit"
     public static let idleReason = "idle without reporting"
     public static let apiErrorReason = "API error in pane"
+    public static let loginReason = "Not logged in in pane"
+    /// A sandboxed Claude worker that wasn't started, for want of a login.
+    public static let loginStartReason = "Not logged in: Sandboxed Claude can't read the keychain. Log in once with "
+        + "/login in a sandboxed pane; every sandboxed worker then uses that login."
 
     /// What a blocked item waits on, from the start of its reason: "prompt",
-    /// "sandbox", "limit", "idle", "api_error" or "question"; empty unless blocked.
+    /// "sandbox", "limit", "idle", "api_error", "login" or "question"; empty unless blocked.
     public static func blockedKind(_ it: QueueItem) -> String {
         guard it.state == .blocked else { return "" }
         if it.reason.hasPrefix(promptReason) { return "prompt" }
@@ -151,6 +155,7 @@ extension Queue {
         if it.reason.hasPrefix(limitReason) { return "limit" }
         if it.reason.hasPrefix(idleReason) { return "idle" }
         if it.reason.hasPrefix(apiErrorReason) { return "api_error" }
+        if it.reason.hasPrefix(loginReason) || it.reason == loginStartReason { return "login" }
         return "question"
     }
 
@@ -628,6 +633,65 @@ extension Queue {
             if next.hasPrefix("(") || (!next.isEmpty && next.first?.isLowercase == true) { text += " " + next }
         }
         return String(text.prefix(300))
+    }
+
+    /// The line on a worker's screen where its CLI says it isn't logged in;
+    /// empty when there's none. It starts its row, after the CLI's own marks:
+    /// the same words quoted in code or a diff don't count. A narrow pane
+    /// wraps it, so the rows after are read with it, spaces aside.
+    public static func loginLine(_ screen: String) -> String {
+        // Claude Code's, then Codex's and agy's, as their binaries have them.
+        let pattern = #"^(notloggedin[·∙•](please)?run/login|pleaserun/login[·∙•]"#
+            + #"|youraccesstokencouldnotberefreshed|notsignedin;run.{1,40}login.?tosignin"#
+            + #"|(error:)?authenticationrequired\.run.{1,40}tologin)"#
+        let lines = screen.components(separatedBy: "\n")
+        for i in lines.indices.reversed() {
+            let rows = lines[i..<min(i + 8, lines.count)]
+            func bare(_ s: String) -> String {
+                String(s.filter { !$0.isWhitespace }).replacingOccurrences(
+                    of: #"^[^\p{L}\p{N}"'`+\-]+"#, with: "", options: .regularExpression)
+            }
+            // A blank row starts nothing: the next one does.
+            if bare(lines[i]).isEmpty { continue }
+            let joined = bare(rows.joined())
+            if joined.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                let text = rows.prefix { !trimmed($0).isEmpty }.map { trimmed($0) }.joined(separator: " ")
+                return String(simplified(text).prefix(300))
+            }
+        }
+        return ""
+    }
+
+    /// The reason for a worker whose turn ended not logged in.
+    public static func loginBlockedReason(_ shortPane: String, claude: Bool) -> String {
+        "\(loginReason) \(shortPane): \(claude ? "run /login" : "log in") there, then send it a message"
+    }
+
+    public static func isClaude(_ argv: [String]) -> Bool {
+        ((argv.first ?? "") as NSString).lastPathComponent == "claude"
+    }
+
+    /// Whether a sandboxed Claude, which can't read the keychain, has a way
+    /// to log in: a login saved in its credentials file, or a key or provider
+    /// in `environment` (what reaches the sandbox) or its settings. Only the
+    /// names of keys are looked at, never a token.
+    public static func sandboxedClaudeHasLogin(home: String, environment: [String]) -> Bool {
+        let auth = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]
+        let set = environment.compactMap { entry -> (String, String)? in
+            guard let eq = entry.firstIndex(of: "="), entry.index(after: eq) != entry.endIndex else { return nil }
+            return (String(entry[..<eq]), String(entry[entry.index(after: eq)...]))
+        }
+        if set.contains(where: { auth.contains($0.0) }) { return true }
+        let folder = set.last { $0.0 == "CLAUDE_CONFIG_DIR" }?.1 ?? home + "/.claude"
+        func object(_ name: String) -> [String: Any] {
+            guard let data = FileManager.default.contents(atPath: folder + "/" + name) else { return [:] }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        }
+        if object(".credentials.json")["claudeAiOauth"] != nil { return true }
+        let settings = object("settings.json")
+        if settings["apiKeyHelper"] != nil { return true }
+        return (settings["env"] as? [String: Any])?.keys.contains { auth.contains($0) } == true
     }
 
     // MARK: - Resume

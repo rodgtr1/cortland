@@ -602,6 +602,41 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertNil(button(other.view, "Re-run unsandboxed"))
     }
 
+    /// Saved as login-<tab|sidebar>.png under the temporary folder.
+    func testAWorkerThatIsNotLoggedInIsDrawnOnItsCard() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-login")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let items: [[String: Any]] = [
+            ["id": "q1", "state": "blocked", "title": "Stopped on its first turn", "blocked_kind": "login",
+             "reason": Queue.loginBlockedReason("448", claude: true), "pane": "1eca7ec9-6065-4c99-ba7b-4eeab1301071"],
+            ["id": "q2", "state": "blocked", "title": "Never started", "blocked_kind": "login",
+             "reason": Queue.loginStartReason],
+        ]
+        for wide in [true, false] {
+            let d = FakeDaemon()
+            d.replies["queue_list"] = listReply(items: items, stacks: [])
+            d.replies["queue_status"] = ["ok": true, "result": ["running": true, "sandboxed": true, "gh": true]]
+            let m = model(d)
+            let vc = QueuePanelViewController(model: m, inTab: wide)
+            vc.view.appearance = NSAppearance(named: .darkAqua)
+            vc.view.frame = NSRect(x: 0, y: 0, width: wide ? 900 : 320, height: wide ? 600 : 800)
+            m.follow(directory: "/r/repo", paneId: "")
+            m.refresh()
+            for _ in 0..<3 { vc.view.layoutSubtreeIfNeeded() }
+            let shown = texts(vc.view)
+            XCTAssertTrue(shown.contains { $0.contains("run /login there") }, "\(shown)")
+            XCTAssertTrue(shown.contains { $0.contains("can't read the keychain") }, "\(shown)")
+            XCTAssertNotNil(button(vc.view, "Answer\u{2026}"), "wide \(wide)")
+
+            vc.view.wantsLayer = true
+            vc.view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+            let rep = try XCTUnwrap(vc.view.bitmapImageRepForCachingDisplay(in: vc.view.bounds))
+            vc.view.effectiveAppearance.performAsCurrentDrawingAppearance { vc.view.cacheDisplay(in: vc.view.bounds, to: rep) }
+            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                .write(to: folder.appendingPathComponent("login-\(wide ? "tab" : "sidebar").png"))
+        }
+    }
+
     func testRunnerAddAndPlanWork() {
         let d = FakeDaemon()
         let (vc, spy) = panel(d, items: [["id": "q1", "state": "draft", "title": "D"]],
