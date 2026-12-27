@@ -1154,7 +1154,8 @@ extension DaemonServer {
             self.runGitAsync(arguments: ["status", "--porcelain", "--ignore-submodules=dirty"], currentDirectory: path) { [weak self] status in
                 guard let self else { return }
                 if !status.succeeded || !status.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return finish(Queue.uncommittedNote)
+                    let filters = SandboxedGit.filterNote(status.stderr)
+                    return finish(Queue.uncommittedNote + (filters.isEmpty ? "" : ". \(filters)"))
                 }
                 self.removeWorktreeAsync(forBranch: branch, directory: root, force: false) { result in
                     switch result {

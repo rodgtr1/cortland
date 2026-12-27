@@ -120,8 +120,12 @@ public final class ProcessRunner: ProcessRunning {
         timeout: TimeInterval
     ) throws -> ProcessResult {
         let task = Process()
-        task.executableURL = executableURL
-        task.arguments = arguments
+        var program = (executable: executableURL.path, arguments: arguments)
+        if program.executable == SandboxedGit.executable {
+            program = SandboxedGit.command(arguments, directory: currentDirectoryURL?.path)
+        }
+        task.executableURL = URL(fileURLWithPath: program.executable)
+        task.arguments = program.arguments
         task.currentDirectoryURL = currentDirectoryURL
 
         var env = ProcessInfo.processInfo.environment

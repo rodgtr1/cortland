@@ -1151,7 +1151,10 @@ final class VerifyModel {
             case .failure(let e): return fail(e.message)
             }
         }
-        if let confinement { env = confinement.environment(env) }
+        if let confinement {
+            env = confinement.environment(env)
+            do { try SandboxedCheckouts.remember(dir, rules: confinement.rules) } catch { return fail("\(error)") }
+        }
         let run = Verify.BaselineRun(
             directory: dir, commands: commands, through: through, timeoutSeconds: r.settings.timeoutSeconds,
             lockWaitSeconds: r.settings.lockWaitSeconds, environment: env, sandboxed: confinement != nil,

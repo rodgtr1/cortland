@@ -295,10 +295,52 @@ final class DaemonTakeoverTests: XCTestCase {
             _ = try edit(root.path + "/work/a", plain)
             try waitUntil("both wait for review (\(when))") { try self.approvals().count == before + 2 }
         }
+        // Its workspace is noted, for git run there outside the sandbox (SandboxedGit).
+        let work = root.appendingPathComponent("work"), list = root.path + "/.config/cortland/sandboxed-checkouts.json"
+        func noted() -> [String]? {
+            FileManager.default.contents(atPath: list)
+                .flatMap { try? JSONDecoder().decode([String: [String: Bool]].self, from: $0) }.map { Array($0.keys) }
+        }
         try check("before")
+        XCTAssertEqual(noted(), [Sandbox.realPath(work.path)])
+        try FileManager.default.removeItem(atPath: list)
         try startDaemon(build: "new", takeover: true)
         try waitForBuild("new")
         try check("after")
+        XCTAssertEqual(noted(), [Sandbox.realPath(work.path)])
+    }
+
+    /// The window would run git in its checkout as in any other.
+    func testASandboxedProgramDoesntStartWhenItsCheckoutCantBeNoted() throws {
+        try startDaemon(build: "one")
+        try waitForBuild("one")
+        let config = root.path + "/.config/cortland", list = config + "/sandboxed-checkouts.json"
+        try FileManager.default.createDirectory(atPath: config, withIntermediateDirectories: true)
+        func start(_ id: String, sandboxed: Bool) throws -> SpawnedReply {
+            let client = try client()
+            try client.send(.spawn(SpawnRequest(
+                sessionId: id, program: "/bin/sh", args: ["-c", "touch '\(root.path)/\(id)'; sleep 30"], cwd: root.path,
+                env: ["PATH=/usr/bin:/bin"], replaceEnv: true, cols: 80, rows: 24,
+                meta: ["paneId": .string(id), "sandbox": .bool(sandboxed), "sandboxRoot": .string(root.path)])))
+            return try client.next { if case .spawned(let reply) = $0 { return reply } else { return nil } }
+        }
+        func refused(_ id: String) throws {
+            let reply = try start(id, sandboxed: true)
+            XCTAssertFalse(reply.ok, id)
+            XCTAssertTrue(reply.error?.contains(list) == true, reply.error ?? "")
+        }
+        chmod(config, 0o500)
+        try refused("unwritable")
+        chmod(config, 0o700)
+        try "not json".write(toFile: list, atomically: true, encoding: .utf8)
+        try refused("unreadable")
+        XCTAssertTrue(try start("plain", sandboxed: false).ok)
+        try FileManager.default.removeItem(atPath: list)
+        XCTAssertTrue(try start("noted", sandboxed: true).ok)
+        try waitUntil("both that started ran") {
+            ["plain", "noted"].allSatisfy { FileManager.default.fileExists(atPath: self.root.path + "/" + $0) }
+        }
+        for id in ["unwritable", "unreadable"] { XCTAssertFalse(FileManager.default.fileExists(atPath: root.path + "/" + id), id) }
     }
 
     func testSandboxAutoApproveCanBeTurnedOff() throws {

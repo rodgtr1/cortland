@@ -749,8 +749,8 @@ class GitStatusModel {
                         outcome = (false, "'\(path)' changed since the dialog opened. Nothing was discarded.")
                     } else {
                         let cmds = Self.discardCommands(for: item)
-                        var failed: String?
-                        for args in cmds {
+                        var failed = try service.refusal(of: cmds, repositoryRoot: root)
+                        for args in cmds where failed == nil {
                             let res = try service.run(repositoryRoot: root, arguments: args)
                             if !res.succeeded {
                                 failed = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)

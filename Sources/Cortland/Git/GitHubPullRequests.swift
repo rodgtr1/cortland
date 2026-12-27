@@ -1,3 +1,4 @@
+import CortlandCore
 import Foundation
 
 /// GitHub pull requests through the GitHub CLI (`gh`): gh owns the login and
@@ -414,7 +415,7 @@ nonisolated enum GitHubPR {
         /// notices. nil when gh is missing or couldn't be started.
         func gh(_ root: String?, _ args: [String], timeout: TimeInterval = GitHubPR.defaultTimeout) -> ProcessResult? {
             guard let path = ghPath() else { return nil }
-            let env = [
+            var env = [
                 "PATH": searchPath(),
                 "GH_PROMPT_DISABLED": "1",
                 "GH_NO_UPDATE_NOTIFIER": "1",
@@ -423,6 +424,7 @@ nonisolated enum GitHubPR {
                 "GH_PAGER": "cat",
             ]
             let dir = root.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            if let dir { env = SandboxedGit.environment(env, directory: dir.path) }
             return try? runner.run(
                 executableURL: URL(fileURLWithPath: path),
                 arguments: args,

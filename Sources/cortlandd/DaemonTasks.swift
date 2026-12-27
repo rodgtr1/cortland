@@ -2128,6 +2128,11 @@ extension DaemonServer {
             argv0: plan.execName
         )
 
+        do {
+            try Self.rememberSandboxedCheckout(meta)
+        } catch {
+            return .failure(DaemonError(description: "\(error)"))
+        }
         let child: PtySpawn.Child
         do {
             child = try PtySpawn.start(spawnReq)

@@ -190,24 +190,12 @@ nonisolated enum SessionLaunchLedger {
     /// with a ~2s timeout. Returns nil on any failure, a detached HEAD, or
     /// timeout. Uses `/usr/bin/git` to match the rest of the codebase.
     static func gitBranch(cwd: String) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-
-        let done = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in done.signal() }
-        do { try process.run() } catch { return nil }
-
-        if done.wait(timeout: .now() + 2.0) == .timedOut {
-            process.terminate()
-            return nil
-        }
-        guard process.terminationStatus == 0 else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let branch = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let result = try? ProcessRunner.shared.run(
+            executableURL: URL(fileURLWithPath: SandboxedGit.executable),
+            arguments: ["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+            currentDirectoryURL: nil, environment: nil, timeout: 2
+        ), result.succeeded else { return nil }
+        let branch = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         // "HEAD" means detached; treat as no branch.
         return (branch.isEmpty || branch == "HEAD") ? nil : branch
     }

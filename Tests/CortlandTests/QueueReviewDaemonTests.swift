@@ -549,6 +549,85 @@ while True:
         XCTAssertTrue(FileManager.default.fileExists(atPath: cleanMark))
     }
 
+    /// cortlandd's own removal, with a filter only that worktree's config has.
+    func testRemovingASandboxedWorktreeRunsNothingItsOwnConfigNames() throws {
+        try startDaemon()
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo(), trap = try GitTrap(in: root.path)
+        for sandboxed in [false, true] {
+            let name = sandboxed ? "boxed" : "plain", path = realPath(root.path) + "/" + name
+            try trap.makeWorktree(of: repo.path, at: path)
+            if sandboxed { try GitTrap.noteSandboxed(path, home: root.path) }
+            try "two\n".write(toFile: path + "/new", atomically: true, encoding: .utf8)
+            let kept = try ctl(["worktree", "remove", name, "--cwd", repo.path], in: repo)
+            XCTAssertNotEqual(kept.code, 0)
+            XCTAssertTrue(kept.err.contains("contains modified or untracked files"), kept.err)
+            try FileManager.default.removeItem(atPath: path + "/new")
+            trap.touch(path)
+            _ = trap.sprung()
+            let removed = try ctl(["worktree", "remove", name, "--cwd", repo.path], in: repo)
+            XCTAssertEqual(removed.code, 0, removed.err)
+            XCTAssertEqual(trap.sprung(), sandboxed ? [] : ["filter"])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        }
+    }
+
+    func testNothingRunsFromASandboxedWorkersCheckout() throws {
+        XCTAssertEqual(try whatRunsWhileAnItemIsLookedAt(sandboxed: true), [])
+    }
+
+    func testAnUnsandboxedWorkersCheckoutRunsGitAsBefore() throws {
+        let ran = try whatRunsWhileAnItemIsLookedAt(sandboxed: false)
+        // These calls turn fsmonitor off everywhere, so only the filter is left to run.
+        XCTAssertEqual(ran, ["filter"])
+    }
+
+    /// An item through its report, checks, review, the worktree list and an
+    /// update, with a `GitTrap` nested in its worktree: what the trap ran.
+    private func whatRunsWhileAnItemIsLookedAt(sandboxed: Bool) throws -> Set<String> {
+        setReviewerMode("accept")
+        try startDaemon(verify: "[\"\(checkScript!)\"]", queue: "review = \"suggest\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo(broken: true)
+        try ".cortland/\n".write(to: repo.appendingPathComponent(".git/info/exclude"), atomically: true, encoding: .utf8)
+        let (id, pane) = try startItem(repo)
+        let wt = URL(fileURLWithPath: item(repo, id).worktree)
+        if sandboxed { try GitTrap.noteSandboxed(wt.path, home: root.path) }
+        let trap = try GitTrap(in: root.path)
+        try trap.makeRepository(at: wt.path + "/nested")
+        try git(wt, ["add", "nested"])
+        try git(wt, ["commit", "-q", "-m", "a nested repository"])
+        trap.touch(wt.path + "/nested")
+        _ = trap.sprung()
+
+        // Uncommitted work is still seen.
+        let scratch = wt.appendingPathComponent("scratch.txt")
+        try "x\n".write(to: scratch, atomically: true, encoding: .utf8)
+        try command(pane, ["do": "report"])
+        try waitUntil("it's told what it left") { self.typed(pane).contains("scratch.txt") }
+        try FileManager.default.removeItem(at: scratch)
+        trap.touch(wt.path + "/nested")
+        try command(pane, ["do": "report"])
+        try waitForState(repo, id, .review)
+        XCTAssertEqual(item(repo, id).checks, "fail")
+
+        trap.touch(wt.path + "/nested")
+        let listed = try ctl(["worktree", "list", "--cwd", wt.path], in: wt)
+        XCTAssertEqual(listed.code, 0, listed.err)
+        XCTAssertTrue(listed.out.contains(wt.lastPathComponent), listed.out)
+
+        // The base had that failure too, and now has its fix.
+        try git(repo, ["rm", "-q", "BROKEN"])
+        try git(repo, ["commit", "-q", "-m", "fix"])
+        trap.touch(wt.path + "/nested")
+        let updated = try ctl(["queue", "update", id], in: repo)
+        XCTAssertEqual(updated.code, 0, updated.err)
+        try waitUntil("the update's checks pass") { self.item(repo, id).checks == "pass" }
+        try waitForVerdict(repo, id)
+        XCTAssertEqual(item(repo, id).verdict, "accept")
+        return trap.sprung()
+    }
+
     /// cortland-ctl queue overlap (docs/queue.md, "Overlapping work"), with
     /// the items of the Linux app's queueOverlapWarnsAndNeverHolds: two
     /// planning one file, one after one of them, one with no plan. Its text

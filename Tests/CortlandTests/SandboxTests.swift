@@ -603,4 +603,29 @@ final class SandboxTests: XCTestCase {
         expected.profiles = [.init(path: "~/Repos/site", extraReadOnly: ["~/Repos/shared-assets"], env: ["NETLIFY_AUTH_TOKEN"])]
         XCTAssertEqual(try decode(settings), expected)
     }
+
+    /// A disposable worktree's checks: it's the workspace, and the
+    /// repository's git data stays read-only even when the config opens it.
+    func testADisposableWorktreesChecksOnlyReadItsRepository() throws {
+        try fixture.makeRepository()
+        let dir = try fixture.makeWorktree(), common = fixture.workspace + "/.git"
+        var config = SandboxConfig()
+        config.extraReadWrite = ["~/notes", common, common + "/worktrees/linked"]
+        config.allowNetwork = false
+        func confinement(_ dir: String) -> Result<Verify.Confinement, QueueError> {
+            Verify.Confinement.ofWorktree(dir, config: config, home: fixture.home, environment: ["TMPDIR": fixture.userFolder + "/T"],
+                                          controlSocketPath: fixture.controlSocket, daemonSocketPath: fixture.daemonSocket)
+        }
+        let made = try confinement(dir).get()
+        let modes = Dictionary(uniqueKeysWithValues: made.rules.map { ($0.path, $0.mode) })
+        XCTAssertEqual(modes[dir], .readWrite)
+        XCTAssertEqual(modes[dir + "/.git"], .readOnly)
+        XCTAssertEqual(modes[fixture.home + "/notes"], .readWrite)
+        XCTAssertEqual(modes[fixture.userFolder + "/T"], .readWrite)
+        XCTAssertEqual(modes[common], .readOnly)
+        XCTAssertEqual(made.rules.filter { $0.path.hasPrefix(common) && $0.mode == .readWrite }.map(\.path), [])
+        XCTAssertTrue(made.profile.contains("(deny network*)"))
+        // Not a linked worktree: nothing says what to protect.
+        guard case .failure = confinement(fixture.workspace) else { return XCTFail("it made one") }
+    }
 }

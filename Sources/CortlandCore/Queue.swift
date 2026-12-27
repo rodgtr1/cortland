@@ -108,6 +108,9 @@ public struct QueueItem: Equatable, Sendable {
     public var base = ""
     public var baseCommit = ""
     public var worktree = ""
+    /// Whether an agent whose work is on its branch ran in a sandbox: "true",
+    /// "false", or "" for a run from before this was kept.
+    public var ranSandboxed = ""
     public var started = ""
     public var reported = ""
     public var checks = ""  // "pass" | "fail" | "none" | "" (not run yet)
@@ -373,6 +376,7 @@ public enum Queue {
             it.base = ""
             it.baseCommit = ""
             it.worktree = ""
+            it.ranSandboxed = ""
             it.started = ""
             it.reported = ""
             it.checks = ""
@@ -473,7 +477,7 @@ public enum Queue {
         "lead_delivered", "unsent", "unsent_pane", "unsent_note", "worker_conversation", "worker_workspace",
         "reviewer_conversation", "reviewer_workspace", "auto_resumes", "review_restarted", "commit_rounds",
         "uncommitted", "commit_note", "running_since", "ran_secs", "timed_out", "checks_wait_ms", "base_commit",
-        "paths", "tests", "merge_target", "pr_repair", "fix_started", "reviewed_commit",
+        "paths", "tests", "merge_target", "pr_repair", "fix_started", "reviewed_commit", "ran_sandboxed",
     ]
     private static let stackKeys = [
         "title", "items", "dismissed", "pr_url", "pr_branch", "pr_pushed", "published_commit", "published_at", "lead",
@@ -488,7 +492,7 @@ public enum Queue {
         [
             "title": \.title, "worker": \.worker, "stack": \.stack, "timeout": \.timeout, "budget_usd": \.budgetUsd,
             "created": \.created, "task": \.task, "worker_id": \.workerId, "branch": \.branch, "base": \.base,
-            "base_commit": \.baseCommit, "worktree": \.worktree, "started": \.started, "reported": \.reported,
+            "base_commit": \.baseCommit, "worktree": \.worktree, "ran_sandboxed": \.ranSandboxed, "started": \.started, "reported": \.reported,
             "checks": \.checks, "reason": \.reason, "commit_note": \.commitNote, "fix_of": \.fixOf,
             "merge_target": \.mergeTarget, "pr_repair": \.prRepair, "fix_started": \.fixStarted,
             "reviewed_commit": \.reviewedCommit, "checked": \.checked,
@@ -1070,6 +1074,7 @@ public enum Queue {
         it.sandboxAllow = []
         let runtime = !it.task.isEmpty || !it.workerId.isEmpty || !it.branch.isEmpty || !it.base.isEmpty
             || !it.baseCommit.isEmpty || !it.worktree.isEmpty || !it.started.isEmpty || !it.reported.isEmpty
+            || !it.ranSandboxed.isEmpty
             || !it.checks.isEmpty || !it.checksDetail.isEmpty || !it.checked.isEmpty || !it.finished.isEmpty
             || !it.worktreeNote.isEmpty || !it.reason.isEmpty || it.autoRounds != 0 || it.commitRounds != 0
             || !it.uncommitted.isEmpty || !it.commitNote.isEmpty || !it.reviewer.isEmpty || !it.reviewModel.isEmpty

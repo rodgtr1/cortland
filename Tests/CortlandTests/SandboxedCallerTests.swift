@@ -274,7 +274,10 @@ while True:
         var meta: [String: JSONValue] = ["paneId": .string(id)]
         if let sandboxRoot {
             meta.merge(["sandbox": .bool(true), "sandboxRoot": .string(sandboxRoot), "sandboxAllowNetwork": .bool(network),
-                        "sandboxGitConfigProtected": .bool(true)]) { $1 }
+                        "sandboxGitConfigProtected": .bool(true),
+                        "sandboxRules": .array([(sandboxRoot, "rw"), (sandboxRoot + "/.git/config", "ro")].map {
+                            .object(["path": .string($0.0), "mode": .string($0.1)])
+                        })]) { $1 }
         }
         try client.send(.spawn(SpawnRequest(
             sessionId: id, program: "/usr/bin/python3",

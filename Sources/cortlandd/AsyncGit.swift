@@ -63,7 +63,6 @@ final class AsyncGitJob {
 }
 
 extension DaemonServer {
-    private static let gitExecutablePath = "/usr/bin/git"
     private static let maxGitOutputBytes = 8 * 1024 * 1024
     private static let defaultGitTimeoutMs = 120_000
     private static let postExitDrainGraceMs = 50
@@ -92,6 +91,10 @@ extension DaemonServer {
         inheritFd: Int32 = -1,
         completion: @escaping (ProcessResult) -> Void
     ) -> Int {
+        var executable = executable, arguments = arguments
+        if executable == SandboxedGit.executable {
+            (executable, arguments) = SandboxedGit.command(arguments, directory: directory)
+        }
         var outPipe: [Int32] = [-1, -1]
         var errPipe: [Int32] = [-1, -1]
         guard pipe(&outPipe) == 0 else {
@@ -225,7 +228,7 @@ extension DaemonServer {
         }
         gitArgs.append(contentsOf: arguments)
         runProcessAsync(
-            executable: Self.gitExecutablePath,
+            executable: SandboxedGit.executable,
             arguments: gitArgs,
             isMutatingWorktree: isMutatingWorktree,
             timeoutMs: timeoutMs,
