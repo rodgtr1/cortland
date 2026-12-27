@@ -342,9 +342,11 @@ extension DaemonServer {
         let config = sandboxConfig, home = daemonHomeDirectory(), environment = checkEnvironment()
         let controlSocket = self.config.controlSocketPath ?? "", daemonSocket = self.config.socketPath
         inBackground({ () -> Made in
-            // Turned off since, the sandbox a worker had still counts: its worktree was noted.
+            // As each ran, whatever [sandbox] says now. A run from before that
+            // was kept counts as sandboxed if anything says it may have been.
             let sandboxed = Queue.sandboxedWork(unit, Queue.loadItems(Queue.queueDir(root))) {
-                $0.sandbox && (config.enabled || (!$0.worktree.isEmpty && SandboxedGit.guards($0.worktree)))
+                if !$0.ranSandboxed.isEmpty { return $0.ranSandboxed != "false" }
+                return $0.sandbox && (config.enabled || (!$0.worktree.isEmpty && SandboxedGit.guards($0.worktree)))
             }
             let t = QI.tryMerge(root, head: head, target: target, cache: cache)
             if !t.ok { return Made(error: "git couldn't merge them: \(t.error)") }

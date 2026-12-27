@@ -371,13 +371,19 @@ extension DaemonServer {
         let run = queueRunner(root), qdir = Queue.queueDir(root)
         let items = Queue.loadItems(qdir)
         run.fixBranches = [:]
-        for it in items where !it.fixStarted.isEmpty && it.state == .done && !it.branch.isEmpty {
+        for var it in items where !it.fixStarted.isEmpty && it.state == .done && !it.branch.isEmpty {
             let unit = Queue.unitIdOf(it, items)
+            let pane = queueFixPane(unit, it)
+            // What it commits is the item's work too.
+            if it.ranSandboxed != "true", findSession(paneId: pane)?.sandbox != nil {
+                it.ranSandboxed = "true"
+                _ = Queue.saveItem(qdir, it)
+            }
             let gone = Queue.isStackId(unit) ? QI.stackOf(qdir, unit)?.dismissed == it.branch
                 : items.contains { $0.id == unit && $0.prDismissed == it.branch && $0.prDismissedCommit == it.acceptedCommit }
             if !gone {
                 run.fixBranches[it.branch] = QueueFixWatch(unit: unit, item: it, mark: queueBranchMark(root, it.branch),
-                                                           pane: queueFixPane(unit, it))
+                                                           pane: pane)
             }
         }
         queueFixWatchNext(root)

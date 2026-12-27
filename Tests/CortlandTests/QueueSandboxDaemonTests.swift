@@ -9,7 +9,7 @@ import XCTest
 class QueueSandboxDaemonCase: XCTestCase {
     fileprivate var fixture: SandboxFixture!
     private var processes: [Process] = []
-    private var window: DaemonTestClient?
+    fileprivate var window: DaemonTestClient?
 
     fileprivate var repo: String { fixture.workspace }
     /// Where the worker and its checks leave what they saw: `extra_rw` opens it.
@@ -252,12 +252,16 @@ class QueueSandboxDaemonCase: XCTestCase {
         chmod(repo + "/hooks/post-checkout", 0o755)
         try fixture.git("add", ".")
         try fixture.git("commit", "-qm", "hook")
-        try start(sandbox: sandbox, named: [
+        try start(sandbox: sandbox, named: mergeChecks)
+    }
+
+    fileprivate var mergeChecks: [(name: String, run: String)] {
+        [
             ("inside", "echo x > built && rm built && git log -1 --format=%s && pwd -P > '\(marks)/pwd'"),
             ("outside", "echo x > '\(fixture.root)/outside'"),
             ("ref", "git update-ref refs/heads/moved HEAD"),
             ("allowed", "echo x > '\(allowed)/file'"),
-        ])
+        ]
     }
 
     /// The merge check of `it`, as cortlandd answers it: each check's state by
@@ -284,6 +288,44 @@ class QueueSandboxDaemonCase: XCTestCase {
         let checks = try XCTUnwrap(result["checks"] as? [[String: Any]], text)
         let states = Dictionary(checks.map { ($0["name"] as? String ?? "", $0["state"] as? String ?? "") }, uniquingKeysWith: { $1 })
         return (states, (result["evidence"] as? [String: Any])?["sandboxed"] as? Bool, text)
+    }
+
+    /// cortlandd ends, and the next starts with `[sandbox] enabled` as given.
+    fileprivate func restart(sandbox: Bool) throws {
+        window?.close()
+        window = nil
+        for process in processes where process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
+        try start(sandbox: sandbox, named: mergeChecks)
+    }
+
+    /// An item whose worker, started by the queue, committed and reported;
+    /// then accepted, its worktree removed, and no list of sandboxed checkouts left.
+    fileprivate func ranAndAccepted() throws -> QueueItem {
+        try fixture.write("""
+        echo work > work.txt
+        git add work.txt && git commit -qm work
+        "$ctl" report "Did it."
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("\(id) is reported") { self.item(id).state == .review }
+        _ = try ctl("queue", "stop")
+        _ = try ctl("pane", "close", workerPane(id))
+        var it = item(id)
+        it.acceptedCommit = try head(it.branch)
+        it.state = .done
+        it.acceptedBy = "you"
+        try fixture.git("worktree", "remove", "--force", it.worktree)
+        try? FileManager.default.removeItem(atPath: fixture.home + "/.config/cortland/sandboxed-checkouts.json")
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), it) else { throw DaemonTestError("\(id) wasn't saved") }
+        // The check of the report wrote these.
+        for path in [fixture.root + "/outside", allowed + "/file"] { try? FileManager.default.removeItem(atPath: path) }
+        _ = try fixture.run(["/usr/bin/git", "update-ref", "-d", "refs/heads/moved"])
+        return it
     }
 
     /// What the merge checks changed outside their checkout.
@@ -370,6 +412,71 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
         XCTAssertEqual(got.states["ref"], "failed", got.output)
         XCTAssertEqual(try mergeChecksLeft(), [])
         XCTAssertNil(mark("hook"), "a hook ran in the checkout, outside the sandbox")
+    }
+
+    /// Run with the sandbox off, checked with it on: as it ran.
+    func testTurningTheSandboxOnLeavesEarlierWorksMergeChecksAsTheyWere() throws {
+        try startWithMergeChecks(sandbox: false)
+        let it = try ranAndAccepted()
+        XCTAssertEqual(it.ranSandboxed, "false")
+        try restart(sandbox: true)
+        let got = try mergeCheck(it)
+        XCTAssertEqual(Set(got.states.values), ["passed"], got.output)
+        XCTAssertEqual(got.sandboxed, false, got.output)
+    }
+
+    /// The other way, with nothing but the item to say so: its worktree is
+    /// gone, and no list names it. `QueueSandboxLiveTests` has a real worker.
+    func testTurningTheSandboxOffKeepsEarlierWorksMergeChecksInOne() throws {
+        try startWithMergeChecks(sandbox: false)
+        var thing = try accepted("Thing")
+        thing.ranSandboxed = "true"
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), thing) else { return XCTFail("it wasn't saved") }
+        var top = try accepted("On top", on: thing.branch, after: [thing.id])
+        top.ranSandboxed = "false"
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), top) else { return XCTFail("it wasn't saved") }
+        for it in [thing, top] {
+            let got = try mergeCheck(it)
+            XCTAssertEqual(got.sandboxed, true, got.output)
+            XCTAssertEqual(got.states["outside"], "failed", got.output)
+            XCTAssertEqual(try mergeChecksLeft(), [])
+        }
+    }
+
+    /// A fix's agent commits on the item's branch, so its sandbox counts too.
+    func testAFixsSandboxedAgentIsKeptOnItsItem() throws {
+        try startWithMergeChecks(sandbox: false)
+        var it = try accepted("Thing")
+        it.ranSandboxed = "false"
+        it.worktree = fixture.root + "/fix"
+        it.fixStarted = Queue.now()
+        try fixture.git("worktree", "add", "-q", it.worktree, it.branch)
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), it) else { return XCTFail("it wasn't saved") }
+        try restart(sandbox: false)  // which watches the fixes under way, from the first request
+        _ = try ctl("queue", "status")
+        let brief = "Fix \(it.id) with me: "
+        XCTAssertTrue(Queue.startsFix([brief], unit: it.id))
+        try XCTUnwrap(window).send(.spawn(SpawnRequest(
+            program: "/bin/sleep", args: ["60"], cwd: it.worktree, cols: 80, rows: 24,
+            meta: ["paneId": .string(UUID().uuidString.lowercased()), "argv": .array([.string("claude"), .string(brief)]),
+                   "sandbox": .bool(true), "sandboxRoot": .string(it.worktree)])))
+        try waitUntil("it's kept") { self.item(it.id).ranSandboxed == "true" }
+    }
+
+    func testHowAnItemRanIsKeptUntilARetry() throws {
+        var it = QueueItem(id: "q2222")
+        it.state = .review
+        it.ranSandboxed = "false"
+        XCTAssertEqual(try Queue.parseItem(Queue.renderItem(it), id: it.id).get().ranSandboxed, "false")
+        XCTAssertTrue(Queue.apply(&it, .sendBack))
+        XCTAssertEqual(it.ranSandboxed, "false")
+        // An agent can't say it of an item it adds.
+        var added = it
+        XCTAssertTrue(Queue.limitAgentItem(&added).contains("Cortland's run fields"))
+        XCTAssertEqual(added.ranSandboxed, "")
+        it.state = .review
+        XCTAssertTrue(Queue.apply(&it, .retry))
+        XCTAssertEqual(it.ranSandboxed, "")
     }
 
     func testAUnitIsSandboxedWhenAnyOfItsWorkWas() {
@@ -640,6 +747,22 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
             XCTAssertTrue((mark("pwd") ?? "").contains("/candidate-runs/\(it.id)-"), mark("pwd") ?? "")
             XCTAssertEqual(try mergeChecksLeft(), [])
             XCTAssertNil(mark("hook"))
+        }
+    }
+
+    /// A worker ran in a sandbox; then its worktree went, the list that named
+    /// it too, and the sandbox was turned off. Its merge checks stay in one,
+    /// and so do those of work built on it.
+    func testTurningTheSandboxOffKeepsARealWorkersMergeChecksInOne() throws {
+        try startWithMergeChecks(sandbox: true)
+        let it = try ranAndAccepted()
+        XCTAssertEqual(it.ranSandboxed, "true")
+        try restart(sandbox: false)
+        for unit in try [it, accepted("On top", sandbox: false, on: it.branch, after: [it.id])] {
+            let got = try mergeCheck(unit)
+            XCTAssertEqual(got.states, ["inside": "passed", "outside": "failed", "ref": "failed", "allowed": "failed"], got.output)
+            XCTAssertEqual(got.sandboxed, true, got.output)
+            XCTAssertEqual(try mergeChecksLeft(), [])
         }
     }
 

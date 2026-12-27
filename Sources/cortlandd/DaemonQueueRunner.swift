@@ -677,6 +677,7 @@ extension DaemonServer {
             fresh.base = base.branch
             fresh.baseCommit = baseCommit
             fresh.worktree = worktree
+            fresh.ranSandboxed = self.findSession(paneId: pane)?.sandbox != nil ? "true" : "false"
             Queue.apply(&fresh, .start)
             fresh.started = Queue.now()
             _ = Queue.saveItem(qdir, fresh)
@@ -1302,6 +1303,8 @@ extension DaemonServer {
             return done("\(id) changed while its worker was resuming")
         }
         it.workerId = workerId
+        // What an earlier worker did in a sandbox stays on the branch.
+        if findSession(paneId: pane)?.sandbox != nil { it.ranSandboxed = "true" }
         it.started = Queue.now()
         if automatic {
             Queue.restartRun(&it)
