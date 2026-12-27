@@ -634,7 +634,9 @@ class TabBarView: NSView {
 
         if delegate?.tabBarOffersSandbox == true {
             menu.addItem(.separator())
-            for open in SandboxedOpen.allCases where open == .tab || hasTerminal {
+            // The agent view takes no splits.
+            let splits = hasTerminal && tabs[safe: index]?.isAgentView != true
+            for open in SandboxedOpen.allCases where open == .tab || splits {
                 let item = NSMenuItem(title: open.title, action: #selector(sandboxMenuClicked(_:)), keyEquivalent: "")
                 item.target = self
                 item.tag = index

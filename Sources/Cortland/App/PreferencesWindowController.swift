@@ -535,9 +535,9 @@ class PreferencesWindowController: NSWindowController {
         )
         sandboxEnabledCheckbox.font = NSFont.systemFont(ofSize: 13)
         let sandboxHelp = Self.wrappingLabel(
-            "Queue workers run sandboxed when it's on, and new panes start sandboxed. A sandboxed pane writes only its repository or worktree, temporary folders, caches and agent state, and can't read your credentials. Agent edits in that repository apply without asking (auto_approve under [sandbox] in config.toml).",
+            "Queue workers run sandboxed when it's on, and new panes start sandboxed. A sandboxed pane writes only its repository or worktree (outside a repository, the folder it starts in), temporary folders, caches, agent state and any extra_rw folders. It can't read the keychain or folders such as ~/.ssh and ~/.aws, but it can read agent logins (in ~/.codex, for one) and a project's .env files. Agent edits in its workspace apply without asking (auto_approve under [sandbox] in config.toml).",
             fontSize: 11,
-            maxLines: 5,
+            maxLines: 8,
             preferredWidth: 420
         )
         sandboxNetworkCheckbox = NSButton(

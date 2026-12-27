@@ -305,9 +305,13 @@ offline**. Panes already open stay as they are. Sandboxed panes run only in
 What it blocks:
 
 - **Writing** anywhere but the pane's repository or worktree, temporary
-  folders, caches and agent state (`~/.claude`, `~/.codex` and the like).
-- **Reading** credentials, such as `~/.ssh`, `~/.aws`, `~/.gnupg`,
-  `~/.config/gh` and the keychain. The rest of your files stay readable.
+  folders, caches, agent state (`~/.claude`, `~/.codex` and the like) and your
+  `extra_rw` folders. Outside a repository, the folder the pane starts in is
+  writable instead (never your home folder or one above it).
+- **Reading** the keychain and known credential paths, such as `~/.ssh`,
+  `~/.aws`, `~/.gnupg` and `~/.config/gh` (unless you list one in `extra_rw` or
+  `extra_ro`). The rest of your files stay readable, including agent logins
+  (in `~/.codex` and `~/.claude`) and a project's `.env` files.
 - **Changing what runs later outside the sandbox**: git's config and hooks,
   and agents' settings, hooks and skills, are read-only.
 - **The network**, only for an offline pane, or for all of them with **Allow

@@ -86,6 +86,11 @@ final class PreferencesSandboxTests: XCTestCase {
             if index >= 0 { menu.performActionForItem(at: index) }
         }
         XCTAssertEqual(host.asked, [.tab, .split, .offlineSplit])
+
+        let agentView = TabModel()
+        agentView.isAgentView = true
+        bar.updateTabs([agentView], activeIndex: 0)
+        XCTAssertEqual(bar.menu(forTab: 0).items.map(\.title).filter(titles.contains), ["New Sandboxed Tab"])
     }
 
     func testAPaneHeaderSaysItIsSandboxed() {

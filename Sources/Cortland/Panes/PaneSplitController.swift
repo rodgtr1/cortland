@@ -993,7 +993,8 @@ final class PaneHeaderView: NSView {
         sandboxLabel.textColor = Theme.shared.current.blue
         sandboxLabel.toolTip = sandbox.map {
             "Runs in a sandbox: writes only \($0.root.isEmpty ? "temporary folders" : $0.root + ", temporary folders"), "
-                + "caches and agent state, and can't read your credentials."
+                + "caches, agent state and any extra_rw folders. Can't read the keychain or folders such as ~/.ssh, "
+                + "but can read agent logins and .env files."
         }
         statusLabel.textColor = task.map { Self.color(for: $0.tone) } ?? AppTheme.mutedText
         toolTip = "Pane id \(fullID)"
