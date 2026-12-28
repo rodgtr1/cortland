@@ -954,16 +954,9 @@ final class AgentDashboardViewController: NSViewController {
         if let kept = row.keptProof {
             return kept.task != nil || kept.tab.isEmpty ? "Pane closed" : "Pane closed · was in tab “\(kept.tab)”"
         }
-        let clock = elapsedString(since: row.since, now: now)
-        var status: String
-        switch row.statusBucket ?? row.bucket {
-        case .asking: status = "Needs input · \(clock)"
-        case .approval: status = "Edit waiting for review"
-        case .failed: status = "Command failed · \(clock)"
-        case .done: status = "Done · \(clock)"
-        case .working: status = "Working · \(clock)"
-        case .quiet: status = "Idle"
-        }
+        let bucket = row.statusBucket ?? row.bucket
+        var status = bucketWord(bucket)
+        if bucket != .approval && bucket != .quiet { status += " · \(elapsedString(since: row.since, now: now))" }
         if let note = row.workerNote { status += " · \(note)" }
         // The task, once: on its lead, or on a worker whose lead isn't listed.
         if row.depth == 0, let task = row.task { status += "  ·  \(task)" }
@@ -999,6 +992,18 @@ final class AgentDashboardViewController: NSViewController {
 
     /// "○" for a worker with no pane, else "●". Internal for unit tests.
     static func dotText(_ row: Row) -> String { row.headless ? "○" : "●" }
+
+    /// What a row says its agent is doing; the queue panel says it of a lead too.
+    static func bucketWord(_ bucket: AgentInbox.Bucket) -> String {
+        switch bucket {
+        case .asking: return "Needs input"
+        case .approval: return "Edit waiting for review"
+        case .failed: return "Command failed"
+        case .done: return "Done"
+        case .working: return "Working"
+        case .quiet: return "Idle"
+        }
+    }
 
     static func bucketColor(_ bucket: AgentInbox.Bucket) -> NSColor {
         switch bucket {

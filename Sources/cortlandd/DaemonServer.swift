@@ -92,6 +92,8 @@ final class Session {
     var agentState: AgentState = .idle
     var agentStateChangedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     var hookAuthoritative = false
+    /// `runsAgent` when a queue's lead was last looked at (`queueLeadSawState`).
+    var ranAgent = false
     var gated = false
     var staleHelper = false
     var oscParser = ShellIntegrationParser()
@@ -1152,6 +1154,7 @@ final class DaemonServer {
             return
         }
         session.exit = (code, now())
+        queueLeadChanged(session)
         // Kept up to a day for a window to show how it ended: its last
         // output, not the whole replay (up to 4 MB, for each of 64).
         session.replay.keepLast(Self.exitedReplayBytes)
@@ -1197,6 +1200,7 @@ final class DaemonServer {
             checksShown[session.paneId] = nil
             resolveStatusWaiters(sessionId: session.id, newState: nil, closed: true)
             resolveOutputWaitersOnClose(sessionId: session.id)
+            queueLeadChanged(session)
             if !paneStillOpen {
                 onWorkerSessionClosed(paneId: session.paneId)
             }

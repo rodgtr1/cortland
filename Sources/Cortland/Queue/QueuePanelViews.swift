@@ -513,6 +513,138 @@ final class QueueDotView: NSView {
     }
 }
 
+/// "Lead: ● Plan search work · idle": a queue lead's pane, which a click goes
+/// to. Its state follows the pane's by itself, without a rebuild of the panel.
+final class QueueLeadLine: NSView {
+    static let tip = "Go to the lead: this stack's workers ask it first"
+
+    private let pane: UUID
+    private let state: (UUID) -> AgentState?
+    private let onClick: () -> Void
+    private let name: NSTextField
+    private let dot: NSTextField
+    private let status: NSTextField
+    private weak var pressHolder: QueuePressHolder?
+
+    init(pane: UUID, label: String, wide: Bool, state: @escaping (UUID) -> AgentState?, onClick: @escaping () -> Void) {
+        self.pane = pane
+        self.state = state
+        self.onClick = onClick
+        func text(_ s: String) -> NSTextField {
+            let l = QueueUI.label(s, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false)
+            l.toolTip = nil
+            return l
+        }
+        let lead = text("Lead:")
+        name = text(label)
+        status = text("")
+        dot = QueueUI.label("\u{25CF}", size: SidebarText.size(8), wraps: false)
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        for l in [lead, dot, status] { l.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        let row = QueueUI.hstack([lead, dot, name, status], spacing: 4)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: topAnchor),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+        toolTip = Self.tip
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        showState()
+        NotificationCenter.default.addObserver(self, selector: #selector(stateChanged(_:)), name: .paneAgentStateChanged, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func stateChanged(_ n: Notification) {
+        if (n.object as? PaneModel)?.id == pane { showState() }
+    }
+
+    private func showState() {
+        let bucket = state(pane).map { AgentInbox.bucket(state: $0, approvalWaiting: false, commandFailed: false) }
+        dot.textColor = AgentDashboardViewController.bucketColor(bucket ?? .quiet)
+        status.stringValue = bucket.map { "\u{B7} " + AgentDashboardViewController.bucketWord($0).lowercased() } ?? ""
+        status.isHidden = bucket == nil
+        setAccessibilityLabel(["Lead: \(name.stringValue)", status.stringValue].filter { !$0.isEmpty }.joined(separator: " "))
+    }
+
+    /// The whole line is the target, its labels included.
+    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+
+    override func mouseDown(with event: NSEvent) {
+        pressHolder = queuePressHolder
+        pressHolder?.queuePress(true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        pressHolder?.queuePress(false)
+        pressHolder = nil
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick() }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick()
+        return true
+    }
+}
+
+/// Text with a button beside it, or under it where both don't fit on a line.
+final class QueueTextWithButton: NSView {
+    override var isFlipped: Bool { true }
+
+    private let text: NSTextField
+    private let button: NSView
+    private var height: CGFloat = 0
+
+    init(_ text: NSTextField, button: NSView) {
+        self.text = text
+        self.button = button
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        for v in [text, button] {
+            v.translatesAutoresizingMaskIntoConstraints = true
+            addSubview(v)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: height) }
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 0, let cell = text.cell else { return }
+        func size(_ width: CGFloat) -> NSSize {
+            let s = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 10_000))
+            return NSSize(width: ceil(s.width), height: ceil(s.height))
+        }
+        // A label's frame reaches past its text at both ends: its text lines up with what's around it.
+        let inset = text.alignmentRectInsets, ends = inset.left + inset.right
+        let b = button.fittingSize, line = size(10_000), gap: CGFloat = 6
+        let new: CGFloat
+        if line.width - ends + gap + b.width <= bounds.width {
+            new = max(line.height, b.height)
+            text.frame = NSRect(x: -inset.left, y: (new - line.height) / 2, width: line.width, height: line.height)
+            button.frame = NSRect(x: line.width - ends + gap, y: (new - b.height) / 2, width: b.width, height: b.height)
+        } else {
+            let h = size(bounds.width + ends).height
+            text.frame = NSRect(x: -inset.left, y: 0, width: bounds.width + ends, height: h)
+            button.frame = NSRect(x: 0, y: h + 4, width: min(b.width, bounds.width), height: b.height)
+            new = h + 4 + b.height
+        }
+        if abs(new - height) > 0.5 {
+            height = new
+            invalidateIntrinsicContentSize()
+        }
+    }
+}
+
 /// A flipped stack's document view, so the panel scrolls from the top.
 final class QueueFlippedView: NSView {
     override var isFlipped: Bool { true }

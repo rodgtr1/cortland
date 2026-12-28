@@ -911,6 +911,7 @@ extension DaemonServer {
         } else if session.runsAgent, mailOutbox[session.paneId] != nil {
             flushOutbox(session.paneId)
         }
+        queueLeadSawState(session)
         // Push every socket hook report (even repeated states or "gated") with its
         // raw token and stale-helper metadata so the window's AgentStateDetector
         // preserves escalationWatch and stale-helper notices. Tag OSC-originated
@@ -1000,6 +1001,7 @@ extension DaemonServer {
         onSessionAgentStateChanged(session, newState: newState, emitWorkerEvent: emitWorkerEvent)
         checksSawState(session, from: previous, to: newState)
         proofSawState(session, from: previous, to: newState)
+        queueLeadSawState(session)
 
         pushStateEvent([
             "kind": .string("agent_state"),
@@ -1472,6 +1474,7 @@ extension DaemonServer {
                 return
             }
             session.meta["name"] = normalizedName.isEmpty ? nil : .string(normalizedName)
+            queueLeadChanged(session)
             pushStateEvent([
                 "kind": .string("pane_renamed"),
                 "sessionId": .string(session.id),

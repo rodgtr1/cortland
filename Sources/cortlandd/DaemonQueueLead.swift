@@ -24,6 +24,49 @@ extension DaemonServer {
         return lp
     }
 
+    /// queue_list's (a stack's) and queue_show's lead_pane: the pane the item's
+    /// questions go to, or its lead's own when they'd come to you; nil with no
+    /// lead. Reading it moves nothing.
+    func queueLeadPaneJSON(_ item: QueueItem) -> JSONValue? {
+        let lead = Queue.leadOf(item)
+        guard !lead.isEmpty else { return nil }
+        let state = queueLeadPaneState(item, workerPane: queueWorkerPane(item))
+        let movedTo = Queue.routeToLead(item, state).movedTo
+        let moved = !movedTo.isEmpty
+        let pane = moved ? movedTo : lead
+        var o: [String: JSONValue] = ["pane": .string(pane), "label": .string(senderLabel(paneId: pane)),
+                                      "open": .bool(moved || state.live), "agent": .bool(moved || state.agent)]
+        if moved { o["moved"] = .bool(true) }
+        return .object(o)
+    }
+
+    /// An agent started or stopped in a session: a state change alone isn't
+    /// that, so a lead's turns don't reload the queue.
+    func queueLeadSawState(_ session: Session) {
+        let runs = session.runsAgent
+        guard runs != session.ranAgent else { return }
+        session.ranAgent = runs
+        queueLeadChanged(session)
+    }
+
+    /// A session's agent came or went, it closed, or it was renamed: the
+    /// queues it leads, or whose lead's conversation it has, say so (lead_pane).
+    func queueLeadChanged(_ session: Session) {
+        guard queueEnabled, !queueRunners.isEmpty else { return }
+        let pane = session.paneId
+        let conversation = Queue.launchConversation((session.meta["argv"]?.arrayValue ?? []).compactMap(\.stringValue))
+        // After what brought us here: the session may still be on its way out.
+        checksLater.append { [weak self] in
+            guard let self else { return }
+            for root in self.queueRunners.keys where Queue.loadItems(Queue.queueDir(root)).contains(where: {
+                $0.state != .done && $0.state != .dropped && !Queue.leadOf($0).isEmpty
+                    && (Queue.leadOf($0) == pane || (!conversation.isEmpty && $0.leadConversation == conversation))
+            }) {
+                self.queueChanged(root)
+            }
+        }
+    }
+
     /// A worker's question: to its item's lead first, else yours with why.
     /// `question` is the whole question.
     func queueRouteQuestion(_ root: String, _ item: inout QueueItem, workerPane: String, question: String) {

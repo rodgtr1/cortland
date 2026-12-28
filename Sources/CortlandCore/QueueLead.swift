@@ -123,6 +123,14 @@ extension Queue {
         return QueueLeadRoute(toLead: true)
     }
 
+    /// The item whose lead is the stack's: its first unfinished one, in the
+    /// stack's order (Change lead leaves finished items' alone). nil once all are finished.
+    public static func leadItem(of stack: QueueStack, items: [QueueItem]) -> QueueItem? {
+        let mine = panelOrder(items).filter { $0.stack == stack.id }
+        let listed = stack.items.compactMap { id in mine.first { $0.id == id } }
+        return (listed + mine.filter { !stack.items.contains($0.id) }).first { $0.state != .done && $0.state != .dropped }
+    }
+
     /// The note logged when the lead moves to another pane: "lead moved from
     /// pane <from> to pane <to>: <why>" ("same conversation" when the
     /// question followed it, "set by you" for queue_set_lead).
