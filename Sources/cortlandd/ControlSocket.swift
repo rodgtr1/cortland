@@ -483,6 +483,7 @@ extension DaemonServer {
             pendingPaneRuns.remove(at: idx)
             if let session = sessions[run.sessionId], session.exit == nil, session.master >= 0 {
                 let cr = Data("\r".utf8)
+                boxReceived(cr, for: session)
                 handleSessionInput(cr, for: session)
                 writeInput(cr, to: session)
             }
@@ -1498,6 +1499,7 @@ extension DaemonServer {
             let bytes = action == "pane_run"
                 ? TerminalPaste.encode(text, bracketed: session.pasteMode.enabled)
                 : Data(text.utf8)
+            boxReceived(bytes, for: session)
             handleSessionInput(bytes, for: session)
             writeInput(bytes, to: session)
             if action == "pane_send_text" {
@@ -1521,6 +1523,7 @@ extension DaemonServer {
                 replyControl(client, ipcFail("Unsupported key: \(key)"))
                 return
             }
+            boxReceived(bytes, for: session)
             handleSessionInput(bytes, for: session)
             writeInput(bytes, to: session)
             replyControl(client, ipcOk())

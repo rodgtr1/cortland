@@ -1,3 +1,4 @@
+import Network
 import Sparkle
 import XCTest
 @testable import Cortland
@@ -178,7 +179,8 @@ final class SoftwareUpdateTests: XCTestCase {
     func testSparkleTellsTheUpdater() {
         let updater = SoftwareUpdater.shared
         for name in ["updater:didExtractUpdate:", "updater:willInstallUpdate:",
-                     "updater:userDidMakeChoice:forUpdate:state:", "updater:didAbortWithError:"] {
+                     "updater:userDidMakeChoice:forUpdate:state:", "updater:didAbortWithError:",
+                     "versionComparatorForUpdater:"] {
             XCTAssertTrue(updater.responds(to: Selector(name)), name)
         }
     }
@@ -296,6 +298,116 @@ final class SoftwareUpdateTests: XCTestCase {
         XCTAssertEqual(try launchctlCalls(installing: try builtBundle(release: true)), [])
     }
 
+    // MARK: - What gets offered
+
+    /// What a check finds for an app stamped `build` at `shortVersion`, in a feed
+    /// holding these releases: Sparkle's own check, with the comparator the app
+    /// gives it. The feed is served from this process, to this machine only.
+    @MainActor
+    private func offered(to shortVersion: String, build: String,
+                         releases: [String]) async throws -> OfferProbe {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("offer-\(UUID().uuidString)")
+        let app = temp.appendingPathComponent("Cortland.app")
+        try FileManager.default.createDirectory(
+            at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+
+        let items = try releases.map { release in
+            """
+            <item>
+                <title>\(release)</title>
+                <sparkle:version>\(try buildNumber(for: release))</sparkle:version>
+                <sparkle:shortVersionString>\(release)</sparkle:shortVersionString>
+                <enclosure url="https://example.invalid/\(release).dmg" length="1" type="application/octet-stream" sparkle:edSignature="\(Data(count: 64).base64EncodedString())"/>
+            </item>
+            """
+        }
+        let server = try await serve("""
+        <?xml version="1.0"?>
+        <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+        <channel>\(items.joined())</channel></rss>
+        """)
+        let feed = try XCTUnwrap(URL(string: "http://127.0.0.1:\(try XCTUnwrap(server.port).rawValue)/appcast.xml"))
+
+        var plist = try repoInfoPlist
+        // One ID for every run: the empty preferences file outlives the test.
+        let identifier = "app.cortland.test.offer"
+        UserDefaults.standard.removePersistentDomain(forName: identifier)
+        plist["CFBundleIdentifier"] = identifier
+        plist["CFBundleShortVersionString"] = shortVersion
+        plist["CFBundleVersion"] = build
+        plist["SUEnableAutomaticChecks"] = false
+        try (plist as NSDictionary).write(to: app.appendingPathComponent("Contents/Info.plist"))
+        addTeardownBlock {
+            UserDefaults.standard.removePersistentDomain(forName: identifier)
+            try? FileManager.default.removeItem(at: temp)
+        }
+
+        let bundle = try XCTUnwrap(Bundle(url: app))
+        let probe = OfferProbe(feed: feed, finished: expectation(description: "\(shortVersion) (\(build))"))
+        let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle,
+                                 userDriver: SPUStandardUserDriver(hostBundle: bundle, delegate: nil),
+                                 delegate: probe)
+        try updater.start()
+        updater.checkForUpdateInformation()
+        await fulfillment(of: [probe.finished], timeout: 20)
+        return probe
+    }
+
+    /// Answers every request on a free loopback port with `body`.
+    @MainActor
+    private func serve(_ body: String) async throws -> NWListener {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        let response = Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)".utf8)
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: .global())
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { _, _, _, _ in
+                connection.send(content: response, isComplete: true,
+                                completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        let ready = expectation(description: "listening")
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+        listener.start(queue: .global())
+        addTeardownBlock { listener.cancel() }
+        await fulfillment(of: [ready], timeout: 5)
+        return listener
+    }
+
+    @MainActor
+    func testASourceBuildIsNotOfferedTheReleaseItWasBuiltFromOrAnOlderOne() async throws {
+        // A commit can be all digits, above or below the release numbers.
+        for build in ["e6b9da3", "e6b9da3-20261227173000", "0032451", "4512345"] {
+            let same = try await offered(to: "1.1.1", build: build, releases: ["1.1.1"])
+            XCTAssertNil(same.found, build)
+            // Sparkle's "You’re up to date!", as Check for Updates… shows it.
+            XCTAssertEqual(same.notFoundReason, .onLatestVersion, build)
+
+            let older = try await offered(to: "1.1.1", build: build, releases: ["1.1.0"])
+            XCTAssertNil(older.found, build)
+            XCTAssertEqual(older.notFoundReason, .onNewerThanLatestVersion, build)
+        }
+    }
+
+    @MainActor
+    func testASourceBuildIsOfferedAHigherRelease() async throws {
+        for build in ["e6b9da3", "4512345"] {
+            let probe = try await offered(to: "1.1.1", build: build, releases: ["1.1.0", "1.1.1", "1.1.2"])
+            XCTAssertEqual(probe.found, "10102", build)
+        }
+    }
+
+    @MainActor
+    func testAReleaseBuildIsOfferedWhatItWasBefore() async throws {
+        let newer = try await offered(to: "1.1.1", build: "10101", releases: ["1.1.1", "1.1.2"])
+        XCTAssertEqual(newer.found, "10102")
+        let same = try await offered(to: "1.1.1", build: "10101", releases: ["1.1.1"])
+        XCTAssertNil(same.found)
+        XCTAssertNil(SourceBuildVersionComparator(
+            infoDictionary: ["CFBundleShortVersionString": "1.1.1", "CFBundleVersion": "10101"]))
+    }
+
     // MARK: - Appcast shape
 
     /// A golden copy of what `scripts/make-appcast.sh` emits, captured from a
@@ -352,6 +464,40 @@ final class SoftwareUpdateTests: XCTestCase {
         let item = try XCTUnwrap(AppcastProbe.parseFirstItem(unsigned))
         XCTAssertNil(item.edSignature)
         XCTAssertEqual(item.version, "500", "the rest of the item still parses")
+    }
+}
+
+/// Gives Sparkle the app's comparator and a feed on disk, and notes what a
+/// check came to.
+@MainActor
+private final class OfferProbe: NSObject, SPUUpdaterDelegate {
+    let feed: URL
+    let finished: XCTestExpectation
+    private(set) var found: String?
+    private(set) var notFoundReason: SPUNoUpdateFoundReason?
+
+    init(feed: URL, finished: XCTestExpectation) {
+        self.feed = feed
+        self.finished = finished
+    }
+
+    func feedURLString(for updater: SPUUpdater) -> String? { feed.absoluteString }
+
+    func versionComparator(for updater: SPUUpdater) -> (any SUVersionComparison)? {
+        SoftwareUpdater.shared.versionComparator(for: updater)
+    }
+
+    func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        found = item.versionString
+    }
+
+    func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: any Error) {
+        let reason = (error as NSError).userInfo[SPUNoUpdateFoundReasonKey] as? NSNumber
+        notFoundReason = reason.flatMap { SPUNoUpdateFoundReason(rawValue: OSStatus($0.intValue)) }
+    }
+
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
+        finished.fulfill()
     }
 }
 

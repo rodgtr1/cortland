@@ -225,14 +225,39 @@ public enum QueueExplain {
                 else { setNext("review", "Look at what changed since.") }
             }
         } else if outcome == "fail" {
-            let fresh = labelsOf(failures, "regression")
-            let n = counts["regression"] ?? 0
-            let rest = failures.count - n
-            say("fail", "danger", "\(plural(n, "new failure", "new failures")) against the base",
+            // Checks whose tool couldn't start its own sandbox were kept from the worker.
+            let nested = last["nested_sandbox"]?.objectValue ?? [:]
+            let heldChecks = (nested["checks"]?.arrayValue ?? []).compactMap(\.stringValue)
+            let heldWhy = str(nested, "why")
+            if !heldChecks.isEmpty {
+                failures = failures.map { v in
+                    var f = v.objectValue ?? [:]
+                    guard heldChecks.contains(str(f, "check")) else { return v }
+                    f["why"] = .string("kept for you, not sent: \(heldWhy)")
+                    return .object(f)
+                }
+            }
+            let sent = failures.filter { !heldChecks.contains(str($0.objectValue ?? [:], "check")) }
+            let fresh = labelsOf(sent, "regression")
+            let n = sent.filter { str($0.objectValue ?? [:], "class") == "regression" }.count
+            let rest = sent.count - n
+            let heldText = heldChecks.joined(separator: ", ")
+            say("fail", "danger", "\(plural(n, "new failure", "new failures")) against the base"
+                    + (heldChecks.isEmpty ? "" : ", and a tool couldn't start its own sandbox"),
                 "\(fresh) \(n == 1 ? "fails" : "fail") here and \(n == 1 ? "passes" : "pass") on the pinned base \(baseText)."
-                    + (rest > 0 ? " \(plural(rest, "other failure", "other failures")) kept for review, not sent." : ""))
-            if state == "running" { setNext("worker", "The worker has the new failures (its automatic round).") }
-            else { setNext("review", "The automatic round is used: send it back with what to fix, or retry or drop it.") }
+                    + (rest > 0 ? " \(plural(rest, "other failure", "other failures")) kept for review, not sent." : "")
+                    + (heldChecks.isEmpty ? "" : " Not sent, for your decision: \(heldText). \(heldWhy)"))
+            let yours = heldChecks.isEmpty ? "" : " Yours (\(heldText)): turn that tool's sandbox off, or retry it unsandboxed."
+            if state == "running" {
+                setNext("worker", (heldChecks.isEmpty ? "The worker has the new failures (its automatic round)."
+                    : "The worker has \(fresh) (its automatic round).") + yours)
+            } else {
+                setNext("review", "The automatic round is used: send it back with what to fix, or retry or drop it." + yours)
+            }
+        } else if outcome == "nested_sandbox" {
+            say(outcome, "needs", "Checks failed: a tool couldn't start its own sandbox",
+                str(item, "reason") + " Nothing went to the worker.")
+            setNext("review", "Yours: turn that tool's sandbox off, or retry it unsandboxed.")
         } else if outcome == "not_new" || outcome == "unknown" {
             let old = labelsOf(failures, "baseline")
             let unknown = labelsOf(failures, "unknown")

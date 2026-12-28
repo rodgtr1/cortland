@@ -65,6 +65,36 @@ nonisolated struct PendingInstall: Sendable, Equatable {
     }
 }
 
+/// A build made from source keeps the release's short version, but its
+/// `CFBundleVersion` is the commit, which Sparkle ranks below any release
+/// number. This compares such a build as the release its short version names, so
+/// only a release with a higher short version counts as newer.
+nonisolated final class SourceBuildVersionComparator: NSObject, SUVersionComparison {
+    private let hostVersion: String
+    private let releaseNumber: String
+
+    /// `nil` for a release, whose `CFBundleVersion` is already that number
+    /// (major × 10000 + minor × 100 + patch, docs/release-baseline.md).
+    init?(infoDictionary: [String: Any]?) {
+        guard let hostVersion = infoDictionary?["CFBundleVersion"] as? String,
+              let short = infoDictionary?["CFBundleShortVersionString"] as? String
+        else { return nil }
+        let parts = short.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        let releaseNumber = String(parts[0] * 10_000 + parts[1] * 100 + parts[2])
+        // Not "is it all digits": a commit hash can be.
+        guard hostVersion != releaseNumber else { return nil }
+        self.hostVersion = hostVersion
+        self.releaseNumber = releaseNumber
+    }
+
+    func compareVersion(_ versionA: String, toVersion versionB: String) -> ComparisonResult {
+        SUStandardVersionComparator.default.compareVersion(
+            versionA == hostVersion ? releaseNumber : versionA,
+            toVersion: versionB == hostVersion ? releaseNumber : versionB)
+    }
+}
+
 /// Owns the Sparkle updater for the app's lifetime.
 ///
 /// Sparkle's defaults are kept as they come: it asks on first launch before
@@ -115,6 +145,12 @@ final class SoftwareUpdater: NSObject {
 }
 
 extension SoftwareUpdater: SPUUpdaterDelegate {
+    /// Sparkle deprecates custom comparators, but picking the item ourselves
+    /// (`bestValidUpdate`) isn't enough: it still compares the pick this way.
+    func versionComparator(for updater: SPUUpdater) -> (any SUVersionComparison)? {
+        SourceBuildVersionComparator(infoDictionary: updater.hostBundle.infoDictionary)
+    }
+
     func updater(_ updater: SPUUpdater, didExtractUpdate item: SUAppcastItem) {
         pendingInstall.installerHasUpdate()
     }

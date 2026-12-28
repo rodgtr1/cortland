@@ -51,7 +51,8 @@ final class SandboxLaunchTests: XCTestCase {
     }
 
     func testWithoutARequestNothingChanges() {
-        let plain = plan(environment: ["SECRET=x", "CORTLAND_SANDBOX=1", "CORTLAND_SANDBOX_ROOT=/old"], sandboxed: false)
+        let plain = plan(environment: ["SECRET=x", "PATH=/bin", "CORTLAND_SANDBOX=1", "CORTLAND_SANDBOX_ROOT=/old",
+                                       "CORTLAND_SANDBOX_SHIM_DIR=/old"], sandboxed: false)
         XCTAssertEqual(plain.executable, "/bin/zsh")
         XCTAssertEqual(plain.execName, "-zsh")
         XCTAssertNil(plain.sandbox)
@@ -59,6 +60,8 @@ final class SandboxLaunchTests: XCTestCase {
         XCTAssertEqual(value("SECRET", plain), "x")
         XCTAssertNil(value("CORTLAND_SANDBOX", plain), "inherited from a sandboxed pane")
         XCTAssertNil(value("CORTLAND_SANDBOX_ROOT", plain))
+        XCTAssertNil(value("CORTLAND_SANDBOX_SHIM_DIR", plain))
+        XCTAssertEqual(value("PATH", plain), "/bin")
     }
 
     func testOnlyAllowedVariablesGetIn() {
@@ -66,7 +69,8 @@ final class SandboxLaunchTests: XCTestCase {
         config.env = ["API_KEY"]
         let inside = plan(config, environment: ["PATH=/bin", "LC_ALL=C", "TOKEN=t", "API_KEY=k", "CORTLAND_DAEMON_SOCKET=/d",
                                                 "TMPDIR=\(fixture.userFolder)/T"])
-        for (name, wanted) in ["PATH": "/bin", "LC_ALL": "C", "API_KEY": "k", "TERM": "xterm-256color",
+        let shims = fixture.home + "/.config/cortland/sandbox-shims"
+        for (name, wanted) in ["PATH": shims + ":/bin", "CORTLAND_SANDBOX_SHIM_DIR": shims, "LC_ALL": "C", "API_KEY": "k", "TERM": "xterm-256color",
                                "CODEX_CA_CERTIFICATE": "/etc/ssl/cert.pem", "CORTLAND_SOCKET_PATH": fixture.controlSocket] {
             XCTAssertEqual(value(name, inside), wanted, name)
         }
@@ -784,6 +788,37 @@ final class SandboxDaemonLiveTests: XCTestCase {
         XCTAssertEqual(try self.info(Self.source) as NSDictionary, ["pane_id": Self.source, "sandboxed": false])
         let (plain, _) = try split()
         try type("echo out > ~/plain; echo plain-$?", in: plain, until: "plain-0")
+    }
+
+    /// SwiftPM's own sandbox can't start in the pane's; the control is the
+    /// same build without the shim.
+    @MainActor
+    func testSwiftBuildsInASandboxedPane() throws {
+        try fixture.makeSwiftPackage(fixture.workspace + "/tiny")
+        try ShellIntegration.installSandboxShims(home: fixture.home)
+        try fixture.write(ShellIntegration.zshScript, to: fixture.root + "/cortland.zsh")
+        try fixture.write("PS1='ready$ '\nsource \(fixture.root)/cortland.zsh\n", to: fixture.home + "/.zshrc")
+        let out = fixture.workspace + "/out"
+        func build(_ swift: String, _ tag: String, in pane: String) throws -> String {
+            _ = try ctl(["pane", "run", pane, "cd \(fixture.workspace)/tiny; rm -rf .build; { whence -p swift; \(swift) build; "
+                + "echo status=$?; } > \(out)-\(tag) 2>&1; mv \(out)-\(tag) \(out)-\(tag).done"])
+            try waitUntil("\(tag) ends: \(fixture.read(out + "-" + tag) ?? "")", timeout: 90) {
+                self.fixture.read("\(out)-\(tag).done") != nil
+            }
+            return fixture.read("\(out)-\(tag).done") ?? ""
+        }
+        let (pane, _) = try split("--sandbox")
+        let built = try build("swift", "shim", in: pane)
+        XCTAssertTrue(built.hasPrefix(PaneLaunch.sandboxShimDirectoryPath(home: fixture.home) + "/swift\n"), built)
+        XCTAssertTrue(built.hasSuffix("status=0\n"), built)
+        let control = try build("/usr/bin/swift", "control", in: pane)
+        XCTAssertTrue(control.contains("sandbox_apply: Operation not permitted"), control)
+        XCTAssertFalse(control.hasSuffix("status=0\n"), control)
+
+        let (plain, _) = try split()
+        let outside = try build("swift", "plain", in: plain)
+        XCTAssertTrue(outside.hasPrefix("/usr/bin/swift\n"), outside)
+        XCTAssertTrue(outside.hasSuffix("status=0\n"), outside)
     }
 
     func testNoNetworkImpliesTheSandbox() throws {

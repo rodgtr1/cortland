@@ -250,7 +250,7 @@ extension Queue {
             var parts = ["\(n). \(withoutPhase(it.title))"]
             let v = verdictLabel(it.verdict)
             if !v.isEmpty { parts.append(it.reviewModel.isEmpty ? "review: \(v)" : "review (\(it.reviewModel)): \(v)") }
-            if it.acceptedBy == "agent" { parts.append("accepted by agent") } else if it.acceptedBy == "you" { parts.append("accepted by you") }
+            if it.acceptedBy == "agent" { parts.append("accepted by agent") } else if it.acceptedBy == "lead" { parts.append("accepted by its lead") } else if it.acceptedBy == "you" { parts.append("accepted by you") }
             if !it.reviewedCommit.isEmpty { parts.append("commits since \(sha7(it.reviewedCommit)) are from a fix, not reviewed") }
             out.append(parts.joined(separator: " · "))
             let signoff = trimmed(it.verdictText)

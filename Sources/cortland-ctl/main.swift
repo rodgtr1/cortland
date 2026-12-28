@@ -969,6 +969,13 @@ struct CortlandCtl {
         case "ready", "unready", "resume", "accept", "decide":
             request["action"] = "queue_" + sub
             try needId(sub == "ready" ? "an item or stack id" : "an item id")
+            // --for <key>: from the item's lead, a verdict it was given.
+            if sub == "accept" && args.count > 2 && args[2] == "--for" {
+                if args.count < 5 { throw CLIError("queue accept --for takes the verdict's key, then why it's done") }
+                request["for"] = args[3]
+                request["text"] = try textArgument(Array(args.dropFirst(4)))
+                break
+            }
             if args.count > 2 { throw CLIError("queue \(sub) takes one id") }
         case "retry":
             request["action"] = "queue_retry"
@@ -986,6 +993,12 @@ struct CortlandCtl {
             request["action"] = "queue_send_back"
             try needId("an item id and your feedback")
             if args.count < 3 { throw CLIError("queue send-back requires your feedback (or - to read it from stdin)") }
+            // --for <key>: from the item's lead, a verdict it was given.
+            if args[2] == "--for" {
+                if args.count < 5 { throw CLIError("queue send-back --for takes the verdict's key, then the feedback") }
+                request["for"] = args[3]
+                args.removeSubrange(2...3)
+            }
             request["text"] = try textArgument(Array(args.dropFirst(2)))
         case "verdict":
             // The item's reviewer's, from its pane: accept | follow_ups | send_back | needs_you.
@@ -1575,6 +1588,12 @@ struct CortlandCtl {
                               question, or hand it to the person (scope changes, product choices);
                               --reply: the reply you propose, which they edit and send themselves;
                               --for: the question it's for, as the question's message gives it
+          queue send-back <id> --for <key> <feedback | ->
+          queue accept <id> --for <key> <why | ->
+          queue escalate <id> --for <key> <why | -> [--reply <feedback>]
+                              from the item's lead only, once: decide a reviewer's send back past the
+                              automatic rounds, with the key its message gives (accept: only where the
+                              person let an agent accept)
           queue draft <id> <answer | -> --why <text>   queue draft <id> --yours <why>
                               from the pane Cortland asked to draft (Ask an agent): your draft goes to the
                               person's answer box, not the worker; --yours: it's theirs to decide, and why

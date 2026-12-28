@@ -851,26 +851,46 @@ extension RiskScan {
     /// Reads only. Blocks on git: call it off the main thread.
     public static func captureHooks(root: String, git: RiskGit = RiskGitRunner.live) -> RiskHooksState {
         var s = RiskHooksState()
-        guard let dirs = git(root, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--git-path", "hooks"]),
+        guard let dirs = git(root, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]),
               dirs.succeeded else { return s }
         let paths = dirs.stdout.split(separator: "\n").map(String.init)
-        guard paths.count == 3 else { return s }
+        guard paths.count == 2 else { return s }
         let top = Verify.cleanPath(paths[0])
         let shared = Verify.cleanPath(paths[1]) + "/hooks"
-        // Where git looks: core.hooksPath when it's set.
-        let used = Verify.cleanPath(paths[2])
+
+        guard let config = git(root, ["config", "--show-scope", "--null", "--get-regexp", "^(core\\.hookspath$|hook\\.)"]),
+              !config.timedOut, config.terminationStatus == 0 || config.terminationStatus == 1 else { return s }
+        // Each is its scope, then the entry. Only files count: the "command"
+        // scope is what Cortland itself sets in a sandboxed checkout.
+        let fields = config.stdout.split(separator: "\0", omittingEmptySubsequences: false).dropLast()
+        var hooksPath = SHA256(), configHooks = SHA256()
+        var named: Substring?
+        for i in stride(from: fields.startIndex, to: fields.endIndex - 1, by: 2) where fields[i] != "command" {
+            let entry = fields[i + 1]
+            let bytes = Data(entry.utf8) + Data([0])
+            if entry.hasPrefix("core.") {
+                hooksPath.update(data: bytes)
+                named = entry
+            } else {
+                configHooks.update(data: bytes)
+            }
+        }
+        // Kept so a state saved by an earlier version still compares equal.
+        configHooks.update(data: Data([0]))
+
+        // Where git looks: core.hooksPath when a file sets it. Passed with -c,
+        // which wins over what a sandboxed checkout's git is given.
+        var used = shared
+        if let named {
+            let setting = named.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).joined(separator: "=")
+            guard let hooks = git(root, ["-c", setting, "rev-parse", "--path-format=absolute", "--git-path", "hooks"]),
+                  hooks.succeeded else { return s }
+            used = Verify.cleanPath(String(hooks.stdout.prefix { $0 != "\n" }))
+        }
         captureFolder(shared, shownAs: ".git/hooks", recursive: true, into: &s.files)
         if used != shared {
             captureFolder(used, shownAs: used.hasPrefix(top + "/") ? String(used.dropFirst(top.count + 1)) : used,
                           recursive: false, into: &s.files)
-        }
-
-        guard let config = git(root, ["config", "--null", "--get-regexp", "^(core\\.hookspath$|hook\\.)"]),
-              !config.timedOut, config.terminationStatus == 0 || config.terminationStatus == 1 else { return s }
-        var hooksPath = SHA256(), configHooks = SHA256()
-        for entry in config.stdout.split(separator: "\0", omittingEmptySubsequences: false) {
-            let bytes = Data(entry.utf8) + Data([0])
-            if entry.hasPrefix("core.") { hooksPath.update(data: bytes) } else { configHooks.update(data: bytes) }
         }
         s.hooksPath = Data(hooksPath.finalize())
         s.configHooks = Data(configHooks.finalize())

@@ -141,6 +141,11 @@ public enum SandboxedCheckouts {
 /// - Those that do (a push, a rebase, a signed commit) run only when the agent
 ///   can't write any config file git reads for them, included ones too, nor
 ///   any program those files, the environment or PATH would have git run.
+/// - A new worktree sees config this checkout doesn't: an include can be for
+///   its branch or its folder alone. If any file an include names, whatever
+///   its condition, defines a filter or a hook that this checkout's config
+///   doesn't, none is made. Which files a filter would touch isn't asked: git
+///   has too many ways to choose their attributes.
 /// - Without its filters git would write git-lfs's pointers in place of files,
 ///   or whole files in place of pointers. A command that would is refused.
 public enum SandboxedGit {
@@ -272,12 +277,16 @@ public enum SandboxedGit {
         resolved=$(/bin/realpath "$at" 2>/dev/null || printf %s "$at")
         can_write "$resolved"
     }
-    # The first config file git reads here that a sandbox can write. One an
-    # include names counts whether or not it's there, or its condition holds:
-    # the agent could change either after this looks.
+    # Sets $writable to the first config file git reads here that a sandbox can
+    # write, or nothing, and then $files to all of them. One an include names
+    # counts whether or not it's there, or its condition holds: the agent could
+    # change either after this looks. $unread: one git couldn't read if every
+    # condition held, by an include of no file or more than 10 deep, as in a loop.
+    writable= files=() unread=
     writable_config() {
-        local origin key value file at=0 i files=()
-        [ -n "$top" ] || { printf 'its git config'; return; }
+        local origin key value file at=0 i from=() to=() depth=() deeper=1
+        writable='its git config'
+        [ -n "$top" ] || return
         while IFS= read -r -d '' origin && IFS= read -r -d '' key; do
             case $origin in file:*) ;; *) continue ;; esac
             file=${origin#file:}
@@ -285,22 +294,39 @@ public enum SandboxedGit {
             for i in ${files[@]+"${files[@]}"}; do [ "$i" = "$file" ] && continue 2; done
             files+=("$file")
         done < <(alone config --null --show-origin --name-only --list)
-        [ ${#files[@]} -eq 0 ] && { printf 'its git config'; return; }
+        [ ${#files[@]} -eq 0 ] && return
         while [ $at -lt ${#files[@]} ]; do
             file=${files[$at]}; at=$((at + 1))
-            if [ $at -gt 100 ] || can_change "$file"; then printf %s "$file"; return; fi
+            if [ $at -gt 100 ] || can_change "$file"; then writable=$file; return; fi
             [ -e "$file" ] || continue
             while IFS= read -r -d '' value; do
+                case $value in *$'\n'*) ;; *) unread=$file; continue ;; esac
                 value=${value#*$'\n'}
                 case $value in
                 /*) ;;
                 '~/'*) value=$HOME/${value#??} ;;
-                '~'*|'%('*) printf %s "$value"; return ;;
-                *) value=${file%/*}/$value ;;
+                '~'*|'%('*) writable=$value; return ;;
+                *)
+                    # A new worktree gets a copy of this file, elsewhere.
+                    case $command:$file in worktree:*/config.worktree) writable=$value; return ;; esac
+                    value=${file%/*}/$value ;;
                 esac
-                for i in "${files[@]}"; do [ "$i" = "$value" ] && continue 2; done
-                files+=("$value")
+                i=0
+                while [ $i -lt ${#files[@]} ] && [ "${files[$i]}" != "$value" ]; do i=$((i + 1)); done
+                files[$i]=$value
+                [ -e "$value" ] && from+=($((at - 1))) to+=($i)
             done < <(alone config --file "$file" --null --get-regexp '^include(if\..*)?\.path$')
+        done
+        writable=
+        # The deepest each can be: a loop only ever gets deeper.
+        while [ -n "$deeper" ] && [ -z "$unread" ]; do
+            deeper=
+            for ((i = 0; i < ${#from[@]}; i++)); do
+                at=$((${depth[${from[$i]}]:-0} + 1))
+                [ $at -gt ${depth[${to[$i]}]:-0} ] || continue
+                depth[${to[$i]}]=$at deeper=1
+                [ $at -gt 10 ] && unread=${files[${to[$i]}]} && break
+            done
         done
     }
 
@@ -465,9 +491,9 @@ public enum SandboxedGit {
         unknown) why='it can'\''t read UNREADABLE, which says where sandboxed agents work' ;;
         nested) why='a sandboxed agent works here and can write this repository'\''s git config, which chooses programs git runs' ;;
         *)
-            file=$(writable_config)
-            if [ -n "$file" ]; then
-                why="a sandboxed agent works here and can write ${file//$'\n'/ }, git config that chooses programs git runs"
+            writable_config
+            if [ -n "$writable" ]; then
+                why="a sandboxed agent works here and can write ${writable//$'\n'/ }, git config that chooses programs git runs"
             elif their_program || { [ "$command" = push ] && their_remote "$@"; }; then
                 why=$theirs
             fi ;;
@@ -501,8 +527,33 @@ public enum SandboxedGit {
     n=${GIT_CONFIG_COUNT:-0}
     with() { export "GIT_CONFIG_KEY_$n=$1" "GIT_CONFIG_VALUE_$n=$2"; n=$((n + 1)); export GIT_CONFIG_COUNT=$n; }
     SETTINGS
-    filters=()
+    # The names of those settings here, and for a new worktree then "in" and
+    # each file it could read, with its own: "failed" and the file when git
+    # can't say.
+    named_settings() {
+        local file
+        alone config --null --name-only --get-regexp '^(filter|hook|merge)\.'
+        [ "$command:$1" = worktree:add ] || return
+        [ -n "$unread" ] && printf 'failed %s\0' "$unread"
+        for file in "${files[@]}"; do
+            [ -e "$file" ] || continue
+            printf 'in %s\0' "$file"
+            # 1: it has none.
+            if [ ! -d "$file" ] && [ -r "$file" ]; then
+                alone config --file "$file" --null --name-only --get-regexp '^(filter|hook|merge)\.'
+                [ $? -le 1 ] && continue
+            fi
+            printf 'failed %s\0' "$file"
+        done
+    }
+    filters=() hooks=() from= added=
+    # A filter ($1) or hook this checkout's config doesn't define.
+    add_new() { added="$added${added:+, }the $1 $name ($from)"; }
     while IFS= read -r -d '' key; do
+        case $key in
+        'in '*) from=${key#* }; continue ;;
+        'failed '*) key=${key#* }; fail "git can't read ${key//$'\n'/ }, which may set filters or hooks for the new worktree" ;;
+        esac
         name=${key#*.}; name=${name%.*}
         case $key in
         filter.*.*)
@@ -510,21 +561,31 @@ public enum SandboxedGit {
             for f in ${filters[@]+"${filters[@]}"}; do [ "$f" = "$name" ] && known=1; done
             [ -n "$known" ] && continue
             filters+=("$name")
+            [ -n "$from" ] && add_new filter
             for item in clean smudge process; do with "filter.$name.$item" ''; done
             with "filter.$name.required" false ;;
-        hook.*.*) with "hook.$name.enabled" false ;;
+        hook.*.*)
+            known=
+            for f in ${hooks[@]+"${hooks[@]}"}; do [ "$f" = "$name" ] && known=1; done
+            [ -n "$known" ] && continue
+            hooks+=("$name")
+            [ -n "$from" ] && add_new hook
+            with "hook.$name.enabled" false ;;
         merge.*.driver) with "$key" false ;;  # fails, so the file conflicts
         esac
-    done < <(alone config --null --name-only --get-regexp '^(filter|hook|merge)\.')
+    done < <(named_settings "$@")
+    [ -n "$added" ] && fail "a sandboxed agent works in this checkout, and the new worktree's git config can define what this checkout's doesn't: ${added//$'\n'/ }. Run it in a terminal."
 
     # The files that use a filter there is: those here, or with $1 those of a commit.
-    filtered=()
+    # $used: the filters they use.
+    filtered=() used=()
     find_filtered() {
         local f path had seen of=() from=()
         [ -n "$1" ] && of=("--attr-source=$1") from=("--with-tree=$1")
         [ "$command" = add ] && from=(-co --exclude-standard)
         for f in ${filters[@]+"${filters[@]}"}; do
             while IFS= read -r -d '' path; do
+                case " ${used[*]} " in *" $f "*) ;; *) used+=("$f") ;; esac
                 seen=
                 for had in ${filtered[@]+"${filtered[@]}"}; do [ "$had" = "$path" ] && seen=1 && break; done
                 [ -n "$seen" ] || filtered+=("$path")
@@ -555,7 +616,9 @@ public enum SandboxedGit {
         done
         [ ${#hit[@]} -eq 0 ] && return
         filtered=("${hit[@]}")
-        fail "a sandboxed agent works in this checkout, so git's filters are off here, and these files use one: $(names). Run it in a terminal."
+        path=
+        if [ "$command" = worktree ]; then path=" The filter: ${used[*]}."; path=${path//$'\n'/ }; fi
+        fail "a sandboxed agent works in this checkout, so git's filters are off here, and these files use one: $(names). Run it in a terminal.$path"
     }
 
     paths=() dashes=

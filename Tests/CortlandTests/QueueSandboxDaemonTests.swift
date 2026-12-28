@@ -3,6 +3,7 @@ import CortlandDaemonProtocol
 import Darwin
 import Foundation
 import XCTest
+@testable import Cortland
 
 /// A cortlandd of its own with a repository's queue, and a worker (a script
 /// named claude) that runs `step`, a shell script each test writes.
@@ -15,6 +16,7 @@ class QueueSandboxDaemonCase: XCTestCase {
     /// Where the worker and its checks leave what they saw: `extra_rw` opens it.
     fileprivate var marks: String { fixture.root + "/marks" }
     fileprivate var config: String { fixture.root + "/config.toml" }
+    fileprivate var credentials: String { fixture.home + "/.claude/.credentials.json" }
 
     fileprivate static func binary(_ name: String) -> String {
         Bundle(for: QueueSandboxDaemonCase.self).bundleURL.deletingLastPathComponent().appendingPathComponent(name).path
@@ -41,6 +43,8 @@ class QueueSandboxDaemonCase: XCTestCase {
         """, to: fixture.root + "/bin/claude")
         chmod(fixture.root + "/bin/claude", 0o755)
         try fixture.write("", to: marks + "/step")
+        // A login a sandboxed Claude can read: without one it isn't started.
+        try fixture.write(#"{"claudeAiOauth": {}}"#, to: credentials)
     }
 
     override func tearDown() {
@@ -61,7 +65,13 @@ class QueueSandboxDaemonCase: XCTestCase {
     }
 
     fileprivate func start(sandbox: Bool, check: String = "true", named: [(name: String, run: String)] = [],
+                           apiKey: String? = nil, allowKey: Bool = true,
+                           profiles: [(path: String, env: String)] = [], autoResume: Int? = nil,
                            hosts: String? = nil) throws {
+        // With a conversation to resume, for the tests that resume.
+        let session = autoResume == nil ? "" : " --session-id 1234abcd-5678"
+        let resume = autoResume.map { "auto_resume = \($0)\n" } ?? ""
+        let profiled = profiles.map { "[[sandbox.profile]]\npath = \"\($0.path)\"\nenv = [\($0.env)]\n" }.joined()
         let commands = named.isEmpty ? "\"\(check)\"" : named.map { "{ name = \"\($0.name)\", run = \"\($0.run)\" }" }.joined(separator: ", ")
         try fixture.write("""
         [approval]
@@ -70,12 +80,13 @@ class QueueSandboxDaemonCase: XCTestCase {
         enabled = \(sandbox)
         extra_rw = ["\(marks)"]
         \(hosts.map { "allow_hosts = \($0)" } ?? "")
-        [verify]
+        env = [\(allowKey ? "\"ANTHROPIC_API_KEY\"" : "")]
+        \(profiled)[verify]
         commands = [\(commands)]
         [queue]
-        worker = "\(fixture.root)/bin/claude"
+        worker = "\(fixture.root)/bin/claude\(session)"
         review = "off"
-
+        \(resume)
         """, to: config)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.binary("cortlandd"))
@@ -83,6 +94,7 @@ class QueueSandboxDaemonCase: XCTestCase {
         // Nothing from the environment: no CORTLAND_ variable of a running Cortland's.
         process.environment = ["HOME": fixture.home, "PATH": "/usr/bin:/bin", "TMPDIR": fixture.userFolder + "/T",
                                "SECRET_TOKEN": "leaked", "CORTLAND_DAEMON_BUILD_ID": "one"]
+        if let apiKey { process.environment?["ANTHROPIC_API_KEY"] = apiKey }
         process.currentDirectoryURL = URL(fileURLWithPath: fixture.root)
         process.standardError = FileHandle.nullDevice
         try process.run()
@@ -294,13 +306,17 @@ class QueueSandboxDaemonCase: XCTestCase {
 
     /// cortlandd ends, and the next starts with `[sandbox] enabled` as given.
     fileprivate func restart(sandbox: Bool) throws {
+        stop()
+        try start(sandbox: sandbox, named: mergeChecks)
+    }
+
+    fileprivate func stop() {
         window?.close()
         window = nil
         for process in processes where process.isRunning {
             process.terminate()
             process.waitUntilExit()
         }
-        try start(sandbox: sandbox, named: mergeChecks)
     }
 
     /// An item whose worker, started by the queue, committed and reported;
@@ -353,6 +369,150 @@ final class QueueSandboxDaemonTests: QueueSandboxDaemonCase {
         try waitFor(id, .draft)
         XCTAssertTrue(item(id).reason.contains("sandbox is set in the item file"), item(id).reason)
         XCTAssertTrue(item(id).task.isEmpty)
+    }
+
+    func testASandboxedClaudeWithNoLoginIsNotStartedUntilThereIsOne() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true)
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .blocked)
+        XCTAssertEqual(item(id).reason, Queue.loginStartReason)
+        XCTAssertEqual(Queue.blockedKind(item(id)), "login")
+        XCTAssertEqual(item(id).task, "")
+        XCTAssertEqual(item(id).branch, "")
+        XCTAssertNil(mark("said"), "its worker ran")
+        try waitUntil("the worktree it made is gone") {
+            (try? FileManager.default.contentsOfDirectory(atPath: repo + ".worktrees"))?.isEmpty != false
+        }
+
+        try fixture.write(#"{"claudeAiOauth": {}}"#, to: credentials)
+        _ = try json(ctl("queue", "retry", id))
+        try waitUntil("\(id) starts, not \(item(id).state.rawValue) (\(item(id).reason))") { !self.item(id).workerId.isEmpty }
+        XCTAssertNotEqual(Queue.blockedKind(item(id)), "login")
+    }
+
+    func testEmptyKeysAndProviderSwitchesAreNoLogin() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true, apiKey: "")
+        let id = try addReady()
+        for (n, settings) in [#"{"env": {"ANTHROPIC_API_KEY": ""}}"#, #"{"apiKeyHelper": ""}"#,
+                              #"{"env": {"CLAUDE_CODE_USE_VERTEX": "0"}}"#].enumerated() {
+            try fixture.write(settings, to: fixture.home + "/.claude/settings.json")
+            _ = n == 0 ? try ctl("queue", "start") : try ctl("queue", "retry", id)
+            try waitFor(id, .blocked)
+            XCTAssertEqual(item(id).reason, Queue.loginStartReason, settings)
+            XCTAssertEqual(item(id).task, "", settings)
+            XCTAssertNil(mark("said"), "its worker ran: \(settings)")
+        }
+    }
+
+    func testAKeyThatReachesTheSandboxStartsIt() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true, apiKey: "not-a-real-key")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("\(id) starts, not \(item(id).state.rawValue) (\(item(id).reason))") { !self.item(id).workerId.isEmpty }
+        XCTAssertNotEqual(Queue.blockedKind(item(id)), "login")
+    }
+
+    /// The worktree's profile decides, as at launch, not the main checkout's.
+    func testAKeyTheWorktreesProfileAllowsStartsIt() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true, apiKey: "not-a-real-key", allowKey: false,
+                  profiles: [(repo + ".worktrees", "\"ANTHROPIC_API_KEY\"")])
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("\(id) starts, not \(item(id).state.rawValue) (\(item(id).reason))") { !self.item(id).workerId.isEmpty }
+        XCTAssertNotEqual(Queue.blockedKind(item(id)), "login")
+    }
+
+    func testAKeyTheWorktreesProfileKeepsOutIsNoLogin() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true, apiKey: "not-a-real-key", allowKey: false,
+                  profiles: [(repo + ".worktrees", ""), (repo, "\"ANTHROPIC_API_KEY\"")])
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .blocked)
+        XCTAssertEqual(item(id).reason, Queue.loginStartReason)
+        XCTAssertNil(mark("said"), "its worker ran")
+    }
+
+    /// A worker that ran, whose cortlandd restarts with the sandbox on and no
+    /// login: its resume is refused onto the card, and works once there is one.
+    private func runThenLoseTheLogin(autoResume: Int) throws -> (id: String, before: QueueItem) {
+        try start(sandbox: false, autoResume: autoResume)
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .running)
+        try waitUntil("its conversation is known") { !self.item(id).workerConversation.isEmpty }
+        let before = item(id)
+        usleep(1_500_000)  // older than the next cortlandd: its session is gone, not yet to open
+        stop()
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: true, autoResume: autoResume)
+        return (id, before)
+    }
+
+    private func assertBlockedForLogin(_ id: String, _ before: QueueItem) throws {
+        try waitFor(id, .blocked)
+        let it = item(id)
+        XCTAssertEqual(it.reason, Queue.loginStartReason)
+        XCTAssertEqual(Queue.blockedKind(it), "login")
+        XCTAssertEqual(it.workerId, before.workerId, "a worker started")
+        XCTAssertEqual(it.workerConversation, before.workerConversation)
+        XCTAssertEqual(it.worktree, before.worktree)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: it.worktree))
+        let shown = try json(ctl("queue", "show", id))
+        XCTAssertEqual(shown["blocked_kind"] as? String, "login", "\(shown)")
+        XCTAssertNil(shown["pane"])
+    }
+
+    private func logInAndResume(_ id: String, _ before: QueueItem) throws {
+        try fixture.write(#"{"claudeAiOauth": {}}"#, to: credentials)
+        let resumed = try ctl("queue", "resume", id)
+        XCTAssertEqual(resumed.status, 0, resumed.output)
+        XCTAssertNotEqual(item(id).workerId, before.workerId)
+        XCTAssertNotEqual(Queue.blockedKind(item(id)), "login")
+    }
+
+    func testAnAutomaticResumeWithNoLoginBlocksTheItem() throws {
+        let (id, before) = try runThenLoseTheLogin(autoResume: 1)
+        try assertBlockedForLogin(id, before)
+        try logInAndResume(id, before)
+    }
+
+    func testAResumeOrSendBackWithNoLoginBlocksTheItem() throws {
+        let (id, before) = try runThenLoseTheLogin(autoResume: 0)
+        try waitFor(id, .review)
+        let refused = try ctl("queue", "resume", id)
+        XCTAssertNotEqual(refused.status, 0)
+        XCTAssertTrue(refused.output.contains("can't read the keychain"), refused.output)
+        try assertBlockedForLogin(id, before)
+        // Again, still with none: nothing changes.
+        XCTAssertNotEqual(try ctl("queue", "resume", id).status, 0)
+        try assertBlockedForLogin(id, before)
+        try logInAndResume(id, before)
+
+        // A send back that finds no login keeps its feedback for the resume.
+        try waitFor(id, .review)
+        let again = item(id)
+        try FileManager.default.removeItem(atPath: credentials)
+        _ = try ctl("queue", "send-back", id, "Make it blue.")
+        try assertBlockedForLogin(id, again)
+        let unsent = Queue.unsentFeedbackPath(Queue.queueDir(repo), id)
+        try waitUntil("its feedback is kept") { self.fixture.read(unsent) == "Make it blue." }
+        try logInAndResume(id, again)
+        XCTAssertNil(fixture.read(unsent), "delivered with the resume")
+    }
+
+    func testAnUnsandboxedClaudeStartsWithNoLogin() throws {
+        try FileManager.default.removeItem(atPath: credentials)
+        try start(sandbox: false)
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .running)
+        XCTAssertFalse(item(id).workerId.isEmpty)
     }
 
     func testAnAllowedPathIsNeverTheHome() throws {
@@ -692,6 +852,169 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         XCTAssertEqual(inside["id"] as? String, id)
         XCTAssertNil(inside["refused_hosts"])
         XCTAssertNil(inside["network_mode"])
+    }
+
+    func testAToolThatStartsItsOwnSandboxSaysSo() throws {
+        let nested = "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true"
+        try start(sandbox: true, check: nested)
+        try fixture.write("""
+        \(nested)
+        sleep 0.5
+        say done
+
+        """, to: marks + "/step")
+        let screen = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(screen, .blocked)
+        XCTAssertTrue(mark("said")?.contains("sandbox_apply: Operation not permitted") == true, mark("said") ?? "")
+        XCTAssertEqual(item(screen).reason, "sandbox denied: \(Queue.nestedSandboxReason)")
+        XCTAssertEqual(Queue.blockedKind(item(screen)), "sandbox")
+        _ = try ctl("queue", "drop", screen)
+
+        // A check of its own that fails the same way.
+        try fixture.write("""
+        echo work > work.txt
+        git add work.txt && git commit -qm work
+        "$ctl" report "Did it."
+
+        """, to: marks + "/step")
+        let checked = try addReady()
+        try waitFor(checked, .review)
+        XCTAssertTrue(item(checked).reason.hasPrefix("checks failed ("), item(checked).reason)
+        XCTAssertTrue(item(checked).reason.hasSuffix(Queue.nestedSandboxReason), item(checked).reason)
+    }
+
+    /// Two checks that pass on the base: one then can't start its own sandbox
+    /// (and says so long before its output ends), the other just fails.
+    private static let boxed = "test ! -f boxed || { /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true; "
+        + "seq 1 250; false; }"
+
+    func testANestedSandboxIsFoundHoweverLongTheOutput() throws {
+        try start(sandbox: true, named: [("box", Self.boxed)])
+        try assertItsNestedSandboxStaysYours()
+    }
+
+    /// More output after the denial than cortlandd keeps.
+    func testANestedSandboxIsFoundInOutputCortlanddDrops() throws {
+        try start(sandbox: true, named: [("box", Self.boxed.replacingOccurrences(of: "seq 1 250", with: "yes | head -c 1200000"))])
+        try assertItsNestedSandboxStaysYours()
+    }
+
+    /// The check fails in one test, which passes when it runs again alone.
+    func testANestedSandboxIsSaidWhenTheReplayPasses() throws {
+        try fixture.write("""
+        commands = [{ name = "box", run = "\(Self.boxed.replacingOccurrences(of: "seq 1 250", with: "echo 'FAIL!  : A::x() no'"))", \
+        tests = "qtest", replay = "touch '\(marks)/replayed'" }]
+        """, to: repo + "/.cortland/verify.toml")
+        try fixture.git("add", ".")
+        try fixture.git("commit", "-qm", "checks")
+        try start(sandbox: true)
+        try assertItsNestedSandboxStaysYours()
+        XCTAssertNotNil(mark("replayed"))
+    }
+
+    /// A worker commits a file that makes the check named box fail.
+    private func assertItsNestedSandboxStaysYours(line: UInt = #line) throws {
+        try fixture.write("""
+        touch boxed
+        git add boxed && git commit -qm boxed
+        "$ctl" report "Did it."
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .review)
+        XCTAssertEqual(item(id).reason, "checks failed (box): \(Queue.nestedSandboxReason)", line: line)
+        XCTAssertFalse(try taskText(id).contains("The checks failed after your report"), "nothing went to the worker", line: line)
+        let why = try json(ctl("queue", "why", id, "--json"), line: line)
+        XCTAssertEqual(why["headline"] as? String, "Checks failed: a tool couldn't start its own sandbox", "\(why)", line: line)
+        XCTAssertTrue((why["reason"] as? String)?.contains(Queue.nestedSandboxReason) == true, "\(why)", line: line)
+    }
+
+    func testOnlyTheOrdinaryFailureGoesBackAndTheNestedSandboxStaysYours() throws {
+        try start(sandbox: true, named: [("box", Self.boxed), ("unit", "test ! -f broken || { echo unit-is-broken; false; }")])
+        try fixture.write("""
+        touch boxed broken
+        git add boxed broken && git commit -qm both
+        "$ctl" report "Did it."
+        while [ ! -e "$r/again" ]; do sleep 0.1; done
+        echo more > more.txt
+        git add more.txt && git commit -qm more
+        "$ctl" report "Did it again."
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("it's sent back: \(item(id).state) \(item(id).reason)") {
+            try self.item(id).state == .running && self.taskText(id).contains("The checks failed after your report")
+        }
+        let log = try XCTUnwrap(TaskBoard.loadFullTask(fromFile: taskFile(id), expectedID: item(id).task)).log
+        let sent = try XCTUnwrap(log.last { $0.kind == "checks" }?.text)
+        XCTAssertTrue(sent.contains("unit (new: "), sent)
+        XCTAssertTrue(sent.contains("unit-is-broken"), sent)
+        XCTAssertFalse(sent.contains("box"), sent)
+        let round = try assertWhySaysOnlyUnitWasSent(id)
+        XCTAssertEqual(round, "The worker has unit (its automatic round). Yours (box): turn that tool's sandbox off, "
+            + "or retry it unsandboxed.")
+
+        // Both still fail once the automatic round is spent.
+        try fixture.write("", to: marks + "/again")
+        try waitFor(id, .review)
+        XCTAssertEqual(item(id).reason, "checks failed (box): \(Queue.nestedSandboxReason) Also new: unit.")
+        let review = try assertWhySaysOnlyUnitWasSent(id)
+        XCTAssertTrue(review.hasPrefix("The automatic round is used: "), review)
+        XCTAssertTrue(review.hasSuffix(" Yours (box): turn that tool's sandbox off, or retry it unsandboxed."), review)
+    }
+
+    /// queue why keeps both failures, names box as the person's and why, and
+    /// says only unit was sent. Gives what it says to do next.
+    private func assertWhySaysOnlyUnitWasSent(_ id: String, line: UInt = #line) throws -> String {
+        let why = try json(ctl("queue", "why", id, "--json"), line: line)
+        XCTAssertEqual(why["status"] as? String, "fail", "\(why)", line: line)
+        XCTAssertEqual(why["headline"] as? String, "1 new failure against the base, and a tool couldn't start its own sandbox",
+                       "\(why)", line: line)
+        let reason = why["reason"] as? String ?? ""
+        XCTAssertTrue(reason.hasPrefix("unit fails here and passes on the pinned base "), reason, line: line)
+        XCTAssertTrue(reason.hasSuffix(" Not sent, for your decision: box. \(Queue.nestedSandboxReason)"), reason, line: line)
+        let failures = (why["failures"] as? [[String: Any]] ?? []).map { ($0["check"] as? String ?? "", $0) }
+        XCTAssertEqual(failures.map(\.0).sorted(), ["box", "unit"], "both kept: \(why)", line: line)
+        for (check, f) in failures {
+            XCTAssertEqual(f["class"] as? String, "regression", "\(f)", line: line)
+            let text = f["why"] as? String ?? ""
+            XCTAssertEqual(text.hasPrefix("kept for you, not sent: "), check == "box", text, line: line)
+        }
+        return (why["next"] as? [String: Any])?["text"] as? String ?? ""
+    }
+
+    private func taskFile(_ id: String) -> String {
+        TaskBoard.tasksDirectory(repositoryRoot: repo, directory: repo).appendingPathComponent(item(id).task + ".md").path
+    }
+
+    private func taskText(_ id: String) throws -> String { try XCTUnwrap(fixture.read(taskFile(id))) }
+
+    /// SwiftPM's own sandbox can't start in the worker's or its checks'.
+    @MainActor
+    func testAWorkerAndItsChecksBuildASwiftPackage() throws {
+        try fixture.makeSwiftPackage(repo + "/tiny")
+        try fixture.write(".build\n", to: repo + "/tiny/.gitignore")
+        try fixture.git("add", ".")
+        try fixture.git("commit", "-qm", "tiny")
+        try ShellIntegration.installSandboxShims(home: fixture.home)
+        try start(sandbox: true, check: "cd tiny && swift build > '\(marks)/check' 2>&1")
+        try fixture.write("""
+        (cd tiny && swift build; echo "status=$?") > "$r/worker" 2>&1
+        rm -rf tiny/.build
+        echo work > work.txt
+        git add work.txt && git commit -qm work
+        "$ctl" report "Did it."
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("\(id) is checked: \(mark("worker") ?? "") \(mark("check") ?? "")", timeout: 120) { self.item(id).state == .review }
+        XCTAssertTrue(mark("worker")?.hasSuffix("status=0\n") == true, mark("worker") ?? "")
+        XCTAssertEqual(item(id).checks, "pass", mark("check") ?? "")
+        XCTAssertTrue(mark("check")?.contains("Build complete!") == true, mark("check") ?? "")
     }
 
     /// The worker's own `verify`, twice on the same files.

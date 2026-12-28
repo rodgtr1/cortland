@@ -420,6 +420,16 @@ pane can write it (`rw`), only read it (`ro`) or neither (`none`).
 Programs that use Apple's older TLS library can't open https inside. Sandboxed
 Claude can't read the keychain, so run `/login` once in a sandboxed pane.
 
+macOS can't start a sandbox inside another, so a tool that starts its own, as
+SwiftPM does, fails there with `sandbox_apply: Operation not permitted`. Turn
+that tool's sandbox off, or run it unsandboxed. For SwiftPM, Cortland does it:
+in sandboxed panes and their checks, a `swift` first on `PATH` adds
+`--disable-sandbox` to `swift build`, `test`, `run` and `package`. Pass the flag
+yourself where that `swift` isn't found first: `/usr/bin/swift`, `xcrun swift`,
+`swift-build` and the like run directly, and login shells started in the pane
+(`zsh -l`, which some agents run commands in). In a pane's own shell it needs
+Cortland's shell integration (**Preferences → Terminal**).
+
 Agent edits inside a sandboxed pane's repository apply without asking; turn
 **Auto-approve edits in sandboxed panes** off (`auto_approve = false`) to review
 them. To allow another folder, add it in
@@ -740,8 +750,9 @@ Two paths, each complete on its own:
   re-running `scripts/install-agent-status-hooks` for you, against the app bundle
   it just installed, so there is no second release build. If you never opted in,
   it changes nothing and prints the one line telling you how.
-  A build you made yourself is never replaced by an automatic update;
-  **Check for Updates…** still offers the latest release.
+  A build you made yourself is never replaced by an automatic update.
+  It is offered a release only when that release's version number is higher than
+  its own.
 - **Installed .app**: launch it. On launch Cortland replaces any `~/.local/bin`
   helper that differs from the one this build ships (atomically, so a hook firing
   mid-swap never sees a partial binary), re-syncs the installed `cortland-panes`

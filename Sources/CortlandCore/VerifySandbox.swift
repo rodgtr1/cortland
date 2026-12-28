@@ -33,6 +33,7 @@ extension Verify {
         private let controlSocketPath: String
         private let daemonSocketPath: String
         private let keptVariables: [String]
+        private let shimDirectory: String
 
         /// The Seatbelt profile. One limited to `hosts` runs nothing until it has a proxy.
         public var profile: String {
@@ -67,7 +68,8 @@ extension Verify {
             return .success(Confinement(
                 rules: Sandbox.withoutAgy(sandbox.rules), allowNetwork: sandbox.allowNetwork, hosts: sandbox.hosts,
                 controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath,
-                keptVariables: config.env + (config.profile(workspaceRoot: workspace, home: home)?.env ?? [])
+                keptVariables: config.env + (config.profile(workspaceRoot: workspace, home: home)?.env ?? []),
+                shimDirectory: PaneLaunch.sandboxShimDirectoryPath(home: home)
             ))
         }
 
@@ -117,7 +119,8 @@ extension Verify {
             rules.append(Sandbox.Rule(path: common, mode: .readOnly))
             return .success(Confinement(
                 rules: rules, allowNetwork: allowNetwork, hosts: allowNetwork ? config.hosts(with: profile) : nil,
-                controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath, keptVariables: config.env + (profile?.env ?? [])
+                controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath, keptVariables: config.env + (profile?.env ?? []),
+                shimDirectory: PaneLaunch.sandboxShimDirectoryPath(home: home)
             ))
         }
 
@@ -128,6 +131,7 @@ extension Verify {
             if env["CLAUDE_CONFIG_DIR"] == nil { env.merge(Sandbox.claudeEnvironment(in: rules)) { $1 } }
             if env["PI_CODING_AGENT_DIR"] == nil { env.merge(Sandbox.piEnvironment(in: rules)) { $1 } }
             if env["CODEX_HOME"] == nil { env.merge(Sandbox.codexEnvironment(in: rules)) { $1 } }
+            env["PATH"] = shimDirectory + ":" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
             return env.merging(Sandbox.environmentToSet) { own, _ in own }
         }
 

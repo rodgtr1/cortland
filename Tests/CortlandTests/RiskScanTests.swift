@@ -534,6 +534,82 @@ final class RiskScanTests: XCTestCase {
         }
     }
 
+    /// Until the test ends, git reads no one's own config: a scratch HOME
+    /// and no system file, for setup and for every read.
+    private func useScratchHome() throws {
+        let values: [String: String?] = ["HOME": try makeTemp().path, "XDG_CONFIG_HOME": nil,
+                                         "GIT_CONFIG_GLOBAL": nil, "GIT_CONFIG_NOSYSTEM": "1"]
+        for (name, value) in values {
+            let old = getenv(name).map { String(cString: $0) }
+            addTeardownBlock { if let old { setenv(name, old, 1) } else { unsetenv(name) } }
+            if let value { setenv(name, value, 1) } else { unsetenv(name) }
+        }
+    }
+
+    /// A folder can become a sandboxed checkout in the middle of a turn, and
+    /// git there is then given `core.hooksPath` and more by Cortland.
+    func testHooksIgnoreWhatASandboxedCheckoutsGitIsGiven() throws {
+        try useScratchHome()
+        let oldPath = SandboxedCheckouts.path
+        defer { SandboxedCheckouts.path = oldPath }
+        let checkouts = try makeTemp().path + "/checkouts.json"
+
+        for configured in [false, true] {
+            SandboxedCheckouts.path = checkouts + "-\(configured)"
+            let repo = try makeRepo()
+            if configured {
+                try Self.write("echo one", "scripts/pre-commit", in: repo)
+                try Self.git(["config", "core.hooksPath", "scripts"], in: repo)
+                try Self.git(["config", "hook.mine.command", "echo hi"], in: repo)
+                try Self.git(["config", "hook.mine.event", "pre-commit"], in: repo)
+            }
+            // Exit 1: the live runner finds no hook config but the repository's.
+            XCTAssertEqual(RiskGitRunner.live(repo, ["config", "--get-regexp", "^(core\\.hookspath$|hook\\.)"])?.terminationStatus,
+                           configured ? 0 : 1)
+            let before = RiskScan.captureHooks(root: repo)
+            XCTAssertTrue(before.ok)
+            XCTAssertFalse(SandboxedGit.guards(repo))
+            try SandboxedCheckouts.remember(repo, rules: [Sandbox.Rule(path: repo, mode: .readWrite)])
+            XCTAssertTrue(SandboxedGit.guards(repo))
+            // The wrapper is in force: git reports its hooks folder.
+            XCTAssertEqual(RiskGitRunner.live(repo, ["config", "core.hooksPath"])?.stdout, "/dev/null\n")
+            let after = RiskScan.captureHooks(root: repo)
+            XCTAssertTrue(after.ok)
+            XCTAssertEqual(after, before)
+            XCTAssertEqual(RiskScan.compareHooks(before, after), [])
+        }
+    }
+
+    func testHooksStillWarnInASandboxedCheckout() throws {
+        try useScratchHome()
+        let oldPath = SandboxedCheckouts.path
+        defer { SandboxedCheckouts.path = oldPath }
+        SandboxedCheckouts.path = try makeTemp().path + "/checkouts.json"
+
+        let changes = [
+            (["core.hooksPath", "scripts"], "git hooks folder changed (core.hooksPath)"),
+            (["hook.mine.command", "echo hi"], "git hook changed in git config"),
+        ]
+        for (setting, message) in changes {
+            // Registered before the turn, and midway through it.
+            for midway in [false, true] {
+                let repo = try makeRepo()
+                let register = { try SandboxedCheckouts.remember(repo, rules: [Sandbox.Rule(path: repo, mode: .readWrite)]) }
+                if !midway { try register() }
+                let before = RiskScan.captureHooks(root: repo)
+                if midway { try register() }
+                // Written to the file itself, as an agent would.
+                let parts = setting[0].split(separator: ".").map(String.init)
+                let section = parts.count == 3 ? "[\(parts[0]) \"\(parts[1])\"]" : "[\(parts[0])]"
+                let config = try String(contentsOfFile: repo + "/.git/config", encoding: .utf8)
+                try Self.write(config + "\(section)\n\t\(parts.last!) = \(setting[1])\n", ".git/config", in: repo)
+                let after = RiskScan.captureHooks(root: repo)
+                XCTAssertTrue(before.ok && after.ok)
+                XCTAssertEqual(RiskScan.compareHooks(before, after).map(\.message), [message], "\(setting[0]), midway \(midway)")
+            }
+        }
+    }
+
     func testHooksStateRoundTripsAsJSON() throws {
         let repo = try makeRepo()
         try Self.write("echo one", ".git/hooks/pre-commit", in: repo)

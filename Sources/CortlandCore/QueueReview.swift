@@ -38,6 +38,43 @@ public enum QueueVerdict: String, CaseIterable, Sendable {
     }
 }
 
+extension Queue {
+    /// The feedback the item's lead proposed when it escalated the verdict
+    /// that's yours now; empty for none, or while undelivered feedback waits.
+    public static func leadSendBackText(_ item: [String: JSONValue]) -> String {
+        guard (item["unsent_feedback"]?.stringValue ?? "").isEmpty, item["state"]?.stringValue == "review",
+              QueueVerdict(name: item["verdict"]?.stringValue ?? "") == .send_back,
+              let last = item["reviews"]?.arrayValue?.last?.objectValue, last["action"]?.stringValue == "lead_escalated",
+              last["round"]?.intValue == item["review_round"]?.intValue else { return "" }
+        return last["reply"]?.stringValue ?? ""
+    }
+
+    /// What Send back's box starts with, from an item as queue_show (or the
+    /// list) gives it: feedback that couldn't be delivered, else what the lead
+    /// proposes, else the text of a send_back verdict, else nothing.
+    public static func sendBackText(_ item: [String: JSONValue]) -> String {
+        if let unsent = item["unsent_feedback"]?.stringValue, !unsent.isEmpty { return unsent }
+        let verdict = QueueVerdict(name: item["verdict"]?.stringValue ?? "")
+        guard item["state"]?.stringValue == "review", verdict == .send_back else { return "" }
+        let proposed = leadSendBackText(item)
+        if !proposed.isEmpty { return proposed }
+        // The review has the whole text; the item's verdict_text is cut.
+        if let last = item["reviews"]?.arrayValue?.compactMap(\.objectValue).last(where: { leadReviewText($0).isEmpty }),
+           QueueVerdict(name: last["verdict"]?.stringValue ?? "") == verdict,
+           last["round"]?.intValue == item["review_round"]?.intValue,
+           let text = last["text"]?.stringValue, !text.isEmpty {
+            return text
+        }
+        return item["verdict_text"]?.stringValue ?? ""
+    }
+
+    /// Whether the verdict makes Send back the main button, in Accept's place.
+    public static func sendBackIsPrimary(_ verdict: String) -> Bool {
+        let v = QueueVerdict(name: verdict)
+        return v == .send_back || v == .needs_you
+    }
+}
+
 /// What the runner does with a verdict.
 public struct QueueReviewDecision: Equatable, Sendable {
     public enum Action: Sendable { case forYou, sendBack, accept }

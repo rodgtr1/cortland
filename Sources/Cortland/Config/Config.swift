@@ -472,6 +472,9 @@ enabled = true
 #   every later sandboxed pane and queue worker uses it.
 # Codex and agy use folders of the project's own in a sandbox, with copies of
 #   their logins (agy's from the keychain). Sign in to them outside.
+# macOS can't start a sandbox inside another, so a tool that starts its own, as
+#   SwiftPM does, fails there: turn that tool's sandbox off, or run it
+#   unsandboxed. Cortland does it for swift build, test, run and package.
 # enabled: true | false. New panes start sandboxed, and so do queue workers
 #   (unless their item says sandbox: false). A sandboxed agent's checks run in
 #   its sandbox too.

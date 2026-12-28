@@ -317,11 +317,14 @@ final class QueuePanelTests: XCTestCase {
     private final class FakeDaemon {
         var replies: [String: [String: Any]] = [:]
         var asked: [[String: Any]] = []
+        /// Takes queue_show's reply, to answer it later.
+        var hold: (([String: Any], @escaping @MainActor ([String: Any]?) -> Void) -> Void)?
         var send: QueuePanelModel.Send {
             { [unowned self] request, reply in
                 MainActor.assumeIsolated {
                 self.asked.append(request)
                 let action = request["action"] as? String ?? ""
+                if action == "queue_show", let hold = self.hold { return hold(request, reply) }
                 reply(self.replies[action] ?? ["ok": false, "error": "no reply for \(action)"])
                 }
             }
@@ -482,6 +485,15 @@ final class QueuePanelTests: XCTestCase {
         d.replies["queue_status"] = ["ok": true, "result": status]
         let m = model(d)
         let vc = QueuePanelViewController(model: m)
+        // No test opens a real dialog: one that expects it sets its own answer.
+        vc.askText = { title, _, _ in
+            XCTFail("unexpected text dialog: \(title)")
+            return nil
+        }
+        vc.askFeedback = { title, _, _, done in
+            XCTFail("unexpected Send back sheet: \(title)")
+            done(nil)
+        }
         let spy = Spy()
         vc.delegate = spy
         _ = vc.view
@@ -646,6 +658,48 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertNil(button(running.view, "Run again"))
     }
 
+    /// Saved as login-<tab|sidebar>.png under the temporary folder.
+    func testAWorkerThatIsNotLoggedInIsDrawnOnItsCard() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-login")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let items: [[String: Any]] = [
+            ["id": "q1", "state": "blocked", "title": "Stopped on its first turn", "blocked_kind": "login",
+             "reason": Queue.loginBlockedReason("448", claude: true), "pane": "1eca7ec9-6065-4c99-ba7b-4eeab1301071"],
+            ["id": "q2", "state": "blocked", "title": "Never started", "blocked_kind": "login",
+             "reason": Queue.loginStartReason],
+            ["id": "q3", "state": "blocked", "title": "Couldn't resume", "blocked_kind": "login",
+             "reason": Queue.loginStartReason, "worktree": "/r/repo.worktrees/q3"],
+        ]
+        for wide in [true, false] {
+            let d = FakeDaemon()
+            d.replies["queue_list"] = listReply(items: items, stacks: [])
+            d.replies["queue_status"] = ["ok": true, "result": ["running": true, "sandboxed": true, "gh": true]]
+            let m = model(d)
+            let vc = QueuePanelViewController(model: m, inTab: wide)
+            vc.view.appearance = NSAppearance(named: .darkAqua)
+            vc.view.frame = NSRect(x: 0, y: 0, width: wide ? 900 : 320, height: wide ? 600 : 800)
+            m.follow(directory: "/r/repo", paneId: "")
+            m.refresh()
+            for _ in 0..<3 { vc.view.layoutSubtreeIfNeeded() }
+            let shown = texts(vc.view)
+            XCTAssertTrue(shown.contains { $0.contains("run /login there") }, "\(shown)")
+            XCTAssertTrue(shown.contains { $0.contains("can't read the keychain") }, "\(shown)")
+            XCTAssertNotNil(button(vc.view, "Answer\u{2026}"), "wide \(wide)")
+            d.replies["queue_resume"] = ["ok": true, "result": [:] as [String: Any]]
+            d.asked = []
+            try XCTUnwrap(button(vc.view, "Resume"), "wide \(wide)").performClick(nil)
+            XCTAssertEqual(d.asked.first?["id"] as? String, "q3")
+            XCTAssertEqual(d.asked.first?["action"] as? String, "queue_resume")
+
+            vc.view.wantsLayer = true
+            vc.view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+            let rep = try XCTUnwrap(vc.view.bitmapImageRepForCachingDisplay(in: vc.view.bounds))
+            vc.view.effectiveAppearance.performAsCurrentDrawingAppearance { vc.view.cacheDisplay(in: vc.view.bounds, to: rep) }
+            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                .write(to: folder.appendingPathComponent("login-\(wide ? "tab" : "sidebar").png"))
+        }
+    }
+
     func testRunnerAddAndPlanWork() {
         let d = FakeDaemon()
         let (vc, spy) = panel(d, items: [["id": "q1", "state": "draft", "title": "D"]],
@@ -727,6 +781,7 @@ final class QueuePanelTests: XCTestCase {
         button(vc.view, "Accept")?.performClick(nil)
         XCTAssertEqual(d.asked.last as NSDictionary?, ["action": "queue_accept", "id": "q1", "cwd": "/r/repo"] as NSDictionary)
         vc.askText = { _, _, _ in "Use the second" }
+        vc.askFeedback = { _, _, _, done in done("Use the second") }
         vc.sendBack("q1")
         XCTAssertEqual(d.asked.last?["text"] as? String, "Use the second")
         vc.answer("q2", pane: pane.uuidString)
@@ -735,10 +790,9 @@ final class QueuePanelTests: XCTestCase {
         button(vc.view, "Open")?.performClick(nil)
         XCTAssertEqual(spy.stackTabs.last?.0, "Queue · B")
         XCTAssertEqual(spy.stackTabs.last?.1, [pane])
-        vc.askText = { _, _, _ in nil }
-        let before = d.asked.count
+        vc.askFeedback = { _, _, _, done in done(nil) }
         vc.sendBack("q1")
-        XCTAssertEqual(d.asked.count, before, "cancelled: nothing sent")
+        XCTAssertEqual(d.asked.last?["action"] as? String, "queue_show", "cancelled: nothing sent")
     }
 
     func testATimedOutReviewItemHasResumeOnItsCardAndInItsDrawer() throws {
@@ -824,6 +878,156 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(vc.notice, "No worker of Three is running.")
         vc.openStackTab("s9", title: "Nothing")
         XCTAssertEqual(vc.notice, "No worker of Nothing is running.")
+    }
+
+    // MARK: - Send back
+
+    func testSendBackStartsFromTheReviewersReasons() {
+        func item(_ verdict: String, _ extra: Object = [:]) -> Object {
+            var o: Object = ["state": .string("review"), "verdict": .string(verdict), "verdict_text": .string("Cut"),
+                             "review_round": .number(2)]
+            for (k, v) in extra { o[k] = v }
+            return o
+        }
+        func reviews(_ verdict: String, round: Double) -> JSONValue {
+            .array([.object(["verdict": .string("send_back"), "round": .number(1), "text": .string("Old")]),
+                    .object(["verdict": .string(verdict), "round": .number(round), "text": .string("Whole text")])])
+        }
+        XCTAssertEqual(Queue.sendBackText(item("send_back", ["reviews": reviews("send_back", round: 2)])), "Whole text")
+        XCTAssertEqual(Queue.sendBackText(item("send_back", ["reviews": reviews("send_back", round: 1)])), "Cut", "another round's")
+        XCTAssertEqual(Queue.sendBackText(item("send_back", ["reviews": reviews("accept", round: 2)])), "Cut", "another verdict's")
+        XCTAssertEqual(Queue.sendBackText(item("send_back")), "Cut")
+        let unsent: Object = ["reviews": reviews("send_back", round: 2), "unsent_feedback": .string("Mine")]
+        XCTAssertEqual(Queue.sendBackText(item("send_back", unsent)), "Mine")
+        XCTAssertEqual(Queue.sendBackText(item("accept", ["unsent_feedback": .string("Mine")])), "Mine")
+        for v in ["accept", "follow_ups", "needs_you", ""] {
+            XCTAssertEqual(Queue.sendBackText(item(v, ["reviews": reviews(v, round: 2)])), "", v)
+        }
+        for v in ["send_back", "needs_you"] { XCTAssertTrue(Queue.sendBackIsPrimary(v), v) }
+        for v in ["accept", "follow_ups", ""] { XCTAssertFalse(Queue.sendBackIsPrimary(v), v) }
+    }
+
+    func testAVerdictWithItsLeadIsNoCardAndItsEscalationIsYourReviewCard() {
+        let verdict: [String: Any] = ["round": 3, "action": "lead", "verdict": "send_back", "text": "Whole text"]
+        var it: [String: Any] = ["id": "q1", "state": "review", "title": "Flag", "checks": "pass", "verdict": "send_back",
+                                 "verdict_label": "send it back", "verdict_text": "Cut", "review_round": 3,
+                                 "lead_asked": "2026-12-01T00:00:00.000Z"]
+        let d = FakeDaemon()
+        let (with, _) = panel(d, items: [it])
+        XCTAssertEqual(with.model.view["needs"]?.arrayValue?.count, 0)
+        XCTAssertEqual(with.model.view["counts"]?.objectValue?["with_lead"]?.intValue, 1)
+        XCTAssertTrue(texts(with.view).contains("q1 · With its lead"), "\(texts(with.view))")
+
+        it["lead_asked"] = nil
+        it["lead_note"] = "The lead escalated: A product choice."
+        let (vc, _) = panel(d, items: [it])
+        XCTAssertTrue(texts(vc.view).contains("Lead: The lead escalated: A product choice."), "\(texts(vc.view))")
+        XCTAssertTrue(texts(vc.view).contains("Cut"), "the reviewer's verdict stays")
+        // The drawer has what the lead did, this round and before.
+        it["reviews"] = [["round": 2, "action": "lead_sent_back", "text": "Only rename it."], verdict,
+                         ["round": 3, "action": "lead_escalated", "text": "A product choice.", "reply": "Keep both."]]
+        d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
+        vc.openDrawer("q1")
+        let drawn = texts(vc.view.subviews.last!)
+        XCTAssertTrue(drawn.contains("Lead, review 2: sent it back. Only rename it."), "\(drawn)")
+        XCTAssertTrue(drawn.contains("Lead, review 3: left it to you. A product choice.\nFeedback it proposes: Keep both."), "\(drawn)")
+        // Send back starts from what it proposes, marked as the lead's.
+        var box: [String] = []
+        vc.askFeedback = { _, message, initial, done in
+            box = [message, initial]
+            done(nil)
+        }
+        vc.sendBack("q1")
+        XCTAssertEqual(box, ["What should the worker change? Proposed by the lead, not sent: edit it, then send.", "Keep both."])
+        // With nothing proposed, from the reviewer's whole text.
+        it["reviews"] = [verdict, ["round": 3, "action": "lead_escalated", "text": "A product choice."]]
+        d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
+        vc.openDrawer("q1")
+        vc.sendBack("q1")
+        XCTAssertEqual(box, ["What should the worker change?", "Whole text"])
+    }
+
+    func testSendBackIsTheMainButtonWhenTheVerdictSaysSo() {
+        let verdicts = ["send_back", "needs_you", "accept", "follow_ups", ""]
+        var items: [[String: Any]] = verdicts.enumerated().map {
+            ["id": "q\($0.offset)", "state": "review", "title": "R", "checks": "pass", "verdict": $0.element]
+        }
+        items.append(["id": "q9", "state": "review", "title": "Slow", "timed_out": "1h", "verdict": "send_back"])
+        let d = FakeDaemon()
+        let (vc, _) = panel(d, items: items)
+        let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        func primaries(_ id: String) -> [String] {
+            let card = needs.first { $0["id"]?.stringValue == id } ?? [:]
+            return vc.needsActions(card).compactMap { $0 as? QueueActionButton }.filter(\.isPrimary).map(\.title)
+        }
+        let back = "Send back\u{2026}"
+        for (i, want) in [back, back, "Accept", "Accept", "Accept"].enumerated() {
+            XCTAssertEqual(primaries("q\(i)"), [want], verdicts[i])
+        }
+        XCTAssertEqual(primaries("q9"), ["Resume"])
+        // In the drawer, no other button is a main one.
+        for (id, want) in [("q0", [back]), ("q1", [back]), ("q2", []), ("q9", [])] {
+            d.replies["queue_show"] = ["ok": true, "result": ["item": items.first { $0["id"] as? String == id }!]]
+            vc.openDrawer(id)
+            let drawn = [back, "Accept"].compactMap { button(vc.view.subviews.last!, $0) as? QueueActionButton }
+            XCTAssertEqual(drawn.filter(\.isPrimary).map(\.title), want, id)
+            vc.closeDrawer()
+        }
+    }
+
+    func testSendBackReadsTheItemOnceThenOpensOneBox() throws {
+        let d = FakeDaemon()
+        let listed: [String: Any] = ["id": "q1", "state": "review", "title": "R", "verdict": "send_back",
+                                     "verdict_text": "Cut", "review_round": 1]
+        let (vc, _) = panel(d, items: [listed])
+        var boxes: [String] = []
+        var close: (@MainActor (String?) -> Void)?
+        vc.askFeedback = { _, _, initial, done in
+            boxes.append(initial)
+            close = done
+        }
+        // A read that isn't back yet: the button is busy, and a second click does nothing.
+        var answer: (@MainActor ([String: Any]?) -> Void)?
+        d.hold = { answer = $1 }
+        d.asked = []
+        try XCTUnwrap(button(vc.view, "Send back\u{2026}")).performClick(nil)
+        XCTAssertEqual(button(vc.view, "Send back\u{2026}")?.isEnabled, false)
+        vc.sendBack("q1")
+        XCTAssertEqual(d.asked.map { $0["action"] as? String }, ["queue_show"])
+        XCTAssertEqual(boxes, [])
+        let whole = listed.merging(["reviews": [["verdict": "send_back", "round": 1, "text": "Whole"]]]) { $1 }
+        answer?(["ok": true, "result": ["item": whole]])
+        vc.sendBack("q1")
+        XCTAssertEqual(boxes, ["Whole"], "one box")
+        // Cancel and an emptied box send nothing.
+        d.hold = nil
+        close?(nil)
+        XCTAssertEqual(button(vc.view, "Send back\u{2026}")?.isEnabled, true)
+        // The read fails: the box opens from the list's text.
+        vc.sendBack("q1")
+        XCTAssertEqual(boxes, ["Whole", "Cut"])
+        close?("")
+        XCTAssertFalse(d.asked.contains { $0["action"] as? String == "queue_send_back" })
+        // The drawer has the item already: no second read.
+        d.replies["queue_show"] = ["ok": true, "result": ["item": whole]]
+        vc.openDrawer("q1")
+        d.asked = []
+        d.replies["queue_send_back"] = ["ok": true, "result": [:] as [String: Any]]
+        vc.sendBack("q1")
+        XCTAssertEqual(d.asked.count, 0)
+        XCTAssertEqual(boxes.last, "Whole")
+        close?("Edited")
+        XCTAssertEqual(d.asked.first as NSDictionary?,
+                       ["action": "queue_send_back", "id": "q1", "text": "Edited", "cwd": "/r/repo"] as NSDictionary)
+    }
+
+    func testSendBacksBoxWrapsAndScrolls() {
+        let long = Array(repeating: "A paragraph of the reviewer's reasons.", count: 60).joined(separator: "\n\n")
+        let (alert, text) = QueuePanelViewController.feedbackAlert("Send back q1", "What?", long)
+        XCTAssertEqual(text.string, long)
+        XCTAssertTrue(text.isEditable)
+        XCTAssertNotNil(text.enclosingScrollView)
+        XCTAssertEqual(alert.buttons.first?.keyEquivalentModifierMask, .command)
     }
 
     // MARK: - The drawer

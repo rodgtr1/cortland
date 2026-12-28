@@ -247,7 +247,31 @@ final class QueueLeadTests: XCTestCase {
         XCTAssertEqual(AgentMail.hold(AgentMail.Gate(agent: true)), AgentMail.Hold())
     }
 
-    /// Mail left in an input box (cortlandd's mailLeftover): only sending or
+    /// An Unsent card goes with what it's about: a question once it's settled,
+    /// an answer or feedback once the item moves on.
+    func testAnUnsentNoteEndsWithItsCause() {
+        func blocked(_ unsent: String) -> QueueItem {
+            var it = QueueItem(id: "qaaaa")
+            it.state = .running
+            XCTAssertTrue(Queue.apply(&it, .ask, reason: "Which colour?"))
+            it.unsent = unsent
+            it.unsentPane = "p"
+            it.unsentNote = "Cortland couldn't confirm it"
+            return it
+        }
+        for event in [QueueEvent.answer, .retry, .drop, .dependencyChanged, .resume] {
+            var it = blocked("question")
+            XCTAssertTrue(Queue.apply(&it, event))
+            XCTAssertEqual([it.unsent, it.unsentPane, it.unsentNote], ["", "", ""], event.name)
+        }
+        var it = blocked("answer")
+        XCTAssertTrue(Queue.apply(&it, .answer))
+        XCTAssertEqual(it.unsent, "answer", "the worker may still not have it")
+        XCTAssertTrue(Queue.apply(&it, .report))
+        XCTAssertEqual([it.unsent, it.unsentPane, it.unsentNote], ["", "", ""])
+    }
+
+    /// Mail left in an input box (cortlandd's MailLeftover): only sending or
     /// clearing the box ends it, never typing or deleting a few characters.
     func testMailLeftInTheBoxIsThereUntilThePersonSendsOrClearsIt() {
         for clearing: [UInt8] in [[0x0D], [0x03], [0x15], [0x1B]] {
