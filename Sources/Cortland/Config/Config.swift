@@ -449,13 +449,13 @@ enabled = true
 # [sandbox]
 # Experimental, and not finished. cortland-ctl pane split --sandbox starts a
 #   sandboxed pane. Its shell and agents write only its repository or worktree,
-#   temporary folders, caches and agent state (~/.claude, ~/.codex, ...), and
+#   temporary folders, caches and agent state (~/.claude, ~/.gemini, ...), and
 #   never read ~/.ssh, ~/.aws, ~/.gnupg, your keychains or the other known
 #   credential folders, unless you add them below. The rest of your files stay
 #   readable, among them:
-#   - agents' own folders (~/.claude, ~/.codex, ...), with their logins. Of
-#     Claude Code's and Pi's conversations, only this project's; of other
-#     agents', all;
+#   - agents' own folders (~/.claude, ~/.gemini, ...), with their logins. Of
+#     Claude Code's, Codex's, agy's and Pi's conversations, only this project's;
+#     of the older Gemini CLI's, all;
 #   - shell startup files and tools' settings (~/.config/git/config,
 #     ~/.cargo/config.toml, ~/.npmrc, ...), with any secrets in them, .env files,
 #     and a token embedded in a git remote's URL. Logins those tools save in a
@@ -470,6 +470,8 @@ enabled = true
 # Sandboxed Claude can't read the login keychain, so log in once with /login in
 #   a sandboxed pane. The login is saved in ~/.claude/.credentials.json, and
 #   every later sandboxed pane and queue worker uses it.
+# Codex and agy use folders of the project's own in a sandbox, with copies of
+#   their logins (agy's from the keychain). Sign in to them outside.
 # enabled: true | false. New panes start sandboxed, and so do queue workers
 #   (unless their item says sandbox: false). A sandboxed agent's checks run in
 #   its sandbox too.
@@ -487,7 +489,7 @@ enabled = true
 # extra_rw, extra_ro: more paths to write or read, e.g. ["~/notes"]. ~ is your
 #   home. A saved login (above) is only readable when you name the file itself,
 #   not its folder. "~/.claude/projects" shows every project's Claude Code
-#   conversations.
+#   conversations; "~/.codex" in extra_rw, every project's Codex ones.
 # extra_rw = []
 # extra_ro = []
 # env: environment variables passed in. Only an allowlist (PATH, HOME, LANG,

@@ -2125,6 +2125,14 @@ extension MainWindowController: SessionsPanelDelegate {
         // and the resume ARGV via command: so the app's existing claude/codex
         // approval-flag injection applies. A nil cwd falls back to the active
         // pane's directory.
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if let why = record.whyNotResumable(sandboxed: config.sandbox?.enabled == true, home: home) {
+            let alert = NSAlert()
+            alert.messageText = "Can’t resume this session here yet"
+            alert.informativeText = why
+            alert.runModal()
+            return
+        }
         createNewTab(workingDirectory: record.cwd, command: record.resumeArgv)
     }
 }

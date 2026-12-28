@@ -1,0 +1,252 @@
+import XCTest
+@testable import Cortland
+@testable import CortlandCore
+
+/// The workspace's own folders for agy: when ~/.gemini/antigravity-cli has links to
+/// the conversations in them, and what they get of the settings and the login. That
+/// no link is there while a sandbox runs is in SandboxLiveTests.
+@MainActor
+final class SandboxAgyTests: XCTestCase {
+    private var fixture: SandboxFixture!
+    private var home: String { fixture.home }
+    private var real: String { home + "/.gemini/antigravity-cli" }
+    private var workspace: SandboxFolders.Workspace { .init(home: home, root: fixture.workspace) }
+    private var folder: String { SandboxFolders.folder(workspace) }
+    private let a = "aaaaaaaa-0000-4000-8000-000000000001", b = "bbbbbbbb-0000-4000-8000-000000000002"
+
+    override func setUp() async throws {
+        fixture = try SandboxFixture()
+        try fixture.makeFolder(real)
+    }
+    override func tearDown() async throws { fixture.remove() }
+
+    private func prepare(_ keychain: SandboxAgy.Login = .none, pane: String = "p") throws -> (data: String, notice: String?) {
+        let got = SandboxAgy.prepare(workspace, paneID: pane, keychain: { _ in keychain })
+        return (try XCTUnwrap(got.gemini) + "/antigravity-cli", got.notice)
+    }
+    private func converse(_ id: String, in data: String) throws {
+        try fixture.write("db", to: data + "/conversations/\(id).db")
+        try fixture.write("{}\n", to: data + "/brain/\(id)/.system_generated/logs/transcript_full.jsonl")
+    }
+    private func link(_ id: String) -> String? { try? FileManager.default.destinationOfSymbolicLink(atPath: real + "/conversations/\(id).db") }
+    private func brainLink(_ id: String) -> String? { try? FileManager.default.destinationOfSymbolicLink(atPath: real + "/brain/\(id)") }
+    private func login(_ token: String) -> Data { Data(#"{"token":{"access_token":"\#(token)","refresh_token":"r"},"auth_method":"consumer"}"#.utf8) }
+
+    // MARK: - Conversations
+
+    func testLinksAreThereOnlyBetweenSandboxes() throws {
+        try converse(b, in: real)
+        let first = try prepare()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: first.data).sorted(), ["cache"], "none of the ones begun outside")
+        try converse(a, in: first.data)
+        XCTAssertFalse(SandboxAgy.ended(folder, paneID: "another"), "about to start")
+        XCTAssertNil(link(a))
+        XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
+        XCTAssertEqual(link(a), first.data + "/conversations/\(a).db")
+        XCTAssertEqual(brainLink(a), first.data + "/brain/\(a)")
+        XCTAssertNil(SandboxAgy.whyNotOutside(a, home: home))
+
+        let second = try prepare()
+        XCTAssertEqual(second.data, first.data, "the same, with its conversations")
+        XCTAssertNil(link(a))
+        XCTAssertNil(brainLink(a))
+        XCTAssertTrue(SandboxSessions.exists(real + "/conversations/\(b).db"), "the person's own stays")
+        let why = try XCTUnwrap(SandboxAgy.whyNotOutside(a, home: home))
+        XCTAssertTrue(why.contains("one is still open") && why.contains(fixture.workspace), why)
+        XCTAssertNil(SandboxAgy.whyNotOutside(b, home: home))
+
+        // Never started, or cortlandd wasn't there to see the end.
+        utimes(SandboxAgy.slots(in: folder)[0].starting + "/p", [timeval(tv_sec: 1, tv_usec: 0), timeval(tv_sec: 1, tv_usec: 0)])
+        SandboxAgy.refresh(home: home)
+        XCTAssertNotNil(link(a))
+    }
+
+    func testOnlyPlainFilesAreLinked() throws {
+        let data = try prepare().data
+        for (n, spoil) in [
+            { (id: String) in symlink(self.home + "/.ssh/id_test", data + "/brain/\(id)/key"); return () },
+            { id in Darwin.link(self.home + "/.ssh/id_test", data + "/brain/\(id)/key"); return () },
+            { id in symlink(self.home + "/.ssh/id_test", data + "/conversations/\(id).db-wal"); return () },
+            { id in mkfifo(data + "/brain/\(id)/pipe", 0o600); return () },
+        ].enumerated() {
+            let id = "cccccccc-0000-4000-8000-00000000000\(n)"
+            try converse(id, in: data)
+            spoil(id)
+        }
+        try converse(a, in: data)
+        try converse(b, in: data)
+        try fixture.write("theirs", to: real + "/brain/\(b)/file")
+        XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
+        XCTAssertNotNil(link(a))
+        for n in 0..<4 {
+            let id = "cccccccc-0000-4000-8000-00000000000\(n)"
+            XCTAssertNil(link(id), id)
+            XCTAssertNil(brainLink(id), id)
+            XCTAssertTrue(SandboxAgy.whyNotOutside(id, home: home)?.contains("only be resumed in a sandboxed pane") == true)
+        }
+        XCTAssertNil(link(b), "half of each would mix two conversations")
+        XCTAssertEqual(fixture.read(real + "/brain/\(b)/file"), "theirs")
+    }
+
+    func testOneOpenOutsideKeepsItsFolder() throws {
+        let first = try prepare()
+        try converse(a, in: first.data)
+        XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
+        let open = Process(), pipe = Pipe()
+        open.executableURL = URL(fileURLWithPath: "/bin/sh")
+        open.arguments = ["-c", "exec 3<\"$1\"; echo open; exec cat", "sh", real + "/conversations/\(a).db"]
+        open.standardInput = pipe
+        let said = Pipe()
+        open.standardOutput = said
+        try open.run()
+        _ = said.fileHandleForReading.availableData
+
+        let second = try prepare()
+        XCTAssertNotEqual(second.data, first.data)
+        XCTAssertTrue(second.notice?.contains("has a conversation of this workspace open") == true)
+        XCTAssertNotNil(link(a), "it's still agy's outside")
+        try converse(b, in: second.data)
+        XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
+        try pipe.fileHandleForWriting.close()
+        open.waitUntilExit()
+
+        // Brought into one again.
+        let third = try prepare()
+        XCTAssertNil(third.notice.flatMap { $0.contains("open") ? $0 : nil })
+        XCTAssertEqual(SandboxAgy.conversations(in: SandboxAgy.slots(in: folder)[0]), [a, b])
+        XCTAssertEqual(third.data, first.data)
+        XCTAssertNotNil(fixture.read(third.data + "/brain/\(b)/.system_generated/logs/transcript_full.jsonl"))
+    }
+
+    func testAFolderWithConversationsOutlivesItsWorkspace() throws {
+        let data = try prepare().data
+        try FileManager.default.removeItem(atPath: fixture.workspace)
+        try converse(a, in: data)
+        XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
+        SandboxAgy.refresh(home: home, unusedFor: 0)
+        XCTAssertTrue(SandboxSessions.exists(data))
+        unlink(data + "/conversations/\(a).db")
+        SandboxAgy.refresh(home: home, unusedFor: 0)
+        XCTAssertFalse(SandboxSessions.exists(folder))
+    }
+
+    // MARK: - Settings and login
+
+    func testSettingsAreLinked() throws {
+        try fixture.write("{}", to: real + "/settings.json")
+        try fixture.write("{}", to: home + "/.gemini/config/hooks.json")
+        try fixture.write("x", to: home + "/.gemini/antigravity/conversations/x")
+        try fixture.write("ID", to: real + "/installation_id")
+        let data = try prepare().data, gemini = (data as NSString).deletingLastPathComponent
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: data + "/settings.json"), real + "/settings.json")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: gemini + "/config"), home + "/.gemini/config")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: gemini).sorted(), ["antigravity-cli", "config"])
+        XCTAssertEqual(fixture.read(data + "/installation_id"), "ID")
+    }
+
+    func testTheKeychainsLoginIsCopiedIn() throws {
+        let file = "/antigravity-oauth-token"
+        var pane = try prepare(.keychain(login("ONE")))
+        XCTAssertEqual(fixture.read(pane.data + file).map { Data($0.utf8) }, login("ONE"))
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: pane.data + file)[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(pane.notice, "agy uses a copy of your login from the keychain here.")
+        // agy inside renews its own.
+        try login("RENEWED").write(to: URL(fileURLWithPath: pane.data + file))
+        _ = try prepare(.keychain(login("ONE")))
+        XCTAssertTrue(fixture.read(pane.data + file)?.contains("RENEWED") == true)
+        _ = try prepare(.keychain(login("TWO")))
+        XCTAssertTrue(fixture.read(pane.data + file)?.contains("TWO") == true)
+        // Refused: what's there stays, and the pane says so.
+        pane = try prepare(.refused("macOS said no"))
+        XCTAssertTrue(fixture.read(pane.data + file)?.contains("TWO") == true)
+        XCTAssertTrue(try XCTUnwrap(pane.notice).hasPrefix("agy's login couldn't be read from your keychain (macOS said no)."))
+        // Signed out outside: the copy goes.
+        pane = try prepare(.none)
+        XCTAssertNil(fixture.read(pane.data + file))
+        XCTAssertEqual(pane.notice, "There's no agy login in your keychain. Sign in to agy once in here, for this project's sandboxed panes.")
+        // Signed in in here: it stays in here, for this project.
+        try login("INSIDE").write(to: URL(fileURLWithPath: pane.data + file))
+        for keychain in [SandboxAgy.Login.none, .refused("x")] {
+            pane = try prepare(keychain)
+            XCTAssertTrue(fixture.read(pane.data + file)?.contains("INSIDE") == true)
+            XCTAssertTrue(pane.notice?.contains("It uses the sign-in made in this project's sandboxed panes.") == true)
+        }
+        XCTAssertNil(fixture.read(real + file))
+        let other = SandboxAgy.prepare(.init(home: home, root: home + "/other"), paneID: "", keychain: { _ in .none })
+        XCTAssertNil(fixture.read(try XCTUnwrap(other.gemini) + "/antigravity-cli" + file), "not another project's")
+        // Kept in a file, as without a keychain: that one, and nothing to say.
+        try login("FILE").write(to: URL(fileURLWithPath: real + file))
+        pane = try prepare(.keychain(login("NO")))
+        XCTAssertTrue(fixture.read(pane.data + file)?.contains("FILE") == true)
+        XCTAssertNil(pane.notice)
+        try login("FILE-2").write(to: URL(fileURLWithPath: real + file))
+        SandboxAgy.refresh(home: home)
+        XCTAssertTrue(fixture.read(pane.data + file)?.contains("FILE-2") == true)
+    }
+
+    /// With a keychain of its own in the scratch home, never the person's: macOS's
+    /// `security` finds keychains by HOME. Skipped where there can be none.
+    func testReadingAKeychain() throws {
+        XCTAssertEqual(SandboxAgy.keychainLogin(home: home), .none, "a home without a keychain is not asked for one")
+        let keychain = home + "/Library/Keychains/login.keychain-db"
+        try fixture.makeFolder((keychain as NSString).deletingLastPathComponent)
+        try fixture.makeFolder(home + "/Library/Preferences")
+        func security(_ arguments: String...) throws -> (status: Int32, output: String) { try fixture.run(["/usr/bin/security"] + arguments) }
+        let made = try security("create-keychain", "-p", "x", keychain)
+        try XCTSkipIf(made.status != 0, "no keychain can be made here: \(made.output)")
+        // Only this keychain in the list, or the test isn't reading its own.
+        _ = try security("list-keychains", "-s", keychain)
+        let list = try security("list-keychains").output
+        XCTAssertTrue(list.contains(keychain) && !list.contains(NSHomeDirectory() + "/Library/Keychains/"), list)
+        XCTAssertEqual(SandboxAgy.keychainLogin(home: home), .none)
+        let item = "go-keyring-base64:" + login("FAKE").base64EncodedString()
+        XCTAssertEqual(try security("add-generic-password", "-s", "gemini", "-a", "antigravity", "-w", item, keychain).status, 0)
+        XCTAssertEqual(SandboxAgy.keychainLogin(home: home), .keychain(login("FAKE")))
+        XCTAssertEqual(try security("add-generic-password", "-U", "-s", "gemini", "-a", "antigravity", "-w", "junk", keychain).status, 0)
+        XCTAssertEqual(SandboxAgy.keychainLogin(home: home), .refused("it isn't in a form Cortland knows"))
+        _ = try security("delete-keychain", keychain)
+    }
+
+    // MARK: - Session Recall
+
+    func testSessionRecallListsThemOnce() throws {
+        let data = try prepare().data
+        let line = #"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\nInside\n</USER_REQUEST>","created_at":"2026-11-20T10:00:00Z"}"#
+        try converse(a, in: data)
+        let log = data + "/brain/\(a)/.system_generated/logs/transcript_full.jsonl"
+        try fixture.write(line + "\n", to: log)
+        try fixture.makeFolder(data + "/brain/\(b)/.system_generated/logs")
+        symlink(home + "/.ssh/id_test", data + "/brain/\(b)/.system_generated/logs/transcript_full.jsonl")
+        XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
+        XCTAssertNotNil(link(a))
+
+        let url = URL(fileURLWithPath: home), roots = SandboxAgy.folders(home: home).map { URL(fileURLWithPath: $0) }
+        let records = SessionLogScanner.scan(claudeProjectsRoot: url.appendingPathComponent("no"), codexSessionsRoot: url.appendingPathComponent("no"),
+                                             agyRoot: URL(fileURLWithPath: real), agySandboxes: roots)
+        XCTAssertEqual(records.map(\.resumeID), [a], "one row, and nothing through a link")
+        XCTAssertEqual(records.first?.title, "Inside")
+        XCTAssertEqual(records.first?.cwd, fixture.workspace)
+        XCTAssertEqual(records.first?.logPath, log)
+        XCTAssertNotNil(LiveSessionTitles.canonicalAgentLog(log, agent: .agy, home: url))
+    }
+
+    func testWhyASessionCannotBeResumedInANewTab() throws {
+        try fixture.makeRepository()
+        try converse(a, in: try prepare().data)
+        try converse(b, in: real)
+        func why(_ agent: SessionAgent, _ id: String, _ cwd: String?, sandboxed: Bool) -> String? {
+            SessionRecord(agent: agent, cwd: cwd, repo: "", sessionID: id, resumeID: id, timestamp: nil, title: "", aiTitle: nil, resumeCommand: "", logPath: "")
+                .whyNotResumable(sandboxed: sandboxed, home: home)
+        }
+        let app = fixture.workspace
+        XCTAssertNil(why(.agy, a, app, sandboxed: true))
+        XCTAssertTrue(why(.agy, a, app, sandboxed: false)?.contains("Close them, then resume it") == true)
+        XCTAssertTrue(why(.agy, a, home + "/other", sandboxed: true)?.contains("belongs to the sandboxed panes of") == true)
+        XCTAssertTrue(why(.agy, b, app, sandboxed: true)?.contains("begun outside a sandbox") == true)
+        XCTAssertNil(why(.agy, b, app, sandboxed: false))
+        XCTAssertNil(why(.codex, a, app, sandboxed: true))
+        XCTAssertTrue(why(.codex, a, home + "/gone", sandboxed: true)?.contains("which is no project folder now") == true)
+        XCTAssertNil(why(.codex, a, home + "/gone", sandboxed: false))
+        XCTAssertNil(why(.claude, a, nil, sandboxed: true))
+    }
+}

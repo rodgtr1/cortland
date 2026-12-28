@@ -45,14 +45,87 @@ extension Sandbox {
     }
 
     /// The sandbox for a pane starting in `directory`, with a folder of its own.
-    static func forPane(_ options: Options, workspace: String?, directory: String) -> (sandbox: Sandbox, notice: String?) {
+    static func forPane(_ options: Options, workspace: String?, directory: String, paneID: String = "") -> (sandbox: Sandbox, notice: String?) {
         // First, so what other panes began is among the folders this one gets.
         removeOldClaudeFolders(home: options.home)
         let sessions = sessionWorkspace(for: options)
         SandboxSessions.makeFolders(sessions)
         var sandbox = Sandbox(options)
-        let notice = makeAgentFolder(home: options.home, workspace: workspace, directory: directory, sessions: sessions, in: &sandbox)
-        return (sandbox, notice)
+        var notices = [makeAgentFolder(home: options.home, workspace: workspace, directory: directory, sessions: sessions, in: &sandbox)]
+        notices += sandbox.openStores(.init(home: sessions.home, root: sessions.root), paneID: paneID)
+        let all = notices.compactMap { $0 }
+        return (sandbox, all.isEmpty ? nil : all.joined(separator: "\n  "))
+    }
+
+    /// Opens the workspace's folders for Codex and agy. Not the one for an agent
+    /// whose real folder the person has opened (`extra_rw`): it uses that.
+    private mutating func openStores(_ w: SandboxFolders.Workspace, paneID: String) -> [String?] {
+        var notices: [String?] = []
+        if mode(of: Self.realPath(w.home + "/.codex")) != .readWrite {
+            let settings = Self.codexSettings(w.home)
+            let codex = SandboxCodex.prepare(w, settings: settings)
+            if let folder = codex.folder { openStore(folder, readOnly: settings + ["config.toml"], denied: SandboxCodex.privateState) }
+            notices.append(codex.notice)
+        }
+        if mode(of: Self.realPath(w.home + SandboxAgy.real)) != .readWrite {
+            let scripts = Self.agyScripts(w.home), agy = SandboxAgy.prepare(w, paneID: paneID, scripts: scripts)
+            if let folder = agy.gemini {
+                let own = String(SandboxAgy.real.dropFirst("/.gemini/".count)) + "/"
+                let links = Self.contents(of: folder).keys.filter { SandboxSessions.isLink(folder + "/" + $0) }
+                openStore(folder, readOnly: links + (SandboxAgy.settings + scripts).map { own + $0 }, denied: SandboxAgy.privateState.map { own + $0 })
+            }
+            notices.append(agy.notice)
+        }
+        return notices
+    }
+
+    /// The workspace's own folder for an agent among `rules`: `<base>/<workspace>/<rest>`.
+    private static func store(in rules: [Rule], _ rest: String) -> String? {
+        rules.first { rule in
+            guard rule.mode == .readWrite, let base = rule.path.range(of: SandboxFolders.inHome + "/") else { return false }
+            let parts = rule.path[base.upperBound...].split(separator: "/")
+            return parts.count > 1 && parts.dropFirst().joined(separator: "/").range(of: "^\(rest)$", options: .regularExpression) != nil
+        }?.path
+    }
+
+    /// What makes Codex use the workspace's folder, if it's among `rules`.
+    public static func codexEnvironment(in rules: [Rule]) -> [String: String] {
+        store(in: rules, SandboxCodex.part).map { ["CODEX_HOME": $0] } ?? [:]
+    }
+
+    /// What Cortland's `agy` passes on as --gemini_dir (ShellIntegration.swift).
+    public static let agyFolderVariable = "CORTLAND_AGY_DIR"
+    public static func agyEnvironment(in rules: [Rule]) -> [String: String] {
+        store(in: rules, #"agy/\d+/\.gemini"#).map { [agyFolderVariable: $0] } ?? [:]
+    }
+
+    /// `rules` for a check rather than a pane: without the workspace's agy
+    /// conversations, whose links outside depend on which sandboxes have them.
+    static func withoutAgy(_ rules: [Rule]) -> [Rule] {
+        guard let folder = store(in: rules, #"agy/\d+/\.gemini"#) else { return rules }
+        return rules.filter { !isWithin($0.path, folder) }
+    }
+
+    /// <base>/<workspace>, whichever agent's folder is among `rules`.
+    private static func workspaceFolder(in rules: [Rule]) -> String? {
+        if let codex = store(in: rules, SandboxCodex.part) { return (codex as NSString).deletingLastPathComponent }
+        return store(in: rules, #"agy/\d+/\.gemini"#).map { String($0.components(separatedBy: "/agy/").dropLast().joined(separator: "/agy/")) }
+    }
+
+    /// The program of pane `paneID` has ended: puts its conversations in place, and
+    /// deletes the pane's own folder.
+    /// - Returns: false while something still runs in the workspace's sandboxes, or is
+    ///   just ending: agy's conversations are shown outside once nothing does.
+    public static func ended(_ rules: [Rule], paneID: String) -> Bool {
+        removeClaudeFolder(in: rules)
+        guard let folder = workspaceFolder(in: rules) else { return true }
+        SandboxCodex.publish(folder, closing: true)
+        return showAgy(rules, paneID: paneID)
+    }
+
+    /// The last part of `ended`, to try again a moment later.
+    public static func showAgy(_ rules: [Rule], paneID: String) -> Bool {
+        workspaceFolder(in: rules).map { SandboxAgy.ended($0, paneID: paneID) } ?? true
     }
 
     /// What makes Pi use the folder among `rules`, if it has one there.
@@ -149,6 +222,12 @@ extension Sandbox {
     /// Where a conversation the pane reports in its folder among `rules` really is,
     /// putting it there first if need be. As it was if that isn't known yet.
     public static func realTranscript(_ path: String, in rules: [Rule]) -> String {
+        if let codex = store(in: rules, SandboxCodex.part), path.hasPrefix(codex + "/sessions/"), !path.contains("/../"),
+           let home = codex.range(of: SandboxFolders.inHome + "/") {
+            let real = String(codex[..<home.lowerBound]) + "/.codex" + path.dropFirst(codex.count)
+            if !FileManager.default.fileExists(atPath: real) { SandboxCodex.publish((codex as NSString).deletingLastPathComponent, closing: false) }
+            return FileManager.default.fileExists(atPath: real) ? real : path
+        }
         guard let folder = claudeFolder(in: rules) else { return path }
         for agent in SandboxSessions.Agent.allCases {
             let store = folder + "/" + agent.store

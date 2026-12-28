@@ -149,7 +149,7 @@ final class SandboxTests: XCTestCase {
         """), text)
         XCTAssertFalse(text.contains("(subpath \"/dev\")"))
         for path in [work, fixture.userFolder, fixture.userFolder + "/T", home + "/.claude",
-                     home + "/.codex", home + "/.gemini", home + "/.pi", home + "/.antigravity", home + "/.cache",
+                     home + "/.gemini", home + "/.pi", home + "/.antigravity", home + "/.cache",
                      home + "/Library/Caches", work + "/.cortland/handoffs"] {
             XCTAssertTrue(text.contains("(allow file-read* file-write* (subpath \"\(path)\"))\n"), path)
         }
@@ -158,13 +158,14 @@ final class SandboxTests: XCTestCase {
             XCTAssertTrue(text.contains("(deny file-write* (subpath \"\(work)/\(item)\"))\n"), item)
         }
         for item in [".claude/settings.json", ".claude/hooks",
-                     ".codex/config.toml", ".codex/shell_snapshots", ".pi/agent/SYSTEM.md"] {
+                     ".codex/config.toml", ".codex/skills", ".gemini/antigravity-cli/settings.json", ".pi/agent/SYSTEM.md"] {
             XCTAssertTrue(text.contains("(deny file-write* (subpath \"\(home)/\(item)\"))\n"), item)
         }
         for item in [".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".config/gh", ".docker", ".password-store",
                      ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains", ".claude.json", ".claude/backups",
                      ".claude/shell-snapshots", ".claude/file-history", ".claude/history.jsonl", ".claude/projects",
-                     "Library/Application Support/Cortland/sandbox"] {
+                     ".codex", ".gemini/antigravity-cli", ".gemini/antigravity", ".gemini/antigravity-ide",
+                     "Library/Application Support/Cortland/sandbox-agents", "Library/Application Support/Cortland/sandbox"] {
             XCTAssertTrue(text.contains("(deny file-read* file-write* (subpath \"\(home)/\(item)\"))\n"), item)
         }
         for path in [work, work + "/.git", home + "/.claude", home + "/.cache"] {

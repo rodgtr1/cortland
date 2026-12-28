@@ -381,7 +381,12 @@ final class DaemonServer {
     /// one went still run in its sandbox.
     var closedSandboxes: [String: PaneLaunch.SandboxState] = [:]
     /// Those of `dying`, by pid.
-    private var dyingSandboxes: [pid_t: PaneLaunch.SandboxState] = [:]
+    var dyingSandboxes: [pid_t: (sandbox: PaneLaunch.SandboxState, paneID: String)] = [:]
+    /// DaemonAgentFolders.swift: the next look, one under way, and the panes whose
+    /// sandbox was still ending.
+    var agentFoldersAt = 0
+    var agentFoldersBusy = false
+    var agyLater: [(rules: [Sandbox.Rule], paneID: String, tries: Int, at: Int)] = []
     /// Each pane's checks as windows were last told, by pane.
     var checksShown: [String: HeadlessChecks.PaneStatus] = [:]
     /// Turns under way in sessions cortlandd checks, by pane.
@@ -613,6 +618,7 @@ final class DaemonServer {
         runChecksLater()
         queueClockTick()
         queueRunLater()
+        agentFoldersTick()
 
         // Idle exit rule: control-socket connections do NOT keep cortlandd alive,
         // while sessions, PTY/WindowAttach clients, dying children, parked
@@ -646,6 +652,7 @@ final class DaemonServer {
         if let gateAt = checkGate.nextDeadline { waits.append(gateAt - now() + 5) }
         if let queueAt = queueClockAt { waits.append(queueAt - now()) }
         if let laterAt = queueLater.map(\.at).min() { waits.append(laterAt - now()) }
+        waits.append(nextAgentFoldersTimeout())
         if let idleSince, config.idleTimeout > 0 { waits.append(idleSince + config.idleTimeout - now()) }
         return waits.min().map { max($0, 0) }
     }
@@ -1119,7 +1126,7 @@ final class DaemonServer {
         session.pid = 0
         closeMaster(session)
         clearDraft(for: session)
-        if let sandbox = session.sandbox { Sandbox.removeClaudeFolder(in: sandbox.rules) }
+        if let sandbox = session.sandbox { sandboxEnded(sandbox, paneID: session.paneId) }
 
         if session.isCommandPane {
             transitionAgentState(session, to: .done, hookAuthoritative: session.hookAuthoritative, emitWorkerEvent: false)
@@ -1167,7 +1174,7 @@ final class DaemonServer {
         if let sandbox = session.sandbox {
             closedSandboxes[session.paneId] = sandbox
             // Claude Code saves its state as it's hung up: `reapDying` has this once it's gone.
-            if session.pid > 0 { dyingSandboxes[session.pid] = sandbox }
+            if session.pid > 0 { dyingSandboxes[session.pid] = (sandbox, session.paneId) }
         }
         forget(session.id)
         session.client = nil
@@ -1241,7 +1248,7 @@ final class DaemonServer {
             }
             if child.reaped, child.foreground == 0 {
                 dying.remove(at: index)
-                if let sandbox = dyingSandboxes.removeValue(forKey: child.pid) { Sandbox.removeClaudeFolder(in: sandbox.rules) }
+                if let ended = dyingSandboxes.removeValue(forKey: child.pid) { sandboxEnded(ended.sandbox, paneID: ended.paneID) }
             } else {
                 dying[index] = child
             }

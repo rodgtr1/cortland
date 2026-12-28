@@ -306,7 +306,7 @@ network reaches. Panes already open stay as they are. Sandboxed panes run only i
 What it blocks:
 
 - **Writing** anywhere but the pane's repository or worktree, temporary
-  folders, caches, agent state (`~/.claude`, `~/.codex` and the like) and your
+  folders, caches, agent state (`~/.claude`, `~/.gemini` and the like) and your
   `extra_rw` folders. Outside a repository, the folder the pane starts in is
   writable instead (never your home folder or one above it).
 - **Reading** the keychain and known credential paths, such as `~/.ssh`,
@@ -318,7 +318,8 @@ What it blocks:
 - **Your other projects' entries in `~/.claude.json`**, with their MCP servers.
   Claude Code gets a private copy with only this project's entry. What it
   changes there is discarded when the pane closes.
-- **Your other projects' Claude Code and Pi conversations** (see below).
+- **Your other projects' Claude Code, Codex, agy and Pi conversations** (see
+  below).
 - **Changing what runs later outside the sandbox**: git's config and hooks,
   and agents' settings, hooks and skills, are read-only.
 - **The network**, only for an offline pane, or for all of them with **Allow
@@ -328,11 +329,11 @@ What a sandboxed pane can still reach:
 
 - **The rest of your files**, to read. The sandbox blocks the paths above and
   leaves everything else in your home folder readable, `.env` files included.
-- **Agents' own folders** (`~/.claude`, `~/.codex` and the like), with their
-  logins. Codex, Gemini and Antigravity don't keep conversations by project, so
-  those of your other projects can be read. So can a few files that name your
-  other projects without their content, and the memory your own Claude Code
-  subagents keep for all projects (`~/.claude/agent-memory`).
+- **Agents' own folders** (`~/.claude`, `~/.gemini` and the like), with their
+  logins. The older Gemini CLI doesn't keep conversations by project, so those of
+  your other projects can be read. So can a few files that name your other
+  projects without their content, and the memory your own Claude Code subagents
+  keep for all projects (`~/.claude/agent-memory`).
 - **Secrets in shell and tool settings.** Shell startup files are readable, so
   secrets exported in them are too. So are tools' settings files, such as
   `~/.config/git/config`, `~/.cargo/config.toml` and `~/.npmrc`, with any token
@@ -373,9 +374,36 @@ they do outside:
   before the pane started. Prompt history starts with this project's prompts,
   and those typed in the pane aren't added to it.
 
+Codex and agy (Antigravity's CLI) keep every project's conversations together, so
+sandboxed panes don't use `~/.codex` or `~/.gemini/antigravity-cli`. Each project
+has folders of its own under
+`~/Library/Application Support/Cortland/sandbox-agents`, shared by its sandboxed
+panes, with links to your settings, instructions and skills, which are read-only:
+
+- **Codex conversations** of the project can be resumed inside and outside. One
+  begun in a sandboxed pane shows up in `~/.codex` when Codex reports to
+  Cortland, or within a minute.
+- **Codex's login** is copied in without the part that renews it. While a
+  sandboxed pane is open, Cortland has your own Codex renew the login outside
+  before it expires. Your trusted hooks run as they do outside, but Codex's shared
+  background server doesn't start.
+- **agy conversations** begun in a project's sandboxed panes can be resumed in
+  its later ones, and outside once all of them have closed. Ones begun outside
+  can't be resumed in a sandboxed pane. Session Recall says so when you pick one
+  that can't be resumed. If agy outside has one open, new sandboxed panes start
+  without the project's earlier ones, and say so.
+- **agy's login** is copied in from your keychain, and the pane says so. If macOS
+  refuses, or there's no login in it, the pane says that instead, and you sign in
+  to agy once in a sandboxed pane of each project. That sign-in stays with the
+  project's sandboxed panes. After you sign out outside, the copy is removed when
+  the project's next sandboxed pane starts.
+- **Start agy as `agy`**, not by its full path from a shell or script: Cortland's
+  wrapper points it at the project's folder.
+
 Name a hidden folder in `extra_ro` or `extra_rw` to open it, for example
 `~/.claude/projects`, `~/.claude/plans` or `~/.claude/history.jsonl`; naming
-`~/.claude` isn't enough.
+`~/.claude` isn't enough. With `~/.codex` or `~/.gemini/antigravity-cli` in
+`extra_rw`, that agent uses the real folder, with every project's conversations.
 
 `cortland-ctl pane sandbox-info` lists every path with a rule, and whether the
 pane can write it (`rw`), only read it (`ro`) or neither (`none`).

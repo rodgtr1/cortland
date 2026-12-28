@@ -276,7 +276,7 @@ enum SandboxSessions {
 
     /// The same for one file. False when it's gone or swapped since, or another
     /// file has its name in `to`: neither is lost.
-    private static func link(_ name: String, in from: Descriptor, into to: Descriptor, by staging: Descriptor, closing: Bool) -> Bool {
+    static func link(_ name: String, in from: Descriptor, into to: Descriptor, by staging: Descriptor, closing: Bool) -> Bool {
         let staged = UUID().uuidString
         guard linkat(from.fd, name, staging.fd, staged, 0) == 0 else { return false }
         defer { unlinkat(staging.fd, staged, 0) }
@@ -289,7 +289,7 @@ enum SandboxSessions {
 
     /// For agents' folders on another volume than the pane's: a hard link can't
     /// cross, so the file is copied once the pane is done with it.
-    private static func copy(_ name: String, in folder: Descriptor, to newName: String, in target: Descriptor) -> Bool {
+    static func copy(_ name: String, in folder: Descriptor, to newName: String, in target: Descriptor) -> Bool {
         guard let source = Descriptor(openat(folder.fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)),
               let out = Descriptor(openat(target.fd, newName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)) else { return false }
         if fcopyfile(source.fd, out.fd, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 { return true }
@@ -364,7 +364,7 @@ enum SandboxSessions {
     }
 
     /// Without "." and "..", and with no link followed.
-    private static func clean(_ path: String) -> String {
+    static func clean(_ path: String) -> String {
         var parts: [Substring] = []
         for part in path.split(separator: "/") where part != "." {
             if part == ".." { _ = parts.popLast() } else { parts.append(part) }
@@ -374,7 +374,7 @@ enum SandboxSessions {
 
     /// Calls `take` with each line in `limit` bytes from `start`, until it returns
     /// false. Not with a line that began before `start`, or one longer than `maxLine`.
-    private static func lines(_ file: Descriptor, from start: off_t, limit: Int, _ take: (Data) -> Bool) {
+    static func lines(_ file: Descriptor, from start: off_t, limit: Int, _ take: (Data) -> Bool) {
         var line = Data(), skipping = start > 0, at = start, left = limit
         var buffer = [UInt8](repeating: 0, count: 1 << 16)
         while left > 0 {
@@ -423,15 +423,15 @@ enum SandboxSessions {
         }
     }
 
-    private static let folderFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
+    static let folderFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
 
     /// The folder at `path`, unless that's a link: one made by a sandboxed program
     /// would choose what the next sandbox opens.
-    private static func openFolder(_ path: String, in folder: Descriptor? = nil) -> Descriptor? {
+    static func openFolder(_ path: String, in folder: Descriptor? = nil) -> Descriptor? {
         Descriptor(openat(folder?.fd ?? AT_FDCWD, path, folderFlags | O_NOFOLLOW))
     }
 
-    private static func entries(_ folder: Descriptor) -> [String] {
+    static func entries(_ folder: Descriptor) -> [String] {
         let copy = dup(folder.fd)
         guard copy >= 0, let listing = fdopendir(copy) else {
             if copy >= 0 { close(copy) }
@@ -442,7 +442,7 @@ enum SandboxSessions {
         return Sandbox.names(listing).map(\.name)
     }
 
-    private static func info(_ name: String, in folder: Descriptor) -> stat? {
+    static func info(_ name: String, in folder: Descriptor) -> stat? {
         var info = stat()
         return fstatat(folder.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 ? info : nil
     }
@@ -451,7 +451,7 @@ enum SandboxSessions {
         var info = stat()
         return lstat(path, &info) == 0 ? info : nil
     }
-    private static func exists(_ path: String) -> Bool { linkInfo(path) != nil }
+    static func exists(_ path: String) -> Bool { linkInfo(path) != nil }
     static func isLink(_ path: String) -> Bool { linkInfo(path).map { $0.st_mode & S_IFMT == S_IFLNK } ?? false }
     private static func modified(_ path: String) -> Int { linkInfo(path)?.st_mtimespec.tv_sec ?? 0 }
 

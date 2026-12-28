@@ -1,3 +1,4 @@
+import CortlandCore
 import Foundation
 
 /// Which agent CLI produced a session log.
@@ -80,6 +81,18 @@ nonisolated struct SessionRecord: Codable, Sendable, Equatable {
 
     /// What the session list sorts by and shows as the age.
     var activityDate: Date? { lastActivity ?? timestamp }
+
+    /// Why the session can't be resumed in a new tab now, and what to do; nil when it
+    /// can. A sandboxed one sees only its project's Codex and agy conversations, and
+    /// an ordinary one agy's from sandboxed panes only once those have ended.
+    func whyNotResumable(sandboxed: Bool, home: String) -> String? {
+        switch agent {
+        case .codex where sandboxed: return SandboxCodex.whyNotInSandbox(directory: cwd, home: home)
+        case .agy where sandboxed: return SandboxAgy.whyNotInSandbox(resumeID, directory: cwd ?? home, home: home)
+        case .agy: return SandboxAgy.whyNotOutside(resumeID, home: home)
+        default: return nil
+        }
+    }
 
     /// The bare ARGV that resumes this session, for launching a process
     /// directly (a new tab's `command:`) rather than pasting a shell string.

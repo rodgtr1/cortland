@@ -43,7 +43,9 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertEqual(fixture.read(fixture.workspace + "/file.txt"), "two\n")
         try assertWorks("echo x > \"$TMPDIR/t\" && echo x > ~/Library/Caches/c && echo x > ~/.claude/stats-cache.json")
         try assertDenied("echo {} > ~/.claude.json")
-        try assertWorks("mkdir ~/.cache ~/.codex && echo x > ~/.cache/c && echo x > /dev/null")
+        try assertWorks("mkdir ~/.cache && echo x > ~/.cache/c && echo x > /dev/null")
+        try assertDenied("mkdir ~/.codex")
+        try assertDenied("mkdir -p ~/.gemini/antigravity-cli")
         try assertDenied("echo x > ~/outside")
         try assertDenied("echo x > ~/notes/n")
         try assertDenied("echo x > ~/.zshrc")
@@ -523,12 +525,166 @@ final class SandboxLiveTests: XCTestCase {
         try assertWorks("git init -q && echo x > f && git add f && git commit -qm f")
     }
 
+    // MARK: - Codex and agy
+
+    private func pane(_ folder: String, config: SandboxConfig = SandboxConfig(), id: String = UUID().uuidString) -> PaneLaunch.Plan {
+        PaneLaunch.build(.init(
+            paneID: id, shell: "/bin/sh", startDirectory: folder, homeDirectory: fixture.home,
+            command: ["/bin/sh", "-c", "eval \"$SCRIPT\""],
+            baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + fixture.home, "TMPDIR=" + fixture.userFolder + "/T"],
+            socketPath: fixture.controlSocket, approvalModeFilePath: fixture.home + "/approval-mode",
+            sandbox: .init(config: config, daemonSocketPath: fixture.daemonSocket)))
+    }
+    private func arguments(_ script: String, _ pane: PaneLaunch.Plan) -> [String] {
+        ["/usr/bin/env", "-i"] + pane.environment + ["SCRIPT=" + script, pane.executable] + pane.args
+    }
+    private func run(_ script: String, _ pane: PaneLaunch.Plan) throws -> (status: Int32, output: String) {
+        try fixture.run(arguments(script, pane), in: pane.workingDirectory)
+    }
+    private func assertDenied(_ script: String, _ pane: PaneLaunch.Plan, line: UInt = #line) throws {
+        let result = try run(script, pane)
+        XCTAssertNotEqual(result.status, 0, script, line: line)
+        XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)", line: line)
+    }
+    private func value(_ name: String, _ pane: PaneLaunch.Plan) throws -> String {
+        try XCTUnwrap(pane.environment.last { $0.hasPrefix(name + "=") }.map { String($0.dropFirst(name.count + 1)) }, name)
+    }
+
+    func testCodexConversationsAreOnlyThisProjects() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other", codex = home + "/.codex"
+        try fixture.makeRepository()
+        try fixture.makeRepository(other)
+        func file(_ n: Int) -> String { "sessions/2026/12/01/rollout-2026-12-01T10-00-00-0000000\(n)-0000-7000-8000-000000000000.jsonl" }
+        func talk(_ n: Int, _ cwd: String) -> String {
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"0000000\(n)-0000-7000-8000-000000000000\",\"cwd\":\"\(cwd)\"}}\n"
+        }
+        try fixture.write(talk(1, app), to: codex + "/" + file(1))
+        try fixture.write(talk(2, other), to: codex + "/" + file(2))
+        try fixture.write("OTHER-PROMPT\n", to: codex + "/history.jsonl")
+        try fixture.write("DB", to: codex + "/state_5.sqlite")
+        try fixture.write("model = \"m\"\n", to: codex + "/config.toml")
+        try fixture.write("RULES", to: codex + "/AGENTS.md")
+        try fixture.write("SKILL", to: codex + "/skills/s/SKILL.md")
+        try fixture.write(#"{"tokens":{"id_token":"i","access_token":"ACCESS","refresh_token":"REFRESH"}}"#, to: codex + "/auth.json")
+
+        let mine = pane(app, id: "mine"), theirs = pane(other)
+        XCTAssertFalse(mine.args.contains { $0.hasPrefix("printf ") }, "nothing to say")
+        XCTAssertEqual(try run("cd \"$CODEX_HOME\" && find sessions -type f", mine).output, file(1) + "\n")
+        XCTAssertEqual(try run("cd \"$CODEX_HOME\" && find sessions -type f", theirs).output, file(2) + "\n")
+        // By no other path either: the real folder, nor the other project's.
+        let theirFolder = try value("CODEX_HOME", theirs)
+        for path in [file(2), "history.jsonl", "state_5.sqlite", "auth.json"] {
+            for script in ["cat ~/.codex/\(path)", "ln ~/.codex/\(path) \"$CODEX_HOME/got\"", "echo x >> ~/.codex/\(path)"] { try assertDenied(script, mine) }
+        }
+        for script in ["ls ~/.codex/sessions", "ls ~/.codex", "ls '\(theirFolder)'", "cat '\(theirFolder)/\(file(2))'",
+                       "ls '\((theirFolder as NSString).deletingLastPathComponent)'", "ls '\(SandboxFolders.base(home: home))'"] { try assertDenied(script, mine) }
+        // Settings can be read by either path, and written by none.
+        XCTAssertEqual(try run("cat \"$CODEX_HOME/AGENTS.md\" ~/.codex/AGENTS.md \"$CODEX_HOME/skills/s/SKILL.md\"", mine).output, "RULESRULESSKILL")
+        for script in ["echo x > \"$CODEX_HOME/config.toml\"", "rm \"$CODEX_HOME/config.toml\"", "echo x > \"$CODEX_HOME/AGENTS.md\"",
+                       "rm \"$CODEX_HOME/AGENTS.md\"", "echo x > \"$CODEX_HOME/skills/s/SKILL.md\"", "echo x > ~/.codex/config.toml",
+                       "mkdir \"$CODEX_HOME/hooks\"", "echo x > \"$CODEX_HOME/hooks.json\"", "mkdir \"$CODEX_HOME/app-server-control\"",
+                       "mv \"$CODEX_HOME\" \"$TMPDIR/x\""] { try assertDenied(script, mine) }
+        let login = try run("cat \"$CODEX_HOME/auth.json\"", mine).output
+        XCTAssertTrue(login.contains("ACCESS") && !login.contains("REFRESH"), login)
+
+        // Continued inside, it's continued outside; and one begun inside is put there.
+        XCTAssertEqual(try run("echo inside >> \"$CODEX_HOME/\(file(1))\"", mine).output, "")
+        XCTAssertEqual(fixture.read(codex + "/" + file(1)), talk(1, app) + "inside\n")
+        XCTAssertEqual(try run("printf '%s\\n' '\(talk(3, app).dropLast())' > \"$CODEX_HOME/\(file(3))\"", mine).output, "")
+        let own = try value("CODEX_HOME", mine) + "/" + file(3)
+        XCTAssertEqual(Sandbox.realTranscript(own, in: mine.sandboxRules), codex + "/" + file(3), "once reported")
+        XCTAssertTrue(Sandbox.ended(mine.sandboxRules, paneID: "mine"))
+        XCTAssertEqual(try run("cat \"$CODEX_HOME/\(file(3))\"", pane(app)).output, talk(3, app))
+        XCTAssertEqual(try run("ls \"$CODEX_HOME/sessions/2026/12/01\" | wc -l | tr -d ' '", pane(other)).output, "1\n")
+
+        // The person's own choice opens the real one.
+        var config = SandboxConfig()
+        config.extraReadWrite = ["~/.codex"]
+        let opened = pane(app, config: config)
+        XCTAssertFalse(opened.environment.contains { $0.hasPrefix("CODEX_HOME=") })
+        XCTAssertEqual(try run("cat ~/.codex/history.jsonl", opened).output, "OTHER-PROMPT\n")
+    }
+
+    func testALinkDoesNotOpenAnAgentsLogin() throws {
+        try fixture.makeRepository()
+        try fixture.write("SECRET", to: fixture.home + "/.codex/auth.json")
+        try fixture.write("SECRET", to: fixture.home + "/.gemini/antigravity-cli/conversations/x.db")
+        symlink(fixture.home + "/.codex/auth.json", fixture.workspace + "/.envrc")
+        symlink(fixture.home + "/.gemini/antigravity-cli/conversations", fixture.workspace + "/.claude")
+        symlink(fixture.home + "/.ssh", fixture.home + "/.codex/skills")
+        for script in ["cat .envrc", "ls .claude/", "ls ~/.codex/skills/", "ls \"$CODEX_HOME/skills/\""] { try assertDenied(script, pane(fixture.workspace)) }
+    }
+
+    /// The links outside are there only while no sandbox has the folder.
+    func testAgyConversationsAreOnlyThisProjects() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other", real = home + "/.gemini/antigravity-cli"
+        let a = "aaaaaaaa-0000-4000-8000-000000000001", b = "bbbbbbbb-0000-4000-8000-000000000002"
+        try fixture.makeRepository()
+        try fixture.makeRepository(other)
+        try fixture.write("OUTSIDE", to: real + "/conversations/\(b).db")
+        try fixture.write("OUTSIDE", to: home + "/.gemini/antigravity/conversations/\(b).db")
+        try fixture.write("{}", to: real + "/settings.json")
+        try fixture.write("{\"mcpServers\":{}}", to: home + "/.gemini/config/mcp_config.json")
+        try fixture.write(#"{"token":{"access_token":"FILE","refresh_token":"r"}}"#, to: real + "/antigravity-oauth-token")
+
+        let mine = pane(app, id: "mine"), theirs = pane(other, id: "theirs")
+        XCTAssertFalse(mine.args.contains { $0.hasPrefix("printf ") }, "nothing to say")
+        let cli = "\"$CORTLAND_AGY_DIR/antigravity-cli\""
+        XCTAssertEqual(try run("cd \(cli) && mkdir -p conversations brain/\(a) && echo MINE > conversations/\(a).db && echo log > brain/\(a)/log", mine).output, "")
+        XCTAssertEqual(try run("ls \(cli)/conversations 2>/dev/null; true", theirs).output, "")
+        let theirFolder = try value("CORTLAND_AGY_DIR", theirs), myFolder = try value("CORTLAND_AGY_DIR", mine)
+        for script in ["cat ~/.gemini/antigravity-cli/conversations/\(b).db", "ls ~/.gemini/antigravity-cli", "ls ~/.gemini/antigravity",
+                       "cat ~/.gemini/antigravity-cli/antigravity-oauth-token", "ls '\(theirFolder)'", "echo x > \(cli)/settings.json",
+                       "echo x > ~/.gemini/antigravity-cli/settings.json", "mkdir \(cli)/daemon", "echo x > \"$CORTLAND_AGY_DIR/config/mcp_config.json\"",
+                       "echo x > \"$CORTLAND_AGY_DIR/../starting/x\"", "rm \"$CORTLAND_AGY_DIR/config\""] { try assertDenied(script, mine) }
+        try assertDenied("cat '\(myFolder)/antigravity-cli/conversations/\(a).db'", theirs)
+        XCTAssertEqual(try run("cat \(cli)/settings.json", mine).output, "{}")
+        XCTAssertTrue(try run("cat \(cli)/antigravity-oauth-token", mine).output.contains("FILE"))
+
+        // A program that outlives its pane's shell keeps the links away.
+        let link = real + "/conversations/\(a).db"
+        XCTAssertFalse(SandboxSessions.isLink(link))
+        let running = Process(), input = Pipe(), output = Pipe(), all = arguments("echo on; cat", mine)
+        running.executableURL = URL(fileURLWithPath: all[0])
+        running.arguments = Array(all.dropFirst())
+        running.currentDirectoryURL = URL(fileURLWithPath: app)
+        running.standardInput = input
+        running.standardOutput = output
+        running.standardError = FileHandle.nullDevice
+        try running.run()
+        _ = output.fileHandleForReading.availableData
+        XCTAssertFalse(Sandbox.ended(mine.sandboxRules, paneID: "mine"))
+        XCTAssertFalse(SandboxSessions.isLink(link))
+        XCTAssertTrue(SandboxAgy.whyNotOutside(a, home: home)?.contains("one is still open") == true)
+        XCTAssertTrue(Sandbox.ended(theirs.sandboxRules, paneID: "theirs"), "another project's doesn't count")
+        // A second pane shares it.
+        XCTAssertEqual(try value("CORTLAND_AGY_DIR", pane(app, id: "second")), myFolder)
+        try input.fileHandleForWriting.close()
+        running.waitUntilExit()
+        XCTAssertFalse(Sandbox.showAgy(mine.sandboxRules, paneID: "mine"), "the second is about to start")
+        XCTAssertTrue(Sandbox.showAgy(mine.sandboxRules, paneID: "second"))
+        XCTAssertEqual(fixture.read(link), "MINE\n")
+        XCTAssertEqual(fixture.read(real + "/brain/\(a)/log"), "log\n")
+
+        // Continued outside, then inside again.
+        let outside = try XCTUnwrap(FileHandle(forWritingAtPath: link))
+        try outside.seekToEnd()
+        try outside.write(contentsOf: Data("outside\n".utf8))
+        try outside.close()
+        let began = Date(), again = pane(app, id: "third")
+        print("agy pane prepared in \(Date().timeIntervalSince(began)) s")
+        XCTAssertFalse(SandboxSessions.isLink(link))
+        XCTAssertEqual(try run("cat \(cli)/conversations/\(a).db", again).output, "MINE\noutside\n")
+    }
+
     func testAgentSettingsCannotBeWrittenOrMade() throws {
         try fixture.makeRepository()
         for path in [".mcp.json", ".envrc"] { try assertDenied("echo x > \(path)") }
         for path in [".claude", ".codex", ".gemini", ".agents", ".pi", ".cortland"] { try assertDenied("mkdir \(path)") }
         for path in ["settings.json", "CLAUDE.md"] { try assertDenied("echo x > ~/.claude/\(path)") }
         for path in ["hooks", "skills", "plugins", "shell-snapshots", "session-env"] { try assertDenied("mkdir ~/.claude/\(path)") }
+        try fixture.write("model = \"m\"\n", to: fixture.home + "/.codex/config.toml")
+        try assertDenied("echo x > ~/.codex/config.toml")
         try fixture.makeFolder(fixture.home + "/.codex/shell_snapshots")
         try fixture.makeFolder(fixture.home + "/.claude/shell-snapshots")
         try assertDenied("echo x > ~/.codex/shell_snapshots/s.sh")

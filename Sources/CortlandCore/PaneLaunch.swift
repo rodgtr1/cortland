@@ -423,6 +423,14 @@ public enum PaneLaunch {
         return [program] + flags + command.dropFirst()
     }
 
+    /// In a sandboxed pane, agy uses its workspace's folder, as Cortland's `agy`
+    /// wrapper has it do: for one started by its path too.
+    static func applyingAgyFolder(_ command: [String], folder: String?) -> [String] {
+        guard let folder, let program = command.first, URL(fileURLWithPath: program).lastPathComponent == "agy",
+              !command.contains(where: { $0 == "--gemini_dir" || $0.hasPrefix("--gemini_dir=") }) else { return command }
+        return [program, "--gemini_dir=" + folder, "--no-server"] + command.dropFirst()
+    }
+
     public static func applyingClaudePermissionMode(_ command: [String], mode: String?) -> [String] {
         guard let mode,
               let program = command.first,
@@ -477,6 +485,7 @@ public enum PaneLaunch {
             // One inherited would be another pane's.
             "CORTLAND_SANDBOX",
             "CORTLAND_SANDBOX_ROOT",
+            Sandbox.agyFolderVariable,
         ]
 
         var environment = request.baseEnvironment.filter { entry in
@@ -531,13 +540,13 @@ public enum PaneLaunch {
         }
 
         if let command = request.command, !command.isEmpty {
-            let injected = applyingAgyApprovalFlags(
+            let injected = applyingAgyFolder(applyingAgyApprovalFlags(
                 applyingCodexApprovalFlags(
                     applyingClaudePermissionMode(command, mode: claudeMode),
                     flags: codexFlags
                 ),
                 flags: agyFlags
-            )
+            ), folder: sandbox.flatMap { Sandbox.agyEnvironment(in: $0.state.rules)[Sandbox.agyFolderVariable] })
             return sandboxed(Plan(
                 executable: shell,
                 args: ["-i", "-c", workerLaunchScript, shellIdiom] + injected,
@@ -593,7 +602,7 @@ public enum PaneLaunch {
             daemonSocketPath: sandbox.daemonSocketPath,
             workingDirectory: directory
         )
-        let (built, notice) = Sandbox.forPane(options, workspace: project, directory: directory)
+        let (built, notice) = Sandbox.forPane(options, workspace: project, directory: directory, paneID: request.paneID)
         let state = SandboxState(root: project ?? "", allowNetwork: allowNetwork,
                                  gitConfigProtected: project != nil && built.gitConfigProtected
                                      && sandbox.within?.gitConfigProtected != false,
@@ -615,6 +624,10 @@ public enum PaneLaunch {
         if !environment.contains(where: { $0.hasPrefix("PI_CODING_AGENT_DIR=") }) {
             for (key, value) in Sandbox.piEnvironment(in: sandbox.state.rules) { environment.append("\(key)=\(value)") }
         }
+        if !environment.contains(where: { $0.hasPrefix("CODEX_HOME=") }) {
+            for (key, value) in Sandbox.codexEnvironment(in: sandbox.state.rules) { environment.append("\(key)=\(value)") }
+        }
+        for (key, value) in Sandbox.agyEnvironment(in: sandbox.state.rules) { environment.append("\(key)=\(value)") }
         environment.append("CORTLAND_SANDBOX=1")
         environment.append("CORTLAND_SANDBOX_ROOT=\(sandbox.state.root)")
         // sandbox-exec names the program by its path, so "-zsh" can't say it's a login shell.

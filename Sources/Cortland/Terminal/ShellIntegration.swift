@@ -238,6 +238,12 @@ codex() {
 # choose Default explicitly; it has no --mode value, only the setting.
 agy() {
     local arg mode
+    __cortland_agy_elsewhere "$@" && return 1
+    # In a sandboxed pane, agy uses its workspace's folder. Before any subcommand,
+    # and without agy's background server, which would be one for all panes.
+    if [ -n "$CORTLAND_AGY_DIR" ]; then
+        case " $1" in " --gemini_dir"*) ;; *) set -- "--gemini_dir=$CORTLAND_AGY_DIR" --no-server "$@" ;; esac
+    fi
     for arg in "$@"; do
         case "$arg" in
             --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) command agy "$@"; return ;;
@@ -251,7 +257,7 @@ agy() {
         *) command agy --settings '{"agentMode":""}' "$@" ;;
     esac
 }
-"""#
+"""# + agyElsewhere
 
     static let bashScript = #"""
 # Cortland shell integration (bash)
@@ -357,6 +363,12 @@ codex() {
 # choose Default explicitly; it has no --mode value, only the setting.
 agy() {
     local arg mode
+    __cortland_agy_elsewhere "$@" && return 1
+    # In a sandboxed pane, agy uses its workspace's folder. Before any subcommand,
+    # and without agy's background server, which would be one for all panes.
+    if [ -n "$CORTLAND_AGY_DIR" ]; then
+        case " $1" in " --gemini_dir"*) ;; *) set -- "--gemini_dir=$CORTLAND_AGY_DIR" --no-server "$@" ;; esac
+    fi
     for arg in "$@"; do
         case "$arg" in
             --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) command agy "$@"; return ;;
@@ -369,6 +381,30 @@ agy() {
         bypass) command agy --dangerously-skip-permissions "$@" ;;
         *) command agy --settings '{"agentMode":""}' "$@" ;;
     esac
+}
+"""# + agyElsewhere
+
+    // MARK: - agy's conversations from sandboxed panes
+
+    /// For both shells' `agy` and the worker shim: says why a conversation begun in a
+    /// sandboxed pane (SandboxAgy.swift) can't be resumed outside while it has no link
+    /// there. agy itself only says it isn't found.
+    private static let agyElsewhere = #"""
+
+__cortland_agy_elsewhere() {
+    [ -n "$CORTLAND_AGY_DIR" ] && return 1
+    local arg prev="" id="" db root
+    for arg in "$@"; do
+        case "$prev" in --conversation|--resume|-r) id="$arg" ;; esac
+        case "$arg" in --conversation=*|--resume=*) id="${arg#*=}" ;; esac
+        prev="$arg"
+    done
+    case "$id" in ""|*[!0-9a-f-]*) return 1 ;; esac
+    [ -e "$HOME/.gemini/antigravity-cli/conversations/$id.db" ] && return 1
+    db="$(command find "$HOME/Library/Application Support/Cortland/sandbox-agents" -mindepth 7 -maxdepth 7 -type f -path "*/agy/*/conversations/$id.db" 2>/dev/null | command head -n 1)"
+    [ -n "$db" ] || return 1
+    root="$(command plutil -extract root raw -o - "${db%/agy/*}/workspace.json" 2>/dev/null)"
+    printf '%s\n' "This agy conversation belongs to the sandboxed panes of ${root:-another workspace}. If one is still open, close them all and try again in a moment. Or resume it in a sandboxed pane there." >&2
 }
 """#
 
@@ -479,9 +515,14 @@ esac
 # approval mode even when a wrapper (e.g. `sh -c 'exec agy ...'`) hides it
 # from Cortland's argv injection.
 
-"""# + shimPreamble + #"""
+"""# + shimPreamble + agyElsewhere + #"""
 
-
+__cortland_agy_elsewhere "$@" && exit 1
+# In a sandboxed pane, agy uses its workspace's folder. Before any subcommand,
+# and without agy's background server, which would be one for all panes.
+if [ -n "$CORTLAND_AGY_DIR" ]; then
+    case " $1" in " --gemini_dir"*) ;; *) set -- "--gemini_dir=$CORTLAND_AGY_DIR" --no-server "$@" ;; esac
+fi
 for arg in "$@"; do
     case "$arg" in
         --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) exec agy "$@" ;;

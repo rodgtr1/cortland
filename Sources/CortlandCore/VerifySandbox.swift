@@ -56,7 +56,7 @@ extension Verify {
             guard Sandbox.isWithin(checkout, workspace) else { return no("this repository isn't its sandbox's workspace") }
             guard !sandbox.rules.isEmpty else { return no("its sandbox's rules aren't known: open the pane again") }
             return .success(Confinement(
-                rules: sandbox.rules, allowNetwork: sandbox.allowNetwork,
+                rules: Sandbox.withoutAgy(sandbox.rules), allowNetwork: sandbox.allowNetwork,
                 controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath,
                 keptVariables: config.env + (config.profile(workspaceRoot: workspace, home: home)?.env ?? [])
             ))
@@ -118,6 +118,7 @@ extension Verify {
             for name in Sandbox.environmentToUnset(Array(env.keys), keep: keptVariables + ["NO_COLOR"]) { env[name] = nil }
             if env["CLAUDE_CONFIG_DIR"] == nil { env.merge(Sandbox.claudeEnvironment(in: rules)) { $1 } }
             if env["PI_CODING_AGENT_DIR"] == nil { env.merge(Sandbox.piEnvironment(in: rules)) { $1 } }
+            if env["CODEX_HOME"] == nil { env.merge(Sandbox.codexEnvironment(in: rules)) { $1 } }
             return env.merging(Sandbox.environmentToSet) { own, _ in own }
         }
 

@@ -1,3 +1,4 @@
+import CortlandCore
 import Foundation
 import CortlandTelemetryCore
 
@@ -226,7 +227,8 @@ nonisolated enum SessionLogScanner {
         let agentTitle = summary?.title ?? ""
         return makeRecord(
             agent: .agy,
-            cwd: summary?.cwd,
+            // A sandboxed pane's, whose folder is kept for its workspace.
+            cwd: summary?.cwd ?? SandboxAgy.workspace(of: url.path).flatMap { $0.isEmpty ? nil : $0 },
             sessionID: parent.isEmpty ? conversationID : parent,
             resumeID: conversationID,
             timestamp: timestamp,
@@ -308,6 +310,7 @@ nonisolated enum SessionLogScanner {
         claudeProjectsRoot: URL,
         codexSessionsRoot: URL,
         agyRoot: URL? = nil,
+        agySandboxes: [URL] = [],
         piSessionsRoot: URL? = nil,
         fileManager: FileManager = .default
     ) -> [SessionRecord] {
@@ -315,6 +318,7 @@ nonisolated enum SessionLogScanner {
             claudeProjectsRoot: claudeProjectsRoot,
             codexSessionsRoot: codexSessionsRoot,
             agyRoot: agyRoot,
+            agySandboxes: agySandboxes,
             piSessionsRoot: piSessionsRoot,
             fileManager: fileManager
         ).compactMap { parse($0, fileManager: fileManager) }
@@ -324,12 +328,14 @@ nonisolated enum SessionLogScanner {
     /// parsing them. Split out from `scan` so the cache can stat each file and
     /// re-parse only the ones whose mtime changed. Order is Claude-then-Codex,
     /// matching the pre-split `scan`, then every agy conversation under
-    /// `agyRoot` (`~/.gemini/antigravity-cli`) when one is given, then every Pi
+    /// `agyRoot` (`~/.gemini/antigravity-cli`) when one is given,
+    /// the same for the folders of sandboxed panes, `agySandboxes`, then every Pi
     /// session under `piSessionsRoot` (`~/.pi/agent/sessions`) when one is given.
     static func discoverLogs(
         claudeProjectsRoot: URL,
         codexSessionsRoot: URL,
         agyRoot: URL? = nil,
+        agySandboxes: [URL] = [],
         piSessionsRoot: URL? = nil,
         fileManager: FileManager = .default
     ) -> [DiscoveredLog] {
@@ -339,7 +345,14 @@ nonisolated enum SessionLogScanner {
         logs += discoverCodexLogs(codexSessionsRoot, fileManager: fileManager)
             .map { DiscoveredLog(url: $0, agent: .codex) }
         if let agyRoot {
+            // It has links to sandboxed panes' while none runs: those are read where they are.
             logs += discoverAgyLogs(agyRoot, fileManager: fileManager)
+                .filter { SandboxAgy.workspace(of: Sandbox.realPath($0.path)) == nil }
+                .map { DiscoveredLog(url: $0, agent: .agy) }
+        }
+        for root in agySandboxes {
+            logs += discoverAgyLogs(root, fileManager: fileManager)
+                .filter { SandboxAgy.isPlainFile($0.path) }
                 .map { DiscoveredLog(url: $0, agent: .agy) }
         }
         if let piSessionsRoot {
@@ -369,6 +382,7 @@ nonisolated enum SessionLogScanner {
             claudeProjectsRoot: home.appendingPathComponent(".claude/projects"),
             codexSessionsRoot: home.appendingPathComponent(".codex/sessions"),
             agyRoot: home.appendingPathComponent(".gemini/antigravity-cli"),
+            agySandboxes: SandboxAgy.folders(home: home.path).map { URL(fileURLWithPath: $0) },
             piSessionsRoot: home.appendingPathComponent(".pi/agent/sessions"),
             fileManager: fileManager
         )

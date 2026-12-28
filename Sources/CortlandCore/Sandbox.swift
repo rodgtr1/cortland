@@ -145,6 +145,7 @@ public struct Sandbox: Sendable {
     /// conversations, unless the person opened those.
     private var agentFoldersInHome: [String] {
         rules.filter { $0.mode == .deny }.flatMap { rule -> [String] in
+            if rule.path.hasSuffix(SandboxAgy.real) { return [Self.parent(rule.path)] }
             guard let agent = SandboxSessions.Agent.allCases.first(where: { rule.path.hasSuffix("/" + $0.store) }) else { return [] }
             var folder = Self.parent(rule.path), out: [String] = []
             for _ in agent.folder.split(separator: "/") {
@@ -200,6 +201,16 @@ public struct Sandbox: Sendable {
         for item in Self.agentConfig where item.hasPrefix(".claude/") || item.hasPrefix(".pi/") {
             modes[Self.join(folder, item)] = .readOnly
         }
+        rules = Self.sorted(modes)
+    }
+
+    /// Opens the workspace's own folder for an agent, but for `readOnly` in it, links
+    /// to settings, and `denied`.
+    mutating func openStore(_ folder: String, readOnly: [String], denied: [String]) {
+        var modes = modes
+        modes[folder] = .readWrite
+        for item in readOnly { modes[Self.join(folder, item)] = .readOnly }
+        for item in denied { modes[Self.join(folder, item)] = .deny }
         rules = Self.sorted(modes)
     }
 
@@ -286,8 +297,14 @@ public struct Sandbox: Sendable {
 
     /// Agent state and login, and the caches agents and build tools need.
     private static let homeReadWrite = [
-        ".claude", ".codex", ".gemini", ".pi", ".antigravity", ".cache", "Library/Caches",
+        ".claude", ".gemini", ".pi", ".antigravity", ".cache", "Library/Caches",
     ]
+
+    /// Every project's conversations, prompts and databases, of agents that don't
+    /// keep them by project, and Codex's login. Only the settings in them can be
+    /// read; a pane has its workspace's own folders instead (`SandboxCodex`,
+    /// `SandboxAgy`).
+    private static let agentStores = [".codex"] + (["antigravity-cli"] + SandboxAgy.otherApps).map { ".gemini/" + $0 }
 
     /// Inside the agent folders: settings, hooks, instructions, skills, plugins
     /// and installs, which an agent outside the sandbox would load or run.
@@ -297,20 +314,18 @@ public struct Sandbox: Sendable {
         ".claude/commands", ".claude/agents", ".claude/skills", ".claude/plugins", ".claude/output-styles",
         ".claude/themes", ".claude/keybindings.json", ".claude/local", ".claude/bin",
         // Codex.
-        ".codex/config.toml", ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/prompts", ".codex/rules",
-        ".codex/skills", ".codex/hooks.json", ".codex/packages",
+        ".codex/config.toml",
         // Gemini and Antigravity's CLI.
         ".gemini/settings.json", ".gemini/GEMINI.md", ".gemini/commands", ".gemini/extensions", ".gemini/skills",
         ".gemini/config/config.json", ".gemini/config/hooks.json", ".gemini/config/mcp_config.json",
-        ".gemini/config/skills", ".gemini/antigravity-cli/settings.json", ".gemini/antigravity-cli/bin",
-        ".gemini/antigravity-cli/builtin", ".gemini/antigravity-cli/updater",
+        ".gemini/config/skills",
         // Antigravity.
         ".antigravity/settings.json", ".antigravity/hooks.json", ".antigravity/mcp_config.json",
         ".antigravity/argv.json", ".antigravity/extensions", ".antigravity/skills",
         // Pi.
         ".pi/agent/settings.json", ".pi/agent/extensions", ".pi/agent/skills", ".pi/agent/prompts",
         ".pi/agent/themes", ".pi/agent/AGENTS.md", ".pi/agent/SYSTEM.md",
-    ]
+    ] + SandboxCodex.settings.map { ".codex/" + $0 } + SandboxAgy.settings.map { ".gemini/antigravity-cli/" + $0 }
 
     /// What Claude Code keeps for all projects together, and runs without. A
     /// sandbox has its own, as on Linux, in the pane's folder (`makeAgentFolder`).
@@ -413,6 +428,8 @@ public struct Sandbox: Sendable {
         for folder in agentFolders {
             for script in scripts(in: join(home, folder)) { protect(script) }
         }
+        let codex = join(home, ".codex")
+        for item in codexSettings(home) { protect(join(codex, item)) }
         let ownRules = Set(modes.keys)
         for item in sensitiveHomePaths { protect(join(home, item), .deny) }
         for item in credentialFiles {
@@ -426,6 +443,9 @@ public struct Sandbox: Sendable {
         let sessions = SandboxSessions.stores(sessionWorkspace(for: options))
         for agent in SandboxSessions.Agent.allCases { protect(join(home, agent.store), .deny) }
         protect(claudeFolders(home: home), .deny)
+        let stores = agentStores.map { realPath(join(home, $0)) }
+        for item in agentStores { protect(join(home, item), .deny) }
+        protect(SandboxFolders.base(home: home), .deny)
         let sensitive = modes.filter { $0.value == .deny }.keys
 
         // The person's own additions, which may be what's otherwise kept out.
@@ -455,9 +475,14 @@ public struct Sandbox: Sendable {
         // A rule inside a credential folder would open that part of it: a link in
         // the workspace, say .envrc, may lead to a key. Only the person's own may.
         let chosen = Set(readOnly + readWrite)
+        let settings = storeSettings(home)
         for path in ownRules.subtracting(chosen) {
             let around = (Array(sensitive) + chosen).filter { isWithin(path, $0) }.max { $0.utf8.count < $1.utf8.count }
-            if let around, around != path, modes[around] == .deny { modes[path] = nil }
+            guard let around, around != path, modes[around] == .deny else { continue }
+            // Of an agent's store, its settings, and a workspace in it (Codex's app
+            // makes worktrees in ~/.codex).
+            if stores.contains(around), settings.contains(path) || workspace != around && isWithin(path, workspace) && isWithin(workspace, around) { continue }
+            modes[path] = nil
         }
 
         // The workspace's own conversations, among every project's.
@@ -471,6 +496,34 @@ public struct Sandbox: Sendable {
         }
 
         return sorted(modes)
+    }
+
+    /// What's a setting in ~/.codex, but for `config.toml`: those Codex names, and
+    /// right in the folder its profiles, instructions and scripts, such as a notify
+    /// command. Codex's own data there is never one of these.
+    static func codexSettings(_ home: String) -> [String] {
+        let folder = join(home, ".codex")
+        let files = contents(of: folder).keys.filter { ["toml", "md"].contains(($0 as NSString).pathExtension) } + scripts(in: folder).map(name)
+        return Array(Set(SandboxCodex.settings + files).subtracting(["config.toml"]))
+    }
+
+    /// Scripts right in agy's folder.
+    static func agyScripts(_ home: String) -> [String] { scripts(in: join(home, String(SandboxAgy.real.dropFirst()))).map(name) }
+
+    /// The settings in `agentStores`, by the name they have there, and where a link
+    /// among them leads in the same folder. Not to what the folder is denied for.
+    private static func storeSettings(_ home: String) -> Set<String> {
+        var out: Set<String> = []
+        let named = (codexSettings(home) + ["config.toml"]).map { (".codex", $0) }
+            + (SandboxAgy.settings + agyScripts(home)).map { (".gemini/antigravity-cli", $0) }
+        for (store, item) in named {
+            let folder = join(home, store), path = join(folder, item), leads = realPath(path)
+            out.insert(join(realPath(parent(path)), name(path)))
+            let hidden = ["auth.json", ".credentials.json", "sessions", "archived_sessions", "history.jsonl", "conversations", "brain",
+                          "antigravity-oauth-token"].map { join(realPath(folder), $0) }
+            if !hidden.contains(where: { isWithin(leads, $0) || isWithin($0, leads) }), !leads.contains(".sqlite"), !leads.hasSuffix(".db") { out.insert(leads) }
+        }
+        return out
     }
 
     /// Whose conversations a pane sees.
