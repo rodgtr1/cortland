@@ -70,8 +70,6 @@ struct MailLeftover {
     /// Something else reached the box since: it may not be Cortland's text
     /// alone any more, so Cortland never presses Enter on it.
     var touched = false
-    /// Cortland pressed Enter on it.
-    var entered = false
     /// What reached the box since Cortland's last Enter: all it holds, once
     /// that Enter is known to have sent the mail.
     var after = TypedInput()
@@ -941,9 +939,6 @@ extension DaemonServer {
                 } else {
                     if entry.tag.isQueue { mailOutcome(entry.paneId, entry.tag, .unconfirmed, why: why) }
                     session.mailLeftover = entry.left
-                    session.mailLeftover?.entered = entry.enteredAt > 0
-                    // The window can say a key was pressed before its bytes arrive.
-                    if session.lastUserInputAt >= entry.pastedAt { session.mailLeftover?.touched = true }
                 }
                 if !session.runsAgent || session.mailLeftover?.box.isEmpty == true { mailLeftoverGone(session) }
                 flushOutbox(entry.paneId)
@@ -1101,12 +1096,6 @@ extension DaemonServer {
 
     func onSessionAgentStateChanged(_ session: Session, newState: AgentState, emitWorkerEvent: Bool = true) {
         if newState == .working { session.mailLeftover?.startedSince = true }
-        // It took the mail late: Enter was sent, and nothing else has reached
-        // the box. Not while Enter is on its way again: that one tells.
-        if newState == .working || newState == .done, let left = session.mailLeftover, left.entered, !left.touched,
-           !session.personHasUnsentInput, !pendingMailEnters.contains(where: { $0.sessionId == session.id }) {
-            mailLeftoverGone(session)
-        }
         if newState == .ready { session.promptInTurn = true }
         if newState == .done || newState == .idle { session.promptInTurn = false }
         if newState == .idle {

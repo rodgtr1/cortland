@@ -1053,9 +1053,6 @@ for line in sys.stdin:
         try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
         try waitUntil("the lead starts on it late") { self.agentState(leadPane) == "working" }
         try waitUntil("its turn ends") { self.agentState(leadPane) == "done" }
-        XCTAssertEqual(item(repo, first).unsent, "", "it took the message, so the card goes")
-        XCTAssertEqual(item(repo, first).unsentPane, "")
-        XCTAssertEqual(item(repo, first).unsentNote, "")
 
         setLeadMode("silent")
         let second = try addLed(repo, lead: leadPane, title: "Link")
@@ -1262,27 +1259,24 @@ for line in sys.stdin:
         XCTAssertEqual(leadKeys(pane).count, 1, "the second is never typed", line: line)
     }
 
-    func testTextAfterTheSecondEnterHoldsTheNextQuestionWhenATurnRanMeanwhile() throws {
+    func testTextAfterTheSecondEnterHoldsTheNextQuestionWhenTheLeadHadTakenTheFirstLate() throws {
         try startDaemon(queue: "max_running = 2\n",
-                        env: ["CORTLAND_DAEMON_MAIL_ENTER_MS": "1500", "CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1500",
-                              "CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+                        env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1500", "CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
         let repo = try makeRepo()
         let leadPane = try openLead()
-        setLeadMode("ignore")
+        setLeadMode("late")
         let first = try addLed(repo, lead: leadPane)
         _ = try startAndAsk(repo, first)
         try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
+        try waitUntil("the lead starts on it late") { self.agentState(leadPane) == "working" }
+        try waitUntil("its turn ends") { self.agentState(leadPane) == "done" }
         let lines = typedLines(leadPane)
         let second = try addLed(repo, lead: leadPane, title: "Link")
         _ = try startAndAsk(repo, second)
-        // A turn runs before Enter goes again. That Enter starts none, and nor
-        // does the one after it, so the box would count as empty but for the text.
-        try leadReports(leadPane, "busy", "working")
-        try leadReports(leadPane, "done", "done")
-        try waitForEnter(leadPane, after: lines + 1)
+        try waitForEnter(leadPane, after: lines)
         try sendText(leadPane, "someone else's text")
         try assertHandedOver(repo, leadPane, second)
-        XCTAssertEqual(typedLines(leadPane), lines + 2, "no more Enters")
+        XCTAssertEqual(typedLines(leadPane), lines + 1, "one Enter, and no more")
     }
 
     func testTextAfterEnterHoldsTheNextQuestionEvenWhenATurnStarts() throws {
