@@ -115,6 +115,10 @@ m = re.search(r"queue item (q[a-z2-9]{4})'s worker asked", sys.argv[-1])
 if m:
     state["reply"] = ipc({"action": "queue_draft", "id": m.group(1), "text": "Green, as the spec's mockup shows.",
                           "why": "The mockup in the spec is green."})
+elif os.path.exists(os.path.join(root, "nologin")):
+    print("  \u23bf  Not logged in \u00b7 Please run /login", flush=True)
+    time.sleep(0.5)
+    status("done")
 else:
     state["reply"] = ipc({"action": "task_ask", "text": "Which colour should the button be?"})
 save()
@@ -594,6 +598,20 @@ for line in sys.stdin:
         XCTAssertEqual(item(repo, id).leadNote, "")
         XCTAssertFalse(leadTyped(leadPane).contains("And which size?"))
         XCTAssertEqual((try show(repo, id))["question"] as? String, "And which size?")
+    }
+
+    func testAWorkerThatIsNotLoggedInNeverGoesToTheLead() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        try "".write(to: root.appendingPathComponent("nologin"), atomically: true, encoding: .utf8)
+        let id = try addLed(repo, lead: leadPane)
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitUntil("\(id) is blocked") { self.item(repo, id).state == .blocked }
+        XCTAssertEqual(Queue.blockedKind(item(repo, id)), "login", item(repo, id).reason)
+        usleep(1_500_000)
+        XCTAssertEqual(item(repo, id).leadAsked, "")
+        XCTAssertFalse(leadTyped(leadPane).contains("Not logged in"))
     }
 
     func testASandboxDenialAfterAQuestionIsYoursAndSoIsWhatFollowsIt() throws {

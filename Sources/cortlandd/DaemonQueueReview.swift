@@ -757,6 +757,9 @@ extension DaemonServer {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               Queue.writeData(Queue.unsentFeedbackPath(Queue.queueDir(root), id), Data(text.utf8)) else { return why }
         queueChanged(root)
+        if case .success(let it) = Queue.loadItem(Queue.queueDir(root), id), Queue.blockedKind(it) == "login" {
+            return "\(why) Your feedback wasn't delivered: it's kept on \(id), and goes to its worker when you resume it."
+        }
         return "\(why) Your feedback wasn't delivered: it's kept on \(id), and Send back fills it in to try again."
     }
 
