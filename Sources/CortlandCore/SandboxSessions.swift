@@ -224,14 +224,18 @@ enum SandboxSessions {
             }
         }
 
-        // Logins, and Pi's answers, from before the agent had a folder in home. One
-        // that's there by now is kept. Claude Code replaces its file whenever it
-        // renews the login, so that waits for the last one.
+        // Logins, Pi's answers and Claude Code's prompts, from before the agent had
+        // them in home. One that's there by now is kept. Claude Code replaces its
+        // login whenever it renews it, so that waits for the last one.
         for agent in Agent.allCases where agent == .pi || closing {
             guard let w = workspace,
                   let from = Descriptor(openat(pane.fd, agent.folder, folderFlags | O_NOFOLLOW_ANY)) else { continue }
             let real = w.home + "/" + agent.folder
-            for name in agent == .pi ? Sandbox.piFiles : [Sandbox.claudeLogin] where (info(name, in: from)?.st_mode ?? 0) & S_IFMT == S_IFREG && !exists(real + "/" + name) {
+            for name in agent == .pi ? Sandbox.piFiles : [Sandbox.claudeLogin, "history.jsonl"] {
+                // Every pane has a copy of the prompts: only typing in one makes ~/.claude.
+                // Claude Code adds to it, so not another name for a file the pane can't write.
+                guard let file = info(name, in: from), file.st_mode & S_IFMT == S_IFREG,
+                      name != "history.jsonl" || file.st_size > 0 && file.st_nlink == 1, !exists(real + "/" + name) else { continue }
                 makeFolder(real)
                 guard let staging = makeStaging(), let to = openFolder(Sandbox.realPath(real)),
                       link(name, in: from, into: to, by: staging, closing: closing) else {

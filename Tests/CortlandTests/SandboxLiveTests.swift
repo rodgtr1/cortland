@@ -402,6 +402,49 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: trap), [])
     }
 
+    /// Claude Code's first use, in a pane started before there's a ~/.claude: its
+    /// conversation and prompt are in the real place once the pane's folder is gone,
+    /// and the conversation goes on in the next pane.
+    func testTheFirstConversationAndPromptOutlastThePane() throws {
+        let home = fixture.home, app = fixture.workspace
+        try FileManager.default.removeItem(atPath: home + "/.claude")
+        func pane(_ script: String) throws -> (output: String, rules: [Sandbox.Rule]) {
+            let plan = PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: app, homeDirectory: home,
+                command: ["/bin/sh", "-c", script],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)))
+            let result = try fixture.run(["/usr/bin/env", "-i"] + plan.environment + [plan.executable] + plan.args, in: app)
+            return (result.output, plan.sandboxRules)
+        }
+        let name = SandboxSessions.Agent.claude.name(app), id = "0f9a3c1e-first"
+        let talk = "{\"cwd\":\"\(app)\",\"sessionId\":\"\(id)\"}\n"
+        let prompt = "{\"display\":\"FIRST-PROMPT\",\"project\":\"\(app)\",\"sessionId\":\"\(id)\"}\n"
+        let transcript = "projects/\(name)/\(id).jsonl"
+        let first = try pane("""
+        cd "$CLAUDE_CONFIG_DIR" && mkdir -p 'projects/\(name)' && printf '%s\\n' '\(talk.dropLast())' > '\(transcript)' \
+          && printf '%s\\n' '\(prompt.dropLast())' >> history.jsonl && echo WRITTEN
+        """)
+        XCTAssertEqual(first.output, "WRITTEN\n")
+        let own = try XCTUnwrap(Sandbox.claudeFolder(in: first.rules))
+        Sandbox.removeClaudeFolder(in: first.rules)  // what cortlandd does when the pane's program ends
+        XCTAssertFalse(FileManager.default.fileExists(atPath: own), "its folder is gone")
+
+        // Where Claude Code outside looks, to resume it or show the prompt.
+        XCTAssertEqual(fixture.read(home + "/.claude/" + transcript), talk)
+        XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), prompt)
+        XCTAssertEqual(Sandbox.realPath(home + "/.claude/" + transcript), home + "/.claude/" + transcript, "through no link")
+        // Resumed in a later pane: the same file, with the prompt among this workspace's.
+        let later = try pane("""
+        cd "$CLAUDE_CONFIG_DIR" && echo '{"resumed":1}' >> '\(transcript)' && cat '\(transcript)' history.jsonl
+        """)
+        XCTAssertEqual(later.output, talk + "{\"resumed\":1}\n" + prompt)
+        Sandbox.removeClaudeFolder(in: later.rules)
+        XCTAssertEqual(fixture.read(home + "/.claude/" + transcript), talk + "{\"resumed\":1}\n")
+        XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), prompt)
+    }
+
     func testALinkDoesNotOpenACredential() throws {
         try FileManager.default.createSymbolicLink(atPath: fixture.workspace + "/.envrc",
                                                    withDestinationPath: fixture.home + "/.ssh/id_test")

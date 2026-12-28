@@ -138,13 +138,33 @@ final class SandboxSessionsTests: XCTestCase {
             try fixture.write("LOGIN", to: pane.folder + login)
             try fixture.write("ANOTHER", to: second.folder + login)
         }
+        let prompt = "{\"display\":\"FIRST\",\"project\":\"\(app)\"}\n"
+        try fixture.write(prompt, to: pane.folder + "/.claude/history.jsonl")
+        try fixture.write("ANOTHER\n", to: second.folder + "/.claude/history.jsonl")
         Sandbox.removeClaudeFolder(in: pane.rules)
         for agent in Agent.allCases { XCTAssertEqual(fixture.read(real(agent, app, "first.jsonl")), talk(app)) }
         Sandbox.removeClaudeFolder(in: second.rules)
         for login in ["/.pi/agent/auth.json", "/.claude/.credentials.json"] {
             XCTAssertEqual(fixture.read(home + login), "LOGIN", "never replaced")
         }
+        XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), prompt, "never replaced")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: Sandbox.claudeFolders(home: home)), [])
+    }
+
+    /// A pane where nothing was typed leaves no ~/.claude, and one whose prompts
+    /// are another name for a file of someone's isn't taken for them.
+    func testPromptsAreTakenOnlyWhenTyped() throws {
+        try FileManager.default.removeItem(atPath: home + "/.claude")
+        Sandbox.removeClaudeFolder(in: try pane().rules)
+        XCTAssertFalse(isThere(home + "/.claude"))
+
+        let notes = home + "/notes.txt"
+        try fixture.write("NOT PROMPTS\n", to: notes)
+        let pane = try pane(), copy = pane.folder + "/.claude/history.jsonl"
+        try FileManager.default.removeItem(atPath: copy)
+        try FileManager.default.linkItem(atPath: notes, toPath: copy)
+        Sandbox.removeClaudeFolder(in: pane.rules)
+        XCTAssertFalse(isThere(home + "/.claude/history.jsonl"))
     }
 
     /// A link the sandbox made leads nowhere from here, whichever folder it's in place of.
