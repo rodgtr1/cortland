@@ -111,13 +111,19 @@ nonisolated enum AgentConnection {
             // A link or an edited copy counts: only a missing SKILL.md doesn't.
             !fm.fileExists(atPath: root.appendingPathComponent($0).appendingPathComponent("SKILL.md").path)
         }
+        // Cortland makes these two, empty, for its sandboxed panes: the agent hasn't run.
+        let folder = home.appendingPathComponent(String(configDirectory(agent).dropFirst(2)))
         return Facts(
             agent: agent,
             executable: exe,
-            detected: isDirectory(home.appendingPathComponent(String(configDirectory(agent).dropFirst(2)))),
+            detected: isDirectory(folder) && !(([.codex, .agy] as [AgentID]).contains(agent) && isEmpty(folder)),
             installed: AgentIntegrationInstaller.integrationInstalled(agent, home: home),
             missingSkills: missing
         )
+    }
+
+    private static func isEmpty(_ url: URL) -> Bool {
+        (try? FileManager.default.contentsOfDirectory(atPath: url.path))?.isEmpty == true
     }
 
     private static func isDirectory(_ url: URL) -> Bool {

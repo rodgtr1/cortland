@@ -404,8 +404,9 @@ that folder is hidden too, and so is Session Recall's own list of your prompts:
   (**Preferences → Terminal → Install for zsh**): it points agy at the project's
   folder. agy can't start there without it, or by its full path. Agents that
   Cortland starts don't need it.
-- **`~/.gemini`** is made empty if you have none, as a sandboxed pane can't make
-  it. The older Gemini CLI can then be used for the first time in one.
+- **Before their first use**, Cortland makes `~/.codex` and
+  `~/.gemini/antigravity-cli`, empty, as a sandboxed pane can't. What you begin in
+  one can then be resumed outside, and the older Gemini CLI can use `~/.gemini`.
 
 Name a hidden folder in `extra_ro` or `extra_rw` to open it, for example
 `~/.claude/projects`, `~/.claude/plans` or `~/.claude/history.jsonl`; naming

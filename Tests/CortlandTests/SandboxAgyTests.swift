@@ -223,6 +223,7 @@ final class SandboxAgyTests: XCTestCase {
                 sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)
             )).args.contains { $0.contains("without Cortland's shell integration") }
         }
+        try fixture.write("{}", to: real + "/settings.json")
         XCTAssertTrue(says(nil))
         XCTAssertFalse(says(["agy"]))
         try fixture.write("source \"$HOME/.config/cortland/shell-integration/cortland.zsh\"\n", to: home + "/.zshrc")
@@ -242,12 +243,12 @@ final class SandboxAgyTests: XCTestCase {
             )).args.first { $0.contains("agy login") || $0.contains("shell integration") } ?? ""
         }
         let login = "There's no agy login in your keychain. Sign in to agy once in here, for this project's sandboxed panes."
-        XCTAssertEqual(notice(), "", "nobody without agy hears of it")
+        for _ in 1...2 { XCTAssertEqual(notice(), "", "nobody without agy hears of it") }
+        XCTAssertEqual(Sandbox.contents(of: real), [:], "made, and empty")
         XCTAssertEqual(notice(["/elsewhere/agy"]), login)
         try fixture.write("#!/bin/sh\n", to: home + "/.local/bin/agy")
         chmod(home + "/.local/bin/agy", 0o755)
         XCTAssertEqual(notice(), login + "\n  agy can't start when typed here without Cortland's shell integration: install it in Preferences, under Terminal.")
-        XCTAssertFalse(SandboxSessions.exists(real))
     }
 
     /// Both shells' function and the shim: the folder first, once, and only in a sandbox.

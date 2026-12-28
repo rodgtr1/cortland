@@ -629,8 +629,8 @@ public enum PaneLaunch {
             && sandbox.within?.allowNetwork != false
         let options = options(sandbox, project: project, profile: profile, home: home, directory: directory, allowNetwork: allowNetwork,
                               temporaryDirectory: temporary ?? NSTemporaryDirectory(), controlSocketPath: request.socketPath)
-        // Before its first use, agy has no folder yet.
-        let usesAgy = Sandbox.isFolder(home + SandboxAgy.real) || (request.command?.first as NSString?)?.lastPathComponent == "agy"
+        // Before its first use, agy's folder is missing, or empty as Cortland made it.
+        let usesAgy = !Sandbox.contents(of: home + SandboxAgy.real).isEmpty || (request.command?.first as NSString?)?.lastPathComponent == "agy"
             || CodexRenewal.find("agy", ["PATH": environment.last { $0.hasPrefix("PATH=") }.map { String($0.dropFirst(5)) } ?? ""], home: home) != nil
         var (built, notice) = Sandbox.forPane(options, workspace: project, directory: directory, paneID: request.paneID, usesAgy: usesAgy)
         if (request.command ?? []).isEmpty, !Sandbox.agyEnvironment(in: built.describe()).isEmpty,

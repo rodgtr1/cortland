@@ -50,8 +50,10 @@ extension Sandbox {
         removeOldClaudeFolders(home: options.home)
         let sessions = sessionWorkspace(for: options)
         SandboxSessions.makeFolders(sessions)
-        // The older Gemini CLI's too, which a pane can use but not make.
-        SandboxSessions.makeFolder(sessions.home + "/.gemini")
+        // Codex's and agy's own, before their first use: what's begun in the pane is
+        // published there. A pane can't make them, nor ~/.gemini, which the older
+        // Gemini CLI uses too.
+        for folder in ["/.codex", SandboxAgy.real] { SandboxSessions.makeFolder(sessions.home + folder) }
         var sandbox = Sandbox(options)
         var notices = [makeAgentFolder(home: options.home, workspace: workspace, directory: directory, sessions: sessions, in: &sandbox)]
         notices += sandbox.openStores(.init(home: sessions.home, root: sessions.root), paneID: paneID, usesAgy: usesAgy)

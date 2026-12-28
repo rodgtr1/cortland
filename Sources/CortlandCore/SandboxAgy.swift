@@ -38,7 +38,8 @@ public enum SandboxAgy {
     static let privateState = ["daemon", "persistent_terminals"]
     /// Every project's conversations and what's kept of them, and the login.
     static func isPrivate(_ name: String) -> Bool {
-        ["conversations", "brain", "media_cas", "log", "cli.log", "history.jsonl", login].contains(name) || name.hasPrefix("conversation_summaries.db")
+        ["conversations", "brain", "implicit", "annotations", "scratch", "media_cas", "log", "cli.log", login].contains(name)
+            || ["history.jsonl", "conversation_summaries.db", "jetbox_summaries_proto.pb"].contains { name.hasPrefix($0) }
     }
     /// Of Antigravity's other apps, whose conversations agy doesn't use.
     static let otherApps = ["antigravity", "antigravity-ide"]

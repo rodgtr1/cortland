@@ -620,6 +620,7 @@ final class SandboxLiveTests: XCTestCase {
     /// else in home. No pane reads it there either, and each resumes its own.
     func testPrivateFoldersThatAreLinksAreHiddenWhereTheyLead() throws {
         let home = fixture.home, app = fixture.workspace, other = home + "/other", dots = home + "/dots"
+        let codex = home + "/.codex", agy = home + "/.gemini/antigravity-cli"
         try fixture.makeRepository()
         try fixture.makeRepository(other)
         func file(_ n: Int) -> String { "2026/12/01/rollout-2026-12-01T10-00-00-0000000\(n)-0000-7000-8000-000000000000.jsonl" }
@@ -631,26 +632,37 @@ final class SandboxLiveTests: XCTestCase {
         try fixture.write("PROMPT", to: dots + "/codex/history")
         try fixture.write("DB", to: dots + "/codex/state")
         try fixture.write("RULES", to: dots + "/codex/AGENTS.md")
+        try fixture.write("{}", to: dots + "/agy/settings.json")
+        // The rest of what they keep of every project's conversations.
+        let kept = [codex: ["session_index.jsonl", ".codex-global-state.json", "history.jsonl.bak"],
+                    agy: ["jetbox_summaries_proto.pb", "conversation_summaries.db", "history.jsonl"]]
         let theirs = "bbbbbbbb-0000-4000-8000-000000000002"
         try fixture.write("THEIRS", to: dots + "/agy/talks/\(theirs).db")
         try fixture.write("THEIRS", to: dots + "/agy/brains/\(theirs)/log")
         try fixture.write(#"{"token":{"access_token":"AGY","refresh_token":"R"}}"#, to: dots + "/agy/login")
-        let codex = home + "/.codex", agy = home + "/.gemini/antigravity-cli"
         for folder in [codex, agy] { try fixture.makeFolder(folder) }
+        for (folder, names) in kept {
+            for name in names {
+                try fixture.write("SECRET", to: dots + "/kept/" + name)
+                XCTAssertEqual(symlink(dots + "/kept/" + name, folder + "/" + name), 0)
+            }
+        }
         for (link, target) in [
             (codex + "/sessions", "codex/talks"), (codex + "/auth.json", "codex/login.json"), (codex + "/history.jsonl", "codex/history"),
             (codex + "/state_5.sqlite", "codex/state"), (codex + "/AGENTS.md", "codex/AGENTS.md"),
             (agy + "/conversations", "agy/talks"), (agy + "/brain", "agy/brains"), (agy + "/antigravity-oauth-token", "agy/login"),
+            (agy + "/settings.json", "agy/settings.json"),
         ] { XCTAssertEqual(symlink(dots + "/" + target, link), 0) }
 
         let mine = pane(app, id: "mine")
         for path in ["codex/talks/" + file(2), "codex/talks/" + file(1), "codex/login.json", "codex/history", "codex/state",
-                     "agy/talks/\(theirs).db", "agy/brains/\(theirs)/log", "agy/login"] {
+                     "agy/talks/\(theirs).db", "agy/brains/\(theirs)/log", "agy/login"] + kept.values.joined().map({ "kept/" + $0 }) {
             for script in ["cat ~/dots/\(path)", "echo x >> ~/dots/\(path)", "ln ~/dots/\(path) got"] { try assertDenied(script, mine) }
         }
         for script in ["ls ~/dots/codex/talks", "ls ~/.codex/sessions/", "cat ~/.codex/auth.json", "ls ~/dots/agy/brains"] { try assertDenied(script, mine) }
         // The settings beside them stay.
         XCTAssertEqual(try run("cat ~/dots/codex/AGENTS.md \"$CODEX_HOME/AGENTS.md\"", mine).output, "RULESRULES")
+        XCTAssertEqual(try run("cat ~/dots/agy/settings.json \"$CORTLAND_AGY_DIR/antigravity-cli/settings.json\"", mine).output, "{}{}")
 
         // Codex's own, inside and out.
         XCTAssertEqual(try run("cd \"$CODEX_HOME/sessions\" && find . -type f && echo more >> \(file(1))", mine).output, "./\(file(1))\n")
@@ -707,7 +719,7 @@ final class SandboxLiveTests: XCTestCase {
         try? FileManager.default.removeItem(atPath: gemini)
         let pane = pane(fixture.workspace)
         XCTAssertEqual(try run("echo LOGIN > ~/.gemini/oauth_creds.json && mkdir ~/.gemini/tmp && cat ~/.gemini/oauth_creds.json", pane).output, "LOGIN\n")
-        for script in ["mkdir ~/.gemini/antigravity-cli", "ln -s /tmp ~/.gemini/antigravity-cli", "mv ~/.gemini g", "rmdir ~/.gemini"] { try assertDenied(script, pane) }
+        for script in ["echo x > ~/.gemini/antigravity-cli/x", "rmdir ~/.gemini/antigravity-cli", "mv ~/.gemini g"] { try assertDenied(script, pane) }
         // Gone while the pane is open.
         try FileManager.default.removeItem(atPath: gemini)
         for script in ["mkdir ~/.gemini", "ln -s /tmp ~/.gemini", "mkdir got && mv got ~/.gemini"] { try assertDenied(script, pane) }
@@ -715,6 +727,42 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertEqual(symlink(fixture.home + "/nowhere", gemini), 0)
         _ = self.pane(fixture.workspace)
         XCTAssertFalse(SandboxSessions.exists(fixture.home + "/nowhere"))
+    }
+
+    /// Neither agent has run on this Mac, in or out of a sandbox. What's begun in a
+    /// pane is listed and can be resumed outside once it closes.
+    func testConversationsFromBeforeTheFirstUseOutside() throws {
+        let home = fixture.home, codex = home + "/.codex", agy = home + "/.gemini/antigravity-cli"
+        try fixture.makeRepository()
+        for folder in [codex, home + "/.gemini"] { try? FileManager.default.removeItem(atPath: folder) }
+        let pane = pane(fixture.workspace, id: "first")
+        for folder in [codex, agy] {
+            XCTAssertEqual(Sandbox.contents(of: folder), [:], "made, and empty")
+            for script in ["ls '\(folder)'", "echo x > '\(folder)/x'", "mv '\(folder)' got"] { try assertDenied(script, pane) }
+        }
+        let c = "aaaaaaaa-0000-7000-8000-000000000001", a = "bbbbbbbb-0000-4000-8000-000000000002"
+        let file = "sessions/2026/12/01/rollout-2026-12-01T10-00-00-\(c).jsonl"
+        XCTAssertEqual(try run("""
+        mkdir -p "$CODEX_HOME/sessions/2026/12/01"; cat > "$CODEX_HOME/\(file)" <<'E'
+        {"timestamp":"2026-12-01T10:00:00Z","type":"session_meta","payload":{"id":"\(c)","cwd":"\(fixture.workspace)"}}
+        {"timestamp":"2026-12-01T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"CODEX-FIRST"}]}}
+        E
+        d="$CORTLAND_AGY_DIR/antigravity-cli"; mkdir -p "$d/conversations" "$d/brain/\(a)/.system_generated/logs"; echo DB > "$d/conversations/\(a).db"
+        cat > "$d/brain/\(a)/.system_generated/logs/transcript_full.jsonl" <<'E'
+        {"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\\nAGY-FIRST\\n</USER_REQUEST>","created_at":"2026-12-01T10:00:00Z"}
+        E
+        """, pane).output, "")
+        XCTAssertTrue(Sandbox.ended(pane.sandboxRules, paneID: "first"))
+
+        let none = URL(fileURLWithPath: home + "/none")
+        let records = SessionRecallCache.refresh(
+            claudeProjectsRoot: none, codexSessionsRoot: URL(fileURLWithPath: codex + "/sessions"), agyRoot: URL(fileURLWithPath: agy),
+            agySandboxes: SandboxAgy.folders(home: home).map { URL(fileURLWithPath: $0) }, cacheURL: none)
+        XCTAssertEqual(records.map { "\($0.title) \($0.resumeID)" }.sorted(), ["AGY-FIRST \(a)", "CODEX-FIRST \(c)"])
+        for record in records { XCTAssertNil(record.whyNotResumable(sandbox: nil, home: home)) }
+        XCTAssertTrue(fixture.read(codex + "/" + file)?.contains("CODEX-FIRST") == true)
+        XCTAssertEqual(fixture.read(agy + "/conversations/\(a).db"), "DB\n")
+        XCTAssertTrue(fixture.read(agy + "/brain/\(a)/.system_generated/logs/transcript_full.jsonl")?.contains("AGY-FIRST") == true)
     }
 
     /// A project in a folder that a private one links to is still the pane's.

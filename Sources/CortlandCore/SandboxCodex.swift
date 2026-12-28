@@ -41,7 +41,8 @@ public enum SandboxCodex {
     /// Every project's conversations, prompts and databases, and the logins. Someone's
     /// dotfiles may have any of these as links.
     static func isPrivate(_ name: String) -> Bool {
-        ["sessions", "archived_sessions", "history.jsonl"].contains(name) || logins.contains(name) || name.contains(".sqlite")
+        ["sessions", "archived_sessions", "attachments", "memories", "ambient-suggestions", "log", "sqlite"].contains(name) || logins.contains(name)
+            || ["history.jsonl", "session_index.jsonl", ".codex-global-state.json"].contains { name.hasPrefix($0) } || name.contains(".sqlite")
     }
 
     /// The person's config.toml, as the Codex that uses folder `own` needs it:
