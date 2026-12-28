@@ -114,7 +114,10 @@ final class DaemonPty: PtyBackend {
         guard state == .idle else { return }
         _ = Self.closeSessionsOnQuit
         state = .connecting
-        spawnSize = TerminalSize(size)
+        // A new tab's view has no size yet, and says 2 by 1. A shell's prompt would
+        // then take several rows, and drawing it again at the real size would erase
+        // what's above it: what a sandboxed pane says first (`PaneLaunch`).
+        if size.ws_row > 1 { spawnSize = TerminalSize(size) }
         self.size = spawnSize
         // What reopening it needs, should session.json not know it.
         var meta = program.sandboxMeta

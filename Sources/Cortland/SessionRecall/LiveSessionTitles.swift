@@ -1,3 +1,4 @@
+import CortlandCore
 import Foundation
 
 /// Titles for the live agent sessions panes report (`report_telemetry` and
@@ -57,7 +58,7 @@ nonisolated enum LiveSessionTitles {
     }
 
     /// `path` with every symlink resolved, when it is a `.jsonl` log under
-    /// `agent`'s session directory in `home`; nil otherwise. Guards a path a
+    /// `agent`'s session directory in `home`, or a sandboxed pane's for agy; nil otherwise. Guards a path a
     /// pane reports before Cortland reads it, and gives the spelling the
     /// Session Recall scan and cache use. The log may not be written yet at
     /// SessionStart; its directory must exist. A dangling symlink is refused,
@@ -67,12 +68,13 @@ nonisolated enum LiveSessionTitles {
               !path.utf8.contains(0) else { return nil }
         let file = URL(fileURLWithPath: path)
         guard let dir = realPath(file.deletingLastPathComponent().path),
-              let root = realPath(sessionRoot(for: agent, home: home).path) else { return nil }
+              case let roots = ([sessionRoot(for: agent, home: home).path] + (agent == .agy ? SandboxAgy.folders(home: home.path) : []))
+                  .compactMap(realPath), !roots.isEmpty else { return nil }
         var info = stat()
         let resolved = lstat(path, &info) == 0
             ? realPath(path)
             : dir + "/" + file.lastPathComponent
-        guard let resolved, resolved.hasPrefix(root + "/") else { return nil }
+        guard let resolved, roots.contains(where: { resolved.hasPrefix($0 + "/") }) else { return nil }
         return resolved
     }
 

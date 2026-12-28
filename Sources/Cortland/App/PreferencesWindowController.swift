@@ -81,6 +81,7 @@ class PreferencesWindowController: NSWindowController {
     private var alarmEnabledCheckbox: NSButton!
     private var queueEnabledCheckbox: NSButton!
     private var sandboxEnabledCheckbox: NSButton!
+    private var sandboxAutoApproveCheckbox: NSButton!
     private var sandboxNetworkCheckbox: NSButton!
     /// Where a changed setting is saved. A test points it elsewhere.
     var configPath = "~/.config/cortland/config.toml"
@@ -535,9 +536,21 @@ class PreferencesWindowController: NSWindowController {
         )
         sandboxEnabledCheckbox.font = NSFont.systemFont(ofSize: 13)
         let sandboxHelp = Self.wrappingLabel(
-            "Queue workers run sandboxed when it's on, and new panes start sandboxed. A sandboxed pane writes only its repository or worktree (outside a repository, the folder it starts in), temporary folders, caches, agent state and any extra_rw folders. It can't read the keychain or folders such as ~/.ssh and ~/.aws, but it can read agent logins (in ~/.codex, for one) and a project's .env files. Agent edits in its workspace apply without asking (auto_approve under [sandbox] in config.toml).",
+            "Queue workers run sandboxed when it's on, and new panes start sandboxed. A sandboxed pane writes only its repository or worktree (outside a repository, the folder it starts in), temporary folders, caches, agent state and any extra_rw folders. It can't read the keychain or folders such as ~/.ssh and ~/.aws, but it can read the rest of your files, including agent logins and transcripts, shell startup files and .env files.",
             fontSize: 11,
             maxLines: 8,
+            preferredWidth: 420
+        )
+        sandboxAutoApproveCheckbox = NSButton(
+            checkboxWithTitle: "Auto-approve edits in sandboxed panes",
+            target: self,
+            action: #selector(sandboxAutoApproveChanged(_:))
+        )
+        sandboxAutoApproveCheckbox.font = NSFont.systemFont(ofSize: 13)
+        let sandboxAutoApproveHelp = Self.wrappingLabel(
+            "Agent edits inside a sandboxed pane's workspace apply without asking, and agents started there begin in Auto. Always Ask still asks.",
+            fontSize: 11,
+            maxLines: 3,
             preferredWidth: 420
         )
         sandboxNetworkCheckbox = NSButton(
@@ -547,7 +560,7 @@ class PreferencesWindowController: NSWindowController {
         )
         sandboxNetworkCheckbox.font = NSFont.systemFont(ofSize: 13)
         let sandboxNetworkHelp = Self.wrappingLabel(
-            "Agents need the network to reach their model. Turn off to open new sandboxed panes offline.",
+            "Agents need the network to reach their model. Turn off to open new sandboxed panes offline, or limit them to the hosts you list with allow_hosts under [sandbox] in config.toml.",
             fontSize: 11,
             maxLines: 3,
             preferredWidth: 420
@@ -556,6 +569,8 @@ class PreferencesWindowController: NSWindowController {
         form.fieldLabel("Sandbox", gapAbove: 30)
         form.checkbox(sandboxEnabledCheckbox, gapAbove: 10)
         form.fullWidth(sandboxHelp, gapAbove: 6)
+        form.checkbox(sandboxAutoApproveCheckbox, gapAbove: 14)
+        form.fullWidth(sandboxAutoApproveHelp, gapAbove: 6)
         form.checkbox(sandboxNetworkCheckbox, gapAbove: 14)
         form.fullWidth(sandboxNetworkHelp, gapAbove: 6)
 
@@ -1168,6 +1183,7 @@ class PreferencesWindowController: NSWindowController {
         queueEnabledCheckbox.state = config.queueEnabled ? .on : .off
         let sandbox = config.sandbox ?? SandboxConfig()
         sandboxEnabledCheckbox.state = sandbox.enabled ? .on : .off
+        sandboxAutoApproveCheckbox.state = sandbox.autoApprove ? .on : .off
         sandboxNetworkCheckbox.state = sandbox.allowNetwork ? .on : .off
         alarmEnabledCheckbox.state = config.alarmEnabled ? .on : .off
         reloadRiskIgnores()
@@ -1271,6 +1287,10 @@ class PreferencesWindowController: NSWindowController {
 
     @objc private func sandboxEnabledChanged(_ sender: NSButton) {
         setSandbox(\.enabled, to: sender.state == .on)
+    }
+
+    @objc private func sandboxAutoApproveChanged(_ sender: NSButton) {
+        setSandbox(\.autoApprove, to: sender.state == .on)
     }
 
     @objc private func sandboxNetworkChanged(_ sender: NSButton) {

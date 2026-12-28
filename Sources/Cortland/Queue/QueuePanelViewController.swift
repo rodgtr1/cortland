@@ -260,6 +260,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             self.drawerTopBar.layer?.backgroundColor = AppTheme.headerBackground.cgColor
             self.rebuild()
         }
+        // The drawer lists what its worker's pane was refused.
+        NotificationCenter.default.addObserver(self, selector: #selector(refusalsChanged(_:)), name: .paneSandboxChanged, object: nil)
         model.onChange = { [weak self] in
             self?.onHeaderInfoChanged?()
             self?.settlePreview()
@@ -1803,6 +1805,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         rebuild()
     }
 
+    @objc private func refusalsChanged(_ note: Notification) {
+        guard let pane = note.object as? UUID, drawerItem?["pane"]?.stringValue == pane.uuidString.lowercased() else { return }
+        readDrawer()
+    }
+
     func closeDrawer() {
         drawerId = nil
         drawerOpening = nil
@@ -1989,7 +1996,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let waits = waitsOnAnswer(it)
         if waits { views.append(answerSection(it, id: id, wide: wide)) }
         if !drawerReadOnly, it["state"]?.stringValue == "blocked", it["blocked_kind"]?.stringValue == "sandbox" {
-            views.append(sandboxDeniedSection(it, id: id, wide: wide))
+            views.append(it["denied_host"] == nil ? sandboxDeniedSection(it, id: id, wide: wide)
+                : hostRefusedSection(it, id: id, wide: wide))
         }
 
         var rows: [[NSView]] = []
@@ -2021,6 +2029,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if let from = it["reviewed_commit"]?.stringValue, !from.isEmpty {
             field("Not reviewed", "commits after \(from.prefix(7)), from a fix you accepted")
         }
+        field("Sandbox", ["open": "on, network: open", "listed": "on, network: only listed hosts", "offline": "on, offline"][
+            it["network_mode"]?.stringValue ?? ""] ?? "")
         field("Finished", Self.formatFinishedDate(it["finished"]?.stringValue ?? ""))
         field("PR", it["pr_url"]?.stringValue ?? "")
 
@@ -2062,6 +2072,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         if !waits, it["blocked_kind"]?.stringValue != "sandbox", let q = it["question"]?.stringValue, !q.isEmpty {
             views.append(drawerSection("Question", content: [QueueUI.label(q, style: .body, wide: wide)], wide: wide))
+        }
+        // Already above, when that's what it's blocked on.
+        let refusals = Refusals(json: it)
+        if !refusals.hosts.isEmpty, drawerReadOnly || it["denied_host"] == nil {
+            views.append(drawerSection("Hosts its sandbox refused", content: [refusedHosts(refusals, wide: wide)], wide: wide))
         }
         let explain = it["checks_explain"]?.objectValue ?? [:]
         if !(it["checks"]?.stringValue ?? "").isEmpty || !explain.isEmpty {
@@ -2143,6 +2158,28 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 },
             ]),
         ], wide: wide)
+    }
+
+    /// The worker stopped at a host its sandbox refused: how to allow it. Only the
+    /// person can, in config.toml.
+    private func hostRefusedSection(_ it: Object, id: String, wide: Bool) -> NSView {
+        drawerSection("The sandbox refused a host the worker needs", content: [
+            QueueUI.label("The worker stopped at \(it["denied_host"]?.stringValue ?? "").", style: .body, wide: wide),
+            refusedHosts(Refusals(json: it), wide: wide),
+            QueueUI.label("Once config.toml allows it, run the item again: a running worker keeps the list it started with. "
+                            + "Or open its pane and tell the worker how to do without it.",
+                          style: .secondary, wide: wide, color: AppTheme.secondaryText),
+            QueueUI.buttons([
+                queueButton("Run again", primary: true, wide: wide) { [weak self] in self?.act("queue_retry", id) },
+                queueButton("Re-run unsandboxed", wide: wide) { [weak self] in
+                    self?.request(["action": "queue_retry", "id": id, "unsandboxed": true])
+                },
+            ]),
+        ], wide: wide)
+    }
+
+    private func refusedHosts(_ refusals: Refusals, wide: Bool) -> NSView {
+        RefusedHostsView(refusals, fontSize: QueueTextStyle.body.size(wide: wide))
     }
 
     /// The folder to offer for a denial: that of the first path it names.

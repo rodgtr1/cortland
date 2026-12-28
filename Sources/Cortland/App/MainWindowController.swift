@@ -1259,7 +1259,7 @@ extension MainWindowController: TabBarDelegate {
 
     /// As Linux's tab menu: a split is of that tab's active pane, to the
     /// right. From a sandboxed pane, what opens keeps its workspace, and stays
-    /// offline if it is.
+    /// offline, or limited to its hosts, if it is.
     func tabBar(_ tabBar: TabBarView, didRequest open: SandboxedOpen, forTab index: Int) {
         if open != .tab { tabController.switchToTab(index: index, byUser: true) }
         let source = currentPaneSplitController?.activePane?.terminalViewController?.sandbox
@@ -2164,6 +2164,14 @@ extension MainWindowController: SessionsPanelDelegate {
         // and the resume ARGV via command: so the app's existing claude/codex
         // approval-flag injection applies. A nil cwd falls back to the active
         // pane's directory.
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if let why = record.whyNotResumable(sandbox: config.sandbox, home: home) {
+            let alert = NSAlert()
+            alert.messageText = "Can’t resume this session here yet"
+            alert.informativeText = why
+            alert.runModal()
+            return
+        }
         createNewTab(workingDirectory: record.cwd, command: record.resumeArgv)
     }
 }

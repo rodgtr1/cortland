@@ -809,6 +809,9 @@ public enum Verify {
         /// Failing tests read from its output (Command.tests); safe
         /// identifiers only.
         public var tests: [String] = []
+        /// It failed, and a tool in it couldn't start its own sandbox
+        /// (`Queue.nestedSandboxReason`): whether or not that output was kept.
+        public var nestedSandbox = false
         /// The replay of one failing test (Command.replay): the test, and how
         /// it ended (queued: none ran; running: running now).
         public var replayTest = ""

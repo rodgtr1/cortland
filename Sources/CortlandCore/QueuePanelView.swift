@@ -724,15 +724,16 @@ public enum QueuePanel {
                          "stations": .array(stations)])
         }
         // Newest first; runs without a time last, in panel order (a stable sort).
-        past = past.enumerated().sorted { a, b in
-            let x = Queue.clockTime(str(a.element, "finished")), y = Queue.clockTime(str(b.element, "finished"))
-            switch (x, y) {
-            case let (x?, y?): return x != y ? x > y : a.offset < b.offset
-            case (.some, nil): return true
-            case (nil, .some): return false
-            case (nil, nil): return a.offset < b.offset
-            }
-        }.map(\.element)
+        // Each time is read once: reading one makes a date formatter, too slow per comparison.
+        past = past.enumerated().map { (offset: $0.offset, element: $0.element, at: Queue.clockTime(str($0.element, "finished"))) }
+            .sorted { a, b in
+                switch (a.at, b.at) {
+                case let (x?, y?): return x != y ? x > y : a.offset < b.offset
+                case (.some, nil): return true
+                case (nil, .some): return false
+                case (nil, nil): return a.offset < b.offset
+                }
+            }.map(\.element)
         counts["past"] = past.count
         return [
             "needs": .array(sortedNeeds), "tracks": .array(tracks), "loose": .array(loose), "units": .array(units),

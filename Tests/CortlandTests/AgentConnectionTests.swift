@@ -95,7 +95,10 @@ final class AgentConnectionTests: XCTestCase {
     }
 
     func testSettingsWithoutCLIIsStale() throws {
-        try fm.createDirectory(at: home.appendingPathComponent(".gemini/antigravity-cli"), withIntermediateDirectories: true)
+        let folder = home.appendingPathComponent(".gemini/antigravity-cli")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        XCTAssertEqual(facts(.agy).state, .missing, "empty: made by Cortland for a sandboxed pane")
+        try Data().write(to: folder.appendingPathComponent("settings.json"))
         let f = facts(.agy)
         XCTAssertTrue(f.detected)
         XCTAssertEqual(f.state, .stale)

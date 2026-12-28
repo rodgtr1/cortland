@@ -574,6 +574,19 @@ extension DaemonServer {
             }
             self.logToTask(t.id, from: "Cortland", to: label, kind: "review", text: text)
         }
+        if type == "exit" && (exitCode ?? -1) > 0 || type == "agent_state" && state == "done",
+           let pane = w.paneID?.uuidString.lowercased() {
+            // Stopped by a host its sandbox refused: a reminder or another reviewer
+            // would only meet the same.
+            let host = queueRefusedHost(pane)
+            if !host.isEmpty {
+                queueApplyVerdict(root, &item, .needs_you,
+                                  text: "\(Queue.sandboxReason): \(host). The reviewer stopped before its verdict because its "
+                                    + "sandbox refused that host, which allow_hosts in config.toml doesn't list. Add it there "
+                                    + "and send the item back for a fresh review, or review it yourself.", by: "Cortland")
+                return
+            }
+        }
         switch type {
         case "report":
             remind("A report isn't a verdict.")

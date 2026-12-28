@@ -129,6 +129,8 @@ struct CortlandCtl {
                 if let name = pane["name"] { out["name"] = name }
                 if pane["headless"] as? Bool == true { out["headless"] = true }
                 printCompactJSON(out)
+            } else if args.prefix(2).elementsEqual(["pane", "sandbox-info"]) {
+                printJSON(response["result"] ?? [:])
             } else if args.first == "task", ["new", "status", "accept", "done"].contains(args.dropFirst().first ?? "") {
                 printJSON(response["result"] ?? [:])
             } else if args.prefix(2).elementsEqual(["wait", "children"]) {
@@ -1382,7 +1384,7 @@ struct CortlandCtl {
     }
 
     private static func shouldPrintJSON(_ args: [String]) -> Bool {
-        args.first == "pane" && args.count > 1 && ["list", "current", "split", "focus", "rename", "sandbox-info"].contains(args[1])
+        args.first == "pane" && args.count > 1 && ["list", "current", "split", "focus", "rename"].contains(args[1])
     }
 
     private static func printCompactJSON(_ value: Any) {
@@ -1428,7 +1430,16 @@ struct CortlandCtl {
                               repository or worktree, temporary folders, caches and agent
                               state, and can't read credentials such as ~/.ssh
                               --no-network also cuts it off from the network (implies --sandbox)
-          pane sandbox-info [pane]                         whether a pane is sandboxed, and its rules, as JSON
+          pane sandbox-info [pane]                         whether a pane is sandboxed, its network, and what
+                                                           it can reach (mounts), as JSON
+                              a mount's mode is rw, ro, or none for a path it can't
+                              read or write (Linux has no none: it leaves those out);
+                              the closest listed folder above a path decides
+                              network_mode is open, listed (only the hosts in
+                              allow_hosts) or offline
+                              refused_hosts: the hosts its sandbox refused, each with
+                              its port, how often, and the config.toml line that would
+                              allow it (only the person can add it)
           pane rename <pane> [name]                        name a pane; no name clears it
           pane focus|close <pane>
           pane send-text <pane> <text> | send-key <pane> <key> | run <pane> <command>
@@ -1565,7 +1576,8 @@ struct CortlandCtl {
           queue retry <id> [--unsandboxed]                 yours: review|blocked|stale → ready: a fresh run, in a
                                                            new worktree and branch
           queue allow <id> <path>                          yours, after "sandbox denied": let this item's
-                                                           sandbox write <path>, and run it again
+                                                           sandbox write <path>, and run it again (a host
+                                                           goes in allow_hosts in config.toml, then retry)
           queue decide <id>                                while the agent reviews it: stop the reviewer, and
                                                            the item is yours
           queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->

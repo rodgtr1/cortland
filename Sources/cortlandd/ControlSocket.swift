@@ -251,6 +251,8 @@ extension DaemonServer {
             headlessChecksModel?.reloadAll()
             gateConfigure(heavyChecks: heavyChecks, checkWait: checkWait)
             queueConfigChanged()
+            // The line that would allow each may be another now.
+            for session in sessions.values where !session.refusedHosts.isEmpty { refusedHostsChanged(session) }
         }
 
         guard let text = try? String(contentsOfFile: path, encoding: .utf8),
@@ -830,6 +832,7 @@ extension DaemonServer {
             var entry = agentStateJSON(for: session)
             entry["sessionId"] = .string(session.id)
             entry["paneId"] = .string(session.paneId)
+            entry.merge(refusals(of: session).json) { $1 }
             if session.hasUnsentInput {
                 entry["hasUnsentInput"] = .bool(true)
             }
@@ -886,6 +889,7 @@ extension DaemonServer {
         isStaleHelper: Bool = false
     ) {
         guard let state = AgentStatusTokens.state(fromStatus: raw) else { return }
+        if state == .working { session.networkTurn.agentBusy() }
         let previous = session.agentState
         let changed = session.agentState != state
         session.hookAuthoritative = true
@@ -1449,9 +1453,12 @@ extension DaemonServer {
             ]
             if let sandbox = session.sandbox {
                 info["network"] = .bool(sandbox.allowNetwork)
+                info["network_mode"] = .string(sandbox.networkMode)
+                if let hosts = sandbox.hosts { info["allow_hosts"] = .array(hosts.map(JSONValue.string)) }
                 if let root = sandbox.workspace { info["root"] = .string(root) }
                 // As they were when it started: they can't change while it runs.
-                info["rules"] = session.meta["sandboxRules"] ?? .array([])
+                info["mounts"] = .array(sandbox.rules.map(\.mount))
+                info.merge(refusals(of: session).json) { $1 }
             }
             replyControl(client, ipcOk(info))
 
@@ -1576,7 +1583,11 @@ extension DaemonServer {
                     session.telemetryUsage = nil
                 }
             }
-            let logPath = req["log_path"]?.stringValue ?? ""
+            var logPath = req["log_path"]?.stringValue ?? ""
+            if let sandbox = session?.sandbox, logPath.count <= 4096 {
+                // In the pane's own folder, which goes when the pane does.
+                logPath = Sandbox.realTranscript(logPath, in: sandbox.rules)
+            }
             let agent = req["agent"]?.stringValue ?? ""
             if let session {
                 if !logPath.isEmpty && logPath.count <= 4096 {

@@ -609,7 +609,7 @@ extension Verify {
 
     /// A check as cortland-ctl verify prints it (`checks[]`). Lock fields
     /// only when it waited; replay fields only when there was or couldn't be
-    /// one; `intermittent` only when true.
+    /// one; `intermittent` and `nested_sandbox` only when true.
     public struct CheckJSON: Codable, Equatable, Sendable {
         public struct Replay: Codable, Equatable, Sendable {
             public var test: String
@@ -650,6 +650,7 @@ extension Verify {
         public var replay: Replay?
         public var replayUnavailable: String?
         public var intermittent: Bool?
+        public var nestedSandbox: Bool?
 
         enum CodingKeys: String, CodingKey {
             case name, command, state, lock, reason, tests, replay, intermittent
@@ -660,6 +661,7 @@ extension Verify {
             case runMs = "run_ms"
             case exitKind = "exit_kind"
             case replayUnavailable = "replay_unavailable"
+            case nestedSandbox = "nested_sandbox"
         }
 
         public init(name: String, command: String, state: String, exitCode: Int, durationMs: Int, outputTail: String) {
@@ -691,6 +693,7 @@ extension Verify {
             if !c.replayNote.isEmpty { replayUnavailable = c.replayNote }
             // Evidence of an intermittent failure: it still failed (state).
             if Verify.intermittent(c) { intermittent = true }
+            if c.nestedSandbox { nestedSandbox = true }
         }
     }
 

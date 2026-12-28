@@ -1,3 +1,4 @@
+import CortlandCore
 import Foundation
 import SQLite3
 
@@ -13,6 +14,11 @@ nonisolated enum AgySessionLog {
     /// The transcript of conversation `id` under `root`.
     static func transcriptURL(root: URL, conversationID id: String) -> URL {
         root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
+    }
+
+    /// The root it's under.
+    static func root(ofTranscript url: URL) -> URL {
+        (0..<5).reduce(url) { url, _ in url.deletingLastPathComponent() }
     }
 
     /// True for a line of an agy transcript (a step), whose shape is unlike
@@ -103,9 +109,14 @@ nonisolated enum AgySessionLog {
     static func summary(root: URL, conversationID: String) -> Summary? {
         let path = root.appendingPathComponent("conversation_summaries.db").path
         guard FileManager.default.isReadableFile(atPath: path) else { return nil }
+        // A sandbox's is read as it stands, without the files SQLite keeps beside
+        // it: those are the sandbox's too, and SQLite would open or make them.
+        let sandboxed = SandboxAgy.workspace(of: path) != nil
+        if sandboxed, !SandboxAgy.isPlainFile(path) { return nil }
+        let name = sandboxed ? URL(fileURLWithPath: path).absoluteString + "?immutable=1" : path
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
+        guard sqlite3_open_v2(name, &db, SQLITE_OPEN_READONLY | (sandboxed ? SQLITE_OPEN_URI : 0), nil) == SQLITE_OK else { return nil }
         sqlite3_busy_timeout(db, 1000)
 
         var statement: OpaquePointer?

@@ -47,10 +47,11 @@ struct SandboxFixture {
 
     func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
 
-    func sandbox(_ workspace: String? = nil, network: Bool = true, rw: [String] = [], ro: [String] = []) -> Sandbox {
+    func sandbox(_ workspace: String? = nil, network: Bool = true, rw: [String] = [], ro: [String] = [],
+                 proxy: Sandbox.ProxyAccess? = nil) -> Sandbox {
         Sandbox(.init(workspaceRoot: workspace ?? self.workspace, allowNetwork: network, extraReadWrite: rw,
                       extraReadOnly: ro, home: home, temporaryDirectory: userFolder + "/T", userFolder: userFolder,
-                      controlSocketPath: controlSocket, daemonSocketPath: daemonSocket))
+                      controlSocketPath: controlSocket, daemonSocketPath: daemonSocket, proxy: proxy))
     }
 
     @discardableResult
@@ -88,6 +89,17 @@ struct SandboxFixture {
         try write("one\n", to: path + "/file.txt")
         try git("add", ".", in: path)
         try git("commit", "-qm", "one", in: path)
+    }
+
+    /// A Swift package with one program.
+    func makeSwiftPackage(_ path: String) throws {
+        try write("""
+        // swift-tools-version:5.9
+        import PackageDescription
+        let package = Package(name: "tiny", targets: [.executableTarget(name: "tiny")])
+
+        """, to: path + "/Package.swift")
+        try write("print(\"hi\")\n", to: path + "/Sources/tiny/main.swift")
     }
 
     /// Adds the repository at `source` to the one in `folder` as a submodule.
@@ -148,8 +160,8 @@ final class SandboxTests: XCTestCase {
         (allow file-read* file-write* (subpath "/private/tmp"))
         """), text)
         XCTAssertFalse(text.contains("(subpath \"/dev\")"))
-        for path in [work, fixture.userFolder, fixture.userFolder + "/T", home + "/.claude", home + "/.claude.json",
-                     home + "/.codex", home + "/.gemini", home + "/.pi", home + "/.antigravity", home + "/.cache",
+        for path in [work, fixture.userFolder, fixture.userFolder + "/T", home + "/.claude",
+                     home + "/.gemini", home + "/.pi", home + "/.antigravity", home + "/.cache",
                      home + "/Library/Caches", work + "/.cortland/handoffs"] {
             XCTAssertTrue(text.contains("(allow file-read* file-write* (subpath \"\(path)\"))\n"), path)
         }
@@ -157,12 +169,15 @@ final class SandboxTests: XCTestCase {
                      ".codex", ".gemini", ".agents", ".pi", ".cortland"] {
             XCTAssertTrue(text.contains("(deny file-write* (subpath \"\(work)/\(item)\"))\n"), item)
         }
-        for item in [".claude/settings.json", ".claude/hooks", ".claude/shell-snapshots", ".claude/session-env",
-                     ".codex/config.toml", ".codex/shell_snapshots", ".pi/agent/SYSTEM.md"] {
+        for item in [".claude/settings.json", ".claude/hooks",
+                     ".codex/config.toml", ".codex/skills", ".gemini/antigravity-cli/settings.json", ".pi/agent/SYSTEM.md"] {
             XCTAssertTrue(text.contains("(deny file-write* (subpath \"\(home)/\(item)\"))\n"), item)
         }
         for item in [".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".config/gh", ".docker", ".password-store",
-                     ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains"] {
+                     ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains", ".claude.json", ".claude/backups",
+                     ".claude/shell-snapshots", ".claude/file-history", ".claude/history.jsonl", ".claude/projects",
+                     ".codex", ".gemini/antigravity-cli", ".gemini/antigravity", ".gemini/antigravity-ide",
+                     "Library/Application Support/Cortland", "Library/Application Support/Cortland/sandbox-agents", "Library/Application Support/Cortland/sandbox"] {
             XCTAssertTrue(text.contains("(deny file-read* file-write* (subpath \"\(home)/\(item)\"))\n"), item)
         }
         for path in [work, work + "/.git", home + "/.claude", home + "/.cache"] {
@@ -342,6 +357,24 @@ final class SandboxTests: XCTestCase {
         assertOpensNothing(planted, fixture.workspace + "/.git")
     }
 
+    func testOnlyItsOwnProxy() throws {
+        let proxy = Sandbox.ProxyAccess(port: 50123, name: Sandbox.ProxyAccess.newName())
+        XCTAssertNotEqual(proxy.name, Sandbox.ProxyAccess.newName())
+        let allowed = ["(allow network-outbound (remote ip \"localhost:50123\"))", "(allow mach-lookup (global-name \"\(proxy.name)\"))"]
+        // A proxy never adds to an open network: it takes its place.
+        for network in [true, false] {
+            let lines = try compiled(fixture.sandbox(network: network, proxy: proxy)).split(separator: "\n").map(String.init)
+            let denied = try XCTUnwrap(lines.firstIndex(of: "(deny network*)"))
+            XCTAssertEqual(lines[denied - 1], "(deny mach-lookup (global-name-prefix \"app.cortland.proxy.\"))")
+            XCTAssertEqual(Array(lines[(denied + 1)...(denied + 2)]), allowed)
+            XCTAssertEqual(lines.filter { $0.contains("(remote ip") }.count, 1)
+        }
+        let offline = try compiled(fixture.sandbox(network: false))
+        XCTAssertTrue(offline.contains("(deny mach-lookup (global-name-prefix \"app.cortland.proxy.\"))"))
+        XCTAssertFalse(offline.contains("(remote ip"))
+        XCTAssertFalse(try compiled(fixture.sandbox()).contains("app.cortland.proxy."))
+    }
+
     func testOffline() throws {
         let text = try compiled(fixture.sandbox(network: false))
         XCTAssertTrue(text.hasSuffix("""
@@ -435,6 +468,30 @@ final class SandboxTests: XCTestCase {
         XCTAssertFalse(sandbox.describe().contains { $0.path.contains("relative") })
     }
 
+    /// Each file by itself, there yet or not, and only where its tool would keep it.
+    func testSavedLogins() throws {
+        let home = fixture.home
+        for folder in [".nvm/versions/node/v24", ".local/share/mise/installs/node/24", ".local/share/fnm/node-versions/v24/installation",
+                       ".fnm/node-versions/v24/installation", "Library/Application Support/fnm/node-versions/v24/installation",
+                       ".volta/tools/image/node/24", ".asdf/installs/nodejs/24", ".local/share/pnpm/nodejs/24", "Library/pnpm/nodejs/24"] {
+            try fixture.makeFolder(home + "/" + folder)
+            XCTAssertEqual(mode(home + "/" + folder + "/etc/npmrc", fixture.sandbox()), .deny, folder)
+        }
+        try fixture.makeFolder(home + "/.asdf/installs/rust/1.90")
+        // A folder in a login's place isn't one: denying it could deny anything it leads to.
+        try fixture.makeFolder(home + "/.config/mise/age.txt")
+        let sandbox = fixture.sandbox(rw: ["~/.cargo"], ro: ["~/.config/git/credentials"])
+        _ = try compiled(sandbox)
+        for file in [".cargo/credentials", ".cargo/credentials.toml", ".config/mise/github_tokens.toml", ".config/mise/gitlab_tokens.toml",
+                     ".config/mise/forgejo_tokens.toml", ".asdf/installs/rust/1.90/credentials.toml",
+                     ".asdf/installs/rust/1.90/credentials", ".npm-global/etc/npmrc"] {
+            XCTAssertEqual(mode(home + "/" + file, sandbox), .deny, file)
+        }
+        XCTAssertEqual(mode(home + "/.cargo", sandbox), .readWrite)
+        XCTAssertEqual(mode(home + "/.config/git/credentials", sandbox), .readOnly)
+        XCTAssertNil(mode(home + "/.config/mise/age.txt", sandbox))
+    }
+
     /// Home itself as the workspace would open up all of it.
     func testHomeIsNeverTheWorkspace() throws {
         for path in [fixture.home, fixture.root, "/"] {
@@ -488,10 +545,10 @@ final class SandboxTests: XCTestCase {
 
     func testAgentScriptsAreReadOnly() throws {
         try fixture.write("#!/bin/sh\n", to: fixture.home + "/.claude/statusline.sh")
-        try fixture.write("{}\n", to: fixture.home + "/.claude/history.jsonl")
+        try fixture.write("{}\n", to: fixture.home + "/.claude/stats-cache.json")
         let sandbox = fixture.sandbox()
         XCTAssertEqual(mode(fixture.home + "/.claude/statusline.sh", sandbox), .readOnly)
-        XCTAssertNil(mode(fixture.home + "/.claude/history.jsonl", sandbox))
+        XCTAssertNil(mode(fixture.home + "/.claude/stats-cache.json", sandbox))
     }
 
     func testDescribeIsPathsAndModes() throws {
@@ -544,6 +601,7 @@ final class SandboxTests: XCTestCase {
     extra_rw = ["~/notes"]
     extra_ro = ["~/.ssh"]
     env = ["ANTHROPIC_API_KEY"]
+    allow_hosts = ["a.test"]
 
     [[sandbox.profile]]
     path = "~/Repos/site"
@@ -551,6 +609,7 @@ final class SandboxTests: XCTestCase {
     extra_ro = ["~/b"]
     env = ["NETLIFY_AUTH_TOKEN"]
     allow_network = false
+    allow_hosts = []
 
     [[sandbox.profile]]
     path = "~/Repos/other"
@@ -565,10 +624,36 @@ final class SandboxTests: XCTestCase {
         XCTAssertEqual(config.extraReadWrite, ["~/notes"])
         XCTAssertEqual(config.extraReadOnly, ["~/.ssh"])
         XCTAssertEqual(config.env, ["ANTHROPIC_API_KEY"])
+        XCTAssertEqual(config.allowHosts, ["a.test"])
         XCTAssertEqual(config.profiles, [
-            .init(path: "~/Repos/site", extraReadWrite: ["~/a"], extraReadOnly: ["~/b"], env: ["NETLIFY_AUTH_TOKEN"], allowNetwork: false),
+            .init(path: "~/Repos/site", extraReadWrite: ["~/a"], extraReadOnly: ["~/b"], env: ["NETLIFY_AUTH_TOKEN"], allowNetwork: false,
+                  allowHosts: []),
             .init(path: "~/Repos/other"),
         ])
+    }
+
+    func testHostListsLimitAndCombine() throws {
+        func hosts(_ text: String) throws -> [String]? { try decode("[sandbox]\n" + text).allowHosts }
+        XCTAssertNil(try hosts(""), "any host")
+        XCTAssertEqual(try hosts("allow_hosts = []"), [])
+        XCTAssertEqual(try hosts(#"allow_hosts = [" a.test ", "b.test:8443", "a.test", "", 3]"#), ["a.test", "b.test:8443"])
+        XCTAssertEqual(try hosts(#"allow_hosts = "a.test""#), ["a.test"])
+        XCTAssertEqual(try hosts("allow_hosts = true"), [], "never more than was meant")
+
+        typealias Profile = SandboxConfig.Profile
+        var config = SandboxConfig()
+        XCTAssertNil(config.hosts(with: nil))
+        XCTAssertNil(config.hosts(with: Profile(path: "/p")))
+        XCTAssertEqual(config.hosts(with: Profile(path: "/p", allowHosts: ["p.test"])), ["p.test"], "the whole list")
+        config.allowHosts = ["a.test", "b.test"]
+        XCTAssertEqual(config.hosts(with: Profile(path: "/p")), ["a.test", "b.test"])
+        XCTAssertEqual(config.hosts(with: Profile(path: "/p", allowHosts: ["p.test", "a.test"])), ["a.test", "b.test", "p.test"])
+        XCTAssertEqual(config.hosts(with: Profile(path: "/p", allowHosts: [])), ["a.test", "b.test"])
+
+        XCTAssertEqual(AllowedHosts.atMost(nil, ["a.test"]), ["a.test"])
+        XCTAssertEqual(AllowedHosts.atMost(["x.a.test"], ["*.a.test"]), ["x.a.test"])
+        XCTAssertEqual(AllowedHosts.atMost(["x.a.test", "b.test"], ["*.a.test"]), ["*.a.test"])
+        XCTAssertEqual(AllowedHosts.atMost(["a.test"], []), [])
     }
 
     func testAWrongTypeLeavesOnlyThatKeyOut() throws {
@@ -596,10 +681,11 @@ final class SandboxTests: XCTestCase {
         XCTAssertNil(try TOMLTable(string: text)["sandbox"])
         let start = try XCTUnwrap(text.range(of: "# [sandbox]\n# Experimental"))
         let end = try XCTUnwrap(text.range(of: "\n\n", range: start.upperBound..<text.endIndex))
-        // Uncommented, its settings are the defaults and one example profile.
+        // Uncommented, its settings are the defaults, an example list of hosts and one example profile.
         let settings = text[start.lowerBound..<end.lowerBound].split(separator: "\n").map { $0.dropFirst(2) }
             .filter { $0.hasPrefix("[") || $0.contains(" = ") }.joined(separator: "\n")
         var expected = SandboxConfig()
+        expected.allowHosts = ["api.anthropic.com", "platform.claude.com"]
         expected.profiles = [.init(path: "~/Repos/site", extraReadOnly: ["~/Repos/shared-assets"], env: ["NETLIFY_AUTH_TOKEN"])]
         XCTAssertEqual(try decode(settings), expected)
     }
@@ -625,6 +711,11 @@ final class SandboxTests: XCTestCase {
         XCTAssertEqual(modes[common], .readOnly)
         XCTAssertEqual(made.rules.filter { $0.path.hasPrefix(common) && $0.mode == .readWrite }.map(\.path), [])
         XCTAssertTrue(made.profile.contains("(deny network*)"))
+        // Limited to listed hosts, they run once they have a proxy.
+        config.allowNetwork = true
+        XCTAssertFalse(try confinement(dir).get().profile.contains("(deny network*)"))
+        config.profiles = [.init(path: fixture.workspace, allowHosts: ["a.test"])]
+        XCTAssertTrue(try confinement(dir).get().profile.contains("localhost:CORTLAND_PROXY_PORT"))
         // Not a linked worktree: nothing says what to protect.
         guard case .failure = confinement(fixture.workspace) else { return XCTFail("it made one") }
     }

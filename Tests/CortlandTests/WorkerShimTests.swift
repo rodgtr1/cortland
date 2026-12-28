@@ -292,6 +292,40 @@ final class WorkerShimTests: XCTestCase {
         )
     }
 
+    func testTheSwiftShimTurnsOffOnlySwiftPMsSandbox() throws {
+        let root = fm.temporaryDirectory.appendingPathComponent("sk-swift-shim-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        try ShellIntegration.installSandboxShims(home: root)
+        let shims = PaneLaunch.sandboxShimDirectoryPath(home: root)
+        try fm.createDirectory(atPath: root + "/bin", withIntermediateDirectories: true)
+        try "#!/bin/sh\nprintf '<%s>' \"$@\"\necho \" $PATH\"\nexit 3\n".write(toFile: root + "/bin/swift", atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root + "/bin/swift")
+        // Twice on PATH, as in a worker whose shell has the integration.
+        let path = "\(shims):\(shims):\(root)/bin:/usr/bin:/bin"
+        func run(_ arguments: [String]) throws -> (status: Int32, output: String) {
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: shims + "/swift")
+            process.arguments = arguments
+            process.environment = ["PATH": path]
+            process.standardOutput = pipe
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+        }
+        for (arguments, wanted) in [
+            (["build", "-c", "a b"], "<build><--disable-sandbox><-c><a b>"),
+            (["test"], "<test><--disable-sandbox>"), (["run", "x"], "<run><--disable-sandbox><x>"),
+            (["package", "resolve"], "<package><--disable-sandbox><resolve>"),
+            (["package", "--version"], "<package><--version>"),
+            (["--version"], "<--version>"), (["format", "build"], "<format><build>"), (["main.swift"], "<main.swift>"),
+        ] {
+            let got = try run(arguments)
+            XCTAssertEqual(got.output, "\(wanted) \(path)\n")
+            XCTAssertEqual(got.status, 3)
+        }
+    }
+
     /// A pane without a shim dir (unset/empty env) must still exec the argv.
     func testLaunchScriptWorksWithoutShimDir() throws {
         let fixture = try makeFixture(mode: "review")

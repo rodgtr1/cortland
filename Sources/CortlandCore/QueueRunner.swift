@@ -159,6 +159,16 @@ extension Queue {
         return "question"
     }
 
+    /// The host a "sandbox denied: <host>" reason names, as Cortland writes it when
+    /// the worker was stopped by one its sandbox refused ("example.com",
+    /// "example.com:8443"); empty for any other reason.
+    public static func deniedHost(_ it: QueueItem) -> String {
+        let prefix = sandboxReason + ": "
+        guard it.state == .blocked, it.reason.hasPrefix(prefix) else { return "" }
+        let host = String(it.reason.dropFirst(prefix.count))
+        return host.range(of: #"^(?=[^:]*\.|[^.]*:.*:)[a-z0-9.:\[\]-]+$"#, options: .regularExpression) == nil ? "" : host
+    }
+
     /// A worker's question cut to at most `max` characters, at a word, with
     /// an ellipsis when cut.
     public static func shortReason(_ text: String, max: Int = 500) -> String {
@@ -596,9 +606,46 @@ extension Queue {
     }
 
     /// The line on a sandboxed worker's screen saying the sandbox refused it
-    /// something (Linux's wording, and Seatbelt's own); empty when there's none.
+    /// something (Linux's wording, and Seatbelt's own), or `nestedSandboxReason`;
+    /// empty when there's none.
     public static func sandboxDenialLine(_ screen: String) -> String {
-        lastMatchingLine(screen, #"(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|^sandbox-exec: |\bdeny\(1\))"#)
+        if !lastMatchingLine(screen, nestedSandboxDenial).isEmpty { return nestedSandboxReason }
+        return lastMatchingLine(screen, #"(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|^sandbox-exec: |\bdeny\(1\))"#)
+    }
+
+    /// Why a tool that starts its own sandbox (SwiftPM, for one) fails in a sandboxed pane.
+    public static let nestedSandboxReason = "A tool tried to start its own sandbox (sandbox-exec), which macOS can't "
+        + "start inside Cortland's. Turn that tool's sandbox off, or run this item unsandboxed."
+
+    private static let nestedSandboxDenial = "sandbox_apply: Operation not permitted"
+
+    /// Whether output says a tool's own sandbox-exec was refused, looked for
+    /// as it's read: only its end is kept.
+    public struct NestedSandboxScan: Sendable {
+        public private(set) var found = false
+        /// The end of what was read, where a denial may have begun.
+        private var end = Data()
+        private static let denial = Data(nestedSandboxDenial.utf8)
+
+        public init() {}
+
+        public mutating func read(_ bytes: ArraySlice<UInt8>) {
+            guard !found else { return }
+            end.append(contentsOf: bytes)
+            found = end.range(of: Self.denial) != nil
+            end = Data(end.suffix(Self.denial.count - 1))
+        }
+    }
+
+    /// The line on a worker's screen saying the network failed, however its agent
+    /// or a tool puts it (Claude Code, Codex, Pi, curl, npm, git, Python); empty when
+    /// there's none, or when a server answered (an "API Error: 529 …").
+    public static func networkErrorLine(_ screen: String) -> String {
+        lastMatchingLine(screen, #"(API Error:(?!\s*\d{3}\b)|(unable|failed|couldn.?t|could not|can.?t|cannot) (to )?(connect|reach|resolve)|"#
+            + #"connect(ion)? (tunnel )?(error|failed|refused|reset|closed|timed out)|network (error|is unreachable)|"#
+            + #"fetch failed|error sending request|stream disconnected|tunnel(l?ing)? (failed|socket|connection)|"#
+            + #"proxy (error|response|responded|connect)|ECONN(REFUSED|RESET|ABORTED)|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|"#
+            + #"\b403\b|forbidden|list of allowed hosts)"#)
     }
 
     /// The last line of `screen` matching `pattern`. A narrow pane wraps a

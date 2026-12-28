@@ -298,30 +298,141 @@ A sandboxed pane runs its shell and agents in macOS's Seatbelt
 (experimental)**. New panes then start sandboxed, queue workers run sandboxed
 (unless their item says `sandbox: false`), and a tab's right-click menu offers
 **New Sandboxed Tab**, **Split Sandboxed Pane** and **Split Offline Sandboxed
-Pane**. A sandboxed pane's header says **Sandboxed**, or **Sandboxed ·
-offline**. Panes already open stay as they are. Sandboxed panes run only in
-`cortlandd`, Cortland's background service.
+Pane**. A sandboxed pane's header says **Sandboxed · open network**,
+**Sandboxed · listed hosts** or **Sandboxed · offline**; click it to see where the
+pane can write and what its network reaches. Panes already open stay as they are.
+Sandboxed panes run only in `cortlandd`, Cortland's background service.
 
 What it blocks:
 
 - **Writing** anywhere but the pane's repository or worktree, temporary
-  folders, caches, agent state (`~/.claude`, `~/.codex` and the like) and your
+  folders, caches, agent state (`~/.claude`, `~/.gemini` and the like) and your
   `extra_rw` folders. Outside a repository, the folder the pane starts in is
   writable instead (never your home folder or one above it).
 - **Reading** the keychain and known credential paths, such as `~/.ssh`,
   `~/.aws`, `~/.gnupg` and `~/.config/gh` (unless you list one in `extra_rw` or
-  `extra_ro`). The rest of your files stay readable, including agent logins
-  (in `~/.codex` and `~/.claude`) and a project's `.env` files.
+  `extra_ro`). Logins that git, Cargo, mise and npm save in a file of their own
+  (such as `~/.config/git/credentials` and `~/.cargo/credentials.toml`) can't be
+  read either. To allow one, name that file in `extra_ro` or `extra_rw`; naming
+  the folder it's in isn't enough.
+- **Your other projects' entries in `~/.claude.json`**, with their MCP servers.
+  Claude Code gets a private copy with only this project's entry. What it
+  changes there is discarded when the pane closes.
+- **Your other projects' Claude Code, Codex, agy and Pi conversations** (see
+  below).
 - **Changing what runs later outside the sandbox**: git's config and hooks,
   and agents' settings, hooks and skills, are read-only.
 - **The network**, only for an offline pane, or for all of them with **Allow
-  network in sandboxed panes** off. Cortland's own socket stays reachable.
+  network in sandboxed panes** off. With `allow_hosts`, all but [the hosts you
+  list](#only-the-hosts-you-list). Cortland's own socket stays reachable.
+
+What a sandboxed pane can still reach:
+
+- **The rest of your files**, to read. The sandbox blocks the paths above and
+  leaves everything else in your home folder readable, `.env` files included.
+- **Agents' own folders** (`~/.claude`, `~/.gemini` and the like), with their
+  logins. The older Gemini CLI doesn't keep conversations by project, so those of
+  your other projects can be read. So can a few files that name your other
+  projects without their content, and the memory your own Claude Code subagents
+  keep for all projects (`~/.claude/agent-memory`).
+- **Secrets in shell and tool settings.** Shell startup files are readable, so
+  secrets exported in them are too. So are tools' settings files, such as
+  `~/.config/git/config`, `~/.cargo/config.toml` and `~/.npmrc`, with any token
+  written in them, and a token embedded in a git remote's URL.
+- **Your user-level MCP servers.** The MCP servers you added for all projects
+  (`claude mcp add --scope user`) stay in the pane's copy of `~/.claude.json`,
+  with their `env` and headers, since you chose them for every project.
+- **The network**, on by default, so an agent misled by something it reads
+  could send out anything it can read. It also reaches services on this
+  machine's localhost and your local network, such as databases, dev servers
+  and Ollama. `allow_network = false` stops all of this, but a cloud agent then
+  can't work.
+- **The repository's other branches.** A linked worktree shares its
+  repository's `.git`. Config and hooks there are read-only, but an agent can
+  still change other branches.
+
+Claude Code and Pi keep a folder of conversations for each directory they're
+started in. A sandboxed pane has those of its workspace and the directories
+inside it, and writes to the real ones, so Session Recall and `--resume` work as
+they do outside:
+
+- **In a linked worktree**, the main checkout's conversations stay hidden. Of
+  its folder only Claude Code's memory is there, since that is where Claude Code
+  keeps a worktree's memory.
+- **When a folder could be another project's, it's hidden.** The names are
+  ambiguous: `app-old` and `app/old` get the same one. What an agent writes in
+  `app/old` then goes to the workspace's own folder. If another project's path
+  gives exactly the workspace's name (`my.app` and `my-app`), the two share a
+  folder, and its conversations from before the pane started are hidden.
+- **An agent started in a directory with no conversations yet** has its
+  transcript put in the real folder when it reports to Cortland, or at the
+  latest when the pane closes. Until then it's under
+  `~/Library/Application Support/Cortland/sandbox`.
+- **The rest of what Claude Code keeps for all projects together** is private to
+  the pane, starts empty and is discarded with it: file checkpoints, pasted text
+  and images, plans, task lists, running sessions, editor connections, logs and
+  usage reports. So `/rewind` in a resumed conversation can't restore files from
+  before the pane started. Prompt history starts with this project's prompts,
+  and those typed in the pane aren't added to it.
+
+Codex and agy (Antigravity's CLI) keep every project's conversations together, so
+sandboxed panes don't use `~/.codex` or `~/.gemini/antigravity-cli`. Each project
+has folders of its own under
+`~/Library/Application Support/Cortland/sandbox-agents`, shared by its sandboxed
+panes, with links to your settings, instructions and skills, which are read-only. If
+your conversations or logins there are links into another folder, as in dotfiles,
+that folder is hidden too, and so is Session Recall's own list of your prompts:
+
+- **Codex conversations** of the project can be resumed inside and outside. One
+  begun in a sandboxed pane shows up in `~/.codex` when Codex reports to
+  Cortland, or within a minute. Outside, resume it from Session Recall or by its
+  id: `codex resume --last` doesn't know of it until it's been opened there once.
+- **Codex's login** is copied in without the part that renews it. While a
+  sandboxed pane is open, Cortland has your own Codex renew the login outside
+  before it expires. Your trusted hooks run as they do outside, but Codex's shared
+  background server doesn't start.
+- **agy conversations** begun in a project's sandboxed panes can be resumed in
+  its later ones, and outside once all of them have closed. Ones begun outside
+  can't be resumed in a sandboxed pane. Session Recall says so when you pick one
+  that can't be resumed. If agy outside has one open, new sandboxed panes start
+  without the project's earlier ones, and say so.
+- **agy's login** is copied in from your keychain, and the pane says so. If macOS
+  refuses, or there's no login in it, the pane says that instead, and you sign in
+  to agy once in a sandboxed pane of each project. That sign-in stays with the
+  project's sandboxed panes. After you sign out outside, the copy is removed when
+  the project's next sandboxed pane starts.
+- **To type `agy` in a sandboxed pane**, install the shell integration
+  (**Preferences → Terminal → Install for zsh**): it points agy at the project's
+  folder. agy can't start there without it, or by its full path. Agents that
+  Cortland starts don't need it.
+- **Before their first use**, Cortland makes `~/.codex` and
+  `~/.gemini/antigravity-cli`, empty, as a sandboxed pane can't. What you begin in
+  one can then be resumed outside, and the older Gemini CLI can use `~/.gemini`.
+
+Name a hidden folder in `extra_ro` or `extra_rw` to open it, for example
+`~/.claude/projects`, `~/.claude/plans` or `~/.claude/history.jsonl`; naming
+`~/.claude` isn't enough. With `~/.codex` or `~/.gemini/antigravity-cli` in
+`extra_rw`, that agent uses the real folder, with every project's conversations.
+
+`cortland-ctl pane sandbox-info` lists every path with a rule, and whether the
+pane can write it (`rw`), only read it (`ro`) or neither (`none`).
 
 Programs that use Apple's older TLS library can't open https inside. Sandboxed
 Claude can't read the keychain, so run `/login` once in a sandboxed pane.
 
-Agent edits inside a sandboxed pane's repository apply without asking; set
-`auto_approve = false` to review them. To allow another folder, add it in
+macOS can't start a sandbox inside another, so a tool that starts its own, as
+SwiftPM does, fails there with `sandbox_apply: Operation not permitted`. Turn
+that tool's sandbox off, or run it unsandboxed. For SwiftPM, Cortland does it:
+in sandboxed panes and their checks, a `swift` first on `PATH` adds
+`--disable-sandbox` to `swift build`, `test`, `run` and `package`. Pass the flag
+yourself where that `swift` isn't found first: `/usr/bin/swift`, `xcrun swift`,
+`swift-build` and the like run directly, and login shells started in the pane
+(`zsh -l`, which some agents run commands in). In a pane's own shell it needs
+Cortland's shell integration (**Preferences → Terminal**).
+
+Agent edits inside a sandboxed pane's repository apply without asking; turn
+**Auto-approve edits in sandboxed panes** off (`auto_approve = false`) to review
+them. To allow another folder, add it in
 `~/.config/cortland/config.toml`, to `extra_rw` (read and write) or `extra_ro`
 (read only):
 
@@ -335,6 +446,72 @@ extra_ro = ["~/shared-assets"]
 ```
 
 It applies to panes started after you save.
+
+### Only the hosts you list
+
+By default a sandboxed pane has the whole network. To limit it, list the hosts
+it may reach in `~/.config/cortland/config.toml`:
+
+```toml
+[sandbox]
+allow_hosts = ["api.anthropic.com", "platform.claude.com", "registry.npmjs.org"]
+
+[[sandbox.profile]]
+path = "~/Repos/site"
+allow_hosts = ["api.netlify.com"]    # these too, in this repository
+```
+
+- An entry is `example.com` (port 443), `example.com:8443`, or `*.example.com`
+  for every name below it but not `example.com` itself. Addresses such as
+  `10.0.0.1` aren't accepted. A bad entry allows nothing, and the pane says so.
+- A profile's list adds to the one under `[sandbox]`. If only one of them has
+  `allow_hosts`, that is the whole list. Without the key in either, nothing
+  changes; an empty list (`[]`) allows no host. `allow_network = false` in either
+  still means offline. Only this file sets the list, never a file in a project.
+- It applies to panes started from then on, queue workers and checks included.
+  A running pane keeps the list it started with, and its checks get the same one.
+- macOS lets the pane connect to nothing but its own proxy, so this machine's
+  localhost, your local network and everything unlisted are out of reach, also
+  for a program that ignores the proxy settings. Nor can it listen, so a dev
+  server or a test that opens a port on localhost doesn't start in it. If the
+  proxy can't start, neither does the pane.
+- What a sandboxed pane opens never reaches more than it does itself.
+
+**A listed host can still receive data.** Anything the agent can read, it can
+send to a host on the list: a package registry, a code host and a model's API all
+take uploads. Cortland doesn't look inside the encrypted connection either, so a
+listed host on a shared service (a CDN, say) may pass data to another site there.
+List as few as you can, and avoid wide wildcards such as `*.googleapis.com`.
+
+**What doesn't work.** Programs reach the hosts through an HTTPS proxy that
+`HTTP_PROXY` and `HTTPS_PROXY` (and their lowercase forms) point to. Plain
+`http://` addresses, SSH (so `git@github.com:` remotes), and programs that ignore
+those variables get nothing. A proxy your own network needs isn't supported, and
+Cortland doesn't start the site of such a pane's proof.
+
+Hosts each agent needs:
+
+| Agent | To work | To sign in | Optional |
+|---|---|---|---|
+| Claude Code | `api.anthropic.com`, `platform.claude.com` (renews the login) | `claude.ai` | `mcp-proxy.anthropic.com` (claude.ai connectors), `downloads.claude.ai` (updates, plugins) |
+| Codex, ChatGPT login | `chatgpt.com`, `auth.openai.com` | `auth.openai.com` | `ab.chatgpt.com` (metrics) |
+| Codex, API key | `api.openai.com` | | |
+| Antigravity (`agy`), personal account | `daily-cloudcode-pa.googleapis.com`, `www.googleapis.com`, `oauth2.googleapis.com` (renews the login) | `accounts.google.com`, `antigravity.google` | `aicode.googleapis.com` |
+| Pi | its provider's: `api.anthropic.com`, `api.openai.com`, `chatgpt.com` or `generativelanguage.googleapis.com` | Anthropic: `platform.claude.com`, `claude.ai`. OpenAI: `auth.openai.com`. Google: `accounts.google.com`, `oauth2.googleapis.com` | `pi.dev` (version check) |
+
+Sign in before you limit a pane, as the sections above say for each agent: most
+sign-ins end with the browser calling back to `localhost`, where such a pane can't
+listen.
+Agents change their hosts now and then. If one stops working after an update,
+look at what its pane was refused.
+
+**What was refused.** The label at the top of a sandboxed pane says how far its
+network goes: open, listed hosts, or offline. Once a host is refused it says how
+many were. Click it to see each host, its port, how often it was refused, and the
+`allow_hosts` line that would allow it, to copy into `config.toml`. Nothing else
+of a request is kept, and only the 50 hosts refused last. `cortland-ctl pane
+sandbox-info` prints the same. An agent can read it, but only you can add a host,
+and it counts for panes started after that.
 
 ## Keyboard Shortcuts
 
