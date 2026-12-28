@@ -1373,6 +1373,46 @@ public enum Queue {
         return ""
     }
 
+    /// A fix item's spec in a line, for its row in the panel (queue_list's
+    /// `fix_summary`): its first sentence of prose, without markup, cut at a
+    /// word. Linux's queue::fixSummary.
+    public static func fixSummary(_ body: String) -> String {
+        func has(_ s: String, _ pattern: String) -> Bool { s.range(of: pattern, options: .regularExpression) != nil }
+        let marker = "^\\s*(?:[-*+>]|\\d+[.)])\\s+"
+        let text = body.replacingOccurrences(of: "<!--[\\s\\S]*?(-->|$)", with: "", options: .regularExpression)
+        // Its first paragraph or list item, hard-wrapped lines joined.
+        var line = "", code = false
+        for raw in text.components(separatedBy: "\n") {
+            let fenced = has(raw, "^\\s*(```|~~~)")
+            if fenced { code.toggle() }
+            if fenced || code || trimmed(raw).isEmpty || has(raw, "^\\s*#{1,6}\\s") || (!line.isEmpty && has(raw, marker)) {
+                if !line.isEmpty { break }
+                continue
+            }
+            var l = raw.replacingOccurrences(of: marker, with: "", options: .regularExpression)
+                .replacingOccurrences(of: "`", with: "").replacingOccurrences(of: "**", with: "")
+            l = simplified(l)
+            for h in specHeadings where l.hasPrefix(h) {
+                l = line.isEmpty ? String(l.dropFirst(h.count)) : ""  // else the template's next part
+            }
+            if line.isEmpty { l = withoutFix(l).title } else if l.isEmpty { break }
+            line = trimmed(line + " " + l)
+        }
+        // Its first sentence, unless that's only an "e.g." or the like.
+        let from = line.index(line.startIndex, offsetBy: min(20, line.count))
+        if let r = line.range(of: "[.!?](?=\\s)", options: .regularExpression, range: from..<line.endIndex) {
+            line = String(line[..<r.lowerBound])
+        }
+        if line.hasSuffix(".") { line.removeLast() }
+        let most = 100
+        guard line.count > most else { return line }
+        line = String(line.prefix(most))
+        if let sp = line.lastIndex(of: " "), line.distance(from: line.startIndex, to: sp) > most / 2 {
+            line = String(line[..<sp])
+        }
+        return line + "\u{2026}"
+    }
+
     public static func templateFileName(_ n: Int) -> String { n <= 1 ? "new-item.md" : "new-item-\(n).md" }
 
     // MARK: - JSON
@@ -1421,6 +1461,7 @@ public enum Queue {
         put("pr_repair", it.prRepair)
         put("fix_started", it.fixStarted)
         put("reviewed_commit", it.reviewedCommit)
+        if !it.fixOf.isEmpty { put("fix_summary", fixSummary(it.body)) }
         put("review_by", it.reviewBy)
         put("review", it.review)
         put("weakened_tests", it.weakenedTests)

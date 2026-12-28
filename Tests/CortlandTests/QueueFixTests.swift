@@ -405,6 +405,25 @@ final class QueueFixTests: XCTestCase {
     func testTitlesAndPrNumbers() {
         XCTAssertEqual(Queue.withoutFix("Fix: fix:Parser").title, "Parser")
         XCTAssertEqual(Queue.withoutFix("Fix: Fix: Parser").prefixes, 2)
+        XCTAssertEqual(Queue.fixSummary("<!-- a\nnote -->\n\n## What's wrong\n\n- **Fix:** the `title` wraps onto the dots. Then more."),
+                       "the title wraps onto the dots")
+        XCTAssertEqual(Queue.fixSummary("What to build: e.g. a b. More text here. And more."), "e.g. a b. More text here")
+        // Hard wrapped: joined, up to the paragraph's (or the list item's) end.
+        XCTAssertEqual(Queue.fixSummary("The card keeps its old\nsize when the window\nnarrows. Then more."),
+                       "The card keeps its old size when the window narrows")
+        XCTAssertEqual(Queue.fixSummary("- One thing\n  that wraps\n- Another\n"), "One thing that wraps")
+        XCTAssertEqual(Queue.fixSummary("What to build: A thing\nFiles it may touch: src\n"), "A thing")
+        XCTAssertEqual(Queue.fixSummary("```\ncode\n```\n# Only a heading\n"), "")
+        let cut = Queue.fixSummary(String(repeating: "word ", count: 60))
+        XCTAssertTrue(cut.count <= 101 && cut.hasSuffix("word\u{2026}"), cut)
+        // queue_list gives it for a fix, so its row can say what it fixes.
+        var fix = QueueItem(id: "qfix1")
+        fix.fixOf = "qroot"
+        fix.title = "Fix: Phase 4: the same for Codex and agy"
+        fix.body = "When agy outside holds one conversation open, Session Recall still offers to resume another. More."
+        XCTAssertEqual(Queue.toJSON(fix)["fix_summary"]?.stringValue,
+                       "When agy outside holds one conversation open, Session Recall still offers to resume another")
+        XCTAssertNil(Queue.toJSON(QueueItem(id: "qroot"))["fix_summary"])
         XCTAssertEqual(Queue.withoutPhase("Phase 2: runner and CLI"), "runner and CLI")
         XCTAssertEqual(Queue.withoutPhase("Step 3 \u{2013} docs"), "docs")
         XCTAssertEqual(Queue.withoutPhase("Phase 2:"), "Phase 2:")
