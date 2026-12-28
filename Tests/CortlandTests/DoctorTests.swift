@@ -227,6 +227,8 @@ final class DoctorTests: XCTestCase {
         try script("claude", "exit 0")
         try script("codex", "exit 0")
         try fm.createDirectory(at: home.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+        XCTAssertEqual(check(Doctor.run(options()), "agent.codex.settings")?.status, .unavailable, "empty: made by Cortland, not by codex")
+        try Data().write(to: home.appendingPathComponent(".codex/config.toml"))
         try fm.createDirectory(at: home.appendingPathComponent(".pi"), withIntermediateDirectories: true)
         let checks = Doctor.run(options())
         XCTAssertEqual(check(checks, "agent.claude.cli")?.status, .ok)
