@@ -1053,6 +1053,12 @@ for line in sys.stdin:
         try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
         try waitUntil("the lead starts on it late") { self.agentState(leadPane) == "working" }
         try waitUntil("its turn ends") { self.agentState(leadPane) == "done" }
+        // Enter again starts no turn: the box was empty, so the card goes
+        // before any other question comes.
+        try waitUntil("the card is gone") { self.item(repo, first).unsent.isEmpty }
+        XCTAssertEqual(item(repo, first).unsent, "")
+        XCTAssertEqual(item(repo, first).unsentPane, "")
+        XCTAssertEqual(item(repo, first).unsentNote, "")
 
         setLeadMode("silent")
         let second = try addLed(repo, lead: leadPane, title: "Link")
@@ -1060,6 +1066,37 @@ for line in sys.stdin:
         try waitUntil("the lead took the second") { !self.item(repo, second).leadDelivered.isEmpty }
         XCTAssertEqual(item(repo, second).leadNote, "")
         XCTAssertEqual(item(repo, first).unsent, "")
+    }
+
+    func testATurnForSomethingElseNeverLetsTheNextQuestionLandOnWhatWasLeft() throws {
+        try startDaemon(queue: "max_running = 2\n",
+                        env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000", "CORTLAND_DAEMON_MAIL_HUMAN_MS": "3000"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("swallow")  // its Enter is lost: the first stays in the box
+        let first = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, first)
+        try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
+        setLeadMode("silent")
+        // A turn for something else, with the first still in the box.
+        try leadReports(leadPane, "busy", "working")
+        try leadReports(leadPane, "done", "done")
+        // Enter goes again on it, and the lead takes it.
+        try waitUntil("the card is gone") { self.item(repo, first).unsent.isEmpty }
+        XCTAssertEqual(item(repo, first).unsentPane, "")
+        XCTAssertEqual(item(repo, first).unsentNote, "")
+        try waitUntil("the lead's turn on it ends") { self.agentState(leadPane) == "done" }
+
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, second)
+        try waitUntil("the lead took the second") { !self.item(repo, second).leadDelivered.isEmpty }
+        XCTAssertEqual(item(repo, second).leadNote, "")
+        XCTAssertEqual(item(repo, second).unsent, "")
+        // The first was sent with an Enter of its own before the second was typed.
+        let typed = (leadRecord(leadPane)?["typed"] as? [String]) ?? []
+        let end = try XCTUnwrap(typed.firstIndex { $0.contains("</cortland>") }, "\(typed)")
+        XCTAssertEqual(typed.dropFirst(end + 1).first, "", "\(typed)")
+        XCTAssertEqual(typed.filter { $0.contains("<cortland") }.count, 2, "\(typed)")
     }
 
     func testTheUnsentCardGoesOnceThePersonClearsTheBox() throws {
@@ -1268,13 +1305,13 @@ for line in sys.stdin:
         let first = try addLed(repo, lead: leadPane)
         _ = try startAndAsk(repo, first)
         try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
-        try waitUntil("the lead starts on it late") { self.agentState(leadPane) == "working" }
-        try waitUntil("its turn ends") { self.agentState(leadPane) == "done" }
         let lines = typedLines(leadPane)
-        let second = try addLed(repo, lead: leadPane, title: "Link")
-        _ = try startAndAsk(repo, second)
+        try waitUntil("the lead starts on it late") { self.agentState(leadPane) == "working" }
+        // Its turn ends, and Enter goes again; then text reaches the box.
         try waitForEnter(leadPane, after: lines)
         try sendText(leadPane, "someone else's text")
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, second)
         try assertHandedOver(repo, leadPane, second)
         XCTAssertEqual(typedLines(leadPane), lines + 1, "one Enter, and no more")
     }

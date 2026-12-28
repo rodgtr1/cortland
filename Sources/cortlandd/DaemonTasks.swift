@@ -916,6 +916,22 @@ extension DaemonServer {
         return !session.personHasUnsentInput && t - session.lastUserInputAt >= 1500 && t >= session.recentInputHoldUntil
     }
 
+    /// A turn ran since Cortland left mail in the box, and it's over. The turn
+    /// doesn't say the box is empty: it may have been for something else. So
+    /// Enter goes again now, not when the next question comes: a turn on it
+    /// sends what was there, and none says the box was empty. Either way the
+    /// Unsent card goes (`checkMailInFlight`).
+    func checkLeftoverAfterTurn(_ session: Session) {
+        guard session.agentState == .done, let left = session.mailLeftover, left.startedSince,
+              !pendingMailEnters.contains(where: { $0.sessionId == session.id }) else { return }
+        let t = now()
+        guard canResend(left, in: session, nowMs: t) else { return }
+        session.mailLeftover?.startedSince = false
+        pendingMailEnters.append(PendingMailEnter(sessionId: session.id, paneId: session.paneId,
+                                                  sendEnterAt: t + mailEnterDelayMs, pastedAt: t,
+                                                  resend: true, left: left))
+    }
+
     /// Mail typed in: Enter once it's due, unless the person typed since (it's
     /// theirs to send or clear, then) or the agent went; then, for a queue
     /// item's, sent once the agent starts its turn.
@@ -1110,6 +1126,7 @@ extension DaemonServer {
             checkMailInFlight(now())
         } else if session.runsAgent {
             flushOutbox(session.paneId)
+            if newState == .done { checkLeftoverAfterTurn(session) }
         }
         if emitWorkerEvent, parentOf[session.paneId] != nil, session.exit == nil,
            newState == .done || newState == .ready {
