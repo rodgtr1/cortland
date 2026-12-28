@@ -35,6 +35,19 @@ enum QueueTextStyle {
     }
 }
 
+/// Told when a queue button in it is pressed, and when it's let go.
+@MainActor
+protocol QueuePressHolder: AnyObject {
+    func queuePress(_ on: Bool)
+}
+
+private extension NSResponder {
+    /// The nearest one up the responder chain: the queue panel, for a button in it.
+    @MainActor var queuePressHolder: QueuePressHolder? {
+        sequence(first: self, next: \.nextResponder).lazy.compactMap { $0 as? QueuePressHolder }.first
+    }
+}
+
 /// The app's action button. It runs a closure, or a target and action.
 final class QueueActionButton: NSButton {
     var onClick: (() -> Void)?
@@ -47,6 +60,7 @@ final class QueueActionButton: NSButton {
     private var textSize: CGFloat { inSidebar ? SidebarText.size(fontSize) : fontSize }
     private var bezelSize: NSControl.ControlSize { inSidebar ? SidebarText.controlSize(buttonControlSize, text: fontSize) : buttonControlSize }
     private var isRestyling = false
+    private weak var pressHolder: QueuePressHolder?
 
     override var isEnabled: Bool { didSet { restyle() } }
     override var title: String { didSet { restyle() } }
@@ -136,7 +150,32 @@ final class QueueActionButton: NSButton {
         setAccessibilityLabel(title)
     }
 
-    @objc private func clicked() { onClick?() }
+    @objc private func clicked() {
+        endPress()
+        onClick?()
+    }
+
+    /// AppKit tracks the whole press in here: it returns once the button is let
+    /// go and its action has run.
+    override func mouseDown(with event: NSEvent) {
+        if isEnabled {
+            pressHolder = queuePressHolder
+            pressHolder?.queuePress(true)
+        }
+        super.mouseDown(with: event)
+        endPress()
+    }
+
+    /// A disabled button isn't tracked, and would pass the click on to the row
+    /// under it: a double-click on Mark ready would open the item.
+    override func mouseUp(with event: NSEvent) {
+        if isEnabled { super.mouseUp(with: event) }
+    }
+
+    private func endPress() {
+        pressHolder?.queuePress(false)
+        pressHolder = nil
+    }
 }
 
 /// A rounded pill chip used for one-click choices in Proposed plans
@@ -150,6 +189,7 @@ final class QueuePillButton: NSView {
     var onClick: (() -> Void)?
 
     private let label = NSTextField(wrappingLabelWithString: "")
+    private weak var pressHolder: QueuePressHolder?
     private var hovered = false
     private var tracking: NSTrackingArea?
 
@@ -250,7 +290,15 @@ final class QueuePillButton: NSView {
         applyStyle()
     }
 
+    override func mouseDown(with event: NSEvent) {
+        pressHolder = queuePressHolder
+        pressHolder?.queuePress(true)
+        super.mouseDown(with: event)
+    }
+
     override func mouseUp(with event: NSEvent) {
+        pressHolder?.queuePress(false)
+        pressHolder = nil
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) { onClick?() }
     }
