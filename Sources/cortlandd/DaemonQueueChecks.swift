@@ -391,6 +391,9 @@ extension DaemonServer {
 
     func queueSettleChecks(_ root: String, _ id: String, generation: Int, reported: String, resp: [String: JSONValue],
                            waitedMs: Int, base: BaseComparison?) {
+        // Stopped by the handoff to a newer cortlandd: the item stays
+        // checking, and that one runs its checks again (queueRecoverChecks).
+        if handedOff { return }
         let run = queueRunner(root)
         // Older checks than the item's now (a retry, a new report): not this report's.
         guard run.checkRuns[id]?.generation == generation else { return }

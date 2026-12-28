@@ -1000,6 +1000,28 @@ while True:
         XCTAssertTrue(item(repo, id).reason.hasPrefix(Queue.idleReason), item(repo, id).reason)
     }
 
+    func testChecksATakeoverStopsRunAgainInsteadOfCouldntRun() throws {
+        try startDaemon(check: "touch \(root.path)/checking; sleep 120", build: "old")
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("report")
+        let id = try addReady(repo, "Checked")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitForState(repo, id, .checking, timeout: 30)
+        let marker = root.appendingPathComponent("checking")
+        try waitUntil("its checks run", timeout: 30) { FileManager.default.fileExists(atPath: marker.path) }
+        try FileManager.default.removeItem(at: marker)
+
+        try startDaemon(build: "new", takeover: true)
+        try attachWindow()
+        try waitUntil("the new cortlandd runs its checks again", timeout: 30) {
+            FileManager.default.fileExists(atPath: marker.path)
+        }
+        let it = item(repo, id)
+        XCTAssertEqual(it.state, .checking, it.reason)
+        XCTAssertFalse(it.reason.contains("upgrading"), it.reason)
+    }
+
     // MARK: - Finished runs past retain_days
 
     private func saveFinished(_ repo: URL, _ id: String, daysAgo: Double, stack: String = "", branch: String = "") throws {
