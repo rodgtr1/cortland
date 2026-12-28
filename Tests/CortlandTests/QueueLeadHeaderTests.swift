@@ -416,30 +416,119 @@ final class QueueLeadHeaderTests: XCTestCase {
 
     // MARK: - The queue panel
 
-    func testAPanelJustOpenedShowsTheItemOnceItHasItsQueue() {
-        var reply: ((@escaping () -> Void) -> Void)?
-        var waiting: [() -> Void] = []
-        reply = { waiting.append($0) }
-        let model = QueuePanelModel(send: { request, done in
-            let action = request["action"] as? String
-            MainActor.assumeIsolated {
-                reply?({ MainActor.assumeIsolated {
+    /// cortlandd for two repositories, by the folder a request is asked about;
+    /// a folder's queue_list waits while it's `held`.
+    @MainActor
+    private final class TwoQueues {
+        var held: Set<String> = []
+        private var kept: [(cwd: String, answer: () -> Void)] = []
+        private(set) var shown: [String] = []
+
+        var send: QueuePanelModel.Send {
+            { [unowned self] request, done in
+                MainActor.assumeIsolated {
+                    let cwd = request["cwd"] as? String ?? "", action = request["action"] as? String
                     let item: [String: Any] = ["id": "qaaaa", "title": "Index", "state": "running"]
-                    done(["ok": true, "result": action == "queue_list" ? ["root": "/r/repo", "items": [item], "stacks": [], "errors": []]
-                        : action == "queue_show" ? ["item": item] : [:]])
-                } })
+                    let has = cwd == "/r/a"
+                    switch action {
+                    case "queue_list":
+                        let answer = { done(["ok": true, "result": ["root": cwd, "items": has ? [item] : [], "stacks": [],
+                                                                    "errors": []] as [String: Any]]) }
+                        if self.held.contains(cwd) { self.kept.append((cwd, answer)) } else { answer() }
+                    case "queue_show":
+                        self.shown.append(cwd)
+                        done(has ? ["ok": true, "result": ["item": item]] : ["ok": false, "error": "No queue item qaaaa in \(cwd)"])
+                    default:
+                        done(["ok": true, "result": [:] as [String: Any]])
+                    }
+                }
             }
-        }, observeEvents: false)
+        }
+
+        func letGo() {
+            held = []
+            let all = kept
+            kept = []
+            all.forEach { $0.answer() }
+        }
+    }
+
+    private func queueTab(_ root: String, _ queues: TwoQueues) -> QueuePanelViewController {
+        let model = QueuePanelModel(send: queues.send, observeEvents: false)
         let vc = QueuePanelViewController(model: model, inTab: true)
         _ = vc.view
+        model.follow(directory: root, paneId: "")
         model.active = true
-        model.follow(directory: "/r/repo", paneId: "")
-        model.refresh()
-        vc.openDrawerOnceLoaded("qaaaa")
-        XCTAssertNil(vc.drawerId)
-        while !waiting.isEmpty { waiting.removeFirst()() }
-        XCTAssertEqual(vc.drawerId, "qaaaa")
+        return vc
     }
+
+    func testAnItemOpensInTheSidebarWhenItHasThatQueue() {
+        let queues = TwoQueues()
+        let sidebar = SidebarContainerView(frame: NSRect(x: 0, y: 0, width: 240, height: 400))
+        sidebar.queueModel.send = queues.send
+        sidebar.setVisible(true)
+        sidebar.showPanel(.queue)
+        sidebar.queueModel.follow(directory: "/r/a", paneId: "")
+        sidebar.queueModel.refresh()
+        sidebar.openQueueItem("qaaaa", root: "/r/a", showPanel: {}, openTab: {
+            XCTFail("no tab needed")
+            return nil
+        })
+        XCTAssertEqual(sidebar._queueController?.drawerId, "qaaaa")
+        XCTAssertEqual(queues.shown, ["/r/a"])
+    }
+
+    /// The sidebar has A's queue and goes to a pane in B, whose queue isn't
+    /// back yet: A's item is asked of A, in a tab.
+    func testAnItemClickedWhileTheSidebarSwitchesRepositoriesLoadsFromItsOwn() {
+        let queues = TwoQueues()
+        let sidebar = SidebarContainerView(frame: NSRect(x: 0, y: 0, width: 240, height: 400))
+        sidebar.queueModel.send = queues.send
+        sidebar.setVisible(true)
+        sidebar.showPanel(.queue)
+        sidebar.queueModel.follow(directory: "/r/a", paneId: "")
+        sidebar.queueModel.refresh()
+        XCTAssertTrue(sidebar.queueModel.shows("/r/a"))
+
+        queues.held = ["/r/b"]
+        sidebar.queueModel.follow(directory: "/r/b", paneId: "")
+        sidebar.queueModel.refresh()
+        XCTAssertEqual(sidebar.queueModel.root, "/r/a", "B's reply is held back")
+        var tab: QueuePanelViewController?
+        sidebar.openQueueItem("qaaaa", root: "/r/a", showPanel: { XCTFail("the sidebar is leaving A") }, openTab: {
+            tab = queueTab("/r/a", queues)
+            return tab
+        })
+        // The tab's own refresh.
+        let deadline = Date() + 5
+        while queues.shown.isEmpty && Date() < deadline { RunLoop.main.run(until: Date() + 0.02) }
+        XCTAssertEqual(tab?.drawerId, "qaaaa")
+        XCTAssertEqual(Set(queues.shown), ["/r/a"])
+        XCTAssertEqual(tab.map { labels($0.view).contains { $0.contains("Index") } }, true)
+        queues.letGo()
+        XCTAssertNil(sidebar._queueController?.drawerId)
+        XCTAssertTrue(sidebar.queueModel.shows("/r/b"))
+    }
+
+    /// Showing the panel can itself move it to another repository.
+    func testAnItemOpensInATabWhenShowingTheSidebarMovesIt() {
+        let queues = TwoQueues()
+        let sidebar = SidebarContainerView(frame: NSRect(x: 0, y: 0, width: 240, height: 400))
+        sidebar.queueModel.send = queues.send
+        sidebar.setVisible(true)
+        sidebar.showPanel(.queue)
+        sidebar.queueModel.follow(directory: "/r/a", paneId: "")
+        sidebar.queueModel.refresh()
+        var tabs = 0
+        sidebar.openQueueItem("qaaaa", root: "/r/a", showPanel: { sidebar.queueModel.follow(directory: "/r/b", paneId: "") }, openTab: {
+            tabs += 1
+            return nil
+        })
+        XCTAssertEqual(tabs, 1)
+        XCTAssertNil(sidebar._queueController?.drawerId)
+    }
+
+    private func labels(_ view: NSView) -> [String] { SidebarPanelFixtures.all(view, NSTextField.self).map(\.stringValue) }
 
     private func save(_ view: NSView, to file: URL) throws {
         view.wantsLayer = true

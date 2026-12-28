@@ -1327,10 +1327,10 @@ extension MainWindowController: SidebarContainerDelegate {
         case .pane(let id):
             automationRaiseAttention(paneID: id, approvals: false)
         case .queueItem(let id, let root):
-            showQueueItemFromNotification(paneID: nil, root: root)
-            let inSidebar = Verify.cleanPath(sidebarContainerView.queueModel.root) == Verify.cleanPath(root)
-            let panel = inSidebar ? sidebarContainerView._queueController : tabs[safe: activeTabIndex]?.activePane?.queuePanelViewController
-            panel?.openDrawerOnceLoaded(id)
+            sidebarContainerView.openQueueItem(id, root: root, showPanel: { showPanel(.queue) }, openTab: {
+                openQueueInNewTab(repositoryPath: root)
+                return tabs[safe: activeTabIndex]?.activePane?.queuePanelViewController
+            })
         }
     }
 

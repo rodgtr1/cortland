@@ -165,6 +165,9 @@ final class QueuePanelModel {
     }
     private(set) var attention = 0
     private(set) var root = ""
+    /// The folder `root` was answered for: another one than requests are asked
+    /// about while the panel switches.
+    private var rootDirectory = ""
     private(set) var defaultBranch = ""
     /// QueuePanel.view's result: needs, tracks, loose, units, past, counts.
     private(set) var view: Object = [:]
@@ -280,6 +283,15 @@ final class QueuePanelModel {
 
     /// The folder requests are asked about.
     private var askDirectory: String { directory.hasPrefix("/") ? directory : root }
+
+    /// The panel shows `repository`'s queue, and asks about it: not while it
+    /// switches to another folder, when `root` is still the last one's.
+    func shows(_ repository: String) -> Bool {
+        !isSwitching && !root.isEmpty && Verify.cleanPath(root) == Verify.cleanPath(repository)
+    }
+
+    /// No answer yet for the folder followed now.
+    var isSwitching: Bool { rootDirectory != askDirectory }
 
     private func base(_ action: String) -> [String: Any] {
         var r: [String: Any] = ["action": action, "cwd": askDirectory]
@@ -449,6 +461,7 @@ final class QueuePanelModel {
             }
             error = e
             root = ""
+            rootDirectory = askDirectory
             view = [:]
             status = [:]
             proposals = []
@@ -464,6 +477,7 @@ final class QueuePanelModel {
         error = ""
         let res = reply["result"]?.objectValue ?? [:]
         root = res["root"]?.stringValue ?? root
+        rootDirectory = askDirectory
         defaultBranch = res["default_branch"]?.stringValue ?? ""
         errors = (res["errors"]?.arrayValue ?? []).compactMap(\.stringValue)
         proposals = (res["proposals"]?.arrayValue ?? []).compactMap(\.objectValue)

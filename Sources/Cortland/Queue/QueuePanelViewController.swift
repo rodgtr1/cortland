@@ -91,7 +91,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The repository of the drawer's item.
     private var drawerRoot = ""
     /// The item whose drawer opens once the queue is here.
-    private var drawerWaiting: String?
+    private var drawerWaiting: (id: String, root: String)?
     /// The reads of the drawer's item asked for, and the newest one shown.
     private var drawerReads = 0
     private var drawerReadShown = 0
@@ -1766,16 +1766,17 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         readDrawer()
     }
 
-    /// Opens an item's drawer, in a panel just opened once it has its queue.
-    func openDrawerOnceLoaded(_ id: String) {
-        drawerWaiting = id
+    /// Opens the drawer of an item of `root`'s queue, in a panel just opened
+    /// once it has that queue. One that turns out to be another's opens nothing.
+    func openDrawerOnceLoaded(_ id: String, root: String) {
+        drawerWaiting = (id, root)
         openWaitingDrawer()
     }
 
     private func openWaitingDrawer() {
-        guard let id = drawerWaiting, !model.root.isEmpty else { return }
+        guard let waiting = drawerWaiting, !model.isSwitching, !model.root.isEmpty else { return }
         drawerWaiting = nil
-        openDrawer(id)
+        if model.shows(waiting.root) { openDrawer(waiting.id) }
     }
 
     /// Reads the drawer's item again. A reply for another item, or older than
