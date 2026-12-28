@@ -599,7 +599,7 @@ extension Queue {
     /// something (Linux's wording, and Seatbelt's own), or `nestedSandboxReason`;
     /// empty when there's none.
     public static func sandboxDenialLine(_ screen: String) -> String {
-        if hasNestedSandbox(screen) { return nestedSandboxReason }
+        if !lastMatchingLine(screen, nestedSandboxDenial).isEmpty { return nestedSandboxReason }
         return lastMatchingLine(screen, #"(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|^sandbox-exec: |\bdeny\(1\))"#)
     }
 
@@ -607,9 +607,11 @@ extension Queue {
     public static let nestedSandboxReason = "A tool tried to start its own sandbox (sandbox-exec), which macOS can't "
         + "start inside Cortland's. Turn that tool's sandbox off, or run this item unsandboxed."
 
+    private static let nestedSandboxDenial = "sandbox_apply: Operation not permitted"
+
     /// Whether a tool's own sandbox-exec was refused, as `output` says.
     public static func hasNestedSandbox(_ output: String) -> Bool {
-        !lastMatchingLine(output, "sandbox_apply: Operation not permitted").isEmpty
+        output.contains(nestedSandboxDenial)
     }
 
     /// The last line of `screen` matching `pattern`. A narrow pane wraps a

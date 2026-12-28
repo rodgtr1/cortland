@@ -94,6 +94,17 @@ final class CheckEvidenceTests: XCTestCase {
         return runner.checks
     }
 
+    /// Said before the lines kept: `seq` prints more than those.
+    func testANestedSandboxIsFoundInOutputThatIsntKept() throws {
+        let denial = "echo 'sandbox-exec: sandbox_apply: Operation not permitted'; seq 1 \(Verify.tailLines + 1)"
+        let checks = runChecks([Verify.Command(name: "box", command: denial + "; false"),
+                                Verify.Command(name: "passes", command: denial), Verify.Command(name: "plain", command: "false")])
+        XCTAssertFalse(checks[0].outputTail.contains("sandbox_apply"))
+        XCTAssertEqual(try json(Verify.CheckJSON(checks[0]))["nested_sandbox"] as? Bool, true)
+        XCTAssertNil(try json(Verify.CheckJSON(checks[1]))["nested_sandbox"])
+        XCTAssertNil(try json(Verify.CheckJSON(checks[2]))["nested_sandbox"])
+    }
+
     private func json(_ value: some Encodable) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
     }

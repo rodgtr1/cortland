@@ -804,6 +804,61 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         XCTAssertTrue(item(checked).reason.hasSuffix(Queue.nestedSandboxReason), item(checked).reason)
     }
 
+    /// Two checks that pass on the base: one then can't start its own sandbox
+    /// (and says so long before its output ends), the other just fails.
+    private static let boxed = "test ! -f boxed || { /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true; "
+        + "seq 1 250; false; }"
+
+    func testANestedSandboxIsFoundHoweverLongTheOutput() throws {
+        try start(sandbox: true, named: [("box", Self.boxed)])
+        try fixture.write("""
+        touch boxed
+        git add boxed && git commit -qm boxed
+        "$ctl" report "Did it."
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .review)
+        XCTAssertEqual(item(id).reason, "checks failed (box): \(Queue.nestedSandboxReason)")
+        XCTAssertFalse(try taskText(id).contains("The checks failed after your report"), "nothing went to the worker")
+    }
+
+    func testOnlyTheOrdinaryFailureGoesBackAndTheNestedSandboxStaysYours() throws {
+        try start(sandbox: true, named: [("box", Self.boxed), ("unit", "test ! -f broken || { echo unit-is-broken; false; }")])
+        try fixture.write("""
+        touch boxed broken
+        git add boxed broken && git commit -qm both
+        "$ctl" report "Did it."
+        while [ ! -e "$r/again" ]; do sleep 0.1; done
+        echo more > more.txt
+        git add more.txt && git commit -qm more
+        "$ctl" report "Did it again."
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("it's sent back: \(item(id).state) \(item(id).reason)") {
+            try self.item(id).state == .running && self.taskText(id).contains("The checks failed after your report")
+        }
+        let log = try XCTUnwrap(TaskBoard.loadFullTask(fromFile: taskFile(id), expectedID: item(id).task)).log
+        let sent = try XCTUnwrap(log.last { $0.kind == "checks" }?.text)
+        XCTAssertTrue(sent.contains("unit (new: "), sent)
+        XCTAssertTrue(sent.contains("unit-is-broken"), sent)
+        XCTAssertFalse(sent.contains("box"), sent)
+
+        // Both still fail once the automatic round is spent.
+        try fixture.write("", to: marks + "/again")
+        try waitFor(id, .review)
+        XCTAssertEqual(item(id).reason, "checks failed (box): \(Queue.nestedSandboxReason) Also new: unit.")
+    }
+
+    private func taskFile(_ id: String) -> String {
+        TaskBoard.tasksDirectory(repositoryRoot: repo, directory: repo).appendingPathComponent(item(id).task + ".md").path
+    }
+
+    private func taskText(_ id: String) throws -> String { try XCTUnwrap(fixture.read(taskFile(id))) }
+
     /// SwiftPM's own sandbox can't start in the worker's or its checks'.
     @MainActor
     func testAWorkerAndItsChecksBuildASwiftPackage() throws {

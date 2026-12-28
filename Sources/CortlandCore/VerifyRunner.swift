@@ -191,6 +191,7 @@ extension Verify {
             if ended.state == .failed && !command.tests.isEmpty {
                 c.tests = failingTests(stripAnsi(String(decoding: ended.output, as: UTF8.self)), format: command.tests)
             }
+            c.nestedSandbox = ended.state != .passed && Queue.hasNestedSandbox(String(decoding: ended.output, as: UTF8.self))
             c.reason = endReason(c, timeoutSeconds: options.timeoutSeconds, lockWaitSeconds: options.lockWaitSeconds)
             checks[i] = c
             // A failure with one test named may be an intermittent one: that
