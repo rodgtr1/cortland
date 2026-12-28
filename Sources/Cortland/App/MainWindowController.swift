@@ -2126,7 +2126,7 @@ extension MainWindowController: SessionsPanelDelegate {
         // approval-flag injection applies. A nil cwd falls back to the active
         // pane's directory.
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        if let why = record.whyNotResumable(sandboxed: config.sandbox?.enabled == true, home: home) {
+        if let why = record.whyNotResumable(sandbox: config.sandbox, home: home) {
             let alert = NSAlert()
             alert.messageText = "Can’t resume this session here yet"
             alert.informativeText = why

@@ -445,7 +445,13 @@ public struct Sandbox: Sendable {
         protect(claudeFolders(home: home), .deny)
         let stores = agentStores.map { realPath(join(home, $0)) }
         for item in agentStores { protect(join(home, item), .deny) }
+        // Of those, what's a link: denied where it leads too. Not a folder that home is in.
+        let linked = privateLinks(home).filter { opens($0.target) }
+        for link in linked { modes[link.target] = .deny }
         protect(SandboxFolders.base(home: home), .deny)
+        // Session Recall's list of every project's prompts is right in it, and beside
+        // it for a moment each time it's saved.
+        protect(join(home, "Library/Application Support/Cortland"), .deny)
         let sensitive = modes.filter { $0.value == .deny }.keys
 
         // The person's own additions, which may be what's otherwise kept out.
@@ -471,6 +477,10 @@ public struct Sandbox: Sendable {
         let readWrite = extras(options.extraReadWrite)
         for path in readOnly where modes[path] == nil || modes[path] == .deny { modes[path] = .readOnly }
         for path in readWrite { modes[path] = .readWrite }
+        // Someone who opens a store means what it links to as well.
+        for link in linked where !(readOnly + readWrite).contains(link.target) {
+            if readWrite.contains(link.store) { modes[link.target] = .readWrite } else if readOnly.contains(link.store) { modes[link.target] = .readOnly }
+        }
 
         // A rule inside a credential folder would open that part of it: a link in
         // the workspace, say .envrc, may lead to a key. Only the person's own may.
@@ -481,7 +491,9 @@ public struct Sandbox: Sendable {
             guard let around, around != path, modes[around] == .deny else { continue }
             // Of an agent's store, its settings, and a workspace in it (Codex's app
             // makes worktrees in ~/.codex).
-            if stores.contains(around), settings.contains(path) || workspace != around && isWithin(path, workspace) && isWithin(workspace, around) { continue }
+            if stores.contains(around), settings.contains(path) { continue }
+            if stores.contains(around) || linked.contains(where: { $0.target == around }),
+               workspace != around, isWithin(path, workspace), isWithin(workspace, around) { continue }
             modes[path] = nil
         }
 
@@ -519,11 +531,19 @@ public struct Sandbox: Sendable {
         for (store, item) in named {
             let folder = join(home, store), path = join(folder, item), leads = realPath(path)
             out.insert(join(realPath(parent(path)), name(path)))
-            let hidden = ["auth.json", ".credentials.json", "sessions", "archived_sessions", "history.jsonl", "conversations", "brain",
-                          "antigravity-oauth-token"].map { join(realPath(folder), $0) }
-            if !hidden.contains(where: { isWithin(leads, $0) || isWithin($0, leads) }), !leads.contains(".sqlite"), !leads.hasSuffix(".db") { out.insert(leads) }
+            let hidden = contents(of: folder).keys.filter { SandboxCodex.isPrivate($0) || SandboxAgy.isPrivate($0) }.map { join(realPath(folder), $0) }
+            if !hidden.contains(where: { isWithin(leads, $0) || isWithin($0, leads) }) { out.insert(leads) }
         }
         return out
+    }
+
+    /// What's private in `agentStores` and is a link, as in someone's dotfiles: where
+    /// it leads, and the store.
+    private static func privateLinks(_ home: String) -> [(target: String, store: String)] {
+        agentStores.flatMap { item -> [(target: String, store: String)] in
+            let store = realPath(join(home, item)), isPrivate = item == ".codex" ? SandboxCodex.isPrivate : SandboxAgy.isPrivate
+            return contents(of: store).keys.filter(isPrivate).map { join(store, $0) }.filter { realPath($0) != $0 }.map { (realPath($0), store) }
+        }
     }
 
     /// Whose conversations a pane sees.

@@ -38,6 +38,12 @@ public enum SandboxCodex {
     /// Codex would run in another pane's sandbox. Codex works without.
     static let privateState = ["shell_snapshots", "app-server-control", "app-server-daemon"]
 
+    /// Every project's conversations, prompts and databases, and the logins. Someone's
+    /// dotfiles may have any of these as links.
+    static func isPrivate(_ name: String) -> Bool {
+        ["sessions", "archived_sessions", "history.jsonl"].contains(name) || logins.contains(name) || name.contains(".sqlite")
+    }
+
     /// The person's config.toml, as the Codex that uses folder `own` needs it:
     /// - It knows the hooks the person has trusted by the path of the file they're
     ///   in, and wouldn't run them from another.
@@ -364,7 +370,9 @@ public enum SandboxCodex {
 
     /// Why a conversation begun in `directory` can't be resumed in a sandboxed pane,
     /// which starts there: it sees only its project's. Nil when it can.
-    public static func whyNotInSandbox(directory: String?, home: String) -> String? {
+    /// - Parameter usesReal: the person opened ~/.codex to it, with every project's.
+    public static func whyNotInSandbox(directory: String?, home: String, usesReal: Bool) -> String? {
+        if usesReal { return nil }
         if let directory, Sandbox.isFolder(directory), ApprovalPolicy.projectRoot(from: directory, home: home) != nil { return nil }
         let place = (directory.map { ($0 as NSString).abbreviatingWithTildeInPath }).map { "in \($0), which is no project folder now" } ?? "in a folder it doesn't name"
         return "This Codex conversation was begun \(place), and a sandboxed pane sees only its project's conversations. "

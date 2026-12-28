@@ -165,7 +165,7 @@ final class SandboxTests: XCTestCase {
                      ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains", ".claude.json", ".claude/backups",
                      ".claude/shell-snapshots", ".claude/file-history", ".claude/history.jsonl", ".claude/projects",
                      ".codex", ".gemini/antigravity-cli", ".gemini/antigravity", ".gemini/antigravity-ide",
-                     "Library/Application Support/Cortland/sandbox-agents", "Library/Application Support/Cortland/sandbox"] {
+                     "Library/Application Support/Cortland", "Library/Application Support/Cortland/sandbox-agents", "Library/Application Support/Cortland/sandbox"] {
             XCTAssertTrue(text.contains("(deny file-read* file-write* (subpath \"\(home)/\(item)\"))\n"), item)
         }
         for path in [work, work + "/.git", home + "/.claude", home + "/.cache"] {

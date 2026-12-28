@@ -1,4 +1,5 @@
 import XCTest
+@testable import Cortland
 @testable import CortlandCore
 
 /// Commands run under the real profile with sandbox-exec, in a temporary home.
@@ -613,6 +614,91 @@ final class SandboxLiveTests: XCTestCase {
         symlink(fixture.home + "/.gemini/antigravity-cli/conversations", fixture.workspace + "/.claude")
         symlink(fixture.home + "/.ssh", fixture.home + "/.codex/skills")
         for script in ["cat .envrc", "ls .claude/", "ls ~/.codex/skills/", "ls \"$CODEX_HOME/skills/\""] { try assertDenied(script, pane(fixture.workspace)) }
+    }
+
+    /// Someone's dotfiles: what's private in an agent's folder is a link to somewhere
+    /// else in home. No pane reads it there either, and each resumes its own.
+    func testPrivateFoldersThatAreLinksAreHiddenWhereTheyLead() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other", dots = home + "/dots"
+        try fixture.makeRepository()
+        try fixture.makeRepository(other)
+        func file(_ n: Int) -> String { "2026/12/01/rollout-2026-12-01T10-00-00-0000000\(n)-0000-7000-8000-000000000000.jsonl" }
+        for (n, cwd) in [(1, app), (2, other)] {
+            try fixture.write("{\"type\":\"session_meta\",\"payload\":{\"id\":\"0000000\(n)-0000-7000-8000-000000000000\",\"cwd\":\"\(cwd)\"}}\n",
+                              to: dots + "/codex/talks/" + file(n))
+        }
+        try fixture.write(#"{"tokens":{"id_token":"i","access_token":"ACCESS","refresh_token":"REFRESH"}}"#, to: dots + "/codex/login.json")
+        try fixture.write("PROMPT", to: dots + "/codex/history")
+        try fixture.write("DB", to: dots + "/codex/state")
+        try fixture.write("RULES", to: dots + "/codex/AGENTS.md")
+        let theirs = "bbbbbbbb-0000-4000-8000-000000000002"
+        try fixture.write("THEIRS", to: dots + "/agy/talks/\(theirs).db")
+        try fixture.write("THEIRS", to: dots + "/agy/brains/\(theirs)/log")
+        try fixture.write(#"{"token":{"access_token":"AGY","refresh_token":"R"}}"#, to: dots + "/agy/login")
+        let codex = home + "/.codex", agy = home + "/.gemini/antigravity-cli"
+        for folder in [codex, agy] { try fixture.makeFolder(folder) }
+        for (link, target) in [
+            (codex + "/sessions", "codex/talks"), (codex + "/auth.json", "codex/login.json"), (codex + "/history.jsonl", "codex/history"),
+            (codex + "/state_5.sqlite", "codex/state"), (codex + "/AGENTS.md", "codex/AGENTS.md"),
+            (agy + "/conversations", "agy/talks"), (agy + "/brain", "agy/brains"), (agy + "/antigravity-oauth-token", "agy/login"),
+        ] { XCTAssertEqual(symlink(dots + "/" + target, link), 0) }
+
+        let mine = pane(app, id: "mine")
+        for path in ["codex/talks/" + file(2), "codex/talks/" + file(1), "codex/login.json", "codex/history", "codex/state",
+                     "agy/talks/\(theirs).db", "agy/brains/\(theirs)/log", "agy/login"] {
+            for script in ["cat ~/dots/\(path)", "echo x >> ~/dots/\(path)", "ln ~/dots/\(path) got"] { try assertDenied(script, mine) }
+        }
+        for script in ["ls ~/dots/codex/talks", "ls ~/.codex/sessions/", "cat ~/.codex/auth.json", "ls ~/dots/agy/brains"] { try assertDenied(script, mine) }
+        // The settings beside them stay.
+        XCTAssertEqual(try run("cat ~/dots/codex/AGENTS.md \"$CODEX_HOME/AGENTS.md\"", mine).output, "RULESRULES")
+
+        // Codex's own, inside and out.
+        XCTAssertEqual(try run("cd \"$CODEX_HOME/sessions\" && find . -type f && echo more >> \(file(1))", mine).output, "./\(file(1))\n")
+        XCTAssertTrue(fixture.read(dots + "/codex/talks/" + file(1))?.hasSuffix("more\n") == true)
+        // And agy's: its links go where the person's lead.
+        let own = "aaaaaaaa-0000-4000-8000-000000000001", cli = "\"$CORTLAND_AGY_DIR/antigravity-cli\""
+        XCTAssertEqual(try run("cd \(cli) && mkdir -p conversations brain/\(own) && echo MINE > conversations/\(own).db", mine).output, "")
+        XCTAssertTrue(Sandbox.ended(mine.sandboxRules, paneID: "mine"))
+        XCTAssertEqual(fixture.read(agy + "/conversations/\(own).db"), "MINE\n")
+        XCTAssertEqual(try run("cat \(cli)/conversations/\(own).db", pane(app)).output, "MINE\n")
+
+        // Opening the store opens those too.
+        var config = SandboxConfig()
+        config.extraReadWrite = ["~/.codex"]
+        XCTAssertEqual(try run("cat ~/.codex/history.jsonl && echo x >> ~/.codex/sessions/new && echo ok", pane(app, config: config)).output, "PROMPTok\n")
+    }
+
+    /// A project in a folder that a private one links to is still the pane's.
+    func testAWorkspaceInALinkedFolder() throws {
+        let app = fixture.home + "/talks/app"
+        try fixture.makeRepository(app)
+        try fixture.makeFolder(fixture.home + "/.codex")
+        symlink(fixture.home + "/talks", fixture.home + "/.codex/sessions")
+        XCTAssertEqual(try run("echo two > file.txt && cat file.txt", pane(app)).output, "two\n")
+        try assertDenied("ls ~/talks", pane(app))
+        try assertDenied("echo x > .git/config", pane(app))
+    }
+
+    /// Session Recall keeps a list of every project's prompts.
+    func testSessionRecallsListCannotBeRead() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other"
+        try fixture.makeRepository()
+        try fixture.makeRepository(other)
+        for (project, name, id) in [(app, "MINE", "aaaaaaaa-0000-4000-8000-000000000001"), (other, "THEIRS", "bbbbbbbb-0000-4000-8000-000000000002")] {
+            let line = #"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\n\#(name)-PROMPT\n</USER_REQUEST>","created_at":"2026-11-20T10:00:00Z"}"#
+            let pane = pane(project, id: name)
+            XCTAssertEqual(try run("d=\"$CORTLAND_AGY_DIR/antigravity-cli\"; mkdir -p \"$d/conversations\" \"$d/brain/\(id)/.system_generated/logs\"; "
+                + "echo db > \"$d/conversations/\(id).db\"; cat > \"$d/brain/\(id)/.system_generated/logs/transcript_full.jsonl\" <<'E'\n\(line)\nE", pane).output, "")
+        }
+        let cache = home + "/Library/Application Support/Cortland/session-recall-cache.json", none = URL(fileURLWithPath: home + "/none")
+        let records = SessionRecallCache.refresh(
+            claudeProjectsRoot: none, codexSessionsRoot: none, agySandboxes: SandboxAgy.folders(home: home).map { URL(fileURLWithPath: $0) },
+            cacheURL: URL(fileURLWithPath: cache))
+        XCTAssertEqual(Set(records.map(\.title)), ["MINE-PROMPT", "THEIRS-PROMPT"])
+        XCTAssertTrue(fixture.read(cache)?.contains("THEIRS-PROMPT") == true)
+        for project in [app, other] {
+            for script in ["cat '\(cache)'", "ln '\(cache)' got", "ls ~/Library/Application\\ Support/Cortland", "echo x > '\(cache)'"] { try assertDenied(script, pane(project)) }
+        }
     }
 
     /// The links outside are there only while no sandbox has the folder.

@@ -89,7 +89,7 @@ final class SandboxAgyTests: XCTestCase {
     }
 
     func testOneOpenOutsideKeepsItsFolder() throws {
-        let first = try prepare()
+        let first = try prepare(.keychain(login("ONE")))
         try converse(a, in: first.data)
         XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
         let open = Process(), pipe = Pipe()
@@ -101,10 +101,13 @@ final class SandboxAgyTests: XCTestCase {
         try open.run()
         _ = said.fileHandleForReading.availableData
 
-        let second = try prepare()
+        let second = try prepare(.refused("x"))
         XCTAssertNotEqual(second.data, first.data)
         XCTAssertTrue(second.notice?.contains("has a conversation of this workspace open") == true)
         XCTAssertNotNil(link(a), "it's still agy's outside")
+        XCTAssertEqual(SandboxFolders.read(SandboxAgy.slots(in: folder)[1].note).data, SandboxFolders.read(SandboxAgy.slots(in: folder)[0].note).data)
+        XCTAssertTrue(second.notice?.hasPrefix("agy's login couldn't be read from your keychain (x). It uses the copy made of your login earlier.") == true,
+                      "a copy in the new folder is still known as one")
         try converse(b, in: second.data)
         XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
         try pipe.fileHandleForWriting.close()
@@ -159,20 +162,22 @@ final class SandboxAgyTests: XCTestCase {
         // Refused: what's there stays, and the pane says so.
         pane = try prepare(.refused("macOS said no"))
         XCTAssertTrue(fixture.read(pane.data + file)?.contains("TWO") == true)
-        XCTAssertTrue(try XCTUnwrap(pane.notice).hasPrefix("agy's login couldn't be read from your keychain (macOS said no)."))
+        XCTAssertEqual(pane.notice, "agy's login couldn't be read from your keychain (macOS said no). It uses the copy made of your login earlier.")
         // Signed out outside: the copy goes.
         pane = try prepare(.none)
         XCTAssertNil(fixture.read(pane.data + file))
         XCTAssertEqual(pane.notice, "There's no agy login in your keychain. Sign in to agy once in here, for this project's sandboxed panes.")
         // Signed in in here: it stays in here, for this project.
         try login("INSIDE").write(to: URL(fileURLWithPath: pane.data + file))
-        for keychain in [SandboxAgy.Login.none, .refused("x")] {
+        for (keychain, why) in [(SandboxAgy.Login.none, "There's no agy login in your keychain."),
+                                (.refused("x"), "agy's login couldn't be read from your keychain (x).")] {
             pane = try prepare(keychain)
             XCTAssertTrue(fixture.read(pane.data + file)?.contains("INSIDE") == true)
-            XCTAssertTrue(pane.notice?.contains("It uses the sign-in made in this project's sandboxed panes.") == true)
+            XCTAssertEqual(pane.notice, why + " It uses the sign-in made in this project's sandboxed panes.")
         }
         XCTAssertNil(fixture.read(real + file))
-        let other = SandboxAgy.prepare(.init(home: home, root: home + "/other"), paneID: "", keychain: { _ in .none })
+        let other = SandboxAgy.prepare(.init(home: home, root: home + "/other"), paneID: "", keychain: { _ in .refused("x") })
+        XCTAssertEqual(other.notice, "agy's login couldn't be read from your keychain (x). Sign in to agy once in here, for this project's sandboxed panes.")
         XCTAssertNil(fixture.read(try XCTUnwrap(other.gemini) + "/antigravity-cli" + file), "not another project's")
         // Kept in a file, as without a keychain: that one, and nothing to say.
         try login("FILE").write(to: URL(fileURLWithPath: real + file))
@@ -288,9 +293,12 @@ final class SandboxAgyTests: XCTestCase {
         try fixture.makeRepository()
         try converse(a, in: try prepare().data)
         try converse(b, in: real)
-        func why(_ agent: SessionAgent, _ id: String, _ cwd: String?, sandboxed: Bool) -> String? {
-            SessionRecord(agent: agent, cwd: cwd, repo: "", sessionID: id, resumeID: id, timestamp: nil, title: "", aiTitle: nil, resumeCommand: "", logPath: "")
-                .whyNotResumable(sandboxed: sandboxed, home: home)
+        func why(_ agent: SessionAgent, _ id: String, _ cwd: String?, sandboxed: Bool, open: [String] = [], profile: String? = nil) -> String? {
+            var config = SandboxConfig()
+            config.enabled = sandboxed
+            if let profile { config.profiles = [.init(path: profile, extraReadWrite: open)] } else { config.extraReadWrite = open }
+            return SessionRecord(agent: agent, cwd: cwd, repo: "", sessionID: id, resumeID: id, timestamp: nil, title: "", aiTitle: nil, resumeCommand: "", logPath: "")
+                .whyNotResumable(sandbox: config, home: home)
         }
         let app = fixture.workspace
         XCTAssertNil(why(.agy, a, app, sandboxed: true))
@@ -302,5 +310,12 @@ final class SandboxAgyTests: XCTestCase {
         XCTAssertTrue(why(.codex, a, home + "/gone", sandboxed: true)?.contains("which is no project folder now") == true)
         XCTAssertNil(why(.codex, a, home + "/gone", sandboxed: false))
         XCTAssertNil(why(.claude, a, nil, sandboxed: true))
+        // The person opened the real folders, for all or for this project.
+        let real = ["~/.gemini/antigravity-cli", "~/.codex"]
+        XCTAssertNil(why(.agy, b, app, sandboxed: true, open: real))
+        XCTAssertNil(why(.agy, b, app, sandboxed: true, open: real, profile: app))
+        XCTAssertNotNil(why(.agy, b, app, sandboxed: true, open: real, profile: home + "/other"))
+        XCTAssertNil(why(.codex, a, home + "/gone", sandboxed: true, open: real))
+        XCTAssertTrue(why(.agy, a, app, sandboxed: true, open: real)?.contains("Your extra_rw setting") == true)
     }
 }

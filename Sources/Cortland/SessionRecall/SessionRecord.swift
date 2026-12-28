@@ -85,11 +85,16 @@ nonisolated struct SessionRecord: Codable, Sendable, Equatable {
     /// Why the session can't be resumed in a new tab now, and what to do; nil when it
     /// can. A sandboxed one sees only its project's Codex and agy conversations, and
     /// an ordinary one agy's from sandboxed panes only once those have ended.
-    func whyNotResumable(sandboxed: Bool, home: String) -> String? {
-        switch agent {
-        case .codex where sandboxed: return SandboxCodex.whyNotInSandbox(directory: cwd, home: home)
-        case .agy where sandboxed: return SandboxAgy.whyNotInSandbox(resumeID, directory: cwd ?? home, home: home)
-        case .agy: return SandboxAgy.whyNotOutside(resumeID, home: home)
+    /// - Parameter sandbox: `[sandbox]`, whose extra_rw may open an agent's real folder.
+    func whyNotResumable(sandbox: SandboxConfig?, home: String) -> String? {
+        let config = sandbox?.enabled == true ? sandbox : nil
+        func rules(_ config: SandboxConfig) -> Sandbox { PaneLaunch.sandboxRules(config: config, directory: cwd ?? home, home: home) }
+        switch (agent, config) {
+        case (.codex, let config?):
+            return SandboxCodex.whyNotInSandbox(directory: cwd, home: home, usesReal: rules(config).usesRealCodex(home: home))
+        case (.agy, let config?):
+            return SandboxAgy.whyNotInSandbox(resumeID, directory: cwd ?? home, home: home, usesReal: rules(config).usesRealAgy(home: home))
+        case (.agy, nil): return SandboxAgy.whyNotOutside(resumeID, home: home)
         default: return nil
         }
     }

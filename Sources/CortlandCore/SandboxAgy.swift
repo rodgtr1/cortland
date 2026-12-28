@@ -36,6 +36,10 @@ public enum SandboxAgy {
     static let settings = ["settings.json", "bin", "builtin", "updater"]
     /// agy's own server and terminals: each pane's agy runs in its own sandbox only.
     static let privateState = ["daemon", "persistent_terminals"]
+    /// Every project's conversations and what's kept of them, and the login.
+    static func isPrivate(_ name: String) -> Bool {
+        ["conversations", "brain", "media_cas", "log", "cli.log", "history.jsonl", login].contains(name) || name.hasPrefix("conversation_summaries.db")
+    }
     /// Of Antigravity's other apps, whose conversations agy doesn't use.
     static let otherApps = ["antigravity", "antigravity-ide"]
 
@@ -101,8 +105,9 @@ public enum SandboxAgy {
         }
         for other in idle where isFree(other) { merge(other, into: slot) }
         // A sign-in made in the workspace's other folder.
-        if chosen == nil, let own = all.lazy.compactMap({ signIn(in: SandboxSessions.openFolder($0.data)) }).first {
-            _ = SandboxFolders.save(self.login, own, in: data, staging: slot.path)
+        if chosen == nil, let (other, own) = all.lazy.compactMap({ other in signIn(in: SandboxSessions.openFolder(other.data)).map { (other, $0) } }).first,
+           SandboxFolders.save(self.login, own, in: data, staging: slot.path), let copied = SandboxFolders.read(other.note).data {
+            _ = SandboxFolders.save(slot.note, copied)
         }
         link(slot, gemini, data, home: w.home, scripts: scripts)
         copyFirstRun(slot, data, home: w.home)
@@ -111,7 +116,8 @@ public enum SandboxAgy {
         var notices: [String] = []
         if Sandbox.isFolder(w.home + real) {
             let signedIn = signIn(in: data) != nil
-            let own = signedIn ? "It uses the sign-in made in this project's sandboxed panes." : "Sign in to agy once in here, for this project's sandboxed panes."
+            let own = signedIn && SandboxSessions.exists(slot.note) ? "It uses the copy made of your login earlier."
+                : signedIn ? "It uses the sign-in made in this project's sandboxed panes." : "Sign in to agy once in here, for this project's sandboxed panes."
             switch login {
             case .saved: break
             case .keychain: notices.append("agy uses a copy of your login from the keychain here.")
@@ -498,9 +504,15 @@ public enum SandboxAgy {
     }
 
     /// The same for a sandboxed pane that starts in `directory`: it sees only the
-    /// conversations begun in its workspace's sandboxed panes.
-    public static func whyNotInSandbox(_ id: String, directory: String, home: String) -> String? {
+    /// conversations begun in its workspace's sandboxed panes, or with `usesReal`
+    /// (the person opened ~/.gemini/antigravity-cli to it) only those begun outside.
+    public static func whyNotInSandbox(_ id: String, directory: String, home: String, usesReal: Bool) -> String? {
         let home = Sandbox.realPath(home)
+        if usesReal {
+            guard folders(home: home).contains(where: { SandboxSessions.exists("\($0)/conversations/\(id).db") }) else { return nil }
+            return "This agy conversation was begun in a sandboxed pane with a folder of its project's own. Your extra_rw setting has sandboxed "
+                + "panes use ~/.gemini/antigravity-cli instead, and they can't read that folder. " + SandboxFolders.turnOff
+        }
         let root = ApprovalPolicy.projectRoot(from: directory, home: home).map { Sandbox.realPath($0) } ?? ""
         let own = SandboxFolders.folder(.init(home: home, root: root))
         if slots(in: own).contains(where: { conversations(in: $0).contains(id) }) { return nil }

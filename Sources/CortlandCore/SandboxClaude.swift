@@ -57,17 +57,21 @@ extension Sandbox {
         return (sandbox, all.isEmpty ? nil : all.joined(separator: "\n  "))
     }
 
+    /// The person has opened an agent's real folder, so a pane's agent uses that.
+    public func usesRealCodex(home: String) -> Bool { mode(of: Self.realPath(home + "/.codex")) == .readWrite }
+    public func usesRealAgy(home: String) -> Bool { mode(of: Self.realPath(home + SandboxAgy.real)) == .readWrite }
+
     /// Opens the workspace's folders for Codex and agy. Not the one for an agent
     /// whose real folder the person has opened (`extra_rw`): it uses that.
     private mutating func openStores(_ w: SandboxFolders.Workspace, paneID: String) -> [String?] {
         var notices: [String?] = []
-        if mode(of: Self.realPath(w.home + "/.codex")) != .readWrite {
+        if !usesRealCodex(home: w.home) {
             let settings = Self.codexSettings(w.home)
             let codex = SandboxCodex.prepare(w, settings: settings)
             if let folder = codex.folder { openStore(folder, readOnly: settings + ["config.toml"], denied: SandboxCodex.privateState) }
             notices.append(codex.notice)
         }
-        if mode(of: Self.realPath(w.home + SandboxAgy.real)) != .readWrite {
+        if !usesRealAgy(home: w.home) {
             let scripts = Self.agyScripts(w.home), agy = SandboxAgy.prepare(w, paneID: paneID, scripts: scripts)
             if let folder = agy.gemini {
                 let own = String(SandboxAgy.real.dropFirst("/.gemini/".count)) + "/"

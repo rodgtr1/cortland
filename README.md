@@ -378,7 +378,9 @@ Codex and agy (Antigravity's CLI) keep every project's conversations together, s
 sandboxed panes don't use `~/.codex` or `~/.gemini/antigravity-cli`. Each project
 has folders of its own under
 `~/Library/Application Support/Cortland/sandbox-agents`, shared by its sandboxed
-panes, with links to your settings, instructions and skills, which are read-only:
+panes, with links to your settings, instructions and skills, which are read-only. If
+your conversations or logins there are links into another folder, as in dotfiles,
+that folder is hidden too, and so is Session Recall's own list of your prompts:
 
 - **Codex conversations** of the project can be resumed inside and outside. One
   begun in a sandboxed pane shows up in `~/.codex` when Codex reports to

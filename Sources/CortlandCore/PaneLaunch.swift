@@ -581,16 +581,44 @@ public enum PaneLaunch {
         }
     }
 
+    /// Nil for no project: the home folder or one holding it, which Sandbox doesn't open.
+    private static func project(of sandbox: SandboxRequest, in directory: String, home: String) -> (root: String?, profile: SandboxConfig.Profile?) {
+        let root = (sandbox.within.map { _ in sandbox.workspaceWithin } ?? ApprovalPolicy.projectRoot(from: directory, home: home))
+            .map { Sandbox.realPath($0) }
+        return (root, root.flatMap { sandbox.config.profile(workspaceRoot: $0, home: home) })
+    }
+
+    private static func options(
+        _ sandbox: SandboxRequest, project: String?, profile: SandboxConfig.Profile?, home: String, directory: String, allowNetwork: Bool,
+        temporaryDirectory: String, controlSocketPath: String
+    ) -> Sandbox.Options {
+        Sandbox.Options(
+            workspaceRoot: project ?? home,
+            allowNetwork: allowNetwork,
+            extraReadWrite: sandbox.config.extraReadWrite + (profile?.extraReadWrite ?? []) + sandbox.extraReadWrite,
+            extraReadOnly: sandbox.config.extraReadOnly + (profile?.extraReadOnly ?? []) + sandbox.extraReadOnly,
+            home: home,
+            temporaryDirectory: temporaryDirectory,
+            controlSocketPath: controlSocketPath,
+            daemonSocketPath: sandbox.daemonSocketPath,
+            workingDirectory: directory
+        )
+    }
+
+    /// The rules a new sandboxed pane in `directory` would start from, making nothing.
+    public static func sandboxRules(config: SandboxConfig, directory: String, home: String) -> Sandbox {
+        let request = SandboxRequest(config: config, daemonSocketPath: ""), (project, profile) = project(of: request, in: directory, home: home)
+        return Sandbox(options(request, project: project, profile: profile, home: home, directory: directory, allowNetwork: true,
+                               temporaryDirectory: NSTemporaryDirectory(), controlSocketPath: ""))
+    }
+
     /// The sandbox a pane in `directory` gets. Takes what isn't on the allowlist
     /// out of `environment`, the pane's inherited one.
     private static func preparedSandbox(
         _ sandbox: SandboxRequest, for request: Request, in directory: String, environment: inout [String]
     ) -> (state: SandboxState, sandbox: Sandbox, notice: String?) {
         let home = request.homeDirectory
-        // No project: the home folder or one holding it, which Sandbox doesn't open.
-        let project = (sandbox.within.map { _ in sandbox.workspaceWithin } ?? ApprovalPolicy.projectRoot(from: directory, home: home))
-            .map { Sandbox.realPath($0) }
-        let profile = project.flatMap { sandbox.config.profile(workspaceRoot: $0, home: home) }
+        let (project, profile) = project(of: sandbox, in: directory, home: home)
 
         func name(_ entry: String) -> String { String(entry.prefix { $0 != "=" }) }
         let dropped = Set(Sandbox.environmentToUnset(environment.map(name), keep: sandbox.config.env + (profile?.env ?? [])))
@@ -599,17 +627,8 @@ public enum PaneLaunch {
 
         let allowNetwork = (sandbox.allowNetwork ?? sandbox.config.allowNetwork) && profile?.allowNetwork != false
             && sandbox.within?.allowNetwork != false
-        let options = Sandbox.Options(
-            workspaceRoot: project ?? home,
-            allowNetwork: allowNetwork,
-            extraReadWrite: sandbox.config.extraReadWrite + (profile?.extraReadWrite ?? []) + sandbox.extraReadWrite,
-            extraReadOnly: sandbox.config.extraReadOnly + (profile?.extraReadOnly ?? []) + sandbox.extraReadOnly,
-            home: home,
-            temporaryDirectory: temporary ?? NSTemporaryDirectory(),
-            controlSocketPath: request.socketPath,
-            daemonSocketPath: sandbox.daemonSocketPath,
-            workingDirectory: directory
-        )
+        let options = options(sandbox, project: project, profile: profile, home: home, directory: directory, allowNetwork: allowNetwork,
+                              temporaryDirectory: temporary ?? NSTemporaryDirectory(), controlSocketPath: request.socketPath)
         var (built, notice) = Sandbox.forPane(options, workspace: project, directory: directory, paneID: request.paneID)
         if (request.command ?? []).isEmpty, !Sandbox.agyEnvironment(in: built.describe()).isEmpty,
            Sandbox.isFolder(home + SandboxAgy.real), !loadsShellIntegration(home: home) {
