@@ -36,6 +36,52 @@ struct CloseConfirmation: Equatable {
         var workingCount = 0
         var needsYouCount = 0
         var idleCount = 0
+        /// How many of the sessions are active queue leads.
+        var queueLeadCount = 0
+    }
+
+    /// What the active leads in a closing pane or tab lead, less what closes
+    /// with them.
+    struct Leads: Equatable {
+        /// Titles of the queue items in progress, and of those still to start.
+        var inProgress: [String] = []
+        var toStart: [String] = []
+        /// The tasks' workers still at work.
+        var taskWorkers: [String] = []
+        /// How many of the closing panes lead queue items, and tasks.
+        var queueLeadCount = 0
+        var taskLeadCount = 0
+
+        var isEmpty: Bool { inProgress.isEmpty && toStart.isEmpty && taskWorkers.isEmpty }
+
+        func title(target: String) -> String {
+            let workers = inProgress.count + taskWorkers.count
+            if workers == 0 { return "This \(target) leads work that hasn't started" }
+            return "This \(target) leads \(workers) active \(workers == 1 ? "worker" : "workers")"
+        }
+
+        /// The queue's sentences, then the tasks'.
+        var sentences: [String] {
+            var out: [String] = []
+            if !inProgress.isEmpty {
+                out.append("\(list(inProgress)) will keep running, and \(inProgress.count == 1 ? "its" : "their") "
+                    + "questions will come to you instead.")
+            } else if !toStart.isEmpty {
+                out.append("Questions from \(list(toStart)) will come to you instead.")
+            }
+            if !out.isEmpty {
+                out.append(queueLeadCount > 1
+                    ? "To make them the leads again, resume their conversations in new panes."
+                    : "To make it the lead again, resume its conversation in a new pane.")
+            }
+            if !taskWorkers.isEmpty {
+                let one = taskWorkers.count == 1
+                out.append("\(list(taskWorkers)) will keep running, but nobody reads what \(one ? "it reports" : "they report") "
+                    + "while \(one ? "its" : "their") \(taskLeadCount > 1 ? "leads are" : "lead is") closed.")
+                out.append("\(one ? "Its" : "Their") reports stay in the \(taskLeadCount > 1 ? "tasks' files" : "task's file").")
+            }
+            return out
+        }
     }
 
     /// "1 agent needs you, 2 are working, and 1 is idle." Empty with no agents.
@@ -65,6 +111,12 @@ struct CloseConfirmation: Equatable {
             working: runningOn.workingCount, needsYou: runningOn.needsYouCount, idle: runningOn.idleCount
         )
         if !agents.isEmpty { sentences.insert(agents, at: 0) }
+        let leads = runningOn.queueLeadCount
+        if leads > 0 {
+            sentences.insert(one ? "It leads queue workers."
+                : leads == 1 ? "1 of them leads queue workers." : "\(leads) of them lead queue workers.",
+                at: sentences.count - 1)
+        }
         let headless = runningOn.headlessCount
         if headless > 0 {
             sentences.insert(headless == runningOn.sessionCount
@@ -129,11 +181,16 @@ struct CloseConfirmation: Equatable {
     ///
     /// `terminalPaneCount` is how many of the panes hold a shell, so a pane with
     /// nothing running (a clean editor) needs no confirmation at all.
+    ///
+    /// With active `leads` among the panes, what closing them means takes the
+    /// place of the words about sessions, and of the title unless there are
+    /// unsaved edits.
     static func close(target: String,
                       terminalPaneCount: Int,
                       busyPaneCount: Int,
                       modifiedFileNames: [String],
-                      confirmSessionClose: Bool) -> CloseConfirmation? {
+                      confirmSessionClose: Bool,
+                      leads: Leads? = nil) -> CloseConfirmation? {
         let confirmsSessions = confirmSessionClose && (terminalPaneCount > 0 || busyPaneCount > 0)
         guard confirmsSessions || !modifiedFileNames.isEmpty else { return nil }
 
@@ -141,7 +198,10 @@ struct CloseConfirmation: Equatable {
         if !modifiedFileNames.isEmpty {
             sentences.append(unsavedSentence(modifiedFileNames))
         }
-        if confirmsSessions {
+        let leads = confirmsSessions && leads?.isEmpty == false ? leads : nil
+        if let leads {
+            sentences += leads.sentences
+        } else if confirmsSessions {
             if busyPaneCount > 0 {
                 sentences.append((busyPaneCount == 1
                     ? "An agent is still working here."
@@ -158,7 +218,8 @@ struct CloseConfirmation: Equatable {
         }
 
         return CloseConfirmation(
-            messageText: "Close this \(target)?",
+            messageText: modifiedFileNames.isEmpty ? leads?.title(target: target) ?? "Close this \(target)?"
+                : "Close this \(target)?",
             informativeText: sentences.joined(separator: " "),
             proceedButtonTitle: "Close",
             offersSave: !modifiedFileNames.isEmpty

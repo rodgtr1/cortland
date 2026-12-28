@@ -571,6 +571,44 @@ extension AutomationCoordinator {
                            status: status, tone: waiting > 0 ? .waiting : .quiet, leads: (task?.leads ?? []) + lines)
     }
 
+    // MARK: - Closing a lead
+
+    /// An agent runs in the pane, its turn over or not.
+    private func runsAgent(_ pane: PaneModel) -> Bool {
+        pane.agentState != .idle && pane.terminalViewController?.isProcessRunning != false
+    }
+
+    /// The unfinished queue items `pane` leads, but drafts: they ask nothing.
+    private func activeQueueItems(_ pane: PaneModel) -> [QueueLeadWork.Item] {
+        desk.queueLeads.filter { UUID(uuidString: $0.pane) == pane.id }.flatMap(\.items).filter { $0.state != .draft }
+    }
+
+    func isActiveQueueLead(_ pane: PaneModel) -> Bool {
+        runsAgent(pane) && !activeQueueItems(pane).isEmpty
+    }
+
+    /// What the leads among `panes` lead, for the prompt before those close
+    /// together. A worker that closes with them isn't counted.
+    func leads(closing panes: [PaneModel]) -> CloseConfirmation.Leads {
+        let closing = Set(panes.map(\.id))
+        var out = CloseConfirmation.Leads()
+        for pane in panes where runsAgent(pane) {
+            let items = activeQueueItems(pane).filter { !(desk.workerPane(of: $0).map(closing.contains) ?? false) }
+            for item in items {
+                let title = item.title.isEmpty ? item.id : item.title
+                if Queue.started(item.state) { out.inProgress.append(title) } else { out.toStart.append(title) }
+            }
+            if !items.isEmpty { out.queueLeadCount += 1 }
+            let workers = desk.tasks.values.filter { $0.leadPane == pane.id && !$0.done }.sorted { $0.created < $1.created }
+                .flatMap(\.workers).filter { worker in
+                    TaskBoard.atWork(worker) && worker.paneID.map { isOpenWorker($0) && !closing.contains($0) } ?? false
+                }
+            out.taskWorkers += workers.map(\.label)
+            if !workers.isEmpty { out.taskLeadCount += 1 }
+        }
+        return out
+    }
+
     /// `leads` is cortlandd's: which panes lead what in the queues.
     func setQueueLeads(_ leads: JSONValue?) {
         let new = (leads?.arrayValue ?? []).compactMap(QueueLeadWork.init)

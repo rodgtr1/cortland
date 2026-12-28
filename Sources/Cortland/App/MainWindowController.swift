@@ -427,8 +427,11 @@ class MainWindowController: NSWindowController {
     var keepsSessionsOnQuit: Bool { tabController.willKeepSessionsOnQuit }
 
     private func keepOrEndConfirmation() -> CloseConfirmation? {
-        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: closingPanes, headless: headlessWorkers),
-                             confirmSessionClose: config.behavior.confirmClose)
+        var runningOn = CloseConfirmation.RunningOn(panes: closingPanes, headless: headlessWorkers)
+        runningOn?.queueLeadCount = closingPanes.filter {
+            $0.terminalViewController?.canRunOnAfterQuit == true && automationCoordinator?.isActiveQueueLead($0) == true
+        }.count
+        return .quitKeepingOrEnding(runningOn: runningOn, confirmSessionClose: config.behavior.confirmClose)
     }
 
     /// `keep_running_on_quit` picks the default button.
@@ -483,7 +486,9 @@ class MainWindowController: NSWindowController {
             terminalPaneCount: panes.filter { $0.paneType == .terminal }.count,
             busyPaneCount: panes.filter { $0.agentState == .working || $0.agentState == .ready }.count,
             modifiedFileNames: editors.map(\.fileName),
-            confirmSessionClose: confirmSessionClose
+            confirmSessionClose: confirmSessionClose,
+            // A window's leads can run on, so quitting has words of its own.
+            leads: target == "window" ? nil : automationCoordinator?.leads(closing: panes)
         ) else { return true }
 
         // Closing the window quits.

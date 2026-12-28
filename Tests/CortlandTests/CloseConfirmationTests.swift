@@ -1,3 +1,7 @@
+import AppKit
+import CortlandCore
+import CortlandDaemonProtocol
+import CortlandTelemetryCore
 import XCTest
 @testable import Cortland
 
@@ -225,5 +229,235 @@ final class CloseConfirmationTests: XCTestCase {
             modifiedFileNames: [],
             confirmSessionClose: true
         ))
+    }
+
+    // MARK: - Closing a lead
+
+    private typealias Leads = CloseConfirmation.Leads
+
+    private func closing(_ leads: Leads?, target: String = "pane", files: [String] = [], confirm: Bool = true) -> CloseConfirmation? {
+        .close(target: target, terminalPaneCount: 1, busyPaneCount: 0, modifiedFileNames: files, confirmSessionClose: confirm,
+               leads: leads)
+    }
+
+    private let again = " To make it the lead again, resume its conversation in a new pane."
+    private let today = "Closing will end its terminal session and any running commands."
+
+    func testClosingAQueueLeadNamesWhatRunsOn() {
+        let one = closing(Leads(inProgress: ["Index"], toStart: ["Rank"], queueLeadCount: 1))
+        XCTAssertEqual(one?.messageText, "This pane leads 1 active worker")
+        XCTAssertEqual(one?.informativeText, "Index will keep running, and its questions will come to you instead." + again)
+        XCTAssertEqual(one?.proceedButtonTitle, "Close")
+        XCTAssertEqual(one?.offersSave, false)
+        let two = closing(Leads(inProgress: ["Index", "Query"], queueLeadCount: 1))
+        XCTAssertEqual(two?.messageText, "This pane leads 2 active workers")
+        XCTAssertEqual(two?.informativeText,
+                       "Index and Query will keep running, and their questions will come to you instead." + again)
+        let three = closing(Leads(inProgress: ["Index", "Query", "Rank"], queueLeadCount: 1))
+        XCTAssertEqual(three?.messageText, "This pane leads 3 active workers")
+        XCTAssertEqual(three?.informativeText,
+                       "Index, Query, and 1 more will keep running, and their questions will come to you instead." + again)
+    }
+
+    func testClosingAQueueLeadWithNothingInProgress() {
+        let c = closing(Leads(toStart: ["Index", "Query"], queueLeadCount: 1))
+        XCTAssertEqual(c?.messageText, "This pane leads work that hasn't started")
+        XCTAssertEqual(c?.informativeText, "Questions from Index and Query will come to you instead." + again)
+    }
+
+    func testClosingATasksLead() {
+        let one = closing(Leads(taskWorkers: ["tk3f9.1 reviewer"], taskLeadCount: 1))
+        XCTAssertEqual(one?.messageText, "This pane leads 1 active worker")
+        XCTAssertEqual(one?.informativeText, "tk3f9.1 reviewer will keep running, but nobody reads what it reports while its lead "
+            + "is closed. Its reports stay in the task's file.")
+        XCTAssertEqual(closing(Leads(taskWorkers: ["tk3f9.1", "tk3f9.2"], taskLeadCount: 1))?.informativeText,
+                       "tk3f9.1 and tk3f9.2 will keep running, but nobody reads what they report while their lead is closed. "
+                       + "Their reports stay in the task's file.")
+    }
+
+    func testClosingAPaneThatLeadsBothAddsTheCounts() {
+        let c = closing(Leads(inProgress: ["Index", "Query"], taskWorkers: ["tk3f9.1"], queueLeadCount: 1, taskLeadCount: 1))
+        XCTAssertEqual(c?.messageText, "This pane leads 3 active workers")
+        XCTAssertEqual(c?.informativeText, "Index and Query will keep running, and their questions will come to you instead." + again
+            + " tk3f9.1 will keep running, but nobody reads what it reports while its lead is closed. "
+            + "Its reports stay in the task's file.")
+        XCTAssertEqual(closing(Leads(toStart: ["Rank"], taskWorkers: ["tk3f9.1"], queueLeadCount: 1, taskLeadCount: 1))?.messageText,
+                       "This pane leads 1 active worker")
+    }
+
+    func testClosingATabWithSeveralLeads() {
+        let c = closing(Leads(inProgress: ["Index", "Query"], taskWorkers: ["ta.1", "tb.1"], queueLeadCount: 2, taskLeadCount: 2), target: "tab")
+        XCTAssertEqual(c?.messageText, "This tab leads 4 active workers")
+        XCTAssertEqual(c?.informativeText, "Index and Query will keep running, and their questions will come to you instead. "
+            + "To make them the leads again, resume their conversations in new panes. "
+            + "ta.1 and tb.1 will keep running, but nobody reads what they report while their leads are closed. "
+            + "Their reports stay in the tasks' files.")
+    }
+
+    func testUnsavedEditsBesideALeadKeepTheirDialog() {
+        let leads = Leads(inProgress: ["Index"], queueLeadCount: 1)
+        let c = closing(leads, target: "tab", files: ["main.swift"])
+        XCTAssertEqual(c?.messageText, "Close this tab?")
+        XCTAssertEqual(c?.informativeText, "Unsaved edits to main.swift will be lost. "
+            + "Index will keep running, and its questions will come to you instead." + again)
+        XCTAssertEqual(c?.offersSave, true)
+        XCTAssertEqual(closing(leads, target: "tab", files: ["main.swift"], confirm: false)?.informativeText,
+                       "Unsaved edits to main.swift will be lost.")
+    }
+
+    func testALeadDoesNotAskWithConfirmCloseOff() {
+        XCTAssertNil(closing(Leads(inProgress: ["Index"], taskWorkers: ["ta.1"], queueLeadCount: 1, taskLeadCount: 1), confirm: false))
+    }
+
+    func testQuittingSaysHowManyLeadQueueWorkers() {
+        func text(_ sessions: Int, leads: Int, headless: Int = 0) -> String? {
+            CloseConfirmation.quitKeepingOrEnding(
+                runningOn: .init(busyPaneCount: 0, inAppPaneCount: 0, sessionCount: sessions, headlessCount: headless,
+                                 idleCount: sessions - headless, queueLeadCount: leads),
+                confirmSessionClose: true)?.informativeText
+        }
+        let keep = "They can keep running in the background until you open Cortland again."
+        XCTAssertEqual(text(3, leads: 0), "3 agents are idle. " + keep)
+        XCTAssertEqual(text(3, leads: 1), "3 agents are idle. 1 of them leads queue workers. " + keep)
+        XCTAssertEqual(text(3, leads: 2), "3 agents are idle. 2 of them lead queue workers. " + keep)
+        XCTAssertEqual(text(3, leads: 1, headless: 1), "2 agents are idle. 1 of them leads queue workers. "
+            + "1 runs in the background, with no pane. " + keep)
+        XCTAssertEqual(text(1, leads: 1), "1 agent is idle. It leads queue workers. "
+            + "It can keep running in the background until you open Cortland again.")
+    }
+
+    // MARK: - What the closing panes lead
+
+    private final class Host: AutomationHost {
+        var tabs: [TabModel] = []
+        var automationTabs: [TabModel] { tabs }
+        var activeAutomationTabID: UUID? { tabs.first?.id }
+        var telemetryRates: [String: TelemetryRate] { [:] }
+        let controller = PaneSplitController(config: Config())
+        func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { controller }
+        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationOpenFile(_ url: URL) {}
+        func automationSetActiveTabAgentState(_ state: AgentState) {}
+        var shouldAutoApproveEdits: Bool { false }
+        var approvalConfig: ApprovalConfig { ApprovalConfig() }
+        var automationWindow: NSWindow? { nil }
+        func workingDirectory(forPane paneID: UUID?) -> String? { nil }
+    }
+
+    private func openTab(_ count: Int, in host: Host) -> [PaneModel] {
+        let tab = TabModel(createInitialPane: false)
+        for _ in 0..<count { tab.addPane(PaneModel()) }
+        host.tabs.append(tab)
+        return tab.panes
+    }
+
+    private func item(_ id: String, _ title: String, _ state: QueueState) -> QueueLeadWork.Item {
+        var it = QueueLeadWork.Item()
+        it.id = id
+        it.title = title
+        it.state = state
+        if Queue.started(state) {
+            it.task = "t" + id.dropFirst()
+            it.worker = it.task + ".1"
+        }
+        return it
+    }
+
+    private func task(_ id: String, lead: UUID, workers: [(UUID, String)]) -> TaskBoard.Task {
+        TaskBoard.Task(id: id, title: id, request: "", leadPane: lead, file: "/tmp/none/\(id).md", created: Date(),
+                       workers: workers.enumerated().map {
+                           TaskBoard.Worker(id: "\(id).\($0.offset + 1)", paneID: $0.element.0, role: "", part: "", doneWhen: "",
+                                            command: "claude", status: $0.element.1)
+                       }, nextWorker: workers.count + 1)
+    }
+
+    private func leadWork(_ pane: PaneModel, _ items: [QueueLeadWork.Item]) -> QueueLeadWork {
+        QueueLeadWork(root: "/r", pane: pane.id.uuidString.lowercased(), label: "plan", items: items)
+    }
+
+    func testAnIdleLeadStillAsksAndOneThatIsFinishedOrHasNoAgentDoesNot() {
+        let host = Host(), coordinator = AutomationCoordinator(host: host)
+        let lead = openTab(1, in: host)[0]
+        func ask() -> CloseConfirmation? { closing(coordinator.leads(closing: [lead])) }
+        coordinator.desk.queueLeads = [leadWork(lead, [item("qaaaa", "Index", .running), item("qbbbb", "Rank", .ready)])]
+        XCTAssertFalse(coordinator.isActiveQueueLead(lead))
+        XCTAssertEqual(ask()?.informativeText, today, "no agent runs in it")
+        for state in [AgentState.done, .ready, .working] {
+            lead.agentState = state
+            XCTAssertTrue(coordinator.isActiveQueueLead(lead))
+            XCTAssertEqual(ask()?.messageText, "This pane leads 1 active worker", "\(state)")
+        }
+        lead.agentState = .done
+        coordinator.desk.queueLeads = [leadWork(lead, [item("qbbbb", "Rank", .ready), item("qcccc", "Later", .draft)])]
+        XCTAssertEqual(ask()?.informativeText, "Questions from Rank will come to you instead." + again)
+        // Only drafts, then nothing unfinished.
+        for leads in [[leadWork(lead, [item("qcccc", "Later", .draft)])], []] {
+            coordinator.desk.queueLeads = leads
+            XCTAssertFalse(coordinator.isActiveQueueLead(lead))
+            XCTAssertEqual(ask()?.messageText, "Close this pane?")
+            XCTAssertEqual(ask()?.informativeText, today)
+        }
+    }
+
+    func testATasksLeadCountsOnlyWorkersStillWorking() {
+        let host = Host(), coordinator = AutomationCoordinator(host: host)
+        let panes = openTab(4, in: host), lead = panes[0]
+        lead.agentState = .done
+        coordinator.desk.tasks["tk3f9"] = task("tk3f9", lead: lead.id, workers: [
+            (panes[1].id, "working"), (panes[2].id, "reported"), (panes[3].id, "waiting on lead"), (UUID(), "working"),
+        ])
+        XCTAssertEqual(coordinator.leads(closing: [lead]), Leads(taskWorkers: ["tk3f9.1", "tk3f9.3"], taskLeadCount: 1))
+        coordinator.desk.tasks["tk3f9"]?.done = true
+        XCTAssertEqual(closing(coordinator.leads(closing: [lead]))?.informativeText, today)
+    }
+
+    func testWorkersThatCloseWithTheirTabAreNotCounted() {
+        let host = Host(), coordinator = AutomationCoordinator(host: host)
+        let tab = openTab(3, in: host), other = openTab(1, in: host)[0], lead = tab[0]
+        lead.agentState = .done
+        let here = item("qaaaa", "Index", .running), there = item("qbbbb", "Query", .running)
+        coordinator.desk.tasks[here.task] = task(here.task, lead: TaskBoard.queueLead, workers: [(tab[1].id, "working")])
+        coordinator.desk.tasks[there.task] = task(there.task, lead: TaskBoard.queueLead, workers: [(other.id, "working")])
+        coordinator.desk.tasks["tk3f9"] = task("tk3f9", lead: lead.id, workers: [(tab[2].id, "working")])
+        coordinator.desk.queueLeads = [leadWork(lead, [here, there])]
+        XCTAssertEqual(closing(coordinator.leads(closing: [lead]))?.messageText, "This pane leads 3 active workers")
+        let c = closing(coordinator.leads(closing: tab), target: "tab")
+        XCTAssertEqual(c?.messageText, "This tab leads 1 active worker")
+        XCTAssertEqual(c?.informativeText, "Query will keep running, and its questions will come to you instead." + again)
+        // None left.
+        coordinator.desk.queueLeads = [leadWork(lead, [here])]
+        XCTAssertEqual(closing(coordinator.leads(closing: tab), target: "tab")?.messageText, "Close this tab?")
+        XCTAssertEqual(closing(coordinator.leads(closing: tab), target: "tab")?.informativeText, today)
+    }
+
+    /// The alerts, saved under the temporary folder.
+    func testTheLeadAlertsAreSaved() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-close-lead")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let both = Leads(inProgress: ["Index the notes", "Search as you type", "Rank"], taskWorkers: ["tk3f9.1 reviewer"],
+                         queueLeadCount: 1, taskLeadCount: 1)
+        for (name, confirmation) in [
+            ("queue", closing(Leads(inProgress: ["Index the notes", "Search as you type"], queueLeadCount: 1))),
+            ("to-start", closing(Leads(toStart: ["Index the notes"], queueLeadCount: 1))),
+            ("both", closing(both)),
+            ("unsaved", closing(Leads(inProgress: ["Index the notes"], queueLeadCount: 1), target: "tab", files: ["main.swift"])),
+        ] {
+            let c = try XCTUnwrap(confirmation), alert = NSAlert()
+            alert.messageText = c.messageText
+            alert.informativeText = c.informativeText
+            alert.alertStyle = .warning
+            // As MainWindowController.runConfirmation adds them.
+            for title in c.offersSave ? ["Save", "Cancel", c.proceedButtonTitle] : [c.proceedButtonTitle, "Cancel"] {
+                alert.addButton(withTitle: title)
+            }
+            alert.window.appearance = NSAppearance(named: .aqua)
+            alert.layout()
+            let view = try XCTUnwrap(alert.window.contentView)
+            view.wantsLayer = true
+            view.layer?.backgroundColor = NSColor.white.cgColor
+            let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: rep)
+            try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: folder.appendingPathComponent(name + ".png"))
+        }
     }
 }
