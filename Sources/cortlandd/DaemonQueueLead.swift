@@ -50,7 +50,7 @@ extension DaemonServer {
         _ = Queue.saveItem(qdir, item)
         var attrs: [(String, String)] = [("queue", item.id), ("kind", "question")]
         if !item.task.isEmpty { attrs.insert(("task", item.task), at: 0) }
-        // Typed in once the lead is at its prompt with nothing in its input
+        // Typed in once the lead's turn has ended with nothing in its input
         // box; until its agent takes it, it's on its way (lead_delivered).
         let key = Queue.questionKey(queueOpenQuestion(item).at)
         deliverMail(to: askPane,
@@ -163,6 +163,7 @@ extension DaemonServer {
         item.leadAsked = ""
         item.leadDelivered = ""
         item.leadNote = note
+        if kind == "escalate" { Queue.clearUnsentQuestion(&item) }
         _ = Queue.saveItem(qdir, item)
         // Which question it's about: the drawer shows an escalation as the
         // lead's advice on that question only (queueLeadAdvice).
@@ -519,6 +520,8 @@ extension DaemonServer {
         // Saved before any mail goes: what becomes of that mail is saved after it.
         if case .failure(let e) = Queue.saveItem(Queue.queueDir(root), it) { return ipcFail(e.message) }
         if let s {
+            // Cortland's Enter on what was left there: you say there's nothing.
+            pendingMailEnters.removeAll { $0.paneId == pane && $0.resend }
             // A message being typed right now is in the box: not cleared.
             if !pendingMailEnters.contains(where: { $0.paneId == pane }) {
                 clearDraft(for: s)

@@ -326,6 +326,11 @@ public enum Queue {
             it.runningSince = ""
         }
         it.state = to
+        // An unsent message matters only while the item waits on it: a question
+        // until it's answered (or the item leaves blocked another way), any
+        // other until the item moves on.
+        if from == .blocked { clearUnsentQuestion(&it) }
+        if e == .start || e == .report || e == .accept || e == .drop { clearUnsent(&it) }
         if e == .start || e == .sendBack || e == .resume || e == .retry {
             it.ranSecs = 0
             it.runningSince = ""
@@ -403,9 +408,7 @@ public enum Queue {
             it.leadAsked = ""
             it.leadNote = ""
             it.leadDelivered = ""
-            it.unsent = ""
-            it.unsentPane = ""
-            it.unsentNote = ""
+            clearUnsent(&it)
             it.workerConversation = ""
             it.workerWorkspace = ""
             it.autoResumes = 0

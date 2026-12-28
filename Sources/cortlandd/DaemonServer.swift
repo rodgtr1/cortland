@@ -110,10 +110,12 @@ final class Session {
     /// can land before mail is delivered. Does not count as unsent input.
     var recentInputHoldUntil: Int = 0
     var mailHeldNoticeShown = false
-    /// Mail Cortland typed into the input box and couldn't send, as far as
-    /// cortlandd knows: unknown until the person sends or clears the box
-    /// (Enter, Ctrl+C, Ctrl+U, Esc), so later mail never lands on it.
-    var mailLeftover = TypedInput()
+    /// Mail Cortland typed into the input box and couldn't confirm was sent;
+    /// nil when there's none. Later mail never lands on it.
+    var mailLeftover: MailLeftover?
+    /// The agent showed a prompt since its last turn ended: keys may have
+    /// answered it (or the next one), so they don't say what its box holds.
+    var promptInTurn = false
 
     /// Started by cortlandd with no pane, and no window has opened it in a
     /// tab since (meta.headless says so only when it was asked for):
@@ -147,8 +149,11 @@ final class Session {
     }
 
     var hasUnsentInput: Bool {
-        !mailLeftover.isEmpty || (windowHasUnsentInput ?? !typedInput.isEmpty)
+        mailLeftover != nil || personHasUnsentInput
     }
+
+    /// The person's own unsent text, not mail Cortland left there.
+    var personHasUnsentInput: Bool { windowHasUnsentInput ?? !typedInput.isEmpty }
 
     func isBeingTypedIn(nowMs: Int) -> Bool {
         hasUnsentInput
@@ -360,8 +365,10 @@ final class DaemonServer {
     var dirtyTasks: Set<String> = []
     var dirtyTaskFlushAt: Int? = nil
     var mailOutbox: [String: [OutMail]] = [:]
-    /// How long mail waits on the person before the Queue hears, and on the
-    /// agent to start its turn after Enter (ms). Environment for tests.
+    /// How long mail typed in waits for its Enter, mail waits on the person
+    /// before the Queue hears, and Enter waits on the agent to start its turn
+    /// (ms). Environment for tests.
+    let mailEnterDelayMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_ENTER_MS"] ?? "") ?? 150
     let mailHumanMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_HUMAN_MS"] ?? "") ?? 20_000
     let mailConfirmMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_CONFIRM_MS"] ?? "") ?? 5_000
     var mailCooldownUntil: [String: Int] = [:]
@@ -818,6 +825,7 @@ final class DaemonServer {
         case .attach(let request): handleAttach(request, from: client)
         case .input(let bytes):
             if let session = attachedSession(client) {
+                boxReceived(bytes, for: session)
                 if windowClient == nil {
                     handleHumanInput(bytes, for: session)
                 } else if !TypedInput.isTerminalGeneratedReport(ArraySlice(bytes)) {
