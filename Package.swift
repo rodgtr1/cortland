@@ -52,7 +52,7 @@ let package = Package(
                 .swiftLanguageMode(.v6)
             ]
         ),
-        // Asks macOS what a sandboxed process may write (SandboxAgy).
+        // Asks macOS what a sandboxed process may do (SandboxAgy, Sandbox.ProxyAccess).
         .target(name: "SandboxCheck", path: "Sources/SandboxCheck"),
         // Proof cards (cortland-linux src/proof.h): what agents send with
         // cortland-ctl proof, how it is judged, and the card's verdict. Pure,

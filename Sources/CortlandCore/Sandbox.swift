@@ -1,6 +1,7 @@
 import CortlandDaemonProtocol
 import Darwin
 import Foundation
+import SandboxCheck
 
 /// The policy for sandboxed panes: a Seatbelt profile (`sandbox-exec -p`) for a
 /// pane's program. It can write the pane's workspace, temporary folders, caches
@@ -37,11 +38,15 @@ public struct Sandbox: Sendable {
         public var daemonSocketPath: String
         /// Where the pane starts, for whose conversations it sees. Nil: the workspace.
         public var workingDirectory: String?
+        /// The pane's own proxy in cortlandd: all of the network it gets, whatever
+        /// `allowNetwork` says.
+        public var proxy: ProxyAccess?
 
         public init(workspaceRoot: String, allowNetwork: Bool = true, extraReadWrite: [String] = [],
                     extraReadOnly: [String] = [], home: String = NSHomeDirectory(),
                     temporaryDirectory: String = NSTemporaryDirectory(), userFolder: String = Sandbox.userFolder,
-                    controlSocketPath: String, daemonSocketPath: String, workingDirectory: String? = nil) {
+                    controlSocketPath: String, daemonSocketPath: String, workingDirectory: String? = nil,
+                    proxy: ProxyAccess? = nil) {
             self.workspaceRoot = workspaceRoot
             self.allowNetwork = allowNetwork
             self.extraReadWrite = extraReadWrite
@@ -52,6 +57,38 @@ public struct Sandbox: Sendable {
             self.controlSocketPath = controlSocketPath
             self.daemonSocketPath = daemonSocketPath
             self.workingDirectory = workingDirectory
+            self.proxy = proxy
+        }
+    }
+
+    /// How a pane reaches its own proxy (cortlandd's EgressProxy), and no other's.
+    ///
+    /// Linux gives each pane a loopback of its own. A Mac has one for everybody,
+    /// so a pane's profile opens a single port on it. That isn't enough: a program
+    /// left behind by a closed pane may still use that port once it's another
+    /// pane's. So the profile also grants a name no other profile does, and the
+    /// proxy asks macOS whether the program at the other end has it. A password
+    /// wouldn't do: programs take a proxy's from their environment, which every
+    /// other program of this user can read, sandboxed or not.
+    public struct ProxyAccess: Equatable, Sendable {
+        /// On 127.0.0.1.
+        public var port: UInt16
+        /// Looked up as a Mach service, which it isn't: only the permission counts.
+        public var name: String
+
+        public init(port: UInt16, name: String) {
+            self.port = port
+            self.name = name
+        }
+
+        fileprivate static let namePrefix = "app.cortland.proxy."
+        public static func newName() -> String { namePrefix + UUID().uuidString.lowercased() }
+
+        /// Whether process `pid` may use the proxy with this name. False for one
+        /// that has ended, true for one that isn't sandboxed or has the whole
+        /// network: neither gains anything by it.
+        public static func isGranted(_ name: String, to pid: pid_t) -> Bool {
+            cortland_sandbox_may_look_up(pid, name) != 0
         }
     }
 
@@ -129,8 +166,15 @@ public struct Sandbox: Sendable {
         // conversations go, also when it's moved in whole.
         for path in agentFoldersInHome { lines.append("(deny file-write-create (literal \(Self.quoted(path))))") }
         lines.append("(deny mach-lookup (global-name-regex #\"\(Self.keychainServices)\"))")
-        if !options.allowNetwork {
+        // Every profile without the whole network denies the proxies' names, or an
+        // offline pane would seem to have them all.
+        if !options.allowNetwork || options.proxy != nil {
+            lines.append("(deny mach-lookup (global-name-prefix \(Self.quoted(ProxyAccess.namePrefix))))")
             lines.append("(deny network*)")
+            if let proxy = options.proxy {
+                lines.append("(allow network-outbound (remote ip \"localhost:\(proxy.port)\"))")
+                lines.append("(allow mach-lookup (global-name \(Self.quoted(proxy.name))))")
+            }
             if !options.controlSocketPath.isEmpty {
                 lines.append("(allow network-outbound (literal \(Self.quoted(Self.realPath(options.controlSocketPath)))))")
             }

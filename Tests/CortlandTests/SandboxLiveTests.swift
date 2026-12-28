@@ -1,6 +1,7 @@
 import XCTest
 @testable import Cortland
 @testable import CortlandCore
+@testable import cortlandd
 
 /// Commands run under the real profile with sandbox-exec, in a temporary home.
 /// macOS doesn't allow a sandbox in a sandbox, so these are skipped where the
@@ -960,6 +961,117 @@ final class SandboxLiveTests: XCTestCase {
             try assertWorks(unix(fixture.controlSocket), sandbox)
             try assertDenied(unix(fixture.daemonSocket), sandbox)
         }
+    }
+
+    /// Runs sh in `sandbox` while `rig`'s proxy answers.
+    private func sh(_ script: String, _ sandbox: Sandbox, with rig: EgressRig) throws -> String {
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        process.arguments = ["-p", sandbox.profile, "/bin/sh", "-c", script]
+        process.currentDirectoryURL = URL(fileURLWithPath: fixture.workspace)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        XCTAssertTrue(rig.wait(30) { !process.isRunning }, script)
+        if process.isRunning { process.terminate() }
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+
+    /// Asks the proxy at `port` for `target`: says its answer's first line or why
+    /// there's none, and what an echo of "ping" gives.
+    private func ask(_ port: UInt16, _ target: String) -> String {
+        """
+        /usr/bin/perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => \(port)) \
+        or die "$!\n"; print $s "CONNECT \(target) HTTP/1.1\\r\\n\\r\\n"; $_ = <$s>; s/\\r//; print; \
+        if (/ 200 /) { <$s>; print $s "ping\\n"; print scalar <$s> } else { local $/; $_ = <$s>; print /Cortland: .*/g, "\\n" }'
+
+        """
+    }
+
+    /// The whole way out of a real sandbox: a program inside, the proxy outside
+    /// and a server on this machine.
+    func testAListedHostIsTheOnlyWayOut() throws {
+        let control = try listenUnix(fixture.controlSocket), daemon = try listenUnix(fixture.daemonSocket)
+        defer { close(control); close(daemon) }
+        let rig = EgressRig()
+        try rig.start(["example.com"], asksMacOS: true)
+        rig.serve("example.com")
+        let sandbox = fixture.sandbox(proxy: rig.access)
+
+        XCTAssertEqual(try sh(ask(rig.access.port, "example.com:443"), sandbox, with: rig),
+                       "HTTP/1.1 200 Connection established\nping\n")
+        // So may what a program starts and leaves behind.
+        XCTAssertEqual(try sh("(\(ask(rig.access.port, "example.com:443"))) & wait", sandbox, with: rig),
+                       "HTTP/1.1 200 Connection established\nping\n")
+        XCTAssertEqual(try sh(ask(rig.access.port, "evil.test:443"), sandbox, with: rig),
+                       "HTTP/1.1 403 Forbidden\nCortland: evil.test:443 isn't on the list of allowed hosts.\n")
+        XCTAssertEqual(rig.lookedUp, ["example.com", "example.com"])
+
+        // A program that ignores the proxy reaches nothing: not this machine, not
+        // the internet, not its DNS. Nor can it listen for others.
+        for script in ["/usr/bin/nc -v -w 2 -z 127.0.0.1 \(rig.echo.port)", "/usr/bin/nc -v -w 2 -z 1.1.1.1 443",
+                       "/usr/bin/nc -v -w 2 -z 1.1.1.1 \(rig.access.port)", "/usr/bin/nc -l 127.0.0.1 0"] {
+            try assertDenied(script, sandbox)
+        }
+        XCTAssertEqual(try sh("/usr/bin/perl -e 'print gethostbyname(\"localhost.\") ? \"found\" : \"none\"'", sandbox).output, "none")
+        // Cortland's own socket stays reachable, and cortlandd's doesn't.
+        let unix = "/usr/bin/perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => $ARGV[0]) or die \"$!\\n\"' "
+        try assertWorks(unix + fixture.controlSocket, sandbox)
+        try assertDenied(unix + fixture.daemonSocket, sandbox)
+    }
+
+    /// Linux's limitedPaneCantUseAWiderOne, and what only a Mac needs: a port that
+    /// was the pane's own and is another's now.
+    func testAPaneCannotUseAnothersProxy() throws {
+        let narrow = EgressRig(), wide = EgressRig()
+        try narrow.start(["example.com"], asksMacOS: true)
+        try wide.start(["example.com", "wide.example.org"], asksMacOS: true)
+        for rig in [narrow, wide] { rig.serve("example.com"); rig.serve("wide.example.org") }
+        let mine = fixture.sandbox(proxy: narrow.access)
+        let wideAsk = ask(wide.access.port, "wide.example.org:443")
+
+        XCTAssertEqual(try sh(wideAsk, fixture.sandbox(proxy: wide.access), with: wide), "HTTP/1.1 200 Connection established\nping\n")
+        XCTAssertEqual(try sh(wideAsk, mine, with: wide), "Operation not permitted\n")
+        XCTAssertEqual(try sh(wideAsk, fixture.sandbox(network: false), with: wide), "Operation not permitted\n")
+
+        // The narrow pane is gone, but not a program it left, and the wide one's
+        // proxy happens to get its port.
+        let port = narrow.access.port
+        narrow.proxy.stop()
+        wide.proxy.stop()
+        try wide.start(["example.com", "wide.example.org"], port: port, asksMacOS: true)
+        for target in ["wide.example.org:443", "example.com:443"] {
+            XCTAssertEqual(try sh(ask(port, target), mine, with: wide), "HTTP/1.1 403 Forbidden\nCortland: This proxy is another pane's.\n")
+        }
+        XCTAssertEqual(try sh(ask(port, "wide.example.org:443"), fixture.sandbox(proxy: wide.access), with: wide),
+                       "HTTP/1.1 200 Connection established\nping\n")
+        XCTAssertEqual(wide.lookedUp, ["wide.example.org", "wide.example.org"])
+    }
+
+    func testMacOSSaysWhoseAProxyIs() throws {
+        let mine = Sandbox.ProxyAccess(port: 50001, name: Sandbox.ProxyAccess.newName())
+        let other = Sandbox.ProxyAccess(port: 50001, name: Sandbox.ProxyAccess.newName())
+        func isGranted(_ sandbox: Sandbox?) throws -> Bool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+            process.arguments = ["-p", sandbox?.profile ?? "(version 1)(allow default)", "/bin/sh", "-c", "echo ready; exec sleep 30"]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            XCTAssertEqual(pipe.fileHandleForReading.availableData, Data("ready\n".utf8))
+            let granted = Sandbox.ProxyAccess.isGranted(mine.name, to: process.processIdentifier)
+            process.terminate()
+            process.waitUntilExit()
+            XCTAssertFalse(Sandbox.ProxyAccess.isGranted(mine.name, to: process.processIdentifier), "it has ended")
+            return granted
+        }
+        XCTAssertTrue(try isGranted(fixture.sandbox(proxy: mine)))
+        XCTAssertFalse(try isGranted(fixture.sandbox(proxy: other)))
+        XCTAssertFalse(try isGranted(fixture.sandbox(network: false)))
+        // These have the whole network already.
+        XCTAssertTrue(try isGranted(fixture.sandbox()))
+        XCTAssertTrue(try isGranted(nil))
     }
 
     private func listenUnix(_ path: String) throws -> Int32 {

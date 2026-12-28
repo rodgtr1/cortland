@@ -47,10 +47,11 @@ struct SandboxFixture {
 
     func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
 
-    func sandbox(_ workspace: String? = nil, network: Bool = true, rw: [String] = [], ro: [String] = []) -> Sandbox {
+    func sandbox(_ workspace: String? = nil, network: Bool = true, rw: [String] = [], ro: [String] = [],
+                 proxy: Sandbox.ProxyAccess? = nil) -> Sandbox {
         Sandbox(.init(workspaceRoot: workspace ?? self.workspace, allowNetwork: network, extraReadWrite: rw,
                       extraReadOnly: ro, home: home, temporaryDirectory: userFolder + "/T", userFolder: userFolder,
-                      controlSocketPath: controlSocket, daemonSocketPath: daemonSocket))
+                      controlSocketPath: controlSocket, daemonSocketPath: daemonSocket, proxy: proxy))
     }
 
     @discardableResult
@@ -343,6 +344,24 @@ final class SandboxTests: XCTestCase {
         let planted = fixture.home + "/planted"
         try fixture.write("gitdir: \(fixture.workspace)/.git/modules/libs/one\n", to: planted + "/.git")
         assertOpensNothing(planted, fixture.workspace + "/.git")
+    }
+
+    func testOnlyItsOwnProxy() throws {
+        let proxy = Sandbox.ProxyAccess(port: 50123, name: Sandbox.ProxyAccess.newName())
+        XCTAssertNotEqual(proxy.name, Sandbox.ProxyAccess.newName())
+        let allowed = ["(allow network-outbound (remote ip \"localhost:50123\"))", "(allow mach-lookup (global-name \"\(proxy.name)\"))"]
+        // A proxy never adds to an open network: it takes its place.
+        for network in [true, false] {
+            let lines = try compiled(fixture.sandbox(network: network, proxy: proxy)).split(separator: "\n").map(String.init)
+            let denied = try XCTUnwrap(lines.firstIndex(of: "(deny network*)"))
+            XCTAssertEqual(lines[denied - 1], "(deny mach-lookup (global-name-prefix \"app.cortland.proxy.\"))")
+            XCTAssertEqual(Array(lines[(denied + 1)...(denied + 2)]), allowed)
+            XCTAssertEqual(lines.filter { $0.contains("(remote ip") }.count, 1)
+        }
+        let offline = try compiled(fixture.sandbox(network: false))
+        XCTAssertTrue(offline.contains("(deny mach-lookup (global-name-prefix \"app.cortland.proxy.\"))"))
+        XCTAssertFalse(offline.contains("(remote ip"))
+        XCTAssertFalse(try compiled(fixture.sandbox()).contains("app.cortland.proxy."))
     }
 
     func testOffline() throws {
