@@ -382,7 +382,8 @@ panes, with links to your settings, instructions and skills, which are read-only
 
 - **Codex conversations** of the project can be resumed inside and outside. One
   begun in a sandboxed pane shows up in `~/.codex` when Codex reports to
-  Cortland, or within a minute.
+  Cortland, or within a minute. Outside, resume it from Session Recall or by its
+  id: `codex resume --last` doesn't know of it until it's been opened there once.
 - **Codex's login** is copied in without the part that renews it. While a
   sandboxed pane is open, Cortland has your own Codex renew the login outside
   before it expires. Your trusted hooks run as they do outside, but Codex's shared
@@ -397,8 +398,10 @@ panes, with links to your settings, instructions and skills, which are read-only
   to agy once in a sandboxed pane of each project. That sign-in stays with the
   project's sandboxed panes. After you sign out outside, the copy is removed when
   the project's next sandboxed pane starts.
-- **Start agy as `agy`**, not by its full path from a shell or script: Cortland's
-  wrapper points it at the project's folder.
+- **To type `agy` in a sandboxed pane**, install the shell integration
+  (**Preferences → Terminal → Install for zsh**): it points agy at the project's
+  folder. agy can't start there without it, or by its full path. Agents that
+  Cortland starts don't need it.
 
 Name a hidden folder in `extra_ro` or `extra_rw` to open it, for example
 `~/.claude/projects`, `~/.claude/plans` or `~/.claude/history.jsonl`; naming

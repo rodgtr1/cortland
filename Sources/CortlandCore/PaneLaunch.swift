@@ -573,6 +573,14 @@ public enum PaneLaunch {
     /// Shells that `-l` makes login shells, with other arguments after it.
     private static let shellsWithLoginFlag: Set<String> = ["sh", "bash", "zsh", "ksh", "dash", "fish", "nu"]
 
+    /// Whether shells have Cortland's `agy`, which gives it the workspace's folder.
+    /// The commands Cortland starts have its shim instead.
+    private static func loadsShellIntegration(home: String) -> Bool {
+        [".zshrc", ".bashrc", ".bash_profile"].contains {
+            (try? String(contentsOfFile: home + "/" + $0, encoding: .utf8))?.contains("cortland/shell-integration/") == true
+        }
+    }
+
     /// The sandbox a pane in `directory` gets. Takes what isn't on the allowlist
     /// out of `environment`, the pane's inherited one.
     private static func preparedSandbox(
@@ -602,7 +610,12 @@ public enum PaneLaunch {
             daemonSocketPath: sandbox.daemonSocketPath,
             workingDirectory: directory
         )
-        let (built, notice) = Sandbox.forPane(options, workspace: project, directory: directory, paneID: request.paneID)
+        var (built, notice) = Sandbox.forPane(options, workspace: project, directory: directory, paneID: request.paneID)
+        if (request.command ?? []).isEmpty, !Sandbox.agyEnvironment(in: built.describe()).isEmpty,
+           Sandbox.isFolder(home + SandboxAgy.real), !loadsShellIntegration(home: home) {
+            notice = [notice, "agy can't start when typed here without Cortland's shell integration: install it in Preferences, under Terminal."]
+                .compactMap { $0 }.joined(separator: "\n  ")
+        }
         let state = SandboxState(root: project ?? "", allowNetwork: allowNetwork,
                                  gitConfigProtected: project != nil && built.gitConfigProtected
                                      && sandbox.within?.gitConfigProtected != false,

@@ -207,6 +207,60 @@ final class SandboxAgyTests: XCTestCase {
         _ = try security("delete-keychain", keychain)
     }
 
+    /// In a shell, only Cortland's `agy` function gives agy its folder.
+    func testAShellWithoutTheIntegrationIsTold() throws {
+        try fixture.makeRepository()
+        func says(_ command: [String]?) -> Bool {
+            PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/zsh", startDirectory: fixture.workspace, homeDirectory: home, command: command,
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)
+            )).args.contains { $0.contains("without Cortland's shell integration") }
+        }
+        XCTAssertTrue(says(nil))
+        XCTAssertFalse(says(["agy"]))
+        try fixture.write("source \"$HOME/.config/cortland/shell-integration/cortland.zsh\"\n", to: home + "/.zshrc")
+        XCTAssertFalse(says(nil))
+    }
+
+    /// Both shells' function and the shim: the folder first, once, and only in a sandbox.
+    func testTheWrappersNameTheFolder() throws {
+        let bin = fixture.root + "/bin", dir = fixture.root + "/a b/.gemini"
+        try fixture.write("#!/bin/sh\nprintf '[%s]' \"$@\"\n", to: bin + "/agy")
+        chmod(bin + "/agy", 0o755)
+        try fixture.write(ShellIntegration.zshScript, to: fixture.root + "/i.zsh")
+        try fixture.write(ShellIntegration.bashScript, to: fixture.root + "/i.bash")
+        try fixture.write(ShellIntegration.agyShim, to: fixture.root + "/shims/agy")
+        chmod(fixture.root + "/shims/agy", 0o755)
+        func ways(_ rest: String, _ environment: [String]) throws -> [(status: Int32, output: String)] {
+            let env = ["/usr/bin/env", "HOME=" + home, "PATH=\(bin):/usr/bin:/bin", "TERM_PROGRAM=Cortland"] + environment
+            return try [
+                fixture.run(env + ["/bin/zsh", "-f", "-c", "source '\(fixture.root)/i.zsh'; agy \(rest)"]),
+                fixture.run(env + ["/bin/bash", "--norc", "-c", "source '\(fixture.root)/i.bash'; agy \(rest)"]),
+                fixture.run(env + ["CORTLAND_SHIM_DIR=\(fixture.root)/shims", "/bin/sh", "-c", "'\(fixture.root)/shims/agy' \(rest)"]),
+            ]
+        }
+        let inside = ["CORTLAND_AGY_DIR=" + dir]
+        for got in try ways("models", inside) {
+            XCTAssertTrue(got.output.contains("[--gemini_dir=\(dir)][--no-server][models]"), got.output)
+        }
+        for got in try ways("--mode plan x", inside) { XCTAssertEqual(got.output, "[--gemini_dir=\(dir)][--no-server][--mode][plan][x]") }
+        for got in try ways("--gemini_dir=/x --no-server --mode plan", inside) { XCTAssertEqual(got.output, "[--gemini_dir=/x][--no-server][--mode][plan]") }
+        for got in try ways("models", []) { XCTAssertFalse(got.output.contains("gemini_dir"), got.output) }
+
+        // Outside, one that a sandbox still has is explained; any other is agy's to answer.
+        let data = try prepare().data
+        try converse(a, in: data)
+        for got in try ways("--conversation \(a)", []) {
+            XCTAssertEqual(got.status, 1)
+            XCTAssertTrue(got.output.contains("belongs to the sandboxed panes of \(fixture.workspace)."), got.output)
+        }
+        for got in try ways("--conversation=\(b)", []) { XCTAssertTrue(got.output.contains("[--conversation=\(b)]"), got.output) }
+        XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
+        for got in try ways("--conversation \(a)", []) { XCTAssertTrue(got.output.contains("[\(a)]"), got.output) }
+    }
+
     // MARK: - Session Recall
 
     func testSessionRecallListsThemOnce() throws {
