@@ -629,9 +629,12 @@ public enum PaneLaunch {
             && sandbox.within?.allowNetwork != false
         let options = options(sandbox, project: project, profile: profile, home: home, directory: directory, allowNetwork: allowNetwork,
                               temporaryDirectory: temporary ?? NSTemporaryDirectory(), controlSocketPath: request.socketPath)
-        var (built, notice) = Sandbox.forPane(options, workspace: project, directory: directory, paneID: request.paneID)
+        // Before its first use, agy has no folder yet.
+        let usesAgy = Sandbox.isFolder(home + SandboxAgy.real) || (request.command?.first as NSString?)?.lastPathComponent == "agy"
+            || CodexRenewal.find("agy", ["PATH": environment.last { $0.hasPrefix("PATH=") }.map { String($0.dropFirst(5)) } ?? ""], home: home) != nil
+        var (built, notice) = Sandbox.forPane(options, workspace: project, directory: directory, paneID: request.paneID, usesAgy: usesAgy)
         if (request.command ?? []).isEmpty, !Sandbox.agyEnvironment(in: built.describe()).isEmpty,
-           Sandbox.isFolder(home + SandboxAgy.real), !loadsShellIntegration(home: home) {
+           usesAgy, !loadsShellIntegration(home: home) {
             notice = [notice, "agy can't start when typed here without Cortland's shell integration: install it in Preferences, under Terminal."]
                 .compactMap { $0 }.joined(separator: "\n  ")
         }

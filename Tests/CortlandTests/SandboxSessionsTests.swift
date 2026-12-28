@@ -30,7 +30,7 @@ final class SandboxSessionsTests: XCTestCase {
         let (sandbox, notice) = Sandbox.forPane(
             .init(workspaceRoot: w.root, home: home, temporaryDirectory: fixture.userFolder + "/T", userFolder: fixture.userFolder,
                   controlSocketPath: "", daemonSocketPath: "", workingDirectory: w.workingDirectory),
-            workspace: w.root, directory: w.workingDirectory)
+            workspace: w.root, directory: w.workingDirectory, usesAgy: false)
         XCTAssertNil(notice)
         return (try XCTUnwrap(Sandbox.claudeFolder(in: sandbox.describe())), sandbox.describe())
     }

@@ -668,6 +668,55 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertEqual(try run("cat ~/.codex/history.jsonl && echo x >> ~/.codex/sessions/new && echo ok", pane(app, config: config)).output, "PROMPTok\n")
     }
 
+    /// After `chmod -R 700`, an agent's data looks like scripts. It stays hidden, and
+    /// the real scripts and the pane's own login stay usable.
+    func testExecutableDataIsNoScript() throws {
+        let home = fixture.home, codex = home + "/.codex", agy = home + "/.gemini/antigravity-cli"
+        try fixture.makeRepository()
+        let login = #"{"tokens":{"id_token":"i","access_token":"ACCESS","refresh_token":"REFRESH"}}"#
+        let data = [codex + "/auth.json": login, codex + "/.credentials.json": "{}", codex + "/history.jsonl": "SECRET", codex + "/session_index.jsonl": "SECRET",
+                    codex + "/.codex-global-state.json": "SECRET", codex + "/state_5.sqlite": "SECRET", codex + "/history.jsonl.bak": "SECRET",
+                    agy + "/history.jsonl": "SECRET", agy + "/antigravity-oauth-token": #"{"token":{"access_token":"AGY","refresh_token":"R"}}"#,
+                    agy + "/conversation_summaries.db": "SECRET", agy + "/jetbox_summaries_proto.pb": "SECRET", agy + "/cli.log": "SECRET"]
+        for (path, text) in data { try fixture.write(text, to: path) }
+        for folder in [codex, agy] { for name in ["notify", "status.sh"] { try fixture.write("#!/bin/sh\necho RAN\n", to: folder + "/" + name) } }
+        for folder in [codex, agy] {
+            for name in try FileManager.default.contentsOfDirectory(atPath: folder) { XCTAssertEqual(chmod(folder + "/" + name, 0o700), 0) }
+        }
+        let pane = pane(fixture.workspace)
+        for path in data.keys { for script in ["cat '\(path)'", "echo x >> '\(path)'", "ln '\(path)' got"] { try assertDenied(script, pane) } }
+        let own = [codex: "\"$CODEX_HOME\"", agy: "\"$CORTLAND_AGY_DIR/antigravity-cli\""]
+        for (folder, inside) in own {
+            for name in ["notify", "status.sh"] {
+                XCTAssertEqual(try run("'\(folder)/\(name)' && \(inside)/\(name)", pane).output, "RAN\nRAN\n")
+                try assertDenied("echo x >> '\(folder)/\(name)'", pane)
+            }
+            // Of the agent's data, no link: only the copies of the logins.
+            XCTAssertFalse(try run("cat \(inside)/* \(inside)/.c*", pane).output.contains("SECRET"))
+        }
+        let copy = try run("cat \(own[codex]!)/auth.json && echo x >> \(own[codex]!)/auth.json", pane).output
+        XCTAssertTrue(copy.contains("ACCESS") && !copy.contains("REFRESH"), copy)
+        XCTAssertTrue(try run("cat \(own[agy]!)/antigravity-oauth-token", pane).output.contains("AGY"))
+    }
+
+    /// The older Gemini CLI's first start can be in a pane, which still can't supply
+    /// the folder that every project shares.
+    func testFirstUseOfGemini() throws {
+        let gemini = fixture.home + "/.gemini"
+        try fixture.makeRepository()
+        try? FileManager.default.removeItem(atPath: gemini)
+        let pane = pane(fixture.workspace)
+        XCTAssertEqual(try run("echo LOGIN > ~/.gemini/oauth_creds.json && mkdir ~/.gemini/tmp && cat ~/.gemini/oauth_creds.json", pane).output, "LOGIN\n")
+        for script in ["mkdir ~/.gemini/antigravity-cli", "ln -s /tmp ~/.gemini/antigravity-cli", "mv ~/.gemini g", "rmdir ~/.gemini"] { try assertDenied(script, pane) }
+        // Gone while the pane is open.
+        try FileManager.default.removeItem(atPath: gemini)
+        for script in ["mkdir ~/.gemini", "ln -s /tmp ~/.gemini", "mkdir got && mv got ~/.gemini"] { try assertDenied(script, pane) }
+        // A link of the person's own is left as it is, wherever it leads.
+        XCTAssertEqual(symlink(fixture.home + "/nowhere", gemini), 0)
+        _ = self.pane(fixture.workspace)
+        XCTAssertFalse(SandboxSessions.exists(fixture.home + "/nowhere"))
+    }
+
     /// A project in a folder that a private one links to is still the pane's.
     func testAWorkspaceInALinkedFolder() throws {
         let app = fixture.home + "/talks/app"

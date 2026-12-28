@@ -60,13 +60,14 @@ public enum SandboxAgy {
     /// Gets one of the workspace's folders ready for a pane that is about to start.
     /// - Parameters:
     ///   - scripts: scripts right in the CLI's folder, read-only as its settings.
+    ///   - isUsed: the person has agy (`PaneLaunch`), so hears about its login.
     ///   - keychain: the person's login (`keychainLogin`).
-    static func prepare(_ w: Workspace, paneID: String, scripts: [String] = [],
+    static func prepare(_ w: Workspace, paneID: String, scripts: [String] = [], isUsed: Bool,
                         keychain: (String) -> Login = keychainLogin) -> (gemini: String?, notice: String?) {
         let base = SandboxFolders.base(home: w.home)
         let failed: (String?, String?) = (nil, "agy can't start here: \(SandboxFolders.folder(w)) can't be written.")
         // Before the lock: macOS may ask the person about it.
-        let login = savedLogin(home: w.home, keychain: keychain)
+        let login = isUsed ? savedLogin(home: w.home, keychain: keychain) : .none
         guard let folder = SandboxFolders.make(w, part), let lock = takeLock(base) else { return failed }
         defer { withExtendedLifetime(lock) {} }
 
@@ -114,7 +115,7 @@ public enum SandboxAgy {
         sync(login, into: slot, data)
 
         var notices: [String] = []
-        if Sandbox.isFolder(w.home + real) {
+        if isUsed {
             let signedIn = signIn(in: data) != nil
             let own = signedIn && SandboxSessions.exists(slot.note) ? "It uses the copy made of your login earlier."
                 : signedIn ? "It uses the sign-in made in this project's sandboxed panes." : "Sign in to agy once in here, for this project's sandboxed panes."
@@ -395,8 +396,7 @@ public enum SandboxAgy {
     }
 
     private static func savedLogin(home: String, keychain: (String) -> Login) -> Login {
-        guard Sandbox.isFolder(home + real) else { return .none }  // agy isn't used here
-        return fileLogin(home: home).map { .saved($0) } ?? keychain(home)
+        fileLogin(home: home).map { .saved($0) } ?? keychain(home)
     }
 
     static func isLogin(_ saved: Data) -> Bool {

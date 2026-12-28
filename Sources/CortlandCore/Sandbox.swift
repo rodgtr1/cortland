@@ -515,12 +515,18 @@ public struct Sandbox: Sendable {
     /// command. Codex's own data there is never one of these.
     static func codexSettings(_ home: String) -> [String] {
         let folder = join(home, ".codex")
-        let files = contents(of: folder).keys.filter { ["toml", "md"].contains(($0 as NSString).pathExtension) } + scripts(in: folder).map(name)
+        let files = contents(of: folder).keys.filter { ["toml", "md"].contains(($0 as NSString).pathExtension) } + storeScripts(folder, SandboxCodex.isPrivate)
         return Array(Set(SandboxCodex.settings + files).subtracting(["config.toml"]))
     }
 
     /// Scripts right in agy's folder.
-    static func agyScripts(_ home: String) -> [String] { scripts(in: join(home, String(SandboxAgy.real.dropFirst()))).map(name) }
+    static func agyScripts(_ home: String) -> [String] { storeScripts(join(home, String(SandboxAgy.real.dropFirst())), SandboxAgy.isPrivate) }
+
+    /// The scripts right in a folder of `agentStores`. All of an agent's own data there
+    /// may be executable (`chmod -R 700`), so what has a data file's name isn't one.
+    private static func storeScripts(_ folder: String, _ isPrivate: (String) -> Bool) -> [String] {
+        scripts(in: folder).map(name).filter { !isPrivate($0) && scriptSuffixes.union([""]).contains(($0 as NSString).pathExtension.lowercased()) }
+    }
 
     /// The settings in `agentStores`, by the name they have there, and where a link
     /// among them leads in the same folder. Not to what the folder is denied for.
@@ -872,12 +878,12 @@ public struct Sandbox: Sendable {
         contents(of: path).filter(\.value).keys.sorted().map { join(path, $0) }
     }
 
+    private static let scriptSuffixes: Set<String> = ["sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl"]
     private static func scripts(in folder: String) -> [String] {
-        let suffixes: Set<String> = ["sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl"]
         let items = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
         return items.map { join(folder, $0) }.filter {
             isFile($0) && (FileManager.default.isExecutableFile(atPath: $0)
-                || suffixes.contains(($0 as NSString).pathExtension.lowercased()))
+                || scriptSuffixes.contains(($0 as NSString).pathExtension.lowercased()))
         }
     }
 

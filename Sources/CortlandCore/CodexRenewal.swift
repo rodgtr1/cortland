@@ -64,7 +64,7 @@ public enum CodexRenewal {
 
         let folder = base + "/codex-renewal"
         SandboxSessions.makeFolder(folder)
-        guard let codex = find(environment, home: home), Sandbox.isFolder(folder) else {
+        guard let codex = find("codex", environment, home: home), Sandbox.isFolder(folder) else {
             return log("Codex's login needs renewing, but codex wasn't found")
         }
         // Any of these keys would be used in place of the saved login.
@@ -79,13 +79,13 @@ public enum CodexRenewal {
         log(renewed ? "Codex's login was renewed" : "Codex's login wasn't renewed; signing in to Codex outside a sandbox fixes that")
     }
 
-    /// The person's own Codex: never Cortland's shim, nor one named by a relative
+    /// The person's own `program`: never Cortland's shim, nor one named by a relative
     /// path entry, which would be looked for in whatever folder this runs in.
-    private static func find(_ environment: [String: String], home: String) -> String? {
+    static func find(_ program: String, _ environment: [String: String], home: String) -> String? {
         let shims = Sandbox.realPath(PaneLaunch.defaultShimDirectoryPath(home: home))
         let path = (environment["PATH"] ?? "").split(separator: ":").map(String.init).filter { $0.hasPrefix("/") && Sandbox.realPath($0) != shims }
         return (path + [home + "/.local/bin", home + "/.local/share/mise/shims", "/opt/homebrew/bin", "/usr/local/bin"])
-            .map { $0 + "/codex" }.first { FileManager.default.isExecutableFile(atPath: $0) && !Sandbox.isFolder($0) }
+            .map { $0 + "/" + program }.first { FileManager.default.isExecutableFile(atPath: $0) && !Sandbox.isFolder($0) }
     }
 
     /// Asks Codex's app server to renew the login, and ends it. What it answers

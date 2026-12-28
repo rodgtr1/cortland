@@ -45,14 +45,16 @@ extension Sandbox {
     }
 
     /// The sandbox for a pane starting in `directory`, with a folder of its own.
-    static func forPane(_ options: Options, workspace: String?, directory: String, paneID: String = "") -> (sandbox: Sandbox, notice: String?) {
+    static func forPane(_ options: Options, workspace: String?, directory: String, paneID: String = "", usesAgy: Bool) -> (sandbox: Sandbox, notice: String?) {
         // First, so what other panes began is among the folders this one gets.
         removeOldClaudeFolders(home: options.home)
         let sessions = sessionWorkspace(for: options)
         SandboxSessions.makeFolders(sessions)
+        // The older Gemini CLI's too, which a pane can use but not make.
+        SandboxSessions.makeFolder(sessions.home + "/.gemini")
         var sandbox = Sandbox(options)
         var notices = [makeAgentFolder(home: options.home, workspace: workspace, directory: directory, sessions: sessions, in: &sandbox)]
-        notices += sandbox.openStores(.init(home: sessions.home, root: sessions.root), paneID: paneID)
+        notices += sandbox.openStores(.init(home: sessions.home, root: sessions.root), paneID: paneID, usesAgy: usesAgy)
         let all = notices.compactMap { $0 }
         return (sandbox, all.isEmpty ? nil : all.joined(separator: "\n  "))
     }
@@ -63,7 +65,7 @@ extension Sandbox {
 
     /// Opens the workspace's folders for Codex and agy. Not the one for an agent
     /// whose real folder the person has opened (`extra_rw`): it uses that.
-    private mutating func openStores(_ w: SandboxFolders.Workspace, paneID: String) -> [String?] {
+    private mutating func openStores(_ w: SandboxFolders.Workspace, paneID: String, usesAgy: Bool) -> [String?] {
         var notices: [String?] = []
         if !usesRealCodex(home: w.home) {
             let settings = Self.codexSettings(w.home)
@@ -72,7 +74,7 @@ extension Sandbox {
             notices.append(codex.notice)
         }
         if !usesRealAgy(home: w.home) {
-            let scripts = Self.agyScripts(w.home), agy = SandboxAgy.prepare(w, paneID: paneID, scripts: scripts)
+            let scripts = Self.agyScripts(w.home), agy = SandboxAgy.prepare(w, paneID: paneID, scripts: scripts, isUsed: usesAgy)
             if let folder = agy.gemini {
                 let own = String(SandboxAgy.real.dropFirst("/.gemini/".count)) + "/"
                 let links = Self.contents(of: folder).keys.filter { SandboxSessions.isLink(folder + "/" + $0) }

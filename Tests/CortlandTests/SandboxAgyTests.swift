@@ -21,7 +21,7 @@ final class SandboxAgyTests: XCTestCase {
     override func tearDown() async throws { fixture.remove() }
 
     private func prepare(_ keychain: SandboxAgy.Login = .none, pane: String = "p") throws -> (data: String, notice: String?) {
-        let got = SandboxAgy.prepare(workspace, paneID: pane, keychain: { _ in keychain })
+        let got = SandboxAgy.prepare(workspace, paneID: pane, isUsed: true, keychain: { _ in keychain })
         return (try XCTUnwrap(got.gemini) + "/antigravity-cli", got.notice)
     }
     private func converse(_ id: String, in data: String) throws {
@@ -176,7 +176,7 @@ final class SandboxAgyTests: XCTestCase {
             XCTAssertEqual(pane.notice, why + " It uses the sign-in made in this project's sandboxed panes.")
         }
         XCTAssertNil(fixture.read(real + file))
-        let other = SandboxAgy.prepare(.init(home: home, root: home + "/other"), paneID: "", keychain: { _ in .refused("x") })
+        let other = SandboxAgy.prepare(.init(home: home, root: home + "/other"), paneID: "", isUsed: true, keychain: { _ in .refused("x") })
         XCTAssertEqual(other.notice, "agy's login couldn't be read from your keychain (x). Sign in to agy once in here, for this project's sandboxed panes.")
         XCTAssertNil(fixture.read(try XCTUnwrap(other.gemini) + "/antigravity-cli" + file), "not another project's")
         // Kept in a file, as without a keychain: that one, and nothing to say.
@@ -227,6 +227,27 @@ final class SandboxAgyTests: XCTestCase {
         XCTAssertFalse(says(["agy"]))
         try fixture.write("source \"$HOME/.config/cortland/shell-integration/cortland.zsh\"\n", to: home + "/.zshrc")
         XCTAssertFalse(says(nil))
+    }
+
+    /// agy is installed but hasn't run yet, so it has no folder.
+    func testAgysFirstUseIsExplained() throws {
+        try fixture.makeRepository()
+        try FileManager.default.removeItem(atPath: home + "/.gemini")
+        func notice(_ command: [String]? = nil) -> String {
+            PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/zsh", startDirectory: fixture.workspace, homeDirectory: home, command: command,
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)
+            )).args.first { $0.contains("agy login") || $0.contains("shell integration") } ?? ""
+        }
+        let login = "There's no agy login in your keychain. Sign in to agy once in here, for this project's sandboxed panes."
+        XCTAssertEqual(notice(), "", "nobody without agy hears of it")
+        XCTAssertEqual(notice(["/elsewhere/agy"]), login)
+        try fixture.write("#!/bin/sh\n", to: home + "/.local/bin/agy")
+        chmod(home + "/.local/bin/agy", 0o755)
+        XCTAssertEqual(notice(), login + "\n  agy can't start when typed here without Cortland's shell integration: install it in Preferences, under Terminal.")
+        XCTAssertFalse(SandboxSessions.exists(real))
     }
 
     /// Both shells' function and the shim: the folder first, once, and only in a sandbox.
