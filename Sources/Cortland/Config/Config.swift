@@ -456,6 +456,9 @@ enabled = true
 # Sandboxed Claude can't read the login keychain, so log in once with /login in
 #   a sandboxed pane. The login is saved in ~/.claude/.credentials.json, and
 #   every later sandboxed pane and queue worker uses it.
+# macOS can't start a sandbox inside another, so a tool that starts its own, as
+#   SwiftPM does, fails there: turn that tool's sandbox off, or run it
+#   unsandboxed. Cortland does it for swift build, test, run and package.
 # enabled: true | false. New panes start sandboxed, and so do queue workers
 #   (unless their item says sandbox: false). A sandboxed agent's checks run in
 #   its sandbox too.

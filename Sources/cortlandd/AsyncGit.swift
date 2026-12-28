@@ -39,6 +39,8 @@ final class AsyncGitJob {
     /// Output past the limit drops its oldest bytes rather than the newest.
     var keepTail = false
     var maxOutputBytes = 0
+    /// Of all the output, with `keepTail`.
+    var nestedSandbox = Queue.NestedSandboxScan()
     /// Cancelled: killed, and its completion never called.
     var cancelled = false
     let completion: (ProcessResult) -> Void
@@ -258,6 +260,7 @@ extension DaemonServer {
                 if job.keepTail {
                     // The newest output counts: a failing test prints its error last.
                     job.stdout.append(contentsOf: readBuffer[..<n])
+                    job.nestedSandbox.read(readBuffer[..<n])
                     if job.stdout.count > job.maxOutputBytes { job.stdout = Data(job.stdout.suffix(job.maxOutputBytes)) }
                 } else if isStdout {
                     if job.stdout.count < Self.maxGitOutputBytes {
@@ -325,7 +328,7 @@ extension DaemonServer {
                 : result.timedOut ? .timedOut : result.terminationStatus == 0 ? .passed : .failed
             done(Verify.Ended(state: state, exitCode: Int(result.terminationStatus), output: Data(output.utf8),
                               durationMs: t - started, lockWaitMs: job?.lockClock?.waitedMs(now: t) ?? 0,
-                              lockName: job?.lockClock?.lockName ?? ""))
+                              lockName: job?.lockClock?.lockName ?? "", nestedSandbox: job?.nestedSandbox.found ?? false))
         }
         // The command has its copy; with this one closed, the pipe ends when it does.
         if writeEnd >= 0 { close(writeEnd) }

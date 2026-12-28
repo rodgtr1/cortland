@@ -300,6 +300,23 @@ final class QueueRunnerTests: XCTestCase {
         }
         XCTAssertEqual(Queue.sandboxDenialLine("touch: /x: Operation not permi\ntted"), "touch: /x: Operation not permitted")
         XCTAssertEqual(Queue.sandboxDenialLine("all tests passed\n"), "")
+        for nested in ["sandbox-exec: sandbox_apply: Operation not permitted\n\n> \n",
+                       "sandbox-exec: sandbox_apply: Operation not permi\ntted\n",
+                       "sandbox-exec: sandbox_apply: Operation not permitted\ntouch: /x: Operation not permitted\n"] {
+            XCTAssertEqual(Queue.sandboxDenialLine(nested), Queue.nestedSandboxReason)
+        }
+        func found(_ reads: [String]) -> Bool {
+            var scan = Queue.NestedSandboxScan()
+            for read in reads { scan.read(Array(read.utf8)[...]) }
+            return scan.found
+        }
+        let denial = "sandbox-exec: sandbox_apply: Operation not permitted\n"
+        XCTAssertTrue(found([denial, "more"]))
+        for cut in 1..<denial.count {
+            XCTAssertTrue(found(["x\n" + denial.prefix(cut), String(denial.dropFirst(cut)), "more"]), "cut at \(cut)")
+        }
+        XCTAssertTrue(found(denial.map(String.init)), "a byte at a time")
+        XCTAssertFalse(found(["touch: /x: Operation not permitted\n", "sandbox_apply: ", "x", "Operation not permitted"]))
     }
 
     func testANotLoggedInLineIsFound() {

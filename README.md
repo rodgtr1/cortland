@@ -320,6 +320,16 @@ What it blocks:
 Programs that use Apple's older TLS library can't open https inside. Sandboxed
 Claude can't read the keychain, so run `/login` once in a sandboxed pane.
 
+macOS can't start a sandbox inside another, so a tool that starts its own, as
+SwiftPM does, fails there with `sandbox_apply: Operation not permitted`. Turn
+that tool's sandbox off, or run it unsandboxed. For SwiftPM, Cortland does it:
+in sandboxed panes and their checks, a `swift` first on `PATH` adds
+`--disable-sandbox` to `swift build`, `test`, `run` and `package`. Pass the flag
+yourself where that `swift` isn't found first: `/usr/bin/swift`, `xcrun swift`,
+`swift-build` and the like run directly, and login shells started in the pane
+(`zsh -l`, which some agents run commands in). In a pane's own shell it needs
+Cortland's shell integration (**Preferences → Terminal**).
+
 Agent edits inside a sandboxed pane's repository apply without asking; set
 `auto_approve = false` to review them. To allow another folder, add it in
 `~/.config/cortland/config.toml`, to `extra_rw` (read and write) or `extra_ro`

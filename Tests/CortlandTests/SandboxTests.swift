@@ -90,6 +90,17 @@ struct SandboxFixture {
         try git("commit", "-qm", "one", in: path)
     }
 
+    /// A Swift package with one program.
+    func makeSwiftPackage(_ path: String) throws {
+        try write("""
+        // swift-tools-version:5.9
+        import PackageDescription
+        let package = Package(name: "tiny", targets: [.executableTarget(name: "tiny")])
+
+        """, to: path + "/Package.swift")
+        try write("print(\"hi\")\n", to: path + "/Sources/tiny/main.swift")
+    }
+
     /// Adds the repository at `source` to the one in `folder` as a submodule.
     func addSubmodule(_ source: String, _ path: String, in folder: String? = nil) throws {
         try git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", source, path, in: folder)

@@ -596,9 +596,35 @@ extension Queue {
     }
 
     /// The line on a sandboxed worker's screen saying the sandbox refused it
-    /// something (Linux's wording, and Seatbelt's own); empty when there's none.
+    /// something (Linux's wording, and Seatbelt's own), or `nestedSandboxReason`;
+    /// empty when there's none.
     public static func sandboxDenialLine(_ screen: String) -> String {
-        lastMatchingLine(screen, #"(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|^sandbox-exec: |\bdeny\(1\))"#)
+        if !lastMatchingLine(screen, nestedSandboxDenial).isEmpty { return nestedSandboxReason }
+        return lastMatchingLine(screen, #"(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|^sandbox-exec: |\bdeny\(1\))"#)
+    }
+
+    /// Why a tool that starts its own sandbox (SwiftPM, for one) fails in a sandboxed pane.
+    public static let nestedSandboxReason = "A tool tried to start its own sandbox (sandbox-exec), which macOS can't "
+        + "start inside Cortland's. Turn that tool's sandbox off, or run this item unsandboxed."
+
+    private static let nestedSandboxDenial = "sandbox_apply: Operation not permitted"
+
+    /// Whether output says a tool's own sandbox-exec was refused, looked for
+    /// as it's read: only its end is kept.
+    public struct NestedSandboxScan: Sendable {
+        public private(set) var found = false
+        /// The end of what was read, where a denial may have begun.
+        private var end = Data()
+        private static let denial = Data(nestedSandboxDenial.utf8)
+
+        public init() {}
+
+        public mutating func read(_ bytes: ArraySlice<UInt8>) {
+            guard !found else { return }
+            end.append(contentsOf: bytes)
+            found = end.range(of: Self.denial) != nil
+            end = Data(end.suffix(Self.denial.count - 1))
+        }
     }
 
     /// The last line of `screen` matching `pattern`. A narrow pane wraps a
