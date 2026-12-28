@@ -298,10 +298,10 @@ A sandboxed pane runs its shell and agents in macOS's Seatbelt
 (experimental)**. New panes then start sandboxed, queue workers run sandboxed
 (unless their item says `sandbox: false`), and a tab's right-click menu offers
 **New Sandboxed Tab**, **Split Sandboxed Pane** and **Split Offline Sandboxed
-Pane**. A sandboxed pane's header says **Sandboxed · open network** or
-**Sandboxed · offline**; click it to see where the pane can write and what its
-network reaches. Panes already open stay as they are. Sandboxed panes run only in
-`cortlandd`, Cortland's background service.
+Pane**. A sandboxed pane's header says **Sandboxed · open network**,
+**Sandboxed · listed hosts** or **Sandboxed · offline**; click it to see where the
+pane can write and what its network reaches. Panes already open stay as they are.
+Sandboxed panes run only in `cortlandd`, Cortland's background service.
 
 What it blocks:
 
@@ -323,7 +323,8 @@ What it blocks:
 - **Changing what runs later outside the sandbox**: git's config and hooks,
   and agents' settings, hooks and skills, are read-only.
 - **The network**, only for an offline pane, or for all of them with **Allow
-  network in sandboxed panes** off. Cortland's own socket stays reachable.
+  network in sandboxed panes** off. With `allow_hosts`, all but [the hosts you
+  list](#only-the-hosts-you-list). Cortland's own socket stays reachable.
 
 What a sandboxed pane can still reach:
 
@@ -435,6 +436,64 @@ extra_ro = ["~/shared-assets"]
 ```
 
 It applies to panes started after you save.
+
+### Only the hosts you list
+
+By default a sandboxed pane has the whole network. To limit it, list the hosts
+it may reach in `~/.config/cortland/config.toml`:
+
+```toml
+[sandbox]
+allow_hosts = ["api.anthropic.com", "platform.claude.com", "registry.npmjs.org"]
+
+[[sandbox.profile]]
+path = "~/Repos/site"
+allow_hosts = ["api.netlify.com"]    # these too, in this repository
+```
+
+- An entry is `example.com` (port 443), `example.com:8443`, or `*.example.com`
+  for every name below it but not `example.com` itself. Addresses such as
+  `10.0.0.1` aren't accepted. A bad entry allows nothing, and the pane says so.
+- A profile's list adds to the one under `[sandbox]`. If only one of them has
+  `allow_hosts`, that is the whole list. Without the key in either, nothing
+  changes; an empty list (`[]`) allows no host. `allow_network = false` in either
+  still means offline. Only this file sets the list, never a file in a project.
+- It applies to panes started from then on, queue workers and checks included.
+  A running pane keeps the list it started with, and its checks get the same one.
+- macOS lets the pane connect to nothing but its own proxy, so this machine's
+  localhost, your local network and everything unlisted are out of reach, also
+  for a program that ignores the proxy settings. Nor can it listen, so a dev
+  server or a test that opens a port on localhost doesn't start in it. If the
+  proxy can't start, neither does the pane.
+- What a sandboxed pane opens never reaches more than it does itself.
+
+**A listed host can still receive data.** Anything the agent can read, it can
+send to a host on the list: a package registry, a code host and a model's API all
+take uploads. Cortland doesn't look inside the encrypted connection either, so a
+listed host on a shared service (a CDN, say) may pass data to another site there.
+List as few as you can, and avoid wide wildcards such as `*.googleapis.com`.
+
+**What doesn't work.** Programs reach the hosts through an HTTPS proxy that
+`HTTP_PROXY` and `HTTPS_PROXY` (and their lowercase forms) point to. Plain
+`http://` addresses, SSH (so `git@github.com:` remotes), and programs that ignore
+those variables get nothing. A proxy your own network needs isn't supported, and
+Cortland doesn't start the site of such a pane's proof.
+
+Hosts each agent needs:
+
+| Agent | To work | To sign in | Optional |
+|---|---|---|---|
+| Claude Code | `api.anthropic.com`, `platform.claude.com` (renews the login) | `claude.ai` | `mcp-proxy.anthropic.com` (claude.ai connectors), `downloads.claude.ai` (updates, plugins) |
+| Codex, ChatGPT login | `chatgpt.com`, `auth.openai.com` | `auth.openai.com` | `ab.chatgpt.com` (metrics) |
+| Codex, API key | `api.openai.com` | | |
+| Antigravity (`agy`), personal account | `daily-cloudcode-pa.googleapis.com`, `www.googleapis.com`, `oauth2.googleapis.com` (renews the login) | `accounts.google.com`, `antigravity.google` | `aicode.googleapis.com` |
+| Pi | its provider's: `api.anthropic.com`, `api.openai.com`, `chatgpt.com` or `generativelanguage.googleapis.com` | Anthropic: `platform.claude.com`, `claude.ai`. OpenAI: `auth.openai.com`. Google: `accounts.google.com`, `oauth2.googleapis.com` | `pi.dev` (version check) |
+
+Sign in before you limit a pane, as the sections above say for each agent: most
+sign-ins end with the browser calling back to `localhost`, where such a pane can't
+listen.
+Agents change their hosts now and then. If one stops working after an update,
+look for a `403` or "Forbidden" in its message and check its documentation.
 
 ## Keyboard Shortcuts
 

@@ -104,35 +104,6 @@ enum ProcessQueries {
         pids(PROC_PGRP_ONLY, group).contains { getsid($0) == session }
     }
 
-    /// This user's processes that hold the client's end of a connection to
-    /// 127.0.0.1:`port` from `clientPort`. None if it has closed it already.
-    static func clients(ofLoopbackPort port: UInt16, from clientPort: UInt16) -> [pid_t] {
-        /// Filled by `call`, which returns the bytes it wrote, with room for what
-        /// is started or opened between asking how many there are and getting them.
-        func list<T>(_ empty: T, _ call: (UnsafeMutableRawPointer?, Int32) -> Int32) -> ArraySlice<T> {
-            let stride = MemoryLayout<T>.stride
-            var items = [T](repeating: empty, count: Int(max(call(nil, 0), 0)) / stride + 64)
-            let bytes = items.withUnsafeMutableBytes { call($0.baseAddress, Int32($0.count)) }
-            return items[..<(Int(max(bytes, 0)) / stride)]
-        }
-        let loopback = INADDR_LOOPBACK.bigEndian
-        return list(pid_t(0)) { proc_listpids(UInt32(PROC_UID_ONLY), getuid(), $0, $1) }.filter { pid in
-            guard pid > 0 else { return false }
-            return list(proc_fdinfo()) { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0, $1) }.contains { file in
-                var info = socket_fdinfo()
-                let size = Int32(MemoryLayout<socket_fdinfo>.size)
-                guard file.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET),
-                      proc_pidfdinfo(pid, file.proc_fd, PROC_PIDFDSOCKETINFO, &info, size) == size,
-                      info.psi.soi_kind == SOCKINFO_TCP else { return false }
-                let ends = info.psi.soi_proto.pri_tcp.tcpsi_ini
-                return UInt16(truncatingIfNeeded: ends.insi_fport).byteSwapped == port
-                    && UInt16(truncatingIfNeeded: ends.insi_lport).byteSwapped == clientPort
-                    && ends.insi_faddr.ina_46.i46a_addr4.s_addr == loopback
-                    && ends.insi_laddr.ina_46.i46a_addr4.s_addr == loopback
-            }
-        }
-    }
-
     private static func children(_ pid: pid_t) -> [pid_t] { pids(PROC_PPID_ONLY, pid) }
 
     private static func pids(_ type: Int32, _ id: pid_t) -> [pid_t] {

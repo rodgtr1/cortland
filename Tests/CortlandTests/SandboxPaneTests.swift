@@ -1,9 +1,9 @@
-import CortlandCore
 import CortlandDaemonProtocol
 import CortlandTelemetryCore
 import Darwin
 import XCTest
 @testable import Cortland
+@testable import CortlandCore
 
 /// What PaneLaunch makes of a sandbox request.
 @MainActor
@@ -15,12 +15,12 @@ final class SandboxLaunchTests: XCTestCase {
 
     private func plan(_ config: SandboxConfig = SandboxConfig(), network: Bool? = nil, in directory: String? = nil,
                       shell: String = "/bin/zsh", command: [String]? = nil, environment: [String] = [],
-                      mode: ApprovalMode = .ask, sandboxed: Bool = true) -> PaneLaunch.Plan {
+                      mode: ApprovalMode = .ask, sandboxed: Bool = true, within: PaneLaunch.SandboxState? = nil) -> PaneLaunch.Plan {
         PaneLaunch.build(PaneLaunch.Request(
             paneID: UUID().uuidString, shell: shell, startDirectory: directory ?? fixture.workspace,
             homeDirectory: fixture.home, command: command, baseEnvironment: environment, socketPath: fixture.controlSocket,
             approvalMode: mode, approvalModeFilePath: fixture.home + "/approval-mode",
-            sandbox: sandboxed ? .init(config: config, allowNetwork: network, daemonSocketPath: fixture.daemonSocket) : nil
+            sandbox: sandboxed ? .init(config: config, allowNetwork: network, daemonSocketPath: fixture.daemonSocket, within: within) : nil
         ))
     }
 
@@ -271,6 +271,65 @@ final class SandboxLaunchTests: XCTestCase {
         try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: folder)
         _ = plan()
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+    }
+
+    func testAListOfHostsIsAllItReaches() throws {
+        var config = SandboxConfig()
+        config.env = ["HTTPS_PROXY"]
+        config.allowHosts = ["a.test", "10.0.0.1"]
+        config.profiles = [.init(path: fixture.workspace, allowHosts: ["b.test:8443"])]
+        try fixture.makeRepository()
+        var limited = plan(config, environment: ["HTTPS_PROXY=http://10.0.0.9:3128"])
+        XCTAssertEqual(limited.sandbox?.hosts, ["a.test", "10.0.0.1", "b.test:8443"])
+        XCTAssertEqual(limited.sandbox?.networkMode, "listed")
+        XCTAssertTrue(limited.args.contains { $0.contains(#"In allow_hosts in config.toml, these allow nothing: "10.0.0.1": "#) })
+        XCTAssertEqual(limited.environment.filter { $0.hasPrefix("HTTPS_PROXY=") }.count, 1)
+        XCTAssertEqual(PaneLaunch.SandboxState(meta: limited.sandboxMeta), limited.sandbox)
+        let name = try XCTUnwrap(limited.proxyName)
+        XCTAssertEqual(limited.sandboxMeta["sandboxProxyName"], .string(name))
+        XCTAssertNotEqual(plan(config).proxyName, name, "each its own")
+
+        // cortlandd says the port, once it has one.
+        XCTAssertTrue(limited.args[1].contains("localhost:CORTLAND_PROXY_PORT"))
+        var arguments = limited.args, environment = limited.environment
+        Sandbox.ProxyAccess(port: 50123, name: name).setPort(in: &arguments, &environment)
+        XCTAssertFalse((arguments + environment).contains { $0.contains("CORTLAND_PROXY_PORT") })
+        XCTAssertTrue(arguments[1].contains(#"(deny network*)"# + "\n" + #"(allow network-outbound (remote ip "localhost:50123"))"#))
+        XCTAssertEqual(Array(arguments.dropFirst(2)), Array(limited.args.dropFirst(2)))
+        for variable in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            XCTAssertTrue(environment.contains("\(variable)=http://127.0.0.1:50123"), variable)
+        }
+
+        // An empty list allows nothing, and is still a list.
+        config.allowHosts = []
+        config.profiles = nil
+        limited = plan(config)
+        XCTAssertEqual(limited.sandbox?.hosts, [])
+        XCTAssertNotNil(limited.proxyName)
+
+        // Offline wins, wherever it's said.
+        config.allowHosts = ["a.test"]
+        for offline in [plan(config, network: false), plan({ var c = config; c.allowNetwork = false; return c }()),
+                        plan({ var c = config; c.profiles = [.init(path: fixture.workspace, allowNetwork: false)]; return c }())] {
+            XCTAssertEqual(offline.sandbox?.networkMode, "offline")
+            XCTAssertNil(offline.sandbox?.hosts)
+            XCTAssertNil(offline.proxyName)
+            XCTAssertNil(value("HTTPS_PROXY", offline))
+        }
+        XCTAssertEqual(plan(config, network: true).sandbox?.hosts, ["a.test"], "asking for the network doesn't lift it")
+        XCTAssertNil(plan().sandbox?.hosts)
+        XCTAssertFalse(plan().args[1].contains("(deny network*)"))
+    }
+
+    func testAPaneNeverGetsMoreHostsThanTheOneItComesFrom() throws {
+        try fixture.makeRepository()
+        let within = PaneLaunch.SandboxState(root: fixture.workspace, allowNetwork: true, hosts: ["*.a.test"], gitConfigProtected: true)
+        var config = SandboxConfig()
+        XCTAssertEqual(plan(config, network: true, within: within).sandbox?.hosts, ["*.a.test"])
+        config.allowHosts = ["a.test"]
+        XCTAssertEqual(plan(config, within: within).sandbox?.hosts, ["*.a.test"])
+        config.allowHosts = ["x.a.test"]
+        XCTAssertEqual(plan(config, within: within).sandbox?.hosts, ["x.a.test"])
     }
 
     func testMetaSaysHowItIsSandboxed() throws {
@@ -586,6 +645,10 @@ final class SandboxDaemonLiveTests: XCTestCase {
         try fixture.write("[approval]\nmode = \"ask\"\n[shell]\nprogram = \"/bin/zsh\"\n", to: fixture.root + "/c.toml")
         try startDaemon("old")
         client = try connect()
+        try startSource()
+    }
+
+    private func startSource() throws {
         try client.send(.spawn(SpawnRequest(
             sessionId: Self.source, program: "/bin/cat", args: [], cwd: fixture.workspace, env: ["PATH=/usr/bin:/bin"],
             replaceEnv: true, cols: 80, rows: 24, meta: ["paneId": .string(Self.source)]
@@ -738,6 +801,141 @@ final class SandboxDaemonLiveTests: XCTestCase {
         try waitUntil("the connection is refused") {
             try self.ctl(["pane", "read", online]).output.contains("Connection refused")
         }
+    }
+
+    // MARK: - Listed hosts
+
+    private func configure(_ hosts: String, checks: String = "") throws {
+        try fixture.write("[approval]\nmode = \"ask\"\n[shell]\nprogram = \"/bin/zsh\"\n[sandbox]\nallow_hosts = \(hosts)\n\(checks)",
+                          to: fixture.root + "/c.toml")
+    }
+
+    /// Restarted without its panes, to read config.toml again.
+    private func restartDaemon() throws {
+        let process = processes.removeLast()
+        process.terminate()
+        process.waitUntilExit()
+        client.close()
+        try startDaemon("old")
+        client = try connect()
+        try startSource()
+    }
+
+    /// Reaches example.com and nothing else: on the internet, since the proxy
+    /// connects to no other address.
+    private func assertOnlyExampleCom(_ pane: String, _ tag: String) throws {
+        let curl = "curl -sS -m 20 -o /dev/null -w '%{http_connect}/%{http_code}-\(tag)\\n' "
+        try type(curl + "https://example.com", in: pane, until: "200/200-\(tag)")
+        try type(curl + "https://www.iana.org", in: pane, until: "403/000-\(tag)")
+        try type(curl + "https://example.com:8443", in: pane, until: "403/000-\(tag)")
+        try type("curl -sS -m 5 --noproxy '*' https://1.1.1.1; echo direct-$?-\(tag)", in: pane, until: "direct-7-\(tag)")
+    }
+
+    private func proxyPort(_ pane: String) throws -> String {
+        let file = fixture.workspace + "/" + UUID().uuidString
+        try type("echo $HTTPS_PROXY > \(file); echo wrote-$?", in: pane, until: "wrote-0")
+        return try XCTUnwrap(fixture.read(file)?.trimmingCharacters(in: .newlines).split(separator: ":").last.map(String.init))
+    }
+
+    func testALimitedPaneReachesOnlyItsHostsAcrossATakeover() throws {
+        let check = "curl -sS -m 20 -o /dev/null -w '%{http_connect}' "
+        try configure(#"["example.com"]"#, checks: """
+        [verify]
+        commands = [
+          { name = "listed", run = "\(check) https://example.com" },
+          { name = "unlisted", run = "\(check) https://www.iana.org" },
+          { name = "direct", run = "\(check) --noproxy '*' https://1.1.1.1" },
+        ]
+        """)
+        try restartDaemon()
+        let (pane, _) = try split("--sandbox")
+        var info = try info(pane)
+        XCTAssertEqual(info["network"] as? Bool, true)
+        XCTAssertEqual(info["network_mode"] as? String, "listed")
+        XCTAssertEqual(info["allow_hosts"] as? [String], ["example.com"])
+        try assertOnlyExampleCom(pane, "before")
+        let port = try proxyPort(pane)
+
+        func assertChecks(line: UInt = #line) throws {
+            let reply = try ctl(["verify", "--pane", pane, "--wait"]).output
+            let answer = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any], reply)
+            let checks = try XCTUnwrap(((answer["result"] as? [String: Any]) ?? answer)["checks"] as? [[String: Any]], reply)
+            XCTAssertEqual(checks.map { $0["state"] as? String }, ["passed", "failed", "failed"], reply, line: line)
+            XCTAssertTrue((checks[1]["output"] as? String ?? reply).contains("403"), reply, line: line)
+        }
+        try assertChecks()
+
+        // A wider list now is for later panes only.
+        try configure(#"["example.com", "www.iana.org"]"#, checks: """
+        [verify]
+        commands = [
+          { name = "listed", run = "\(check) https://example.com" },
+          { name = "unlisted", run = "\(check) https://www.iana.org" },
+          { name = "direct", run = "\(check) --noproxy '*' https://1.1.1.1" },
+        ]
+        """)
+        try startDaemon("new", takeover: true)
+        try waitUntil("the old cortlandd exits") { !self.processes[0].isRunning }
+        info = try self.info(pane)
+        XCTAssertEqual(info["allow_hosts"] as? [String], ["example.com"])
+        XCTAssertEqual(try proxyPort(pane), port)
+        try assertOnlyExampleCom(pane, "after")
+        try assertChecks()
+        let (wider, _) = try split("--sandbox")
+        XCTAssertEqual(try self.info(wider)["allow_hosts"] as? [String], ["example.com", "www.iana.org"])
+
+        // Its proxy goes with it.
+        XCTAssertEqual(try ctl(["pane", "close", pane]).status, 0)
+        try waitUntil("its port is closed") {
+            try self.fixture.run(["/usr/bin/nc", "-z", "-w", "1", "127.0.0.1", port]).status != 0
+        }
+    }
+
+    func testALimitedPaneCannotUseAWiderOne() throws {
+        try configure(#"["example.com", "www.iana.org"]"#)
+        try restartDaemon()
+        let (wide, _) = try split("--sandbox")
+        let port = try proxyPort(wide)
+        try configure(#"["example.com"]"#)
+        try startDaemon("new", takeover: true)
+        try waitUntil("the old cortlandd exits") { !self.processes[0].isRunning }
+        let (narrow, _) = try split("--sandbox")
+        let curl = "curl -sS -m 20 -o /dev/null -w '%{http_connect}/%{http_code}\\n' https://www.iana.org"
+        try type(curl, in: wide, until: "200/200")
+        try type("\(curl) -x http://127.0.0.1:\(port); echo curl-$?", in: narrow, until: "curl-7")
+
+        let run = try ask(narrow, ["action": "pane_run", "pane_id": wide, "command": curl])
+        XCTAssertTrue(run.contains(SandboxCaller.paneRefusal), run)
+        // Nor can it open one: not wider than itself, whatever config.toml says by then.
+        try configure(#"["example.com", "www.iana.org"]"#)
+        try startDaemon("newest", takeover: true)
+        try waitUntil("the second cortlandd exits") { !self.processes[1].isRunning }
+        let reply = try ask(narrow, ["action": "pane_split", "pane_id": narrow, "direction": "right", "headless": true,
+                                     "sandbox": false, "sandbox_network": true])
+        let new = try XCTUnwrap((result(reply)["pane"] as? [String: Any])?["pane_id"] as? String, reply)
+        XCTAssertEqual(try info(new)["allow_hosts"] as? [String], ["example.com"])
+        try type(curl, in: new, until: "403/000")
+    }
+
+    func testALimitedPaneNeedsItsProxy() throws {
+        try client.send(.spawn(SpawnRequest(
+            program: "/usr/bin/touch", args: [fixture.workspace + "/ran"], cwd: fixture.workspace, replaceEnv: true, cols: 80, rows: 24,
+            meta: ["sandbox": .bool(true), "sandboxAllowNetwork": .bool(true), "sandboxHosts": .array([.string("example.com")])]
+        )))
+        let reply = try client.next { if case .spawned(let reply) = $0 { return reply } else { return nil } }
+        XCTAssertFalse(reply.ok)
+        XCTAssertEqual(reply.error, "the proxy for its allow_hosts couldn't start: it has no name")
+        XCTAssertNil(fixture.read(fixture.workspace + "/ran"))
+        // Nor does one whose profile was never told its proxy's port, as by an older cortlandd.
+        var config = SandboxConfig()
+        config.allowHosts = ["example.com"]
+        let plan = PaneLaunch.build(.init(
+            paneID: UUID().uuidString, startDirectory: fixture.workspace, homeDirectory: fixture.home,
+            command: ["/usr/bin/touch", fixture.workspace + "/ran"], socketPath: fixture.controlSocket, approvalMode: .ask,
+            approvalModeFilePath: fixture.home + "/approval-mode",
+            sandbox: .init(config: config, daemonSocketPath: fixture.daemonSocket)))
+        XCTAssertNotEqual(try fixture.run([plan.executable] + plan.args).status, 0)
+        XCTAssertNil(fixture.read(fixture.workspace + "/ran"))
     }
 
     func testItStaysSandboxedAfterATakeover() throws {

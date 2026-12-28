@@ -228,6 +228,8 @@ extension DaemonServer {
         parkedApprovals.removeAll()
         for session in sessions.values {
             if session.master >= 0 { close(session.master) }
+            // The new daemon opens it at the same port.
+            closeProxy(session)
             session.master = -1
             session.pid = 0
             session.client = nil
@@ -457,6 +459,12 @@ extension DaemonServer {
         // It runs already. A window notes it too, from the session's meta.
         do { try Self.rememberSandboxedCheckout(session.meta) } catch { DaemonLog.write("\(error)") }
         guard live else { return }
+        // Where its profile lets it go. Without it, it reaches nothing: never more.
+        do {
+            session.proxy = try openProxy(session.meta)?.proxy
+        } catch {
+            DaemonLog.write("pane \(session.paneId) is offline: \(error)")
+        }
         setNonBlockingCloseOnExec(session.master)
         watch(session.master, EVFILT_READ)
         // Not this daemon's child: kqueue still says when it exits, and the

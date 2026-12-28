@@ -1,7 +1,6 @@
-import CortlandCore
 import Darwin
 
-/// The way out for a sandboxed pane that may reach only listed hosts (Linux's
+/// The way out for a sandboxed pane, or a check, that may reach only listed hosts (Linux's
 /// tools/daemon/egressproxy.h): an HTTP proxy on a loopback port of its own.
 /// It takes only CONNECT, only to the hosts and ports listed, and passes the bytes
 /// on unread. It looks names up itself, and connects to the very address it
@@ -17,8 +16,8 @@ import Darwin
 /// 405, 408 and 431 are for a request it won't take, 503 for too many at once.
 ///
 /// Nothing blocks: whoever starts it watches `loop.descriptor`, on the same thread.
-/// Nothing starts it yet.
-final class EgressProxy {
+/// cortlandd runs a pane's; whoever runs a check runs the check's (`Verify.Confinement`).
+public final class EgressProxy {
     struct Limits {
         /// To send the whole request.
         var requestMs = 10_000
@@ -30,6 +29,7 @@ final class EgressProxy {
         var halfClosedMs = 60_000
         var maxConnections = 128
     }
+    struct StartError: Error, CustomStringConvertible { let description: String }
     static let maxRequestBytes = 8 * 1024
     static let maxAddressesTried = 8
 
@@ -38,7 +38,7 @@ final class EgressProxy {
     /// A non-blocking socket, connected or connecting.
     typealias Connector = (_ address: EgressAddress, _ port: UInt16) -> Result<Int32, EgressError>
 
-    let loop = EgressLoop()
+    public let loop = EgressLoop()
     fileprivate let hosts: AllowedHosts
     fileprivate let resolver: Resolver
     fileprivate let connector: Connector
@@ -52,7 +52,7 @@ final class EgressProxy {
     var connectionCount: Int { connections.count }
 
     /// `name` is new for each pane, and stays the same for as long as its profile does.
-    convenience init(hosts: AllowedHosts, name: String = Sandbox.ProxyAccess.newName()) {
+    public convenience init(hosts: AllowedHosts, name: String = Sandbox.ProxyAccess.newName()) {
         self.init(hosts: hosts, name: name, limits: Limits(), resolver: { EgressLookup($0, on: $1, done: $2) },
                   connector: { $0.connect(port: $1) }, isGranted: { Sandbox.ProxyAccess.isGranted(name, to: $0) })
     }
@@ -72,10 +72,11 @@ final class EgressProxy {
 
     /// Listens on 127.0.0.1: at `port`, for a pane whose profile names it already,
     /// else at any free one.
-    func start(port: UInt16 = 0) throws -> Sandbox.ProxyAccess {
+    public func start(port: UInt16 = 0) throws -> Sandbox.ProxyAccess {
         stop()
+        guard loop.descriptor >= 0 else { throw StartError(description: "proxy kqueue() failed") }
         fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw DaemonError(description: "proxy socket() failed: \(describe(errno))") }
+        guard fd >= 0 else { throw StartError(description: "proxy socket() failed: \(describe(errno))") }
         prepareEgressSocket(fd)
         // Connections that have ended would keep the port for a while.
         var on: Int32 = 1
@@ -92,7 +93,7 @@ final class EgressProxy {
             }
         }
         guard listening else {
-            let error = DaemonError(description: "proxy can't listen on 127.0.0.1:\(port): \(describe(errno))")
+            let error = StartError(description: "proxy can't listen on 127.0.0.1:\(port): \(describe(errno))")
             close(fd)
             fd = -1
             throw error
@@ -103,7 +104,7 @@ final class EgressProxy {
     }
 
     /// Ends every connection too.
-    func stop() {
+    public func stop() {
         guard fd >= 0 else { return }
         loop.cancel(retry)
         loop.onReadable(fd, nil)
@@ -143,11 +144,40 @@ final class EgressProxy {
             let connection = EgressConnection(client: client, proxy: self)
             connections[ObjectIdentifier(connection)] = connection
             // Every process that has the other end, before anything it says counts.
-            let peers = ProcessQueries.clients(ofLoopbackPort: port, from: UInt16(bigEndian: from.sin_port))
+            let peers = Self.clients(ofLoopbackPort: port, from: UInt16(bigEndian: from.sin_port))
             if peers.isEmpty || !peers.allSatisfy(isGranted) {
                 connection.answer(403, "This proxy is another pane's")
             } else if connections.count > limits.maxConnections || Self.isShortOfFiles(client) {
                 connection.answer(503, "Too many connections at once")
+            }
+        }
+    }
+
+    /// This user's processes that hold the client's end of a connection to
+    /// 127.0.0.1:`port` from `clientPort`. None if it has closed it already.
+    static func clients(ofLoopbackPort port: UInt16, from clientPort: UInt16) -> [pid_t] {
+        /// Filled by `call`, which returns the bytes it wrote, with room for what
+        /// is started or opened between asking how many there are and getting them.
+        func list<T>(_ empty: T, _ call: (UnsafeMutableRawPointer?, Int32) -> Int32) -> ArraySlice<T> {
+            let stride = MemoryLayout<T>.stride
+            var items = [T](repeating: empty, count: Int(max(call(nil, 0), 0)) / stride + 64)
+            let bytes = items.withUnsafeMutableBytes { call($0.baseAddress, Int32($0.count)) }
+            return items[..<(Int(max(bytes, 0)) / stride)]
+        }
+        let loopback = INADDR_LOOPBACK.bigEndian
+        return list(pid_t(0)) { proc_listpids(UInt32(PROC_UID_ONLY), getuid(), $0, $1) }.filter { pid in
+            guard pid > 0 else { return false }
+            return list(proc_fdinfo()) { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0, $1) }.contains { file in
+                var info = socket_fdinfo()
+                let size = Int32(MemoryLayout<socket_fdinfo>.size)
+                guard file.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET),
+                      proc_pidfdinfo(pid, file.proc_fd, PROC_PIDFDSOCKETINFO, &info, size) == size,
+                      info.psi.soi_kind == SOCKINFO_TCP else { return false }
+                let ends = info.psi.soi_proto.pri_tcp.tcpsi_ini
+                return UInt16(truncatingIfNeeded: ends.insi_fport).byteSwapped == port
+                    && UInt16(truncatingIfNeeded: ends.insi_lport).byteSwapped == clientPort
+                    && ends.insi_faddr.ina_46.i46a_addr4.s_addr == loopback
+                    && ends.insi_laddr.ina_46.i46a_addr4.s_addr == loopback
             }
         }
     }
@@ -160,6 +190,8 @@ final class EgressProxy {
         return getrlimit(RLIMIT_NOFILE, &limit) == 0 && rlim_t(fd) >= limit.rlim_cur / 2
     }
 }
+
+private func describe(_ error: Int32) -> String { String(cString: strerror(error)) }
 
 /// What a program asks for.
 struct EgressRequest {

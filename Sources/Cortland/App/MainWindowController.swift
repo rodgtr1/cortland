@@ -1236,7 +1236,7 @@ extension MainWindowController: TabBarDelegate {
 
     /// As Linux's tab menu: a split is of that tab's active pane, to the
     /// right. From a sandboxed pane, what opens keeps its workspace, and stays
-    /// offline if it is.
+    /// offline, or limited to its hosts, if it is.
     func tabBar(_ tabBar: TabBarView, didRequest open: SandboxedOpen, forTab index: Int) {
         if open != .tab { tabController.switchToTab(index: index, byUser: true) }
         let source = currentPaneSplitController?.activePane?.terminalViewController?.sandbox

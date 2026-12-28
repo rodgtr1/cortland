@@ -2115,7 +2115,7 @@ extension DaemonServer {
         // Windows list it (session_opened, the attach snapshot) instead of reopening it in a tab.
         if headless { meta["headless"] = .bool(true) }
 
-        let spawnReq = SpawnRequest(
+        var spawnReq = SpawnRequest(
             sessionId: paneId,
             program: plan.executable,
             args: plan.args,
@@ -2133,15 +2133,16 @@ extension DaemonServer {
         } catch {
             return .failure(DaemonError(description: "\(error)"))
         }
-        let child: PtySpawn.Child
+        let started: (child: PtySpawn.Child, proxy: PaneProxy?)
         do {
-            child = try PtySpawn.start(spawnReq)
+            started = try startProgram(&spawnReq)
         } catch {
-            return .failure(DaemonError(description: "failed to start PTY: \(describe(error.code))"))
+            return .failure(error)
         }
 
         let sessionId = sessions[paneId] == nil ? paneId : UUID().uuidString.lowercased()
-        let session = registerSpawnedSession(id: sessionId, child: child, request: spawnReq)
+        let session = registerSpawnedSession(id: sessionId, child: started.child, request: spawnReq)
+        session.proxy = started.proxy
         // No window has a pane for it: its checks run here.
         session.paneless = true
         pushStateEvent([

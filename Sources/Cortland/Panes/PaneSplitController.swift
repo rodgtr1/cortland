@@ -994,7 +994,9 @@ final class PaneHeaderView: NSView {
         statusLabel.isHidden = statusLabel.stringValue.isEmpty
         sandboxBadge.isHidden = sandbox == nil
         sandboxBadge.attributedTitle = NSAttributedString(
-            string: sandbox.map { $0.allowNetwork ? "Sandboxed · open network" : "Sandboxed · offline" } ?? "",
+            string: sandbox.map {
+                !$0.allowNetwork ? "Sandboxed · offline" : $0.hosts == nil ? "Sandboxed · open network" : "Sandboxed · listed hosts"
+            } ?? "",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 10, weight: .medium),
                 .foregroundColor: Theme.shared.current.blue
@@ -1007,11 +1009,18 @@ final class PaneHeaderView: NSView {
 
     /// Where a sandboxed pane can write, what it can read, and its network.
     static func sandboxAbout(_ sandbox: PaneLaunch.SandboxState) -> String {
-        "Runs in a sandbox: writes only in \(sandbox.workspace.map { $0 + ", " } ?? "")temporary folders, "
+        let network = if !sandbox.allowNetwork {
+            "offline."
+        } else if let hosts = sandbox.hosts {
+            hosts.isEmpty ? "listed hosts. It can reach no host: allow_hosts is empty."
+                : "listed hosts. It can reach only: \(hosts.joined(separator: ", "))."
+        } else {
+            "open. It can reach any host, and this machine's localhost."
+        }
+        return "Runs in a sandbox: writes only in \(sandbox.workspace.map { $0 + ", " } ?? "")temporary folders, "
             + "caches, agents' folders and any extra_rw folders. Can't read the keychain or folders such as ~/.ssh, "
             + "but can read the rest of your files, agent logins included.\n"
-            + (sandbox.allowNetwork ? "Network: open. It can reach any host, and this machine's localhost."
-                                    : "Network: offline.")
+            + "Network: " + network
     }
 
     @objc private func toggleSandboxInfo() {

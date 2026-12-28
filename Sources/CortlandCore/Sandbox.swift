@@ -81,6 +81,34 @@ public struct Sandbox: Sendable {
             self.name = name
         }
 
+        /// In place of the port of a proxy that isn't open yet (port 0): a pane's
+        /// profile is made before cortlandd opens its proxy. sandbox-exec takes no
+        /// such profile, so a pane whose proxy never opened doesn't start.
+        private static let noPort = "CORTLAND_PROXY_PORT"
+        private var portText: String { port == 0 ? Self.noPort : String(port) }
+        fileprivate var portRule: String { "(allow network-outbound (remote ip \"localhost:\(portText)\"))" }
+
+        /// Where programs look for a proxy, which plain http:// goes to as well: it
+        /// refuses that, but says so.
+        public var environment: [String: String] {
+            let url = "http://127.0.0.1:\(portText)", direct = "localhost,127.0.0.1,::1"
+            return ["HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url,
+                    "NO_PROXY": direct, "no_proxy": direct]
+        }
+
+        /// Puts this proxy's port in what a plan made for it (`PaneLaunch.Plan`)
+        /// starts: sandbox-exec's arguments, and their environment.
+        public func setPort(in arguments: inout [String], _ environment: inout [String]) {
+            let closed = ProxyAccess(port: 0, name: name)
+            if arguments.count > 1, arguments[0] == "-p" {
+                arguments[1] = arguments[1].replacingOccurrences(of: closed.portRule, with: portRule)
+            }
+            let entries = closed.environment
+            for (key, value) in self.environment {
+                environment = environment.map { $0 == "\(key)=\(entries[key] ?? "")" ? "\(key)=\(value)" : $0 }
+            }
+        }
+
         fileprivate static let namePrefix = "app.cortland.proxy."
         public static func newName() -> String { namePrefix + UUID().uuidString.lowercased() }
 
@@ -125,9 +153,10 @@ public struct Sandbox: Sendable {
     }
 
     /// A sandbox a pane started with, from the rules kept of it (`describe`).
-    public init(rules: [Rule], allowNetwork: Bool, controlSocketPath: String, daemonSocketPath: String) {
+    public init(rules: [Rule], allowNetwork: Bool, controlSocketPath: String, daemonSocketPath: String,
+                proxy: ProxyAccess? = nil) {
         self.options = Options(workspaceRoot: "", allowNetwork: allowNetwork, controlSocketPath: controlSocketPath,
-                               daemonSocketPath: daemonSocketPath)
+                               daemonSocketPath: daemonSocketPath, proxy: proxy)
         self.rules = rules.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
     }
 
@@ -172,7 +201,7 @@ public struct Sandbox: Sendable {
             lines.append("(deny mach-lookup (global-name-prefix \(Self.quoted(ProxyAccess.namePrefix))))")
             lines.append("(deny network*)")
             if let proxy = options.proxy {
-                lines.append("(allow network-outbound (remote ip \"localhost:\(proxy.port)\"))")
+                lines.append(proxy.portRule)
                 lines.append("(allow mach-lookup (global-name \(Self.quoted(proxy.name))))")
             }
             if !options.controlSocketPath.isEmpty {
@@ -967,6 +996,8 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
     /// Agent edits inside a sandboxed pane's workspace need no review.
     public var autoApprove = true
     public var allowNetwork = true
+    /// The only hosts it can reach with the network on (`AllowedHosts`). Nil: any.
+    public var allowHosts: [String]?
     public var extraReadWrite: [String] = []
     public var extraReadOnly: [String] = []
     /// Environment variables passed in beyond the allowlist.
@@ -981,21 +1012,24 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
         public var extraReadOnly: [String]
         public var env: [String]
         public var allowNetwork: Bool
+        public var allowHosts: [String]?
 
         enum CodingKeys: String, CodingKey {
             case path, env
             case extraReadWrite = "extra_rw"
             case extraReadOnly = "extra_ro"
             case allowNetwork = "allow_network"
+            case allowHosts = "allow_hosts"
         }
 
         public init(path: String, extraReadWrite: [String] = [], extraReadOnly: [String] = [], env: [String] = [],
-                    allowNetwork: Bool = true) {
+                    allowNetwork: Bool = true, allowHosts: [String]? = nil) {
             self.path = path
             self.extraReadWrite = extraReadWrite
             self.extraReadOnly = extraReadOnly
             self.env = env
             self.allowNetwork = allowNetwork
+            self.allowHosts = allowHosts
         }
 
         public init(from decoder: Decoder) throws {
@@ -1004,7 +1038,8 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
                       extraReadWrite: c.configValue([String].self, forKey: .extraReadWrite) ?? [],
                       extraReadOnly: c.configValue([String].self, forKey: .extraReadOnly) ?? [],
                       env: c.configValue([String].self, forKey: .env) ?? [],
-                      allowNetwork: c.configValue(Bool.self, forKey: .allowNetwork) ?? true)
+                      allowNetwork: c.configValue(Bool.self, forKey: .allowNetwork) ?? true,
+                      allowHosts: c.hostList(forKey: .allowHosts))
         }
     }
 
@@ -1022,10 +1057,19 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
         }
     }
 
+    /// The hosts a workspace's panes are limited to: both lists, or the only one
+    /// there is. Nil: any host.
+    public func hosts(with profile: Profile?) -> [String]? {
+        guard let own = profile?.allowHosts else { return allowHosts }
+        let all = allowHosts ?? []
+        return all + own.filter { !all.contains($0) }
+    }
+
     enum CodingKeys: String, CodingKey {
         case enabled, env
         case autoApprove = "auto_approve"
         case allowNetwork = "allow_network"
+        case allowHosts = "allow_hosts"
         case extraReadWrite = "extra_rw"
         case extraReadOnly = "extra_ro"
         case profiles = "profile"
@@ -1038,9 +1082,23 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
         enabled = c.configValue(Bool.self, forKey: .enabled) ?? enabled
         autoApprove = c.configValue(Bool.self, forKey: .autoApprove) ?? autoApprove
         allowNetwork = c.configValue(Bool.self, forKey: .allowNetwork) ?? allowNetwork
+        allowHosts = c.hostList(forKey: .allowHosts)
         extraReadWrite = c.configValue([String].self, forKey: .extraReadWrite) ?? extraReadWrite
         extraReadOnly = c.configValue([String].self, forKey: .extraReadOnly) ?? extraReadOnly
         env = c.configValue([String].self, forKey: .env) ?? env
         profiles = c.configSection([Profile].self, forKey: .profiles, expected: "an array of tables")
+    }
+}
+
+private extension KeyedDecodingContainer {
+    /// Nil only without the key. Whatever else is there limits the pane: one host
+    /// needs no list, and a value that can't be read allows nothing.
+    func hostList(forKey key: Key) -> [String]? {
+        guard contains(key) else { return nil }
+        let entries = (try? decode(String.self, forKey: key)).map { [$0] } ?? configValue([String].self, forKey: key) ?? []
+        return entries.reduce(into: []) { list, entry in
+            let entry = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !entry.isEmpty, !list.contains(entry) { list.append(entry) }
+        }
     }
 }

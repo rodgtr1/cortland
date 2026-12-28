@@ -1,6 +1,5 @@
-import CortlandCore
 import XCTest
-@testable import cortlandd
+@testable import CortlandCore
 
 /// A proxy whose resolver and connector are the test's, with servers on this
 /// machine standing in for hosts on the internet (Linux's tests/egressrig.h).

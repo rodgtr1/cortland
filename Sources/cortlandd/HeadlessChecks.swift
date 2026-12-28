@@ -39,6 +39,8 @@ final class HeadlessChecks {
             done(Verify.Ended(state: .failed, exitCode: -1, output: Data(), durationMs: 0))
             return {}
         }
+        /// Runs the proxy of a check limited to listed hosts.
+        var runProxy: Verify.ProxyRunner = { _ in {} }
         /// What the commands run with (NO_COLOR and CORTLAND_VERIFY are added).
         var commandEnvironment: () -> [String: String] = { [:] }
         /// Hands text to the agent in a pane; false when it can't take it.
@@ -461,7 +463,9 @@ final class HeadlessChecks {
             Verify.CheckRunner.Options(commands: run.commands, directory: root, environment: run.env,
                                        timeoutSeconds: r.settings.timeoutSeconds,
                                        lockWaitSeconds: r.settings.lockWaitSeconds),
-            spawn: run.confinement?.spawner(environment.spawn) ?? environment.spawn, later: environment.later)
+            spawn: run.confinement?.spawner(environment.spawn, later: environment.later, runProxy: environment.runProxy)
+                ?? environment.spawn,
+            later: environment.later)
         runner.onChange = { [weak self, weak run, weak runner] in
             guard let self, let run, let runner, self.roots[root]?.run === run else { return }
             self.roots[root]?.checks = runner.checks
@@ -846,7 +850,7 @@ final class HeadlessChecks {
         let run = Verify.BaselineRun(
             directory: dir, commands: commands, through: through, timeoutSeconds: r.settings.timeoutSeconds,
             lockWaitSeconds: r.settings.lockWaitSeconds, environment: env, sandboxed: confinement != nil,
-            spawn: confinement?.spawner(environment.spawn) ?? environment.spawn,
+            spawn: confinement?.spawner(environment.spawn, later: environment.later, runProxy: environment.runProxy) ?? environment.spawn,
             git: { [weak self] args, env, next in
                 guard let self else { return next(nil) }
                 self.environment.gitEnv(dir, args, env, next)

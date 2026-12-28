@@ -1446,6 +1446,7 @@ extension DaemonServer {
             if let sandbox = session.sandbox {
                 info["network"] = .bool(sandbox.allowNetwork)
                 info["network_mode"] = .string(sandbox.networkMode)
+                if let hosts = sandbox.hosts { info["allow_hosts"] = .array(hosts.map(JSONValue.string)) }
                 if let root = sandbox.workspace { info["root"] = .string(root) }
                 // As they were when it started: they can't change while it runs.
                 info["mounts"] = .array(sandbox.rules.map(\.mount))

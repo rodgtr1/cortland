@@ -88,6 +88,12 @@ public struct AllowedHosts: Sendable {
         }
     }
 
+    /// `hosts` if they allow no more than `most`, else `most`. Nil allows any.
+    public static func atMost(_ hosts: [String]?, _ most: [String]) -> [String] {
+        guard let hosts, parse(hosts).hosts.allowsNoMoreThan(parse(most).hosts) else { return most }
+        return hosts
+    }
+
     // MARK: - Names
 
     /// A full host name in ASCII letters, digits, "-" and ".". Not an address in

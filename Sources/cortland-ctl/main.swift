@@ -1422,6 +1422,8 @@ struct CortlandCtl {
                               a mount's mode is rw, ro, or none for a path it can't
                               read or write (Linux has no none: it leaves those out);
                               the closest listed folder above a path decides
+                              network_mode is open, listed (only the hosts in
+                              allow_hosts) or offline
           pane rename <pane> [name]                        name a pane; no name clears it
           pane focus|close <pane>
           pane send-text <pane> <text> | send-key <pane> <key> | run <pane> <command>

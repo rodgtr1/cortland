@@ -1,6 +1,7 @@
 import XCTest
 import TOMLKit
 @testable import Cortland
+@testable import CortlandCore
 
 /// Per-project checks (`Verify`, `VerifyModel`): config parsing, the trust
 /// store, provenance against real repositories, output tidying, the failure
@@ -650,6 +651,73 @@ final class VerifyChecksTests: XCTestCase {
         XCTAssertEqual(rerun?.reused, false)
         XCTAssertEqual(rerun?.passed, 1)
         XCTAssertEqual(runs, 6)
+    }
+
+    /// A check in a sandbox limited to listed hosts has a proxy of its own, on the
+    /// window's main thread, for as long as it runs.
+    func testALimitedChecksProxyRunsWithIt() throws {
+        let state = PaneLaunch.SandboxState(root: "/w", allowNetwork: true, hosts: ["a.test"], gitConfigProtected: true,
+                                            rules: [.init(path: "/w", mode: .readWrite)])
+        let confinement = try XCTUnwrap(Verify.Confinement.of(
+            root: "/w", own: state, panes: [], config: SandboxConfig(), home: "/Users/nobody",
+            controlSocketPath: "/c.sock", daemonSocketPath: "/d.sock").get())
+        var started: Verify.SpawnRequest?, end: ((Verify.Ended) -> Void)?, ended: Verify.Ended?, cancelled = false
+        let later: Verify.Later = { work in
+            nonisolated(unsafe) let run = work
+            DispatchQueue.main.async { run() }
+        }
+        let spawner = confinement.spawner({ request, _, done in
+            (started, end) = (request, done)
+            return { cancelled = true }
+        }, later: later, runProxy: EgressLoop.runOnMain)
+        let request = Verify.SpawnRequest(command: "true", directory: "/w", environment: ["HTTPS_PROXY": "http://other"],
+                                          timeoutSeconds: 5, lockWaitSeconds: 5)
+        func port() throws -> UInt16 {
+            let url = try XCTUnwrap(started?.environment["HTTPS_PROXY"])
+            let port = try XCTUnwrap(UInt16(url.split(separator: ":").last ?? ""), url)
+            XCTAssertTrue(started?.profile?.contains("(remote ip \"localhost:\(port)\")") == true)
+            return port
+        }
+        func isRefused(_ port: UInt16) throws -> Bool {
+            let client = try EgressClient(port: port, request: Array(EgressRig.request("b.test:443").utf8))
+            let deadline = Date() + 5
+            while Date() < deadline, !client.ended {
+                client.exchange()
+                RunLoop.main.run(until: Date() + 0.02)
+            }
+            return client.text.contains("b.test:443 isn't on the list of allowed hosts")
+        }
+
+        _ = spawner(request, { _ in }, { ended = $0 })
+        let first = try port()
+        XCTAssertTrue(try isRefused(first))
+        end?(Verify.Ended(state: .passed, exitCode: 0, output: Data(), durationMs: 1))
+        XCTAssertEqual(ended?.state, .passed)
+        XCTAssertFalse(try isRefused(first), "gone with the check")
+
+        let cancel = spawner(request, { _ in }, { _ in XCTFail("it was cancelled") })
+        let second = try port()
+        XCTAssertTrue(try isRefused(second))
+        cancel()
+        XCTAssertTrue(cancelled)
+        XCTAssertFalse(try isRefused(second))
+
+        // No file left for a proxy: no run.
+        started = nil
+        ended = nil
+        var limit = rlimit()
+        getrlimit(RLIMIT_NOFILE, &limit)
+        var none = limit
+        none.rlim_cur = 0
+        setrlimit(RLIMIT_NOFILE, &none)
+        _ = spawner(request, { _ in }, { ended = $0 })
+        setrlimit(RLIMIT_NOFILE, &limit)
+        XCTAssertNil(ended, "later, as if it had run")
+        RunLoop.main.run(until: Date() + 0.1)
+        XCTAssertNil(started)
+        XCTAssertEqual(ended?.state, .failed)
+        let why = String(decoding: ended?.output ?? Data(), as: UTF8.self)
+        XCTAssertTrue(why.hasPrefix("Couldn't start: its sandbox reaches only the hosts in allow_hosts, and the proxy"), why)
     }
 
     /// A sandboxed agent's checkout: the commands get its profile and

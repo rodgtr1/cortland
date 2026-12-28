@@ -486,6 +486,15 @@ enabled = true
 #   dev servers, Ollama). false stops all of this, but a cloud agent then can't
 #   work.
 # allow_network = true
+# allow_hosts: with the network on, the only hosts sandboxed panes can reach.
+#   Without this key (as here) they reach any. [] allows none. Entries are
+#   "example.com" (port 443), "example.com:8443" or "*.example.com" (names below
+#   it, not itself), never an address. Such a pane has no localhost or local
+#   network, no SSH and no plain http://: programs go through a proxy that
+#   HTTPS_PROXY points to. A listed host can still receive anything the agent
+#   can read, so list few. It applies to panes started from then on, and to
+#   their checks. The README lists the hosts each agent needs. For example:
+# allow_hosts = ["api.anthropic.com", "platform.claude.com"]
 # extra_rw, extra_ro: more paths to write or read, e.g. ["~/notes"]. ~ is your
 #   home. A saved login (above) is only readable when you name the file itself,
 #   not its folder. "~/.claude/projects" shows every project's Claude Code
@@ -496,7 +505,10 @@ enabled = true
 #   TERM, ...) gets into a sandbox, so tokens in your environment stay out;
 #   name any an agent needs, e.g. ["ANTHROPIC_API_KEY"].
 # env = []
-# Per-repository settings, for its worktrees too. The first that matches is used:
+# Per-repository settings, for its worktrees too. The first that matches is used.
+#   It adds extra_rw, extra_ro, env and allow_hosts (if only the profile has
+#   allow_hosts, that is the whole list), and allow_network off keeps its panes
+#   offline:
 # [[sandbox.profile]]
 # path = "~/Repos/site"
 # extra_rw = []

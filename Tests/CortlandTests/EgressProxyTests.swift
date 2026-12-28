@@ -1,6 +1,5 @@
-import CortlandCore
 import XCTest
-@testable import cortlandd
+@testable import CortlandCore
 
 /// Linux's egress* tests, and what's the Mac's own: whose the client is. The
 /// proxy with real sandboxes in front of it is in SandboxLiveTests.
@@ -296,10 +295,10 @@ final class EgressProxyTests: XCTestCase {
         }
         let mine = try EgressAddress("127.0.0.1")!.connect(port: port).get()
         let myPort = from()
-        XCTAssertEqual(ProcessQueries.clients(ofLoopbackPort: port, from: myPort), [getpid()])
-        XCTAssertEqual(ProcessQueries.clients(ofLoopbackPort: port &+ 1, from: myPort), [])
+        XCTAssertEqual(EgressProxy.clients(ofLoopbackPort: port, from: myPort), [getpid()])
+        XCTAssertEqual(EgressProxy.clients(ofLoopbackPort: port &+ 1, from: myPort), [])
         close(mine)
-        XCTAssertEqual(ProcessQueries.clients(ofLoopbackPort: port, from: myPort), [])
+        XCTAssertEqual(EgressProxy.clients(ofLoopbackPort: port, from: myPort), [])
 
         let other = Process()
         other.executableURL = URL(fileURLWithPath: "/usr/bin/nc")
@@ -307,7 +306,7 @@ final class EgressProxyTests: XCTestCase {
         other.standardInput = Pipe()
         try other.run()
         defer { other.terminate(); other.waitUntilExit() }
-        XCTAssertEqual(ProcessQueries.clients(ofLoopbackPort: port, from: from()), [other.processIdentifier])
+        XCTAssertEqual(EgressProxy.clients(ofLoopbackPort: port, from: from()), [other.processIdentifier])
     }
 
     // MARK: - As cortlandd would use it

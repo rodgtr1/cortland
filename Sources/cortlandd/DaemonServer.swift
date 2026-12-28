@@ -85,6 +85,8 @@ final class Session {
     var pasteMode = BracketedPasteTracker()
     var inputQueue = ByteQueue()
     weak var client: Client?
+    /// Its way out, when it's limited to listed hosts.
+    var proxy: PaneProxy?
     /// Set when the child exits with no client attached.
     var exit: (code: Int32, at: Int)?
 
@@ -398,6 +400,8 @@ final class DaemonServer {
     var verifyConfig: VerifyConfig?
     /// config.toml's [sandbox] table.
     var sandboxConfig = SandboxConfig()
+    /// By `EgressLoop.descriptor` (`runProxy`).
+    var proxyLoops: [Int32: EgressLoop] = [:]
     /// Heavy checks: at most `[queue] heavy_checks` at once per repository
     /// (DaemonGate.swift).
     var checkGate = CheckGate()
@@ -591,6 +595,7 @@ final class DaemonServer {
             else if let client = clients[fd] { read(client) }
             else if let control = controlClients[fd] { readControl(control) }
             else if let session = session(master: fd) { _ = readOutput(session) }
+            else if let loop = proxyLoops[fd] { loop.step() }
         case EVFILT_USER:
             runBackgroundDone()
         case EVFILT_WRITE:
@@ -906,16 +911,18 @@ final class DaemonServer {
             send(.spawned(SpawnedReply(ok: false, error: "\(error)")), to: client)
             return
         }
-        let child: PtySpawn.Child
+        var request = request
+        let started: (child: PtySpawn.Child, proxy: PaneProxy?)
         do {
-            child = try PtySpawn.start(request)
+            started = try startProgram(&request)
         } catch {
-            let reason = "failed to start PTY: \(describe(error.code))"
-            DaemonLog.write("\(reason) (\(request.program))")
-            send(.spawned(SpawnedReply(ok: false, error: reason)), to: client)
+            DaemonLog.write("\(error) (\(request.program))")
+            send(.spawned(SpawnedReply(ok: false, error: error.description)), to: client)
             return
         }
+        let child = started.child
         let session = registerSpawnedSession(id: id, child: child, request: request)
+        session.proxy = started.proxy
         detach(client)
         session.client = client
         client.sessionId = id
@@ -1125,6 +1132,7 @@ final class DaemonServer {
         dropChecks(session, ended: true)
         session.pid = 0
         closeMaster(session)
+        closeProxy(session)
         clearDraft(for: session)
         if let sandbox = session.sandbox { sandboxEnded(sandbox, paneID: session.paneId) }
 
@@ -1198,6 +1206,7 @@ final class DaemonServer {
             session.inputQueue = ByteQueue()
         }
         closeMaster(session)
+        closeProxy(session)
         if wasPresent {
             dropChecks(session, ended: true)
             checksShown[session.paneId] = nil
@@ -1220,6 +1229,11 @@ final class DaemonServer {
         close(session.master)
         session.master = -1
         session.inputQueue = ByteQueue()
+    }
+
+    func closeProxy(_ session: Session) {
+        session.proxy?.close()
+        session.proxy = nil
     }
 
     func reapDying() {

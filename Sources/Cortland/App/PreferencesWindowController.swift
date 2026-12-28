@@ -560,7 +560,7 @@ class PreferencesWindowController: NSWindowController {
         )
         sandboxNetworkCheckbox.font = NSFont.systemFont(ofSize: 13)
         let sandboxNetworkHelp = Self.wrappingLabel(
-            "Agents need the network to reach their model. Turn off to open new sandboxed panes offline.",
+            "Agents need the network to reach their model. Turn off to open new sandboxed panes offline, or limit them to the hosts you list with allow_hosts under [sandbox] in config.toml.",
             fontSize: 11,
             maxLines: 3,
             preferredWidth: 420

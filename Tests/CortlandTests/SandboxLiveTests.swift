@@ -1,7 +1,6 @@
 import XCTest
 @testable import Cortland
 @testable import CortlandCore
-@testable import cortlandd
 
 /// Commands run under the real profile with sandbox-exec, in a temporary home.
 /// macOS doesn't allow a sandbox in a sandbox, so these are skipped where the

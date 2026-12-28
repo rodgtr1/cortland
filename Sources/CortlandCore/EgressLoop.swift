@@ -1,10 +1,11 @@
 import Darwin
+import Dispatch
 
 /// EgressProxy's own event loop: a kqueue in cortlandd's. cortlandd forks panes,
 /// so it keeps to one thread, and has only to watch `descriptor` for reading and
 /// call `step()` then. Nothing here blocks unless it's asked to.
-final class EgressLoop {
-    let descriptor = kqueue()
+public final class EgressLoop {
+    public let descriptor = kqueue()
     private var readers: [Int32: () -> Void] = [:]
     private var writers: [Int32: () -> Void] = [:]
     private var timers: [UInt: () -> Void] = [:]
@@ -44,7 +45,7 @@ final class EgressLoop {
 
     /// Handles what's ready, waiting for the first at most `milliseconds`. Not all
     /// there is at once, so that panes get their turn: `descriptor` stays readable.
-    func step(waitingUpTo milliseconds: Int = 0) {
+    public func step(waitingUpTo milliseconds: Int = 0) {
         var timeout = timespec(tv_sec: milliseconds / 1000, tv_nsec: milliseconds % 1000 * 1_000_000)
         for _ in 0..<64 {
             // One at a time: handling one may close what the next is about.
@@ -57,6 +58,18 @@ final class EgressLoop {
             }
             timeout = timespec()
         }
+    }
+
+    /// Runs `loop` on the main queue until what it returns is called: for the
+    /// window, whose event loop isn't a kqueue of its own.
+    public static func runOnMain(_ loop: EgressLoop) -> () -> Void {
+        let source = DispatchSource.makeReadSource(fileDescriptor: loop.descriptor, queue: .main)
+        nonisolated(unsafe) let loop = loop
+        source.setEventHandler { loop.step() }
+        // The descriptor stays open until the source has let go of it.
+        source.setCancelHandler { withExtendedLifetime(loop) {} }
+        source.resume()
+        return { source.cancel() }
     }
 }
 

@@ -80,7 +80,7 @@ public enum PaneLaunch {
         /// cortlandd's PTY socket, which the program can't reach.
         public var daemonSocketPath: String
         /// The sandbox this one never exceeds: this workspace, whatever folder
-        /// it starts in, and no network or git config it doesn't have. Its
+        /// it starts in, and no network, hosts or git config it doesn't have. Its
         /// root has every link followed.
         public var within: SandboxState?
         /// Beside `[sandbox]` extra_rw and extra_ro, for this pane only.
@@ -108,6 +108,8 @@ public enum PaneLaunch {
         /// The workspace; "" when there's none to write (a pane in the home folder).
         public var root: String
         public var allowNetwork: Bool
+        /// The only hosts it can reach (`AllowedHosts`). Nil: any, or it's offline.
+        public var hosts: [String]?
         /// The workspace is a repository whose git config the program can't write.
         public var gitConfigProtected: Bool
         /// What it can read and write, for its checks to run the same way
@@ -120,20 +122,22 @@ public enum PaneLaunch {
         public var workspace: String? { root.isEmpty ? nil : root }
 
         /// `network_mode` in `pane_sandbox_info`, under the Linux app's names.
-        public var networkMode: String { allowNetwork ? "open" : "offline" }
+        public var networkMode: String { !allowNetwork ? "offline" : hosts == nil ? "open" : "listed" }
 
-        public init(root: String, allowNetwork: Bool, gitConfigProtected: Bool, rules: [Sandbox.Rule] = []) {
+        public init(root: String, allowNetwork: Bool, hosts: [String]? = nil, gitConfigProtected: Bool, rules: [Sandbox.Rule] = []) {
             self.root = root
             self.allowNetwork = allowNetwork
+            self.hosts = allowNetwork ? hosts : nil
             self.gitConfigProtected = gitConfigProtected
             self.rules = rules
         }
 
-        /// A window's saved pane from before `rules` has none.
+        /// A window's saved pane from before `rules` or `hosts` has none.
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.init(root: try c.decode(String.self, forKey: .root),
                       allowNetwork: try c.decode(Bool.self, forKey: .allowNetwork),
+                      hosts: try c.decodeIfPresent([String].self, forKey: .hosts),
                       gitConfigProtected: try c.decode(Bool.self, forKey: .gitConfigProtected),
                       rules: try c.decodeIfPresent([Sandbox.Rule].self, forKey: .rules) ?? [])
         }
@@ -143,6 +147,7 @@ public enum PaneLaunch {
             guard meta["sandbox"]?.boolValue == true else { return nil }
             self.init(root: meta["sandboxRoot"]?.stringValue ?? "",
                       allowNetwork: meta["sandboxAllowNetwork"]?.boolValue ?? false,
+                      hosts: meta["sandboxHosts"].map { ($0.arrayValue ?? []).compactMap(\.stringValue) },
                       gitConfigProtected: meta["sandboxGitConfigProtected"]?.boolValue ?? false,
                       rules: (meta["sandboxRules"]?.arrayValue ?? []).compactMap { rule in
                           guard let path = rule.objectValue?["path"]?.stringValue,
@@ -162,13 +167,16 @@ public enum PaneLaunch {
         public let injectedCommand: [String]?
         /// How it's sandboxed; nil when it isn't.
         public var sandbox: SandboxState?
+        /// The proxy cortlandd opens for it, when it's limited to listed hosts
+        /// (`Sandbox.ProxyAccess.name`).
+        public var proxyName: String?
         /// The rules it's sandboxed by, for `pane sandbox-info`.
         public var sandboxRules: [Sandbox.Rule] { sandbox?.rules ?? [] }
 
         /// What the session's `meta` says of the sandbox; empty without one.
         public var sandboxMeta: [String: JSONValue] {
             guard let sandbox else { return [:] }
-            return [
+            var meta: [String: JSONValue] = [
                 "sandbox": .bool(true),
                 "sandboxRoot": .string(sandbox.root),
                 "sandboxAllowNetwork": .bool(sandbox.allowNetwork),
@@ -177,6 +185,9 @@ public enum PaneLaunch {
                     .object(["path": .string($0.path), "mode": .string($0.mode.rawValue)])
                 }),
             ]
+            if let hosts = sandbox.hosts { meta["sandboxHosts"] = .array(hosts.map(JSONValue.string)) }
+            if let proxyName { meta["sandboxProxyName"] = .string(proxyName) }
+            return meta
         }
     }
 
@@ -590,7 +601,7 @@ public enum PaneLaunch {
 
     private static func options(
         _ sandbox: SandboxRequest, project: String?, profile: SandboxConfig.Profile?, home: String, directory: String, allowNetwork: Bool,
-        temporaryDirectory: String, controlSocketPath: String
+        proxy: Sandbox.ProxyAccess? = nil, temporaryDirectory: String, controlSocketPath: String
     ) -> Sandbox.Options {
         Sandbox.Options(
             workspaceRoot: project ?? home,
@@ -601,7 +612,8 @@ public enum PaneLaunch {
             temporaryDirectory: temporaryDirectory,
             controlSocketPath: controlSocketPath,
             daemonSocketPath: sandbox.daemonSocketPath,
-            workingDirectory: directory
+            workingDirectory: directory,
+            proxy: proxy
         )
     }
 
@@ -612,11 +624,13 @@ public enum PaneLaunch {
                                temporaryDirectory: NSTemporaryDirectory(), controlSocketPath: ""))
     }
 
+    private typealias Prepared = (state: SandboxState, sandbox: Sandbox, proxy: Sandbox.ProxyAccess?, notice: String?)
+
     /// The sandbox a pane in `directory` gets. Takes what isn't on the allowlist
     /// out of `environment`, the pane's inherited one.
     private static func preparedSandbox(
         _ sandbox: SandboxRequest, for request: Request, in directory: String, environment: inout [String]
-    ) -> (state: SandboxState, sandbox: Sandbox, notice: String?) {
+    ) -> Prepared {
         let home = request.homeDirectory
         let (project, profile) = project(of: sandbox, in: directory, home: home)
 
@@ -627,8 +641,11 @@ public enum PaneLaunch {
 
         let allowNetwork = (sandbox.allowNetwork ?? sandbox.config.allowNetwork) && profile?.allowNetwork != false
             && sandbox.within?.allowNetwork != false
+        var hosts = allowNetwork ? sandbox.config.hosts(with: profile) : nil
+        if allowNetwork, let most = sandbox.within?.hosts { hosts = AllowedHosts.atMost(hosts, most) }
+        let proxy = hosts.map { _ in Sandbox.ProxyAccess(port: 0, name: Sandbox.ProxyAccess.newName()) }
         let options = options(sandbox, project: project, profile: profile, home: home, directory: directory, allowNetwork: allowNetwork,
-                              temporaryDirectory: temporary ?? NSTemporaryDirectory(), controlSocketPath: request.socketPath)
+                              proxy: proxy, temporaryDirectory: temporary ?? NSTemporaryDirectory(), controlSocketPath: request.socketPath)
         // Before its first use, agy's folder is missing, or empty as Cortland made it.
         let usesAgy = !Sandbox.contents(of: home + SandboxAgy.real).isEmpty || (request.command?.first as NSString?)?.lastPathComponent == "agy"
             || CodexRenewal.find("agy", ["PATH": environment.last { $0.hasPrefix("PATH=") }.map { String($0.dropFirst(5)) } ?? ""], home: home) != nil
@@ -638,15 +655,20 @@ public enum PaneLaunch {
             notice = [notice, "agy can't start when typed here without Cortland's shell integration: install it in Preferences, under Terminal."]
                 .compactMap { $0 }.joined(separator: "\n  ")
         }
-        let state = SandboxState(root: project ?? "", allowNetwork: allowNetwork,
+        let problems = AllowedHosts.parse(hosts ?? []).errors
+        if !problems.isEmpty {
+            notice = [notice, "In allow_hosts in config.toml, these allow nothing: \(problems.joined(separator: "; "))."]
+                .compactMap { $0 }.joined(separator: "\n  ")
+        }
+        let state = SandboxState(root: project ?? "", allowNetwork: allowNetwork, hosts: hosts,
                                  gitConfigProtected: project != nil && built.gitConfigProtected
                                      && sandbox.within?.gitConfigProtected != false,
                                  rules: built.describe())
-        return (state, built, notice)
+        return (state, built, proxy, notice)
     }
 
     /// `plan`, run by sandbox-exec, which replaces itself with the program.
-    private static func sandboxed(_ plan: Plan, in sandbox: (state: SandboxState, sandbox: Sandbox, notice: String?)?) -> Plan {
+    private static func sandboxed(_ plan: Plan, in sandbox: Prepared?) -> Plan {
         guard let sandbox else { return plan }
         var environment = plan.environment
         for (key, value) in Sandbox.environmentToSet where !environment.contains(where: { $0.hasPrefix(key + "=") }) {
@@ -663,6 +685,10 @@ public enum PaneLaunch {
             for (key, value) in Sandbox.codexEnvironment(in: sandbox.state.rules) { environment.append("\(key)=\(value)") }
         }
         for (key, value) in Sandbox.agyEnvironment(in: sandbox.state.rules) { environment.append("\(key)=\(value)") }
+        for (key, value) in sandbox.proxy?.environment ?? [:] {
+            environment.removeAll { $0.hasPrefix(key + "=") }
+            environment.append("\(key)=\(value)")
+        }
         environment.append("CORTLAND_SANDBOX=1")
         environment.append("CORTLAND_SANDBOX_ROOT=\(sandbox.state.root)")
         // sandbox-exec names the program by its path, so "-zsh" can't say it's a login shell.
@@ -676,7 +702,8 @@ public enum PaneLaunch {
             environment: environment,
             workingDirectory: plan.workingDirectory,
             injectedCommand: plan.injectedCommand,
-            sandbox: sandbox.state
+            sandbox: sandbox.state,
+            proxyName: sandbox.proxy?.name
         )
     }
 }

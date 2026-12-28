@@ -590,6 +590,7 @@ final class SandboxTests: XCTestCase {
     extra_rw = ["~/notes"]
     extra_ro = ["~/.ssh"]
     env = ["ANTHROPIC_API_KEY"]
+    allow_hosts = ["a.test"]
 
     [[sandbox.profile]]
     path = "~/Repos/site"
@@ -597,6 +598,7 @@ final class SandboxTests: XCTestCase {
     extra_ro = ["~/b"]
     env = ["NETLIFY_AUTH_TOKEN"]
     allow_network = false
+    allow_hosts = []
 
     [[sandbox.profile]]
     path = "~/Repos/other"
@@ -611,10 +613,36 @@ final class SandboxTests: XCTestCase {
         XCTAssertEqual(config.extraReadWrite, ["~/notes"])
         XCTAssertEqual(config.extraReadOnly, ["~/.ssh"])
         XCTAssertEqual(config.env, ["ANTHROPIC_API_KEY"])
+        XCTAssertEqual(config.allowHosts, ["a.test"])
         XCTAssertEqual(config.profiles, [
-            .init(path: "~/Repos/site", extraReadWrite: ["~/a"], extraReadOnly: ["~/b"], env: ["NETLIFY_AUTH_TOKEN"], allowNetwork: false),
+            .init(path: "~/Repos/site", extraReadWrite: ["~/a"], extraReadOnly: ["~/b"], env: ["NETLIFY_AUTH_TOKEN"], allowNetwork: false,
+                  allowHosts: []),
             .init(path: "~/Repos/other"),
         ])
+    }
+
+    func testHostListsLimitAndCombine() throws {
+        func hosts(_ text: String) throws -> [String]? { try decode("[sandbox]\n" + text).allowHosts }
+        XCTAssertNil(try hosts(""), "any host")
+        XCTAssertEqual(try hosts("allow_hosts = []"), [])
+        XCTAssertEqual(try hosts(#"allow_hosts = [" a.test ", "b.test:8443", "a.test", "", 3]"#), ["a.test", "b.test:8443"])
+        XCTAssertEqual(try hosts(#"allow_hosts = "a.test""#), ["a.test"])
+        XCTAssertEqual(try hosts("allow_hosts = true"), [], "never more than was meant")
+
+        typealias Profile = SandboxConfig.Profile
+        var config = SandboxConfig()
+        XCTAssertNil(config.hosts(with: nil))
+        XCTAssertNil(config.hosts(with: Profile(path: "/p")))
+        XCTAssertEqual(config.hosts(with: Profile(path: "/p", allowHosts: ["p.test"])), ["p.test"], "the whole list")
+        config.allowHosts = ["a.test", "b.test"]
+        XCTAssertEqual(config.hosts(with: Profile(path: "/p")), ["a.test", "b.test"])
+        XCTAssertEqual(config.hosts(with: Profile(path: "/p", allowHosts: ["p.test", "a.test"])), ["a.test", "b.test", "p.test"])
+        XCTAssertEqual(config.hosts(with: Profile(path: "/p", allowHosts: [])), ["a.test", "b.test"])
+
+        XCTAssertEqual(AllowedHosts.atMost(nil, ["a.test"]), ["a.test"])
+        XCTAssertEqual(AllowedHosts.atMost(["x.a.test"], ["*.a.test"]), ["x.a.test"])
+        XCTAssertEqual(AllowedHosts.atMost(["x.a.test", "b.test"], ["*.a.test"]), ["*.a.test"])
+        XCTAssertEqual(AllowedHosts.atMost(["a.test"], []), [])
     }
 
     func testAWrongTypeLeavesOnlyThatKeyOut() throws {
@@ -642,10 +670,11 @@ final class SandboxTests: XCTestCase {
         XCTAssertNil(try TOMLTable(string: text)["sandbox"])
         let start = try XCTUnwrap(text.range(of: "# [sandbox]\n# Experimental"))
         let end = try XCTUnwrap(text.range(of: "\n\n", range: start.upperBound..<text.endIndex))
-        // Uncommented, its settings are the defaults and one example profile.
+        // Uncommented, its settings are the defaults, an example list of hosts and one example profile.
         let settings = text[start.lowerBound..<end.lowerBound].split(separator: "\n").map { $0.dropFirst(2) }
             .filter { $0.hasPrefix("[") || $0.contains(" = ") }.joined(separator: "\n")
         var expected = SandboxConfig()
+        expected.allowHosts = ["api.anthropic.com", "platform.claude.com"]
         expected.profiles = [.init(path: "~/Repos/site", extraReadOnly: ["~/Repos/shared-assets"], env: ["NETLIFY_AUTH_TOKEN"])]
         XCTAssertEqual(try decode(settings), expected)
     }
@@ -671,6 +700,11 @@ final class SandboxTests: XCTestCase {
         XCTAssertEqual(modes[common], .readOnly)
         XCTAssertEqual(made.rules.filter { $0.path.hasPrefix(common) && $0.mode == .readWrite }.map(\.path), [])
         XCTAssertTrue(made.profile.contains("(deny network*)"))
+        // Limited to listed hosts, they run once they have a proxy.
+        config.allowNetwork = true
+        XCTAssertFalse(try confinement(dir).get().profile.contains("(deny network*)"))
+        config.profiles = [.init(path: fixture.workspace, allowHosts: ["a.test"])]
+        XCTAssertTrue(try confinement(dir).get().profile.contains("localhost:CORTLAND_PROXY_PORT"))
         // Not a linked worktree: nothing says what to protect.
         guard case .failure = confinement(fixture.workspace) else { return XCTFail("it made one") }
     }
