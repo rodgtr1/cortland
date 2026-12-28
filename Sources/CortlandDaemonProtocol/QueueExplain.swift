@@ -233,6 +233,10 @@ public enum QueueExplain {
                     + (rest > 0 ? " \(plural(rest, "other failure", "other failures")) kept for review, not sent." : ""))
             if state == "running" { setNext("worker", "The worker has the new failures (its automatic round).") }
             else { setNext("review", "The automatic round is used: send it back with what to fix, or retry or drop it.") }
+        } else if outcome == "nested_sandbox" {
+            say(outcome, "needs", "Checks failed: a tool couldn't start its own sandbox",
+                str(item, "reason") + " Nothing went to the worker.")
+            setNext("review", "Yours: turn that tool's sandbox off, or retry it unsandboxed.")
         } else if outcome == "not_new" || outcome == "unknown" {
             let old = labelsOf(failures, "baseline")
             let unknown = labelsOf(failures, "unknown")

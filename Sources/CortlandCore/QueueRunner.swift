@@ -609,9 +609,22 @@ extension Queue {
 
     private static let nestedSandboxDenial = "sandbox_apply: Operation not permitted"
 
-    /// Whether a tool's own sandbox-exec was refused, as `output` says.
-    public static func hasNestedSandbox(_ output: String) -> Bool {
-        output.contains(nestedSandboxDenial)
+    /// Whether output says a tool's own sandbox-exec was refused, looked for
+    /// as it's read: only its end is kept.
+    public struct NestedSandboxScan: Sendable {
+        public private(set) var found = false
+        /// The end of what was read, where a denial may have begun.
+        private var end = Data()
+        private static let denial = Data(nestedSandboxDenial.utf8)
+
+        public init() {}
+
+        public mutating func read(_ bytes: ArraySlice<UInt8>) {
+            guard !found else { return }
+            end.append(contentsOf: bytes)
+            found = end.range(of: Self.denial) != nil
+            end = Data(end.suffix(Self.denial.count - 1))
+        }
     }
 
     /// The last line of `screen` matching `pattern`. A narrow pane wraps a

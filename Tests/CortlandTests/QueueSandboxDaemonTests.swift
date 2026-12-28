@@ -811,6 +811,30 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
 
     func testANestedSandboxIsFoundHoweverLongTheOutput() throws {
         try start(sandbox: true, named: [("box", Self.boxed)])
+        try assertItsNestedSandboxStaysYours()
+    }
+
+    /// More output after the denial than cortlandd keeps.
+    func testANestedSandboxIsFoundInOutputCortlanddDrops() throws {
+        try start(sandbox: true, named: [("box", Self.boxed.replacingOccurrences(of: "seq 1 250", with: "yes | head -c 1200000"))])
+        try assertItsNestedSandboxStaysYours()
+    }
+
+    /// The check fails in one test, which passes when it runs again alone.
+    func testANestedSandboxIsSaidWhenTheReplayPasses() throws {
+        try fixture.write("""
+        commands = [{ name = "box", run = "\(Self.boxed.replacingOccurrences(of: "seq 1 250", with: "echo 'FAIL!  : A::x() no'"))", \
+        tests = "qtest", replay = "touch '\(marks)/replayed'" }]
+        """, to: repo + "/.cortland/verify.toml")
+        try fixture.git("add", ".")
+        try fixture.git("commit", "-qm", "checks")
+        try start(sandbox: true)
+        try assertItsNestedSandboxStaysYours()
+        XCTAssertNotNil(mark("replayed"))
+    }
+
+    /// A worker commits a file that makes the check named box fail.
+    private func assertItsNestedSandboxStaysYours(line: UInt = #line) throws {
         try fixture.write("""
         touch boxed
         git add boxed && git commit -qm boxed
@@ -820,8 +844,11 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         let id = try addReady()
         _ = try ctl("queue", "start")
         try waitFor(id, .review)
-        XCTAssertEqual(item(id).reason, "checks failed (box): \(Queue.nestedSandboxReason)")
-        XCTAssertFalse(try taskText(id).contains("The checks failed after your report"), "nothing went to the worker")
+        XCTAssertEqual(item(id).reason, "checks failed (box): \(Queue.nestedSandboxReason)", line: line)
+        XCTAssertFalse(try taskText(id).contains("The checks failed after your report"), "nothing went to the worker", line: line)
+        let why = try json(ctl("queue", "why", id, "--json"), line: line)
+        XCTAssertEqual(why["headline"] as? String, "Checks failed: a tool couldn't start its own sandbox", "\(why)", line: line)
+        XCTAssertTrue((why["reason"] as? String)?.contains(Queue.nestedSandboxReason) == true, "\(why)", line: line)
     }
 
     func testOnlyTheOrdinaryFailureGoesBackAndTheNestedSandboxStaysYours() throws {

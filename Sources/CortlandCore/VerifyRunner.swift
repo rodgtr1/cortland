@@ -58,14 +58,18 @@ extension Verify {
         public var durationMs: Int
         public var lockWaitMs: Int
         public var lockName: String
+        /// All it printed, kept or not, had a tool's own sandbox refused.
+        public var nestedSandbox: Bool
 
-        public init(state: State, exitCode: Int, output: Data, durationMs: Int, lockWaitMs: Int = 0, lockName: String = "") {
+        public init(state: State, exitCode: Int, output: Data, durationMs: Int, lockWaitMs: Int = 0, lockName: String = "",
+                    nestedSandbox: Bool = false) {
             self.state = state
             self.exitCode = exitCode
             self.output = output
             self.durationMs = durationMs
             self.lockWaitMs = lockWaitMs
             self.lockName = lockName
+            self.nestedSandbox = nestedSandbox
         }
     }
 
@@ -191,7 +195,7 @@ extension Verify {
             if ended.state == .failed && !command.tests.isEmpty {
                 c.tests = failingTests(stripAnsi(String(decoding: ended.output, as: UTF8.self)), format: command.tests)
             }
-            c.nestedSandbox = ended.state != .passed && Queue.hasNestedSandbox(String(decoding: ended.output, as: UTF8.self))
+            c.nestedSandbox = ended.state != .passed && ended.nestedSandbox
             c.reason = endReason(c, timeoutSeconds: options.timeoutSeconds, lockWaitSeconds: options.lockWaitSeconds)
             checks[i] = c
             // A failure with one test named may be an intermittent one: that
@@ -378,6 +382,7 @@ final class CheckProcess: @unchecked Sendable {
 
     private let outputLock = NSLock()
     private var output = Data()
+    private var nestedSandbox = Queue.NestedSandboxScan()
 
     init(queue: DispatchQueue) {
         self.queue = queue
@@ -467,6 +472,7 @@ final class CheckProcess: @unchecked Sendable {
                 if count <= 0 { break }
                 outputLock.lock()
                 output.append(contentsOf: buffer[0..<count])
+                nestedSandbox.read(buffer[0..<count])
                 if output.count > Verify.maxOutputBytes { output = output.suffix(Verify.maxOutputBytes) }
                 outputLock.unlock()
             }
@@ -565,10 +571,11 @@ final class CheckProcess: @unchecked Sendable {
         let state: Verify.State = waitExpired ? .waitTimedOut : timedOut ? .timedOut : exitCode == 0 ? .passed : .failed
         outputLock.lock()
         let data = output
+        let nested = nestedSandbox.found
         outputLock.unlock()
         doneCallback?(Verify.Ended(state: state, exitCode: (timedOut || waitExpired) ? -1 : exitCode, output: data,
                                    durationMs: now - startedAt, lockWaitMs: clock?.waitedMs(now: now) ?? 0,
-                                   lockName: clock?.lockName ?? ""))
+                                   lockName: clock?.lockName ?? "", nestedSandbox: nested))
     }
 
     private static func withCStrings<R>(_ strings: [String], _ body: (UnsafePointer<UnsafeMutablePointer<CChar>?>) -> R) -> R {

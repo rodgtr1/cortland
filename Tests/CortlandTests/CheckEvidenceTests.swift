@@ -100,6 +100,9 @@ final class CheckEvidenceTests: XCTestCase {
         let checks = runChecks([Verify.Command(name: "box", command: denial + "; false"),
                                 Verify.Command(name: "passes", command: denial), Verify.Command(name: "plain", command: "false")])
         XCTAssertFalse(checks[0].outputTail.contains("sandbox_apply"))
+        // More than is kept as it's read, too.
+        let long = runChecks([Verify.Command(name: "long", command: denial + "; yes | head -c \(Verify.maxOutputBytes * 2); false")])
+        XCTAssertTrue(long[0].nestedSandbox)
         XCTAssertEqual(try json(Verify.CheckJSON(checks[0]))["nested_sandbox"] as? Bool, true)
         XCTAssertNil(try json(Verify.CheckJSON(checks[1]))["nested_sandbox"])
         XCTAssertNil(try json(Verify.CheckJSON(checks[2]))["nested_sandbox"])

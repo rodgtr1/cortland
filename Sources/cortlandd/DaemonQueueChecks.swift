@@ -427,6 +427,10 @@ extension DaemonServer {
             tail = o.tail
             let pass = (res["failed"]?.intValue ?? 0) == 0 && o.failed.isEmpty && o.waited.isEmpty
                 && o.intermittent.isEmpty && res["status"]?.stringValue != "failed"
+            // A check whose tool couldn't start its own sandbox is yours: never sent to the worker.
+            let nested = it.ranSandboxed != "true" ? [] : checks.filter { $0.nestedSandbox == true }.map(\.name)
+            let nestedReason = nested.isEmpty ? ""
+                : "checks failed (\(nested.joined(separator: ", "))): \(Queue.nestedSandboxReason)"
             if evidence.inputsChanged {
                 // About neither version: not a pass or a failure. Yours, to run again.
                 it.autoRounds = Queue.maxAutoRounds
@@ -443,10 +447,10 @@ extension DaemonServer {
                 // A lock wait gave up, or a test failed and passed alone: nothing for the worker to change.
                 it.autoRounds = Queue.maxAutoRounds
                 it.checksDetail = (o.intermittent + o.waited).joined(separator: "; ")
-                Queue.apply(&it, .checksFail, reason: o.intermittent.isEmpty
+                Queue.apply(&it, .checksFail, reason: !nested.isEmpty ? nestedReason : o.intermittent.isEmpty
                     ? "checks couldn't finish: \(it.checksDetail)"
                     : "checks failed, suspected intermittent: \(it.checksDetail)")
-                outcome = o.intermittent.isEmpty ? "waited" : "intermittent"
+                outcome = !nested.isEmpty ? "nested_sandbox" : o.intermittent.isEmpty ? "waited" : "intermittent"
             } else {
                 // Only regressions go back to the worker; the rest are the review's and yours.
                 let cmp = base ?? BaseComparison.compare(itemChecks: checks, base: nil, baseCommit: it.baseCommit,
@@ -454,10 +458,6 @@ extension DaemonServer {
                 comparison = Self.encodedJSON(cmp)
                 let detail = cmp.failures.map { "\($0.label): \($0.kind) (\($0.why))" }
                 it.checksDetail = (detail.isEmpty ? o.failed + o.intermittent + o.waited : detail).joined(separator: "; ")
-                // A check whose tool couldn't start its own sandbox is yours: never sent to the worker.
-                let nested = it.ranSandboxed != "true" ? [] : checks.filter { $0.nestedSandbox == true }.map(\.name)
-                let nestedReason = nested.isEmpty ? ""
-                    : "checks failed (\(nested.joined(separator: ", "))): \(Queue.nestedSandboxReason)"
                 var repair = cmp
                 repair.failures.removeAll { nested.contains($0.check) }
                 if repair.hasRegression {
@@ -472,7 +472,7 @@ extension DaemonServer {
                     Queue.apply(&it, .checksFail, reason: !nested.isEmpty ? nestedReason
                         : "checks failed, nothing shown new against the base "
                         + "\(it.baseCommit.isEmpty ? "(none pinned)" : String(it.baseCommit.prefix(12))): \(cmp.summary)")
-                    outcome = cmp.labels("unknown").isEmpty ? "not_new" : "unknown"
+                    outcome = !nested.isEmpty ? "nested_sandbox" : cmp.labels("unknown").isEmpty ? "not_new" : "unknown"
                 }
             }
         }

@@ -810,7 +810,7 @@ public enum Verify {
         /// identifiers only.
         public var tests: [String] = []
         /// It failed, and a tool in it couldn't start its own sandbox
-        /// (`Queue.nestedSandboxReason`): read from all the output kept.
+        /// (`Queue.nestedSandboxReason`): whether or not that output was kept.
         public var nestedSandbox = false
         /// The replay of one failing test (Command.replay): the test, and how
         /// it ended (queued: none ran; running: running now).
