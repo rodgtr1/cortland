@@ -36,9 +36,10 @@ public enum SandboxAgy {
     static let settings = ["settings.json", "bin", "builtin", "updater"]
     /// agy's own server and terminals: each pane's agy runs in its own sandbox only.
     static let privateState = ["daemon", "persistent_terminals"]
-    /// Every project's conversations and what's kept of them, and the login.
+    /// Every project's conversations and what's kept of them, such as the cache's list
+    /// of their titles, and the login.
     static func isPrivate(_ name: String) -> Bool {
-        ["conversations", "brain", "implicit", "annotations", "scratch", "media_cas", "log", "cli.log", login].contains(name)
+        ["conversations", "brain", "implicit", "annotations", "scratch", "media_cas", "log", "cli.log", "cache", login].contains(name)
             || ["history.jsonl", "conversation_summaries.db", "jetbox_summaries_proto.pb"].contains { name.hasPrefix($0) }
     }
     /// Of Antigravity's other apps, whose conversations agy doesn't use.

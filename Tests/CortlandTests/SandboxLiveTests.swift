@@ -722,6 +722,10 @@ final class SandboxLiveTests: XCTestCase {
         try fixture.write("THEIRS", to: dots + "/agy/talks/\(theirs).db")
         try fixture.write("THEIRS", to: dots + "/agy/brains/\(theirs)/log")
         try fixture.write(#"{"token":{"access_token":"AGY","refresh_token":"R"}}"#, to: dots + "/agy/login")
+        // agy's cache: what it last had open, and every project's conversation titles.
+        try fixture.write("THEIRS", to: dots + "/agy/cache/last_conversations.json")
+        try fixture.write("THEIRS", to: dots + "/agy/cache/conversation_metadata.json")
+        try fixture.write("ONBOARDED", to: dots + "/agy/cache/onboarding.json")
         for folder in [codex, agy] { try fixture.makeFolder(folder) }
         for (folder, names) in kept {
             for name in names {
@@ -733,18 +737,23 @@ final class SandboxLiveTests: XCTestCase {
             (codex + "/sessions", "codex/talks"), (codex + "/auth.json", "codex/login.json"), (codex + "/history.jsonl", "codex/history"),
             (codex + "/state_5.sqlite", "codex/state"), (codex + "/AGENTS.md", "codex/AGENTS.md"),
             (agy + "/conversations", "agy/talks"), (agy + "/brain", "agy/brains"), (agy + "/antigravity-oauth-token", "agy/login"),
-            (agy + "/settings.json", "agy/settings.json"),
+            (agy + "/settings.json", "agy/settings.json"), (agy + "/cache", "agy/cache"),
         ] { XCTAssertEqual(symlink(dots + "/" + target, link), 0) }
 
         let mine = pane(app, id: "mine")
         for path in ["codex/talks/" + file(2), "codex/talks/" + file(1), "codex/login.json", "codex/history", "codex/state",
-                     "agy/talks/\(theirs).db", "agy/brains/\(theirs)/log", "agy/login"] + kept.values.joined().map({ "kept/" + $0 }) {
+                     "agy/talks/\(theirs).db", "agy/brains/\(theirs)/log", "agy/login",
+                     "agy/cache/last_conversations.json", "agy/cache/conversation_metadata.json"] + kept.values.joined().map({ "kept/" + $0 }) {
             for script in ["cat ~/dots/\(path)", "echo x >> ~/dots/\(path)", "ln ~/dots/\(path) got"] { try assertDenied(script, mine) }
         }
-        for script in ["ls ~/dots/codex/talks", "ls ~/.codex/sessions/", "cat ~/.codex/auth.json", "ls ~/dots/agy/brains"] { try assertDenied(script, mine) }
+        for script in ["ls ~/dots/codex/talks", "ls ~/.codex/sessions/", "cat ~/.codex/auth.json", "ls ~/dots/agy/brains", "ls ~/dots/agy/cache",
+                       "cat ~/.gemini/antigravity-cli/cache/conversation_metadata.json"] { try assertDenied(script, mine) }
         // The settings beside them stay.
         XCTAssertEqual(try run("cat ~/dots/codex/AGENTS.md \"$CODEX_HOME/AGENTS.md\"", mine).output, "RULESRULES")
         XCTAssertEqual(try run("cat ~/dots/agy/settings.json \"$CORTLAND_AGY_DIR/antigravity-cli/settings.json\"", mine).output, "{}{}")
+        // agy's own cache, with what it asks on its first run.
+        XCTAssertEqual(try run("cd \"$CORTLAND_AGY_DIR/antigravity-cli/cache\" && echo MINE > last_conversations.json && cat onboarding.json last_conversations.json && ls",
+                               mine).output, "ONBOARDEDMINE\nlast_conversations.json\nonboarding.json\n")
 
         // Codex's own, inside and out.
         XCTAssertEqual(try run("cd \"$CODEX_HOME/sessions\" && find . -type f && echo more >> \(file(1))", mine).output, "./\(file(1))\n")
