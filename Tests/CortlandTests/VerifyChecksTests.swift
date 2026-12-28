@@ -694,6 +694,14 @@ final class VerifyChecksTests: XCTestCase {
         end?(Verify.Ended(state: .passed, exitCode: 0, output: Data(), durationMs: 1))
         XCTAssertEqual(ended?.state, .passed)
         XCTAssertFalse(try isRefused(first), "gone with the check")
+        XCTAssertEqual(ended?.output, Data(), "nothing to say of a pass")
+
+        // A check that fails says what its sandbox refused.
+        _ = spawner(request, { _ in }, { ended = $0 })
+        XCTAssertTrue(try isRefused(try port()))
+        end?(Verify.Ended(state: .failed, exitCode: 1, output: Data("no".utf8), durationMs: 1))
+        XCTAssertEqual(String(decoding: ended?.output ?? Data(), as: UTF8.self),
+                       "no\nCortland: its sandbox refused b.test (allow_hosts in config.toml).\n")
 
         let cancel = spawner(request, { _ in }, { _ in XCTFail("it was cancelled") })
         let second = try port()

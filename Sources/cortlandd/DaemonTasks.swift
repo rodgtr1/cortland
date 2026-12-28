@@ -2142,7 +2142,7 @@ extension DaemonServer {
 
         let sessionId = sessions[paneId] == nil ? paneId : UUID().uuidString.lowercased()
         let session = registerSpawnedSession(id: sessionId, child: started.child, request: spawnReq)
-        session.proxy = started.proxy
+        setProxy(started.proxy, of: session)
         // No window has a pane for it: its checks run here.
         session.paneless = true
         pushStateEvent([

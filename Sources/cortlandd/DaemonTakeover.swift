@@ -144,6 +144,7 @@ extension DaemonServer {
         // Typed and not sent, or mail typed in and not yet taken: the next
         // cortlandd holds the pane's mail from the start.
         if s.hasUnsentInput { agent["inputDraft"] = .bool(true) }
+        if !s.refusedHosts.isEmpty { agent["refusedHosts"] = .object(s.refusedHosts.json) }
         obj["agentState"] = .object(agent)
         return obj
     }
@@ -450,6 +451,10 @@ extension DaemonServer {
             session.logPath = agent["logPath"]?.stringValue
             session.reportedAgent = agent["agent"]?.stringValue
             if agent["inputDraft"]?.boolValue == true { session.typedInput.markUnknown() }
+            session.refusedHosts = RefusedHosts(json: agent["refusedHosts"]?.objectValue ?? [:])
+            // What this turn has seen so far isn't known: only a network error on
+            // its screen can say a refusal stopped it.
+            session.networkTurn.restart(received: true)
         }
         if exited {
             if session.agentState == .working { session.agentState = .idle }
@@ -461,7 +466,7 @@ extension DaemonServer {
         guard live else { return }
         // Where its profile lets it go. Without it, it reaches nothing: never more.
         do {
-            session.proxy = try openProxy(session.meta)?.proxy
+            setProxy(try openProxy(session.meta)?.proxy, of: session)
         } catch {
             DaemonLog.write("pane \(session.paneId) is offline: \(error)")
         }

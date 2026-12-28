@@ -86,6 +86,8 @@ struct EgressRelay {
     private var ended = false
     /// And all of it passed on.
     private(set) var isDone = false
+    /// What was read so far, `first` aside.
+    private(set) var bytesRead = 0
 
     var wantsRead: Bool { !ended && begin == end }
     var wantsWrite: Bool { begin < end }
@@ -108,6 +110,7 @@ struct EgressRelay {
                 if n < 0, errno == EAGAIN { break }
                 begin = 0
                 end = max(n, 0)
+                bytesRead += end
                 ended = n <= 0  // the end, or a broken connection
             }
             while begin < end {

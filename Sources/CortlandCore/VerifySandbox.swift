@@ -145,6 +145,8 @@ extension Verify {
             }
             return { request, lock, done in
                 let proxy = EgressProxy(hosts: AllowedHosts.parse(hosts).hosts)
+                var refused = RefusedHosts()
+                proxy.onRefused = { refused.add($0, port: $1) }
                 do {
                     let access = try proxy.start()
                     let release = runProxy(proxy.loop)
@@ -157,6 +159,11 @@ extension Verify {
                     request.environment.merge(access.environment) { $1 }
                     let cancel = spawn(request, lock) { ended in
                         close()
+                        var ended = ended
+                        if ended.state != .passed, !refused.isEmpty {
+                            let names = refused.hosts.map(\.entry).joined(separator: ", ")
+                            ended.output += Data("\nCortland: its sandbox refused \(names) (allow_hosts in config.toml).\n".utf8)
+                        }
                         done(ended)
                     }
                     return {

@@ -39,6 +39,11 @@ public final class EgressProxy {
     typealias Connector = (_ address: EgressAddress, _ port: UInt16) -> Result<Int32, EgressError>
 
     public let loop = EgressLoop()
+    /// Each time it refuses this pane a host (403): which one, and nothing else of
+    /// the request. The name is as it was sent, checked only by `RefusedHosts`.
+    public var onRefused: ((_ host: String, _ port: UInt16) -> Void)?
+    /// Each time a listed host has sent something.
+    public var onReceived: (() -> Void)?
     fileprivate let hosts: AllowedHosts
     fileprivate let resolver: Resolver
     fileprivate let connector: Connector
@@ -201,6 +206,8 @@ struct EgressRequest {
     struct Refusal: Error {
         let status: Int
         let why: String
+        /// Whom it asked for, when that's what is refused.
+        var target: (host: String, port: UInt16)?
     }
 
     /// `head` is everything before the blank line. Only the request line counts
@@ -245,7 +252,8 @@ struct EgressRequest {
         }
         let name = words[1][..<colon]
         if AllowedHosts.looksLikeAddress(name) {
-            throw Refusal(status: 403, why: "Addresses aren't allowed, only listed host names")
+            throw Refusal(status: 403, why: "Addresses aren't allowed, only listed host names",
+                          target: (String(decoding: name, as: UTF8.self), port))
         }
         guard AllowedHosts.isHostName(name) else { throw Refusal(status: 400, why: "Malformed host name") }
         host = String(decoding: name, as: UTF8.self).lowercased()
@@ -306,6 +314,11 @@ final class EgressConnection {
         state = .answered
         watch(client, read: true)
         startTimer(1000)
+    }
+
+    private func refuse(_ why: String) {
+        proxy.onRefused?(host, port)
+        answer(403, why)
     }
 
     private static func name(of status: Int) -> String {
@@ -395,12 +408,13 @@ final class EgressConnection {
             let request = try EgressRequest(input[..<end])
             (host, port) = (request.host, request.port)
         } catch {
+            if let target = error.target { proxy.onRefused?(target.host, target.port) }
             return answer(error.status, error.why)
         }
         input.removeFirst(end + 4)
         // Before the lookup: that alone would tell a name's DNS server something.
         guard proxy.hosts.allows(host, port: port) else {
-            return answer(403, "\(host):\(port) isn't on the list of allowed hosts")
+            return refuse("\(host):\(port) isn't on the list of allowed hosts")
         }
         startTimer(proxy.limits.openMs)
         lookup = proxy.resolver(host, loop) { [weak self] found in self?.resolved(found) }
@@ -410,7 +424,7 @@ final class EgressConnection {
         guard state == .opening else { return }  // it took too long
         if found.isEmpty { return answer(502, "\(host) couldn't be found") }
         addresses = found.filter(\.isPublic).prefix(EgressProxy.maxAddressesTried)
-        if addresses.isEmpty { return answer(403, "\(host) has no public address") }
+        if addresses.isEmpty { return refuse("\(host) has no public address") }
         tryNextAddress()
     }
 
@@ -458,7 +472,9 @@ final class EgressConnection {
 
     private func relay() {
         let sent = out.pump(from: client, to: server)
+        let before = back.bytesRead
         let received = back.pump(from: server, to: client)
+        if back.bytesRead > before { proxy.onReceived?() }
         if out.isDone && back.isDone { return finish() }
         // Quiet is fine while both sides are open; once one has finished, the
         // other may never say it has too.

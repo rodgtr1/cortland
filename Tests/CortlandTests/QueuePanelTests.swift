@@ -602,6 +602,50 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertNil(button(other.view, "Re-run unsandboxed"))
     }
 
+    func testAHostTheSandboxRefusedSaysHowToAllowIt() throws {
+        let d = FakeDaemon()
+        let pane = UUID()
+        let line = #"allow_hosts = ["api.anthropic.com", "registry.npmjs.org"]"#
+        var it: [String: Any] = [
+            "id": "q1", "state": "blocked", "title": "D", "reason": "sandbox denied: registry.npmjs.org", "blocked_kind": "sandbox",
+            "denied_host": "registry.npmjs.org", "network_mode": "listed", "pane": pane.uuidString.lowercased(),
+            "refused_hosts": [["host": "registry.npmjs.org", "port": 443, "count": 2, "config_line": line, "config_table": "[sandbox]"]],
+        ]
+        d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
+        let (vc, _) = panel(d, items: [it], status: ["sandboxed": true])
+        vc.openDrawer("q1")
+        var shown = texts(vc.view)
+        for text in ["THE SANDBOX REFUSED A HOST THE WORKER NEEDS", "The worker stopped at registry.npmjs.org.",
+                     "registry.npmjs.org:443 \u{B7} refused 2 times", "To allow it, under [sandbox]:", line, "Copy",
+                     "on, network: only listed hosts"] {
+            XCTAssertTrue(shown.contains(text), "\(text): \(shown)")
+        }
+        XCTAssertEqual(shown.filter { $0 == line }.count, 1, "said once")
+        XCTAssertNil(button(vc.view, "Allow a folder\u{2026}"))
+        try XCTUnwrap(button(vc.view, "Run again")).performClick(nil)
+        let retry = d.asked.last { $0["action"] as? String == "queue_retry" }
+        XCTAssertEqual(retry?["id"] as? String, "q1")
+        XCTAssertNil(retry?["unsandboxed"])
+        try XCTUnwrap(button(vc.view, "Re-run unsandboxed")).performClick(nil)
+        XCTAssertEqual(d.asked.last { $0["action"] as? String == "queue_retry" }?["unsandboxed"] as? Bool, true)
+
+        // Still running, it only lists them, and follows its pane's.
+        it["state"] = "running"
+        for key in ["reason", "blocked_kind", "denied_host", "refused_hosts"] { it[key] = nil }
+        d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
+        let (running, _) = panel(d, items: [it], status: ["sandboxed": true])
+        running.openDrawer("q1")
+        XCTAssertFalse(texts(running.view).contains("HOSTS ITS SANDBOX REFUSED"))
+        it["refused_hosts"] = [["host": "10.0.0.1", "port": 80, "count": 1, "note": "An address can't be allowed, only a host name."]]
+        d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
+        NotificationCenter.default.post(name: .paneSandboxChanged, object: pane)
+        shown = texts(running.view)
+        for text in ["HOSTS ITS SANDBOX REFUSED", "10.0.0.1:80 \u{B7} refused once", "An address can't be allowed, only a host name."] {
+            XCTAssertTrue(shown.contains(text), "\(text): \(shown)")
+        }
+        XCTAssertNil(button(running.view, "Run again"))
+    }
+
     func testRunnerAddAndPlanWork() {
         let d = FakeDaemon()
         let (vc, spy) = panel(d, items: [["id": "q1", "state": "draft", "title": "D"]],

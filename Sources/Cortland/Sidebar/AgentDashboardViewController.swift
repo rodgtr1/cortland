@@ -92,6 +92,10 @@ final class AgentDashboardViewController: NSViewController {
         var task: String? = nil
         var repo: String = ""
         var branch: String? = nil
+        /// "Sandboxed · listed hosts · 2 refused"; nil when it isn't.
+        var sandbox: String? = nil
+        /// Its sandbox refused it a host.
+        var wasRefused = false
         /// What it last told its lead, else its session title.
         var lastReply: String? = nil
         var usage: TranscriptUsage? = nil
@@ -247,6 +251,12 @@ final class AgentDashboardViewController: NSViewController {
             self,
             selector: #selector(agentStateChanged),
             name: .headlessWorkersChanged,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(agentStateChanged),
+            name: .paneSandboxChanged,
             object: nil
         )
         NotificationCenter.default.addObserver(
@@ -493,7 +503,8 @@ final class AgentDashboardViewController: NSViewController {
             files: turnFiles,
             checks: VerifyModel.shared?.paneChecks ?? [:],
             headless: delegate?.agentDashboardHeadless(self) ?? [],
-            risks: Self.riskSummaries(tabs)
+            risks: Self.riskSummaries(tabs),
+            refusals: TerminalViewController.refusals
         )
         addProofs(&rows, tabs: tabs)
         apply(AgentInbox.sort(rows))
@@ -562,8 +573,12 @@ final class AgentDashboardViewController: NSViewController {
         files: TurnChangedFilesStore,
         checks: [UUID: VerifyModel.PaneChecks] = [:],
         headless: [HeadlessEntry] = [],
-        risks: [UUID: RiskRowSummary] = [:]
+        risks: [UUID: RiskRowSummary] = [:],
+        refusals: [UUID: Refusals] = [:]
     ) -> [Row] {
+        func sandboxLabel(_ paneID: UUID, _ sandbox: PaneLaunch.SandboxState?) -> String? {
+            sandbox.map { PaneHeaderView.sandboxLabel($0, refusals[paneID] ?? Refusals()) }
+        }
         var ledBy: [UUID: TabTaskSummary] = [:]
         var workerOf: [UUID: (task: TabTaskSummary, worker: TabTaskSummary.Worker)] = [:]
         for task in tabs.compactMap(\.task) {
@@ -609,6 +624,8 @@ final class AgentDashboardViewController: NSViewController {
                     task: task.map { $0.title.isEmpty ? $0.id : "\($0.id) · \($0.title)" },
                     repo: directory.isEmpty ? "" : URL(fileURLWithPath: directory).lastPathComponent,
                     branch: pane.gitBranch.flatMap { $0.isEmpty ? nil : $0 },
+                    sandbox: sandboxLabel(pane.id, pane.terminalViewController?.sandbox),
+                    wasRefused: refusals[pane.id] != nil,
                     lastReply: lastReply.isEmpty ? nil : lastReply,
                     usage: telemetry?.usage,
                     cost: telemetry?.costUSD,
@@ -643,6 +660,8 @@ final class AgentDashboardViewController: NSViewController {
                 task: assigned.map { $0.task.title.isEmpty ? $0.task.id : "\($0.task.id) · \($0.task.title)" },
                 repo: repo,
                 branch: worker.branch,
+                sandbox: sandboxLabel(worker.paneID, worker.sandbox),
+                wasRefused: refusals[worker.paneID] != nil,
                 lastReply: lastReply.isEmpty ? nil : lastReply,
                 usage: entry.telemetry?.usage,
                 cost: entry.telemetry?.costUSD,
@@ -1051,12 +1070,13 @@ extension AgentDashboardViewController: NSTableViewDelegate {
     }
 
     /// The lines a row shows below its title, in order.
-    private enum Line { case status, placeAndUsage, reply, files, headlessChecks, risk, proof, workerProof(ProofCenter.Kept), contextBar }
+    private enum Line { case status, placeAndUsage, sandbox, reply, files, headlessChecks, risk, proof, workerProof(ProofCenter.Kept), contextBar }
 
     private static func lines(for row: Row) -> [Line] {
         let nested = row.depth > 0
         var lines: [Line] = [.status]
         if !placeAndUsageText(row).isEmpty { lines.append(.placeAndUsage) }
+        if row.sandbox != nil { lines.append(.sandbox) }
         if row.lastReply != nil { lines.append(.reply) }
         if !nested && row.files.count > 0 { lines.append(.files) }
         if row.headlessChecks != nil { lines.append(.headlessChecks) }
@@ -1079,7 +1099,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         var height: CGFloat = (nested ? 3 : 5) + lineHeight(fonts.title) + (nested ? 5 : 8)
         for line in lines(for: row) {
             switch line {
-            case .status, .placeAndUsage: height += spacing + lineHeight(fonts.line)
+            case .status, .placeAndUsage, .sandbox: height += spacing + lineHeight(fonts.line)
             case .reply: height += spacing + lineHeight(fonts.reply)
             case .files, .headlessChecks, .risk, .proof, .workerProof: height += spacing + lineHeight(SidebarText.font(11))
             case .contextBar: height += contextBarGap(nested: nested) + contextBarHeight(nested: nested)
@@ -1200,6 +1220,9 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 let usage = label(Self.placeAndUsageText(rowData), font: fonts.line, color: AppTheme.secondaryText)
                 usage.toolTip = rowData.usage.map(Self.telemetryTooltip)
                 view = usage
+            case .sandbox:
+                view = label(rowData.sandbox ?? "", font: fonts.line, color: rowData.wasRefused ? AppTheme.warning : AppTheme.secondaryText)
+                if rowData.wasRefused { view.toolTip = "Its pane's label lists the hosts, and how to allow each" }
             case .reply:
                 view = label("“\(rowData.lastReply ?? "")”", font: fonts.reply, color: AppTheme.secondaryText)
             case .files:

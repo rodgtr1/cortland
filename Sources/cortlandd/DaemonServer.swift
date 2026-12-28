@@ -87,6 +87,10 @@ final class Session {
     weak var client: Client?
     /// Its way out, when it's limited to listed hosts.
     var proxy: PaneProxy?
+    /// The hosts it refused, for as long as the session is kept, and what it saw
+    /// this turn (for a queue worker or reviewer that stops).
+    var refusedHosts = RefusedHosts()
+    var networkTurn = NetworkTurn()
     /// Set when the child exits with no client attached.
     var exit: (code: Int32, at: Int)?
 
@@ -402,6 +406,8 @@ final class DaemonServer {
     var sandboxConfig = SandboxConfig()
     /// By `EgressLoop.descriptor` (`runProxy`).
     var proxyLoops: [Int32: EgressLoop] = [:]
+    /// Sessions whose `refused_hosts` event is on its way.
+    var refusedToPush: Set<String> = []
     /// Heavy checks: at most `[queue] heavy_checks` at once per repository
     /// (DaemonGate.swift).
     var checkGate = CheckGate()
@@ -922,7 +928,7 @@ final class DaemonServer {
         }
         let child = started.child
         let session = registerSpawnedSession(id: id, child: child, request: request)
-        session.proxy = started.proxy
+        setProxy(started.proxy, of: session)
         detach(client)
         session.client = client
         client.sessionId = id

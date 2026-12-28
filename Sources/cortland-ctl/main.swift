@@ -1424,6 +1424,9 @@ struct CortlandCtl {
                               the closest listed folder above a path decides
                               network_mode is open, listed (only the hosts in
                               allow_hosts) or offline
+                              refused_hosts: the hosts its sandbox refused, each with
+                              its port, how often, and the config.toml line that would
+                              allow it (only the person can add it)
           pane rename <pane> [name]                        name a pane; no name clears it
           pane focus|close <pane>
           pane send-text <pane> <text> | send-key <pane> <key> | run <pane> <command>
@@ -1560,7 +1563,8 @@ struct CortlandCtl {
           queue retry <id> [--unsandboxed]                 yours: review|blocked|stale → ready: a fresh run, in a
                                                            new worktree and branch
           queue allow <id> <path>                          yours, after "sandbox denied": let this item's
-                                                           sandbox write <path>, and run it again
+                                                           sandbox write <path>, and run it again (a host
+                                                           goes in allow_hosts in config.toml, then retry)
           queue decide <id>                                while the agent reviews it: stop the reviewer, and
                                                            the item is yours
           queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->

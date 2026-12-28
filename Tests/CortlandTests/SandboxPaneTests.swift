@@ -855,6 +855,10 @@ final class SandboxDaemonLiveTests: XCTestCase {
         XCTAssertEqual(info["allow_hosts"] as? [String], ["example.com"])
         try assertOnlyExampleCom(pane, "before")
         let port = try proxyPort(pane)
+        info = try self.info(pane)
+        let refused = try XCTUnwrap(info["refused_hosts"] as? [[String: Any]], "\(info)")
+        XCTAssertEqual(refused.map { "\($0["host"] ?? ""):\($0["port"] ?? "")" }, ["example.com:8443", "www.iana.org:443"])
+        XCTAssertEqual(refused.last?["config_line"] as? String, #"allow_hosts = ["example.com", "www.iana.org"]"#)
 
         func assertChecks(line: UInt = #line) throws {
             let reply = try ctl(["verify", "--pane", pane, "--wait"]).output
@@ -862,6 +866,7 @@ final class SandboxDaemonLiveTests: XCTestCase {
             let checks = try XCTUnwrap(((answer["result"] as? [String: Any]) ?? answer)["checks"] as? [[String: Any]], reply)
             XCTAssertEqual(checks.map { $0["state"] as? String }, ["passed", "failed", "failed"], reply, line: line)
             XCTAssertTrue((checks[1]["output"] as? String ?? reply).contains("403"), reply, line: line)
+            XCTAssertTrue(reply.contains("Cortland: its sandbox refused www.iana.org (allow_hosts in config.toml)."), reply, line: line)
         }
         try assertChecks()
 
