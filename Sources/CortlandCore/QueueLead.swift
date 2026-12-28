@@ -86,6 +86,17 @@ extension Queue {
         return note.hasPrefix("Waiting") ? "held" : "unconfirmed"
     }
 
+    /// The question an unsent note is about is settled: the note goes.
+    public static func clearUnsentQuestion(_ it: inout QueueItem) {
+        if it.unsent == "question" { clearUnsent(&it) }
+    }
+
+    public static func clearUnsent(_ it: inout QueueItem) {
+        it.unsent = ""
+        it.unsentPane = ""
+        it.unsentNote = ""
+    }
+
     /// Where a blocked item's worker question goes. Only a question
     /// (blockedKind "question") goes to a lead; prompts, sandbox denials and
     /// usage limits are always yours.

@@ -144,6 +144,7 @@ extension DaemonServer {
         // Typed and not sent, or mail typed in and not yet taken: the next
         // cortlandd holds the pane's mail from the start.
         if s.hasUnsentInput { agent["inputDraft"] = .bool(true) }
+        if s.mailLeftover != nil { agent["mailLeftover"] = .bool(true) }
         obj["agentState"] = .object(agent)
         return obj
     }
@@ -162,7 +163,13 @@ extension DaemonServer {
                 "workerPanes": .array(e.workerPanes.map { .string($0) }),
             ])
         })
-        obj["outbox"] = .object(mailOutbox.mapValues { .array($0.map { .string($0.envelope) }) })
+        // A queue item's with its tag, as on Linux: a question waiting for its
+        // lead's turn to end still waits for it afterwards.
+        obj["outbox"] = .object(mailOutbox.mapValues { .array($0.map { m in
+            guard m.tag.isQueue else { return .string(m.envelope) }
+            return .object(["envelope": .string(m.envelope), "root": .string(m.tag.root), "item": .string(m.tag.item),
+                            "kind": .string(m.tag.kind), "stamp": .string(m.tag.stamp)])
+        }) })
         if !windowEnv.isEmpty { obj["windowEnv"] = .array(windowEnv.map { .string($0) }) }
         if let v = windowTermProgramVersion { obj["windowTermProgramVersion"] = .string(v) }
         if let v = windowApprovalModeFilePath { obj["windowApprovalModeFilePath"] = .string(v) }
@@ -448,6 +455,8 @@ extension DaemonServer {
             session.logPath = agent["logPath"]?.stringValue
             session.reportedAgent = agent["agent"]?.stringValue
             if agent["inputDraft"]?.boolValue == true { session.typedInput.markUnknown() }
+            // What reached the box since isn't known: Cortland never presses Enter on it.
+            if agent["mailLeftover"]?.boolValue == true { session.mailLeftover = MailLeftover(touched: true) }
         }
         if exited {
             if session.agentState == .working { session.agentState = .idle }
@@ -486,8 +495,14 @@ extension DaemonServer {
                                             workerIds: strings("workerIds"), workerPanes: strings("workerPanes")))
         }
         for (pane, mails) in state["outbox"]?.objectValue ?? [:] {
-            let list = (mails.arrayValue ?? []).compactMap { $0.stringValue ?? $0.objectValue?["envelope"]?.stringValue }
-            if !list.isEmpty { mailOutbox[pane] = list.map { OutMail(envelope: $0) } }
+            let list = (mails.arrayValue ?? []).compactMap { mail -> OutMail? in
+                if let envelope = mail.stringValue { return OutMail(envelope: envelope) }
+                guard let o = mail.objectValue, let envelope = o["envelope"]?.stringValue else { return nil }
+                func text(_ key: String) -> String { o[key]?.stringValue ?? "" }
+                return OutMail(envelope: envelope, tag: MailTag(root: text("root"), item: text("item"), kind: text("kind"),
+                                                                stamp: text("stamp")))
+            }
+            if !list.isEmpty { mailOutbox[pane] = list }
         }
         if let env = state["windowEnv"]?.arrayValue { windowEnv = env.compactMap(\.stringValue) }
         windowTermProgramVersion = state["windowTermProgramVersion"]?.stringValue ?? windowTermProgramVersion

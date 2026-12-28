@@ -131,16 +131,20 @@ while True:
     /// what is typed to it in leads/<pane>.json and, on each message, starts
     /// its turn and does what leadmode says: answer, escalate, stale (answer
     /// with a wrong --for), silent (takes it, replies nothing), ignore (never
-    /// starts a turn on it) or "key <key>" (nudged, it answers with that
-    /// --for). Asked for a draft, it drafts.
+    /// starts a turn on it), swallow (the first Enter is lost: the message
+    /// stays in its box until the next one), late (starts its turn after 2 s)
+    /// or "key <key>" (nudged, it answers with that --for). Asked for a
+    /// draft, it drafts. It ends a turn only once the file "hold" is gone or
+    /// says something else than when the turn began, and notes in "early"
+    /// whether anything was typed meanwhile.
     private static let leadScript = #"""
 #!/usr/bin/python3
-import json, os, re, socket, sys, time
+import json, os, re, select, socket, sys, time
 root = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
 pane = os.environ.get("CORTLAND_PANE_ID", "")
 sock_path = os.environ.get("CORTLAND_SOCKET_PATH", "")
 record = os.path.join(root, "leads", pane + ".json")
-state = {"argv": sys.argv, "typed": [], "replies": []}
+state = {"argv": sys.argv, "typed": [], "replies": [], "early": False}
 def save():
     with open(record + ".tmp", "w") as f: json.dump(state, f)
     os.replace(record + ".tmp", record)
@@ -162,6 +166,11 @@ def ipc(obj):
     return json.loads(data.split(b"\n", 1)[0] or b"{}")
 def status(st):
     ipc({"action": "agent_status", "status": st, "protocol_version": 2})
+def hold():
+    try:
+        return open(os.path.join(root, "hold")).read()
+    except FileNotFoundError:
+        return ""
 save()
 status("done")
 buf = []
@@ -170,11 +179,14 @@ for line in sys.stdin:
     state["typed"].append(line.rstrip("\n"))
     save()
     buf.append(line)
-    if "</cortland>" not in line: continue
     msg = "".join(buf)
-    buf = []
+    if "</cortland>" not in msg: continue
     mode = open(os.path.join(root, "leadmode")).read().strip()
+    if mode == "swallow" and line.strip(): continue
+    buf = []
     if mode == "ignore": continue
+    if mode == "late": time.sleep(2)
+    held = hold()
     status("busy")
     time.sleep(0.2)
     m = re.search(r'queue="(q[a-z2-9]{4})"', msg)
@@ -204,6 +216,11 @@ for line in sys.stdin:
         state["replies"].append(ipc({"action": "queue_draft", "id": m.group(1), "text": "Blue, as the plan says.",
                                      "why": "The plan picked blue."}))
     save()
+    while held and hold() == held:
+        if select.select([0], [], [], 0.05)[0]:
+            state["early"] = True
+            save()
+            time.sleep(0.05)
     status("done")
 """#
 
@@ -909,5 +926,220 @@ for line in sys.stdin:
         it = item(repo, id)
         XCTAssertEqual(it.unsent, "")
         try waitUntil("the message is typed") { self.leadTyped(leadPane).contains("Second message.") }
+    }
+
+    // MARK: - A lead at work, and what Cortland left in its box
+
+    /// The lead's turns named `turn` last until the hold says something else.
+    private func holdTurn(_ turn: String) throws {
+        try turn.write(to: root.appendingPathComponent("hold"), atomically: true, encoding: .utf8)
+    }
+
+    /// The lead starts a turn that lasts until `endTurn` (or `holdTurn` of the next).
+    private func startLongTurn(_ repo: URL, _ pane: String) throws {
+        try holdTurn("first")
+        let sent = try ctl(["send", pane, "Work on this."], in: repo)
+        XCTAssertEqual(sent.code, 0, sent.err)
+        try waitUntil("the lead is at work") { self.agentState(pane) == "working" }
+    }
+
+    private func endTurn() throws {
+        try FileManager.default.removeItem(at: root.appendingPathComponent("hold"))
+    }
+
+    /// Keys the person presses in the pane: the bytes, as its window sends them.
+    private func press(_ pane: String, _ bytes: [UInt8]) throws {
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        windows.append(client)
+        try client.hello()
+        try client.send(.attach(AttachRequest(sessionId: try XCTUnwrap(leadSessions[pane]), cols: 200, rows: 50)))
+        _ = try client.next { if case .replayDone = $0 { return true } else { return nil } }
+        try client.send(.input(Data(bytes)))
+    }
+
+    /// The person answers the worker from the drawer.
+    private func answerWorker(_ repo: URL, _ pane: String) throws {
+        let sent = try ctl(["send", pane, "Green."], in: repo)
+        XCTAssertEqual(sent.code, 0, sent.err)
+    }
+
+    func testQuestionsForALeadAtWorkWaitForItsTurnToEndAndGoOneAfterTheOther() throws {
+        try startDaemon(queue: "max_running = 2\n", env: ["CORTLAND_DAEMON_MAIL_HUMAN_MS": "500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("silent")
+        let first = try addLed(repo, lead: leadPane)
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        try startLongTurn(repo, leadPane)
+        _ = try startAndAsk(repo, first)
+        _ = try startAndAsk(repo, second)
+        // Well past mailHumanMs: still the lead's, and nothing typed.
+        usleep(2_000_000)
+        for id in [first, second] {
+            let it = item(repo, id)
+            XCTAssertFalse(it.leadAsked.isEmpty, "\(id) is still the lead's")
+            XCTAssertEqual(it.leadDelivered, "", id)
+            XCTAssertEqual(it.leadNote, "", id)
+            XCTAssertEqual(it.unsent, "", id)
+        }
+        XCTAssertFalse(leadTyped(leadPane).contains("Which colour"))
+        XCTAssertEqual(leadRecord(leadPane)?["early"] as? Bool, false, "nothing is typed into a busy agent's box")
+
+        // Its turn ends: one is typed and taken; its turn on that holds the other.
+        try holdTurn("second")
+        try waitUntil("the lead took one question") {
+            [first, second].contains { !self.item(repo, $0).leadDelivered.isEmpty }
+        }
+        usleep(1_500_000)
+        XCTAssertEqual(leadKeys(leadPane).count, 1)
+        XCTAssertEqual(leadRecord(leadPane)?["early"] as? Bool, false)
+        try endTurn()
+        try waitUntil("the lead took both") {
+            [first, second].allSatisfy { !self.item(repo, $0).leadDelivered.isEmpty }
+        }
+        XCTAssertEqual(leadKeys(leadPane).count, 2)
+        for id in [first, second] {
+            let it = item(repo, id)
+            XCTAssertFalse(it.leadAsked.isEmpty, id)
+            XCTAssertEqual(it.leadNote, "", id)
+            XCTAssertEqual(it.unsent, "", id)
+        }
+    }
+
+    func testLeadTimeoutStillLimitsAQuestionWaitingForABusyLead() throws {
+        try startDaemon(queue: "lead_timeout = \"3s\"\n")
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        let id = try addLed(repo, lead: leadPane)
+        try startLongTurn(repo, leadPane)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("it's yours", timeout: 60) { self.item(repo, id).leadNote == "The lead didn't answer within 3s" }
+        try endTurn()
+        usleep(1_500_000)
+        XCTAssertFalse(leadTyped(leadPane).contains("Which colour"), "a question it no longer has isn't typed")
+    }
+
+    func testMailCortlandLeftInTheBoxIsSentAndTheNextQuestionGoesAfterIt() throws {
+        try startDaemon(queue: "max_running = 2\n",
+                        env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000", "CORTLAND_DAEMON_MAIL_HUMAN_MS": "3000"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("swallow")
+        let first = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, first)
+        try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
+
+        setLeadMode("silent")
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, second)
+        try waitUntil("the lead took the second") { !self.item(repo, second).leadDelivered.isEmpty }
+        XCTAssertEqual(item(repo, second).leadNote, "")
+        XCTAssertEqual(item(repo, second).unsent, "")
+        XCTAssertEqual(item(repo, first).unsent, "", "what was left is sent, so its card goes")
+        // Two messages, never one glued onto the other.
+        let typed = (leadRecord(leadPane)?["typed"] as? [String]) ?? []
+        XCTAssertEqual(typed.filter { $0.contains("<cortland") }.count, 2)
+        XCTAssertFalse(typed.contains { $0.contains("</cortland><cortland") }, "\(typed)")
+    }
+
+    func testAQuestionTheLeadTookLateDoesntHoldTheNextOne() throws {
+        try startDaemon(queue: "max_running = 2\n",
+                        env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000", "CORTLAND_DAEMON_MAIL_HUMAN_MS": "3000"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("late")
+        let first = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, first)
+        try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
+        try waitUntil("the lead starts on it late") { self.agentState(leadPane) == "working" }
+        try waitUntil("its turn ends") { self.agentState(leadPane) == "done" }
+
+        setLeadMode("silent")
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, second)
+        try waitUntil("the lead took the second") { !self.item(repo, second).leadDelivered.isEmpty }
+        XCTAssertEqual(item(repo, second).leadNote, "")
+        XCTAssertEqual(item(repo, first).unsent, "")
+    }
+
+    func testTheUnsentCardGoesOnceThePersonClearsTheBox() throws {
+        try startDaemon(env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("ignore")
+        let id = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("it may sit unsent") { self.item(repo, id).unsent == "question" }
+        // Neither a letter typed after it nor Esc empties the box; Ctrl+U does.
+        try press(leadPane, Array("x".utf8))
+        try press(leadPane, [0x1B])
+        usleep(500_000)
+        XCTAssertEqual(item(repo, id).unsent, "question")
+        try press(leadPane, [0x15])
+        try waitUntil("the card is gone") { self.item(repo, id).unsent.isEmpty }
+        XCTAssertEqual(item(repo, id).unsentNote, "")
+        XCTAssertEqual(item(repo, id).state, .blocked, "the question is still yours")
+    }
+
+    func testCortlandNeverSendsWhatItLeftOnceThePersonTypedThere() throws {
+        try startDaemon(queue: "max_running = 2\n",
+                        env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000", "CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("swallow")
+        let first = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, first)
+        try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
+        try press(leadPane, Array("x".utf8))
+        let before = leadTyped(leadPane)
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, second)
+        try waitUntil("the second is yours") { self.item(repo, second).leadNote.hasPrefix("Not sent to the lead (pane ") }
+        XCTAssertTrue(item(repo, second).leadNote.hasSuffix("): its input box may hold text nobody sent"))
+        XCTAssertEqual(leadTyped(leadPane), before, "no Enter, and nothing typed")
+        XCTAssertEqual(item(repo, first).unsent, "question")
+    }
+
+    func testTheUnsentCardGoesOnceTheQuestionIsAnswered() throws {
+        try startDaemon(env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("ignore")
+        let id = try addLed(repo, lead: leadPane)
+        let workerPane = try startAndAsk(repo, id)
+        try waitUntil("it may sit unsent") { self.item(repo, id).unsent == "question" }
+        try answerWorker(repo, workerPane)
+        try waitUntil("the item runs again") { self.item(repo, id).state == .running }
+        XCTAssertEqual(item(repo, id).unsent, "")
+        XCTAssertEqual(item(repo, id).unsentPane, "")
+        XCTAssertEqual(item(repo, id).unsentNote, "")
+    }
+
+    func testAQuestionWaitingForABusyLeadStillWaitsAfterCortlandUpdates() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("silent")
+        let id = try addLed(repo, lead: leadPane)
+        try startLongTurn(repo, leadPane)
+        _ = try startAndAsk(repo, id)
+        let old = try XCTUnwrap(processes.first)
+        let p = Process()
+        p.executableURL = old.executableURL
+        p.arguments = (old.arguments ?? []) + ["--takeover"]
+        p.environment = (old.environment ?? [:]).merging(["CORTLAND_DAEMON_BUILD_ID": "two"]) { $1 }
+        p.currentDirectoryURL = root
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        processes.append(p)
+        try waitUntil("the new cortlandd took over") {
+            !old.isRunning && DaemonSocket.isControlSocketAlive(self.controlSocketPath)
+        }
+        usleep(1_000_000)
+        XCTAssertFalse(leadTyped(leadPane).contains("Which colour"))
+        try endTurn()
+        try waitUntil("the lead took it") { !self.item(repo, id).leadDelivered.isEmpty }
+        XCTAssertEqual(leadRecord(leadPane)?["early"] as? Bool, false)
+        XCTAssertEqual(item(repo, id).leadNote, "")
     }
 }

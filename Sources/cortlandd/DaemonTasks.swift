@@ -52,6 +52,28 @@ struct PendingMailEnter {
     /// Enter was pressed at this time (0: not yet); then it waits for the
     /// agent to start its turn on it.
     var enteredAt = 0
+    /// Nothing is typed: it's Enter again on what the pane's mailLeftover says
+    /// is there.
+    var resend = false
+    /// What the box may hold of it, by the keys that reached the pane since.
+    var left = MailLeftover()
+}
+
+/// Mail Cortland typed into an input box and couldn't confirm was sent.
+struct MailLeftover {
+    /// Unknown until something sends or clears the box (Enter, Ctrl+U, Ctrl+C).
+    var box: TypedInput = {
+        var box = TypedInput()
+        box.markUnknown()
+        return box
+    }()
+    /// Something else reached the box since: it may not be Cortland's text
+    /// alone any more, so Cortland never presses Enter on it.
+    var touched = false
+    /// Cortland pressed Enter on it again, and no turn started.
+    var resent = false
+    /// The agent started a turn since: it may have taken it after all.
+    var startedSince = false
 }
 
 /// Agent mail for a queue item (docs/queue.md, "Unsent messages"): which
@@ -618,9 +640,9 @@ extension DaemonServer {
 
     func clearDraft(for session: Session) {
         session.typedInput.clear()
-        session.mailLeftover.clear()
         session.windowHasUnsentInput = nil
         session.recentInputHoldUntil = 0
+        if session.mailLeftover != nil { mailLeftoverGone(session) }
         if session.mailHeldNoticeShown {
             session.mailHeldNoticeShown = false
             pushStateEvent([
@@ -661,7 +683,6 @@ extension DaemonServer {
         let slice = ArraySlice(bytes)
         if TypedInput.isTerminalGeneratedReport(slice) { return }
         session.typedInput.handle(slice)
-        session.mailLeftover.handle(slice)
         session.lastUserInputAt = now()
         if session.mailHeldNoticeShown && !session.hasUnsentInput {
             session.mailHeldNoticeShown = false
@@ -673,6 +694,45 @@ extension DaemonServer {
             if mailOutbox[session.paneId] != nil && mailCooldownUntil[session.paneId] == nil {
                 flushOutbox(session.paneId)
             }
+        }
+    }
+
+    /// Bytes that aren't Cortland's own mail are about to reach a pane, from
+    /// the person's keys or another agent: what they do to mail in its box.
+    func boxReceived(_ bytes: Data, for session: Session) {
+        let slice = ArraySlice(bytes)
+        if TypedInput.isTerminalGeneratedReport(slice) { return }
+        // Esc, and Ctrl+C while the agent works, may only interrupt it: they
+        // don't show the box is empty. Agents get both as Kitty keys too.
+        let key = String(decoding: bytes, as: UTF8.self)
+        let isEsc = key == "\u{1B}" || key == "\u{1B}[27u" || key.hasPrefix("\u{1B}[27;")
+        let isCtrlC = key == "\u{03}" || key.hasPrefix("\u{1B}[99;5")
+        let interrupts = isEsc || (isCtrlC && session.agentState == .working)
+        for i in pendingMailEnters.indices where pendingMailEnters[i].sessionId == session.id {
+            if !interrupts { pendingMailEnters[i].left.box.handle(slice) }
+            pendingMailEnters[i].left.touched = true
+        }
+        guard var left = session.mailLeftover else { return }
+        if !interrupts { left.box.handle(slice) }
+        left.touched = true
+        session.mailLeftover = left
+        if left.box.isEmpty { mailLeftoverGone(session) }
+    }
+
+    /// The pane's box holds no mail Cortland left there any more (sent,
+    /// cleared, or its agent ended), so no item says it may.
+    func mailLeftoverGone(_ session: Session) {
+        session.mailLeftover = nil
+        for root in Array(queueRunners.keys) {
+            let qdir = Queue.queueDir(root)
+            var changed = false
+            for var it in Queue.loadItems(qdir)
+            where it.unsentPane == session.paneId && Queue.unsentStage(it.unsentNote) == "unconfirmed" {
+                Queue.clearUnsent(&it)
+                _ = Queue.saveItem(qdir, it)
+                changed = true
+            }
+            if changed { queueChanged(root) }
         }
     }
 
@@ -690,6 +750,8 @@ extension DaemonServer {
     /// typed since; mail for a queue item (`tag`) counts as sent once the
     /// agent starts its turn on it, and what Cortland can't confirm is left
     /// where it is, the item saying so (unsent) for the person to look at.
+    /// A question for a lead also waits for the lead's turn to end, however
+    /// long that is ([queue] lead_timeout is the limit).
     func deliverMail(to paneId: String, envelope: String, tag: MailTag = MailTag()) {
         mailOutbox[paneId, default: []].append(OutMail(envelope: envelope, tag: tag))
         flushOutbox(paneId)
@@ -742,6 +804,31 @@ extension DaemonServer {
         // Deliver only to a pane running an agent; otherwise keep queued until one runs there.
         guard session.runsAgent else { return }
 
+        let t = now()
+        let typing = session.isBeingTypedIn(nowMs: t)
+        if queue[0].tag.isQueue, queue[0].tag.kind == "question" {
+            if session.agentState != .done {
+                // The lead is at work: that's no wait on the person. Other mail
+                // still goes to an agent at work, so it needn't wait behind.
+                queue[0].heldSinceMs = 0
+                queue[0].held = ""
+                mailOutbox[paneId] = queue
+                guard let other = queue.firstIndex(where: { $0.tag.kind != "question" }) else { return }
+                if typing {
+                    mailCooldownUntil[paneId] = t + Self.mailCooldownTypingMs
+                    return
+                }
+                queue.insert(queue.remove(at: other), at: 0)
+            } else if let left = session.mailLeftover, canResend(left, in: session, nowMs: t) {
+                // Only Cortland's own mail may be in the box: Enter sends it (or
+                // does nothing in an empty box), and the question goes after it.
+                session.mailLeftover?.startedSince = false
+                pendingMailEnters.append(PendingMailEnter(sessionId: session.id, paneId: paneId, sendEnterAt: t,
+                                                          pastedAt: t, resend: true, left: left))
+                return
+            }
+        }
+
         if session.hasUnsentInput {
             if !session.mailHeldNoticeShown {
                 session.mailHeldNoticeShown = true
@@ -760,8 +847,6 @@ extension DaemonServer {
             ])
         }
 
-        let t = now()
-        let typing = session.isBeingTypedIn(nowMs: t)
         if typing {
             var m = queue[0]
             let why = session.hasUnsentInput ? "its input box may hold text nobody sent" : "someone is typing there"
@@ -809,6 +894,14 @@ extension DaemonServer {
         mailCooldownUntil[paneId] = t + (typing ? Self.mailCooldownTypingMs : Self.mailCooldownSentMs)
     }
 
+    /// Whether the box holds exactly the mail Cortland left there, or nothing:
+    /// no key has reached it since, and pressing Enter hasn't been tried
+    /// again already (unless a turn started after that).
+    private func canResend(_ left: MailLeftover, in session: Session, nowMs t: Int) -> Bool {
+        guard !left.touched, !left.resent || left.startedSince else { return false }
+        return !session.personHasUnsentInput && t - session.lastUserInputAt >= 1500 && t >= session.recentInputHoldUntil
+    }
+
     /// Mail typed in: Enter once it's due, unless the person typed since (it's
     /// theirs to send or clear, then) or the agent went; then, for a queue
     /// item's, sent once the agent starts its turn.
@@ -824,10 +917,16 @@ extension DaemonServer {
             func leftInBox(_ why: String) {
                 pendingMailEnters.remove(at: idx)
                 // It may sit in the input box: later mail never lands on it,
-                // and the person's keys there say what it holds now. A box
+                // and the keys that reach the pane say what it holds now. A box
                 // that isn't an agent's any more holds none.
-                if session.runsAgent { session.mailLeftover.markUnknown() } else { session.mailLeftover.clear() }
-                if entry.tag.isQueue { mailOutcome(entry.paneId, entry.tag, .unconfirmed, why: why) }
+                if entry.resend {
+                    DaemonLog.write("agent mail to pane \(shortIdOf(paneId: entry.paneId)): Enter again on what was left there: \(why)")
+                    session.mailLeftover?.resent = true
+                } else {
+                    if entry.tag.isQueue { mailOutcome(entry.paneId, entry.tag, .unconfirmed, why: why) }
+                    session.mailLeftover = entry.left
+                }
+                if !session.runsAgent || session.mailLeftover?.box.isEmpty == true { mailLeftoverGone(session) }
                 flushOutbox(entry.paneId)
             }
             if entry.enteredAt == 0 {
@@ -840,16 +939,14 @@ extension DaemonServer {
                     leftInBox("the agent changed state before Cortland pressed Enter")
                     continue
                 }
-                if !mailStillWanted(entry.paneId, entry.tag) {
-                    leftInBox("the question was settled before Cortland pressed Enter")
-                    continue
-                }
+                // A question settled since it was typed is sent all the same:
+                // the lead's reply is refused, and nothing stays in its box.
                 let cr = Data("\r".utf8)
                 handleSessionInput(cr, for: session)
                 writeInput(cr, to: session)
                 // Untagged mail, or an agent at work (it takes it as its next
                 // message): sent with its Enter.
-                if !entry.tag.isQueue || entry.busy {
+                if !entry.resend && (!entry.tag.isQueue || entry.busy) {
                     pendingMailEnters.remove(at: idx)
                     if entry.tag.isQueue { mailOutcome(entry.paneId, entry.tag, .confirmed, why: "") }
                     continue
@@ -861,6 +958,7 @@ extension DaemonServer {
             // Entered: sent once the agent starts its turn, and not before.
             if session.agentState == .working && session.agentStateChangedAtMs >= Int64(entry.enteredAt) {
                 pendingMailEnters.remove(at: idx)
+                if entry.resend { mailLeftoverGone(session) }
                 mailOutcome(entry.paneId, entry.tag, .confirmed, why: "")
                 flushOutbox(entry.paneId)
                 continue
@@ -869,6 +967,12 @@ extension DaemonServer {
                 leftInBox("someone typed in the pane before the agent took the message")
             } else if !session.runsAgent {
                 leftInBox("the agent stopped before it took the message")
+            } else if entry.resend, entry.left.startedSince, t - entry.enteredAt >= mailConfirmMs {
+                // It started a turn late, after the first Enter, and this one
+                // found nothing to send: it had taken the mail then.
+                pendingMailEnters.remove(at: idx)
+                mailLeftoverGone(session)
+                flushOutbox(entry.paneId)
             } else if t - entry.enteredAt >= mailConfirmMs {
                 leftInBox("the agent didn't start on it after Enter")
             }
@@ -945,6 +1049,8 @@ extension DaemonServer {
             _ = Queue.saveItem(qdir, it)
             queueNeedsYou(tag.root, it, pane: paneId, kind: "unsent", reason: it.unsentNote)
         case .unconfirmed:
+            // Settled meanwhile: nobody waits on it.
+            if question && !asked { return }
             it.unsent = tag.kind
             it.unsentPane = paneId
             it.unsentNote = "Cortland couldn't confirm the \(what) was sent: \(why). It may sit unsent in \(pane)'s input "
@@ -963,6 +1069,7 @@ extension DaemonServer {
     // MARK: - Worker events, state changes, exit, close
 
     func onSessionAgentStateChanged(_ session: Session, newState: AgentState, emitWorkerEvent: Bool = true) {
+        if newState == .working { session.mailLeftover?.startedSince = true }
         if newState == .idle {
             // The agent's gone: mail typed in is left there, unsent.
             for entry in pendingMailEnters where entry.sessionId == session.id {
