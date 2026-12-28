@@ -308,6 +308,18 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(past.map { $0["title"]?.stringValue }, ["New", "Old"])
         XCTAssertEqual(v["counts"]?.objectValue?["past"]?.intValue, 2)
         XCTAssertEqual(v["tracks"]?.arrayValue?.count, 0)
+
+        // Milliseconds or not; a tie keeps panel order; no time goes last, in panel order.
+        let mixed = [
+            item("q1", "done", title: "No time"),
+            item("q2", "done", title: "Tie A", extra: ["finished": .string("2026-12-05T10:00:00Z")]),
+            item("q3", "done", title: "Newest", extra: ["finished": .string("2026-12-05T10:00:00.500Z")]),
+            item("q4", "done", title: "Tie B", extra: ["finished": .string("2026-12-05T10:00:00.000Z")]),
+            item("q5", "done", title: "Not a time", extra: ["finished": .string("soon")]),
+        ]
+        let w = QueuePanel.view(items: mixed, stacks: [], nowMs: 0)
+        XCTAssertEqual((w["past"]?.arrayValue ?? []).compactMap { $0.objectValue?["title"]?.stringValue },
+                       ["Newest", "Tie A", "Tie B", "No time", "Not a time"])
     }
 
     // MARK: - The model
