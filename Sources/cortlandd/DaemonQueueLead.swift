@@ -50,7 +50,7 @@ extension DaemonServer {
         _ = Queue.saveItem(qdir, item)
         var attrs: [(String, String)] = [("queue", item.id), ("kind", "question")]
         if !item.task.isEmpty { attrs.insert(("task", item.task), at: 0) }
-        // Typed in once the lead is at its prompt with nothing in its input
+        // Typed in once the lead's turn has ended with nothing in its input
         // box; until its agent takes it, it's on its way (lead_delivered).
         let key = Queue.questionKey(queueOpenQuestion(item).at)
         deliverMail(to: askPane,
@@ -163,6 +163,7 @@ extension DaemonServer {
         item.leadAsked = ""
         item.leadDelivered = ""
         item.leadNote = note
+        if kind == "escalate" { Queue.clearUnsentQuestion(&item) }
         _ = Queue.saveItem(qdir, item)
         // Which question it's about: the drawer shows an escalation as the
         // lead's advice on that question only (queueLeadAdvice).
@@ -178,32 +179,37 @@ extension DaemonServer {
         queueNeedsYou(root, item, pane: queueWorkerPane(item))
     }
 
-    /// From the clock: a question the lead has goes to you once its pane is
+    /// From the clock: a question or verdict the lead has goes to you once its pane is
     /// gone or it's past [queue] lead_timeout.
     func queueCheckLead(_ root: String, _ it: inout QueueItem, now date: Date) {
-        guard it.state == .blocked, !it.leadAsked.isEmpty else { return }
+        let verdict = Queue.leadHasVerdict(it)
+        guard it.state == .blocked || verdict, !it.leadAsked.isEmpty else { return }
         let lead = findSession(paneId: Queue.leadOf(it))
-        if lead == nil || lead?.exit != nil {
-            queueLeadFallback(root, &it, note: "The lead's pane closed before it answered", kind: "fallback", by: "Cortland")
-            return
-        }
-        let why = Queue.leadTimeoutReason(it, now: date, timeout: queueSettings.leadTimeout)
-        if !why.isEmpty { queueLeadFallback(root, &it, note: why, kind: "fallback", by: "Cortland") }
+        let why = lead == nil || lead?.exit != nil ? "The lead's pane closed before it answered"
+            : Queue.leadTimeoutReason(it, now: date, timeout: queueSettings.leadTimeout)
+        if why.isEmpty { return }
+        if verdict { return queueVerdictFallback(root, &it, note: why) }
+        queueLeadFallback(root, &it, note: why, kind: "fallback", by: "Cortland")
     }
 
-    /// Once per repository: a question asked of a lead before this cortlandd,
+    /// Once per repository: a question or verdict a lead got before this cortlandd,
     /// whose pane is gone, is yours. (One whose lead is still open waits on
     /// lead_timeout.)
     func queueRecoverLeadQuestions(_ root: String) {
-        for var it in Queue.loadItems(Queue.queueDir(root)) where it.state == .blocked && !it.leadAsked.isEmpty {
+        for var it in Queue.loadItems(Queue.queueDir(root))
+        where !it.leadAsked.isEmpty && (it.state == .blocked || Queue.leadHasVerdict(it)) {
             if let asked = Queue.time(it.leadAsked), Int64(asked.timeIntervalSince1970 * 1000) >= queueSinceMs { continue }
             if let lead = findSession(paneId: Queue.leadOf(it)), lead.exit == nil { continue }
-            queueLeadFallback(root, &it, note: "The lead stopped: Cortland restarted before it answered", kind: "fallback",
-                              by: "Cortland")
+            let note = "The lead stopped: Cortland restarted before it answered"
+            if Queue.leadHasVerdict(it) {
+                queueVerdictFallback(root, &it, note: note)
+            } else {
+                queueLeadFallback(root, &it, note: note, kind: "fallback", by: "Cortland")
+            }
         }
     }
 
-    // MARK: - The lead's reply: queue answer | escalate
+    // MARK: - The lead's reply: queue answer | escalate, and what it decides of a verdict
 
     /// The repository whose queue item `matches` accepts, as the caller's
     /// reply finds it: a queue this cortlandd has loaded, one an open queue
@@ -230,14 +236,20 @@ extension DaemonServer {
         }
     }
 
-    /// queue_answer and queue_escalate, from the item's lead's pane only.
+    /// queue_answer and queue_escalate, and queue_send_back and queue_accept of
+    /// a verdict it was given, from the item's lead's pane only.
     func queueLeadReply(client: ControlClient, action: String, req: [String: JSONValue], callerPane: String?) {
         let answer = action == "queue_answer"
+        let ofVerdict = action == "queue_send_back" || action == "queue_accept"
+        let name = String(action.dropFirst("queue_".count)).replacingOccurrences(of: "_", with: "-")
         let fail: (String) -> Void = { [weak self] text in self?.replyControl(client, ipcFail(text)) }
         let id = (req["id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let text = (req["text"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Queue.isItemId(id) else { return fail("queue \(answer ? "answer" : "escalate") needs an item id (q…)") }
+        guard Queue.isItemId(id) else { return fail("queue \(name) needs an item id (q…)") }
         if text.isEmpty {
+            if ofVerdict {
+                return fail(action == "queue_accept" ? "queue accept --for needs why it's done" : "send-back needs your feedback")
+            }
             return fail(answer ? "queue answer needs the answer for the worker"
                 : "queue escalate needs why it's the person's to decide")
         }
@@ -256,10 +268,18 @@ extension DaemonServer {
         queueFindRoot(callerPane: caller, ledHere) { [weak self] root in
             guard let self, !client.closed else { return }
             guard !root.isEmpty, case .success(let item) = Queue.loadItem(Queue.queueDir(root), id) else {
+                if ofVerdict {
+                    return fail("Only \(id)'s lead decides a verdict with --for, from its own pane (the planning agent's "
+                        + "pane that added it)")
+                }
                 return fail("Only \(id)'s lead answers or escalates its questions, from its own pane "
                     + "(the planning agent's pane that added it)")
             }
             self.queueWatch(root)
+            if ofVerdict || (!answer && item.state == .review && QueueVerdict(name: item.verdict) == .send_back) {
+                return self.queueLeadDecides(client: client, action: action, text: text, reply: reply, key: key, root: root,
+                                             item: item)
+            }
             self.queueLeadReplyIn(client: client, answer: answer, text: text, reply: reply, key: key, root: root, item: item)
         }
     }
@@ -410,9 +430,23 @@ extension DaemonServer {
             if let t = queueTaskOf(root, x.task) { logToTask(t.id, from: "you", to: "lead", kind: "note", text: text) }
             // A question the old lead has: it can't answer it any more, so it
             // goes to the new lead, or to you. One that's already yours stays yours.
-            if x.state == .blocked && Queue.blockedKind(x) == "question" && !x.leadAsked.isEmpty { reask.append(x) }
+            // So does a verdict it has.
+            if Queue.leadHasVerdict(x) || (x.state == .blocked && Queue.blockedKind(x) == "question" && !x.leadAsked.isEmpty) {
+                reask.append(x)
+            }
         }
         for var x in reask {
+            if Queue.leadHasVerdict(x) {
+                let route = Queue.routeToLead(x, queueLeadPaneState(x, workerPane: queueWorkerPane(x)))
+                if route.toLead {
+                    queueGiveLeadVerdict(root, &x, route)
+                    asked.append(.string(x.id))
+                } else {
+                    queueVerdictFallback(root, &x, note: none ? "Not asked the lead: you set the lead to none" : route.why)
+                    yours.append(.string(x.id))
+                }
+                continue
+            }
             if none {
                 queueLeadFallback(root, &x, note: "Not asked the lead: you set the lead to none", kind: "fallback", by: "Cortland")
                 yours.append(.string(x.id))
@@ -486,6 +520,8 @@ extension DaemonServer {
         // Saved before any mail goes: what becomes of that mail is saved after it.
         if case .failure(let e) = Queue.saveItem(Queue.queueDir(root), it) { return ipcFail(e.message) }
         if let s {
+            // Cortland's Enter on what was left there: you say there's nothing.
+            pendingMailEnters.removeAll { $0.paneId == pane && $0.resend }
             // A message being typed right now is in the box: not cleared.
             if !pendingMailEnters.contains(where: { $0.paneId == pane }) {
                 clearDraft(for: s)

@@ -861,6 +861,8 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(Queue.toJSON(it, body: true)["spec"], .string("spec\n"))
         it.state = .review
         XCTAssertNil(Queue.toJSON(it)["lead_asked"])
+        it.verdict = "send_back"  // its lead has the verdict
+        XCTAssertEqual(Queue.toJSON(it)["lead_asked"], .string("2026-12-01T00:00:00Z"))
         XCTAssertTrue(Queue.agentMay("queue_add") && Queue.agentMay("queue_list") && Queue.agentMay("queue_show"))
         XCTAssertFalse(Queue.agentMay("queue_ready") || Queue.agentMay("queue_drop") || Queue.agentMay("queue_order")
             || Queue.agentMay("queue_unready") || Queue.agentMay("queue_template") || Queue.agentMay("queue_rerun_ci")

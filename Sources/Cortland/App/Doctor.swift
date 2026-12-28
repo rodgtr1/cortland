@@ -1,6 +1,8 @@
+import CortlandCore
 import CortlandDaemonProtocol
 import Darwin
 import Foundation
+import TOMLKit
 
 /// `cortland doctor`: a read-only health report, safe to paste into a bug
 /// report. A port of Linux's src/doctor.cpp (docs/diagnostics.md). main.swift
@@ -138,6 +140,7 @@ nonisolated enum Doctor {
         var out: [Check] = []
         appChecks(&out, options, bundleURL: bundleURL)
         configChecks(&out, home: home)
+        sandboxChecks(&out, home: home)
         daemonChecks(&out, options, exeDir: exeDir)
         rendererCheck(&out, options.renderer)
         agentChecks(&out, home: home, search: search, exeDir: exeDir, delegateEnabled: options.delegateEnabled,
@@ -173,6 +176,54 @@ nonisolated enum Doctor {
         } else {
             out.append(Check(id: "config.file", label: "Settings", status: .ok, detail: "config.toml present"))
         }
+    }
+
+    /// `[sandbox] allow_hosts`, and the proxy that holds a pane to it. Counts only:
+    /// the hosts are the person's to share.
+    static func sandboxChecks(_ out: inout [Check], home: URL) {
+        let path = home.appendingPathComponent(".config/cortland/config.toml").path
+        let text = try? String(contentsOfFile: path, encoding: .utf8)
+        let table = text.flatMap { try? TOMLTable(string: $0) }
+        let sandbox = table?["sandbox"]?.table
+        let profiles = (sandbox?["profile"]?.array).map { $0.compactMap(\.table) } ?? []
+        let lists = ([sandbox?["allow_hosts"]] + profiles.map { $0["allow_hosts"] }).compactMap { $0 }
+        var entries: [String] = [], unreadable = false
+        for list in lists {
+            // One host needs no list, as `SandboxConfig` reads it.
+            let names = list.string.map { [$0] } ?? list.array?.compactMap(\.string) ?? []
+            if list.string == nil, list.array?.count != names.count { unreadable = true }
+            entries += names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        let bad = AllowedHosts.parse(entries).errors.count
+
+        func hosts(_ status: Status, _ detail: String, _ remedy: String = "") {
+            out.append(Check(id: "sandbox.hosts", label: "Allowed hosts", status: status, detail: detail, remedy: remedy))
+        }
+        if table == nil, FileManager.default.fileExists(atPath: path) {
+            hosts(.warn, "config.toml can't be read as TOML, nor allow_hosts in it: new panes may have no limit",
+                  "Fix ~/.config/cortland/config.toml.")
+        } else if lists.isEmpty {
+            hosts(.ok, "not limited (no allow_hosts in config.toml)")
+        } else if unreadable {
+            hosts(.warn, "an allow_hosts in config.toml isn't a list of names, so it allows nothing",
+                  "Write it as allow_hosts = [\"example.com\"].")
+        } else if bad > 0 {
+            hosts(.warn, "\(bad) of \(entries.count) allow_hosts entries can't be read and allow nothing",
+                  "Use host names such as example.com, example.com:8443 or *.example.com. A new sandboxed pane names the bad ones.")
+        } else {
+            hosts(.ok, entries.isEmpty ? "limited to none (allow_hosts is empty)"
+                : "limited, \(entries.count) allow_hosts entries, all readable")
+        }
+
+        // As a pane's starts: listening on this machine only, for a moment.
+        let proxy = EgressProxy(hosts: AllowedHosts())
+        let starts = (try? proxy.start()) != nil
+        proxy.stop()
+        out.append(starts
+            ? Check(id: "sandbox.proxy", label: "Sandbox proxy", status: .ok, detail: "starts")
+            : Check(id: "sandbox.proxy", label: "Sandbox proxy", status: lists.isEmpty ? .warn : .fail,
+                    detail: "can't listen on this machine: panes limited by allow_hosts can't start",
+                    remedy: "Close programs that have many files or connections open, then try again."))
     }
 
     static func daemonChecks(_ out: inout [Check], _ o: Options, exeDir: URL?) {

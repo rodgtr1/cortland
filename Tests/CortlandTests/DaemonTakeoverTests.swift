@@ -252,13 +252,18 @@ final class DaemonTakeoverTests: XCTestCase {
     /// program isn't really sandboxed here (SandboxDaemonLiveTests' is).
     func testASandboxedSessionIsStillSandboxedAfterwards() throws {
         let pane = "11111111-2222-4333-8444-555555555555", plain = "21111111-2222-4333-8444-555555555555"
-        let rules: JSONValue = .array([("/", "ro"), ("/secret", "deny"), (root.path + "/work", "rw")].map {
+        // Its Claude Code folder, which goes when it ends.
+        let claude = root.path + "/Library/Application Support/Cortland/sandbox/31111111-2222-4333-8444-555555555555"
+        try FileManager.default.createDirectory(atPath: claude + "/.claude", withIntermediateDirectories: true)
+        let rules: JSONValue = .array([("/", "ro"), ("/secret", "deny"), (claude, "rw"), (root.path + "/work", "rw")].map {
             .object(["path": .string($0.0), "mode": .string($0.1)])
         })
         try startDaemon(build: "old")
         try waitForBuild("old")
         let first = try client()
-        _ = try spawn(first, id: pane, meta: [
+        // Saves its state as it's hung up, as Claude Code does.
+        let saves = "trap 'mkdir -p \"\(claude)/.claude\" && echo x > \"\(claude)/.claude/f\"; echo x > saved; exit' HUP; while :; do sleep 0.1; done"
+        _ = try spawn(first, id: pane, args: ["-c", saves], meta: [
             "paneId": .string(pane), "sandbox": .bool(true), "sandboxRoot": .string(root.path + "/work"),
             "sandboxAllowNetwork": .bool(false), "sandboxGitConfigProtected": .bool(true), "sandboxRules": rules,
         ])
@@ -271,7 +276,8 @@ final class DaemonTakeoverTests: XCTestCase {
             let info = try result(["action": "pane_sandbox_info", "pane_id": pane])
             XCTAssertEqual(info as NSDictionary, [
                 "pane_id": pane, "sandboxed": true, "network": false, "network_mode": "offline", "root": root.path + "/work",
-                "mounts": [["path": "/", "mode": "ro"], ["path": "/secret", "mode": "none"], ["path": root.path + "/work", "mode": "rw"]],
+                "mounts": [["path": "/", "mode": "ro"], ["path": "/secret", "mode": "none"], ["path": claude, "mode": "rw"],
+                           ["path": root.path + "/work", "mode": "rw"]],
             ], when)
             XCTAssertEqual(try result(["action": "pane_sandbox_info", "pane_id": plain]) as NSDictionary,
                            ["pane_id": plain, "sandboxed": false], when)
@@ -310,6 +316,75 @@ final class DaemonTakeoverTests: XCTestCase {
         try waitForBuild("new")
         try check("after")
         XCTAssertEqual(noted(), [Sandbox.realPath(work.path)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: claude), "kept through a takeover")
+        try client().send(.killAll)
+        try waitUntil("it saved its state") { FileManager.default.fileExists(atPath: self.root.path + "/saved") }
+        try waitUntil("its Claude Code folder is gone") { !FileManager.default.fileExists(atPath: claude) }
+    }
+
+    /// Recorded, told to the window, and carried on counting by the next cortlandd.
+    func testWhatASandboxRefusedOutlivesATakeover() throws {
+        func configure(_ hosts: String) throws {
+            try "[approval]\nmode = \"ask\"\n[sandbox]\nallow_hosts = \(hosts)\n".write(toFile: configPath, atomically: true, encoding: .utf8)
+        }
+        try configure(#"["a.test"]"#)
+        let old = try startDaemon(build: "old")
+        try waitForBuild("old")
+        let window = try client()
+        try window.send(.windowAttach(WindowAttachRequest(controlSocketPath: controlSocketPath, configPath: configPath)))
+        _ = try window.next { if case .windowAttachAck = $0 { return true } else { return nil } }
+
+        // Asks its proxy for each host written to `ask`.
+        let pane = "11111111-2222-4333-8444-555555555555", ask = root.path + "/ask"
+        let asks = "while :; do if [ -e '\(ask)' ]; then h=$(cat '\(ask)'); rm '\(ask)'; "
+            + "curl -sS -m 5 \"https://$h/private?token=x\" 2>&1; fi; sleep 0.1; done"
+        _ = try spawn(try client(), id: pane, args: ["-c", asks], env: ["https_proxy=http://127.0.0.1:CORTLAND_PROXY_PORT"], meta: [
+            "paneId": .string(pane), "sandbox": .bool(true), "sandboxRoot": .string(root.path), "sandboxAllowNetwork": .bool(true),
+            "sandboxHosts": .array([.string("a.test")]), "sandboxProxyName": .string("app.cortland.proxy.test"),
+        ])
+        func info() throws -> [String: Any] {
+            try XCTUnwrap(try control(["action": "pane_sandbox_info", "pane_id": pane])["result"] as? [String: Any])
+        }
+        func refused() throws -> [NSDictionary] { (try info()["refused_hosts"] as? [NSDictionary]) ?? [] }
+        func request(_ host: String, times: Int, line: UInt = #line) throws {
+            try host.write(toFile: ask, atomically: true, encoding: .utf8)
+            try waitUntil("\(host) is refused \(times) times (line \(line))") {
+                try refused().first.map { $0["host"] as? String == host.split(separator: ":").first.map(String.init) && $0["count"] as? Int == times } == true
+            }
+        }
+        XCTAssertNil(try info()["refused_hosts"])
+        XCTAssertEqual(try info()["network_mode"] as? String, "listed")
+        try request("b.test", times: 1)
+        let event = try window.next { message -> [String: JSONValue]? in
+            if case .stateEvent(let e) = message, e["kind"]?.stringValue == "refused_hosts" { return e }
+            return nil
+        }
+        XCTAssertEqual(event["paneId"]?.stringValue, pane)
+        XCTAssertEqual(event["refused_hosts"]?.arrayValue?.first?.objectValue?["host"]?.stringValue, "b.test")
+        try request("b.test", times: 2)
+        try request("c.test:8443", times: 1)
+        let c: NSDictionary = ["host": "c.test", "port": 8443, "count": 1, "config_table": "[sandbox]",
+                               "config_line": #"allow_hosts = ["a.test", "c.test:8443"]"#]
+        XCTAssertEqual(try refused(), [c, ["host": "b.test", "port": 443, "count": 2, "config_table": "[sandbox]",
+                                           "config_line": #"allow_hosts = ["a.test", "b.test"]"#]])
+
+        // The next one reads config.toml as it is by then.
+        try configure(#"["a.test", "b.test"]"#)
+        try startDaemon(build: "new", takeover: true)
+        try waitForBuild("new")
+        try waitForExit(old)
+        let after = try refused()
+        XCTAssertEqual(after.map { $0["host"] as? String }, ["c.test", "b.test"])
+        XCTAssertEqual(after.last?["note"] as? String, "config.toml allows it now: panes started from here on can reach it.")
+        XCTAssertNil(after.last?["config_line"])
+        try request("b.test", times: 3)
+        let next = try client()
+        try next.send(.windowAttach(WindowAttachRequest(controlSocketPath: controlSocketPath, configPath: configPath)))
+        let snapshot = try next.next { message -> [String: JSONValue]? in
+            if case .windowAttachAck(let ack) = message { return ack.snapshot } else { return nil }
+        }
+        let entry = snapshot["sessions"]?.objectValue?[pane]?.objectValue
+        XCTAssertEqual(entry?["refused_hosts"]?.arrayValue?.count, 2)
     }
 
     /// The window would run git in its checkout as in any other.

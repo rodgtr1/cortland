@@ -85,6 +85,12 @@ final class Session {
     var pasteMode = BracketedPasteTracker()
     var inputQueue = ByteQueue()
     weak var client: Client?
+    /// Its way out, when it's limited to listed hosts.
+    var proxy: PaneProxy?
+    /// The hosts it refused, for as long as the session is kept, and what it saw
+    /// this turn (for a queue worker or reviewer that stops).
+    var refusedHosts = RefusedHosts()
+    var networkTurn = NetworkTurn()
     /// Set when the child exits with no client attached.
     var exit: (code: Int32, at: Int)?
 
@@ -110,10 +116,12 @@ final class Session {
     /// can land before mail is delivered. Does not count as unsent input.
     var recentInputHoldUntil: Int = 0
     var mailHeldNoticeShown = false
-    /// Mail Cortland typed into the input box and couldn't send, as far as
-    /// cortlandd knows: unknown until the person sends or clears the box
-    /// (Enter, Ctrl+C, Ctrl+U, Esc), so later mail never lands on it.
-    var mailLeftover = TypedInput()
+    /// Mail Cortland typed into the input box and couldn't confirm was sent;
+    /// nil when there's none. Later mail never lands on it.
+    var mailLeftover: MailLeftover?
+    /// The agent showed a prompt since its last turn ended: keys may have
+    /// answered it (or the next one), so they don't say what its box holds.
+    var promptInTurn = false
 
     /// Started by cortlandd with no pane, and no window has opened it in a
     /// tab since (meta.headless says so only when it was asked for):
@@ -147,8 +155,11 @@ final class Session {
     }
 
     var hasUnsentInput: Bool {
-        !mailLeftover.isEmpty || (windowHasUnsentInput ?? !typedInput.isEmpty)
+        mailLeftover != nil || personHasUnsentInput
     }
+
+    /// The person's own unsent text, not mail Cortland left there.
+    var personHasUnsentInput: Bool { windowHasUnsentInput ?? !typedInput.isEmpty }
 
     func isBeingTypedIn(nowMs: Int) -> Bool {
         hasUnsentInput
@@ -360,8 +371,10 @@ final class DaemonServer {
     var dirtyTasks: Set<String> = []
     var dirtyTaskFlushAt: Int? = nil
     var mailOutbox: [String: [OutMail]] = [:]
-    /// How long mail waits on the person before the Queue hears, and on the
-    /// agent to start its turn after Enter (ms). Environment for tests.
+    /// How long mail typed in waits for its Enter, mail waits on the person
+    /// before the Queue hears, and Enter waits on the agent to start its turn
+    /// (ms). Environment for tests.
+    let mailEnterDelayMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_ENTER_MS"] ?? "") ?? 150
     let mailHumanMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_HUMAN_MS"] ?? "") ?? 20_000
     let mailConfirmMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_CONFIRM_MS"] ?? "") ?? 5_000
     var mailCooldownUntil: [String: Int] = [:]
@@ -380,6 +393,13 @@ final class DaemonServer {
     /// How forgotten sessions were sandboxed, by pane: checks asked for before
     /// one went still run in its sandbox.
     var closedSandboxes: [String: PaneLaunch.SandboxState] = [:]
+    /// Those of `dying`, by pid.
+    var dyingSandboxes: [pid_t: (sandbox: PaneLaunch.SandboxState, paneID: String)] = [:]
+    /// DaemonAgentFolders.swift: the next look, one under way, and the panes whose
+    /// sandbox was still ending.
+    var agentFoldersAt = 0
+    var agentFoldersBusy = false
+    var agyLater: [(rules: [Sandbox.Rule], paneID: String, tries: Int, at: Int)] = []
     /// Each pane's checks as windows were last told, by pane.
     var checksShown: [String: HeadlessChecks.PaneStatus] = [:]
     /// Turns under way in sessions cortlandd checks, by pane.
@@ -391,6 +411,10 @@ final class DaemonServer {
     var verifyConfig: VerifyConfig?
     /// config.toml's [sandbox] table.
     var sandboxConfig = SandboxConfig()
+    /// By `EgressLoop.descriptor` (`runProxy`).
+    var proxyLoops: [Int32: EgressLoop] = [:]
+    /// Sessions whose `refused_hosts` event is on its way.
+    var refusedToPush: Set<String> = []
     /// Heavy checks: at most `[queue] heavy_checks` at once per repository
     /// (DaemonGate.swift).
     var checkGate = CheckGate()
@@ -584,6 +608,7 @@ final class DaemonServer {
             else if let client = clients[fd] { read(client) }
             else if let control = controlClients[fd] { readControl(control) }
             else if let session = session(master: fd) { _ = readOutput(session) }
+            else if let loop = proxyLoops[fd] { loop.step() }
         case EVFILT_USER:
             runBackgroundDone()
         case EVFILT_WRITE:
@@ -611,6 +636,7 @@ final class DaemonServer {
         runChecksLater()
         queueClockTick()
         queueRunLater()
+        agentFoldersTick()
 
         // Idle exit rule: control-socket connections do NOT keep cortlandd alive,
         // while sessions, PTY/WindowAttach clients, dying children, parked
@@ -644,6 +670,7 @@ final class DaemonServer {
         if let gateAt = checkGate.nextDeadline { waits.append(gateAt - now() + 5) }
         if let queueAt = queueClockAt { waits.append(queueAt - now()) }
         if let laterAt = queueLater.map(\.at).min() { waits.append(laterAt - now()) }
+        waits.append(nextAgentFoldersTimeout())
         if let idleSince, config.idleTimeout > 0 { waits.append(idleSince + config.idleTimeout - now()) }
         return waits.min().map { max($0, 0) }
     }
@@ -818,6 +845,7 @@ final class DaemonServer {
         case .attach(let request): handleAttach(request, from: client)
         case .input(let bytes):
             if let session = attachedSession(client) {
+                boxReceived(bytes, for: session)
                 if windowClient == nil {
                     handleHumanInput(bytes, for: session)
                 } else if !TypedInput.isTerminalGeneratedReport(ArraySlice(bytes)) {
@@ -897,16 +925,18 @@ final class DaemonServer {
             send(.spawned(SpawnedReply(ok: false, error: "\(error)")), to: client)
             return
         }
-        let child: PtySpawn.Child
+        var request = request
+        let started: (child: PtySpawn.Child, proxy: PaneProxy?)
         do {
-            child = try PtySpawn.start(request)
+            started = try startProgram(&request)
         } catch {
-            let reason = "failed to start PTY: \(describe(error.code))"
-            DaemonLog.write("\(reason) (\(request.program))")
-            send(.spawned(SpawnedReply(ok: false, error: reason)), to: client)
+            DaemonLog.write("\(error) (\(request.program))")
+            send(.spawned(SpawnedReply(ok: false, error: error.description)), to: client)
             return
         }
+        let child = started.child
         let session = registerSpawnedSession(id: id, child: child, request: request)
+        setProxy(started.proxy, of: session)
         detach(client)
         session.client = client
         client.sessionId = id
@@ -1116,7 +1146,9 @@ final class DaemonServer {
         dropChecks(session, ended: true)
         session.pid = 0
         closeMaster(session)
+        closeProxy(session)
         clearDraft(for: session)
+        if let sandbox = session.sandbox { sandboxEnded(sandbox, paneID: session.paneId) }
 
         if session.isCommandPane {
             transitionAgentState(session, to: .done, hookAuthoritative: session.hookAuthoritative, emitWorkerEvent: false)
@@ -1161,7 +1193,11 @@ final class DaemonServer {
     /// Forgets the session, hanging up its child if it is still running.
     func destroy(_ session: Session, paneStillOpen: Bool = false) {
         let wasPresent = sessions.removeValue(forKey: session.id) != nil
-        if let sandbox = session.sandbox { closedSandboxes[session.paneId] = sandbox }
+        if let sandbox = session.sandbox {
+            closedSandboxes[session.paneId] = sandbox
+            // Claude Code saves its state as it's hung up: `reapDying` has this once it's gone.
+            if session.pid > 0 { dyingSandboxes[session.pid] = (sandbox, session.paneId) }
+        }
         forget(session.id)
         session.client = nil
         if session.pid > 0 {
@@ -1184,6 +1220,7 @@ final class DaemonServer {
             session.inputQueue = ByteQueue()
         }
         closeMaster(session)
+        closeProxy(session)
         if wasPresent {
             dropChecks(session, ended: true)
             checksShown[session.paneId] = nil
@@ -1206,6 +1243,11 @@ final class DaemonServer {
         close(session.master)
         session.master = -1
         session.inputQueue = ByteQueue()
+    }
+
+    func closeProxy(_ session: Session) {
+        session.proxy?.close()
+        session.proxy = nil
     }
 
     func reapDying() {
@@ -1232,7 +1274,12 @@ final class DaemonServer {
                 child.foreground = 0
                 child.killed = true
             }
-            if child.reaped, child.foreground == 0 { dying.remove(at: index) } else { dying[index] = child }
+            if child.reaped, child.foreground == 0 {
+                dying.remove(at: index)
+                if let ended = dyingSandboxes.removeValue(forKey: child.pid) { sandboxEnded(ended.sandbox, paneID: ended.paneID) }
+            } else {
+                dying[index] = child
+            }
         }
     }
 

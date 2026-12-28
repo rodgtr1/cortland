@@ -141,9 +141,13 @@ extension Queue {
     public static let limitReason = "usage limit"
     public static let idleReason = "idle without reporting"
     public static let apiErrorReason = "API error in pane"
+    public static let loginReason = "Not logged in in pane"
+    /// A sandboxed Claude worker that wasn't started, for want of a login.
+    public static let loginStartReason = "Not logged in: Sandboxed Claude can't read the keychain. Log in once with "
+        + "/login in a sandboxed pane; every sandboxed worker then uses that login."
 
     /// What a blocked item waits on, from the start of its reason: "prompt",
-    /// "sandbox", "limit", "idle", "api_error" or "question"; empty unless blocked.
+    /// "sandbox", "limit", "idle", "api_error", "login" or "question"; empty unless blocked.
     public static func blockedKind(_ it: QueueItem) -> String {
         guard it.state == .blocked else { return "" }
         if it.reason.hasPrefix(promptReason) { return "prompt" }
@@ -151,7 +155,18 @@ extension Queue {
         if it.reason.hasPrefix(limitReason) { return "limit" }
         if it.reason.hasPrefix(idleReason) { return "idle" }
         if it.reason.hasPrefix(apiErrorReason) { return "api_error" }
+        if it.reason.hasPrefix(loginReason) || it.reason == loginStartReason { return "login" }
         return "question"
+    }
+
+    /// The host a "sandbox denied: <host>" reason names, as Cortland writes it when
+    /// the worker was stopped by one its sandbox refused ("example.com",
+    /// "example.com:8443"); empty for any other reason.
+    public static func deniedHost(_ it: QueueItem) -> String {
+        let prefix = sandboxReason + ": "
+        guard it.state == .blocked, it.reason.hasPrefix(prefix) else { return "" }
+        let host = String(it.reason.dropFirst(prefix.count))
+        return host.range(of: #"^(?=[^:]*\.|[^.]*:.*:)[a-z0-9.:\[\]-]+$"#, options: .regularExpression) == nil ? "" : host
     }
 
     /// A worker's question cut to at most `max` characters, at a word, with
@@ -591,9 +606,46 @@ extension Queue {
     }
 
     /// The line on a sandboxed worker's screen saying the sandbox refused it
-    /// something (Linux's wording, and Seatbelt's own); empty when there's none.
+    /// something (Linux's wording, and Seatbelt's own), or `nestedSandboxReason`;
+    /// empty when there's none.
     public static func sandboxDenialLine(_ screen: String) -> String {
-        lastMatchingLine(screen, #"(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|^sandbox-exec: |\bdeny\(1\))"#)
+        if !lastMatchingLine(screen, nestedSandboxDenial).isEmpty { return nestedSandboxReason }
+        return lastMatchingLine(screen, #"(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|^sandbox-exec: |\bdeny\(1\))"#)
+    }
+
+    /// Why a tool that starts its own sandbox (SwiftPM, for one) fails in a sandboxed pane.
+    public static let nestedSandboxReason = "A tool tried to start its own sandbox (sandbox-exec), which macOS can't "
+        + "start inside Cortland's. Turn that tool's sandbox off, or run this item unsandboxed."
+
+    private static let nestedSandboxDenial = "sandbox_apply: Operation not permitted"
+
+    /// Whether output says a tool's own sandbox-exec was refused, looked for
+    /// as it's read: only its end is kept.
+    public struct NestedSandboxScan: Sendable {
+        public private(set) var found = false
+        /// The end of what was read, where a denial may have begun.
+        private var end = Data()
+        private static let denial = Data(nestedSandboxDenial.utf8)
+
+        public init() {}
+
+        public mutating func read(_ bytes: ArraySlice<UInt8>) {
+            guard !found else { return }
+            end.append(contentsOf: bytes)
+            found = end.range(of: Self.denial) != nil
+            end = Data(end.suffix(Self.denial.count - 1))
+        }
+    }
+
+    /// The line on a worker's screen saying the network failed, however its agent
+    /// or a tool puts it (Claude Code, Codex, Pi, curl, npm, git, Python); empty when
+    /// there's none, or when a server answered (an "API Error: 529 …").
+    public static func networkErrorLine(_ screen: String) -> String {
+        lastMatchingLine(screen, #"(API Error:(?!\s*\d{3}\b)|(unable|failed|couldn.?t|could not|can.?t|cannot) (to )?(connect|reach|resolve)|"#
+            + #"connect(ion)? (tunnel )?(error|failed|refused|reset|closed|timed out)|network (error|is unreachable)|"#
+            + #"fetch failed|error sending request|stream disconnected|tunnel(l?ing)? (failed|socket|connection)|"#
+            + #"proxy (error|response|responded|connect)|ECONN(REFUSED|RESET|ABORTED)|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|"#
+            + #"\b403\b|forbidden|list of allowed hosts)"#)
     }
 
     /// The last line of `screen` matching `pattern`. A narrow pane wraps a
@@ -628,6 +680,99 @@ extension Queue {
             if next.hasPrefix("(") || (!next.isEmpty && next.first?.isLowercase == true) { text += " " + next }
         }
         return String(text.prefix(300))
+    }
+
+    /// The line on a worker's screen where its CLI says it isn't logged in;
+    /// empty when there's none. It starts its row, after the CLI's own marks:
+    /// the same words quoted in code or a diff don't count. A narrow pane
+    /// wraps it, so the rows after are read with it, spaces aside.
+    public static func loginLine(_ screen: String) -> String {
+        // Claude Code's, then Codex's and agy's, as their binaries have them.
+        let pattern = #"^(notloggedin[·∙•](please)?run/login|pleaserun/login[·∙•]"#
+            + #"|youraccesstokencouldnotberefreshed|notsignedin;run.{1,40}login.?tosignin"#
+            + #"|(error:)?authenticationrequired\.run.{1,40}tologin)"#
+        let lines = screen.components(separatedBy: "\n")
+        for i in lines.indices.reversed() {
+            let rows = lines[i..<min(i + 8, lines.count)]
+            func bare(_ s: String) -> String {
+                String(s.filter { !$0.isWhitespace }).replacingOccurrences(
+                    of: #"^[^\p{L}\p{N}"'`+\-]+"#, with: "", options: .regularExpression)
+            }
+            // A blank row starts nothing: the next one does.
+            if bare(lines[i]).isEmpty { continue }
+            func says(_ text: String, _ pattern: String) -> Bool {
+                text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+            }
+            // Either of Claude's on its own is the whole line: no words go on below.
+            let alone = rows.indices.contains { end in
+                let after = end + 1 < lines.count ? trimmed(lines[end + 1]) : ""
+                return says(bare(lines[i...end].joined()), #"^(notloggedin|pleaserun/login)\.?$"#)
+                    && after.first.map { !$0.isLetter && !$0.isNumber } != false
+            }
+            if alone || says(bare(rows.joined()), pattern) {
+                let text = rows.prefix { !trimmed($0).isEmpty }.map { trimmed($0) }.joined(separator: " ")
+                return String(simplified(text).prefix(300))
+            }
+        }
+        return ""
+    }
+
+    /// The reason for a worker whose turn ended not logged in.
+    public static func loginBlockedReason(_ shortPane: String, claude: Bool) -> String {
+        "\(loginReason) \(shortPane): \(claude ? "run /login" : "log in") there, then send it a message"
+    }
+
+    public static func isClaude(_ argv: [String]) -> Bool {
+        ((argv.first ?? "") as NSString).lastPathComponent == "claude"
+    }
+
+    /// Whether a sandboxed Claude, which can't read the keychain, has a way
+    /// to log in: a login saved in its credentials file, or a key that isn't
+    /// empty in `environment` (what reaches the sandbox) or its settings.
+    /// A provider switch (Bedrock, Vertex) is no credential.
+    public static func sandboxedClaudeHasLogin(home: String, environment: [String]) -> Bool {
+        let keys = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+        func filled(_ value: Any?) -> Bool { !trimmed(value as? String ?? "").isEmpty }
+        let set = environment.compactMap { entry -> (String, String)? in
+            guard let eq = entry.firstIndex(of: "=") else { return nil }
+            return (String(entry[..<eq]), String(entry[entry.index(after: eq)...]))
+        }
+        if set.contains(where: { keys.contains($0.0) && filled($0.1) }) { return true }
+        let own = set.last { $0.0 == "CLAUDE_CONFIG_DIR" }?.1 ?? ""
+        let folder = own.isEmpty ? home + "/.claude" : own
+        if let data = FileManager.default.contents(atPath: folder + "/.credentials.json"),
+           hasTopLevelKey("claudeAiOauth", in: data) { return true }
+        guard let data = FileManager.default.contents(atPath: folder + "/settings.json"),
+              let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+        if filled(settings["apiKeyHelper"]) { return true }
+        let env = settings["env"] as? [String: Any]
+        return keys.contains { filled(env?[$0]) }
+    }
+
+    /// Whether the JSON object in `data` has `key` itself (not nested). No
+    /// value is decoded: a credentials file's tokens never become strings.
+    private static func hasTopLevelKey(_ key: String, in data: Data) -> Bool {
+        let bytes = [UInt8](data), wanted = [UInt8](key.utf8)
+        let space: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
+        var depth = 0, i = 0
+        guard bytes.first(where: { !space.contains($0) }) == UInt8(ascii: "{") else { return false }
+        while i < bytes.count {
+            switch bytes[i] {
+            case UInt8(ascii: "{"), UInt8(ascii: "["): depth += 1
+            case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
+            case UInt8(ascii: "\""):
+                let start = i + 1
+                i = start
+                while i < bytes.count && bytes[i] != UInt8(ascii: "\"") { i += bytes[i] == UInt8(ascii: "\\") ? 2 : 1 }
+                guard i < bytes.count else { return false }
+                // A key is the string a colon follows.
+                if depth == 1 && bytes[start..<i].elementsEqual(wanted)
+                    && bytes[(i + 1)...].first(where: { !space.contains($0) }) == UInt8(ascii: ":") { return true }
+            default: break
+            }
+            i += 1
+        }
+        return false
     }
 
     // MARK: - Resume

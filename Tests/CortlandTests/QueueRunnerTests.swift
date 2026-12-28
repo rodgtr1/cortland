@@ -300,6 +300,97 @@ final class QueueRunnerTests: XCTestCase {
         }
         XCTAssertEqual(Queue.sandboxDenialLine("touch: /x: Operation not permi\ntted"), "touch: /x: Operation not permitted")
         XCTAssertEqual(Queue.sandboxDenialLine("all tests passed\n"), "")
+        for nested in ["sandbox-exec: sandbox_apply: Operation not permitted\n\n> \n",
+                       "sandbox-exec: sandbox_apply: Operation not permi\ntted\n",
+                       "sandbox-exec: sandbox_apply: Operation not permitted\ntouch: /x: Operation not permitted\n"] {
+            XCTAssertEqual(Queue.sandboxDenialLine(nested), Queue.nestedSandboxReason)
+        }
+        func found(_ reads: [String]) -> Bool {
+            var scan = Queue.NestedSandboxScan()
+            for read in reads { scan.read(Array(read.utf8)[...]) }
+            return scan.found
+        }
+        let denial = "sandbox-exec: sandbox_apply: Operation not permitted\n"
+        XCTAssertTrue(found([denial, "more"]))
+        for cut in 1..<denial.count {
+            XCTAssertTrue(found(["x\n" + denial.prefix(cut), String(denial.dropFirst(cut)), "more"]), "cut at \(cut)")
+        }
+        XCTAssertTrue(found(denial.map(String.init)), "a byte at a time")
+        XCTAssertFalse(found(["touch: /x: Operation not permitted\n", "sandbox_apply: ", "x", "Operation not permitted"]))
+    }
+
+    func testANotLoggedInLineIsFound() {
+        let box = "\n\n\u{256D}\u{2500}\u{2500}\u{256E}\n\u{2502} > \u{2502}\n\u{2570}\u{2500}\u{2500}\u{256F}\n  ? for shortcuts\n"
+        for screen in ["> Do it\n  \u{23BF}  Not logged in \u{00B7} Please run /login",
+                       "\u{23FA} Not logged in \u{00B7} Run /login",
+                       "  \u{23BF}  Not logged in", "Please run /login", "Not logged in.",
+                       "  \u{23BF}  Not\n     logged\n     in", "Please run\n/login", "Please run /lo\ngin",
+                       "Please run /login \u{00B7} API Error: 401 authentication_error",
+                       // Narrow rows: wrapped at a word, and through one.
+                       "  \u{23BF}  Not logged\n     in \u{00B7} Please\n     run /login",
+                       "  \u{23BF}  Not log\nged in \u{00B7} Plea\nse run /lo\ngin",
+                       "\u{25A0} Your access token could not be refreshed. Please log out and sign in again.",
+                       "not signed in; run 'agy login' to sign in",
+                       "Error: authentication required. Run 'agy' to log in, then retry."] {
+            XCTAssertFalse(Queue.loginLine(screen + box).isEmpty, screen)
+        }
+        XCTAssertEqual(Queue.loginLine("> Do it\n  Not logged in\n\u{256D}\u{2500}\u{256E}\n"), "Not logged in \u{256D}\u{2500}\u{256E}")
+        XCTAssertEqual(Queue.loginLine("> Do it\n  Not logged in \u{00B7} Please\n  run /login\n\n> \n"),
+                       "Not logged in \u{00B7} Please run /login")
+        for screen in ["all tests passed", "I added a check for \"Not logged in \u{00B7} Please run /login\".",
+                       "  42 +    print(\"Not logged in \u{00B7} Please run /login\")",
+                       "+ Not logged in \u{00B7} Please run /login", "Not logged in to the registry, so I skipped the push.",
+                       "Not logged in\nto the registry, so I skipped the push.", "Please run /login\nbefore you push."] {
+            XCTAssertEqual(Queue.loginLine(screen + box), "", screen)
+        }
+        var it = QueueItem(id: "q1")
+        it.state = .blocked
+        for reason in [Queue.loginBlockedReason("ab12", claude: true), Queue.loginBlockedReason("ab12", claude: false),
+                       Queue.loginStartReason] {
+            it.reason = reason
+            XCTAssertEqual(Queue.blockedKind(it), "login", reason)
+        }
+        XCTAssertEqual(Queue.loginBlockedReason("448", claude: true),
+                       "Not logged in in pane 448: run /login there, then send it a message")
+        it.reason = "Not logged in to the registry: which token should I use?"
+        XCTAssertEqual(Queue.blockedKind(it), "question")
+    }
+
+    func testWhatLogsInASandboxedClaude() throws {
+        let home = NSTemporaryDirectory() + "cortland-login-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: home + "/.claude", withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        func has(_ env: [String] = []) -> Bool { Queue.sandboxedClaudeHasLogin(home: home, environment: env) }
+        func write(_ text: String, _ file: String) throws {
+            try text.write(toFile: home + "/.claude/" + file, atomically: true, encoding: .utf8)
+        }
+        XCTAssertFalse(has(), "no file")
+        try write(#"{"mcpOAuth": {}}"#, ".credentials.json")
+        XCTAssertFalse(has(), "a file with no Claude login")
+        XCTAssertFalse(has(["ANTHROPIC_API_KEY=", "PATH=/usr/bin"]))
+        XCTAssertFalse(has(["CLAUDE_CODE_USE_BEDROCK=1", "CLAUDE_CODE_USE_VERTEX=0"]), "a switch is no credential")
+        for other in [#"{"mcpOAuth": {"claudeAiOauth": {}}}"#, #"{"note": "claudeAiOauth"}"#,
+                      #"["claudeAiOauth"]"#, #"{"note": "a \" quote: {", "x": 1}"#] {
+            try write(other, ".credentials.json")
+            XCTAssertFalse(has(), other)
+        }
+        try write(#"{"note": "a \" quote: {", "claudeAiOauth" : {}}"#, ".credentials.json")
+        XCTAssertTrue(has())
+        try write("{}", ".credentials.json")
+        for empty in [#"{"apiKeyHelper": ""}"#, #"{"env": {"ANTHROPIC_API_KEY": ""}}"#,
+                      #"{"env": {"CLAUDE_CODE_USE_VERTEX": "0"}}"#, #"{"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}"#] {
+            try write(empty, "settings.json")
+            XCTAssertFalse(has(), empty)
+        }
+        XCTAssertTrue(has(["ANTHROPIC_API_KEY=test"]))
+        try write(#"{"claudeAiOauth": {}}"#, ".credentials.json")
+        XCTAssertTrue(has())
+        XCTAssertFalse(has(["CLAUDE_CONFIG_DIR=\(home)/other"]), "it looks where Claude would")
+        try write("{}", ".credentials.json")
+        try write(#"{"apiKeyHelper": "print-key"}"#, "settings.json")
+        XCTAssertTrue(has())
+        try write(#"{"env": {"ANTHROPIC_API_KEY": "test"}}"#, "settings.json")
+        XCTAssertTrue(has())
     }
 
     func testAnAPIErrorLineIsFound() {

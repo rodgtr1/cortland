@@ -46,12 +46,14 @@ let package = Package(
             name: "CortlandCore",
             // GhostText reads SwiftTerm's cells, for the window's pane reads and cortlandd's.
             // Verify reads verify.toml, for the window's checks and cortlandd's.
-            dependencies: ["SwiftTerm", "TOMLKit", "CortlandDaemonProtocol", "CortlandProof"],
+            dependencies: ["SwiftTerm", "TOMLKit", "CortlandDaemonProtocol", "CortlandProof", "SandboxCheck"],
             path: "Sources/CortlandCore",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]
         ),
+        // Asks macOS what a sandboxed process may do (SandboxAgy, Sandbox.ProxyAccess).
+        .target(name: "SandboxCheck", path: "Sources/SandboxCheck"),
         // Proof cards (cortland-linux src/proof.h): what agents send with
         // cortland-ctl proof, how it is judged, and the card's verdict. Pure,
         // so cortland-ctl, cortlandd and the window share one copy.

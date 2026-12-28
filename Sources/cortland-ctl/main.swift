@@ -969,6 +969,13 @@ struct CortlandCtl {
         case "ready", "unready", "resume", "accept", "decide":
             request["action"] = "queue_" + sub
             try needId(sub == "ready" ? "an item or stack id" : "an item id")
+            // --for <key>: from the item's lead, a verdict it was given.
+            if sub == "accept" && args.count > 2 && args[2] == "--for" {
+                if args.count < 5 { throw CLIError("queue accept --for takes the verdict's key, then why it's done") }
+                request["for"] = args[3]
+                request["text"] = try textArgument(Array(args.dropFirst(4)))
+                break
+            }
             if args.count > 2 { throw CLIError("queue \(sub) takes one id") }
         case "retry":
             request["action"] = "queue_retry"
@@ -986,6 +993,12 @@ struct CortlandCtl {
             request["action"] = "queue_send_back"
             try needId("an item id and your feedback")
             if args.count < 3 { throw CLIError("queue send-back requires your feedback (or - to read it from stdin)") }
+            // --for <key>: from the item's lead, a verdict it was given.
+            if args[2] == "--for" {
+                if args.count < 5 { throw CLIError("queue send-back --for takes the verdict's key, then the feedback") }
+                request["for"] = args[3]
+                args.removeSubrange(2...3)
+            }
             request["text"] = try textArgument(Array(args.dropFirst(2)))
         case "verdict":
             // The item's reviewer's, from its pane: accept | follow_ups | send_back | needs_you.
@@ -1422,6 +1435,11 @@ struct CortlandCtl {
                               a mount's mode is rw, ro, or none for a path it can't
                               read or write (Linux has no none: it leaves those out);
                               the closest listed folder above a path decides
+                              network_mode is open, listed (only the hosts in
+                              allow_hosts) or offline
+                              refused_hosts: the hosts its sandbox refused, each with
+                              its port, how often, and the config.toml line that would
+                              allow it (only the person can add it)
           pane rename <pane> [name]                        name a pane; no name clears it
           pane focus|close <pane>
           pane send-text <pane> <text> | send-key <pane> <key> | run <pane> <command>
@@ -1558,7 +1576,8 @@ struct CortlandCtl {
           queue retry <id> [--unsandboxed]                 yours: review|blocked|stale → ready: a fresh run, in a
                                                            new worktree and branch
           queue allow <id> <path>                          yours, after "sandbox denied": let this item's
-                                                           sandbox write <path>, and run it again
+                                                           sandbox write <path>, and run it again (a host
+                                                           goes in allow_hosts in config.toml, then retry)
           queue decide <id>                                while the agent reviews it: stop the reviewer, and
                                                            the item is yours
           queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->
@@ -1569,6 +1588,12 @@ struct CortlandCtl {
                               question, or hand it to the person (scope changes, product choices);
                               --reply: the reply you propose, which they edit and send themselves;
                               --for: the question it's for, as the question's message gives it
+          queue send-back <id> --for <key> <feedback | ->
+          queue accept <id> --for <key> <why | ->
+          queue escalate <id> --for <key> <why | -> [--reply <feedback>]
+                              from the item's lead only, once: decide a reviewer's send back past the
+                              automatic rounds, with the key its message gives (accept: only where the
+                              person let an agent accept)
           queue draft <id> <answer | -> --why <text>   queue draft <id> --yours <why>
                               from the pane Cortland asked to draft (Ask an agent): your draft goes to the
                               person's answer box, not the worker; --yours: it's theirs to decide, and why

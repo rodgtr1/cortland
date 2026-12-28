@@ -86,11 +86,28 @@ extension Queue {
         return note.hasPrefix("Waiting") ? "held" : "unconfirmed"
     }
 
+    /// The question an unsent note is about is settled: the note goes.
+    public static func clearUnsentQuestion(_ it: inout QueueItem) {
+        if it.unsent == "question" { clearUnsent(&it) }
+    }
+
+    public static func clearUnsent(_ it: inout QueueItem) {
+        it.unsent = ""
+        it.unsentPane = ""
+        it.unsentNote = ""
+    }
+
     /// Where a blocked item's worker question goes. Only a question
     /// (blockedKind "question") goes to a lead; prompts, sandbox denials and
     /// usage limits are always yours.
     public static func routeQuestion(_ it: QueueItem, _ lead: QueueLeadPane) -> QueueLeadRoute {
-        guard blockedKind(it) == "question", !leadOf(it).isEmpty else { return QueueLeadRoute() }
+        guard blockedKind(it) == "question" else { return QueueLeadRoute() }
+        return routeToLead(it, lead)
+    }
+
+    /// Where what the item's lead may settle goes: to the lead, else to you with why.
+    public static func routeToLead(_ it: QueueItem, _ lead: QueueLeadPane) -> QueueLeadRoute {
+        if leadOf(it).isEmpty { return QueueLeadRoute() }
         if !lead.live {
             // Its conversation in one other pane: the lead moved there.
             if !it.leadConversation.isEmpty && lead.sameConversation.count == 1 {
@@ -113,15 +130,96 @@ extension Queue {
         "lead moved from pane \(from) to pane \(to): \(why)"
     }
 
-    /// Why the lead's turn is over: blocked on a question it was asked more
+    /// Why the lead's turn is over: it was asked a question or given a verdict more
     /// than `timeout` ("10m"; a bad value means 10m) ago. Empty while it may
     /// still answer.
     public static func leadTimeoutReason(_ it: QueueItem, now: Date, timeout: String) -> String {
-        guard it.state == .blocked, !it.leadAsked.isEmpty else { return "" }
+        guard it.state == .blocked || leadHasVerdict(it), !it.leadAsked.isEmpty else { return "" }
         let parsed = durationSeconds(timeout)
         let limit = parsed ?? 600
         guard let asked = time(it.leadAsked), now.timeIntervalSince(asked) >= Double(limit) else { return "" }
         return "The lead didn't answer within \(parsed != nil ? trimmed(timeout) : "10m")"
+    }
+
+    // MARK: - A verdict that's the lead's to decide
+
+    /// The lead has the item's send-back verdict, and it isn't yours yet.
+    public static func leadHasVerdict(_ it: QueueItem) -> Bool {
+        it.state == .review && QueueVerdict(name: it.verdict) == .send_back && !it.leadAsked.isEmpty
+    }
+
+    /// Whether a verdict may go to the item's lead before you: a send back past
+    /// the automatic rounds, where the review mode lets an agent send back.
+    public static func leadMayDecide(_ v: QueueVerdict, mode: QueueReviewMode, round: Int, maxRounds: Int) -> Bool {
+        v == .send_back && (mode == .accept || mode == .send_back) && round > maxRounds
+    }
+
+    /// The lead's own send backs in this run, from its review history.
+    public static func leadSendBacks(_ reviews: [JSONValue]) -> [String] {
+        reviews.compactMap(\.objectValue).filter { $0["action"]?.stringValue == "lead_sent_back" }
+            .map { $0["text"]?.stringValue ?? "" }
+    }
+
+    /// Why a verdict is yours once the lead has used its send backs, with its last note.
+    public static func leadSendBacksUsed(_ sent: [String]) -> String {
+        guard let last = sent.last else { return "" }
+        return "The lead has sent it back \(sent.count == 1 ? "once" : "\(sent.count) times") already. Its last note: "
+            + shortReason(last, max: 2000)
+    }
+
+    /// One thing the lead did with a verdict, as the drawer's Reviewer section
+    /// says it; empty for any other entry of the review history.
+    public static func leadReviewText(_ review: [String: JSONValue]) -> String {
+        let did: String
+        switch review["action"]?.stringValue ?? "" {
+        case "lead_sent_back": did = "sent it back"
+        case "lead_accepted": did = "accepted it"
+        case "lead_escalated": did = "left it to you"
+        default: return ""
+        }
+        var out = "Lead, review \(review["round"]?.intValue ?? 0): \(did). \(review["text"]?.stringValue ?? "")"
+        if let why = review["why"]?.stringValue, !why.isEmpty { out += "\nNot delivered: \(why)" }
+        if let reply = review["reply"]?.stringValue, !reply.isEmpty { out += "\nFeedback it proposes: \(reply)" }
+        return out
+    }
+
+    /// What the lead reads of a verdict: the item, the reviewer's whole
+    /// verdict, the rounds before it (`earlier`: the review history, and the
+    /// person's own send backs as `person_sent_back`), the worker's report,
+    /// where to read the diff, and how to reply. `key` goes in each command.
+    public static func leadVerdict(_ it: QueueItem, verdict: String, earlier: [JSONValue], report: String, reportPath: String,
+                                   key: String, mayAccept: Bool) -> String {
+        var out = "\(it.id)'s reviewer would send it back again (queue item \(it.id), \"\(it.title)\"; you're its lead). "
+            + "This is review \(it.reviewRound), and Cortland sends no more back by itself, so it's yours to decide.\n\n"
+            + "The reviewer's verdict: send it back.\n\n\(trimmed(verdict))\n"
+        if !earlier.isEmpty { out += "\nThe rounds before it:\n" }
+        for v in earlier {
+            let r = v.objectValue ?? [:]
+            let round = r["round"]?.intValue ?? 0
+            let text = draftCut(r["text"]?.stringValue ?? "", 4000)
+            switch r["action"]?.stringValue ?? "" {
+            case "person_sent_back": out += "\nThe person sent it back: \(text)\n"
+            case "lead_sent_back": out += "\nYou sent it back (review \(round)): \(text)\n"
+            case "lead_escalated": out += "\nYou escalated it (review \(round)): \(text)\n"
+            case "stopped": out += "\nReview \(round): the person stopped the reviewer and decided without it.\n"
+            case let action:
+                let done = action == "sent_back" ? "sent back to the worker" : action == "lead" ? "it came to the lead"
+                    : "it went to the person"
+                out += "\nReview \(round), \(verdictLabel(r["verdict"]?.stringValue ?? "")) (\(done)): \(text)\n"
+            }
+        }
+        let said = trimmed(report)
+        out += "\nThe worker's report:\n\n\(said.isEmpty ? "(none)" : draftCut(said, 12000))\n"
+        if said.count > 12000 { out += "(whole in \(reportPath))\n" }
+        out += "\nThe diff: branch \(it.branch), in the worktree \(it.worktree)"
+        if !it.baseCommit.isEmpty { out += " (git -C \(it.worktree) diff \(it.baseCommit)..HEAD)" }
+        out += ". Read it and change nothing there.\n\nReply once, from this pane:\n"
+            + "cortland-ctl queue send-back \(it.id) --for \(key) \"<what the worker changes>\"\n"
+            + "cortland-ctl queue accept \(it.id) --for \(key) \"<why it's done>\""
+            + (mayAccept ? "\n" : "  (refused on this item: accepting it is the person's)\n")
+            + "cortland-ctl queue escalate \(it.id) --for \(key) \"<why it's the person's>\" --reply \"<feedback you propose>\"\n\n"
+            + "Escalate a change of scope, a product choice and anything you'd be guessing at."
+        return out
     }
 
     // MARK: - What the lead reads

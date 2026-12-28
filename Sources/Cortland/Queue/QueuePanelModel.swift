@@ -140,6 +140,10 @@ final class QueuePanelModel {
     var onAttention: ((Int) -> Void)?
     /// How long a burst of events is gathered into one refresh.
     var debounce: TimeInterval = 0.15
+    /// The longest a press holds back what a refresh brought: a release that never comes must not stop the panel.
+    var holdLimit: TimeInterval = 5
+    /// How long a refresh may be at work before another starts beside it.
+    var slowRefresh: TimeInterval = 3
 
     /// Any directory in the repository (a worktree's is its main checkout's queue).
     private(set) var directory = ""
@@ -175,8 +179,31 @@ final class QueuePanelModel {
     private(set) var error = ""
     private(set) var loaded = false
     private var dirty = true
+    /// One refresh's answers. `about`: the folder and pane it was asked for.
+    private struct Landed {
+        let generation: Int
+        let about: [String]
+        let list, status: [String: Any]?
+        let drafts: [String: Object]
+    }
+    /// Refreshes run one at a time, with another right after when the queue
+    /// changed meanwhile, and are shown in the order they were asked for:
+    /// `generation` is the newest asked for, `shownGeneration` the newest shown.
     private var generation = 0
+    private var shownGeneration = 0
+    /// The refresh others wait for, and what it's about; nil for none, or once it's slow.
+    private var atWork: (generation: Int, about: [String])?
+    private var again = false
     private var pendingRefresh = false
+    /// A button in the panel is held down: a refresh rebuilds the panel, and
+    /// the press (so the click) would go with the old button.
+    private(set) var held = false
+    private var holds = 0
+    /// The newest refresh that landed while held.
+    private var kept: Landed?
+    private var afterPress: [@MainActor () -> Void] = []
+    /// What waits for a refresh asked for as `generation` or later to be shown.
+    private var waiters: [(generation: Int, done: @MainActor () -> Void)] = []
     private var lastItems: [JSONValue] = []
     private var lastStacks: [JSONValue] = []
     /// 30-second in-memory timer that updates elapsed minutes on running items
@@ -186,6 +213,9 @@ final class QueuePanelModel {
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     /// Items whose Ask an agent cortlandd hasn't answered yet.
     private var askingAgent: Set<String> = []
+    /// Mark ready and Move to draft at work, by item or stack: `queue_ready` or `queue_unready`.
+    private var changingReady: [String: (action: String, number: Int)] = [:]
+    private var readyChanges = 0
 
     init(send: @escaping Send = QueuePanelModel.liveSend, observeEvents: Bool = true) {
         self.send = send
@@ -257,29 +287,128 @@ final class QueuePanelModel {
         return r
     }
 
-    /// queue_list and queue_status together, then the drafts and advice of the questions
-    /// listed; the view is reshaped once all are back.
+    /// What a refresh is about: an answer for another folder or pane isn't shown.
+    private var about: [String] { [askDirectory, paneId] }
+
+    /// Asks for the queue again, or right after the refresh at work.
     func refresh() {
         dirty = false
         guard askDirectory.hasPrefix("/") else {
+            passOverRefreshes()
             apply(list: ["ok": false, "error": "Focus a pane in a git repository to see its queue."], status: nil)
             return
         }
+        if let atWork, atWork.about == about {
+            again = true
+            return
+        }
+        startRefresh()
+    }
+
+    /// Nothing asked for so far is shown any more.
+    private func passOverRefreshes() {
+        shownGeneration = generation
+        atWork = nil
+        again = false
+    }
+
+    /// queue_list and queue_status together, then the drafts and advice of the questions
+    /// listed; the view is reshaped once all are back.
+    private func startRefresh() {
+        dirty = false
+        again = false
         generation += 1
-        let mine = generation
+        let mine = generation, asked = about
+        atWork = (mine, asked)
+        DispatchQueue.main.asyncAfter(deadline: .now() + slowRefresh) { [weak self] in
+            MainActor.assumeIsolated { self?.stopWaiting(for: mine) }
+        }
         var list: [String: Any]?
         var stat: [String: Any]?
         var waiting = 2
         func landed() {
             waiting -= 1
-            guard waiting == 0, mine == generation else { return }
+            guard waiting == 0 else { return }
             loadDrafts(list) { [weak self] drafts in
-                guard let self, mine == self.generation else { return }
-                self.apply(list: list, status: stat, drafts: drafts)
+                self?.land(Landed(generation: mine, about: asked, list: list, status: stat, drafts: drafts))
             }
         }
         send(base("queue_list")) { list = $0; landed() }
         send(base("queue_status")) { stat = $0; landed() }
+    }
+
+    private func land(_ r: Landed) {
+        if !held {
+            show(r)
+        } else if r.generation > kept?.generation ?? 0 {
+            kept = r
+        }
+        stopWaiting(for: r.generation)
+    }
+
+    /// Dropped only when a newer one is shown already, or it's about another folder or pane.
+    private func show(_ r: Landed) {
+        guard r.about == about, r.generation > shownGeneration else { return }
+        shownGeneration = r.generation
+        apply(list: r.list, status: r.status, drafts: r.drafts)
+    }
+
+    /// The refresh is back, or slow: the one that waited for it starts.
+    private func stopWaiting(for refresh: Int) {
+        guard atWork?.generation == refresh else { return }
+        atWork = nil
+        guard again else { return }
+        again = false
+        if active || counting { startRefresh() } else { dirty = true }
+    }
+
+    /// A button is pressed, or let go. What landed meanwhile is shown on the
+    /// next turn of the run loop, once the click has been delivered.
+    func setHeld(_ on: Bool) {
+        guard on != held else { return }
+        held = on
+        if on {
+            holds += 1
+            let mine = holds
+            DispatchQueue.main.asyncAfter(deadline: .now() + holdLimit) { [weak self] in
+                MainActor.assumeIsolated {
+                    if let self, self.holds == mine { self.setHeld(false) }
+                }
+            }
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.held else { return }
+                if let r = self.kept {
+                    self.kept = nil
+                    self.show(r)
+                }
+                let work = self.afterPress
+                self.afterPress = []
+                work.forEach { $0() }
+            }
+        }
+    }
+
+    /// Runs `work` now, or after the press that's on.
+    func whenLetGo(_ work: @escaping @MainActor () -> Void) {
+        if held { afterPress.append(work) } else { work() }
+    }
+
+    /// Refreshes, not waiting for one at work (it may have been read too
+    /// early), and runs `done` as the panel gets what that brought.
+    private func whenCurrent(_ done: @escaping @MainActor () -> Void) {
+        waiters.append((generation + 1, done))
+        if active || counting { startRefresh() } else { dirty = true }
+    }
+
+    /// The view has new data: what waited for it, then the panel.
+    private func changed() {
+        let ready = waiters.filter { $0.generation <= shownGeneration }
+        waiters.removeAll { $0.generation <= shownGeneration }
+        ready.forEach { $0.done() }
+        onChange?()
     }
 
     /// The `draft`, `lead_advice` and `question_at` of each question that's the
@@ -329,7 +458,7 @@ final class QueuePanelModel {
             errors = []
             syncClock()
             setAttention(0)
-            onChange?()
+            changed()
             return
         }
         error = ""
@@ -356,7 +485,7 @@ final class QueuePanelModel {
         reshape()
         syncClock()
         setAttention(QueuePanel.attention(counts: counts, proposals: proposals.count))
-        onChange?()
+        changed()
         onRefreshed?()
     }
 
@@ -409,8 +538,10 @@ final class QueuePanelModel {
             let o = Self.json(answer ?? [:])
             let ok = o["ok"]?.boolValue == true
             let error = ok ? "" : (o["error"]?.stringValue ?? "Cortland's daemon didn't answer.")
+            let before = self?.generation
             done?(ok, o["result"]?.objectValue ?? [:], error)
-            if ok { self?.scheduleRefresh() }
+            // Unless `done` had it refreshed already.
+            if ok, self?.generation == before { self?.scheduleRefresh() }
         }
     }
 
@@ -442,11 +573,45 @@ final class QueuePanelModel {
             guard let self else { return }
             self.askingAgent.remove(id)
             // A refresh under way may have been read before the ask: a new one replaces it.
-            self.generation += 1
+            self.passOverRefreshes()
             if ok { self.setAsking(id, by: res["asked"]?.stringValue ?? "") }
             self.scheduleRefresh()
             done(error)
         }
+    }
+
+    /// Mark ready (`queue_ready`) or Move to draft (`queue_unready`) on an item
+    /// or a stack: its buttons say so from the click until the panel shows what
+    /// cortlandd confirmed. `done` gets the error, "" for none.
+    func changeReady(_ action: String, _ id: String, done: @escaping @MainActor (String) -> Void) {
+        guard changingReady[id]?.action != action else { return }
+        readyChanges += 1
+        let mine = readyChanges
+        changingReady[id] = (action, mine)
+        onChange?()
+        request(["action": action, "id": id]) { [weak self] ok, _, error in
+            @MainActor func over() {
+                if self?.changingReady[id]?.number == mine { self?.changingReady[id] = nil }
+            }
+            if ok {
+                self?.whenCurrent {
+                    over()
+                    done("")
+                }
+            } else {
+                over()
+                self?.onChange?()
+                done(error)
+            }
+        }
+    }
+
+    /// Whether a Mark ready on this draft (or its stack), or a Move to draft on
+    /// this ready item, is at work.
+    func isChangingReady(_ id: String, state: String) -> Bool {
+        if state == "ready" { return changingReady[id]?.action == "queue_unready" }
+        let stack = itemsById[id]?["stack"]?.stringValue ?? ""
+        return [id, stack].contains { changingReady[$0]?.action == "queue_ready" }
     }
 
     private func setAsking(_ id: String, by: String) {

@@ -36,7 +36,9 @@ extension DaemonServer {
         // The verdict is the item's reviewer's alone, from its pane.
         if action == "queue_verdict" { return queueVerdict(client: client, req: req, callerPane: callerPane) }
         // An answer or escalation is the item's lead's alone, from its pane.
-        if action == "queue_answer" || action == "queue_escalate" {
+        // So is what it decides of a verdict it was given (--for its key).
+        if action == "queue_answer" || action == "queue_escalate"
+            || (req["for"] != nil && (action == "queue_send_back" || action == "queue_accept")) {
             return queueLeadReply(client: client, action: action, req: req, callerPane: callerPane)
         }
         // A draft of your answer is the asked pane's alone, from that pane.
@@ -380,6 +382,7 @@ extension DaemonServer {
             if !e.isEmpty { return fail(e) }
             let t = Queue.next(it.state, .accept)
             if t.state == nil { return fail(t.error) }
+            queueTakeVerdict(root, it)
             // The commit you accept: the branch as it is now.
             let iid = it.id, branch = it.branch, task = it.task
             let accept: (String) -> Void = { [weak self] commit in
@@ -410,6 +413,7 @@ extension DaemonServer {
             var it = targets[0]
             let text = (req["text"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { return fail("send-back needs your feedback") }
+            it = queueTakeVerdict(root, it)
             let e = queueSendBackError(root, it)
             if !e.isEmpty { return fail(it.state == .review ? queueKeepFeedback(root, it.id, text: text, why: e) : e) }
             let r = underReview(it)
@@ -512,7 +516,8 @@ extension DaemonServer {
             if action == "queue_allow" {
                 let path = Queue.cleanPath((req["path"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
                 guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) else {
-                    return fail("queue allow needs an existing absolute path")
+                    return fail("queue allow needs an existing absolute path (a host goes in allow_hosts in config.toml, "
+                        + "for every sandboxed pane)")
                 }
                 if Sandbox.opensHome(path, home: daemonHomeDirectory()) {
                     return fail("\(path) would hand the sandbox your whole home: allow a folder inside it, or re-run the "
@@ -682,6 +687,22 @@ extension DaemonServer {
                     if !advice.isEmpty { o["lead_advice"] = .object(advice) }
                     let draft = queueDraftJSON(root, it)
                     if !draft.isEmpty { o["draft"] = .object(draft) }
+                }
+            }
+            // What its sandbox refused, and the host its worker was stopped by. Not for
+            // a sandboxed caller: the lines have config.toml's lists in them.
+            let own = !client.restricted
+            if own, let session = findSession(paneId: queueWorkerPane(it)), let sandbox = session.sandbox {
+                o["network_mode"] = .string(sandbox.networkMode)
+                o.merge(refusals(of: session).json) { $1 }
+            }
+            let host = Queue.deniedHost(it)
+            if !host.isEmpty {
+                o["denied_host"] = .string(host)
+                // Its pane is gone, and what it was refused with it.
+                if own, o["refused_hosts"] == nil {
+                    o.merge(sandboxConfig.describe(RefusedHosts(entry: host), paneHosts: [], workspace: it.worktree,
+                                                   home: daemonHomeDirectory()).json) { $1 }
                 }
             }
             // Its stack's (or loose item's) integration view, as queue_list has it.

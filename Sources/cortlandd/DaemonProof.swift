@@ -215,7 +215,7 @@ extension DaemonServer {
         }
         guard !p.site.isEmpty else { return finish() }
         // serve runs only once its verify.toml may, as the checks decide.
-        proofSiteRefusal(root) { why in
+        proofSiteRefusal(root, pane: caller) { why in
             if !why.isEmpty {
                 Proof.refuseShots(&p, why)
                 shots = []
@@ -248,7 +248,10 @@ extension DaemonServer {
     }
 
     /// Why the checkout's `[proof] serve` may not run: "" when it may (or there's none).
-    func proofSiteRefusal(_ root: String, done: @escaping (String) -> Void) {
+    func proofSiteRefusal(_ root: String, pane: String, done: @escaping (String) -> Void) {
+        if (findSession(paneId: pane)?.sandbox ?? closedSandboxes[pane])?.hosts != nil {
+            return done(SandboxCaller.listedSiteRefusal)
+        }
         guard !root.isEmpty else { return done("") }
         let repository = Verify.mainRepository(root)
         let fileRoot = Verify.repoFileRoot(root, repository: repository)
@@ -500,7 +503,7 @@ extension DaemonServer {
             return done(nil, "Nothing in this proof is run by Cortland")
         }
         proofsAgain[pane] = ProofAgain(proof: p, done: done)
-        proofSiteRefusal(root) { [weak self] why in
+        proofSiteRefusal(root, pane: pane) { [weak self] why in
             guard let self, self.proofsAgain[pane] != nil else { return }
             if !why.isEmpty {
                 Proof.refuseShots(&p, why)
@@ -567,7 +570,7 @@ extension DaemonServer {
     func startProofSite(_ pane: String, root: String, done: @escaping (_ url: String, _ error: String) -> Void) {
         if let site = proofSites[pane], site.ready { return done(site.url, "") }
         stopProofSite(pane)
-        proofSiteRefusal(root) { [weak self] why in
+        proofSiteRefusal(root, pane: pane) { [weak self] why in
             guard let self else { return }
             if !why.isEmpty { return done("", why) }
             let config = Verify.proofConfig(root)

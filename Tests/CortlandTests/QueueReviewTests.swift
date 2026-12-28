@@ -61,6 +61,19 @@ final class QueueReviewTests: XCTestCase {
                        "the reviewer leaves this one to you")
     }
 
+    func testOnlyASendBackPastTheAutomaticRoundsMayGoToTheLead() {
+        for mode in [QueueReviewMode.accept, .send_back] {
+            XCTAssertTrue(Queue.leadMayDecide(.send_back, mode: mode, round: 3, maxRounds: 2))
+            XCTAssertFalse(Queue.leadMayDecide(.send_back, mode: mode, round: 2, maxRounds: 2))
+            for v in [QueueVerdict.accept, .follow_ups, .needs_you] {
+                XCTAssertFalse(Queue.leadMayDecide(v, mode: mode, round: 3, maxRounds: 2))
+            }
+        }
+        for mode in [QueueReviewMode.suggest, .off] {
+            XCTAssertFalse(Queue.leadMayDecide(.send_back, mode: mode, round: 3, maxRounds: 2))
+        }
+    }
+
     // MARK: - Weakened tests
 
     func testAnAcceptIsHeldForYouWhileSomethingHoldsIt() {
@@ -399,6 +412,29 @@ final class QueueReviewTests: XCTestCase {
         let text = QueueExplain.checksExplainText(id: "q1", e)
         XCTAssertTrue(text.hasPrefix("q1 · 1 new failure against the base\n"), text)
         XCTAssertTrue(text.contains("    [regression] t: T.a \u{2014} t passes on the base 111\n"), text)
+    }
+
+    /// box couldn't start its own sandbox and wasn't sent; unit was.
+    func testExplainANestedSandboxBesideARegression() {
+        let last: [String: JSONValue] = [
+            "n": .number(1), "outcome": .string("fail"),
+            "baseline": .object(["failures": .array(["box", "unit"].map {
+                .object(["check": .string($0), "class": .string("regression"), "why": .string("\($0) passes on the base")])
+            })]),
+            "nested_sandbox": .object(["checks": .array([.string("box")]), "why": .string("Its own sandbox.")]),
+        ]
+        for (state, next) in [("running", "The worker has unit (its automatic round)."),
+                              ("review", "The automatic round is used: send it back with what to fix, or retry or drop it.")] {
+            let e = QueueExplain.checksExplain(item: item(state, checks: "fail"), last: last, attempts: 1, facts: [:])
+            XCTAssertEqual(e["headline"], .string("1 new failure against the base, and a tool couldn't start its own sandbox"))
+            XCTAssertEqual(e["reason"], .string("unit fails here and passes on the pinned base 111111111111. "
+                + "Not sent, for your decision: box. Its own sandbox."))
+            XCTAssertEqual(e["next"]?.objectValue?["text"], .string(next + " Yours (box): turn that tool's sandbox off, "
+                + "or retry it unsandboxed."))
+            let whys = (e["failures"]?.arrayValue ?? []).compactMap { $0.objectValue?["why"]?.stringValue }
+            XCTAssertEqual(whys, ["kept for you, not sent: Its own sandbox.", "unit passes on the base"])
+            XCTAssertEqual(e["counts"]?.objectValue?["regression"], .number(2), "the comparison is kept")
+        }
     }
 
     func testExplainOffersAnUpdateOnlyWhenItCanHelp() {

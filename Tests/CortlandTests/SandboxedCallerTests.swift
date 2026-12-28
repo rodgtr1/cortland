@@ -45,6 +45,26 @@ final class SandboxCallerTests: XCTestCase {
         XCTAssertFalse(SandboxCaller.mayDrive(state(""), state(work)))
     }
 
+    func testHostsLimitWhomItDrivesAndOpens() {
+        let work = fixture.workspace
+        func limited(_ hosts: [String]?, network: Bool = true) -> Sandboxed {
+            Sandboxed(root: work, allowNetwork: network, hosts: hosts, gitConfigProtected: true)
+        }
+        let mine = limited(["*.a.test", "b.test"])
+        XCTAssertTrue(SandboxCaller.mayDrive(mine, mine))
+        XCTAssertTrue(SandboxCaller.mayDrive(mine, limited(["x.a.test"])))
+        XCTAssertTrue(SandboxCaller.mayDrive(mine, limited([])))
+        XCTAssertTrue(SandboxCaller.mayDrive(mine, limited(nil, network: false)))
+        XCTAssertFalse(SandboxCaller.mayDrive(mine, limited(nil)), "the whole network")
+        XCTAssertFalse(SandboxCaller.mayDrive(mine, limited(["b.test", "c.test"])))
+        XCTAssertFalse(SandboxCaller.mayDrive(mine, limited(["b.test:22"])))
+        XCTAssertTrue(SandboxCaller.mayDrive(limited(nil), mine))
+        XCTAssertFalse(SandboxCaller.mayDrive(limited(nil, network: false), mine))
+        XCTAssertEqual(SandboxCaller.sandbox(splitting: limited(nil), for: mine).hosts, mine.hosts)
+        XCTAssertEqual(SandboxCaller.sandbox(worktree: work, for: mine).hosts, mine.hosts)
+        XCTAssertNil(limited(["a.test"], network: false).hosts, "offline")
+    }
+
     func testFoldersStayInTheWorkspace() throws {
         let (work, home) = (fixture.workspace, fixture.home)
         try fixture.makeFolder(work + "/sub")

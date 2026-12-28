@@ -117,6 +117,8 @@ final class PreferencesSandboxTests: XCTestCase {
         }
         var state = PaneLaunch.SandboxState(root: "/tmp/w", allowNetwork: true, gitConfigProtected: true)
         XCTAssertEqual(badges(state), ["Sandboxed · open network"])
+        state.hosts = ["a.test"]
+        XCTAssertEqual(badges(state), ["Sandboxed · listed hosts"])
         state.allowNetwork = false
         XCTAssertEqual(badges(state), ["Sandboxed · offline"])
         XCTAssertEqual(badges(nil), [])
@@ -146,6 +148,13 @@ final class PreferencesSandboxTests: XCTestCase {
         let open = try click(state)
         XCTAssertTrue(open.contains("writes only in /tmp/w, temporary folders"), open)
         XCTAssertTrue(open.hasSuffix("\nNetwork: open. It can reach any host, and this machine's localhost."), open)
+
+        state.hosts = ["a.test", "*.b.test"]
+        let listed = try click(state)
+        XCTAssertTrue(listed.hasSuffix("\nNetwork: listed hosts. It can reach only: a.test, *.b.test."), listed)
+        state.hosts = []
+        let none = try click(state)
+        XCTAssertTrue(none.hasSuffix("\nNetwork: listed hosts. It can reach no host: allow_hosts is empty."), none)
 
         state = PaneLaunch.SandboxState(root: "", allowNetwork: false, gitConfigProtected: true)
         let offline = try click(state)

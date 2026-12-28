@@ -326,6 +326,11 @@ public enum Queue {
             it.runningSince = ""
         }
         it.state = to
+        // An unsent message matters only while the item waits on it: a question
+        // until it's answered (or the item leaves blocked another way), any
+        // other until the item moves on.
+        if from == .blocked { clearUnsentQuestion(&it) }
+        if e == .start || e == .report || e == .accept || e == .drop { clearUnsent(&it) }
         if e == .start || e == .sendBack || e == .resume || e == .retry {
             it.ranSecs = 0
             it.runningSince = ""
@@ -356,16 +361,21 @@ public enum Queue {
             it.checks = "fail"
             if it.state == .running { it.autoRounds += 1 } else { it.reason = reason.isEmpty ? "checks failed" : reason }
         case .sendBack, .resume:
-            if e == .resume {
-                it.leadAsked = ""
-                it.leadNote = ""
-                it.leadDelivered = ""
-            }
+            it.leadAsked = ""
+            it.leadNote = ""
+            it.leadDelivered = ""
             it.checks = ""
             it.reason = ""
             it.autoRounds = 0
             clearReview()
+        case .accept:
+            it.leadAsked = ""
+            it.leadNote = ""
+            it.leadDelivered = ""
         case .recheck:
+            it.leadAsked = ""
+            it.leadNote = ""
+            it.leadDelivered = ""
             it.reason = ""
             it.autoRounds = maxAutoRounds
             clearReview()
@@ -398,9 +408,7 @@ public enum Queue {
             it.leadAsked = ""
             it.leadNote = ""
             it.leadDelivered = ""
-            it.unsent = ""
-            it.unsentPane = ""
-            it.unsentNote = ""
+            clearUnsent(&it)
             it.workerConversation = ""
             it.workerWorkspace = ""
             it.autoResumes = 0
@@ -1370,6 +1378,46 @@ public enum Queue {
         return ""
     }
 
+    /// A fix item's spec in a line, for its row in the panel (queue_list's
+    /// `fix_summary`): its first sentence of prose, without markup, cut at a
+    /// word. Linux's queue::fixSummary.
+    public static func fixSummary(_ body: String) -> String {
+        func has(_ s: String, _ pattern: String) -> Bool { s.range(of: pattern, options: .regularExpression) != nil }
+        let marker = "^\\s*(?:[-*+>]|\\d+[.)])\\s+"
+        let text = body.replacingOccurrences(of: "<!--[\\s\\S]*?(-->|$)", with: "", options: .regularExpression)
+        // Its first paragraph or list item, hard-wrapped lines joined.
+        var line = "", code = false
+        for raw in text.components(separatedBy: "\n") {
+            let fenced = has(raw, "^\\s*(```|~~~)")
+            if fenced { code.toggle() }
+            if fenced || code || trimmed(raw).isEmpty || has(raw, "^\\s*#{1,6}\\s") || (!line.isEmpty && has(raw, marker)) {
+                if !line.isEmpty { break }
+                continue
+            }
+            var l = raw.replacingOccurrences(of: marker, with: "", options: .regularExpression)
+                .replacingOccurrences(of: "`", with: "").replacingOccurrences(of: "**", with: "")
+            l = simplified(l)
+            for h in specHeadings where l.hasPrefix(h) {
+                l = line.isEmpty ? String(l.dropFirst(h.count)) : ""  // else the template's next part
+            }
+            if line.isEmpty { l = withoutFix(l).title } else if l.isEmpty { break }
+            line = trimmed(line + " " + l)
+        }
+        // Its first sentence, unless that's only an "e.g." or the like.
+        let from = line.index(line.startIndex, offsetBy: min(20, line.count))
+        if let r = line.range(of: "[.!?](?=\\s)", options: .regularExpression, range: from..<line.endIndex) {
+            line = String(line[..<r.lowerBound])
+        }
+        if line.hasSuffix(".") { line.removeLast() }
+        let most = 100
+        guard line.count > most else { return line }
+        line = String(line.prefix(most))
+        if let sp = line.lastIndex(of: " "), line.distance(from: line.startIndex, to: sp) > most / 2 {
+            line = String(line[..<sp])
+        }
+        return line + "\u{2026}"
+    }
+
     public static func templateFileName(_ n: Int) -> String { n <= 1 ? "new-item.md" : "new-item-\(n).md" }
 
     // MARK: - JSON
@@ -1418,6 +1466,7 @@ public enum Queue {
         put("pr_repair", it.prRepair)
         put("fix_started", it.fixStarted)
         put("reviewed_commit", it.reviewedCommit)
+        if !it.fixOf.isEmpty { put("fix_summary", fixSummary(it.body)) }
         put("review_by", it.reviewBy)
         put("review", it.review)
         put("weakened_tests", it.weakenedTests)
@@ -1438,7 +1487,7 @@ public enum Queue {
         put("published_at", it.publishedAt)
         put("lead", leadOf(it))
         if !leadOf(it).isEmpty { put("lead_conversation", it.leadConversation) }
-        if it.state == .blocked {
+        if it.state == .blocked || (it.state == .review && QueueVerdict(name: it.verdict) == .send_back) {
             put("lead_asked", it.leadAsked)
             put("lead_note", it.leadNote)
             if !it.leadAsked.isEmpty { put("lead_delivered", it.leadDelivered) }

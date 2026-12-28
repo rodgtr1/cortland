@@ -143,7 +143,10 @@ extension DaemonServer {
         if let reported = s.reportedAgent { agent["agent"] = .string(reported) }
         // Typed and not sent, or mail typed in and not yet taken: the next
         // cortlandd holds the pane's mail from the start.
-        if s.hasUnsentInput { agent["inputDraft"] = .bool(true) }
+        let typedIn = pendingMailEnters.contains { $0.sessionId == s.id }
+        if s.hasUnsentInput || typedIn { agent["inputDraft"] = .bool(true) }
+        if s.mailLeftover != nil || typedIn { agent["mailLeftover"] = .bool(true) }
+        if !s.refusedHosts.isEmpty { agent["refusedHosts"] = .object(s.refusedHosts.json) }
         obj["agentState"] = .object(agent)
         return obj
     }
@@ -162,7 +165,13 @@ extension DaemonServer {
                 "workerPanes": .array(e.workerPanes.map { .string($0) }),
             ])
         })
-        obj["outbox"] = .object(mailOutbox.mapValues { .array($0.map { .string($0.envelope) }) })
+        // A queue item's with its tag, as on Linux: a question waiting for its
+        // lead's turn to end still waits for it afterwards.
+        obj["outbox"] = .object(mailOutbox.mapValues { .array($0.map { m in
+            guard m.tag.isQueue else { return .string(m.envelope) }
+            return .object(["envelope": .string(m.envelope), "root": .string(m.tag.root), "item": .string(m.tag.item),
+                            "kind": .string(m.tag.kind), "stamp": .string(m.tag.stamp)])
+        }) })
         if !windowEnv.isEmpty { obj["windowEnv"] = .array(windowEnv.map { .string($0) }) }
         if let v = windowTermProgramVersion { obj["windowTermProgramVersion"] = .string(v) }
         if let v = windowApprovalModeFilePath { obj["windowApprovalModeFilePath"] = .string(v) }
@@ -228,6 +237,8 @@ extension DaemonServer {
         parkedApprovals.removeAll()
         for session in sessions.values {
             if session.master >= 0 { close(session.master) }
+            // The new daemon opens it at the same port.
+            closeProxy(session)
             session.master = -1
             session.pid = 0
             session.client = nil
@@ -448,6 +459,12 @@ extension DaemonServer {
             session.logPath = agent["logPath"]?.stringValue
             session.reportedAgent = agent["agent"]?.stringValue
             if agent["inputDraft"]?.boolValue == true { session.typedInput.markUnknown() }
+            // What reached the box since isn't known: Cortland never presses Enter on it.
+            if agent["mailLeftover"]?.boolValue == true { session.mailLeftover = MailLeftover(touched: true) }
+            session.refusedHosts = RefusedHosts(json: agent["refusedHosts"]?.objectValue ?? [:])
+            // What this turn has seen so far isn't known: only a network error on
+            // its screen can say a refusal stopped it.
+            session.networkTurn.restart(received: true)
         }
         if exited {
             if session.agentState == .working { session.agentState = .idle }
@@ -457,6 +474,12 @@ extension DaemonServer {
         // It runs already. A window notes it too, from the session's meta.
         do { try Self.rememberSandboxedCheckout(session.meta) } catch { DaemonLog.write("\(error)") }
         guard live else { return }
+        // Where its profile lets it go. Without it, it reaches nothing: never more.
+        do {
+            setProxy(try openProxy(session.meta)?.proxy, of: session)
+        } catch {
+            DaemonLog.write("pane \(session.paneId) is offline: \(error)")
+        }
         setNonBlockingCloseOnExec(session.master)
         watch(session.master, EVFILT_READ)
         // Not this daemon's child: kqueue still says when it exits, and the
@@ -486,8 +509,14 @@ extension DaemonServer {
                                             workerIds: strings("workerIds"), workerPanes: strings("workerPanes")))
         }
         for (pane, mails) in state["outbox"]?.objectValue ?? [:] {
-            let list = (mails.arrayValue ?? []).compactMap { $0.stringValue ?? $0.objectValue?["envelope"]?.stringValue }
-            if !list.isEmpty { mailOutbox[pane] = list.map { OutMail(envelope: $0) } }
+            let list = (mails.arrayValue ?? []).compactMap { mail -> OutMail? in
+                if let envelope = mail.stringValue { return OutMail(envelope: envelope) }
+                guard let o = mail.objectValue, let envelope = o["envelope"]?.stringValue else { return nil }
+                func text(_ key: String) -> String { o[key]?.stringValue ?? "" }
+                return OutMail(envelope: envelope, tag: MailTag(root: text("root"), item: text("item"), kind: text("kind"),
+                                                                stamp: text("stamp")))
+            }
+            if !list.isEmpty { mailOutbox[pane] = list }
         }
         if let env = state["windowEnv"]?.arrayValue { windowEnv = env.compactMap(\.stringValue) }
         windowTermProgramVersion = state["windowTermProgramVersion"]?.stringValue ?? windowTermProgramVersion

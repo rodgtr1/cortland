@@ -180,7 +180,7 @@ while True:
         return (dir, log, ["/usr/bin/python3", standin, dir.path, log.path])
     }
 
-    private func spawnStandin(cwd: URL) throws -> Pane {
+    private func spawnStandin(cwd: URL, meta: [String: JSONValue] = [:]) throws -> Pane {
         let id = UUID().uuidString.lowercased()
         let (dir, log, argv) = standinArgs(id)
         let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
@@ -190,7 +190,8 @@ while True:
             sessionId: id, program: argv[0], args: Array(argv.dropFirst()), cwd: cwd.path,
             env: ["PATH=/usr/bin:/bin", "HOME=\(root.path)", "CORTLAND_SOCKET_PATH=\(controlSocketPath!)",
                   "CORTLAND_PANE_ID=\(id)"],
-            replaceEnv: true, cols: 80, rows: 24, meta: ["paneId": .string(id), "cwd": .string(cwd.path)]
+            replaceEnv: true, cols: 80, rows: 24,
+            meta: meta.merging(["paneId": .string(id), "cwd": .string(cwd.path)]) { $1 }
         )))
         let reply = try client.next { if case .spawned(let r) = $0 { return r } else { return nil } }
         XCTAssertTrue(reply.ok, reply.error ?? "")
@@ -355,6 +356,14 @@ while True:
         let noSite = try control(["action": "task_proof_try", "pane_id": pane.id])
         XCTAssertEqual(noSite["ok"] as? Bool, false)
         XCTAssertTrue((noSite["error"] as? String ?? "").contains("[proof] serve"), "\(noSite)")
+
+        // Nor is the site started of one limited to listed hosts.
+        let limited = try spawnStandin(cwd: root, meta: [
+            "sandbox": .bool(true), "sandboxAllowNetwork": .bool(true), "sandboxHosts": .array([.string("a.test")]),
+            "sandboxProxyName": .string("app.cortland.proxy.test"),
+        ])
+        let refused = try control(["action": "task_proof_try", "pane_id": limited.id])
+        XCTAssertEqual(refused["error"] as? String, SandboxCaller.listedSiteRefusal)
     }
 
     // MARK: - Run again

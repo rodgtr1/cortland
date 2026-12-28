@@ -227,6 +227,8 @@ final class DoctorTests: XCTestCase {
         try script("claude", "exit 0")
         try script("codex", "exit 0")
         try fm.createDirectory(at: home.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+        XCTAssertEqual(check(Doctor.run(options()), "agent.codex.settings")?.status, .unavailable, "empty: made by Cortland, not by codex")
+        try Data().write(to: home.appendingPathComponent(".codex/config.toml"))
         try fm.createDirectory(at: home.appendingPathComponent(".pi"), withIntermediateDirectories: true)
         let checks = Doctor.run(options())
         XCTAssertEqual(check(checks, "agent.claude.cli")?.status, .ok)
@@ -251,6 +253,40 @@ final class DoctorTests: XCTestCase {
         XCTAssertEqual(check(Doctor.run(options()), "agent.helper")?.status, .warn, "telemetry missing")
         try script("cortland-telemetry", "exit 0", in: exeDir)
         XCTAssertEqual(check(Doctor.run(options()), "agent.helper")?.status, .ok)
+    }
+
+    func testAllowedHostsAreCheckedAndNeverNamed() throws {
+        let folder = home.appendingPathComponent(".config/cortland")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        func row(_ config: String?) throws -> Doctor.Check {
+            let file = folder.appendingPathComponent("config.toml")
+            try? fm.removeItem(at: file)
+            if let config { try Data(config.utf8).write(to: file) }
+            let checks = Doctor.run(options())
+            XCTAssertFalse(Doctor.format(checks).contains("secret"), Doctor.format(checks))
+            XCTAssertEqual(check(checks, "sandbox.proxy")?.status, .ok)
+            return try XCTUnwrap(check(checks, "sandbox.hosts"))
+        }
+        for config in [nil, "[sandbox]\nenabled = true\n"] {
+            XCTAssertEqual(try row(config).detail, "not limited (no allow_hosts in config.toml)")
+        }
+        let profile = "[[sandbox.profile]]\npath = \"/w\"\nallow_hosts = "
+        var got = try row("[sandbox]\nallow_hosts = [\"secret.test\"]\n\(profile)\"*.secret.test:8443\"\n")
+        XCTAssertEqual(got.status, .ok)
+        XCTAssertEqual(got.detail, "limited, 2 allow_hosts entries, all readable")
+        got = try row("[sandbox]\nallow_hosts = []\n")
+        XCTAssertEqual(got.detail, "limited to none (allow_hosts is empty)")
+        got = try row("[sandbox]\nallow_hosts = [\"secret.test\"]\n\(profile)[\"https://secret.test\", \"10.0.0.1\"]\n")
+        XCTAssertEqual(got.status, .warn)
+        XCTAssertEqual(got.detail, "2 of 3 allow_hosts entries can't be read and allow nothing")
+        for value in ["true", "[\"secret.test\", 3]"] {
+            got = try row("[sandbox]\nallow_hosts = \(value)\n")
+            XCTAssertEqual(got.status, .warn)
+            XCTAssertEqual(got.detail, "an allow_hosts in config.toml isn't a list of names, so it allows nothing")
+        }
+        got = try row("[sandbox\nallow_hosts = [\"secret.test\"]\n")
+        XCTAssertEqual(got.status, .warn)
+        XCTAssertTrue(got.detail.hasPrefix("config.toml can't be read as TOML"), got.detail)
     }
 
     func testRendererIsUnknownFromATerminalAndNamedFromAWindow() {

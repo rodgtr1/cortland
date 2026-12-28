@@ -37,6 +37,7 @@ enum ShellIntegration {
         }
         do {
             try installShims()
+            try installSandboxShims()
         } catch {
             // Workers still get the argv injection for direct `--exec claude`
             // launches; only wrapper-hidden launches lose the mode.
@@ -61,8 +62,17 @@ enum ShellIntegration {
 
     /// Writes (or refreshes) the worker shims, marked executable.
     static func installShims(at directory: URL = shimDirectoryURL) throws {
+        try write([("claude", claudeShim), ("codex", codexShim), ("agy", agyShim)], to: directory)
+    }
+
+    /// Writes (or refreshes) the shims only sandboxed panes and their checks use.
+    static func installSandboxShims(home: String = NSHomeDirectory()) throws {
+        try write([("swift", swiftShim)], to: URL(fileURLWithPath: PaneLaunch.sandboxShimDirectoryPath(home: home)))
+    }
+
+    private static func write(_ shims: [(String, String)], to directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for (name, contents) in [("claude", claudeShim), ("codex", codexShim), ("agy", agyShim)] {
+        for (name, contents) in shims {
             let url = directory.appendingPathComponent(name)
             try contents.write(to: url, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
@@ -141,6 +151,9 @@ enum ShellIntegration {
 [[ "$TERM_PROGRAM" != "Cortland" ]] && return
 [[ -n "$CORTLAND_SHELL_INTEGRATION_ACTIVE" ]] && return
 typeset -g CORTLAND_SHELL_INTEGRATION_ACTIVE=1
+
+# In a sandboxed pane, before the folders a login shell put first.
+[[ -n "$CORTLAND_SANDBOX_SHIM_DIR" ]] && PATH="$CORTLAND_SANDBOX_SHIM_DIR:$PATH"
 
 __cortland_report_cwd() {
     printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$PWD"
@@ -238,6 +251,12 @@ codex() {
 # choose Default explicitly; it has no --mode value, only the setting.
 agy() {
     local arg mode
+    __cortland_agy_elsewhere "$@" && return 1
+    # In a sandboxed pane, agy uses its workspace's folder. Before any subcommand,
+    # and without agy's background server, which would be one for all panes.
+    if [ -n "$CORTLAND_AGY_DIR" ]; then
+        case " $1" in " --gemini_dir"*) ;; *) set -- "--gemini_dir=$CORTLAND_AGY_DIR" --no-server "$@" ;; esac
+    fi
     for arg in "$@"; do
         case "$arg" in
             --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) command agy "$@"; return ;;
@@ -251,7 +270,7 @@ agy() {
         *) command agy --settings '{"agentMode":""}' "$@" ;;
     esac
 }
-"""#
+"""# + agyElsewhere
 
     static let bashScript = #"""
 # Cortland shell integration (bash)
@@ -261,6 +280,9 @@ agy() {
 [[ "$TERM_PROGRAM" != "Cortland" ]] && return
 [[ -n "$CORTLAND_SHELL_INTEGRATION_ACTIVE" ]] && return
 CORTLAND_SHELL_INTEGRATION_ACTIVE=1
+
+# In a sandboxed pane, before the folders a login shell put first.
+[[ -n "$CORTLAND_SANDBOX_SHIM_DIR" ]] && PATH="$CORTLAND_SANDBOX_SHIM_DIR:$PATH"
 
 __cortland_report_cwd() {
     printf '\e]7;file://%s%s\e\\' "${HOSTNAME:-localhost}" "$PWD"
@@ -357,6 +379,12 @@ codex() {
 # choose Default explicitly; it has no --mode value, only the setting.
 agy() {
     local arg mode
+    __cortland_agy_elsewhere "$@" && return 1
+    # In a sandboxed pane, agy uses its workspace's folder. Before any subcommand,
+    # and without agy's background server, which would be one for all panes.
+    if [ -n "$CORTLAND_AGY_DIR" ]; then
+        case " $1" in " --gemini_dir"*) ;; *) set -- "--gemini_dir=$CORTLAND_AGY_DIR" --no-server "$@" ;; esac
+    fi
     for arg in "$@"; do
         case "$arg" in
             --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) command agy "$@"; return ;;
@@ -370,6 +398,64 @@ agy() {
         *) command agy --settings '{"agentMode":""}' "$@" ;;
     esac
 }
+"""# + agyElsewhere
+
+    // MARK: - agy's conversations from sandboxed panes
+
+    /// For both shells' `agy` and the worker shim: says why a conversation begun in a
+    /// sandboxed pane (SandboxAgy.swift) can't be resumed outside while it has no link
+    /// there. agy itself only says it isn't found.
+    private static let agyElsewhere = #"""
+
+__cortland_agy_elsewhere() {
+    [ -n "$CORTLAND_AGY_DIR" ] && return 1
+    local arg prev="" id="" db root
+    for arg in "$@"; do
+        case "$prev" in --conversation|--resume|-r) id="$arg" ;; esac
+        case "$arg" in --conversation=*|--resume=*) id="${arg#*=}" ;; esac
+        prev="$arg"
+    done
+    case "$id" in ""|*[!0-9a-f-]*) return 1 ;; esac
+    [ -e "$HOME/.gemini/antigravity-cli/conversations/$id.db" ] && return 1
+    db="$(command find "$HOME/Library/Application Support/Cortland/sandbox-agents" -mindepth 7 -maxdepth 7 -type f -path "*/agy/*/conversations/$id.db" 2>/dev/null | command head -n 1)"
+    [ -n "$db" ] || return 1
+    root="$(command plutil -extract root raw -o - "${db%/agy/*}/workspace.json" 2>/dev/null)"
+    printf '%s\n' "This agy conversation belongs to the sandboxed panes of ${root:-another workspace}. If one is still open, close them all and try again in a moment. Or resume it in a sandboxed pane there." >&2
+}
+"""#
+
+    // MARK: - Sandbox shim contents
+
+    /// PATH shim for `swift` in sandboxed panes and their checks. SwiftPM has
+    /// only a flag to turn its sandbox off. PATH itself stays as it is, so a
+    /// `swift` started by what this runs finds the shim too.
+    static let swiftShim = #"""
+#!/bin/sh
+# Cortland sandbox shim (swift), written and refreshed by Cortland at launch.
+# macOS can't start SwiftPM's sandbox inside Cortland's, which already confines it.
+shim_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+rest=
+old_ifs=$IFS
+IFS=:
+set -f
+for dir in $PATH; do
+    [ "$(CDPATH= cd -- "$dir" 2>/dev/null && pwd -P)" = "$shim_dir" ] && continue
+    rest="${rest:+$rest:}$dir"
+done
+set +f
+IFS=$old_ifs
+real=$(PATH=$rest; command -v swift) || { echo "swift: command not found" >&2; exit 127; }
+
+case "$1 $2" in
+    "package --version") exec "$real" "$@" ;;  # takes no other option
+esac
+case "$1" in
+    build|test|run|package)
+        command=$1
+        shift
+        exec "$real" "$command" --disable-sandbox "$@" ;;
+esac
+exec "$real" "$@"
 """#
 
     // MARK: - Worker shim contents
@@ -479,9 +565,14 @@ esac
 # approval mode even when a wrapper (e.g. `sh -c 'exec agy ...'`) hides it
 # from Cortland's argv injection.
 
-"""# + shimPreamble + #"""
+"""# + shimPreamble + agyElsewhere + #"""
 
-
+__cortland_agy_elsewhere "$@" && exit 1
+# In a sandboxed pane, agy uses its workspace's folder. Before any subcommand,
+# and without agy's background server, which would be one for all panes.
+if [ -n "$CORTLAND_AGY_DIR" ]; then
+    case " $1" in " --gemini_dir"*) ;; *) set -- "--gemini_dir=$CORTLAND_AGY_DIR" --no-server "$@" ;; esac
+fi
 for arg in "$@"; do
     case "$arg" in
         --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) exec agy "$@" ;;

@@ -1,9 +1,9 @@
-import CortlandCore
 import CortlandDaemonProtocol
 import CortlandTelemetryCore
 import Darwin
 import XCTest
 @testable import Cortland
+@testable import CortlandCore
 
 /// What PaneLaunch makes of a sandbox request.
 @MainActor
@@ -15,12 +15,12 @@ final class SandboxLaunchTests: XCTestCase {
 
     private func plan(_ config: SandboxConfig = SandboxConfig(), network: Bool? = nil, in directory: String? = nil,
                       shell: String = "/bin/zsh", command: [String]? = nil, environment: [String] = [],
-                      mode: ApprovalMode = .ask, sandboxed: Bool = true) -> PaneLaunch.Plan {
+                      mode: ApprovalMode = .ask, sandboxed: Bool = true, within: PaneLaunch.SandboxState? = nil) -> PaneLaunch.Plan {
         PaneLaunch.build(PaneLaunch.Request(
             paneID: UUID().uuidString, shell: shell, startDirectory: directory ?? fixture.workspace,
             homeDirectory: fixture.home, command: command, baseEnvironment: environment, socketPath: fixture.controlSocket,
             approvalMode: mode, approvalModeFilePath: fixture.home + "/approval-mode",
-            sandbox: sandboxed ? .init(config: config, allowNetwork: network, daemonSocketPath: fixture.daemonSocket) : nil
+            sandbox: sandboxed ? .init(config: config, allowNetwork: network, daemonSocketPath: fixture.daemonSocket, within: within) : nil
         ))
     }
 
@@ -51,7 +51,8 @@ final class SandboxLaunchTests: XCTestCase {
     }
 
     func testWithoutARequestNothingChanges() {
-        let plain = plan(environment: ["SECRET=x", "CORTLAND_SANDBOX=1", "CORTLAND_SANDBOX_ROOT=/old"], sandboxed: false)
+        let plain = plan(environment: ["SECRET=x", "PATH=/bin", "CORTLAND_SANDBOX=1", "CORTLAND_SANDBOX_ROOT=/old",
+                                       "CORTLAND_SANDBOX_SHIM_DIR=/old"], sandboxed: false)
         XCTAssertEqual(plain.executable, "/bin/zsh")
         XCTAssertEqual(plain.execName, "-zsh")
         XCTAssertNil(plain.sandbox)
@@ -59,6 +60,8 @@ final class SandboxLaunchTests: XCTestCase {
         XCTAssertEqual(value("SECRET", plain), "x")
         XCTAssertNil(value("CORTLAND_SANDBOX", plain), "inherited from a sandboxed pane")
         XCTAssertNil(value("CORTLAND_SANDBOX_ROOT", plain))
+        XCTAssertNil(value("CORTLAND_SANDBOX_SHIM_DIR", plain))
+        XCTAssertEqual(value("PATH", plain), "/bin")
     }
 
     func testOnlyAllowedVariablesGetIn() {
@@ -66,7 +69,8 @@ final class SandboxLaunchTests: XCTestCase {
         config.env = ["API_KEY"]
         let inside = plan(config, environment: ["PATH=/bin", "LC_ALL=C", "TOKEN=t", "API_KEY=k", "CORTLAND_DAEMON_SOCKET=/d",
                                                 "TMPDIR=\(fixture.userFolder)/T"])
-        for (name, wanted) in ["PATH": "/bin", "LC_ALL": "C", "API_KEY": "k", "TERM": "xterm-256color",
+        let shims = fixture.home + "/.config/cortland/sandbox-shims"
+        for (name, wanted) in ["PATH": shims + ":/bin", "CORTLAND_SANDBOX_SHIM_DIR": shims, "LC_ALL": "C", "API_KEY": "k", "TERM": "xterm-256color",
                                "CODEX_CA_CERTIFICATE": "/etc/ssl/cert.pem", "CORTLAND_SOCKET_PATH": fixture.controlSocket] {
             XCTAssertEqual(value(name, inside), wanted, name)
         }
@@ -229,6 +233,107 @@ final class SandboxLaunchTests: XCTestCase {
             XCTAssertEqual(fixture.read(url.path), mode.rawValue + "\n")
             XCTAssertEqual(fixture.read(url.path + "-sandbox"), wanted + "\n")
         }
+    }
+
+    /// Claude Code's own folder for the pane, and the login it shares.
+    func testClaudeCodeGetsAFolderOfItsOwn() throws {
+        let real = fixture.home + "/.claude"
+        for name in ["settings.json", ".credentials.json"] { try fixture.write("{}", to: real + "/" + name) }
+        try fixture.makeFolder(real + "/backups")
+        let first = plan(), second = plan()
+        let folder = try XCTUnwrap(Sandbox.claudeFolder(in: first.sandboxRules))
+        XCTAssertNotEqual(folder, Sandbox.claudeFolder(in: second.sandboxRules))
+        XCTAssertEqual(value("CLAUDE_CONFIG_DIR", first), folder + "/.claude")
+        XCTAssertEqual(value("CLAUDE_SECURESTORAGE_CONFIG_DIR", first), real)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder + "/.claude").sorted(),
+                       ["history.jsonl", "projects", "settings.json"], "no copy of a file that isn't there")
+        XCTAssertNil(value("CLAUDE_CONFIG_DIR", plan(sandboxed: false)))
+
+        // Its checks use it too; a folder the person chose stays theirs.
+        let confinement = try XCTUnwrap(Verify.Confinement.of(
+            root: fixture.workspace, own: first.sandbox, panes: [], config: SandboxConfig(), home: fixture.home,
+            controlSocketPath: fixture.controlSocket, daemonSocketPath: fixture.daemonSocket).get())
+        XCTAssertEqual(confinement.environment(["PATH": "/bin"])["CLAUDE_CONFIG_DIR"], folder + "/.claude")
+        var config = SandboxConfig()
+        config.env = ["CLAUDE_CONFIG_DIR"]
+        let chosen = plan(config, environment: ["CLAUDE_CONFIG_DIR=/theirs"])
+        XCTAssertEqual(value("CLAUDE_CONFIG_DIR", chosen), "/theirs")
+        XCTAssertNil(value("CLAUDE_SECURESTORAGE_CONFIG_DIR", chosen))
+
+        Sandbox.removeClaudeFolder(in: first.sandboxRules)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+        XCTAssertEqual(fixture.read(real + "/settings.json"), "{}", "only the link to it")
+        // A folder that isn't one of these is never deleted.
+        XCTAssertNil(Sandbox.claudeFolder(in: [.init(path: fixture.workspace, mode: .readWrite)]))
+    }
+
+    /// Left by a Mac that went down: from before it last started.
+    func testOldClaudeFoldersAreRemoved() throws {
+        let folder = try XCTUnwrap(Sandbox.claudeFolder(in: plan().sandboxRules))
+        _ = plan()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder), "another pane's")
+        try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: folder)
+        _ = plan()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+    }
+
+    func testAListOfHostsIsAllItReaches() throws {
+        var config = SandboxConfig()
+        config.env = ["HTTPS_PROXY"]
+        config.allowHosts = ["a.test", "10.0.0.1"]
+        config.profiles = [.init(path: fixture.workspace, allowHosts: ["b.test:8443"])]
+        try fixture.makeRepository()
+        var limited = plan(config, environment: ["HTTPS_PROXY=http://10.0.0.9:3128"])
+        XCTAssertEqual(limited.sandbox?.hosts, ["a.test", "10.0.0.1", "b.test:8443"])
+        XCTAssertEqual(limited.sandbox?.networkMode, "listed")
+        XCTAssertTrue(limited.args.contains { $0.contains(#"In allow_hosts in config.toml, these allow nothing: "10.0.0.1": "#) })
+        XCTAssertEqual(limited.environment.filter { $0.hasPrefix("HTTPS_PROXY=") }.count, 1)
+        XCTAssertEqual(PaneLaunch.SandboxState(meta: limited.sandboxMeta), limited.sandbox)
+        let name = try XCTUnwrap(limited.proxyName)
+        XCTAssertEqual(limited.sandboxMeta["sandboxProxyName"], .string(name))
+        XCTAssertNotEqual(plan(config).proxyName, name, "each its own")
+
+        // cortlandd says the port, once it has one.
+        XCTAssertTrue(limited.args[1].contains("localhost:CORTLAND_PROXY_PORT"))
+        var arguments = limited.args, environment = limited.environment
+        Sandbox.ProxyAccess(port: 50123, name: name).setPort(in: &arguments, &environment)
+        XCTAssertFalse((arguments + environment).contains { $0.contains("CORTLAND_PROXY_PORT") })
+        XCTAssertTrue(arguments[1].contains(#"(deny network*)"# + "\n" + #"(allow network-outbound (remote ip "localhost:50123"))"#))
+        XCTAssertEqual(Array(arguments.dropFirst(2)), Array(limited.args.dropFirst(2)))
+        for variable in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            XCTAssertTrue(environment.contains("\(variable)=http://127.0.0.1:50123"), variable)
+        }
+
+        // An empty list allows nothing, and is still a list.
+        config.allowHosts = []
+        config.profiles = nil
+        limited = plan(config)
+        XCTAssertEqual(limited.sandbox?.hosts, [])
+        XCTAssertNotNil(limited.proxyName)
+
+        // Offline wins, wherever it's said.
+        config.allowHosts = ["a.test"]
+        for offline in [plan(config, network: false), plan({ var c = config; c.allowNetwork = false; return c }()),
+                        plan({ var c = config; c.profiles = [.init(path: fixture.workspace, allowNetwork: false)]; return c }())] {
+            XCTAssertEqual(offline.sandbox?.networkMode, "offline")
+            XCTAssertNil(offline.sandbox?.hosts)
+            XCTAssertNil(offline.proxyName)
+            XCTAssertNil(value("HTTPS_PROXY", offline))
+        }
+        XCTAssertEqual(plan(config, network: true).sandbox?.hosts, ["a.test"], "asking for the network doesn't lift it")
+        XCTAssertNil(plan().sandbox?.hosts)
+        XCTAssertFalse(plan().args[1].contains("(deny network*)"))
+    }
+
+    func testAPaneNeverGetsMoreHostsThanTheOneItComesFrom() throws {
+        try fixture.makeRepository()
+        let within = PaneLaunch.SandboxState(root: fixture.workspace, allowNetwork: true, hosts: ["*.a.test"], gitConfigProtected: true)
+        var config = SandboxConfig()
+        XCTAssertEqual(plan(config, network: true, within: within).sandbox?.hosts, ["*.a.test"])
+        config.allowHosts = ["a.test"]
+        XCTAssertEqual(plan(config, within: within).sandbox?.hosts, ["*.a.test"])
+        config.allowHosts = ["x.a.test"]
+        XCTAssertEqual(plan(config, within: within).sandbox?.hosts, ["x.a.test"])
     }
 
     func testMetaSaysHowItIsSandboxed() throws {
@@ -544,6 +649,10 @@ final class SandboxDaemonLiveTests: XCTestCase {
         try fixture.write("[approval]\nmode = \"ask\"\n[shell]\nprogram = \"/bin/zsh\"\n", to: fixture.root + "/c.toml")
         try startDaemon("old")
         client = try connect()
+        try startSource()
+    }
+
+    private func startSource() throws {
         try client.send(.spawn(SpawnRequest(
             sessionId: Self.source, program: "/bin/cat", args: [], cwd: fixture.workspace, env: ["PATH=/usr/bin:/bin"],
             replaceEnv: true, cols: 80, rows: 24, meta: ["paneId": .string(Self.source)]
@@ -681,6 +790,37 @@ final class SandboxDaemonLiveTests: XCTestCase {
         try type("echo out > ~/plain; echo plain-$?", in: plain, until: "plain-0")
     }
 
+    /// SwiftPM's own sandbox can't start in the pane's; the control is the
+    /// same build without the shim.
+    @MainActor
+    func testSwiftBuildsInASandboxedPane() throws {
+        try fixture.makeSwiftPackage(fixture.workspace + "/tiny")
+        try ShellIntegration.installSandboxShims(home: fixture.home)
+        try fixture.write(ShellIntegration.zshScript, to: fixture.root + "/cortland.zsh")
+        try fixture.write("PS1='ready$ '\nsource \(fixture.root)/cortland.zsh\n", to: fixture.home + "/.zshrc")
+        let out = fixture.workspace + "/out"
+        func build(_ swift: String, _ tag: String, in pane: String) throws -> String {
+            _ = try ctl(["pane", "run", pane, "cd \(fixture.workspace)/tiny; rm -rf .build; { whence -p swift; \(swift) build; "
+                + "echo status=$?; } > \(out)-\(tag) 2>&1; mv \(out)-\(tag) \(out)-\(tag).done"])
+            try waitUntil("\(tag) ends: \(fixture.read(out + "-" + tag) ?? "")", timeout: 90) {
+                self.fixture.read("\(out)-\(tag).done") != nil
+            }
+            return fixture.read("\(out)-\(tag).done") ?? ""
+        }
+        let (pane, _) = try split("--sandbox")
+        let built = try build("swift", "shim", in: pane)
+        XCTAssertTrue(built.hasPrefix(PaneLaunch.sandboxShimDirectoryPath(home: fixture.home) + "/swift\n"), built)
+        XCTAssertTrue(built.hasSuffix("status=0\n"), built)
+        let control = try build("/usr/bin/swift", "control", in: pane)
+        XCTAssertTrue(control.contains("sandbox_apply: Operation not permitted"), control)
+        XCTAssertFalse(control.hasSuffix("status=0\n"), control)
+
+        let (plain, _) = try split()
+        let outside = try build("swift", "plain", in: plain)
+        XCTAssertTrue(outside.hasPrefix("/usr/bin/swift\n"), outside)
+        XCTAssertTrue(outside.hasSuffix("status=0\n"), outside)
+    }
+
     func testNoNetworkImpliesTheSandbox() throws {
         // Nothing listens there: with the network, the connection is refused instead.
         let connect = "echo > /dev/tcp/127.0.0.1/9; exec sleep 60"
@@ -698,6 +838,146 @@ final class SandboxDaemonLiveTests: XCTestCase {
         }
     }
 
+    // MARK: - Listed hosts
+
+    private func configure(_ hosts: String, checks: String = "") throws {
+        try fixture.write("[approval]\nmode = \"ask\"\n[shell]\nprogram = \"/bin/zsh\"\n[sandbox]\nallow_hosts = \(hosts)\n\(checks)",
+                          to: fixture.root + "/c.toml")
+    }
+
+    /// Restarted without its panes, to read config.toml again.
+    private func restartDaemon() throws {
+        let process = processes.removeLast()
+        process.terminate()
+        process.waitUntilExit()
+        client.close()
+        try startDaemon("old")
+        client = try connect()
+        try startSource()
+    }
+
+    /// Reaches example.com and nothing else: on the internet, since the proxy
+    /// connects to no other address.
+    private func assertOnlyExampleCom(_ pane: String, _ tag: String) throws {
+        let curl = "curl -sS -m 20 -o /dev/null -w '%{http_connect}/%{http_code}-\(tag)\\n' "
+        try type(curl + "https://example.com", in: pane, until: "200/200-\(tag)")
+        try type(curl + "https://www.iana.org", in: pane, until: "403/000-\(tag)")
+        try type(curl + "https://example.com:8443", in: pane, until: "403/000-\(tag)")
+        try type("curl -sS -m 5 --noproxy '*' https://1.1.1.1; echo direct-$?-\(tag)", in: pane, until: "direct-7-\(tag)")
+    }
+
+    private func proxyPort(_ pane: String) throws -> String {
+        let file = fixture.workspace + "/" + UUID().uuidString
+        try type("echo $HTTPS_PROXY > \(file); echo wrote-$?", in: pane, until: "wrote-0")
+        return try XCTUnwrap(fixture.read(file)?.trimmingCharacters(in: .newlines).split(separator: ":").last.map(String.init))
+    }
+
+    func testALimitedPaneReachesOnlyItsHostsAcrossATakeover() throws {
+        let check = "curl -sS -m 20 -o /dev/null -w '%{http_connect}' "
+        try configure(#"["example.com"]"#, checks: """
+        [verify]
+        commands = [
+          { name = "listed", run = "\(check) https://example.com" },
+          { name = "unlisted", run = "\(check) https://www.iana.org" },
+          { name = "direct", run = "\(check) --noproxy '*' https://1.1.1.1" },
+        ]
+        """)
+        try restartDaemon()
+        let (pane, _) = try split("--sandbox")
+        var info = try info(pane)
+        XCTAssertEqual(info["network"] as? Bool, true)
+        XCTAssertEqual(info["network_mode"] as? String, "listed")
+        XCTAssertEqual(info["allow_hosts"] as? [String], ["example.com"])
+        try assertOnlyExampleCom(pane, "before")
+        let port = try proxyPort(pane)
+        info = try self.info(pane)
+        let refused = try XCTUnwrap(info["refused_hosts"] as? [[String: Any]], "\(info)")
+        XCTAssertEqual(refused.map { "\($0["host"] ?? ""):\($0["port"] ?? "")" }, ["example.com:8443", "www.iana.org:443"])
+        XCTAssertEqual(refused.last?["config_line"] as? String, #"allow_hosts = ["example.com", "www.iana.org"]"#)
+
+        func assertChecks(line: UInt = #line) throws {
+            let reply = try ctl(["verify", "--pane", pane, "--wait"]).output
+            let answer = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any], reply)
+            let checks = try XCTUnwrap(((answer["result"] as? [String: Any]) ?? answer)["checks"] as? [[String: Any]], reply)
+            XCTAssertEqual(checks.map { $0["state"] as? String }, ["passed", "failed", "failed"], reply, line: line)
+            XCTAssertTrue((checks[1]["output"] as? String ?? reply).contains("403"), reply, line: line)
+            XCTAssertTrue(reply.contains("Cortland: its sandbox refused www.iana.org (allow_hosts in config.toml)."), reply, line: line)
+        }
+        try assertChecks()
+
+        // A wider list now is for later panes only.
+        try configure(#"["example.com", "www.iana.org"]"#, checks: """
+        [verify]
+        commands = [
+          { name = "listed", run = "\(check) https://example.com" },
+          { name = "unlisted", run = "\(check) https://www.iana.org" },
+          { name = "direct", run = "\(check) --noproxy '*' https://1.1.1.1" },
+        ]
+        """)
+        try startDaemon("new", takeover: true)
+        try waitUntil("the old cortlandd exits") { !self.processes[0].isRunning }
+        info = try self.info(pane)
+        XCTAssertEqual(info["allow_hosts"] as? [String], ["example.com"])
+        XCTAssertEqual(try proxyPort(pane), port)
+        try assertOnlyExampleCom(pane, "after")
+        try assertChecks()
+        let (wider, _) = try split("--sandbox")
+        XCTAssertEqual(try self.info(wider)["allow_hosts"] as? [String], ["example.com", "www.iana.org"])
+
+        // Its proxy goes with it.
+        XCTAssertEqual(try ctl(["pane", "close", pane]).status, 0)
+        try waitUntil("its port is closed") {
+            try self.fixture.run(["/usr/bin/nc", "-z", "-w", "1", "127.0.0.1", port]).status != 0
+        }
+    }
+
+    func testALimitedPaneCannotUseAWiderOne() throws {
+        try configure(#"["example.com", "www.iana.org"]"#)
+        try restartDaemon()
+        let (wide, _) = try split("--sandbox")
+        let port = try proxyPort(wide)
+        try configure(#"["example.com"]"#)
+        try startDaemon("new", takeover: true)
+        try waitUntil("the old cortlandd exits") { !self.processes[0].isRunning }
+        let (narrow, _) = try split("--sandbox")
+        let curl = "curl -sS -m 20 -o /dev/null -w '%{http_connect}/%{http_code}\\n' https://www.iana.org"
+        try type(curl, in: wide, until: "200/200")
+        try type("\(curl) -x http://127.0.0.1:\(port); echo curl-$?", in: narrow, until: "curl-7")
+
+        let run = try ask(narrow, ["action": "pane_run", "pane_id": wide, "command": curl])
+        XCTAssertTrue(run.contains(SandboxCaller.paneRefusal), run)
+        // Nor can it open one: not wider than itself, whatever config.toml says by then.
+        try configure(#"["example.com", "www.iana.org"]"#)
+        try startDaemon("newest", takeover: true)
+        try waitUntil("the second cortlandd exits") { !self.processes[1].isRunning }
+        let reply = try ask(narrow, ["action": "pane_split", "pane_id": narrow, "direction": "right", "headless": true,
+                                     "sandbox": false, "sandbox_network": true])
+        let new = try XCTUnwrap((result(reply)["pane"] as? [String: Any])?["pane_id"] as? String, reply)
+        XCTAssertEqual(try info(new)["allow_hosts"] as? [String], ["example.com"])
+        try type(curl, in: new, until: "403/000")
+    }
+
+    func testALimitedPaneNeedsItsProxy() throws {
+        try client.send(.spawn(SpawnRequest(
+            program: "/usr/bin/touch", args: [fixture.workspace + "/ran"], cwd: fixture.workspace, replaceEnv: true, cols: 80, rows: 24,
+            meta: ["sandbox": .bool(true), "sandboxAllowNetwork": .bool(true), "sandboxHosts": .array([.string("example.com")])]
+        )))
+        let reply = try client.next { if case .spawned(let reply) = $0 { return reply } else { return nil } }
+        XCTAssertFalse(reply.ok)
+        XCTAssertEqual(reply.error, "the proxy for its allow_hosts couldn't start: it has no name")
+        XCTAssertNil(fixture.read(fixture.workspace + "/ran"))
+        // Nor does one whose profile was never told its proxy's port, as by an older cortlandd.
+        var config = SandboxConfig()
+        config.allowHosts = ["example.com"]
+        let plan = PaneLaunch.build(.init(
+            paneID: UUID().uuidString, startDirectory: fixture.workspace, homeDirectory: fixture.home,
+            command: ["/usr/bin/touch", fixture.workspace + "/ran"], socketPath: fixture.controlSocket, approvalMode: .ask,
+            approvalModeFilePath: fixture.home + "/approval-mode",
+            sandbox: .init(config: config, daemonSocketPath: fixture.daemonSocket)))
+        XCTAssertNotEqual(try fixture.run([plan.executable] + plan.args).status, 0)
+        XCTAssertNil(fixture.read(fixture.workspace + "/ran"))
+    }
+
     func testItStaysSandboxedAfterATakeover() throws {
         let (pane, _) = try split("--sandbox")
         try assertConfined(pane, "before")
@@ -706,6 +986,34 @@ final class SandboxDaemonLiveTests: XCTestCase {
         try waitUntil("the old cortlandd exits") { !self.processes[0].isRunning }
         XCTAssertEqual(try info(pane) as NSDictionary, before as NSDictionary)
         try assertConfined(pane, "after")
+    }
+
+    /// Begun in a folder without conversations when the pane started: put in the
+    /// real place once the agent says where it is, and when the pane ends.
+    func testAPanesLaterConversationsAreKept() throws {
+        let (pane, _) = try split("--sandbox")
+        let projects = fixture.home + "/.claude/projects/"
+        func begin(_ folder: String, _ id: String) throws -> String {
+            let name = String((fixture.workspace + "/" + folder).map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
+            try type("d=\"$CLAUDE_CONFIG_DIR/projects/\(name)\"; mkdir -p $d; echo '{\"cwd\":\"\(fixture.workspace)/\(folder)\"}' > $d/\(id).jsonl; echo \(id)-$?",
+                     in: pane, until: "\(id)-0")
+            return projects + name + "/\(id).jsonl"
+        }
+        let first = try begin("one", "first")
+        XCTAssertNil(fixture.read(first))
+        let helper = Self.binary("cortland-telemetry").path
+        try type("echo '{\"hook_event_name\":\"SessionStart\",\"transcript_path\":\"'$d'/first.jsonl\"}' | '\(helper)'", in: pane, until: "ready$")
+        try waitUntil("the reported one is in place") { self.fixture.read(first) != nil }
+        try type("echo more >> $d/first.jsonl; echo more-$?", in: pane, until: "more-0")
+        XCTAssertEqual(fixture.read(first)?.hasSuffix("more\n"), true, "the same file")
+
+        let last = try begin("two", "last")
+        XCTAssertNil(fixture.read(last))
+        XCTAssertEqual(try ctl(["pane", "run", pane, "exit"]).status, 0)
+        try waitUntil("the last one is in place") { self.fixture.read(last) != nil }
+        try waitUntil("the pane's folder is gone") {
+            try FileManager.default.contentsOfDirectory(atPath: self.fixture.home + "/Library/Application Support/Cortland/sandbox").isEmpty
+        }
     }
 
     // MARK: - Callers inside

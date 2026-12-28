@@ -21,7 +21,7 @@ protocol QueuePanelDelegate: AnyObject {
 /// Needs you cards, metro-line Tracks (wide) / compact Tracks (narrow), Loose
 /// items, Past runs, and a Detail drawer with a pinned header bar.
 @MainActor
-final class QueuePanelViewController: NSViewController {
+final class QueuePanelViewController: NSViewController, QueuePressHolder {
     typealias Object = [String: JSONValue]
 
     static let sandboxNotice = "This Mac has no sandbox-exec, so sandboxed queue items can't start."
@@ -41,9 +41,23 @@ final class QueuePanelViewController: NSViewController {
     var onHeaderInfoChanged: (() -> Void)?
     /// Asks for text (Send back, Change, an answer that isn't to a question); nil when cancelled. Tests replace it.
     var askText: @MainActor (_ title: String, _ message: String, _ initial: String) -> String? = { QueuePanelViewController.alertText($0, $1, $2) }
+    /// Asks for Send back's feedback, in a sheet with room for paragraphs; `done`
+    /// gets nil when cancelled. Tests replace it.
+    lazy var askFeedback: @MainActor (_ title: String, _ message: String, _ initial: String,
+                                      _ done: @escaping @MainActor (String?) -> Void) -> Void = { [weak self] title, message, initial, done in
+        guard let window = self?.view.window else { return done(nil) }
+        let (alert, text) = QueuePanelViewController.feedbackAlert(title, message, initial)
+        alert.beginSheetModal(for: window) { response in
+            done(response == .alertFirstButtonReturn ? text.string.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+        }
+    }
     /// Says something went wrong, or what was done. Tests replace it.
     var say: @MainActor (_ text: String, _ isError: Bool) -> Void = { _, _ in }
     var openURL: @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Opens the drawer's \u{22EF} menu under its button, until it's closed. Tests replace it.
+    var popUp: @MainActor (NSMenu, NSView) -> Void = { menu, anchor in
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 2), in: anchor)
+    }
 
     private let mainScroll = NSScrollView()
     private let mainDocument = QueueFlippedView()
@@ -76,6 +90,13 @@ final class QueuePanelViewController: NSViewController {
     /// The reads of the drawer's item asked for, and the newest one shown.
     private var drawerReads = 0
     private var drawerReadShown = 0
+    /// The click that opened the drawer, until the read it asked for is back.
+    private struct DrawerOpening {
+        let root, id: String
+        let readOnly, toEvidence, toAnswer: Bool
+        let read: Int
+    }
+    private var drawerOpening: DrawerOpening?
     /// Each question's answer box, and the one in the drawer. Its view is beside
     /// the drawer's content, over `answerSlot`, so a rebuild never takes it out of
     /// the window: that would end its focus and an input method's composing.
@@ -97,6 +118,12 @@ final class QueuePanelViewController: NSViewController {
     private(set) var notice = ""
     /// Fixes cortlandd was asked to start and hasn't answered for, by unit.
     private var startingFix: Set<String> = []
+    /// Requests of card and drawer buttons cortlandd hasn't answered yet, by action and item.
+    private var working: Set<String> = []
+    /// A rebuild waits for the press that's on.
+    private var rebuildWaits = false
+    /// The item whose Send back is reading or has its box open.
+    private var sendingBack: String?
     /// What Preview update found for a unit whose PR someone else pushed to:
     /// Update PR then sends `expect`, so it pushes only onto what was shown.
     private struct PushPreview {
@@ -228,6 +255,8 @@ final class QueuePanelViewController: NSViewController {
             self.drawerTopBar.layer?.backgroundColor = AppTheme.headerBackground.cgColor
             self.rebuild()
         }
+        // The drawer lists what its worker's pane was refused.
+        NotificationCenter.default.addObserver(self, selector: #selector(refusalsChanged(_:)), name: .paneSandboxChanged, object: nil)
         model.onChange = { [weak self] in
             self?.onHeaderInfoChanged?()
             self?.settlePreview()
@@ -289,8 +318,20 @@ final class QueuePanelViewController: NSViewController {
 
     func follow(directory: String, paneId: String) { model.follow(directory: directory, paneId: paneId) }
 
-    /// Builds the panel anew from the model.
+    func queuePress(_ on: Bool) { model.setHeld(on) }
+
+    /// Builds the panel anew from the model: after the press, while a button
+    /// is held down, as its click would go with it.
     func rebuild() {
+        guard !model.held else {
+            guard !rebuildWaits else { return }
+            rebuildWaits = true
+            model.whenLetGo { [weak self] in
+                self?.rebuildWaits = false
+                self?.rebuild()
+            }
+            return
+        }
         let wide = isWide
         lastRenderedWide = wide
         drawerTopBarHeight.constant = SidebarText.size(38)
@@ -353,6 +394,22 @@ final class QueuePanelViewController: NSViewController {
             inSidebar: true,
             onClick: onClick
         )
+    }
+
+    /// Mark ready on a draft (or a stack's drafts), or Move to draft on a ready
+    /// item. While its click is at work it says so, as wide as before, so a
+    /// second click lands on it and does nothing.
+    private func readyButton(_ title: String, _ id: String, state: String, wide: Bool) -> QueueActionButton {
+        let toDraft = state == "ready"
+        let b = queueButton(title, wide: wide) { [weak self] in
+            self?.act(toDraft ? "queue_unready" : "queue_ready", id)
+        }
+        guard model.isChangingReady(id, state: state) else { return b }
+        b.widthAnchor.constraint(greaterThanOrEqualToConstant: b.fittingSize.width).isActive = true
+        b.title = toDraft ? "Moving\u{2026}" : "Marking\u{2026}"
+        b.setAccessibilityLabel(b.title)
+        b.isEnabled = false
+        return b
     }
 
     private func makeFullWidth(_ view: NSView) -> NSView {
@@ -983,7 +1040,7 @@ final class QueuePanelViewController: NSViewController {
     }
 
     func addProposal(_ id: String) {
-        model.request(proposalAddRequest(id)) { [weak self] ok, res, error in
+        requestOnce(proposalAddRequest(id)) { [weak self] ok, res, error in
             guard let self else { return }
             if ok {
                 self.proposalStates.removeValue(forKey: id)
@@ -996,15 +1053,16 @@ final class QueuePanelViewController: NSViewController {
     }
 
     func changeProposal(_ id: String) {
-        guard let text = askText("Change the plan", "What should the agent change? It goes to the pane that proposed it.", "")
+        guard !isWorking("queue_proposal_change", id),
+              let text = askText("Change the plan", "What should the agent change? It goes to the pane that proposed it.", "")
         else { return }
-        model.request(["action": "queue_proposal_change", "id": id, "text": text]) { [weak self] ok, _, error in
+        requestOnce(["action": "queue_proposal_change", "id": id, "text": text]) { [weak self] ok, _, error in
             self?.say(ok ? "Sent to the planning agent." : error, !ok)
         }
     }
 
     func discardProposal(_ id: String) {
-        model.request(["action": "queue_proposal_discard", "id": id]) { [weak self] ok, _, error in
+        requestOnce(["action": "queue_proposal_discard", "id": id]) { [weak self] ok, _, error in
             if ok { self?.proposalStates.removeValue(forKey: id) } else { self?.say(error, true) }
         }
     }
@@ -1139,7 +1197,7 @@ final class QueuePanelViewController: NSViewController {
                 let did = d["id"]?.stringValue ?? ""
                 views.append(QueueUI.label("\(did) · \(d["fix_label"]?.stringValue ?? "") · \(d["timing"]?.stringValue ?? "")", style: .secondary, wide: wide))
                 views.append(QueueUI.hstack([
-                    queueButton("Mark ready", wide: wide) { [weak self] in self?.act("queue_ready", did) },
+                    readyButton("Mark ready", did, state: "draft", wide: wide),
                     queueButton("Drop", wide: wide) { [weak self] in self?.act("queue_drop", did) },
                 ]))
             }
@@ -1266,8 +1324,13 @@ final class QueuePanelViewController: NSViewController {
             if timedOut(c) {
                 out.append(queueButton("Resume", primary: true, wide: wide) { [weak self] in self?.act("queue_resume", id) })
             }
-            out.append(queueButton("Accept", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_accept", id) })
-            out.append(queueButton("Send back\u{2026}", wide: wide) { [weak self] in self?.sendBack(id) })
+            // One main button: Resume, else what the verdict says to do.
+            let free = out.isEmpty
+            let back = Queue.sendBackIsPrimary(c["verdict"]?.stringValue ?? "")
+            out.append(queueButton("Accept", primary: free && !back, wide: wide) { [weak self] in self?.act("queue_accept", id) })
+            let send = queueButton("Send back\u{2026}", primary: free && back, wide: wide) { [weak self] in self?.sendBack(id) }
+            send.isEnabled = sendingBack == nil
+            out.append(send)
             if c["checks_explain"]?.objectValue?["recheck"]?.objectValue?["safe"]?.boolValue == true {
                 out.append(queueButton("Recheck", wide: wide) { [weak self] in self?.act("queue_recheck", id) })
             }
@@ -1298,6 +1361,9 @@ final class QueuePanelViewController: NSViewController {
                 }
                 out.append(queueButton("Open", wide: wide) { [weak self] in self?.openItem(id) })
             }
+            if resumesAfterLogin(c) {
+                out.append(queueButton("Resume", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_resume", id) })
+            }
             out.append(queueButton("Retry", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_retry", id) })
             return out
         case "stale":
@@ -1315,6 +1381,13 @@ final class QueuePanelViewController: NSViewController {
 
     /// Its worker was stopped at the queue's time limit, and Resume carries it on.
     private func timedOut(_ it: Object) -> Bool { !(it["timed_out"]?.stringValue ?? "").isEmpty }
+
+    /// Its worker ended and couldn't be resumed with no login: Resume, once
+    /// there is one. A live worker is answered instead, and one never started has no run.
+    private func resumesAfterLogin(_ it: Object) -> Bool {
+        it["state"]?.stringValue == "blocked" && it["blocked_kind"]?.stringValue == "login"
+            && (it["pane"]?.stringValue ?? "").isEmpty && !(it["worktree"]?.stringValue ?? "").isEmpty
+    }
 
     /// "Evidence" on a stack's card that has some: opens its latest phase with evidence, at its Evidence.
     private func evidenceButton(_ c: Object, wide: Bool) -> NSView? {
@@ -1347,7 +1420,7 @@ final class QueuePanelViewController: NSViewController {
         let hasDraft = stations.contains { $0["state"]?.stringValue == "draft" }
         var leftButtons: [NSView] = []
         if hasDraft {
-            leftButtons.append(queueButton("Mark track ready", wide: true) { [weak self] in self?.act("queue_ready", sid) })
+            leftButtons.append(readyButton("Mark track ready", sid, state: "draft", wide: true))
         }
         if !model.stackWorkerPanes(sid).isEmpty {
             let openTab = queueButton("Open tab", wide: true) { [weak self] in self?.openStackTab(sid, title: title) }
@@ -1421,10 +1494,10 @@ final class QueuePanelViewController: NSViewController {
     private func stationButton(_ s: Object, wide: Bool) -> NSView? {
         let id = s["id"]?.stringValue ?? ""
         if s["state"]?.stringValue == "draft" {
-            return queueButton("Mark ready", wide: wide) { [weak self] in self?.act("queue_ready", id) }
+            return readyButton("Mark ready", id, state: "draft", wide: wide)
         }
         if s["state"]?.stringValue == "ready" && s["unready"]?.boolValue == true {
-            return queueButton("Move to draft", wide: wide) { [weak self] in self?.act("queue_unready", id) }
+            return readyButton("Move to draft", id, state: "ready", wide: wide)
         }
         return nil
     }
@@ -1515,7 +1588,7 @@ final class QueuePanelViewController: NSViewController {
         ], spacing: 6)
         var trackButtons: [NSView] = []
         if hasDraft {
-            trackButtons.append(queueButton("Mark ready", wide: false) { [weak self] in self?.act("queue_ready", sid) })
+            trackButtons.append(readyButton("Mark ready", sid, state: "draft", wide: false))
         }
         if hasWorkers {
             let openTab = queueButton("Open tab", wide: false) { [weak self] in self?.openStackTab(sid, title: title) }
@@ -1626,6 +1699,9 @@ final class QueuePanelViewController: NSViewController {
     /// record once it's back. `readOnly`: from Past runs, no actions.
     func openDrawer(_ id: String, readOnly: Bool = false, toEvidence: Bool = false, toAnswer: Bool = false) {
         guard !id.isEmpty else { return }
+        // The same click again, with its read still out.
+        if let o = drawerOpening, o.root == model.root, o.id == id, o.readOnly == readOnly,
+           o.toEvidence == toEvidence, o.toAnswer == toAnswer { return }
         if drawerId != id { backgroundShownFor = nil }
         if drawerId != id || drawerReadOnly != readOnly || !drawerLoaded {
             drawerItem = model.itemsById[id]
@@ -1637,6 +1713,8 @@ final class QueuePanelViewController: NSViewController {
         drawerScrollsToEvidence = toEvidence
         drawerGoesToAnswer = toAnswer
         drawerReadShown = drawerReads
+        drawerOpening = DrawerOpening(root: drawerRoot, id: id, readOnly: readOnly, toEvidence: toEvidence,
+                                      toAnswer: toAnswer, read: drawerReads + 1)
         rebuild()
         readDrawer()
     }
@@ -1648,20 +1726,31 @@ final class QueuePanelViewController: NSViewController {
         drawerReads += 1
         let mine = drawerReads
         model.show(id) { [weak self] item, _ in
-            guard let self, self.drawerId == id, mine > self.drawerReadShown, let item else { return }
-            self.drawerReadShown = mine
-            self.drawerItem = item
-            self.drawerLoaded = true
-            if self.waitsOnAnswer(item) {
-                self.boxes.box(root: self.drawerRoot, id: id)
-                    .sync(question: item["question_at"]?.stringValue ?? "", offers: self.answerOffers(item))
-            }
-            self.rebuild()
+            if self?.drawerOpening?.read == mine { self?.drawerOpening = nil }
+            self?.model.whenLetGo { self?.showDrawerRead(id, item, read: mine) }
         }
+    }
+
+    private func showDrawerRead(_ id: String, _ item: Object?, read: Int) {
+        guard drawerId == id, read > drawerReadShown, let item else { return }
+        drawerReadShown = read
+        drawerItem = item
+        drawerLoaded = true
+        if waitsOnAnswer(item) {
+            boxes.box(root: drawerRoot, id: id)
+                .sync(question: item["question_at"]?.stringValue ?? "", offers: answerOffers(item))
+        }
+        rebuild()
+    }
+
+    @objc private func refusalsChanged(_ note: Notification) {
+        guard let pane = note.object as? UUID, drawerItem?["pane"]?.stringValue == pane.uuidString.lowercased() else { return }
+        readDrawer()
     }
 
     func closeDrawer() {
         drawerId = nil
+        drawerOpening = nil
         drawerScrollsToEvidence = false
         drawerGoesToAnswer = false
         backgroundShownFor = nil
@@ -1777,6 +1866,7 @@ final class QueuePanelViewController: NSViewController {
             add("Retry", "queue_retry")
             add("Drop", "queue_drop")
         case "blocked", "stale":
+            if resumesAfterLogin(it) { add("Resume", "queue_resume") }
             add("Retry", "queue_retry")
             add("Drop", "queue_drop")
         default:
@@ -1839,7 +1929,8 @@ final class QueuePanelViewController: NSViewController {
         let waits = waitsOnAnswer(it)
         if waits { views.append(answerSection(it, id: id, wide: wide)) }
         if !drawerReadOnly, it["state"]?.stringValue == "blocked", it["blocked_kind"]?.stringValue == "sandbox" {
-            views.append(sandboxDeniedSection(it, id: id, wide: wide))
+            views.append(it["denied_host"] == nil ? sandboxDeniedSection(it, id: id, wide: wide)
+                : hostRefusedSection(it, id: id, wide: wide))
         }
 
         var rows: [[NSView]] = []
@@ -1871,6 +1962,8 @@ final class QueuePanelViewController: NSViewController {
         if let from = it["reviewed_commit"]?.stringValue, !from.isEmpty {
             field("Not reviewed", "commits after \(from.prefix(7)), from a fix you accepted")
         }
+        field("Sandbox", ["open": "on, network: open", "listed": "on, network: only listed hosts", "offline": "on, offline"][
+            it["network_mode"]?.stringValue ?? ""] ?? "")
         field("Finished", Self.formatFinishedDate(it["finished"]?.stringValue ?? ""))
         field("PR", it["pr_url"]?.stringValue ?? "")
 
@@ -1892,20 +1985,31 @@ final class QueuePanelViewController: NSViewController {
         let state = it["state"]?.stringValue ?? ""
         let canChangeLead = !drawerReadOnly && !state.isEmpty && state != "done" && state != "dropped"
         if !actions.isEmpty || canChangeLead {
-            var btns: [NSView] = actions.map { queueButton($0.title, wide: wide, onClick: $0.run) }
-            if canChangeLead {
-                let more = queueButton("\u{22EF}", wide: wide) {}
-                more.toolTip = "More actions (Change lead\u{2026})"
-                more.onClick = { [weak self, weak more] in
-                    guard let self, let more else { return }
-                    self.showDrawerMoreMenu(for: it, id: id, anchor: more)
+            let sendBackFirst = state == "review" && !timedOut(it) && Queue.sendBackIsPrimary(it["verdict"]?.stringValue ?? "")
+            var btns: [NSView] = actions.map {
+                if $0.title == "Mark ready" || $0.title == "Move to draft" {
+                    return readyButton($0.title, id, state: state, wide: wide)
                 }
+                let isSendBack = $0.title == "Send back\u{2026}"
+                let b = queueButton($0.title, primary: sendBackFirst && isSendBack, wide: wide, onClick: $0.run)
+                if isSendBack { b.isEnabled = sendingBack == nil }
+                return b
+            }
+            if canChangeLead {
+                let more = queueButton("\u{22EF}", wide: wide) { [weak self] in self?.showDrawerMoreMenu(for: it, id: id) }
+                more.identifier = Self.drawerMoreId
+                more.toolTip = "More actions (Change lead\u{2026})"
                 btns.append(more)
             }
             views.append(makeFullWidth(QueueUI.buttons(btns)))
         }
         if !waits, it["blocked_kind"]?.stringValue != "sandbox", let q = it["question"]?.stringValue, !q.isEmpty {
             views.append(drawerSection("Question", content: [QueueUI.label(q, style: .body, wide: wide)], wide: wide))
+        }
+        // Already above, when that's what it's blocked on.
+        let refusals = Refusals(json: it)
+        if !refusals.hosts.isEmpty, drawerReadOnly || it["denied_host"] == nil {
+            views.append(drawerSection("Hosts its sandbox refused", content: [refusedHosts(refusals, wide: wide)], wide: wide))
         }
         let explain = it["checks_explain"]?.objectValue ?? [:]
         if !(it["checks"]?.stringValue ?? "").isEmpty || !explain.isEmpty {
@@ -1921,16 +2025,20 @@ final class QueuePanelViewController: NSViewController {
         if let w = it["weakened_text"]?.stringValue, !w.isEmpty {
             views.append(drawerSection("Tests", content: [QueueUI.label("\u{26A0} \(w)", style: .body, wide: wide, color: AppTheme.warning)], wide: wide))
         }
+        var revItems: [NSView] = []
         if let v = it["verdict_label"]?.stringValue, !v.isEmpty {
             let modelName = it["review_model"]?.stringValue ?? ""
-            var revItems: [NSView] = [
-                QueueUI.label("\(modelName.isEmpty ? "Agent" : modelName): \(v)", style: .body, wide: wide, weight: .semibold),
-            ]
+            revItems.append(QueueUI.label("\(modelName.isEmpty ? "Agent" : modelName): \(v)", style: .body, wide: wide, weight: .semibold))
             if let t = it["verdict_text"]?.stringValue, !t.isEmpty {
                 revItems.append(QueueUI.label(t, style: .body, wide: wide))
             }
-            views.append(drawerSection("Reviewer", content: revItems, wide: wide))
         }
+        // What the lead did with this run's verdicts.
+        for r in (it["reviews"]?.arrayValue ?? []).compactMap(\.objectValue) {
+            let text = Queue.leadReviewText(r)
+            if !text.isEmpty { revItems.append(QueueUI.label(text, style: .body, wide: wide)) }
+        }
+        if !revItems.isEmpty { views.append(drawerSection("Reviewer", content: revItems, wide: wide)) }
         // The escalation above the box isn't said again here.
         let advice = waits ? drawerAdvice(it) : nil
         let answers = (it["answers"]?.arrayValue ?? []).compactMap(\.objectValue).filter {
@@ -1985,6 +2093,28 @@ final class QueuePanelViewController: NSViewController {
         ], wide: wide)
     }
 
+    /// The worker stopped at a host its sandbox refused: how to allow it. Only the
+    /// person can, in config.toml.
+    private func hostRefusedSection(_ it: Object, id: String, wide: Bool) -> NSView {
+        drawerSection("The sandbox refused a host the worker needs", content: [
+            QueueUI.label("The worker stopped at \(it["denied_host"]?.stringValue ?? "").", style: .body, wide: wide),
+            refusedHosts(Refusals(json: it), wide: wide),
+            QueueUI.label("Once config.toml allows it, run the item again: a running worker keeps the list it started with. "
+                            + "Or open its pane and tell the worker how to do without it.",
+                          style: .secondary, wide: wide, color: AppTheme.secondaryText),
+            QueueUI.buttons([
+                queueButton("Run again", primary: true, wide: wide) { [weak self] in self?.act("queue_retry", id) },
+                queueButton("Re-run unsandboxed", wide: wide) { [weak self] in
+                    self?.request(["action": "queue_retry", "id": id, "unsandboxed": true])
+                },
+            ]),
+        ], wide: wide)
+    }
+
+    private func refusedHosts(_ refusals: Refusals, wide: Bool) -> NSView {
+        RefusedHostsView(refusals, fontSize: QueueTextStyle.body.size(wide: wide))
+    }
+
     /// The folder to offer for a denial: that of the first path it names.
     static func deniedFolder(_ denied: String) -> String {
         guard let found = denied.range(of: #"/[^\s:'"`)]+"#, options: .regularExpression) else { return "" }
@@ -1995,7 +2125,8 @@ final class QueuePanelViewController: NSViewController {
     }
 
     private func allowFolder(_ id: String, suggested: String) {
-        guard let path = askText("Allow a folder for \(id)", "Its sandbox can write this folder, and it runs again from the start.",
+        guard !isWorking("queue_allow", id),
+              let path = askText("Allow a folder for \(id)", "Its sandbox can write this folder, and it runs again from the start.",
                                  suggested)?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return }
         request(["action": "queue_allow", "id": id, "path": path])
     }
@@ -2370,12 +2501,33 @@ final class QueuePanelViewController: NSViewController {
 
     /// One action on one item or stack; failures are said.
     func act(_ action: String, _ id: String) {
-        request(["action": action, "id": id])
+        guard action == "queue_ready" || action == "queue_unready" else { return request(["action": action, "id": id]) }
+        model.changeReady(action, id) { [weak self] error in
+            guard let self else { return }
+            if !error.isEmpty { return self.say(error, true) }
+            // The drawer's record may be from before: it shows the state the list has now.
+            guard let open = self.drawerId, let listed = self.model.itemsById[open] else { return }
+            self.drawerReadShown = self.drawerReads
+            for key in ["state", "unready"] { self.drawerItem?[key] = listed[key] }
+        }
     }
 
-    private func request(_ request: [String: Any]) {
-        model.request(request) { [weak self] ok, _, error in
+    private func request(_ r: [String: Any]) {
+        requestOnce(r) { [weak self] ok, _, error in
             if !ok { self?.say(error, true) }
+        }
+    }
+
+    private func isWorking(_ action: String, _ id: String) -> Bool { working.contains("\(action) \(id)") }
+
+    /// A card's or the drawer's request: until cortlandd answers, the same
+    /// action on the same item isn't sent again.
+    private func requestOnce(_ r: [String: Any], done: @escaping @MainActor (Bool, Object, String) -> Void) {
+        let key = "\(r["action"] as? String ?? "") \(r["id"] as? String ?? "")"
+        guard working.insert(key).inserted else { return }
+        model.request(r) { [weak self] ok, res, error in
+            self?.working.remove(key)
+            done(ok, res, error)
         }
     }
 
@@ -2416,11 +2568,31 @@ final class QueuePanelViewController: NSViewController {
         }
     }
 
+    /// Send back…: its box starts from what queue_show has, read once unless the
+    /// drawer holds it already. One at a time, until the box is closed.
     func sendBack(_ id: String) {
-        guard let text = askText("Send back \(id)", "What should the worker change?", ""), !text.isEmpty else { return }
-        model.request(["action": "queue_send_back", "id": id, "text": text]) { [weak self] ok, _, error in
-            if !ok { self?.say(error, true) }
+        guard sendingBack == nil, !isWorking("queue_send_back", id) else { return }
+        sendingBack = id
+        // The panel can move to another repository while the box is open.
+        let root = model.root
+        let listed = model.itemsById[id] ?? [:]
+        func ask(_ item: Object) {
+            let message = Queue.leadSendBackText(item).isEmpty ? "What should the worker change?"
+                : "What should the worker change? Proposed by the lead, not sent: edit it, then send."
+            askFeedback("Send back \(id)", message, Queue.sendBackText(item)) { [weak self] text in
+                guard let self else { return }
+                self.sendingBack = nil
+                self.rebuild()
+                guard let text, !text.isEmpty else { return }
+                self.requestOnce(["action": "queue_send_back", "id": id, "text": text, "cwd": root]) { [weak self] ok, _, error in
+                    if !ok { self?.say(error, true) }
+                }
+            }
         }
+        if drawerId == id, drawerLoaded, let item = drawerItem { return ask(item) }
+        rebuild()
+        // A read that fails still opens the box, from what the list has.
+        model.show(id) { item, _ in ask(item ?? listed) }
     }
 
     func askAgent(_ id: String, another: Bool) {
@@ -2451,19 +2623,24 @@ final class QueuePanelViewController: NSViewController {
             }
             return openDrawer(id, toAnswer: true)
         }
-        guard let text = askText("Answer \(id)", "Your answer goes to its worker.", ""), !text.isEmpty else { return }
+        let key = "pane_message \(id)"
+        guard !working.contains(key), let text = askText("Answer \(id)", "Your answer goes to its worker.", ""), !text.isEmpty else { return }
+        working.insert(key)
         model.message(paneId: pane, text: text) { [weak self] ok, error in
+            self?.working.remove(key)
             self?.say(ok ? "Sent to the worker." : error, !ok)
         }
     }
 
     /// Shows the drawer's `⋯` overflow menu with a native submenu/picker for
     /// "Change lead…" populated from `queue_lead_panes`, matching Linux.
-    private func showDrawerMoreMenu(for it: Object, id: String, anchor: NSView) {
+    /// The drawer can be rebuilt before the panes are back, so the menu opens
+    /// under the button it has then, if it still shows the item.
+    private func showDrawerMoreMenu(for it: Object, id: String) {
         let currentLead = it["lead"]?.stringValue ?? ""
         let isStack = !(it["stack"]?.stringValue ?? "").isEmpty
-        model.request(["action": "queue_lead_panes", "id": id]) { [weak self, weak anchor] ok, res, error in
-            guard let self, let anchor, anchor.window != nil else { return }
+        requestOnce(["action": "queue_lead_panes", "id": id]) { [weak self] ok, res, error in
+            guard let self, self.drawerId == id, self.view.window != nil else { return }
             guard ok else { return self.say(error, true) }
             let panes = (res["panes"]?.arrayValue ?? []).compactMap(\.objectValue)
             let menu = NSMenu(title: "More")
@@ -2513,9 +2690,17 @@ final class QueuePanelViewController: NSViewController {
             changeLead.submenu = leadMenu
             menu.addItem(changeLead)
 
-            let pt = NSPoint(x: 0, y: anchor.bounds.height + 2)
-            menu.popUp(positioning: nil, at: pt, in: anchor)
+            self.layOutDrawer()
+            if let anchor = Self.find(Self.drawerMoreId, in: self.drawerContent) { self.popUp(menu, anchor) }
         }
+    }
+
+    private static let drawerMoreId = NSUserInterfaceItemIdentifier("queueDrawerMore")
+
+    private static func find(_ id: NSUserInterfaceItemIdentifier, in v: NSView) -> NSView? {
+        if v.identifier == id { return v }
+        for sub in v.subviews { if let found = find(id, in: sub) { return found } }
+        return nil
     }
 
     @objc private func leadMenuItemPicked(_ sender: NSMenuItem) {
@@ -2584,11 +2769,12 @@ final class QueuePanelViewController: NSViewController {
 
     func publish(_ r: [String: Any]) {
         if let id = r["id"] as? String {
+            guard !isWorking("queue_stack_pr", id) else { return }
             if pushPreview?.stack == id { pushPreview = nil }
             previewProblems[id] = nil
         }
         say("Pushing the branch and opening its pull request\u{2026}", false)
-        model.request(r) { [weak self] ok, res, error in
+        requestOnce(r) { [weak self] ok, res, error in
             guard let self else { return }
             if !ok { return self.say(error, true) }
             if let url = res["url"]?.stringValue, let u = URL(string: url) { self.openURL(u) }
@@ -2597,7 +2783,7 @@ final class QueuePanelViewController: NSViewController {
     }
 
     func stackDiff(_ id: String) {
-        model.request(["action": "queue_stack_diff", "id": id]) { [weak self] ok, res, error in
+        requestOnce(["action": "queue_stack_diff", "id": id]) { [weak self] ok, res, error in
             guard let self else { return }
             guard ok, let wt = res["worktree"]?.stringValue else { return self.say(error, true) }
             self.delegate?.queuePanel(openDiff: wt, base: res["base"]?.stringValue ?? "")
@@ -2630,6 +2816,30 @@ final class QueuePanelViewController: NSViewController {
     }
 
     // MARK: - Asking for text
+
+    /// Send back's sheet: a wrapping, scrolling box of several paragraphs.
+    /// Return starts a new line there, so Send is \u{2318}\u{21A9}.
+    static func feedbackAlert(_ title: String, _ message: String, _ initial: String) -> (NSAlert, NSTextView) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        let send = alert.addButton(withTitle: "Send")
+        send.keyEquivalentModifierMask = .command
+        send.toolTip = "\u{2318}\u{21A9}"
+        alert.addButton(withTitle: "Cancel")
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 480, height: 260)
+        scroll.borderType = .bezelBorder
+        let text = scroll.documentView as! NSTextView
+        text.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        text.isRichText = false
+        text.allowsUndo = true
+        text.textContainerInset = NSSize(width: 2, height: 4)
+        text.string = initial
+        alert.accessoryView = scroll
+        alert.window.initialFirstResponder = text
+        return (alert, text)
+    }
 
     static func alertText(_ title: String, _ message: String, _ initial: String) -> String? {
         let alert = NSAlert()

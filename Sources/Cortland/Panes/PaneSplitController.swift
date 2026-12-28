@@ -76,7 +76,8 @@ class PaneSplitController: NSViewController {
     }
 
     @objc private func paneSandboxChanged(_ notification: Notification) {
-        guard panes.contains(where: { $0.terminalViewController === notification.object as AnyObject }) else { return }
+        let paneID = notification.object as? UUID
+        guard panes.contains(where: { $0.id == paneID || $0.terminalViewController === notification.object as AnyObject }) else { return }
         updatePaneHeaders()
     }
 
@@ -237,7 +238,8 @@ class PaneSplitController: NSViewController {
                 name: pane.name,
                 fullID: pane.id.uuidString.lowercased(),
                 task: pane.taskTag,
-                sandbox: sandbox
+                sandbox: sandbox,
+                refusals: TerminalViewController.refusals[pane.id] ?? Refusals()
             )
         }
     }
@@ -930,12 +932,16 @@ private final class PaneHeader {
 /// a click focuses the pane, as anywhere in it.
 final class PaneHeaderView: NSView {
     static let height: CGFloat = 24
+    private static let popoverMaxHeight: CGFloat = 480
 
     private let label = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
-    /// "Sandboxed · open network". A click shows what that means.
+    /// "Sandboxed · listed hosts · 2 refused". A click shows what that means, and
+    /// the hosts it was refused.
     private let sandboxBadge = LinkLabelButton(title: "", target: nil, action: nil)
     private(set) var sandboxPopover: NSPopover?
+    private var refusals = Refusals()
+    private var sandboxInfo = ""
 
     init() {
         super.init(frame: .zero)
@@ -972,7 +978,8 @@ final class PaneHeaderView: NSView {
     }
 
     func update(shortID: String, name: String?, fullID: String, task: PaneTaskTag? = nil,
-                sandbox: PaneLaunch.SandboxState? = nil) {
+                sandbox: PaneLaunch.SandboxState? = nil, refusals: Refusals = Refusals()) {
+        self.refusals = refusals
         let text = NSMutableAttributedString(string: "#\(shortID)", attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
             .foregroundColor: AppTheme.mutedText
@@ -994,50 +1001,93 @@ final class PaneHeaderView: NSView {
         statusLabel.isHidden = statusLabel.stringValue.isEmpty
         sandboxBadge.isHidden = sandbox == nil
         sandboxBadge.attributedTitle = NSAttributedString(
-            string: sandbox.map { $0.allowNetwork ? "Sandboxed · open network" : "Sandboxed · offline" } ?? "",
+            string: sandbox.map { Self.sandboxLabel($0, refusals) } ?? "",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 10, weight: .medium),
                 .foregroundColor: Theme.shared.current.blue
             ])
-        sandboxBadge.toolTip = sandbox.map(Self.sandboxAbout)
+        sandboxInfo = sandbox.map(Self.sandboxAbout) ?? ""
+        sandboxBadge.toolTip = sandbox == nil ? nil
+            : sandboxInfo + (refusals.hosts.isEmpty ? "" : "\nClick to see the hosts it was refused.")
         statusLabel.textColor = task.map { Self.color(for: $0.tone) } ?? AppTheme.mutedText
         toolTip = "Pane id \(fullID)"
         layer?.backgroundColor = Theme.shared.palette.mantle.cgColor
     }
 
+    /// How far its network goes, and how many hosts it was refused.
+    static func sandboxLabel(_ sandbox: PaneLaunch.SandboxState, _ refusals: Refusals) -> String {
+        "Sandboxed · " + (!sandbox.allowNetwork ? "offline" : sandbox.hosts == nil ? "open network" : "listed hosts")
+            + (refusals.hosts.isEmpty ? "" : " · \(refusals.hosts.count) refused")
+    }
+
     /// Where a sandboxed pane can write, what it can read, and its network.
     static func sandboxAbout(_ sandbox: PaneLaunch.SandboxState) -> String {
-        "Runs in a sandbox: writes only in \(sandbox.workspace.map { $0 + ", " } ?? "")temporary folders, "
+        let network = if !sandbox.allowNetwork {
+            "offline."
+        } else if let hosts = sandbox.hosts {
+            hosts.isEmpty ? "listed hosts. It can reach no host: allow_hosts is empty."
+                : "listed hosts. It can reach only: \(hosts.joined(separator: ", "))."
+        } else {
+            "open. It can reach any host, and this machine's localhost."
+        }
+        return "Runs in a sandbox: writes only in \(sandbox.workspace.map { $0 + ", " } ?? "")temporary folders, "
             + "caches, agents' folders and any extra_rw folders. Can't read the keychain or folders such as ~/.ssh, "
             + "but can read the rest of your files, agent logins included.\n"
-            + (sandbox.allowNetwork ? "Network: open. It can reach any host, and this machine's localhost."
-                                    : "Network: offline.")
+            + "Network: " + network
     }
 
     @objc private func toggleSandboxInfo() {
         if let sandboxPopover, sandboxPopover.isShown { return sandboxPopover.close() }
-        let text = NSTextField(wrappingLabelWithString: sandboxBadge.toolTip ?? "")
+        let text = NSTextField(wrappingLabelWithString: sandboxInfo)
         text.font = NSFont.systemFont(ofSize: 12)
         text.preferredMaxLayoutWidth = 380
-        text.translatesAutoresizingMaskIntoConstraints = false
-        let content = NSView()
-        content.addSubview(text)
+        let stack = NSStackView(views: [text])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        if !refusals.hosts.isEmpty {
+            stack.setCustomSpacing(14, after: text)
+            let heading = NSTextField(labelWithString: "Hosts it was refused")
+            heading.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+            stack.addArrangedSubview(heading)
+            let list = RefusedHostsView(refusals, fontSize: 12)
+            stack.addArrangedSubview(list)
+            list.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        }
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = FlippedView()
+        content.addSubview(stack)
         NSLayoutConstraint.activate([
-            text.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
-            text.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
-            text.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            text.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
             text.widthAnchor.constraint(equalToConstant: 380)
         ])
+        let size = content.fittingSize
         let controller = NSViewController()
         controller.view = content
-        controller.preferredContentSize = content.fittingSize
+        controller.preferredContentSize = size
+        if size.height > Self.popoverMaxHeight {  // up to 50 hosts
+            content.frame.size = size
+            let scroll = NSScrollView()
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.documentView = content
+            controller.view = scroll
+            controller.preferredContentSize = NSSize(width: size.width, height: Self.popoverMaxHeight)
+        }
         let popover = NSPopover()
         popover.behavior = .transient
         popover.contentViewController = controller
         sandboxPopover = popover
         popover.show(relativeTo: sandboxBadge.bounds, of: sandboxBadge, preferredEdge: .maxY)
     }
+}
+
+/// The popup's text, from the top when it scrolls.
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
 }
 
 extension PaneHeaderView {

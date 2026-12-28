@@ -133,6 +133,14 @@ elif mode == "limit":
     print("Claude usage limit reached. Your limit will reset at 5pm.", flush=True)
     time.sleep(0.5)
     status("done")
+elif mode == "login":
+    print("  \u23bf  Not logged in \u00b7 Please run /login", flush=True)
+    time.sleep(0.5)
+    status("done")
+elif mode == "loginwrap":
+    print("  \u23bf  Not logged\n     in \u00b7 Please\n     run /login\n\n> ", flush=True)
+    time.sleep(0.5)
+    status("done")
 elif mode == "apierror":
     print("\u2237 API Error: Can't reach the API server \u2014 check your internet or DNS", flush=True)
     print("  (ENOTFOUND)", flush=True)
@@ -516,6 +524,29 @@ while True:
         XCTAssertTrue(it.reason.contains("Can't reach the API server"), it.reason)
         XCTAssertTrue(it.reason.contains("(ENOTFOUND)"), it.reason)
         XCTAssertEqual(try status(repo)["running"] as? Bool, true, "an API error doesn't pause the runner")
+    }
+
+    func testATurnEndedNotLoggedInBlocksTheItemAtOnceAndAMessageResumesIt() throws {
+        try startDaemon(queue: "idle_timeout = \"1h\"\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        for mode in ["login", "loginwrap"] {
+            setMode(mode)
+            let id = try addReady(repo, mode)
+            _ = try ctlJSON(["queue", "start"], in: repo)
+            try waitForState(repo, id, .blocked, timeout: 30)
+            let it = item(repo, id)
+            XCTAssertEqual(Queue.blockedKind(it), "login", it.reason)
+            XCTAssertTrue(it.reason.hasPrefix(Queue.loginReason), it.reason)
+            XCTAssertTrue(it.reason.hasSuffix(": run /login there, then send it a message"), it.reason)
+            XCTAssertEqual(it.leadAsked, "")
+            XCTAssertEqual(try status(repo)["running"] as? Bool, true, "it doesn't pause the runner")
+            // Logged in: a message sets it going again.
+            let shown = try ctlJSON(["queue", "show", id], in: repo)
+            let pane = try XCTUnwrap(shown["pane"] as? String, "\(shown)")
+            XCTAssertEqual(try ctl(["send", pane, "Logged in: go on."], in: repo).code, 0)
+            try waitForState(repo, id, .running)
+        }
     }
 
     func testAnAPIErrorLeavesTheWaitForChecksOutOfRunningTime() throws {
@@ -972,6 +1003,28 @@ while True:
         XCTAssertEqual((try status(repo))["running"] as? Bool, true)
         try waitForState(repo, id, .blocked, timeout: 30)
         XCTAssertTrue(item(repo, id).reason.hasPrefix(Queue.idleReason), item(repo, id).reason)
+    }
+
+    func testChecksATakeoverStopsRunAgainInsteadOfCouldntRun() throws {
+        try startDaemon(check: "touch \(root.path)/checking; sleep 120", build: "old")
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("report")
+        let id = try addReady(repo, "Checked")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitForState(repo, id, .checking, timeout: 30)
+        let marker = root.appendingPathComponent("checking")
+        try waitUntil("its checks run", timeout: 30) { FileManager.default.fileExists(atPath: marker.path) }
+        try FileManager.default.removeItem(at: marker)
+
+        try startDaemon(build: "new", takeover: true)
+        try attachWindow()
+        try waitUntil("the new cortlandd runs its checks again", timeout: 30) {
+            FileManager.default.fileExists(atPath: marker.path)
+        }
+        let it = item(repo, id)
+        XCTAssertEqual(it.state, .checking, it.reason)
+        XCTAssertFalse(it.reason.contains("upgrading"), it.reason)
     }
 
     // MARK: - Finished runs past retain_days

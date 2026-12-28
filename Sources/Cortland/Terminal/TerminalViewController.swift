@@ -847,6 +847,14 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// Each pane's, closed ones too: checks asked for before one closed still
     /// run in its sandbox.
     private(set) static var sandboxes: [UUID: PaneLaunch.SandboxState] = [:]
+    /// What each pane's sandbox refused, as cortlandd says, headless workers' too.
+    private(set) static var refusals: [UUID: Refusals] = [:]
+
+    static func noteRefusals(_ refused: Refusals, paneID: UUID) {
+        guard refused != refusals[paneID, default: Refusals()] else { return }
+        refusals[paneID] = refused.hosts.isEmpty ? nil : refused
+        NotificationCenter.default.post(name: .paneSandboxChanged, object: paneID)
+    }
 
     // Reopening a running program.
 
@@ -2748,6 +2756,7 @@ extension TerminalViewController: TerminalFindBarDelegate {
 }
 
 extension Notification.Name {
-    /// A terminal's `sandbox` changed; the object is its view controller.
+    /// A terminal's `sandbox` changed; the object is its view controller. Or what
+    /// a pane's sandbox refused did; the object is the pane's id.
     static let paneSandboxChanged = Notification.Name("CortlandPaneSandboxChanged")
 }
