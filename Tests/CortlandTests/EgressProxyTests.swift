@@ -284,10 +284,13 @@ final class EgressProxyTests: XCTestCase {
         func from() -> UInt16 {
             var address = sockaddr_in()
             var size = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let fd = withUnsafeMutablePointer(to: &address) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(listening, $0, &size) }
-            }
-            XCTAssertGreaterThanOrEqual(fd, 0)
+            var fd: Int32 = -1
+            repeat {  // starting a process can interrupt it
+                fd = withUnsafeMutablePointer(to: &address) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(listening, $0, &size) }
+                }
+            } while fd < 0 && errno == EINTR
+            XCTAssertGreaterThanOrEqual(fd, 0, String(cString: strerror(errno)))
             accepted.append(fd)
             return UInt16(bigEndian: address.sin_port)
         }
