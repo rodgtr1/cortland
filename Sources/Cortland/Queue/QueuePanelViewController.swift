@@ -41,6 +41,16 @@ final class QueuePanelViewController: NSViewController {
     var onHeaderInfoChanged: (() -> Void)?
     /// Asks for text (Send back, Change, an answer that isn't to a question); nil when cancelled. Tests replace it.
     var askText: @MainActor (_ title: String, _ message: String, _ initial: String) -> String? = { QueuePanelViewController.alertText($0, $1, $2) }
+    /// Asks for Send back's feedback, in a sheet with room for paragraphs; `done`
+    /// gets nil when cancelled. Tests replace it.
+    lazy var askFeedback: @MainActor (_ title: String, _ message: String, _ initial: String,
+                                      _ done: @escaping @MainActor (String?) -> Void) -> Void = { [weak self] title, message, initial, done in
+        guard let window = self?.view.window else { return done(nil) }
+        let (alert, text) = QueuePanelViewController.feedbackAlert(title, message, initial)
+        alert.beginSheetModal(for: window) { response in
+            done(response == .alertFirstButtonReturn ? text.string.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+        }
+    }
     /// Says something went wrong, or what was done. Tests replace it.
     var say: @MainActor (_ text: String, _ isError: Bool) -> Void = { _, _ in }
     var openURL: @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
@@ -97,6 +107,8 @@ final class QueuePanelViewController: NSViewController {
     private(set) var notice = ""
     /// Fixes cortlandd was asked to start and hasn't answered for, by unit.
     private var startingFix: Set<String> = []
+    /// The item whose Send back is reading or has its box open.
+    private var sendingBack: String?
     /// What Preview update found for a unit whose PR someone else pushed to:
     /// Update PR then sends `expect`, so it pushes only onto what was shown.
     private struct PushPreview {
@@ -1270,8 +1282,13 @@ final class QueuePanelViewController: NSViewController {
             if timedOut(c) {
                 out.append(queueButton("Resume", primary: true, wide: wide) { [weak self] in self?.act("queue_resume", id) })
             }
-            out.append(queueButton("Accept", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_accept", id) })
-            out.append(queueButton("Send back\u{2026}", wide: wide) { [weak self] in self?.sendBack(id) })
+            // One main button: Resume, else what the verdict says to do.
+            let free = out.isEmpty
+            let back = Queue.sendBackIsPrimary(c["verdict"]?.stringValue ?? "")
+            out.append(queueButton("Accept", primary: free && !back, wide: wide) { [weak self] in self?.act("queue_accept", id) })
+            let send = queueButton("Send back\u{2026}", primary: free && back, wide: wide) { [weak self] in self?.sendBack(id) }
+            send.isEnabled = sendingBack == nil
+            out.append(send)
             if c["checks_explain"]?.objectValue?["recheck"]?.objectValue?["safe"]?.boolValue == true {
                 out.append(queueButton("Recheck", wide: wide) { [weak self] in self?.act("queue_recheck", id) })
             }
@@ -1907,7 +1924,13 @@ final class QueuePanelViewController: NSViewController {
         let state = it["state"]?.stringValue ?? ""
         let canChangeLead = !drawerReadOnly && !state.isEmpty && state != "done" && state != "dropped"
         if !actions.isEmpty || canChangeLead {
-            var btns: [NSView] = actions.map { queueButton($0.title, wide: wide, onClick: $0.run) }
+            let sendBackFirst = state == "review" && !timedOut(it) && Queue.sendBackIsPrimary(it["verdict"]?.stringValue ?? "")
+            var btns: [NSView] = actions.map {
+                let isSendBack = $0.title == "Send back\u{2026}"
+                let b = queueButton($0.title, primary: sendBackFirst && isSendBack, wide: wide, onClick: $0.run)
+                if isSendBack { b.isEnabled = sendingBack == nil }
+                return b
+            }
             if canChangeLead {
                 let more = queueButton("\u{22EF}", wide: wide) {}
                 more.toolTip = "More actions (Change lead\u{2026})"
@@ -2431,11 +2454,29 @@ final class QueuePanelViewController: NSViewController {
         }
     }
 
+    /// Send back…: its box starts from what queue_show has, read once unless the
+    /// drawer holds it already. One at a time, until the box is closed.
     func sendBack(_ id: String) {
-        guard let text = askText("Send back \(id)", "What should the worker change?", ""), !text.isEmpty else { return }
-        model.request(["action": "queue_send_back", "id": id, "text": text]) { [weak self] ok, _, error in
-            if !ok { self?.say(error, true) }
+        guard sendingBack == nil else { return }
+        sendingBack = id
+        // The panel can move to another repository while the box is open.
+        let root = model.root
+        let listed = model.itemsById[id] ?? [:]
+        func ask(_ item: Object) {
+            askFeedback("Send back \(id)", "What should the worker change?", Queue.sendBackText(item)) { [weak self] text in
+                guard let self else { return }
+                self.sendingBack = nil
+                self.rebuild()
+                guard let text, !text.isEmpty else { return }
+                self.model.request(["action": "queue_send_back", "id": id, "text": text, "cwd": root]) { [weak self] ok, _, error in
+                    if !ok { self?.say(error, true) }
+                }
+            }
         }
+        if drawerId == id, drawerLoaded, let item = drawerItem { return ask(item) }
+        rebuild()
+        // A read that fails still opens the box, from what the list has.
+        model.show(id) { item, _ in ask(item ?? listed) }
     }
 
     func askAgent(_ id: String, another: Bool) {
@@ -2645,6 +2686,30 @@ final class QueuePanelViewController: NSViewController {
     }
 
     // MARK: - Asking for text
+
+    /// Send back's sheet: a wrapping, scrolling box of several paragraphs.
+    /// Return starts a new line there, so Send is \u{2318}\u{21A9}.
+    static func feedbackAlert(_ title: String, _ message: String, _ initial: String) -> (NSAlert, NSTextView) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        let send = alert.addButton(withTitle: "Send")
+        send.keyEquivalentModifierMask = .command
+        send.toolTip = "\u{2318}\u{21A9}"
+        alert.addButton(withTitle: "Cancel")
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 480, height: 260)
+        scroll.borderType = .bezelBorder
+        let text = scroll.documentView as! NSTextView
+        text.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        text.isRichText = false
+        text.allowsUndo = true
+        text.textContainerInset = NSSize(width: 2, height: 4)
+        text.string = initial
+        alert.accessoryView = scroll
+        alert.window.initialFirstResponder = text
+        return (alert, text)
+    }
 
     static func alertText(_ title: String, _ message: String, _ initial: String) -> String? {
         let alert = NSAlert()
