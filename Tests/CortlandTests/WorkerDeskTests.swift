@@ -309,7 +309,8 @@ final class WorkerDeskTests: XCTestCase {
     func testHeadersAndTheAgentsPanelShowTheTask() {
         seedTask(status: "reported")
         XCTAssertEqual(workerPane.taskTag, PaneTaskTag(title: "tk3f9.1", role: "reviewer", status: "reported", tone: .waiting))
-        XCTAssertEqual(lead.taskTag, PaneTaskTag(title: "tk3f9", role: "lead · Rename", status: "1 waiting on lead", tone: .waiting))
+        XCTAssertEqual(lead.taskTag, PaneTaskTag(title: "tk3f9", role: "lead · Rename", status: "1 waiting on lead", tone: .waiting,
+                                                   leads: [.init(title: "reviewer", state: "reported", target: .pane(workerPane.id))]))
         XCTAssertEqual(tab.task?.id, "tk3f9")
         XCTAssertEqual(tab.task?.workers.first?.paneID, workerPane.id)
     }

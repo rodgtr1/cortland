@@ -396,7 +396,7 @@ class SidebarContainerView: NSView {
         updateExtensionPanelActivity()
     }
 
-    /// Test hook: the queue panel's controller, if created.
+    /// The queue panel's controller, if created.
     var _queueController: QueuePanelViewController? { panelControllers[.queue] as? QueuePanelViewController }
 
     // MARK: - Extension panels

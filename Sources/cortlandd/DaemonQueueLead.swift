@@ -40,6 +40,39 @@ extension DaemonServer {
         return .object(o)
     }
 
+    /// A repository's queue, or a pane that may lead in it, changed: the window
+    /// hears which panes lead what, if that's new. Only the window: a pane's own
+    /// socket never says.
+    func queueLeadsChanged(_ root: String) {
+        guard queueLeadsStale.insert(root).inserted else { return }
+        // After what brought us here, and once for a burst.
+        checksLater.append { [weak self] in
+            guard let self else { return }
+            self.queueLeadsStale.remove(root)
+            let new = self.queueEnabled ? self.queueLeadWorkNow(root) : []
+            guard new != self.queueLeadWork[root] ?? [] else { return }
+            self.queueLeadWork[root] = new
+            self.pushStateEvent(["kind": .string("queue_leads"), "leads": self.queueLeadsJSON()])
+        }
+    }
+
+    private func queueLeadWorkNow(_ root: String) -> [QueueLeadWork] {
+        let qdir = Queue.queueDir(root)
+        return Queue.leadWork(root: root, items: Queue.loadItems(qdir), stackTitle: { id in
+            if case .success(let st) = Queue.loadStack(qdir, id) { return st.title }
+            return ""
+        }, leadPane: { it in
+            guard let o = self.queueLeadPaneJSON(it)?.objectValue, o["open"]?.boolValue == true,
+                  let pane = o["pane"]?.stringValue else { return nil }
+            return (pane, o["label"]?.stringValue ?? "")
+        })
+    }
+
+    /// Every repository's, for the window.
+    func queueLeadsJSON() -> JSONValue {
+        .array(queueLeadWork.sorted { $0.key < $1.key }.flatMap(\.value).map(\.json))
+    }
+
     /// An agent started or stopped in a session: a state change alone isn't
     /// that, so a lead's turns don't reload the queue.
     func queueLeadSawState(_ session: Session) {

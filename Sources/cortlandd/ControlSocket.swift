@@ -856,6 +856,7 @@ extension DaemonServer {
             "tasks": taskSnap["tasks"] ?? .array([]),
             "parentOf": taskSnap["parentOf"] ?? .object([:]),
             "proofs": paneProofsJSON(),
+            "queueLeads": queueLeadsJSON(),
         ]
     }
 

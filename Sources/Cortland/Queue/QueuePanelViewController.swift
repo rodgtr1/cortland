@@ -90,6 +90,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var drawerLoaded = false
     /// The repository of the drawer's item.
     private var drawerRoot = ""
+    /// The item whose drawer opens once the queue is here.
+    private var drawerWaiting: String?
     /// The reads of the drawer's item asked for, and the newest one shown.
     private var drawerReads = 0
     private var drawerReadShown = 0
@@ -262,6 +264,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             self?.onHeaderInfoChanged?()
             self?.settlePreview()
             self?.rebuild()
+            self?.openWaitingDrawer()
         }
         model.onRefreshed = { [weak self] in
             guard let self, self.model.root == self.drawerRoot else { return }
@@ -1761,6 +1764,18 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                                       toAnswer: toAnswer, read: drawerReads + 1)
         rebuild()
         readDrawer()
+    }
+
+    /// Opens an item's drawer, in a panel just opened once it has its queue.
+    func openDrawerOnceLoaded(_ id: String) {
+        drawerWaiting = id
+        openWaitingDrawer()
+    }
+
+    private func openWaitingDrawer() {
+        guard let id = drawerWaiting, !model.root.isEmpty else { return }
+        drawerWaiting = nil
+        openDrawer(id)
     }
 
     /// Reads the drawer's item again. A reply for another item, or older than

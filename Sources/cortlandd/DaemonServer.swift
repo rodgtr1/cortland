@@ -339,6 +339,10 @@ final class DaemonServer {
     var queueSettings = QueueSettings()
     /// Each repository's runner, by its main checkout (DaemonQueueRunner.swift).
     var queueRunners: [String: QueueRunner] = [:]
+    /// Which panes lead what in each repository's queue, as the window was last told.
+    var queueLeadWork: [String: [QueueLeadWork]] = [:]
+    /// Repositories whose leads are about to be looked at again.
+    var queueLeadsStale: Set<String> = []
     /// When the queue's clock (timeouts, idle workers, gone workers) next
     /// looks; nil while nothing runs.
     var queueClockAt: Int?
@@ -893,6 +897,8 @@ final class DaemonServer {
         if change(UInt(child.pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, UInt32(NOTE_EXIT)) != 0 {
             unreaped.insert(child.pid)
         }
+        // A lead's pane may be open again.
+        queueRunners.keys.forEach(queueLeadsChanged)
         return session
     }
 

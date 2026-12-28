@@ -1279,13 +1279,15 @@ extension MainWindowController: SidebarContainerDelegate {
     func sidebarContainerHeadless(_ container: SidebarContainerView) -> [AgentDashboardViewController.HeadlessEntry] {
         guard let coordinator = automationCoordinator else { return [] }
         let viewing = tabs[safe: activeTabIndex]?.isAgentView == true ? tabController.agentViewPane : nil
+        let queueLeads = coordinator.desk.queueLeadOfWorker
         return coordinator.headless.all.map { worker in
             AgentDashboardViewController.HeadlessEntry(
                 worker: worker,
                 telemetry: coordinator.paneTelemetry[worker.paneID].map {
                     PaneTelemetry(paneID: worker.paneID, usage: $0, costUSD: $0.estimatedCostUSD(rates: telemetryRates))
                 },
-                viewing: worker.paneID == viewing
+                viewing: worker.paneID == viewing,
+                queueLead: queueLeads[worker.paneID]?.paneID
             )
         }
     }
@@ -1316,6 +1318,20 @@ extension MainWindowController: SidebarContainerDelegate {
 
     func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String) {
         openQueueInNewTab(repositoryPath: repositoryPath)
+    }
+
+    /// A click in a pane's header: a worker's or a lead's pane, or a queue item
+    /// in the queue panel (in a tab, when the panel shows another repository's).
+    func goTo(_ target: PaneTaskTag.Target) {
+        switch target {
+        case .pane(let id):
+            automationRaiseAttention(paneID: id, approvals: false)
+        case .queueItem(let id, let root):
+            showQueueItemFromNotification(paneID: nil, root: root)
+            let inSidebar = Verify.cleanPath(sidebarContainerView.queueModel.root) == Verify.cleanPath(root)
+            let panel = inSidebar ? sidebarContainerView._queueController : tabs[safe: activeTabIndex]?.activePane?.queuePanelViewController
+            panel?.openDrawerOnceLoaded(id)
+        }
     }
 
     private func openQueueInNewTab(repositoryPath: String) {

@@ -10,10 +10,13 @@ protocol PaneSplitControllerDelegate: AnyObject {
     /// that don't come from that button skip this: MCP `pane_close` is
     /// programmatic, and ⇧⌘W confirms for itself before calling in.
     func paneSplitController(_ controller: PaneSplitController, shouldClosePane pane: PaneModel) -> Bool
+    /// A pane's header was clicked for a worker, a queue item or a lead.
+    func paneSplitController(_ controller: PaneSplitController, goTo target: PaneTaskTag.Target)
 }
 
 extension PaneSplitControllerDelegate {
     func paneSplitController(_ controller: PaneSplitController, shouldClosePane pane: PaneModel) -> Bool { true }
+    func paneSplitController(_ controller: PaneSplitController, goTo target: PaneTaskTag.Target) {}
 }
 
 class PaneSplitController: NSViewController {
@@ -134,6 +137,10 @@ class PaneSplitController: NSViewController {
         let headerView = PaneHeaderView()
         headerView.translatesAutoresizingMaskIntoConstraints = false
         headerView.isHidden = true
+        headerView.onGo = { [weak self] target in
+            guard let self else { return }
+            self.delegate?.paneSplitController(self, goTo: target)
+        }
         container.addSubview(headerView)
 
         paneView.translatesAutoresizingMaskIntoConstraints = false
@@ -927,12 +934,20 @@ private final class PaneHeader {
 
 /// "#482  reviewer" above a pane in a split tab, and a task pane's id, role,
 /// and status ("#482  tk3f9.2  reviewer   working"). Hover shows the full id;
-/// a click focuses the pane, as anywhere in it.
+/// a click focuses the pane, as anywhere in it. A lead's status opens a menu of
+/// what it leads, and a queue worker's "led by …" goes to its lead.
 final class PaneHeaderView: NSView {
     static let height: CGFloat = 24
 
+    var onGo: ((PaneTaskTag.Target) -> Void)?
+    /// Shows a menu under a view. Tests replace it.
+    var popUp: (NSMenu, NSView) -> Void = { menu, anchor in
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.isFlipped ? anchor.bounds.maxY + 4 : -4), in: anchor)
+    }
+
     private let label = NSTextField(labelWithString: "")
-    private let statusLabel = NSTextField(labelWithString: "")
+    private let ledByLabel = PaneHeaderLink(labelWithString: "")
+    private let statusLabel = PaneHeaderLink(labelWithString: "")
     private let sandboxLabel = NSTextField(labelWithString: "")
 
     init() {
@@ -942,7 +957,15 @@ final class PaneHeaderView: NSView {
         label.translatesAutoresizingMaskIntoConstraints = false
         label.lineBreakMode = .byTruncatingTail
         label.cell?.truncatesLastVisibleLine = true
-        addSubview(label)
+        label.maximumNumberOfLines = 1
+        ledByLabel.font = NSFont.systemFont(ofSize: 11)
+        ledByLabel.lineBreakMode = .byTruncatingTail
+        // Cut before the pane's own name and role.
+        ledByLabel.setContentCompressionResistancePriority(.defaultHigh - 1, for: .horizontal)
+        let leading = NSStackView(views: [label, ledByLabel])
+        leading.spacing = 6
+        leading.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(leading)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.font = NSFont.systemFont(ofSize: 11)
         statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -955,9 +978,9 @@ final class PaneHeaderView: NSView {
         trailing.translatesAutoresizingMaskIntoConstraints = false
         addSubview(trailing)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: trailing.leadingAnchor, constant: -8),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            leading.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            leading.trailingAnchor.constraint(lessThanOrEqualTo: trailing.leadingAnchor, constant: -8),
+            leading.centerYAnchor.constraint(equalTo: centerYAnchor),
             trailing.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -38),
             trailing.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
@@ -973,7 +996,7 @@ final class PaneHeaderView: NSView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
             .foregroundColor: AppTheme.mutedText
         ])
-        if let title = task?.title ?? name, !title.isEmpty {
+        if let title = [task?.title, name].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
             text.append(NSAttributedString(string: "  \(title)", attributes: [
                 .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
                 .foregroundColor: AppTheme.primaryText
@@ -988,6 +1011,14 @@ final class PaneHeaderView: NSView {
         label.attributedStringValue = text
         statusLabel.stringValue = task?.status ?? ""
         statusLabel.isHidden = statusLabel.stringValue.isEmpty
+        let leads = task?.leads ?? []
+        statusLabel.toolTip = leads.isEmpty ? nil : "Show what this pane leads"
+        statusLabel.onClick = leads.isEmpty ? nil : { [weak self] in self?.showMenu(of: leads) }
+        ledByLabel.stringValue = task?.ledBy.map { "led by \($0.label)" } ?? ""
+        ledByLabel.isHidden = task?.ledBy == nil
+        ledByLabel.textColor = AppTheme.mutedText
+        ledByLabel.toolTip = task?.ledBy.map { "Go to the lead: \($0.label)" }
+        ledByLabel.onClick = task?.ledBy.map { lead in { [weak self] in self?.onGo?(.pane(lead.paneID)) } }
         sandboxLabel.isHidden = sandbox == nil
         sandboxLabel.stringValue = sandbox.map { $0.allowNetwork ? "Sandboxed" : "Sandboxed · offline" } ?? ""
         sandboxLabel.textColor = Theme.shared.current.blue
@@ -999,6 +1030,49 @@ final class PaneHeaderView: NSView {
         statusLabel.textColor = task.map { Self.color(for: $0.tone) } ?? AppTheme.mutedText
         toolTip = "Pane id \(fullID)"
         layer?.backgroundColor = Theme.shared.palette.mantle.cgColor
+    }
+
+    private func showMenu(of leads: [PaneTaskTag.Led]) {
+        let menu = NSMenu()
+        for led in leads {
+            let item = NSMenuItem(title: "\(led.title) · \(led.state)", action: #selector(goToLed(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = led.target
+            menu.addItem(item)
+        }
+        popUp(menu, statusLabel)
+    }
+
+    @objc private func goToLed(_ item: NSMenuItem) {
+        if let target = item.representedObject as? PaneTaskTag.Target { onGo?(target) }
+    }
+}
+
+/// Text in a pane's header that a click does something with, while it has an `onClick`.
+final class PaneHeaderLink: NSTextField {
+    var onClick: (() -> Void)? {
+        didSet {
+            setAccessibilityRole(onClick == nil ? .staticText : .button)
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    override func resetCursorRects() {
+        if onClick != nil { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if onClick == nil { super.mouseDown(with: event) }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let onClick else { return super.mouseUp(with: event) }
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick() }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return onClick != nil
     }
 }
 

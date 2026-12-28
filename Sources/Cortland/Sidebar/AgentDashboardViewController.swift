@@ -78,7 +78,7 @@ final class AgentDashboardViewController: NSViewController {
     /// One agent pane's row. Internal (not private) for unit tests.
     struct Row: Equatable, AgentInbox.Sortable {
         let paneID: UUID
-        /// The lead's pane, for a task's worker.
+        /// The lead's pane, for a task's worker or a queue's.
         var parentPane: UUID? = nil
         let bucket: AgentInbox.Bucket
         /// When it entered its bucket, for the status clock.
@@ -133,6 +133,8 @@ final class AgentDashboardViewController: NSViewController {
         var telemetry: PaneTelemetry? = nil
         /// The agent view shows it, and is the tab shown.
         var viewing = false
+        /// A queue worker's lead.
+        var queueLead: UUID? = nil
     }
 
     var proofCenter = ProofCenter.shared
@@ -601,7 +603,7 @@ final class AgentDashboardViewController: NSViewController {
                 let directory = pane.currentDirectory
                 rows.append(Row(
                     paneID: pane.id,
-                    parentPane: worker?.task.leadPane,
+                    parentPane: worker?.task.leadPane ?? pane.taskTag?.ledBy?.paneID,
                     bucket: bucket,
                     since: stateBucket == .failed ? pane.failedCommandAttentionChangedAt : pane.agentStateChangedAt,
                     title: title,
@@ -634,7 +636,7 @@ final class AgentDashboardViewController: NSViewController {
             let lastReply = assigned?.worker.lastReply ?? ""
             rows.append(Row(
                 paneID: worker.paneID,
-                parentPane: assigned?.task.leadPane,
+                parentPane: assigned?.task.leadPane ?? entry.queueLead,
                 bucket: bucket,
                 since: worker.stateChangedAt,
                 title: rowTitle(name: worker.name, workerID: assigned?.worker.id, workerRole: assigned?.worker.role,
