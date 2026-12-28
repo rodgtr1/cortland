@@ -224,11 +224,14 @@ enum SandboxSessions {
             }
         }
 
-        // Pi's login and answers, from before it had a folder in home. One that's
-        // there by now is kept.
-        if let w = workspace, let from = Descriptor(openat(pane.fd, Agent.pi.folder, folderFlags | O_NOFOLLOW_ANY)) {
-            let real = w.home + "/" + Agent.pi.folder
-            for name in Sandbox.piFiles where (info(name, in: from)?.st_mode ?? 0) & S_IFMT == S_IFREG && !exists(real + "/" + name) {
+        // Logins, and Pi's answers, from before the agent had a folder in home. One
+        // that's there by now is kept. Claude Code replaces its file whenever it
+        // renews the login, so that waits for the last one.
+        for agent in Agent.allCases where agent == .pi || closing {
+            guard let w = workspace,
+                  let from = Descriptor(openat(pane.fd, agent.folder, folderFlags | O_NOFOLLOW_ANY)) else { continue }
+            let real = w.home + "/" + agent.folder
+            for name in agent == .pi ? Sandbox.piFiles : [Sandbox.claudeLogin] where (info(name, in: from)?.st_mode ?? 0) & S_IFMT == S_IFREG && !exists(real + "/" + name) {
                 makeFolder(real)
                 guard let staging = makeStaging(), let to = openFolder(Sandbox.realPath(real)),
                       link(name, in: from, into: to, by: staging, closing: closing) else {

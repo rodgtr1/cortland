@@ -43,7 +43,7 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertEqual(fixture.read(fixture.workspace + "/file.txt"), "two\n")
         try assertWorks("echo x > \"$TMPDIR/t\" && echo x > ~/Library/Caches/c && echo x > ~/.claude/stats-cache.json")
         try assertDenied("echo {} > ~/.claude.json")
-        try assertWorks("mkdir ~/.cache ~/.pi && echo x > ~/.cache/c && echo x > /dev/null")
+        try assertWorks("mkdir ~/.cache ~/.codex && echo x > ~/.cache/c && echo x > /dev/null")
         try assertDenied("echo x > ~/outside")
         try assertDenied("echo x > ~/notes/n")
         try assertDenied("echo x > ~/.zshrc")
@@ -352,6 +352,28 @@ final class SandboxLiveTests: XCTestCase {
                             in: pane.workingDirectory)
         }
         let first = open(app), second = open(other)
+        // Nor can the second lead what the first begins into its own workspace, by a
+        // link where an agent's folder will be, or by a folder that holds one.
+        let trap = other + "/trap"
+        try fixture.makeFolder(trap)
+        for script in [
+            "ln -s '\(trap)' ~/.claude", "ln -s '\(trap)' ~/.pi", "mkdir ~/.claude", "mkdir -p ~/.pi/agent",
+            "mkdir ~/.pi; ln -s '\(trap)' ~/.pi/agent", "mkdir ~/.pi; ln -s '\(trap)' link; mv link ~/.pi/agent",
+            "mkdir pi; ln -s '\(trap)' pi/agent; mv pi ~/.pi", "mkdir claude; ln -s '\(trap)' claude/projects; mv claude ~/.claude",
+        ] {
+            let result = try run(script, second)
+            XCTAssertNotEqual(result.status, 0, script)
+            XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)")
+        }
+        // With ~/.pi there and nothing in it.
+        try fixture.makeFolder(home + "/.pi")
+        for script in ["ln -s '\(trap)' ~/.pi/agent", "ln -s '\(trap)' ~/.pi/AGENT", "ln -s '\(trap)' link2; mv link2 ~/.pi/agent",
+                       "mkdir agent; ln -s '\(trap)' agent/sessions; mv agent ~/.pi/agent", "rmdir ~/.pi"] {
+            let result = try run(script, second)
+            XCTAssertNotEqual(result.status, 0, script)
+            XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: home + "/.pi"), [])
         for (agent, folder) in [(SandboxSessions.Agent.claude, "\"$CLAUDE_CONFIG_DIR\"/projects"), (.pi, "\"$PI_CODING_AGENT_DIR\"/sessions")] {
             let file = folder + "/" + agent.name(app) + "/a.jsonl", real = home + "/" + agent.store + "/" + agent.name(app) + "/a.jsonl"
             XCTAssertEqual(try run("mkdir -p \(folder)/\(agent.name(app)) && echo '{\"cwd\":\"\(app)\"}' > \(file)", first).output, "")
@@ -371,7 +393,9 @@ final class SandboxLiveTests: XCTestCase {
             XCTAssertEqual(try run("echo later >> \(file); cat \(file)", later).output, "{\"cwd\":\"\(app)\"}\nagain\nlater\n")
             XCTAssertEqual(try run("cat \(file)", first).output, "{\"cwd\":\"\(app)\"}\nagain\nlater\n")
             Sandbox.removeClaudeFolder(in: later.sandboxRules)
+            XCTAssertEqual(Sandbox.realPath(real), real, "through no link")
         }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: trap), [])
     }
 
     func testALinkDoesNotOpenACredential() throws {

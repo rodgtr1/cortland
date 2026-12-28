@@ -124,6 +124,10 @@ public struct Sandbox: Sendable {
         for rule in rules where rule.mode == .readWrite && !Self.devices.contains(rule.path) {
             lines.append("(deny file-write-create (require-all (literal \(Self.quoted(rule.path))) (vnode-type SYMLINK)))")
         }
+        // An agent's folder in home that isn't there yet stays that way: a pane has
+        // its own. One made here could hold a link where every project's
+        // conversations go, also when it's moved in whole.
+        for path in agentFoldersInHome { lines.append("(deny file-write-create (literal \(Self.quoted(path))))") }
         lines.append("(deny mach-lookup (global-name-regex #\"\(Self.keychainServices)\"))")
         if !options.allowNetwork {
             lines.append("(deny network*)")
@@ -135,6 +139,20 @@ public struct Sandbox: Sendable {
             lines.append("(deny network-outbound (literal \(Self.quoted(Self.realPath(options.daemonSocketPath)))))")
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// The folders on the way from home to where agents keep every project's
+    /// conversations, unless the person opened those.
+    private var agentFoldersInHome: [String] {
+        rules.filter { $0.mode == .deny }.flatMap { rule -> [String] in
+            guard let agent = SandboxSessions.Agent.allCases.first(where: { rule.path.hasSuffix("/" + $0.store) }) else { return [] }
+            var folder = Self.parent(rule.path), out: [String] = []
+            for _ in agent.folder.split(separator: "/") {
+                out.append(folder)
+                folder = Self.parent(folder)
+            }
+            return out
+        }
     }
 
     /// The denied folders that something open is in.

@@ -133,12 +133,17 @@ final class SandboxSessionsTests: XCTestCase {
         for agent in Agent.allCases {
             try fixture.write(talk(app), to: pane.folder + "/" + agent.store + "/" + agent.name(app) + "/first.jsonl")
         }
-        try fixture.write("LOGIN", to: pane.folder + "/.pi/agent/auth.json")
-        try fixture.write("ANOTHER", to: second.folder + "/.pi/agent/auth.json")
+        XCTAssertNil(Sandbox.claudeEnvironment(in: pane.rules)["CLAUDE_SECURESTORAGE_CONFIG_DIR"], "it can't be made there")
+        for login in ["/.pi/agent/auth.json", "/.claude/.credentials.json"] {
+            try fixture.write("LOGIN", to: pane.folder + login)
+            try fixture.write("ANOTHER", to: second.folder + login)
+        }
         Sandbox.removeClaudeFolder(in: pane.rules)
         for agent in Agent.allCases { XCTAssertEqual(fixture.read(real(agent, app, "first.jsonl")), talk(app)) }
         Sandbox.removeClaudeFolder(in: second.rules)
-        XCTAssertEqual(fixture.read(home + "/.pi/agent/auth.json"), "LOGIN", "never replaced")
+        for login in ["/.pi/agent/auth.json", "/.claude/.credentials.json"] {
+            XCTAssertEqual(fixture.read(home + login), "LOGIN", "never replaced")
+        }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: Sandbox.claudeFolders(home: home)), [])
     }
 

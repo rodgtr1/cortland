@@ -17,7 +17,7 @@ extension Sandbox {
 
     /// Not linked: Claude Code finds its login by `claudeEnvironment`, and would
     /// put a file of its own in place of a link.
-    private static let claudeLogin = ".credentials.json"
+    static let claudeLogin = ".credentials.json"
 
     /// Linked even before they're there, so a login or an answer made in a sandbox
     /// is kept: Pi writes these through a link. Where Pi hasn't been used yet, the
@@ -38,6 +38,9 @@ extension Sandbox {
     public static func claudeEnvironment(in rules: [Rule]) -> [String: String] {
         guard let folder = claudeFolder(in: rules) else { return [:] }
         let home = (folder as NSString).deletingLastPathComponent.dropLast(claudeFoldersInHome.count)
+        // Without one in home, which can't be made in a sandbox, a login goes in the
+        // pane's, and is put in place when the pane ends (`SandboxSessions.publish`).
+        guard isFolder(home + "/.claude") else { return ["CLAUDE_CONFIG_DIR": folder + "/.claude"] }
         return ["CLAUDE_CONFIG_DIR": folder + "/.claude", "CLAUDE_SECURESTORAGE_CONFIG_DIR": home + "/.claude"]
     }
 
