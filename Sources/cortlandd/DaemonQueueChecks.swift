@@ -405,6 +405,7 @@ extension DaemonServer {
         var repairDetail = ""
         var outcome = ""
         var comparison: JSONValue?
+        var held: [String] = []
         if resp["ok"]?.boolValue != true {
             let error = resp["error"]?.stringValue ?? ""
             if error.hasPrefix("No checks") {
@@ -429,6 +430,7 @@ extension DaemonServer {
                 && o.intermittent.isEmpty && res["status"]?.stringValue != "failed"
             // A check whose tool couldn't start its own sandbox is yours: never sent to the worker.
             let nested = it.ranSandboxed != "true" ? [] : checks.filter { $0.nestedSandbox == true }.map(\.name)
+            held = nested
             let nestedReason = nested.isEmpty ? ""
                 : "checks failed (\(nested.joined(separator: ", "))): \(Queue.nestedSandboxReason)"
             if evidence.inputsChanged {
@@ -479,6 +481,11 @@ extension DaemonServer {
         // Every attempt kept, whatever came of it.
         var attempt = Queue.checkAttempt(it, response: resp, waitedMs: waitedMs, outcome: outcome)
         if let comparison { attempt["baseline"] = comparison }
+        // Checks kept from the worker for the person: queue why says which, and why.
+        if !held.isEmpty {
+            attempt["nested_sandbox"] = .object(["checks": .array(held.map { .string($0) }),
+                                                 "why": .string(Queue.nestedSandboxReason)])
+        }
         attempt["trigger"] = .string(trigger.isEmpty ? "report" : trigger)
         let why = Queue.appendAttempt(qdir, id, attempt)
         if !why.isEmpty, tasks[it.task] != nil {

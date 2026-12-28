@@ -873,11 +873,37 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         XCTAssertTrue(sent.contains("unit (new: "), sent)
         XCTAssertTrue(sent.contains("unit-is-broken"), sent)
         XCTAssertFalse(sent.contains("box"), sent)
+        let round = try assertWhySaysOnlyUnitWasSent(id)
+        XCTAssertEqual(round, "The worker has unit (its automatic round). Yours (box): turn that tool's sandbox off, "
+            + "or retry it unsandboxed.")
 
         // Both still fail once the automatic round is spent.
         try fixture.write("", to: marks + "/again")
         try waitFor(id, .review)
         XCTAssertEqual(item(id).reason, "checks failed (box): \(Queue.nestedSandboxReason) Also new: unit.")
+        let review = try assertWhySaysOnlyUnitWasSent(id)
+        XCTAssertTrue(review.hasPrefix("The automatic round is used: "), review)
+        XCTAssertTrue(review.hasSuffix(" Yours (box): turn that tool's sandbox off, or retry it unsandboxed."), review)
+    }
+
+    /// queue why keeps both failures, names box as the person's and why, and
+    /// says only unit was sent. Gives what it says to do next.
+    private func assertWhySaysOnlyUnitWasSent(_ id: String, line: UInt = #line) throws -> String {
+        let why = try json(ctl("queue", "why", id, "--json"), line: line)
+        XCTAssertEqual(why["status"] as? String, "fail", "\(why)", line: line)
+        XCTAssertEqual(why["headline"] as? String, "1 new failure against the base, and a tool couldn't start its own sandbox",
+                       "\(why)", line: line)
+        let reason = why["reason"] as? String ?? ""
+        XCTAssertTrue(reason.hasPrefix("unit fails here and passes on the pinned base "), reason, line: line)
+        XCTAssertTrue(reason.hasSuffix(" Not sent, for your decision: box. \(Queue.nestedSandboxReason)"), reason, line: line)
+        let failures = (why["failures"] as? [[String: Any]] ?? []).map { ($0["check"] as? String ?? "", $0) }
+        XCTAssertEqual(failures.map(\.0).sorted(), ["box", "unit"], "both kept: \(why)", line: line)
+        for (check, f) in failures {
+            XCTAssertEqual(f["class"] as? String, "regression", "\(f)", line: line)
+            let text = f["why"] as? String ?? ""
+            XCTAssertEqual(text.hasPrefix("kept for you, not sent: "), check == "box", text, line: line)
+        }
+        return (why["next"] as? [String: Any])?["text"] as? String ?? ""
     }
 
     private func taskFile(_ id: String) -> String {
