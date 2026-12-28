@@ -166,7 +166,8 @@ enum SandboxSessions {
 
     /// Hard links what the pane's agents wrote in its own folder into the real
     /// ones: the folder it's named for when that is surely the workspace's, else
-    /// the workspace root's. Never replaces anything.
+    /// the workspace root's. A linked worktree's memory goes with the main
+    /// checkout's, as Claude Code keeps it. Never replaces anything.
     /// - Parameters:
     ///   - paneFolder: `Sandbox.makeAgentFolder`'s, which the pane can write.
     ///   - workspace: nil when it isn't known; then nothing is put in place.
@@ -201,12 +202,29 @@ enum SandboxSessions {
                     complete = false
                     continue
                 }
+                let parent = Sandbox.realPath(w.home + "/" + agent.store) + "/"
+                // Claude Code keeps a linked worktree's memory with the main checkout's
+                // conversations. Only the memory is put there (`stores`).
+                var skipping: Set<String> = []
+                if agent == .claude, let checkout = w.mainCheckout, same(name, agent.name(checkout)), !same(name, agent.name(w.root)),
+                   let memory = openFolder("memory", in: from) {
+                    let main = parent + agent.name(checkout), real = main + "/memory"
+                    if !isLink(main), !isLink(real) {
+                        skipping = ["memory"]
+                        makeFolder(real)
+                        if let staging = makeStaging(), let to = openFolder(real) {
+                            if !link(memory, into: to, by: staging, closing: closing) { complete = false }
+                        } else {
+                            complete = false
+                        }
+                        if entries(from).allSatisfy(skipping.contains) { continue }
+                    }
+                }
                 let owner = owner(began(in: from), w)
                 if owner == .unknown, !closing {
                     complete = false
                     continue
                 }
-                let parent = Sandbox.realPath(w.home + "/" + agent.store) + "/"
                 let real = parent + name
                 var own = owner == .workspace && couldBeInside(name, w, agent, neighbours)
                 if own, exists(real) {
@@ -220,7 +238,7 @@ enum SandboxSessions {
                     continue
                 }
                 targets[agent.store + "/" + name] = target
-                if !link(from, into: to, by: staging, closing: closing) { complete = false }
+                if !link(from, into: to, by: staging, closing: closing, skipping: skipping) { complete = false }
             }
         }
 
@@ -261,10 +279,11 @@ enum SandboxSessions {
     /// would follow it. macOS can't link a file that's held open, so each is linked
     /// into `staging` first, which the sandbox can't change, checked there, and
     /// linked on from there.
-    private static func link(_ from: Descriptor, into to: Descriptor, by staging: Descriptor, closing: Bool, depth: Int = 0) -> Bool {
+    private static func link(_ from: Descriptor, into to: Descriptor, by staging: Descriptor, closing: Bool, skipping: Set<String> = [],
+                             depth: Int = 0) -> Bool {
         guard depth <= 16 else { return false }
         var complete = true
-        for name in entries(from) {
+        for name in entries(from) where !skipping.contains(name) {
             guard let here = info(name, in: from) else { continue }
             if here.st_mode & S_IFMT == S_IFDIR {
                 mkdirat(to.fd, name, 0o700)

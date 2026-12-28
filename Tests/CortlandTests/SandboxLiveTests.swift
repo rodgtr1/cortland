@@ -445,6 +445,44 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), prompt)
     }
 
+    /// Claude Code's memory of the main checkout, first written in a linked worktree's
+    /// pane before there's a ~/.claude: there for the main checkout, and for the
+    /// worktree's next pane, as one file.
+    func testAWorktreesFirstMemoryIsTheMainCheckouts() throws {
+        let home = fixture.home, app = fixture.workspace
+        try FileManager.default.removeItem(atPath: home + "/.claude")
+        try fixture.makeRepository()
+        let tree = try fixture.makeWorktree()
+        func pane(_ folder: String, _ script: String) throws -> String {
+            let plan = PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: folder, homeDirectory: home,
+                command: ["/bin/sh", "-c", script],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)))
+            let result = try fixture.run(["/usr/bin/env", "-i"] + plan.environment + [plan.executable] + plan.args, in: folder)
+            Sandbox.removeClaudeFolder(in: plan.sandboxRules)  // what cortlandd does when it ends
+            return result.output
+        }
+        let main = SandboxSessions.Agent.claude.name(app)
+        let memory = "projects/\(main)/memory/MEMORY.md", real = home + "/.claude/" + memory
+        XCTAssertEqual(try pane(tree, """
+        cd "$CLAUDE_CONFIG_DIR" && mkdir -p 'projects/\(main)/memory' && echo FIRST > '\(memory)' && echo WRITTEN
+        """), "WRITTEN\n")
+        XCTAssertEqual(fixture.read(real), "FIRST\n")
+        XCTAssertEqual(Sandbox.realPath(real), real, "through no link")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/.claude/projects/" + SandboxSessions.Agent.claude.name(tree) + "/memory"))
+        let first = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: real)[.systemFileNumber] as? Int)
+
+        // The main checkout's pane, and the worktree's next one, read and add to it.
+        XCTAssertEqual(try pane(app, "cd \"$CLAUDE_CONFIG_DIR\" && echo MAIN >> '\(memory)' && cat '\(memory)'"), "FIRST\nMAIN\n")
+        XCTAssertEqual(try pane(app, "cd \"$CLAUDE_CONFIG_DIR\" && mkdir -p 'projects/\(main)' && echo '{\"cwd\":\"\(app)\"}' > 'projects/\(main)/talk.jsonl'"), "")
+        XCTAssertEqual(try pane(tree, "cd \"$CLAUDE_CONFIG_DIR\" && echo TREE >> '\(memory)' && cat '\(memory)' && ls -A 'projects/\(main)'"),
+                       "FIRST\nMAIN\nTREE\nmemory\n", "not the main checkout's conversations")
+        XCTAssertEqual(fixture.read(real), "FIRST\nMAIN\nTREE\n")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: real)[.systemFileNumber] as? Int, first, "the same file")
+    }
+
     func testALinkDoesNotOpenACredential() throws {
         try FileManager.default.createSymbolicLink(atPath: fixture.workspace + "/.envrc",
                                                    withDestinationPath: fixture.home + "/.ssh/id_test")

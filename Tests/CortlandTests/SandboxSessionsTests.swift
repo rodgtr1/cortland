@@ -167,6 +167,40 @@ final class SandboxSessionsTests: XCTestCase {
         XCTAssertFalse(isThere(home + "/.claude/history.jsonl"))
     }
 
+    /// A linked worktree's first pane, before there's a ~/.claude: Claude Code's memory
+    /// of the main checkout goes there, and nothing else of the pane's does.
+    func testAWorktreesFirstMemoryGoesWithTheMainCheckout() throws {
+        try FileManager.default.removeItem(atPath: home + "/.claude")
+        try fixture.makeRepository()
+        let tree = try fixture.makeWorktree(), main = Agent.claude.name(fixture.workspace)
+        let w = SandboxSessions.Workspace(home: home, root: tree, workingDirectory: tree, mainCheckout: fixture.workspace)
+        let files = FileManager.default
+
+        let pane = try pane(w)
+        let own = pane.folder + "/.claude/projects/" + main
+        try fixture.write("REMEMBERED\n", to: own + "/memory/MEMORY.md")
+        try fixture.write(talk(tree), to: own + "/stray.jsonl")
+        Sandbox.removeClaudeFolder(in: pane.rules)
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: home + "/.claude/projects/" + main), ["memory"])
+        XCTAssertEqual(fixture.read(home + "/.claude/projects/" + main + "/memory/MEMORY.md"), "REMEMBERED\n")
+        XCTAssertEqual(fixture.read(real(.claude, tree, "stray.jsonl")), talk(tree), "the rest, as before")
+        XCTAssertFalse(isThere(real(.claude, tree, "memory")))
+
+        // A link of the pane's in place of the memory, or in it, leads nowhere.
+        try fixture.write("PRIVATE\n", to: home + "/private/notes.md")
+        for (path, target) in [("/memory", home + "/private"), ("/memory/notes.md", home + "/private/notes.md")] {
+            try files.removeItem(atPath: home + "/.claude")
+            let pane = try self.pane(w)
+            let own = pane.folder + "/.claude/projects/" + main
+            try fixture.makeFolder((own + path as NSString).deletingLastPathComponent)
+            try files.createSymbolicLink(atPath: own + path, withDestinationPath: target)
+            Sandbox.removeClaudeFolder(in: pane.rules)
+            XCTAssertFalse(isThere(home + "/.claude/projects/" + main + "/memory/notes.md"), path)
+            XCTAssertFalse(isThere(real(.claude, tree, "memory")), path)
+            XCTAssertFalse(SandboxSessions.isLink(home + "/.claude/projects/" + main + "/memory"), path)
+        }
+    }
+
     /// A link the sandbox made leads nowhere from here, whichever folder it's in place of.
     func testALinkIsNeverFollowed() throws {
         let other = home + "/.claude/projects/" + Agent.claude.name(home + "/other")
