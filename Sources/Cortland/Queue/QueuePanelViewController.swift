@@ -54,6 +54,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// Says something went wrong, or what was done. Tests replace it.
     var say: @MainActor (_ text: String, _ isError: Bool) -> Void = { _, _ in }
     var openURL: @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Opens the drawer's \u{22EF} menu under its button, until it's closed. Tests replace it.
+    var popUp: @MainActor (NSMenu, NSView) -> Void = { menu, anchor in
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 2), in: anchor)
+    }
 
     private let mainScroll = NSScrollView()
     private let mainDocument = QueueFlippedView()
@@ -86,6 +90,13 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The reads of the drawer's item asked for, and the newest one shown.
     private var drawerReads = 0
     private var drawerReadShown = 0
+    /// The click that opened the drawer, until the read it asked for is back.
+    private struct DrawerOpening {
+        let root, id: String
+        let readOnly, toEvidence, toAnswer: Bool
+        let read: Int
+    }
+    private var drawerOpening: DrawerOpening?
     /// Each question's answer box, and the one in the drawer. Its view is beside
     /// the drawer's content, over `answerSlot`, so a rebuild never takes it out of
     /// the window: that would end its focus and an input method's composing.
@@ -1690,6 +1701,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// record once it's back. `readOnly`: from Past runs, no actions.
     func openDrawer(_ id: String, readOnly: Bool = false, toEvidence: Bool = false, toAnswer: Bool = false) {
         guard !id.isEmpty else { return }
+        // The same click again, with its read still out.
+        if let o = drawerOpening, o.root == model.root, o.id == id, o.readOnly == readOnly,
+           o.toEvidence == toEvidence, o.toAnswer == toAnswer { return }
         if drawerId != id { backgroundShownFor = nil }
         if drawerId != id || drawerReadOnly != readOnly || !drawerLoaded {
             drawerItem = model.itemsById[id]
@@ -1701,6 +1715,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerScrollsToEvidence = toEvidence
         drawerGoesToAnswer = toAnswer
         drawerReadShown = drawerReads
+        drawerOpening = DrawerOpening(root: drawerRoot, id: id, readOnly: readOnly, toEvidence: toEvidence,
+                                      toAnswer: toAnswer, read: drawerReads + 1)
         rebuild()
         readDrawer()
     }
@@ -1712,6 +1728,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerReads += 1
         let mine = drawerReads
         model.show(id) { [weak self] item, _ in
+            if self?.drawerOpening?.read == mine { self?.drawerOpening = nil }
             self?.model.whenLetGo { self?.showDrawerRead(id, item, read: mine) }
         }
     }
@@ -1730,6 +1747,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     func closeDrawer() {
         drawerId = nil
+        drawerOpening = nil
         drawerScrollsToEvidence = false
         drawerGoesToAnswer = false
         backgroundShownFor = nil
@@ -1972,12 +1990,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 return b
             }
             if canChangeLead {
-                let more = queueButton("\u{22EF}", wide: wide) {}
+                let more = queueButton("\u{22EF}", wide: wide) { [weak self] in self?.showDrawerMoreMenu(for: it, id: id) }
+                more.identifier = Self.drawerMoreId
                 more.toolTip = "More actions (Change lead\u{2026})"
-                more.onClick = { [weak self, weak more] in
-                    guard let self, let more else { return }
-                    self.showDrawerMoreMenu(for: it, id: id, anchor: more)
-                }
                 btns.append(more)
             }
             views.append(makeFullWidth(QueueUI.buttons(btns)))
@@ -2580,11 +2595,13 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     /// Shows the drawer's `⋯` overflow menu with a native submenu/picker for
     /// "Change lead…" populated from `queue_lead_panes`, matching Linux.
-    private func showDrawerMoreMenu(for it: Object, id: String, anchor: NSView) {
+    /// The drawer can be rebuilt before the panes are back, so the menu opens
+    /// under the button it has then, if it still shows the item.
+    private func showDrawerMoreMenu(for it: Object, id: String) {
         let currentLead = it["lead"]?.stringValue ?? ""
         let isStack = !(it["stack"]?.stringValue ?? "").isEmpty
-        requestOnce(["action": "queue_lead_panes", "id": id]) { [weak self, weak anchor] ok, res, error in
-            guard let self, let anchor, anchor.window != nil else { return }
+        requestOnce(["action": "queue_lead_panes", "id": id]) { [weak self] ok, res, error in
+            guard let self, self.drawerId == id, self.view.window != nil else { return }
             guard ok else { return self.say(error, true) }
             let panes = (res["panes"]?.arrayValue ?? []).compactMap(\.objectValue)
             let menu = NSMenu(title: "More")
@@ -2634,9 +2651,17 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             changeLead.submenu = leadMenu
             menu.addItem(changeLead)
 
-            let pt = NSPoint(x: 0, y: anchor.bounds.height + 2)
-            menu.popUp(positioning: nil, at: pt, in: anchor)
+            self.layOutDrawer()
+            if let anchor = Self.find(Self.drawerMoreId, in: self.drawerContent) { self.popUp(menu, anchor) }
         }
+    }
+
+    private static let drawerMoreId = NSUserInterfaceItemIdentifier("queueDrawerMore")
+
+    private static func find(_ id: NSUserInterfaceItemIdentifier, in v: NSView) -> NSView? {
+        if v.identifier == id { return v }
+        for sub in v.subviews { if let found = find(id, in: sub) { return found } }
+        return nil
     }
 
     @objc private func leadMenuItemPicked(_ sender: NSMenuItem) {

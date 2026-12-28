@@ -375,6 +375,69 @@ final class QueuePressTests: XCTestCase {
         XCTAssertTrue(labels(vc.view.subviews.last!).contains("Two"), "the drawer's read is shown too")
     }
 
+    func testTheDrawersMoreMenuOpensOnceWhenARefreshLandsMidPress() throws {
+        _ = NSApplication.shared
+        let d = Daemon()
+        d.items = [["id": "q1", "state": "review", "title": "One"], ["id": "q2", "state": "review", "title": "Other"]]
+        let vc = panel(d)
+        windows.last?.orderFront(nil)
+        var opened: [(menu: NSMenu, anchor: NSView)] = []
+        vc.popUp = { opened.append(($0, $1)) }
+        vc.openDrawer("q1")
+        layOut(vc)
+        d.held = ["queue_lead_panes"]
+        let more = try XCTUnwrap(buttons(vc.view.subviews.last!, "\u{22EF}").first)
+        try press(more) {
+            d.items[0]["title"] = "Two"
+            vc.model.refresh()
+        }
+        pump()
+        XCTAssertNil(more.window, "the refresh was shown before the panes came")
+        XCTAssertEqual(d.count("queue_lead_panes"), 1)
+        XCTAssertEqual(opened.count, 0)
+        d.release("queue_lead_panes")
+        pump()
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(opened.first?.menu.items.map(\.title), ["Change lead"])
+        let anchor = try XCTUnwrap(opened.first?.anchor)
+        XCTAssertFalse(anchor === more)
+        XCTAssertGreaterThan(anchor.bounds.height, 0)
+
+        // The drawer shows another item by then: no menu.
+        buttons(vc.view.subviews.last!, "\u{22EF}").first?.performClick(nil)
+        XCTAssertEqual(d.count("queue_lead_panes"), 2)
+        vc.openDrawer("q2")
+        d.release("queue_lead_panes")
+        XCTAssertEqual(opened.count, 1)
+    }
+
+    func testEvidenceClickedAgainWaitsForItsReadAndRefreshesStillRead() throws {
+        let d = Daemon()
+        d.items = [["id": "q1", "state": "done", "title": "One", "stack": "s1"],
+                   ["id": "q2", "state": "draft", "title": "Fix", "stack": "s1", "fix_of": "q1"]]
+        d.stacks = [["id": "s1", "title": "Parser", "items": ["q1", "q2"],
+                     "held": ["phases": [["id": "q1", "evidence": 1]], "open_fixes": 1, "evidence": 1,
+                              "fixes": [["id": "q2", "title": "Fix", "fix_of": "q1", "pending": true]]]]]
+        let vc = panel(d, wide: true)
+        d.held = ["queue_show"]
+        func click() throws { try XCTUnwrap(buttons(vc.content, "Evidence").first).performClick(nil) }
+        try click()
+        try click()
+        XCTAssertEqual(vc.drawerId, "q1")
+        XCTAssertEqual(d.count("queue_show"), 1)
+        vc.model.refresh()
+        XCTAssertEqual(d.count("queue_show"), 2, "a refresh reads the open drawer's item all the same")
+        try click()
+        XCTAssertEqual(d.count("queue_show"), 2)
+        d.release("queue_show", 0)
+        try click()
+        XCTAssertEqual(d.count("queue_show"), 3, "the click's own read is back")
+        // Closed and opened again is a new click.
+        vc.closeDrawer()
+        try click()
+        XCTAssertEqual(d.count("queue_show"), 4)
+    }
+
     func testTheSecondClickOfADoubleClickOnMarkReadyDoesNothing() throws {
         _ = NSApplication.shared
         for wide in [false, true] {
