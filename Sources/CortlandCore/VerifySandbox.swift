@@ -28,6 +28,7 @@ extension Verify {
         private let controlSocketPath: String
         private let daemonSocketPath: String
         private let keptVariables: [String]
+        private let shimDirectory: String
 
         /// The Seatbelt profile.
         public var profile: String {
@@ -58,7 +59,8 @@ extension Verify {
             return .success(Confinement(
                 rules: sandbox.rules, allowNetwork: sandbox.allowNetwork,
                 controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath,
-                keptVariables: config.env + (config.profile(workspaceRoot: workspace, home: home)?.env ?? [])
+                keptVariables: config.env + (config.profile(workspaceRoot: workspace, home: home)?.env ?? []),
+                shimDirectory: PaneLaunch.sandboxShimDirectoryPath(home: home)
             ))
         }
 
@@ -108,7 +110,8 @@ extension Verify {
             rules.append(Sandbox.Rule(path: common, mode: .readOnly))
             return .success(Confinement(
                 rules: rules, allowNetwork: allowNetwork, controlSocketPath: controlSocketPath,
-                daemonSocketPath: daemonSocketPath, keptVariables: config.env + (profile?.env ?? [])
+                daemonSocketPath: daemonSocketPath, keptVariables: config.env + (profile?.env ?? []),
+                shimDirectory: PaneLaunch.sandboxShimDirectoryPath(home: home)
             ))
         }
 
@@ -116,6 +119,7 @@ extension Verify {
         public func environment(_ environment: [String: String]) -> [String: String] {
             var env = environment
             for name in Sandbox.environmentToUnset(Array(env.keys), keep: keptVariables + ["NO_COLOR"]) { env[name] = nil }
+            env["PATH"] = shimDirectory + ":" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
             return env.merging(Sandbox.environmentToSet) { own, _ in own }
         }
 

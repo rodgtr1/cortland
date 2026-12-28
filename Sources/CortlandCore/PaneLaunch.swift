@@ -10,7 +10,8 @@ public enum PaneLaunch {
     public static let termProgram = "Cortland"
 
     public static let workerLaunchScript =
-        #"[ -n "$CORTLAND_SHIM_DIR" ] && PATH="$CORTLAND_SHIM_DIR:$PATH"; exec "$@""#
+        #"[ -n "$CORTLAND_SHIM_DIR" ] && PATH="$CORTLAND_SHIM_DIR:$PATH"; "#
+        + #"[ -n "$CORTLAND_SANDBOX_SHIM_DIR" ] && PATH="$CORTLAND_SANDBOX_SHIM_DIR:$PATH"; exec "$@""#
 
     public static let activeApprovalReviewerEnvVar = "CORTLAND_APPROVAL_REVIEWER"
     public static let userReviewer = "user"
@@ -254,6 +255,12 @@ public enum PaneLaunch {
         (home as NSString).appendingPathComponent(".config/cortland/shims")
     }
 
+    /// The shims only sandboxed panes and their checks have on PATH: `swift`,
+    /// whose own sandbox can't start inside Cortland's.
+    public static func sandboxShimDirectoryPath(home: String) -> String {
+        (home as NSString).appendingPathComponent(".config/cortland/sandbox-shims")
+    }
+
     /// Writes `mode` atomically to `url` with fail-closed semantics: removes a
     /// symlink or downgrades an existing file to `ask` before atomic replacement
     /// so a failed write can never leave a stale permissive mode behind.
@@ -474,6 +481,7 @@ public enum PaneLaunch {
             // One inherited would be another pane's.
             "CORTLAND_SANDBOX",
             "CORTLAND_SANDBOX_ROOT",
+            "CORTLAND_SANDBOX_SHIM_DIR",
         ]
 
         var environment = request.baseEnvironment.filter { entry in
@@ -542,7 +550,7 @@ public enum PaneLaunch {
                 environment: environment,
                 workingDirectory: workingDirectory,
                 injectedCommand: injected
-            ), in: sandbox)
+            ), in: sandbox, home: request.homeDirectory)
         } else {
             return sandboxed(Plan(
                 executable: shell,
@@ -551,7 +559,7 @@ public enum PaneLaunch {
                 environment: environment,
                 workingDirectory: workingDirectory,
                 injectedCommand: nil
-            ), in: sandbox)
+            ), in: sandbox, home: request.homeDirectory)
         }
     }
 
@@ -597,7 +605,7 @@ public enum PaneLaunch {
     }
 
     /// `plan`, run by sandbox-exec, which replaces itself with the program.
-    private static func sandboxed(_ plan: Plan, in sandbox: (state: SandboxState, sandbox: Sandbox)?) -> Plan {
+    private static func sandboxed(_ plan: Plan, in sandbox: (state: SandboxState, sandbox: Sandbox)?, home: String) -> Plan {
         guard let sandbox else { return plan }
         var environment = plan.environment
         for (key, value) in Sandbox.environmentToSet where !environment.contains(where: { $0.hasPrefix(key + "=") }) {
@@ -605,6 +613,11 @@ public enum PaneLaunch {
         }
         environment.append("CORTLAND_SANDBOX=1")
         environment.append("CORTLAND_SANDBOX_ROOT=\(sandbox.state.root)")
+        // A login shell's startup files put the system's folders first again:
+        // shell integration and `workerLaunchScript` put this before them.
+        let shims = sandboxShimDirectoryPath(home: home)
+        environment.append("CORTLAND_SANDBOX_SHIM_DIR=\(shims)")
+        environment = environment.map { $0.hasPrefix("PATH=") ? "PATH=\(shims):\($0.dropFirst(5))" : $0 }
         // sandbox-exec names the program by its path, so "-zsh" can't say it's a login shell.
         let login = shellsWithLoginFlag.contains((plan.executable as NSString).lastPathComponent) ? ["-l"] : []
         return Plan(

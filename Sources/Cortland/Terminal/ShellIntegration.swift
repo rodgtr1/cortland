@@ -37,6 +37,7 @@ enum ShellIntegration {
         }
         do {
             try installShims()
+            try installSandboxShims()
         } catch {
             // Workers still get the argv injection for direct `--exec claude`
             // launches; only wrapper-hidden launches lose the mode.
@@ -61,8 +62,17 @@ enum ShellIntegration {
 
     /// Writes (or refreshes) the worker shims, marked executable.
     static func installShims(at directory: URL = shimDirectoryURL) throws {
+        try write([("claude", claudeShim), ("codex", codexShim), ("agy", agyShim)], to: directory)
+    }
+
+    /// Writes (or refreshes) the shims only sandboxed panes and their checks use.
+    static func installSandboxShims(home: String = NSHomeDirectory()) throws {
+        try write([("swift", swiftShim)], to: URL(fileURLWithPath: PaneLaunch.sandboxShimDirectoryPath(home: home)))
+    }
+
+    private static func write(_ shims: [(String, String)], to directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for (name, contents) in [("claude", claudeShim), ("codex", codexShim), ("agy", agyShim)] {
+        for (name, contents) in shims {
             let url = directory.appendingPathComponent(name)
             try contents.write(to: url, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
@@ -141,6 +151,9 @@ enum ShellIntegration {
 [[ "$TERM_PROGRAM" != "Cortland" ]] && return
 [[ -n "$CORTLAND_SHELL_INTEGRATION_ACTIVE" ]] && return
 typeset -g CORTLAND_SHELL_INTEGRATION_ACTIVE=1
+
+# In a sandboxed pane, before the folders a login shell put first.
+[[ -n "$CORTLAND_SANDBOX_SHIM_DIR" ]] && PATH="$CORTLAND_SANDBOX_SHIM_DIR:$PATH"
 
 __cortland_report_cwd() {
     printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$PWD"
@@ -262,6 +275,9 @@ agy() {
 [[ -n "$CORTLAND_SHELL_INTEGRATION_ACTIVE" ]] && return
 CORTLAND_SHELL_INTEGRATION_ACTIVE=1
 
+# In a sandboxed pane, before the folders a login shell put first.
+[[ -n "$CORTLAND_SANDBOX_SHIM_DIR" ]] && PATH="$CORTLAND_SANDBOX_SHIM_DIR:$PATH"
+
 __cortland_report_cwd() {
     printf '\e]7;file://%s%s\e\\' "${HOSTNAME:-localhost}" "$PWD"
 }
@@ -370,6 +386,40 @@ agy() {
         *) command agy --settings '{"agentMode":""}' "$@" ;;
     esac
 }
+"""#
+
+    // MARK: - Sandbox shim contents
+
+    /// PATH shim for `swift` in sandboxed panes and their checks. SwiftPM has
+    /// only a flag to turn its sandbox off. PATH itself stays as it is, so a
+    /// `swift` started by what this runs finds the shim too.
+    static let swiftShim = #"""
+#!/bin/sh
+# Cortland sandbox shim (swift), written and refreshed by Cortland at launch.
+# macOS can't start SwiftPM's sandbox inside Cortland's, which already confines it.
+shim_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+rest=
+old_ifs=$IFS
+IFS=:
+set -f
+for dir in $PATH; do
+    [ "$(CDPATH= cd -- "$dir" 2>/dev/null && pwd -P)" = "$shim_dir" ] && continue
+    rest="${rest:+$rest:}$dir"
+done
+set +f
+IFS=$old_ifs
+real=$(PATH=$rest; command -v swift) || { echo "swift: command not found" >&2; exit 127; }
+
+case "$1 $2" in
+    "package --version") exec "$real" "$@" ;;  # takes no other option
+esac
+case "$1" in
+    build|test|run|package)
+        command=$1
+        shift
+        exec "$real" "$command" --disable-sandbox "$@" ;;
+esac
+exec "$real" "$@"
 """#
 
     // MARK: - Worker shim contents

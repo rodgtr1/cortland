@@ -3,6 +3,7 @@ import CortlandDaemonProtocol
 import Darwin
 import Foundation
 import XCTest
+@testable import Cortland
 
 /// A cortlandd of its own with a repository's queue, and a worker (a script
 /// named claude) that runs `step`, a shell script each test writes.
@@ -771,6 +772,61 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         try waitUntil("the unsandboxed run read it") { self.mark("read") != nil }
         try waitFor(other, .running)
         XCTAssertEqual(try sandboxInfo(other)["sandboxed"] as? Bool, false)
+    }
+
+    func testAToolThatStartsItsOwnSandboxSaysSo() throws {
+        let nested = "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true"
+        try start(sandbox: true, check: nested)
+        try fixture.write("""
+        \(nested)
+        sleep 0.5
+        say done
+
+        """, to: marks + "/step")
+        let screen = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(screen, .blocked)
+        XCTAssertTrue(mark("said")?.contains("sandbox_apply: Operation not permitted") == true, mark("said") ?? "")
+        XCTAssertEqual(item(screen).reason, "sandbox denied: \(Queue.nestedSandboxReason)")
+        XCTAssertEqual(Queue.blockedKind(item(screen)), "sandbox")
+        _ = try ctl("queue", "drop", screen)
+
+        // A check of its own that fails the same way.
+        try fixture.write("""
+        echo work > work.txt
+        git add work.txt && git commit -qm work
+        "$ctl" report "Did it."
+
+        """, to: marks + "/step")
+        let checked = try addReady()
+        try waitFor(checked, .review)
+        XCTAssertTrue(item(checked).reason.hasPrefix("checks failed ("), item(checked).reason)
+        XCTAssertTrue(item(checked).reason.hasSuffix(Queue.nestedSandboxReason), item(checked).reason)
+    }
+
+    /// SwiftPM's own sandbox can't start in the worker's or its checks'.
+    @MainActor
+    func testAWorkerAndItsChecksBuildASwiftPackage() throws {
+        try fixture.makeSwiftPackage(repo + "/tiny")
+        try fixture.write(".build\n", to: repo + "/tiny/.gitignore")
+        try fixture.git("add", ".")
+        try fixture.git("commit", "-qm", "tiny")
+        try ShellIntegration.installSandboxShims(home: fixture.home)
+        try start(sandbox: true, check: "cd tiny && swift build > '\(marks)/check' 2>&1")
+        try fixture.write("""
+        (cd tiny && swift build; echo "status=$?") > "$r/worker" 2>&1
+        rm -rf tiny/.build
+        echo work > work.txt
+        git add work.txt && git commit -qm work
+        "$ctl" report "Did it."
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitUntil("\(id) is checked: \(mark("worker") ?? "") \(mark("check") ?? "")", timeout: 120) { self.item(id).state == .review }
+        XCTAssertTrue(mark("worker")?.hasSuffix("status=0\n") == true, mark("worker") ?? "")
+        XCTAssertEqual(item(id).checks, "pass", mark("check") ?? "")
+        XCTAssertTrue(mark("check")?.contains("Build complete!") == true, mark("check") ?? "")
     }
 
     /// The worker's own `verify`, twice on the same files.

@@ -454,7 +454,11 @@ extension DaemonServer {
                 comparison = Self.encodedJSON(cmp)
                 let detail = cmp.failures.map { "\($0.label): \($0.kind) (\($0.why))" }
                 it.checksDetail = (detail.isEmpty ? o.failed + o.intermittent + o.waited : detail).joined(separator: "; ")
-                if cmp.hasRegression {
+                // A check whose tool couldn't start its own sandbox is yours, unless others are new failures.
+                let nested = it.ranSandboxed != "true" ? [] : checks.filter {
+                    $0.state != "passed" && Queue.hasNestedSandbox($0.outputTail)
+                }.map(\.name)
+                if cmp.failures.contains(where: { $0.kind == "regression" && !nested.contains($0.check) }) {
                     repairDetail = cmp.regressionDetail
                     tail = Queue.regressionTail(checks, cmp)
                     Queue.apply(&it, .checksFail)
@@ -462,7 +466,9 @@ extension DaemonServer {
                 } else {
                     it.autoRounds = Queue.maxAutoRounds
                     tail = ""
-                    Queue.apply(&it, .checksFail, reason: "checks failed, nothing shown new against the base "
+                    Queue.apply(&it, .checksFail, reason: !nested.isEmpty
+                        ? "checks failed (\(nested.joined(separator: ", "))): \(Queue.nestedSandboxReason)"
+                        : "checks failed, nothing shown new against the base "
                         + "\(it.baseCommit.isEmpty ? "(none pinned)" : String(it.baseCommit.prefix(12))): \(cmp.summary)")
                     outcome = cmp.labels("unknown").isEmpty ? "not_new" : "unknown"
                 }

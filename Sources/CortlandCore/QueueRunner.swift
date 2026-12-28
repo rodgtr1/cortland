@@ -596,9 +596,20 @@ extension Queue {
     }
 
     /// The line on a sandboxed worker's screen saying the sandbox refused it
-    /// something (Linux's wording, and Seatbelt's own); empty when there's none.
+    /// something (Linux's wording, and Seatbelt's own), or `nestedSandboxReason`;
+    /// empty when there's none.
     public static func sandboxDenialLine(_ screen: String) -> String {
-        lastMatchingLine(screen, #"(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|^sandbox-exec: |\bdeny\(1\))"#)
+        if hasNestedSandbox(screen) { return nestedSandboxReason }
+        return lastMatchingLine(screen, #"(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|^sandbox-exec: |\bdeny\(1\))"#)
+    }
+
+    /// Why a tool that starts its own sandbox (SwiftPM, for one) fails in a sandboxed pane.
+    public static let nestedSandboxReason = "A tool tried to start its own sandbox (sandbox-exec), which macOS can't "
+        + "start inside Cortland's. Turn that tool's sandbox off, or run this item unsandboxed."
+
+    /// Whether a tool's own sandbox-exec was refused, as `output` says.
+    public static func hasNestedSandbox(_ output: String) -> Bool {
+        !lastMatchingLine(output, "sandbox_apply: Operation not permitted").isEmpty
     }
 
     /// The last line of `screen` matching `pattern`. A narrow pane wraps a
