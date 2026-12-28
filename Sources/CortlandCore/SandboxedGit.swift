@@ -142,8 +142,10 @@ public enum SandboxedCheckouts {
 ///   can't write any config file git reads for them, included ones too, nor
 ///   any program those files, the environment or PATH would have git run.
 /// - A new worktree sees config this checkout doesn't: an include can be for
-///   its branch or its folder alone. So every file an include names counts
-///   there, whatever its condition, before git makes anything.
+///   its branch or its folder alone. If any file an include names, whatever
+///   its condition, defines a filter or a hook that this checkout's config
+///   doesn't, none is made. Which files a filter would touch isn't asked: git
+///   has too many ways to choose their attributes.
 /// - Without its filters git would write git-lfs's pointers in place of files,
 ///   or whole files in place of pointers. A command that would is refused.
 public enum SandboxedGit {
@@ -525,8 +527,9 @@ public enum SandboxedGit {
     n=${GIT_CONFIG_COUNT:-0}
     with() { export "GIT_CONFIG_KEY_$n=$1" "GIT_CONFIG_VALUE_$n=$2"; n=$((n + 1)); export GIT_CONFIG_COUNT=$n; }
     SETTINGS
-    # The names of those settings here, and for a new worktree those of every
-    # file it could read: "failed" and the file when git can't say.
+    # The names of those settings here, and for a new worktree then "in" and
+    # each file it could read, with its own: "failed" and the file when git
+    # can't say.
     named_settings() {
         local file
         alone config --null --name-only --get-regexp '^(filter|hook|merge)\.'
@@ -534,6 +537,7 @@ public enum SandboxedGit {
         [ -n "$unread" ] && printf 'failed %s\0' "$unread"
         for file in "${files[@]}"; do
             [ -e "$file" ] || continue
+            printf 'in %s\0' "$file"
             # 1: it has none.
             if [ ! -d "$file" ] && [ -r "$file" ]; then
                 alone config --file "$file" --null --name-only --get-regexp '^(filter|hook|merge)\.'
@@ -542,9 +546,12 @@ public enum SandboxedGit {
             printf 'failed %s\0' "$file"
         done
     }
-    filters=()
+    filters=() hooks=() from= added=
+    # A filter ($1) or hook this checkout's config doesn't define.
+    add_new() { added="$added${added:+, }the $1 $name ($from)"; }
     while IFS= read -r -d '' key; do
         case $key in
+        'in '*) from=${key#* }; continue ;;
         'failed '*) key=${key#* }; fail "git can't read ${key//$'\n'/ }, which may set filters or hooks for the new worktree" ;;
         esac
         name=${key#*.}; name=${name%.*}
@@ -554,23 +561,27 @@ public enum SandboxedGit {
             for f in ${filters[@]+"${filters[@]}"}; do [ "$f" = "$name" ] && known=1; done
             [ -n "$known" ] && continue
             filters+=("$name")
+            [ -n "$from" ] && add_new filter
             for item in clean smudge process; do with "filter.$name.$item" ''; done
             with "filter.$name.required" false ;;
-        hook.*.*) with "hook.$name.enabled" false ;;
+        hook.*.*)
+            known=
+            for f in ${hooks[@]+"${hooks[@]}"}; do [ "$f" = "$name" ] && known=1; done
+            [ -n "$known" ] && continue
+            hooks+=("$name")
+            [ -n "$from" ] && add_new hook
+            with "hook.$name.enabled" false ;;
         merge.*.driver) with "$key" false ;;  # fails, so the file conflicts
         esac
     done < <(named_settings "$@")
+    [ -n "$added" ] && fail "a sandboxed agent works in this checkout, and the new worktree's git config can define what this checkout's doesn't: ${added//$'\n'/ }. Run it in a terminal."
 
     # The files that use a filter there is: those here, or with $1 those of a commit.
-    # $used: the filters they use. $2: where the attributes come from instead
-    # of $1. $3, if given: another file of attributes. $fold, if set: whether
-    # they match in either case.
-    filtered=() used=() fold=
+    # $used: the filters they use.
+    filtered=() used=()
     find_filtered() {
         local f path had seen of=() from=()
-        [ -n "$fold" ] && of=(-c "core.ignoreCase=$fold")
-        [ $# -gt 2 ] && of+=(-c "core.attributesFile=$3")
-        [ -n "$1" ] && of+=("--attr-source=${2:-$1}") from=("--with-tree=$1")
+        [ -n "$1" ] && of=("--attr-source=$1") from=("--with-tree=$1")
         [ "$command" = add ] && from=(-co --exclude-standard)
         for f in ${filters[@]+"${filters[@]}"}; do
             while IFS= read -r -d '' path; do
@@ -582,21 +593,6 @@ public enum SandboxedGit {
                 alone ${of[@]+"${of[@]}"} ls-files -z ${from[@]+"${from[@]}"} -- ":(top,attr:filter=$f)" 2>/dev/null \
                     || printf 'whatever uses filter %s\0' "$f")
         done
-    }
-    # The file a new worktree at $made takes $1, a core.attributesFile, to be.
-    # It isn't there yet, so the way out of it is worked out by name.
-    from_made() {
-        local path=${1#:(optional)} at=$made
-        case $path in ''|/*|'~'*|'%('*) printf %s "$path"; return ;; esac
-        while :; do
-            case $path in
-            /*) path=${path#/} ;;
-            ./*) path=${path#./} ;;
-            ../*) path=${path#../} at=${at%/*} ;;
-            *) break ;;
-            esac
-        done
-        printf %s "$at/$path"
     }
     names() {
         local out= i=0 path
@@ -650,34 +646,7 @@ public enum SandboxedGit {
                 if [ -n "$skip" ]; then skip=; continue; fi
                 case $a in -b) skip=1 ;; -*) ;; *) rest+=("$a") ;; esac
             done
-            commit=${rest[1]:-HEAD}
-            # Its config can name other attributes than this checkout's, or
-            # leave git's default where this one's doesn't.
-            made=${rest[0]%/}
-            case $made in /*) ;; *) fail "it needs the worktree's full path" ;; esac
-            made=$(/bin/realpath "${made%/*}/" 2>/dev/null || printf %s "${made%/*}")/${made##*/}
-            sources=("$commit") attributes=("${XDG_CONFIG_HOME:-$HOME/.config}/git/attributes")
-            for file in "${files[@]}"; do
-                [ -e "$file" ] || continue
-                while IFS= read -r -d '' value; do attributes+=("$(from_made "$value")"); done \
-                    < <(alone config --file "$file" --null --get-all core.attributesFile)
-                while IFS= read -r -d '' value; do
-                    # Its HEAD is the commit it's made at.
-                    case $value in
-                    HEAD|HEAD[~^:]*) value=$commit${value#HEAD} ;;
-                    @|@[~^:]*) value=$commit${value#@} ;;
-                    esac
-                    # One that isn't there is no attributes at all.
-                    alone rev-parse --verify --quiet "$value^{tree}" >/dev/null 2>&1 && sources+=("$value")
-                done < <(alone config --file "$file" --null --get-all attr.tree)
-            done
-            # Nor is one way of matching case enough: a rule can undo another.
-            for fold in true false; do
-                for source in "${sources[@]}"; do
-                    find_filtered "$commit" "$source"
-                    for value in "${attributes[@]}"; do find_filtered "$commit" "$source" "$value"; done
-                done
-            done
+            find_filtered "${rest[1]:-HEAD}"
             refuse_filtered ;;
         checkout:*|checkout-index:*)
             if [ "$step" != checked ]; then

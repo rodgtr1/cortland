@@ -1000,20 +1000,59 @@ final class SandboxedGitTests: XCTestCase {
         try GitTrap.git(work, "commit", "-qm", "filtered")
     }
 
-    func testAHookOnlyTheNewWorktreesConfigDefinesDoesntRun() throws {
-        // A filter no file uses is no reason to refuse.
-        try eachWorktree(config: hookConfig + filterConfig, plain: ["hook"]) { _, what, said in
-            XCTAssertEqual(said, "", what)
-            XCTAssertEqual(try String(contentsOfFile: addedPath + "/file.txt", encoding: .utf8), "one\n", what)
+    /// Refused for the filter, whichever files it would touch.
+    private func assertRefused(_ exists: Bool, _ what: String, _ said: String) throws {
+        try assertRefused(exists, what, said, for: "the filter trap (\(root)/mine.gitconfig)")
+    }
+
+    private func assertRefused(_ exists: Bool, _ what: String, _ said: String, for names: String) throws {
+        XCTAssertTrue(said.contains("Cortland did not run git worktree: a sandboxed agent works in this checkout, and the new worktree's git "
+            + "config can define what this checkout's doesn't: \(names). Run it in a terminal."), "\(what): \(said)")
+        try assertNothingWasMade(branchKept: exists, what)
+    }
+
+    func testAHookOnlyTheNewWorktreesConfigDefinesIsRefused() throws {
+        try eachWorktree(config: hookConfig, plain: ["hook"]) {
+            try assertRefused($0, $1, $2, for: "the hook trap (\(root)/mine.gitconfig)")
         }
     }
 
     func testAFilterOnlyTheNewWorktreesConfigDefinesIsRefused() throws {
+        // Even one no file uses.
+        try eachWorktree(config: filterConfig, plain: [], guarded: assertRefused)
         try commitFiltered()
-        try eachWorktree(config: hookConfig + filterConfig, plain: ["hook", "filter"]) { exists, what, said in
-            XCTAssertTrue(said.contains("Cortland did not run git worktree: a sandboxed agent works in this checkout, so git's filters "
-                + "are off here, and these files use one: a.bin. Run it in a terminal. The filter: trap."), "\(what): \(said)")
-            try assertNothingWasMade(branchKept: exists, what)
+        let file = root + "/mine.gitconfig"
+        try eachWorktree(config: filterConfig + hookConfig, plain: ["hook", "filter"]) {
+            try assertRefused($0, $1, $2, for: "the filter trap (\(file)), the hook trap (\(file))")
+        }
+    }
+
+    /// Filters and hooks this checkout has too are off, and refuse only for a
+    /// file that uses one; other config of the new worktree's own is no reason.
+    func testWhatBothConfigsDefineIsAsBefore() throws {
+        let mine = root + "/mine.gitconfig"
+        for (key, value) in [("filter.trap.smudge", "'\(root)/trap' filter"), ("hook.trap.command", "'\(root)/trap' hook"),
+                             ("hook.trap.event", "post-index-change"), ("includeIf.onbranch:new.path", mine)] {
+            try GitTrap.git(work, "config", key, value)
+        }
+        try (filterConfig + hookConfig + "[user]\n\tname = Other\n").write(toFile: mine, atomically: true, encoding: .utf8)
+        try withDaemon { pane in
+            try sandboxed()
+            _ = trap.sprung()
+            for maker in Maker.allCases {
+                XCTAssertEqual(try add(maker, pane), "")
+                XCTAssertEqual(try String(contentsOfFile: addedPath + "/file.txt", encoding: .utf8), "one\n")
+                XCTAssertEqual(trap.sprung(), [], "\(maker)")
+                try removeAdded()
+            }
+            try commitFiltered()
+            _ = trap.sprung()
+            for maker in Maker.allCases {
+                let said = try add(maker, pane)
+                XCTAssertTrue(said.contains("so git's filters are off here, and these files use one: a.bin. Run it in a terminal. The filter: trap."), said)
+                XCTAssertEqual(trap.sprung(), [], "\(maker)")
+                try assertNothingWasMade(branchKept: false, "\(maker)")
+            }
         }
     }
 
@@ -1021,10 +1060,7 @@ final class SandboxedGitTests: XCTestCase {
     func testAttributesOnlyTheNewWorktreesConfigNamesCount() throws {
         try commitFiltered("")
         try "*.bin filter=trap\n".write(toFile: root + "/attributes", atomically: true, encoding: .utf8)
-        try eachWorktree(config: filterConfig + "[core]\n\tattributesFile = \(root)/attributes\n", plain: ["filter"]) { exists, what, said in
-            XCTAssertTrue(said.contains("these files use one: a.bin"), "\(what): \(said)")
-            try assertNothingWasMade(branchKept: exists, what)
-        }
+        try eachWorktree(config: filterConfig + "[core]\n\tattributesFile = \(root)/attributes\n", plain: ["filter"], guarded: assertRefused)
 
         // A relative path is from the new worktree: there's no such file from here.
         try FileManager.default.removeItem(atPath: root + "/attributes")
@@ -1068,11 +1104,6 @@ final class SandboxedGitTests: XCTestCase {
         }
     }
 
-    private func assertRefused(_ exists: Bool, _ what: String, _ said: String) throws {
-        XCTAssertTrue(said.contains("these files use one: a.bin. Run it in a terminal. The filter: trap."), "\(what): \(said)")
-        try assertNothingWasMade(branchKept: exists, what)
-    }
-
     /// This branch's config turns git's default attributes off; the new one's doesn't.
     func testGitsDefaultAttributesCountWhereOnlyThisBranchReplacesThem() throws {
         try commitFiltered("")
@@ -1086,6 +1117,10 @@ final class SandboxedGitTests: XCTestCase {
         try GitTrap.git(work, "tag", "attributes")
         try commitFiltered("")
         try eachWorktree(config: filterConfig + "[attr]\n\ttree = attributes\n", plain: ["filter"], guarded: assertRefused)
+        // Or from one named by the branch -b has yet to make.
+        try commitFiltered()
+        try commitFiltered("")
+        try eachWorktree(config: filterConfig + "[attr]\n\ttree = new~1\n", plain: ["filter"], guarded: assertRefused)
     }
 
     /// And matches them in either case, where this checkout doesn't.
@@ -1140,9 +1175,10 @@ final class SandboxedGitTests: XCTestCase {
             try GitTrap.git(work, "config", "includeIf.onbranch:new.path", try chain(10))
             _ = trap.sprung()
             for maker in Maker.allCases {
-                XCTAssertEqual(try add(maker, pane), "")
+                let said = try add(maker, pane)
+                XCTAssertTrue(said.contains("the hook trap (\(root)/chain10)"), said)
                 XCTAssertEqual(trap.sprung(), [])
-                try removeAdded()
+                try assertNothingWasMade(branchKept: false, "\(maker)")
             }
         }
     }
