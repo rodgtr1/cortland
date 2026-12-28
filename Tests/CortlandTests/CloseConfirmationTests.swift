@@ -326,6 +326,16 @@ final class CloseConfirmationTests: XCTestCase {
             + "It can keep running in the background until you open Cortland again.")
     }
 
+    func testABusyQuitWithConfirmCloseOffSaysNothingOfLeads() {
+        func ask(leads: Int, confirm: Bool) -> CloseConfirmation? {
+            .quitKeepingOrEnding(runningOn: .init(busyPaneCount: 1, inAppPaneCount: 0, sessionCount: 2, workingCount: 1,
+                                                  idleCount: 1, queueLeadCount: leads), confirmSessionClose: confirm)
+        }
+        XCTAssertNotNil(ask(leads: 1, confirm: false))
+        XCTAssertEqual(ask(leads: 1, confirm: false), ask(leads: 0, confirm: false))
+        XCTAssertEqual(ask(leads: 1, confirm: true)?.informativeText.contains("1 of them leads queue workers."), true)
+    }
+
     // MARK: - What the closing panes lead
 
     private final class Host: AutomationHost {
@@ -430,6 +440,40 @@ final class CloseConfirmationTests: XCTestCase {
         XCTAssertEqual(closing(coordinator.leads(closing: tab), target: "tab")?.informativeText, today)
     }
 
+    /// In the alert as it runs: the button Return presses (AppKit's default
+    /// one; it takes the key only in the active app), and the one Escape,
+    /// really pressed, answers with.
+    private func keys(in confirmation: CloseConfirmation?) throws -> [String?] {
+        let alert = MainWindowController.alert(for: try XCTUnwrap(confirmation))
+        var byReturn: String?
+        let press = Timer(timeInterval: 0.05, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                byReturn = alert.window.defaultButtonCell?.title
+                if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                            windowNumber: alert.window.windowNumber, context: nil, characters: "\u{1B}",
+                                            charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53) {
+                    _ = alert.window.performKeyEquivalent(with: e)
+                }
+            }
+        }
+        let giveUp = Timer(timeInterval: 2, repeats: false) { _ in MainActor.assumeIsolated { NSApp.abortModal() } }
+        for t in [press, giveUp] { RunLoop.main.add(t, forMode: .common) }
+        let answer = alert.runModal()
+        giveUp.invalidate()
+        let index = answer.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        return [byReturn, alert.buttons.indices.contains(index) ? alert.buttons[index].title : nil]
+    }
+
+    func testReturnAndEscapeCancelClosingALead() throws {
+        _ = NSApplication.shared
+        let leads = Leads(inProgress: ["Index"], queueLeadCount: 1)
+        XCTAssertEqual(MainWindowController.alert(for: try XCTUnwrap(closing(leads))).buttons.map(\.title), ["Close", "Cancel"])
+        XCTAssertEqual(try keys(in: closing(leads)), ["Cancel", "Cancel"])
+        // The others are as they were.
+        XCTAssertEqual(try keys(in: closing(nil)), ["Close", "Cancel"])
+        XCTAssertEqual(try keys(in: closing(leads, files: ["a.txt"])), ["Save", "Cancel"])
+    }
+
     /// The alerts, saved under the temporary folder.
     func testTheLeadAlertsAreSaved() throws {
         let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-close-lead")
@@ -442,14 +486,7 @@ final class CloseConfirmationTests: XCTestCase {
             ("both", closing(both)),
             ("unsaved", closing(Leads(inProgress: ["Index the notes"], queueLeadCount: 1), target: "tab", files: ["main.swift"])),
         ] {
-            let c = try XCTUnwrap(confirmation), alert = NSAlert()
-            alert.messageText = c.messageText
-            alert.informativeText = c.informativeText
-            alert.alertStyle = .warning
-            // As MainWindowController.runConfirmation adds them.
-            for title in c.offersSave ? ["Save", "Cancel", c.proceedButtonTitle] : [c.proceedButtonTitle, "Cancel"] {
-                alert.addButton(withTitle: title)
-            }
+            let alert = MainWindowController.alert(for: try XCTUnwrap(confirmation))
             alert.window.appearance = NSAppearance(named: .aqua)
             alert.layout()
             let view = try XCTUnwrap(alert.window.contentView)

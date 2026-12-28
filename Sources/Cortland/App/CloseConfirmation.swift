@@ -19,6 +19,8 @@ struct CloseConfirmation: Equatable {
     let offersSave: Bool
     /// The button that quits and ends the sessions `proceedButtonTitle` keeps.
     var endButtonTitle: String?
+    /// Return cancels: closing a lead. With unsaved edits it saves, as ever.
+    var cancelIsDefault = false
 
     /// What runs on in cortlandd after quitting.
     struct RunningOn: Equatable {
@@ -112,7 +114,7 @@ struct CloseConfirmation: Equatable {
         )
         if !agents.isEmpty { sentences.insert(agents, at: 0) }
         let leads = runningOn.queueLeadCount
-        if leads > 0 {
+        if leads > 0, confirmSessionClose {
             sentences.insert(one ? "It leads queue workers."
                 : leads == 1 ? "1 of them leads queue workers." : "\(leads) of them lead queue workers.",
                 at: sentences.count - 1)
@@ -222,7 +224,8 @@ struct CloseConfirmation: Equatable {
                 : "Close this \(target)?",
             informativeText: sentences.joined(separator: " "),
             proceedButtonTitle: "Close",
-            offersSave: !modifiedFileNames.isEmpty
+            offersSave: !modifiedFileNames.isEmpty,
+            cancelIsDefault: leads != nil && modifiedFileNames.isEmpty
         )
     }
 

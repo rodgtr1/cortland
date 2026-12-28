@@ -506,22 +506,8 @@ class MainWindowController: NSWindowController {
     /// external-change or encoding prompt still applies); a save the user
     /// cancels, or one that fails, aborts the close too.
     private func runConfirmation(_ confirmation: CloseConfirmation, dirtyEditors: [EditorViewController]) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = confirmation.messageText
-        alert.informativeText = confirmation.informativeText
-        alert.alertStyle = .warning
-
-        guard confirmation.offersSave else {
-            alert.addButton(withTitle: confirmation.proceedButtonTitle)
-            alert.addButton(withTitle: "Cancel")
-            return alert.runModal() == .alertFirstButtonReturn
-        }
-
-        // Buttons lay out right to left in the order they're added, so this is
-        // the standard macOS document alert: [Discard] [Cancel] [Save].
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: confirmation.proceedButtonTitle)
+        let alert = Self.alert(for: confirmation)
+        guard confirmation.offersSave else { return alert.runModal() == .alertFirstButtonReturn }
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             return dirtyEditors.allSatisfy { $0.saveFile() }
@@ -530,6 +516,38 @@ class MainWindowController: NSWindowController {
         default:
             return false
         }
+    }
+
+    /// Internal for unit tests.
+    static func alert(for confirmation: CloseConfirmation) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = confirmation.messageText
+        alert.informativeText = confirmation.informativeText
+        alert.alertStyle = .warning
+        guard confirmation.offersSave else {
+            let proceed = alert.addButton(withTitle: confirmation.proceedButtonTitle)
+            let cancel = alert.addButton(withTitle: "Cancel")
+            if confirmation.cancelIsDefault {
+                proceed.keyEquivalent = ""
+                cancel.keyEquivalent = "\r"
+                // Return takes the place of Cancel's Escape, so an unseen button keeps that.
+                let escape = NSButton(title: "", target: cancel, action: #selector(NSButton.performClick(_:)))
+                escape.keyEquivalent = "\u{1B}"
+                escape.isBordered = false
+                escape.isTransparent = true
+                escape.refusesFirstResponder = true
+                escape.setAccessibilityElement(false)
+                escape.frame = .zero
+                alert.window.contentView?.addSubview(escape)
+            }
+            return alert
+        }
+        // Buttons lay out right to left in the order they're added, so this is
+        // the standard macOS document alert: [Discard] [Cancel] [Save].
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: confirmation.proceedButtonTitle)
+        return alert
     }
 
     @objc private func windowWillClose() {
