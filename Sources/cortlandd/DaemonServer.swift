@@ -113,6 +113,9 @@ final class Session {
     /// Mail Cortland typed into the input box and couldn't confirm was sent;
     /// nil when there's none. Later mail never lands on it.
     var mailLeftover: MailLeftover?
+    /// The agent showed a prompt since its last turn ended: keys may have
+    /// answered it (or the next one), so they don't say what its box holds.
+    var promptInTurn = false
 
     /// Started by cortlandd with no pane, and no window has opened it in a
     /// tab since (meta.headless says so only when it was asked for):

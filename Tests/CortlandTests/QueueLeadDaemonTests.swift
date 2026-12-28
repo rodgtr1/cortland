@@ -1243,4 +1243,108 @@ for line in sys.stdin:
         XCTAssertEqual(item(repo, second).leadNote, "")
         XCTAssertEqual(item(repo, first).unsent, "")
     }
+
+    // MARK: - Between Enter and the turn it starts, and at a prompt
+
+    /// Waits until Enter was pressed again on what was left in the box.
+    private func waitForEnter(_ pane: String, after lines: Int) throws {
+        try waitUntil("Cortland pressed Enter again") { self.typedLines(pane) > lines }
+    }
+
+    /// `second` is asked while the box is uncertain: yours once the lead is
+    /// done and mailHumanMs is over, and never typed.
+    private func assertHandedOver(_ repo: URL, _ pane: String, _ second: String, line: UInt = #line) throws {
+        try waitUntil("the second is yours") { self.item(repo, second).leadNote.hasPrefix("Not sent to the lead (pane ") }
+        XCTAssertTrue(item(repo, second).leadNote.hasSuffix("): its input box may hold text nobody sent"), line: line)
+        XCTAssertEqual(leadKeys(pane).count, 1, "the second is never typed", line: line)
+    }
+
+    func testTextAfterTheSecondEnterHoldsTheNextQuestionWhenTheLeadHadTakenTheFirstLate() throws {
+        try startDaemon(queue: "max_running = 2\n",
+                        env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1500", "CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("late")
+        let first = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, first)
+        try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
+        try waitUntil("the lead starts on it late") { self.agentState(leadPane) == "working" }
+        try waitUntil("its turn ends") { self.agentState(leadPane) == "done" }
+        let lines = typedLines(leadPane)
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, second)
+        try waitForEnter(leadPane, after: lines)
+        try sendText(leadPane, "someone else's text")
+        try assertHandedOver(repo, leadPane, second)
+        XCTAssertEqual(typedLines(leadPane), lines + 1, "one Enter, and no more")
+    }
+
+    func testTextAfterEnterHoldsTheNextQuestionEvenWhenATurnStarts() throws {
+        try startDaemon(queue: "max_running = 2\n",
+                        env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "5000", "CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("late")  // its turn starts 2 s after Enter
+        let first = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, first)
+        try waitUntil("Enter was pressed") { self.leadTyped(leadPane).contains("</cortland>") }
+        try sendText(leadPane, "someone else's text")
+        try waitUntil("the lead took the first") { !self.item(repo, first).leadDelivered.isEmpty }
+        let lines = typedLines(leadPane)
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, second)
+        try assertHandedOver(repo, leadPane, second)
+        XCTAssertEqual(typedLines(leadPane), lines, "no Enter on it")
+        XCTAssertEqual(item(repo, first).unsent, "", "the first was sent")
+    }
+
+    func testTextAfterTheSecondEnterHoldsTheNextQuestionEvenWhenATurnStarts() throws {
+        try startDaemon(queue: "max_running = 2\n",
+                        env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "4000", "CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("swallow")
+        let first = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, first)
+        try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
+        setLeadMode("late")
+        let lines = typedLines(leadPane)
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, second)
+        try waitForEnter(leadPane, after: lines)
+        try sendText(leadPane, "someone else's text")
+        try waitUntil("the first is sent") { self.item(repo, first).unsent.isEmpty }
+        try assertHandedOver(repo, leadPane, second)
+        XCTAssertEqual(typedLines(leadPane), lines + 1, "one Enter, and no more")
+    }
+
+    func testEnterThatAnswersAPromptDoesntCountAsClearingTheBox() throws {
+        try startDaemon(queue: "max_running = 2\n",
+                        env: ["CORTLAND_DAEMON_MAIL_ENTER_MS": "3000", "CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("ignore")
+        let first = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, first)
+        try waitUntil("the question is in the box") { self.leadTyped(leadPane).contains("Which colour") }
+        // A permission prompt, answered with Enter; and one more right after,
+        // answered before the lead's hooks say it's there.
+        try leadReports(leadPane, "ready", "ready")
+        for _ in 0..<2 {
+            let reply = try ipc(["action": "pane_send_key", "pane_id": leadPane, "key": "enter"])
+            XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+        }
+        try waitUntil("the lead goes on") { self.agentState(leadPane) == "working" }
+        try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
+        try waitUntil("both keys arrived") { self.leadTyped(leadPane).hasSuffix("</cortland>\n") }
+        let lines = typedLines(leadPane)
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, second)
+        usleep(2_500_000)
+        XCTAssertEqual(item(repo, second).leadNote, "", "waiting for the turn to end isn't waiting on you")
+        try leadReports(leadPane, "done", "done")
+        try assertHandedOver(repo, leadPane, second)
+        XCTAssertEqual(typedLines(leadPane), lines, "Cortland pressed no Enter")
+        XCTAssertEqual(item(repo, first).unsent, "question", "it may still be there")
+    }
 }

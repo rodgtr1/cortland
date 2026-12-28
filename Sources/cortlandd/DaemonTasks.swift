@@ -70,6 +70,9 @@ struct MailLeftover {
     /// Something else reached the box since: it may not be Cortland's text
     /// alone any more, so Cortland never presses Enter on it.
     var touched = false
+    /// What reached the box since Cortland's last Enter: all it holds, once
+    /// that Enter is known to have sent the mail.
+    var after = TypedInput()
     /// Cortland pressed Enter on it again, and no turn started.
     var resent = false
     /// The agent started a turn since: it may have taken it after all.
@@ -709,13 +712,22 @@ extension DaemonServer {
         let isEsc = key == "\u{1B}" || key == "\u{1B}[27u" || key.hasPrefix("\u{1B}[27;")
         let isCtrlC = key == "\u{03}" || key.hasPrefix("\u{1B}[99;5")
         let interrupts = isEsc || (isCtrlC && session.agentState == .working)
+        // Nor do keys that may answer a prompt, Enter included.
+        let atPrompt = session.agentState == .ready || session.gated || session.promptInTurn
+        func note(_ left: inout MailLeftover) {
+            left.touched = true
+            if atPrompt {
+                left.after.markUnknown()
+            } else if !interrupts {
+                left.box.handle(slice)
+                left.after.handle(slice)
+            }
+        }
         for i in pendingMailEnters.indices where pendingMailEnters[i].sessionId == session.id {
-            if !interrupts { pendingMailEnters[i].left.box.handle(slice) }
-            pendingMailEnters[i].left.touched = true
+            note(&pendingMailEnters[i].left)
         }
         guard var left = session.mailLeftover else { return }
-        if !interrupts { left.box.handle(slice) }
-        left.touched = true
+        note(&left)
         session.mailLeftover = left
         if left.box.isEmpty { mailLeftoverGone(session) }
     }
@@ -963,6 +975,7 @@ extension DaemonServer {
                     continue
                 }
                 entry.enteredAt = max(t, 1)
+                entry.left.after.clear()
                 pendingMailEnters[idx] = entry
                 continue
             }
@@ -970,6 +983,8 @@ extension DaemonServer {
             if session.agentState == .working && session.agentStateChangedAtMs >= Int64(entry.enteredAt) {
                 pendingMailEnters.remove(at: idx)
                 if entry.resend { mailLeftoverGone(session) }
+                // The mail is sent, but what came after its Enter is in the box.
+                if !entry.left.after.isEmpty { session.mailLeftover = MailLeftover(box: entry.left.after, touched: true) }
                 mailOutcome(entry.paneId, entry.tag, .confirmed, why: "")
                 flushOutbox(entry.paneId)
                 continue
@@ -978,7 +993,7 @@ extension DaemonServer {
                 leftInBox("someone typed in the pane before the agent took the message")
             } else if !session.runsAgent {
                 leftInBox("the agent stopped before it took the message")
-            } else if entry.resend, entry.left.startedSince, t - entry.enteredAt >= mailConfirmMs {
+            } else if entry.resend, entry.left.startedSince, entry.left.after.isEmpty, t - entry.enteredAt >= mailConfirmMs {
                 // It started a turn late, after the first Enter, and this one
                 // found nothing to send: it had taken the mail then.
                 pendingMailEnters.remove(at: idx)
@@ -1081,6 +1096,8 @@ extension DaemonServer {
 
     func onSessionAgentStateChanged(_ session: Session, newState: AgentState, emitWorkerEvent: Bool = true) {
         if newState == .working { session.mailLeftover?.startedSince = true }
+        if newState == .ready { session.promptInTurn = true }
+        if newState == .done || newState == .idle { session.promptInTurn = false }
         if newState == .idle {
             // The agent's gone: mail typed in is left there, unsent.
             for entry in pendingMailEnters where entry.sessionId == session.id {
