@@ -863,6 +863,46 @@ final class QueuePanelTests: XCTestCase {
         for v in ["accept", "follow_ups", ""] { XCTAssertFalse(Queue.sendBackIsPrimary(v), v) }
     }
 
+    func testAVerdictWithItsLeadIsNoCardAndItsEscalationIsYourReviewCard() {
+        let verdict: [String: Any] = ["round": 3, "action": "lead", "verdict": "send_back", "text": "Whole text"]
+        var it: [String: Any] = ["id": "q1", "state": "review", "title": "Flag", "checks": "pass", "verdict": "send_back",
+                                 "verdict_label": "send it back", "verdict_text": "Cut", "review_round": 3,
+                                 "lead_asked": "2026-12-01T00:00:00.000Z"]
+        let d = FakeDaemon()
+        let (with, _) = panel(d, items: [it])
+        XCTAssertEqual(with.model.view["needs"]?.arrayValue?.count, 0)
+        XCTAssertEqual(with.model.view["counts"]?.objectValue?["with_lead"]?.intValue, 1)
+        XCTAssertTrue(texts(with.view).contains("q1 · With its lead"), "\(texts(with.view))")
+
+        it["lead_asked"] = nil
+        it["lead_note"] = "The lead escalated: A product choice."
+        let (vc, _) = panel(d, items: [it])
+        XCTAssertTrue(texts(vc.view).contains("Lead: The lead escalated: A product choice."), "\(texts(vc.view))")
+        XCTAssertTrue(texts(vc.view).contains("Cut"), "the reviewer's verdict stays")
+        // The drawer has what the lead did, this round and before.
+        it["reviews"] = [["round": 2, "action": "lead_sent_back", "text": "Only rename it."], verdict,
+                         ["round": 3, "action": "lead_escalated", "text": "A product choice.", "reply": "Keep both."]]
+        d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
+        vc.openDrawer("q1")
+        let drawn = texts(vc.view.subviews.last!)
+        XCTAssertTrue(drawn.contains("Lead, review 2: sent it back. Only rename it."), "\(drawn)")
+        XCTAssertTrue(drawn.contains("Lead, review 3: left it to you. A product choice.\nFeedback it proposes: Keep both."), "\(drawn)")
+        // Send back starts from what it proposes, marked as the lead's.
+        var box: [String] = []
+        vc.askFeedback = { _, message, initial, done in
+            box = [message, initial]
+            done(nil)
+        }
+        vc.sendBack("q1")
+        XCTAssertEqual(box, ["What should the worker change? Proposed by the lead, not sent: edit it, then send.", "Keep both."])
+        // With nothing proposed, from the reviewer's whole text.
+        it["reviews"] = [verdict, ["round": 3, "action": "lead_escalated", "text": "A product choice."]]
+        d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
+        vc.openDrawer("q1")
+        vc.sendBack("q1")
+        XCTAssertEqual(box, ["What should the worker change?", "Whole text"])
+    }
+
     func testSendBackIsTheMainButtonWhenTheVerdictSaysSo() {
         let verdicts = ["send_back", "needs_you", "accept", "follow_ups", ""]
         var items: [[String: Any]] = verdicts.enumerated().map {

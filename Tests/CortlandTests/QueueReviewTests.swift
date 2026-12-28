@@ -61,6 +61,19 @@ final class QueueReviewTests: XCTestCase {
                        "the reviewer leaves this one to you")
     }
 
+    func testOnlyASendBackPastTheAutomaticRoundsMayGoToTheLead() {
+        for mode in [QueueReviewMode.accept, .send_back] {
+            XCTAssertTrue(Queue.leadMayDecide(.send_back, mode: mode, round: 3, maxRounds: 2))
+            XCTAssertFalse(Queue.leadMayDecide(.send_back, mode: mode, round: 2, maxRounds: 2))
+            for v in [QueueVerdict.accept, .follow_ups, .needs_you] {
+                XCTAssertFalse(Queue.leadMayDecide(v, mode: mode, round: 3, maxRounds: 2))
+            }
+        }
+        for mode in [QueueReviewMode.suggest, .off] {
+            XCTAssertFalse(Queue.leadMayDecide(.send_back, mode: mode, round: 3, maxRounds: 2))
+        }
+    }
+
     // MARK: - Weakened tests
 
     func testAnAcceptIsHeldForYouWhileSomethingHoldsIt() {

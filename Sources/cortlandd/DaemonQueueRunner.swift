@@ -33,7 +33,7 @@ struct QueueSettings {
     var maxReviewRounds = 2
     /// `[queue] followups = "ready"`: a follow_ups verdict's fix items start ready.
     var followupsReady = false
-    /// `[queue] lead_timeout`: how long the lead has to answer a question.
+    /// `[queue] lead_timeout`: how long the lead has to answer a question, or decide a verdict.
     var leadTimeout = "10m"
     /// `[queue] retain_days`: how long finished runs are kept; 0 is forever, as
     /// it is until config.toml has been read, since what's removed is gone.
@@ -226,7 +226,7 @@ extension DaemonServer {
                 if pendingMs < self.queueSinceMs && !run.reviewStarting.contains(it.id) { self.queueStartReview(root, it.id) }
             }
             self.queueSweepGoneReviewers(root)
-            // A question asked of a lead before this cortlandd, whose pane is gone: yours.
+            // A question or verdict a lead got before this cortlandd, whose pane is gone: yours.
             self.queueRecoverLeadQuestions(root)
             self.queueWatchFixes(root)
             self.queueTick(root)
@@ -348,6 +348,11 @@ extension DaemonServer {
         for root in Array(queueRunners.keys) {
             queueSweepGoneWorkers(root)
             for var it in Queue.loadItems(Queue.queueDir(root)) {
+                // A verdict the lead has: past lead_timeout, or its pane gone, it's yours.
+                if Queue.leadHasVerdict(it) {
+                    anyRunning = true
+                    queueCheckLead(root, &it, now: date)
+                }
                 guard it.state == .running || it.state == .blocked else { continue }
                 anyRunning = true
                 // Its worker may be in line for checks now: that isn't running time.

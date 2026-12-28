@@ -272,6 +272,7 @@ public enum QueuePanel {
             case "review":
                 let checks = str(o, "checks")
                 if str(o, "agent_review") == "reviewing" { return "Agent reviewing\u{2026}" }
+                if !str(o, "lead_asked").isEmpty { return "With its lead" }
                 let limit = str(o, "timed_out")
                 if !limit.isEmpty { return "Timed out after \(limit)" }
                 let v = Queue.verdictLabel(str(o, "verdict"))
@@ -371,7 +372,7 @@ public enum QueuePanel {
             let unsent = !str(o, "unsent").isEmpty && r != "done" && st != "dropped"
             let waitsOnYou = r == "review" || r == "blocked" || r == "stale"
             let reviewing = waitsOnYou && agentReviewing(o)
-            let withLead = waitsOnYou && !reviewing && r == "blocked" && !str(o, "lead_asked").isEmpty
+            let withLead = waitsOnYou && !reviewing && r != "stale" && !str(o, "lead_asked").isEmpty
             if reviewing { counts["reviewing", default: 0] += 1 }
             if withLead { counts["with_lead", default: 0] += 1 }
             let ownCard = waitsOnYou && !reviewing && !withLead
@@ -407,6 +408,7 @@ public enum QueuePanel {
                     card["signoff"] = .string(str(o, "verdict_text"))
                     card["verdict"] = .string(str(o, "verdict"))
                 }
+                if !str(o, "lead_note").isEmpty { card["lead_note"] = .string(str(o, "lead_note")) }
                 // On its own line: a held accept's text has it too, but that text can be cut.
                 if !str(o, "weakened_text").isEmpty { card["weakened"] = .string(str(o, "weakened_text")) }
                 if !str(o, "diff").isEmpty { parts.append(str(o, "diff")) }

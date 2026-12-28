@@ -59,10 +59,13 @@ struct PendingMailEnter {
 struct MailTag: Equatable {
     var root = ""
     var item = ""
-    /// question, answer, feedback, proposal, draft.
+    /// question, verdict, answer, feedback, proposal, draft.
     var kind = ""
-    /// A question's lead_asked: a newer ask makes it stale.
+    /// A question's or verdict's lead_asked: a newer ask makes it stale.
     var stamp = ""
+
+    /// It asks the item's lead to settle something.
+    var asksLead: Bool { kind == "question" || kind == "verdict" }
 
     var isQueue: Bool { !root.isEmpty && !item.isEmpty }
 }
@@ -704,12 +707,18 @@ extension DaemonServer {
         return MailTag(root: root, item: role, kind: kind)
     }
 
-    /// Whether a question is still the lead's to take: one it no longer has
+    /// Whether a question or verdict is still the lead's to take: one it no longer has
     /// (answered, yours, asked again, or the lead moved) is never typed.
     func mailStillWanted(_ paneId: String, _ tag: MailTag) -> Bool {
-        guard tag.kind == "question", !tag.root.isEmpty else { return true }
+        guard tag.asksLead, !tag.root.isEmpty else { return true }
         guard case .success(let it) = Queue.loadItem(Queue.queueDir(tag.root), tag.item) else { return false }
-        return it.state == .blocked && it.leadAsked == tag.stamp && Queue.leadOf(it) == paneId
+        return leadHas(paneId, tag, it)
+    }
+
+    /// The lead in `paneId` has what `tag`'s message asks it, and hasn't settled it.
+    private func leadHas(_ paneId: String, _ tag: MailTag, _ it: QueueItem) -> Bool {
+        (tag.kind == "question" ? it.state == .blocked : Queue.leadHasVerdict(it))
+            && it.leadAsked == tag.stamp && Queue.leadOf(it) == paneId
     }
 
     func flushOutbox(_ paneId: String) {
@@ -773,7 +782,7 @@ extension DaemonServer {
             // goes to the person rather than wait on them for its lead.
             if m.tag.isQueue, !m.heldReported, t - m.heldSinceMs >= mailHumanMs {
                 m.heldReported = true
-                if m.tag.kind == "question" {
+                if m.tag.asksLead {
                     queue.removeFirst()
                     mailOutbox[paneId] = queue.isEmpty ? nil : queue
                     mailOutcome(paneId, m.tag, .held, why: why)
@@ -841,7 +850,7 @@ extension DaemonServer {
                     continue
                 }
                 if !mailStillWanted(entry.paneId, entry.tag) {
-                    leftInBox("the question was settled before Cortland pressed Enter")
+                    leftInBox("the \(entry.tag.kind) was settled before Cortland pressed Enter")
                     continue
                 }
                 let cr = Data("\r".utf8)
@@ -893,12 +902,17 @@ extension DaemonServer {
         guard tag.isQueue else { return }
         let qdir = Queue.queueDir(tag.root)
         guard case .success(var it) = Queue.loadItem(qdir, tag.item) else { return }
-        let question = tag.kind == "question"
-        let asked = question && it.state == .blocked && it.leadAsked == tag.stamp && Queue.leadOf(it) == paneId
+        let asked = tag.asksLead && leadHas(paneId, tag, it)
+        // Yours now, with why.
+        func fallBack(_ note: String) {
+            if tag.kind == "verdict" { return queueVerdictFallback(tag.root, &it, note: note) }
+            queueLeadFallback(tag.root, &it, note: note, kind: "fallback", by: "Cortland")
+        }
         let pane = "pane \(shortIdOf(paneId: paneId))"
         let what: String
         switch tag.kind {
         case "question": what = "question to the lead"
+        case "verdict": what = "verdict to the lead"
         case "answer": what = "lead's answer to the worker"
         case "feedback": what = "feedback to the worker"
         case "proposal": what = "message to the planning agent"
@@ -930,10 +944,9 @@ extension DaemonServer {
             queueChanged(tag.root)
         case .held:
             if asked {
-                queueLeadFallback(tag.root, &it, note: "Not sent to the lead (\(pane)): \(why)", kind: "fallback", by: "Cortland")
-                return
+                return fallBack("Not sent to the lead (\(pane)): \(why)")
             }
-            if question { return }
+            if tag.asksLead { return }
             if it.unsentPane == paneId && Queue.unsentStage(it.unsentNote) == "unconfirmed" {
                 // Behind one nobody confirmed: that one is what to look at.
                 if !it.unsentNote.contains(heldBehind) { it.unsentNote += heldBehind }
@@ -952,8 +965,7 @@ extension DaemonServer {
             // One save (queueLeadFallback's): the item never says both that its
             // question may be unsent and that the lead has it.
             if asked {
-                queueLeadFallback(tag.root, &it, note: it.unsentNote, kind: "fallback", by: "Cortland")
-                return
+                return fallBack(it.unsentNote)
             }
             _ = Queue.saveItem(qdir, it)
             queueNeedsYou(tag.root, it, pane: paneId, kind: "unsent", reason: it.unsentNote)

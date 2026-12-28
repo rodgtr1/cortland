@@ -1959,16 +1959,20 @@ final class QueuePanelViewController: NSViewController {
         if let w = it["weakened_text"]?.stringValue, !w.isEmpty {
             views.append(drawerSection("Tests", content: [QueueUI.label("\u{26A0} \(w)", style: .body, wide: wide, color: AppTheme.warning)], wide: wide))
         }
+        var revItems: [NSView] = []
         if let v = it["verdict_label"]?.stringValue, !v.isEmpty {
             let modelName = it["review_model"]?.stringValue ?? ""
-            var revItems: [NSView] = [
-                QueueUI.label("\(modelName.isEmpty ? "Agent" : modelName): \(v)", style: .body, wide: wide, weight: .semibold),
-            ]
+            revItems.append(QueueUI.label("\(modelName.isEmpty ? "Agent" : modelName): \(v)", style: .body, wide: wide, weight: .semibold))
             if let t = it["verdict_text"]?.stringValue, !t.isEmpty {
                 revItems.append(QueueUI.label(t, style: .body, wide: wide))
             }
-            views.append(drawerSection("Reviewer", content: revItems, wide: wide))
         }
+        // What the lead did with this run's verdicts.
+        for r in (it["reviews"]?.arrayValue ?? []).compactMap(\.objectValue) {
+            let text = Queue.leadReviewText(r)
+            if !text.isEmpty { revItems.append(QueueUI.label(text, style: .body, wide: wide)) }
+        }
+        if !revItems.isEmpty { views.append(drawerSection("Reviewer", content: revItems, wide: wide)) }
         // The escalation above the box isn't said again here.
         let advice = waits ? drawerAdvice(it) : nil
         let answers = (it["answers"]?.arrayValue ?? []).compactMap(\.objectValue).filter {
@@ -2463,7 +2467,9 @@ final class QueuePanelViewController: NSViewController {
         let root = model.root
         let listed = model.itemsById[id] ?? [:]
         func ask(_ item: Object) {
-            askFeedback("Send back \(id)", "What should the worker change?", Queue.sendBackText(item)) { [weak self] text in
+            let message = Queue.leadSendBackText(item).isEmpty ? "What should the worker change?"
+                : "What should the worker change? Proposed by the lead, not sent: edit it, then send."
+            askFeedback("Send back \(id)", message, Queue.sendBackText(item)) { [weak self] text in
                 guard let self else { return }
                 self.sendingBack = nil
                 self.rebuild()
