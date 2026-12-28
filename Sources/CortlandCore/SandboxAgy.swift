@@ -232,11 +232,15 @@ public enum SandboxAgy {
     /// Removes every link into the slot, whatever it's called, and names the
     /// conversations they were of.
     @discardableResult
-    private static func removeLinks(to slot: Slot, home: String) -> Set<String> {
+    private static func removeLinks(to slot: Slot, home: String) -> Set<String> { links(to: slot, home: home, remove: true) }
+
+    /// Names the conversations that have links into the slot, and with `remove`
+    /// takes those links away.
+    private static func links(to slot: Slot, home: String, remove: Bool = false) -> Set<String> {
         var ids: Set<String> = []
         for (folder, _, suffix) in linkFolders(home) {
             for name in SandboxSessions.entries(folder) where SandboxFolders.linkTarget(name, in: folder)?.hasPrefix(slot.path + "/") == true {
-                unlinkat(folder.fd, name, 0)
+                if remove { unlinkat(folder.fd, name, 0) }
                 ids.insert(name.hasSuffix(".db") ? String(name.dropLast(suffix.isEmpty ? 0 : 3)) : name)
             }
         }
@@ -516,7 +520,15 @@ public enum SandboxAgy {
         }
         let root = ApprovalPolicy.projectRoot(from: directory, home: home).map { Sandbox.realPath($0) } ?? ""
         let own = SandboxFolders.folder(.init(home: home, root: root))
-        if slots(in: own).contains(where: { conversations(in: $0).contains(id) }) { return nil }
+        if let slot = slots(in: own).first(where: { conversations(in: $0).contains(id) }) {
+            // A slot that agy outside has open is left to it (`prepare`), unless a
+            // sandbox has it already.
+            let lock = takeLock(SandboxFolders.base(home: home))
+            defer { withExtendedLifetime(lock) {} }
+            guard lock != nil, isFree(slot), isOpenOutside(slot, home: home, links(to: slot, home: home)) else { return nil }
+            return "agy outside a sandbox has a conversation of this project open, and this one is kept with it, so a new sandboxed "
+                + "pane can't have it. Close that agy, then resume this one."
+        }
         for folder in SandboxFolders.all(home: home, with: part) where slots(in: folder).contains(where: { conversations(in: $0).contains(id) }) {
             let there = SandboxFolders.workspace(of: folder)?.root ?? ""
             return "This agy conversation belongs to the sandboxed panes "

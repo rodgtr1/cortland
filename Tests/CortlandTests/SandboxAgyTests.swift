@@ -89,8 +89,17 @@ final class SandboxAgyTests: XCTestCase {
     }
 
     func testOneOpenOutsideKeepsItsFolder() throws {
+        try fixture.makeRepository()
+        let c = "cccccccc-0000-4000-8000-000000000003"
+        func why(_ id: String) -> String? {
+            var config = SandboxConfig()
+            config.enabled = true
+            return SessionRecord(agent: .agy, cwd: fixture.workspace, repo: "", sessionID: id, resumeID: id, timestamp: nil, title: "", aiTitle: nil,
+                                 resumeCommand: "", logPath: "").whyNotResumable(sandbox: config, home: home)
+        }
         let first = try prepare(.keychain(login("ONE")))
         try converse(a, in: first.data)
+        try converse(c, in: first.data)
         XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
         let open = Process(), pipe = Pipe()
         open.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -109,14 +118,26 @@ final class SandboxAgyTests: XCTestCase {
         XCTAssertTrue(second.notice?.hasPrefix("agy's login couldn't be read from your keychain (x). It uses the copy made of your login earlier.") == true,
                       "a copy in the new folder is still known as one")
         try converse(b, in: second.data)
-        XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p"))
+        // A new pane gets the second folder, shared or not, and never the first's
+        // while agy outside has one of them open.
+        for ended in [false, true] {
+            if ended { XCTAssertTrue(SandboxAgy.ended(folder, paneID: "p")) }
+            XCTAssertNil(why(b), "the folder a new pane gets")
+            for id in [a, c] {
+                let said = try XCTUnwrap(why(id), id)
+                XCTAssertTrue(said.contains("Close that agy, then resume this one"), said)
+            }
+        }
+        XCTAssertNotNil(link(a), "asking takes no link away")
         try pipe.fileHandleForWriting.close()
         open.waitUntilExit()
+        XCTAssertNil(why(c))
+        XCTAssertNil(why(a))
 
         // Brought into one again.
         let third = try prepare()
         XCTAssertNil(third.notice.flatMap { $0.contains("open") ? $0 : nil })
-        XCTAssertEqual(SandboxAgy.conversations(in: SandboxAgy.slots(in: folder)[0]), [a, b])
+        XCTAssertEqual(SandboxAgy.conversations(in: SandboxAgy.slots(in: folder)[0]), [a, b, c])
         XCTAssertEqual(third.data, first.data)
         XCTAssertNotNil(fixture.read(third.data + "/brain/\(b)/.system_generated/logs/transcript_full.jsonl"))
     }
