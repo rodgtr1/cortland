@@ -65,7 +65,7 @@ final class QueueLeadVerdictDaemonTests: XCTestCase {
     /// The worker, the reviewer and the lead. Each records what is typed to it
     /// and its replies in runs/<pane>.json, and sends cortlandd the request
     /// cmd/<pane>.json holds. The reviewer gives the verdict in rmode, for the
-    /// item in rid; the lead takes each message as a turn.
+    /// item in rid, once there's no file named hold; the lead takes each message as a turn.
     private static let agentScript = #"""
 #!/usr/bin/python3
 import json, os, signal, socket, sys, threading, time
@@ -111,6 +111,7 @@ threading.Thread(target=typed, daemon=True).start()
 if me == "reviewer":
     time.sleep(0.3)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    while os.path.exists(os.path.join(root, "hold")): time.sleep(0.05)
     rid = open(os.path.join(root, "rid")).read().strip()
     verdict = open(os.path.join(root, "rmode")).read().strip()
     n = len(os.listdir(os.path.join(root, "cmd", "rounds"))) + 1 if os.path.isdir(os.path.join(root, "cmd", "rounds")) else 1
@@ -123,6 +124,7 @@ while True:
     if not os.path.exists(cmd): continue
     c = json.load(open(cmd))
     os.remove(cmd)
+    if c.get("action") == "exit": sys.exit()
     state["replies"].append(ipc(c))
     save()
 """#
@@ -134,9 +136,9 @@ while True:
     }
 
     /// One automatic round, so the lead has one send back of its own.
-    private func startDaemon(review: String = "send_back", queue: String = "") throws {
+    private func startDaemon(review: String = "send_back", queue: String = "", workerArgs: String = "") throws {
         let bin = root.appendingPathComponent("bin").path
-        try ("[approval]\nmode = \"ask\"\n[verify]\ncommands = [\"true\"]\n[queue]\nworker = \"\(bin)/claude\"\n"
+        try ("[approval]\nmode = \"ask\"\n[verify]\ncommands = [\"true\"]\n[queue]\nworker = \"\(bin)/claude\(workerArgs)\"\n"
             + "reviewer = \"\(bin)/reviewer\"\nreview = \"\(review)\"\nmax_review_rounds = 1\n" + queue)
             .write(toFile: configPath, atomically: true, encoding: .utf8)
         let p = Process()
@@ -546,6 +548,51 @@ while True:
         try report(id, 2)
         XCTAssertEqual(actions(id), ["sent_back", "for_you"])
         try assertYours(id, note: nil)
+    }
+
+    /// To the verdict after the automatic round, whose worker exits while the reviewer reads.
+    private func workerExitsInReview(_ lead: String) throws -> String {
+        let id = try startItem(lead: lead)
+        try report(id, 1)
+        try waitUntil("\(id) runs again") { self.item(id).state == .running }
+        let hold = root.appendingPathComponent("hold")
+        try Data().write(to: hold)
+        let worker = workerPane(id)
+        try from(worker, ["action": "task_report", "text": "Report 2: added it."])
+        try waitUntil("\(id) is under review") { Queue.reviewing(self.item(id)) && Queue.reviewerStarted(self.item(id)) }
+        try JSONSerialization.data(withJSONObject: ["action": "exit"])
+            .write(to: root.appendingPathComponent("cmd/\(worker).json"), options: .atomic)
+        try waitUntil("the worker's pane is gone") {
+            (try self.ctlJSON(["queue", "show", id])["pane"]?.stringValue ?? "").isEmpty
+        }
+        XCTAssertEqual(actions(id), ["sent_back"], "the reviewer is still reading")
+        try FileManager.default.removeItem(at: hold)
+        try waitUntil("\(id) has its verdict (\(actions(id)))") { self.reviews(id).count == 2 }
+        return id
+    }
+
+    func testAWorkerThatCantBeResumedLeavesTheVerdictYours() throws {
+        try startDaemon(review: "accept")
+        let lead = try openLead()
+        let id = try workerExitsInReview(lead)
+        XCTAssertEqual(item(id).workerConversation, "")
+        XCTAssertEqual(actions(id), ["sent_back", "for_you"])
+        try assertYours(id, note: nil)
+        XCTAssertEqual(typed(lead), "")
+    }
+
+    func testAGoneWorkerThatCanResumeStillGivesTheLeadTheVerdict() throws {
+        try startDaemon(workerArgs: " --session-id 1234abcd-5678")
+        let lead = try openLead()
+        let id = try workerExitsInReview(lead)
+        XCTAssertEqual(item(id).workerConversation, "claude:1234abcd-5678")
+        XCTAssertEqual(actions(id), ["sent_back", "lead"])
+        try waitUntil("the lead has it") { !self.keys(lead).isEmpty }
+        let sent = try from(lead, ["action": "queue_send_back", "id": id, "for": keys(lead)[0], "text": "Only rename it."])
+        XCTAssertEqual(sent["ok"] as? Bool, true, "\(sent)")
+        XCTAssertEqual(item(id).state, .running)
+        XCTAssertEqual(actions(id).last, "lead_sent_back")
+        XCTAssertFalse(workerPane(id).isEmpty)
     }
 
     func testInSuggestModeItsYours() throws {

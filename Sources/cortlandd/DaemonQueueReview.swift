@@ -476,10 +476,12 @@ extension DaemonServer {
         }
         // Its history, whole: the drawer's, and Send back's feedback.
         var reviews = Queue.readReviews(qdir, item.id)
-        // A send back past the automatic rounds is its lead's to decide first.
+        // A send back past the automatic rounds is its lead's to decide first,
+        // unless its worker is gone and can't be resumed: that's yours.
         var toLead: QueueLeadRoute?
         if acted == "for_you", forYou.isEmpty,
-           Queue.leadMayDecide(verdict, mode: mode, round: round, maxRounds: queueSettings.maxReviewRounds) {
+           Queue.leadMayDecide(verdict, mode: mode, round: round, maxRounds: queueSettings.maxReviewRounds),
+           queueSendBackError(root, item).isEmpty {
             let sent = Queue.leadSendBacks(reviews)
             let route = Queue.routeToLead(item, queueLeadPaneState(item, workerPane: queueWorkerPane(item)))
             if route.toLead && sent.count < queueSettings.maxReviewRounds {
