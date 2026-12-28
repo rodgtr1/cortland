@@ -362,8 +362,10 @@ final class DaemonServer {
     var dirtyTasks: Set<String> = []
     var dirtyTaskFlushAt: Int? = nil
     var mailOutbox: [String: [OutMail]] = [:]
-    /// How long mail waits on the person before the Queue hears, and on the
-    /// agent to start its turn after Enter (ms). Environment for tests.
+    /// How long mail typed in waits for its Enter, mail waits on the person
+    /// before the Queue hears, and Enter waits on the agent to start its turn
+    /// (ms). Environment for tests.
+    let mailEnterDelayMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_ENTER_MS"] ?? "") ?? 150
     let mailHumanMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_HUMAN_MS"] ?? "") ?? 20_000
     let mailConfirmMs = Int(ProcessInfo.processInfo.environment["CORTLAND_DAEMON_MAIL_CONFIRM_MS"] ?? "") ?? 5_000
     var mailCooldownUntil: [String: Int] = [:]

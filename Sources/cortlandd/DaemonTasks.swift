@@ -115,7 +115,6 @@ extension DaemonServer {
     private static let maxWaitingWorkersPerTask = 64
     private static let maxWaitingWorkers = 1024
     private static let dirtyTaskDebounceMs = 250
-    private static let mailEnterDelayMs = 150
     private static let mailCooldownSentMs = 800
     private static let mailCooldownTypingMs = 500
     private static let maxTaskFrameBytes = 8 * 1024 * 1024
@@ -178,7 +177,9 @@ extension DaemonServer {
             waits.append(flushAt - t)
         }
         for entry in pendingMailEnters {
-            waits.append(entry.enteredAt > 0 ? min(entry.enteredAt + mailConfirmMs - t, 200) : entry.sendEnterAt - t)
+            // Past due and not entered: it waits for a turn to end.
+            waits.append(entry.enteredAt > 0 ? min(entry.enteredAt + mailConfirmMs - t, 200)
+                : entry.sendEnterAt > t ? entry.sendEnterAt - t : 200)
         }
         for box in mailOutbox.values {
             guard let first = box.first, first.tag.isQueue, first.heldSinceMs > 0, !first.heldReported else { continue }
@@ -823,8 +824,9 @@ extension DaemonServer {
                 // Only Cortland's own mail may be in the box: Enter sends it (or
                 // does nothing in an empty box), and the question goes after it.
                 session.mailLeftover?.startedSince = false
-                pendingMailEnters.append(PendingMailEnter(sessionId: session.id, paneId: paneId, sendEnterAt: t,
-                                                          pastedAt: t, resend: true, left: left))
+                pendingMailEnters.append(PendingMailEnter(sessionId: session.id, paneId: paneId,
+                                                          sendEnterAt: t + mailEnterDelayMs, pastedAt: t,
+                                                          resend: true, left: left))
                 return
             }
         }
@@ -882,7 +884,7 @@ extension DaemonServer {
             pendingMailEnters.append(PendingMailEnter(
                 sessionId: session.id,
                 paneId: paneId,
-                sendEnterAt: t + Self.mailEnterDelayMs,
+                sendEnterAt: t + mailEnterDelayMs,
                 tag: m.tag,
                 pastedAt: t,
                 busy: session.agentState == .working
@@ -931,8 +933,17 @@ extension DaemonServer {
             }
             if entry.enteredAt == 0 {
                 guard t >= entry.sendEnterAt else { continue }
-                if session.lastUserInputAt >= entry.pastedAt {
+                let question = entry.resend || (entry.tag.isQueue && entry.tag.kind == "question")
+                // Text can reach the box with no key pressed (pane_send_text),
+                // or before the window says one was.
+                if session.lastUserInputAt >= entry.pastedAt || (question && entry.left.touched) {
                     leftInBox("someone typed in the pane while Cortland typed the message, so it didn't press Enter")
+                    continue
+                }
+                // A turn started, or a prompt came up, since it was typed: Enter
+                // would go to that. It stays in the box, and nothing is typed
+                // after it, until the turn ends.
+                if question, session.acceptsProgramMessages, session.agentState == .working || session.agentState == .ready {
                     continue
                 }
                 guard session.runsAgent else {

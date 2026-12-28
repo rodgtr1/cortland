@@ -143,8 +143,9 @@ extension DaemonServer {
         if let reported = s.reportedAgent { agent["agent"] = .string(reported) }
         // Typed and not sent, or mail typed in and not yet taken: the next
         // cortlandd holds the pane's mail from the start.
-        if s.hasUnsentInput { agent["inputDraft"] = .bool(true) }
-        if s.mailLeftover != nil { agent["mailLeftover"] = .bool(true) }
+        let typedIn = pendingMailEnters.contains { $0.sessionId == s.id }
+        if s.hasUnsentInput || typedIn { agent["inputDraft"] = .bool(true) }
+        if s.mailLeftover != nil || typedIn { agent["mailLeftover"] = .bool(true) }
         obj["agentState"] = .object(agent)
         return obj
     }

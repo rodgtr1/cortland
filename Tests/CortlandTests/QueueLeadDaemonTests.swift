@@ -1142,4 +1142,105 @@ for line in sys.stdin:
         XCTAssertEqual(leadRecord(leadPane)?["early"] as? Bool, false)
         XCTAssertEqual(item(repo, id).leadNote, "")
     }
+
+    // MARK: - Between typing a question (or going to send a leftover) and Enter
+
+    /// The lead's hooks report `status`, as its agent does on its own.
+    private func leadReports(_ pane: String, _ status: String, _ state: String) throws {
+        let reply = try ipc(["action": "agent_status", "pane_id": pane, "status": status, "protocol_version": 2])
+        XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+        try waitUntil("the lead is \(state)") { self.agentState(pane) == state }
+    }
+
+    /// Text that reaches the pane with no key pressed and no typing_state.
+    private func sendText(_ pane: String, _ text: String) throws {
+        let reply = try ipc(["action": "pane_send_text", "pane_id": pane, "text": text])
+        XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+    }
+
+    private func typedLines(_ pane: String) -> Int { (leadRecord(pane)?["typed"] as? [String])?.count ?? 0 }
+
+    func testTextThatReachesTheBoxBeforeEnterIsNeverSentWithTheQuestion() throws {
+        try startDaemon(env: ["CORTLAND_DAEMON_MAIL_ENTER_MS": "3000"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        let id = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, id)
+        // Its last line waits for Enter, so the lead hasn't read that one.
+        try waitUntil("the question is in the box") { self.leadTyped(leadPane).contains("Which colour") }
+        try sendText(leadPane, "someone else's text")
+        try waitUntil("it's yours") { self.item(repo, id).leadNote.contains("someone typed in the pane while Cortland typed") }
+        XCTAssertEqual(item(repo, id).unsent, "question")
+        usleep(500_000)
+        XCTAssertFalse(leadTyped(leadPane).contains("</cortland>"), "Enter was never pressed")
+    }
+
+    func testAQuestionInTheBoxWaitsOutATurnOrPromptThatStartsBeforeEnter() throws {
+        try startDaemon(queue: "max_running = 2\n",
+                        env: ["CORTLAND_DAEMON_MAIL_ENTER_MS": "3000", "CORTLAND_DAEMON_MAIL_HUMAN_MS": "500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("silent")
+        let first = try addLed(repo, lead: leadPane)
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, first)
+        try waitUntil("a question is in the box") { self.leadTyped(leadPane).contains("Which colour") }
+        try leadReports(leadPane, "busy", "working")
+        _ = try startAndAsk(repo, second)
+        usleep(3_500_000)
+        XCTAssertFalse(leadTyped(leadPane).contains("</cortland>"), "no Enter during a turn")
+        try leadReports(leadPane, "ready", "ready")
+        usleep(1_000_000)
+        XCTAssertFalse(leadTyped(leadPane).contains("</cortland>"), "no Enter at a prompt")
+        XCTAssertEqual(leadTyped(leadPane).components(separatedBy: "Which colour").count - 1, 1, "nothing typed after it")
+        try leadReports(leadPane, "done", "done")
+        try waitUntil("the lead took both") {
+            [first, second].allSatisfy { !self.item(repo, $0).leadDelivered.isEmpty }
+        }
+        for id in [first, second] {
+            XCTAssertEqual(item(repo, id).leadNote, "", id)
+            XCTAssertEqual(item(repo, id).unsent, "", id)
+        }
+    }
+
+    /// The first question sits in the lead's box; the second is asked, so
+    /// Cortland is about to press Enter on the first.
+    private func goToSendLeftover() throws -> (repo: URL, lead: String, first: String, second: String) {
+        try startDaemon(queue: "max_running = 2\n",
+                        env: ["CORTLAND_DAEMON_MAIL_ENTER_MS": "3000", "CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000",
+                              "CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("swallow")
+        let first = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, first)
+        try waitUntil("the first may sit unsent") { self.item(repo, first).unsent == "question" }
+        setLeadMode("silent")
+        let second = try addLed(repo, lead: leadPane, title: "Link")
+        _ = try startAndAsk(repo, second)
+        return (repo, leadPane, first, second)
+    }
+
+    func testALeftoverIsntSentOnceOtherTextReachesTheBoxBeforeEnter() throws {
+        let (repo, leadPane, first, second) = try goToSendLeftover()
+        let before = typedLines(leadPane)
+        try sendText(leadPane, "someone else's text")
+        try waitUntil("the second is yours") { self.item(repo, second).leadNote.hasPrefix("Not sent to the lead (pane ") }
+        XCTAssertTrue(item(repo, second).leadNote.hasSuffix("): its input box may hold text nobody sent"))
+        XCTAssertEqual(typedLines(leadPane), before, "Enter was never pressed")
+        XCTAssertEqual(item(repo, first).unsent, "question")
+    }
+
+    func testALeftoverWaitsOutATurnThatStartsBeforeEnter() throws {
+        let (repo, leadPane, first, second) = try goToSendLeftover()
+        let before = typedLines(leadPane)
+        try leadReports(leadPane, "busy", "working")
+        usleep(4_000_000)
+        XCTAssertEqual(typedLines(leadPane), before, "no Enter during a turn, and nothing typed after it")
+        XCTAssertEqual(item(repo, second).leadNote, "")
+        try leadReports(leadPane, "done", "done")
+        try waitUntil("the lead took the second") { !self.item(repo, second).leadDelivered.isEmpty }
+        XCTAssertEqual(item(repo, second).leadNote, "")
+        XCTAssertEqual(item(repo, first).unsent, "")
+    }
 }
