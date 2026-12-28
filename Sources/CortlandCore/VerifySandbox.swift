@@ -7,6 +7,9 @@ import Foundation
 // none is reused from it.
 
 extension Verify {
+    /// Runs a proxy's loop with the caller's own until what it returns is called.
+    public typealias ProxyRunner = (EgressLoop) -> () -> Void
+
     /// A pane, as far as which sandbox a checkout's checks run in goes.
     public struct ConfinedPane {
         public var id: String
@@ -25,15 +28,21 @@ extension Verify {
     public struct Confinement {
         public private(set) var rules: [Sandbox.Rule]
         private let allowNetwork: Bool
+        /// The only hosts they can reach. Nil: any, or they're offline.
+        private let hosts: [String]?
         private let controlSocketPath: String
         private let daemonSocketPath: String
         private let keptVariables: [String]
         private let shimDirectory: String
 
-        /// The Seatbelt profile.
+        /// The Seatbelt profile. One limited to `hosts` runs nothing until it has a proxy.
         public var profile: String {
+            profile(hosts.map { _ in Sandbox.ProxyAccess(port: 0, name: Sandbox.ProxyAccess.newName()) })
+        }
+
+        private func profile(_ proxy: Sandbox.ProxyAccess?) -> String {
             Sandbox(rules: rules, allowNetwork: allowNetwork, controlSocketPath: controlSocketPath,
-                    daemonSocketPath: daemonSocketPath).profile
+                    daemonSocketPath: daemonSocketPath, proxy: proxy).profile
         }
 
         /// The sandbox for the commands of `root`: `own`, that of the pane
@@ -57,7 +66,7 @@ extension Verify {
             guard Sandbox.isWithin(checkout, workspace) else { return no("this repository isn't its sandbox's workspace") }
             guard !sandbox.rules.isEmpty else { return no("its sandbox's rules aren't known: open the pane again") }
             return .success(Confinement(
-                rules: sandbox.rules, allowNetwork: sandbox.allowNetwork,
+                rules: Sandbox.withoutAgy(sandbox.rules), allowNetwork: sandbox.allowNetwork, hosts: sandbox.hosts,
                 controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath,
                 keptVariables: config.env + (config.profile(workspaceRoot: workspace, home: home)?.env ?? []),
                 shimDirectory: PaneLaunch.sandboxShimDirectoryPath(home: home)
@@ -109,8 +118,8 @@ extension Verify {
             rules.removeAll { $0.mode == .readWrite && Sandbox.isWithin($0.path, common) || $0.path == common }
             rules.append(Sandbox.Rule(path: common, mode: .readOnly))
             return .success(Confinement(
-                rules: rules, allowNetwork: allowNetwork, controlSocketPath: controlSocketPath,
-                daemonSocketPath: daemonSocketPath, keptVariables: config.env + (profile?.env ?? []),
+                rules: rules, allowNetwork: allowNetwork, hosts: allowNetwork ? config.hosts(with: profile) : nil,
+                controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath, keptVariables: config.env + (profile?.env ?? []),
                 shimDirectory: PaneLaunch.sandboxShimDirectoryPath(home: home)
             ))
         }
@@ -119,17 +128,62 @@ extension Verify {
         public func environment(_ environment: [String: String]) -> [String: String] {
             var env = environment
             for name in Sandbox.environmentToUnset(Array(env.keys), keep: keptVariables + ["NO_COLOR"]) { env[name] = nil }
+            if env["CLAUDE_CONFIG_DIR"] == nil { env.merge(Sandbox.claudeEnvironment(in: rules)) { $1 } }
+            if env["PI_CODING_AGENT_DIR"] == nil { env.merge(Sandbox.piEnvironment(in: rules)) { $1 } }
+            if env["CODEX_HOME"] == nil { env.merge(Sandbox.codexEnvironment(in: rules)) { $1 } }
             env["PATH"] = shimDirectory + ":" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
             return env.merging(Sandbox.environmentToSet) { own, _ in own }
         }
 
-        /// `spawn`, with every command in this sandbox.
-        public func spawner(_ spawn: @escaping Spawner) -> Spawner {
-            let profile = profile
+        /// `spawn`, with every command in this sandbox. One limited to `hosts` gets
+        /// a proxy of its own while it runs, on the loop `runProxy` says, or it
+        /// doesn't start.
+        public func spawner(_ spawn: @escaping Spawner, later: @escaping Later, runProxy: @escaping ProxyRunner) -> Spawner {
+            guard let hosts else {
+                let profile = profile
+                return { request, lock, done in
+                    var request = request
+                    request.profile = profile
+                    return spawn(request, lock, done)
+                }
+            }
             return { request, lock, done in
-                var request = request
-                request.profile = profile
-                return spawn(request, lock, done)
+                let proxy = EgressProxy(hosts: AllowedHosts.parse(hosts).hosts)
+                var refused = RefusedHosts()
+                proxy.onRefused = { refused.add($0, port: $1) }
+                do {
+                    let access = try proxy.start()
+                    let release = runProxy(proxy.loop)
+                    func close() {
+                        proxy.stop()
+                        release()
+                    }
+                    var request = request
+                    request.profile = profile(access)
+                    request.environment.merge(access.environment) { $1 }
+                    let cancel = spawn(request, lock) { ended in
+                        close()
+                        var ended = ended
+                        if ended.state != .passed, !refused.isEmpty {
+                            let names = refused.hosts.map(\.entry).joined(separator: ", ")
+                            ended.output += Data("\nCortland: its sandbox refused \(names) (allow_hosts in config.toml).\n".utf8)
+                        }
+                        done(ended)
+                    }
+                    return {
+                        cancel()
+                        close()
+                    }
+                } catch {
+                    let why = "Couldn't start: its sandbox reaches only the hosts in allow_hosts, and the proxy for them "
+                        + "isn't there (\(error))"
+                    var cancelled = false
+                    // Once whoever started it is done setting up, as if it had run.
+                    later {
+                        if !cancelled { done(Ended(state: .failed, exitCode: -1, output: Data(why.utf8), durationMs: 0)) }
+                    }
+                    return { cancelled = true }
+                }
             }
         }
     }

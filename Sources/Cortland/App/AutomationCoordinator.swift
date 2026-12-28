@@ -991,6 +991,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 guard let entry = val.objectValue,
                       let paneStr = entry["paneId"]?.stringValue,
                       let paneID = UUID(uuidString: paneStr) else { continue }
+                TerminalViewController.noteRefusals(Refusals(json: entry), paneID: paneID)
                 if let telObj = entry["telemetry"]?.objectValue, !telObj.isEmpty,
                    let data = try? JSONEncoder().encode(telObj),
                    let usage = try? JSONDecoder().decode(TranscriptUsage.self, from: data) {
@@ -1122,6 +1123,14 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             let tab = automationPane(id: paneID)?.tab
             tab.map(updateTabTelemetry)
             NotificationCenter.default.post(name: .paneTelemetryChanged, object: tab)
+
+        case "refused_hosts":
+            guard let paneID = event["paneId"]?.stringValue.flatMap(UUID.init(uuidString:)) else { return }
+            TerminalViewController.noteRefusals(Refusals(json: event), paneID: paneID)
+
+        case "session_closed":
+            guard let paneID = event["paneId"]?.stringValue.flatMap(UUID.init(uuidString:)) else { return }
+            TerminalViewController.noteRefusals(Refusals(), paneID: paneID)
 
         case "checks_released":
             guard let paneID = event["paneId"]?.stringValue.flatMap(UUID.init(uuidString:)),

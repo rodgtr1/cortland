@@ -1,4 +1,5 @@
 import Cocoa
+import CortlandCore
 
 protocol SessionsPanelDelegate: AnyObject {
     /// The user chose a past session to resume (Return or double-click).
@@ -559,10 +560,12 @@ final class SessionsPanel: FilterableListPanel {
         let cacheURL = SessionRecallCache.defaultCacheURL()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let sandboxes = SandboxAgy.folders(home: home.path).map { URL(fileURLWithPath: $0) }
             let records = SessionRecallCache.refresh(
                 claudeProjectsRoot: claudeRoot,
                 codexSessionsRoot: codexRoot,
                 agyRoot: agyRoot,
+                agySandboxes: sandboxes,
                 piSessionsRoot: piRoot,
                 cacheURL: cacheURL
             )

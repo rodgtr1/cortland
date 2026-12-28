@@ -44,6 +44,10 @@ public enum SandboxCaller {
     public static func mayDrive(_ caller: PaneLaunch.SandboxState, _ target: PaneLaunch.SandboxState?) -> Bool {
         guard let target else { return false }
         if !caller.allowNetwork && target.allowNetwork { return false }
+        if target.allowNetwork, let hosts = caller.hosts {
+            guard let theirs = target.hosts,
+                  AllowedHosts.parse(theirs).hosts.allowsNoMoreThan(AllowedHosts.parse(hosts).hosts) else { return false }
+        }
         guard let targetRoot = target.workspace else { return true }
         guard let root = caller.workspace else { return false }
         return Sandbox.isWithin(Sandbox.realPath(targetRoot), Sandbox.realPath(root))
@@ -69,7 +73,8 @@ public enum SandboxCaller {
     }
 
     public static let paneRefusal = "Not allowed from a sandboxed pane: it can act only on itself and on sandboxed panes "
-        + "confined at least as tightly (the same workspace or one inside it, and offline if it is)"
+        + "confined at least as tightly (the same workspace or one inside it, offline if it is, and limited to "
+        + "hosts it can reach if it is limited)"
 
     public static let childrenRefusal = "Not allowed from a sandboxed pane: it can wait only for its own workers"
 
@@ -77,6 +82,10 @@ public enum SandboxCaller {
     /// the workspace's code outside. Its checks do (`Verify.Confinement`).
     public static let proofRefusal = "Not allowed from a sandboxed pane: Cortland runs a proof's commands and takes its "
         + "screenshots outside the sandbox. Run them in this pane, and send what they showed"
+
+    /// Why Cortland doesn't start the site of a pane limited to listed hosts, as on Linux.
+    public static let listedSiteRefusal = "the agent's sandbox reaches only the hosts in allow_hosts, so its site can't run "
+        + "in it where a browser out here could reach it"
 
     // MARK: - Folders and files
 
@@ -105,15 +114,16 @@ public enum SandboxCaller {
     }
 
     /// The sandbox a split a sandboxed caller asks for never exceeds: the
-    /// workspace of the pane it splits, offline if the caller is.
+    /// workspace of the pane it splits, offline or limited to hosts as the caller is.
     public static func sandbox(splitting source: PaneLaunch.SandboxState, for caller: PaneLaunch.SandboxState) -> PaneLaunch.SandboxState {
-        PaneLaunch.SandboxState(root: source.root, allowNetwork: caller.allowNetwork, gitConfigProtected: source.gitConfigProtected)
+        PaneLaunch.SandboxState(root: source.root, allowNetwork: caller.allowNetwork, hosts: caller.hosts,
+                                gitConfigProtected: source.gitConfigProtected)
     }
 
     /// The same for a worktree of its own repository, once `worktreeRefusal`
     /// has nothing against it: the worktree is the workspace.
     public static func sandbox(worktree path: String, for caller: PaneLaunch.SandboxState) -> PaneLaunch.SandboxState {
-        PaneLaunch.SandboxState(root: Sandbox.realPath(path), allowNetwork: caller.allowNetwork,
+        PaneLaunch.SandboxState(root: Sandbox.realPath(path), allowNetwork: caller.allowNetwork, hosts: caller.hosts,
                                 gitConfigProtected: caller.gitConfigProtected)
     }
 

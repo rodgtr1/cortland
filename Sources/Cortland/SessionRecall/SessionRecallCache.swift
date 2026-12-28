@@ -67,6 +67,7 @@ nonisolated enum SessionRecallCache {
         claudeProjectsRoot: URL,
         codexSessionsRoot: URL,
         agyRoot: URL? = nil,
+        agySandboxes: [URL] = [],
         piSessionsRoot: URL? = nil,
         cacheURL: URL,
         fileManager: FileManager = .default
@@ -79,16 +80,20 @@ nonisolated enum SessionRecallCache {
             claudeProjectsRoot: claudeProjectsRoot,
             codexSessionsRoot: codexSessionsRoot,
             agyRoot: agyRoot,
+            agySandboxes: agySandboxes,
             piSessionsRoot: piSessionsRoot,
             fileManager: fileManager
         )
-        let summariesMTime = agyRoot.flatMap { summariesModificationDate(agyRoot: $0, fileManager: fileManager) }
+        var summariesMTimes: [String: Date] = [:]
+        for root in [agyRoot].compactMap({ $0 }) + agySandboxes {
+            summariesMTimes[root.path] = summariesModificationDate(agyRoot: root, fileManager: fileManager)
+        }
 
         var entries: [Entry] = []
         for log in logs {
             let path = log.url.path
             let mtime = fileModificationDate(of: log.url, fileManager: fileManager)
-            let indexMTime = log.agent == .agy ? summariesMTime : nil
+            let indexMTime = log.agent == .agy ? summariesMTimes[AgySessionLog.root(ofTranscript: log.url).path] : nil
 
             if let mtime,
                let cached = byPath[path],

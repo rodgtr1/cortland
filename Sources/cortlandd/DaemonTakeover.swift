@@ -146,6 +146,7 @@ extension DaemonServer {
         let typedIn = pendingMailEnters.contains { $0.sessionId == s.id }
         if s.hasUnsentInput || typedIn { agent["inputDraft"] = .bool(true) }
         if s.mailLeftover != nil || typedIn { agent["mailLeftover"] = .bool(true) }
+        if !s.refusedHosts.isEmpty { agent["refusedHosts"] = .object(s.refusedHosts.json) }
         obj["agentState"] = .object(agent)
         return obj
     }
@@ -236,6 +237,8 @@ extension DaemonServer {
         parkedApprovals.removeAll()
         for session in sessions.values {
             if session.master >= 0 { close(session.master) }
+            // The new daemon opens it at the same port.
+            closeProxy(session)
             session.master = -1
             session.pid = 0
             session.client = nil
@@ -458,6 +461,10 @@ extension DaemonServer {
             if agent["inputDraft"]?.boolValue == true { session.typedInput.markUnknown() }
             // What reached the box since isn't known: Cortland never presses Enter on it.
             if agent["mailLeftover"]?.boolValue == true { session.mailLeftover = MailLeftover(touched: true) }
+            session.refusedHosts = RefusedHosts(json: agent["refusedHosts"]?.objectValue ?? [:])
+            // What this turn has seen so far isn't known: only a network error on
+            // its screen can say a refusal stopped it.
+            session.networkTurn.restart(received: true)
         }
         if exited {
             if session.agentState == .working { session.agentState = .idle }
@@ -467,6 +474,12 @@ extension DaemonServer {
         // It runs already. A window notes it too, from the session's meta.
         do { try Self.rememberSandboxedCheckout(session.meta) } catch { DaemonLog.write("\(error)") }
         guard live else { return }
+        // Where its profile lets it go. Without it, it reaches nothing: never more.
+        do {
+            setProxy(try openProxy(session.meta)?.proxy, of: session)
+        } catch {
+            DaemonLog.write("pane \(session.paneId) is offline: \(error)")
+        }
         setNonBlockingCloseOnExec(session.master)
         watch(session.master, EVFILT_READ)
         // Not this daemon's child: kqueue still says when it exits, and the

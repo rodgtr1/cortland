@@ -899,6 +899,9 @@ extension DaemonServer {
     func queueWorkerEvent(child: String, type: String, state: String? = nil, exitCode: Int? = nil) -> Bool {
         let root = queueRootOf(parentOf[child])
         guard !root.isEmpty else { return false }
+        // A turn that's over, however it ended: what its sandbox's proxy saw in it
+        // says nothing about the next one.
+        defer { if type != "agent_state" || state == "done" { findSession(paneId: child)?.networkTurn.restart() } }
         guard let ref = taskOfWorker(paneId: child), let t = tasks[ref.id], !t.done else { return true }
         let w = t.workers[ref.index]
         queueRecordConversation(child)
@@ -930,6 +933,13 @@ extension DaemonServer {
                 queueRouteQuestion(root, &item, workerPane: child, question: question)
             }
         case "exit":
+            // An agent that gives up on a host its sandbox refused may exit rather
+            // than end its turn: the refusal is what to say, not the exit.
+            if (exitCode ?? -1) > 0, !Queue.deniedHost(item).isEmpty
+                || (item.state == .running && queueStoppedByHost(root, &item, pane: child)) {
+                queueTick(root)
+                return true
+            }
             if item.state == .blocked { Queue.apply(&item, .answer) }
             let was = item.state
             let reason = (exitCode ?? -1) < 0 ? "the worker ended" : "the worker exited (code \(exitCode ?? -1))"
@@ -980,10 +990,34 @@ extension DaemonServer {
         queueChanged(root)
     }
 
-    /// Its turn ended with no report: a usage limit pauses the runner; no
-    /// login, what its sandbox denied, or an API error blocks the item;
-    /// otherwise its idle clock starts.
+    /// The host refused by its sandbox that stopped the pane's turn, just over
+    /// (`NetworkTurn.stoppedBy`); empty when none did.
+    func queueRefusedHost(_ pane: String) -> String {
+        guard let s = findSession(paneId: pane), s.sandbox?.hosts != nil else { return "" }
+        return s.networkTurn.stoppedBy(screen: recentRead(of: s, since: nil, lineLimit: 20).text)
+    }
+
+    /// Blocks a running item whose worker one stopped, as "sandbox denied: <host>".
+    private func queueStoppedByHost(_ root: String, _ item: inout QueueItem, pane: String) -> Bool {
+        let host = queueRefusedHost(pane)
+        guard !host.isEmpty else { return false }
+        queueSkipCheckWait(&item)
+        guard Queue.apply(&item, .ask, reason: "\(Queue.sandboxReason): \(host)") else { return false }
+        _ = Queue.saveItem(Queue.queueDir(root), item)
+        logToTask(item.task, from: "Cortland", to: "you", kind: "note",
+                  text: "\(item.workerId) stopped after its sandbox refused \(host), which allow_hosts in config.toml "
+                    + "doesn't list. Add it there and run the item again, or tell the worker how to do without it.")
+        queueNeedsYou(root, item, pane: pane)
+        return true
+    }
+
+    /// Its turn ended with no report: no login, what its sandbox denied, or an
+    /// API error blocks the item; a usage limit pauses the runner; otherwise its
+    /// idle clock starts.
     func queueTurnEnded(_ root: String, _ item: inout QueueItem, pane: String) {
+        // First: the agent shows a refusal as a network or API error, and can't have
+        // hit a limit of a model it didn't reach.
+        if queueStoppedByHost(root, &item, pane: pane) { return }
         guard let s = findSession(paneId: pane) else { return }
         let screen = recentRead(of: s, since: nil, lineLimit: 20).text
         let run = queueRunner(root)

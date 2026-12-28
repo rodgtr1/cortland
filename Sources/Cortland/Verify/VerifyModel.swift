@@ -78,6 +78,12 @@ final class VerifyModel {
         }
     }
 
+    /// Runs `work` on the main thread after what's running now.
+    private static let later: Verify.Later = { work in
+        nonisolated(unsafe) let run = work
+        DispatchQueue.main.async { run() }
+    }
+
     /// "off" (nothing to run), "checking" (looking up, off the main thread,
     /// whether the repository's verify.toml was made here or fetched: nothing
     /// runs yet, and a turn, Run Checks or cortland-ctl verify meanwhile
@@ -823,10 +829,8 @@ final class VerifyModel {
             Verify.CheckRunner.Options(commands: run.commands, directory: root, environment: run.environment,
                                        timeoutSeconds: r.settings.timeoutSeconds,
                                        lockWaitSeconds: r.settings.lockWaitSeconds),
-            spawn: run.confinement?.spawner(environment.spawn) ?? environment.spawn, later: { work in
-                nonisolated(unsafe) let run = work
-                DispatchQueue.main.async { run() }
-            })
+            spawn: run.confinement?.spawner(environment.spawn, later: Self.later, runProxy: EgressLoop.runOnMain) ?? environment.spawn,
+            later: Self.later)
         runner.onChange = { [weak self, weak run, weak runner] in
             guard let self, let run, let runner, self.roots[root]?.run === run else { return }
             self.roots[root]?.checks = runner.checks
@@ -1158,11 +1162,8 @@ final class VerifyModel {
         let run = Verify.BaselineRun(
             directory: dir, commands: commands, through: through, timeoutSeconds: r.settings.timeoutSeconds,
             lockWaitSeconds: r.settings.lockWaitSeconds, environment: env, sandboxed: confinement != nil,
-            spawn: confinement?.spawner(environment.spawn) ?? environment.spawn,
-            git: Self.backgroundGit(dir), later: { work in
-                nonisolated(unsafe) let task = work
-                DispatchQueue.main.async { task() }
-            })
+            spawn: confinement?.spawner(environment.spawn, later: Self.later, runProxy: EgressLoop.runOnMain) ?? environment.spawn,
+            git: Self.backgroundGit(dir), later: Self.later)
         baselines[dir] = run
         run.start { [weak self, weak run] outcome in
             if let self, let run, self.baselines[dir] === run { self.baselines[dir] = nil }

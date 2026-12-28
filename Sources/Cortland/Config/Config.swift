@@ -449,13 +449,29 @@ enabled = true
 # [sandbox]
 # Experimental, and not finished. cortland-ctl pane split --sandbox starts a
 #   sandboxed pane. Its shell and agents write only its repository or worktree,
-#   temporary folders, caches and agent state (~/.claude, ~/.codex, ...), and
-#   never read ~/.ssh, ~/.aws, ~/.gnupg, your keychains or other credentials.
-#   Programs that use SecureTransport, Apple's older TLS library, can't open
+#   temporary folders, caches and agent state (~/.claude, ~/.gemini, ...), and
+#   never read ~/.ssh, ~/.aws, ~/.gnupg, your keychains or the other known
+#   credential folders, unless you add them below. The rest of your files stay
+#   readable, among them:
+#   - agents' own folders (~/.claude, ~/.gemini, ...), with their logins. Of
+#     Claude Code's, Codex's, agy's and Pi's conversations, only this project's;
+#     of the older Gemini CLI's, all;
+#   - shell startup files and tools' settings (~/.config/git/config,
+#     ~/.cargo/config.toml, ~/.npmrc, ...), with any secrets in them, .env files,
+#     and a token embedded in a git remote's URL. Logins those tools save in a
+#     file of their own (~/.config/git/credentials, ~/.cargo/credentials.toml,
+#     ...) stay out;
+#   - your user-level MCP servers' settings from ~/.claude.json, with their env
+#     and headers. Your other projects' entries there stay out.
+# A linked worktree shares its repository's .git: config and hooks are
+#   read-only, but an agent can still change other branches there.
+# Programs that use SecureTransport, Apple's older TLS library, can't open
 #   https in a sandbox.
 # Sandboxed Claude can't read the login keychain, so log in once with /login in
 #   a sandboxed pane. The login is saved in ~/.claude/.credentials.json, and
 #   every later sandboxed pane and queue worker uses it.
+# Codex and agy use folders of the project's own in a sandbox, with copies of
+#   their logins (agy's from the keychain). Sign in to them outside.
 # macOS can't start a sandbox inside another, so a tool that starts its own, as
 #   SwiftPM does, fails there: turn that tool's sandbox off, or run it
 #   unsandboxed. Cortland does it for swift build, test, run and package.
@@ -467,17 +483,35 @@ enabled = true
 #   are approved without review (always_ask still asks).
 #   With approval mode "ask", agents started there also run in "auto".
 # auto_approve = true
-# allow_network: true | false. Sandboxed panes keep network access.
+# allow_network: true | false. Sandboxed panes keep network access, so an agent
+#   misled by something it reads could send out anything it can read. They also
+#   reach services on this machine's localhost and the local network (databases,
+#   dev servers, Ollama). false stops all of this, but a cloud agent then can't
+#   work.
 # allow_network = true
+# allow_hosts: with the network on, the only hosts sandboxed panes can reach.
+#   Without this key (as here) they reach any. [] allows none. Entries are
+#   "example.com" (port 443), "example.com:8443" or "*.example.com" (names below
+#   it, not itself), never an address. Such a pane has no localhost or local
+#   network, no SSH and no plain http://: programs go through a proxy that
+#   HTTPS_PROXY points to. A listed host can still receive anything the agent
+#   can read, so list few. It applies to panes started from then on, and to
+#   their checks. The README lists the hosts each agent needs. For example:
+# allow_hosts = ["api.anthropic.com", "platform.claude.com"]
 # extra_rw, extra_ro: more paths to write or read, e.g. ["~/notes"]. ~ is your
-#   home.
+#   home. A saved login (above) is only readable when you name the file itself,
+#   not its folder. "~/.claude/projects" shows every project's Claude Code
+#   conversations; "~/.codex" in extra_rw, every project's Codex ones.
 # extra_rw = []
 # extra_ro = []
 # env: environment variables passed in. Only an allowlist (PATH, HOME, LANG,
 #   TERM, ...) gets into a sandbox, so tokens in your environment stay out;
 #   name any an agent needs, e.g. ["ANTHROPIC_API_KEY"].
 # env = []
-# Per-repository settings, for its worktrees too. The first that matches is used:
+# Per-repository settings, for its worktrees too. The first that matches is used.
+#   It adds extra_rw, extra_ro, env and allow_hosts (if only the profile has
+#   allow_hosts, that is the whole list), and allow_network off keeps its panes
+#   offline:
 # [[sandbox.profile]]
 # path = "~/Repos/site"
 # extra_rw = []

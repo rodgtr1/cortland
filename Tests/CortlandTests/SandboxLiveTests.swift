@@ -1,5 +1,6 @@
-import CortlandCore
 import XCTest
+@testable import Cortland
+@testable import CortlandCore
 
 /// Commands run under the real profile with sandbox-exec, in a temporary home.
 /// macOS doesn't allow a sandbox in a sandbox, so these are skipped where the
@@ -41,9 +42,11 @@ final class SandboxLiveTests: XCTestCase {
         try fixture.makeFolder(home + "/notes")
         try assertWorks("echo two > file.txt && mkdir sub && echo x > sub/new && rm -r sub")
         XCTAssertEqual(fixture.read(fixture.workspace + "/file.txt"), "two\n")
-        try assertWorks("echo x > \"$TMPDIR/t\" && echo x > ~/Library/Caches/c && echo x > ~/.claude/history.jsonl && echo {} > ~/.claude.json")
-        try assertWorks("echo {} > \"$TMPDIR/j\" && mv \"$TMPDIR/j\" ~/.claude.json")
-        try assertWorks("mkdir ~/.cache ~/.pi && echo x > ~/.cache/c && echo x > /dev/null")
+        try assertWorks("echo x > \"$TMPDIR/t\" && echo x > ~/Library/Caches/c && echo x > ~/.claude/stats-cache.json")
+        try assertDenied("echo {} > ~/.claude.json")
+        try assertWorks("mkdir ~/.cache && echo x > ~/.cache/c && echo x > /dev/null")
+        try assertDenied("mkdir ~/.codex")
+        try assertDenied("mkdir -p ~/.gemini/antigravity-cli")
         try assertDenied("echo x > ~/outside")
         try assertDenied("echo x > ~/notes/n")
         try assertDenied("echo x > ~/.zshrc")
@@ -60,6 +63,423 @@ final class SandboxLiveTests: XCTestCase {
         let extra = fixture.sandbox(ro: ["~/.ssh"])
         try assertWorks("cat ~/.ssh/id_test", extra)
         try assertDenied("echo x > ~/.ssh/config", extra)
+    }
+
+    /// Logins saved in tools' folders can't be read by any path, while the
+    /// settings beside them can, in the same sandbox.
+    func testSavedLoginsCannotBeRead() throws {
+        let home = fixture.home, node = ".nvm/versions/node/v24"
+        // Each login, and a file beside it that must stay readable.
+        let files = [
+            (".cargo/credentials.toml", ".cargo/config.toml"), (".cargo/credentials", ".cargo/config.toml"),
+            (".config/git/credentials", ".config/git/config"),
+            (".config/mise/github_tokens.toml", ".config/mise/config.toml"), (".config/mise/gitlab_tokens.toml", ".config/mise/config.toml"),
+            (".config/mise/forgejo_tokens.toml", ".config/mise/config.toml"), (".config/mise/age.txt", ".config/mise/config.toml"),
+            (".asdf/installs/rust/1.90/credentials.toml", ".asdf/installs/rust/1.90/config.toml"),
+            (".asdf/installs/rust/1.90/credentials", ".asdf/installs/rust/1.90/config.toml"),
+            (".npm-global/etc/npmrc", ".npm-global/lib/x"), (node + "/etc/npmrc", node + "/bin/node"),
+            (".local/share/mise/installs/node/24/etc/npmrc", ".local/share/mise/installs/node/24/bin/node"),
+            (".local/share/fnm/node-versions/v24/installation/etc/npmrc", ".local/share/fnm/node-versions/v24/installation/bin/node"),
+            (".fnm/node-versions/v24/installation/etc/npmrc", ".fnm/node-versions/v24/installation/bin/node"),
+            ("Library/Application Support/fnm/node-versions/v24/installation/etc/npmrc",
+             "Library/Application Support/fnm/node-versions/v24/installation/bin/node"),
+            (".volta/tools/image/node/24/etc/npmrc", ".volta/tools/image/node/24/bin/node"),
+            (".asdf/installs/nodejs/24/etc/npmrc", ".asdf/installs/nodejs/24/bin/node"),
+            (".local/share/pnpm/nodejs/24/etc/npmrc", ".local/share/pnpm/nodejs/24/bin/node"),
+            ("Library/pnpm/nodejs/24/etc/npmrc", "Library/pnpm/nodejs/24/bin/node"),
+        ]
+        for (login, settings) in files {
+            try fixture.write("LOGIN-SECRET\n", to: home + "/" + login)
+            try fixture.write("SETTINGS\n", to: home + "/" + settings)
+        }
+        func assertHidden(_ sandbox: Sandbox, line: UInt = #line) throws {
+            let script = files.map { "cat ~/'\($0)' 2>&1 | grep -o 'Operation not permitted'; cat ~/'\($1)'" }.joined(separator: "\n")
+            XCTAssertEqual(try sh(script, sandbox).output.split(separator: "\n"),
+                           files.flatMap { _ in ["Operation not permitted", "SETTINGS"] }, line: line)
+            // Everything that can be read, so also by another name.
+            let all = try sh("grep -rs LOGIN-SECRET \"$HOME\"; grep -rs -m1 SETTINGS ~/.cargo; echo RAN", sandbox).output
+            XCTAssertTrue(all.contains("config.toml:SETTINGS") && all.hasSuffix("RAN\n"), all, line: line)
+            XCTAssertFalse(all.contains("LOGIN-SECRET"), all, line: line)
+        }
+        let plain = fixture.sandbox()
+        try assertHidden(plain)
+        // One saved again, as git and cargo do it: a new file put in its place.
+        for login in [".config/git/credentials", ".cargo/credentials.toml"] {
+            try fixture.run(["/bin/rm", home + "/" + login])
+            XCTAssertNotEqual(try sh("cat ~/\(login)", plain).status, 0)
+            try fixture.write("LOGIN-SECRET\n", to: home + "/" + login)
+        }
+        try assertHidden(plain)
+        // The folder around one doesn't open it, nor does a workspace that holds it.
+        try assertHidden(fixture.sandbox(rw: ["~/.cargo", "~/.config"], ro: ["~/.nvm", "~/.local"]))
+        try assertHidden(fixture.sandbox(home + "/.config"))
+        try assertWorks("echo x > ~/.cargo/new", fixture.sandbox(rw: ["~/.cargo"]))
+        try assertDenied("mv ~/.cargo/credentials.toml ~/.cargo/c", fixture.sandbox(rw: ["~/.cargo"]))
+        // Naming the file does, and only it.
+        for (login, _) in files {
+            let named = fixture.sandbox(ro: ["~/" + login])
+            XCTAssertEqual(try sh("cat ~/'\(login)'", named).output, "LOGIN-SECRET\n", login)
+            try assertDenied("echo x >> ~/'\(login)'", named)
+            try assertDenied("cat ~/\(login == files[0].0 ? files[1].0 : files[0].0)", named)
+        }
+        try assertWorks("echo LOGIN-SECRET > ~/.cargo/credentials", fixture.sandbox(rw: ["~/.cargo/credentials"]))
+
+        // As dotfile managers have them: a link to the file, and to its folder.
+        let kept = fixture.home + "/dotfiles"
+        try fixture.makeFolder(kept)
+        for name in [".cargo/credentials.toml", ".config/git"] {
+            let target = kept + "/" + (name as NSString).lastPathComponent
+            try FileManager.default.moveItem(atPath: home + "/" + name, toPath: target)
+            try FileManager.default.createSymbolicLink(atPath: home + "/" + name, withDestinationPath: target)
+        }
+        for sandbox in [fixture.sandbox(), fixture.sandbox(kept), fixture.sandbox(ro: ["~/dotfiles"])] {
+            try assertHidden(sandbox)
+            try assertDenied("cat ~/dotfiles/credentials.toml", sandbox)
+            try assertDenied("cat ~/dotfiles/git/credentials", sandbox)
+        }
+        for login in [".cargo/credentials.toml", ".config/git/credentials"] {
+            for named in [fixture.sandbox(ro: ["~/" + login]), fixture.sandbox(rw: ["~/" + login])] {
+                XCTAssertEqual(try sh("cat ~/\(login)", named).output, "LOGIN-SECRET\n", login)
+            }
+        }
+    }
+
+    /// As a pane is really started: Claude Code's state has this project and
+    /// the person's own MCP servers, and no other project.
+    func testClaudeStateHasOnlyThisProject() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        let home = fixture.home, repo = fixture.workspace, other = home + "/OTHER-PROJECT"
+        let state = home + "/.claude.json", backup = home + "/.claude/backups/.claude.json.backup.1"
+        func server(_ secret: String) -> [String: Any] { ["s": ["command": "x", "env": ["TOKEN": secret]]] }
+        let real = String(decoding: try JSONSerialization.data(withJSONObject: [
+            "numStartups": 7, "mcpServers": server("USER-LEVEL"),
+            "githubRepoPaths": ["me/mine": [repo, other], "me/other": [other]], "otherHostRepoPaths": ["me/other": other],
+            "projects": [
+                repo: ["mcpServers": server("MINE"), "hasTrustDialogAccepted": true],
+                repo + "/src": ["note": "SUBFOLDER"], repo + "-2": ["mcpServers": server("OTHER-SECRET")],
+                other: ["mcpServers": server("OTHER-SECRET"), "hasTrustDialogAccepted": true],
+                home: ["mcpServers": server("OTHER-SECRET"), "hasTrustDialogAccepted": true],
+            ],
+        ] as [String: Any]), as: UTF8.self)
+        try fixture.makeFolder(repo + "/src")
+        try fixture.write("{}\n", to: home + "/.claude/settings.json")
+
+        func start(_ content: String, in folder: String, _ script: String) throws -> (output: String, folder: String) {
+            try fixture.write(content, to: state)
+            try fixture.write(content, to: backup)
+            let plan = PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: folder, homeDirectory: home,
+                command: ["/bin/sh", "-c", script],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)))
+            let result = try fixture.run(["/usr/bin/env", "-i"] + plan.environment + [plan.executable] + plan.args, in: folder)
+            XCTAssertEqual(fixture.read(state), content, "never the real file")
+            XCTAssertEqual(fixture.read(backup), content)
+            return (result.output, try XCTUnwrap(Sandbox.claudeFolder(in: plan.sandboxRules)))
+        }
+        let show = "echo START; cat \"$CLAUDE_CONFIG_DIR/.claude.json\""
+        for folder in [repo, repo + "/src", linked] {
+            let (output, own) = try start(real, in: folder, show)
+            XCTAssertFalse(output.contains("OTHER"), output)
+            let json = try XCTUnwrap(output.range(of: "START\n")).upperBound
+            let got = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(output[json...].utf8)) as? [String: Any])
+            XCTAssertEqual(got["numStartups"] as? Int, 7)
+            XCTAssertEqual(got["mcpServers"] as? NSDictionary, server("USER-LEVEL") as NSDictionary)
+            let kept = try XCTUnwrap(got["projects"] as? [String: NSDictionary])
+            XCTAssertEqual(kept[repo], ["mcpServers": server("MINE"), "hasTrustDialogAccepted": true] as NSDictionary, folder)
+            XCTAssertEqual(kept[home], ["hasTrustDialogAccepted": true], "of a folder around it, only that it's trusted")
+            XCTAssertEqual(Set(kept.keys), Set([repo, home] + (folder == linked ? [] : [repo + "/src"])))
+            XCTAssertEqual(got["githubRepoPaths"] as? NSDictionary, ["me/mine": [repo]])
+            XCTAssertNil(got["otherHostRepoPaths"])
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: own + "/.claude/.claude.json")[.posixPermissions] as? Int, 0o600)
+        }
+        // The home folder is no workspace: no project's settings.
+        let atHome = try start(real, in: home, show).output
+        XCTAssertTrue(atHome.contains("USER-LEVEL"), atHome)
+        XCTAssertFalse(atHome.contains("MINE") || atHome.contains("SUBFOLDER"), atHome)
+
+        // Beside the copy: the real files, their backups and another pane's
+        // folder are out of reach, and settings are read but not replaced.
+        let (_, elsewhere) = try start(real, in: repo, "true")
+        let (output, own) = try start(real, in: repo, """
+        cd "$CLAUDE_CONFIG_DIR" && /bin/pwd -P
+        for f in "$HOME/.claude.json" "$HOME/.claude/backups/.claude.json.backup.1" '\(elsewhere)/.claude/.claude.json'; do
+          cat "$f" 2>&1 | grep -c 'Operation not permitted'; done
+        ls '\((elsewhere as NSString).deletingLastPathComponent)' 2>&1 | grep -c 'Operation not permitted'
+        cat settings.json
+        rm settings.json 2>&1 | grep -c 'Operation not permitted'
+        echo '{"saved":1}' > new && mv new .claude.json && cat .claude.json
+        mkdir -p shell-snapshots backups && echo x > shell-snapshots/s && echo prompt >> history.jsonl && echo SAVED
+        """)
+        XCTAssertEqual(output, own + "/.claude\n1\n1\n1\n1\n{}\n1\n{\"saved\":1}\nSAVED\n")
+        // These are the pane's own.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/.claude/history.jsonl"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/.claude/shell-snapshots"))
+
+        // Unreadable: nothing of it goes in, and the pane says so.
+        for broken in [String(real.dropLast(5)), "[\"OTHER-SECRET\"]", ""] {
+            let output = try start(broken, in: repo, show).output
+            XCTAssertTrue(output.contains("without your settings from ~/.claude.json, which couldn't be read"), output)
+            XCTAssertTrue(output.hasSuffix("START\n{}\n"), output)
+        }
+    }
+
+    /// As panes are really started, in two projects and a linked worktree: each has
+    /// its own Claude Code and Pi conversations and prompts, and no other project's.
+    func testConversationsAreOnlyThisProjects() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other"
+        try fixture.makeRepository()
+        let tree = try fixture.makeWorktree()
+        for folder in [app + "/src", app + "/new", app + "/old", app + "-old", app + "/x", app + ".x", other, home + "/.pi/agent"] {
+            try fixture.makeFolder(folder)
+        }
+        typealias Agent = SandboxSessions.Agent
+        func file(_ agent: Agent, _ cwd: String, _ id: String) -> String {
+            home + "/" + agent.store + "/" + agent.name(cwd) + "/" + id + ".jsonl"
+        }
+        func line(_ cwd: String, _ text: String) -> String { "{\"cwd\":\"\(cwd)\",\"text\":\"\(text)\"}\n" }
+        for (cwd, text) in [(app, "MINE-ROOT"), (app + "/src", "MINE-SRC"), (tree, "TREE"), (other, "OTHER"), (app + "-old", "SIMILAR"),
+                            (home + "/work_b", "GONE")] {  // no longer on disk
+            for agent in Agent.allCases { try fixture.write(line(cwd, text), to: file(agent, cwd, text)) }
+        }
+        // app.x has the name of app/x: one folder for both.
+        XCTAssertEqual(Agent.claude.name(app + ".x"), Agent.claude.name(app + "/x"))
+        try fixture.write(line(app + ".x", "DOT"), to: file(.claude, app + ".x", "dot"))
+        // A path with the very name of the workspace's shares its folder.
+        let twin = (home as NSString).deletingLastPathComponent + "/home-work"
+        XCTAssertEqual(Agent.claude.name(twin), Agent.claude.name(app))
+        try fixture.write(line(twin, "TWIN"), to: file(.claude, twin, "twin"))
+        let twinResult = (file(.claude, twin, "twin") as NSString).deletingPathExtension + "/tool-results/1.txt"
+        try fixture.write("TWIN", to: twinResult)
+        let memory = home + "/.claude/projects/" + Agent.claude.name(app) + "/memory/MEMORY.md"
+        try fixture.write("MEMORY-MAIN\n", to: memory)
+        let history = [("OTHER-PROMPT", other), ("MY-PROMPT", app), ("SIMILAR-PROMPT", app + "-old"), ("TREE-PROMPT", tree)]
+            .map { "{\"display\":\"\($0)\",\"project\":\"\($1)\"}\n" }.joined()
+        try fixture.write(history, to: home + "/.claude/history.jsonl")
+        for item in ["file-history/s", "paste-cache", "plans", "tasks/s", "sessions", "jobs"] {
+            try fixture.write("STATE-OF-ALL\n", to: home + "/.claude/" + item + "/f")
+        }
+
+        var config = SandboxConfig()
+        func pane(_ folder: String, _ script: String) throws -> (status: Int32, output: String) {
+            let plan = PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: folder, homeDirectory: home,
+                command: ["/bin/sh", "-c", script],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: config, daemonSocketPath: fixture.daemonSocket)))
+            let result = try fixture.run(["/usr/bin/env", "-i"] + plan.environment + [plan.executable] + plan.args, in: folder)
+            Sandbox.removeClaudeFolder(in: plan.sandboxRules)  // what cortlandd does when it ends
+            return result
+        }
+        // Through the agents' folders and by the real paths.
+        let everything = """
+        for d in "$CLAUDE_CONFIG_DIR" "$PI_CODING_AGENT_DIR" ~/.claude ~/.pi; do ls -RAL "$d"; find -L "$d" -type f -exec cat {} +; done 2>/dev/null; true
+        """
+        let words = ["MINE-ROOT", "MINE-SRC", "TREE", "OTHER", "SIMILAR", "GONE", "DOT", "TWIN", "MEMORY-MAIN", "MY-PROMPT",
+                     "OTHER-PROMPT", "SIMILAR-PROMPT", "TREE-PROMPT", "STATE-OF-ALL"]
+        func seen(_ folder: String) throws -> Set<String> {
+            let output = try pane(folder, everything).output
+            if folder != other, config.extraReadOnly.isEmpty, config.extraReadWrite.isEmpty {
+                XCTAssertFalse(output.contains(Agent.claude.name(other)), "not even its name: \(output)")
+            }
+            return Set(words.filter { word in output.contains(word + "\"") || output.contains(word + "\n") })
+        }
+        XCTAssertEqual(try seen(app), ["MINE-ROOT", "MINE-SRC", "MEMORY-MAIN", "MY-PROMPT"])
+        XCTAssertEqual(try seen(app + "/src"), ["MINE-ROOT", "MINE-SRC", "MEMORY-MAIN", "MY-PROMPT"])
+        XCTAssertEqual(try seen(other), ["OTHER", "OTHER-PROMPT"])
+        // A worktree: its own, and of the main checkout only Claude Code's memory.
+        XCTAssertEqual(try seen(tree), ["TREE", "TREE-PROMPT", "MEMORY-MAIN"])
+        XCTAssertEqual(try seen(home), [], "no workspace, so no project's")
+        XCTAssertEqual(try pane(tree, "echo KEPT >> '\(memory)'").status, 0)
+        XCTAssertEqual(fixture.read(memory), "MEMORY-MAIN\nKEPT\n")
+
+        // By name, the others can't be read, written, replaced or listed.
+        for path in [file(.claude, other, "OTHER"), file(.pi, other, "OTHER"), file(.claude, app + "-old", "SIMILAR"),
+                     file(.claude, app + ".x", "dot"), file(.claude, twin, "twin"), twinResult, home + "/.claude/plans/f",
+                     home + "/.claude/history.jsonl"] {
+            for script in ["cat '\(path)'", "echo x >> '\(path)'", "rm '\(path)'", "ln '\(path)' ./copy"] {
+                let result = try pane(app, script)
+                XCTAssertNotEqual(result.status, 0, script)
+                XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)")
+            }
+        }
+        XCTAssertTrue(try pane(app, "ls ~/.claude/projects; ls ~/.pi/agent/sessions").output.components(separatedBy: "not permitted").count == 3)
+        XCTAssertNotEqual(try pane(app, "ln -s ~/other ~/.claude/projects/planted").status, 0)
+        XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), history)
+
+        // An addition is in the real file at once.
+        for agent in Agent.allCases {
+            let folder = agent == .claude ? "\"$CLAUDE_CONFIG_DIR\"/projects/" : "\"$PI_CODING_AGENT_DIR\"/sessions/"
+            XCTAssertEqual(try pane(app, "echo MORE >> \(folder)'\(agent.name(app))/MINE-ROOT.jsonl' && tail -1 '\(file(agent, app, "MINE-ROOT"))'").output, "MORE\n")
+            // One begun in a folder without any yet: there once the pane has ended, and in the next pane.
+            let begin = "mkdir -p \(folder)'\(agent.name(app + "/new"))' && echo '\(line(app + "/new", "LATER").dropLast())' > \(folder)'\(agent.name(app + "/new"))/later.jsonl'"
+            XCTAssertEqual(try pane(app, begin).output, "")
+            XCTAssertEqual(fixture.read(file(agent, app + "/new", "later")), line(app + "/new", "LATER"))
+            XCTAssertEqual(try pane(app, "cat \(folder)'\(agent.name(app + "/new"))/later.jsonl'").output, line(app + "/new", "LATER"))
+        }
+
+        // The person's extras open what's hidden, in the agents' folders too.
+        config.extraReadOnly = [(file(.claude, other, "OTHER") as NSString).deletingLastPathComponent, "~/.claude/plans"]
+        XCTAssertEqual(try pane(app, "cd \"$CLAUDE_CONFIG_DIR\" && cat 'projects/\(Agent.claude.name(other))/OTHER.jsonl' plans/f").output,
+                       line(other, "OTHER") + "STATE-OF-ALL\n")
+        XCTAssertNotEqual(try pane(app, "echo x >> '\(file(.claude, other, "OTHER"))'").status, 0)
+        XCTAssertEqual(try seen(app), ["MINE-ROOT", "MINE-SRC", "MEMORY-MAIN", "MY-PROMPT", "OTHER", "STATE-OF-ALL"])
+        config.extraReadOnly = ["~/.claude"]
+        XCTAssertEqual(try seen(app), ["MINE-ROOT", "MINE-SRC", "MEMORY-MAIN", "MY-PROMPT"], "not enough")
+        config.extraReadOnly = []
+        config.extraReadWrite = ["~/.claude/projects", "~/.claude/history.jsonl"]
+        XCTAssertEqual(try seen(app).subtracting(["STATE-OF-ALL"]), Set(words).subtracting(["STATE-OF-ALL"]))
+        XCTAssertEqual(try pane(app, "cd \"$CLAUDE_CONFIG_DIR\" && echo MORE >> 'projects/\(Agent.claude.name(other))/OTHER.jsonl'").status, 0)
+        XCTAssertEqual(fixture.read(file(.claude, other, "OTHER")), line(other, "OTHER") + "MORE\n")
+    }
+
+    /// Panes in two projects, both open before either agent has ever been used:
+    /// what one then begins, the other can't read or change.
+    func testConversationsAreOnlyThisProjectsFromTheFirst() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other"
+        try FileManager.default.removeItem(atPath: home + "/.claude")
+        try fixture.makeFolder(other)
+        func open(_ folder: String) -> PaneLaunch.Plan {
+            PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: folder, homeDirectory: home,
+                command: ["/bin/sh", "-c", "eval \"$SCRIPT\""],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)))
+        }
+        func run(_ script: String, _ pane: PaneLaunch.Plan) throws -> (status: Int32, output: String) {
+            try fixture.run(["/usr/bin/env", "-i"] + pane.environment + ["SCRIPT=" + script, pane.executable] + pane.args,
+                            in: pane.workingDirectory)
+        }
+        let first = open(app), second = open(other)
+        // Nor can the second lead what the first begins into its own workspace, by a
+        // link where an agent's folder will be, or by a folder that holds one.
+        let trap = other + "/trap"
+        try fixture.makeFolder(trap)
+        for script in [
+            "ln -s '\(trap)' ~/.claude", "ln -s '\(trap)' ~/.pi", "mkdir ~/.claude", "mkdir -p ~/.pi/agent",
+            "mkdir ~/.pi; ln -s '\(trap)' ~/.pi/agent", "mkdir ~/.pi; ln -s '\(trap)' link; mv link ~/.pi/agent",
+            "mkdir pi; ln -s '\(trap)' pi/agent; mv pi ~/.pi", "mkdir claude; ln -s '\(trap)' claude/projects; mv claude ~/.claude",
+        ] {
+            let result = try run(script, second)
+            XCTAssertNotEqual(result.status, 0, script)
+            XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)")
+        }
+        // With ~/.pi there and nothing in it.
+        try fixture.makeFolder(home + "/.pi")
+        for script in ["ln -s '\(trap)' ~/.pi/agent", "ln -s '\(trap)' ~/.pi/AGENT", "ln -s '\(trap)' link2; mv link2 ~/.pi/agent",
+                       "mkdir agent; ln -s '\(trap)' agent/sessions; mv agent ~/.pi/agent", "rmdir ~/.pi"] {
+            let result = try run(script, second)
+            XCTAssertNotEqual(result.status, 0, script)
+            XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: home + "/.pi"), [])
+        for (agent, folder) in [(SandboxSessions.Agent.claude, "\"$CLAUDE_CONFIG_DIR\"/projects"), (.pi, "\"$PI_CODING_AGENT_DIR\"/sessions")] {
+            let file = folder + "/" + agent.name(app) + "/a.jsonl", real = home + "/" + agent.store + "/" + agent.name(app) + "/a.jsonl"
+            XCTAssertEqual(try run("mkdir -p \(folder)/\(agent.name(app)) && echo '{\"cwd\":\"\(app)\"}' > \(file)", first).output, "")
+            // The first pane has reported it, so it's in the real place.
+            let own = try XCTUnwrap(Sandbox.claudeFolder(in: first.sandboxRules)) + "/" + agent.store + "/" + agent.name(app) + "/a.jsonl"
+            XCTAssertEqual(Sandbox.realTranscript(own, in: first.sandboxRules), real)
+            for path in [real, own] {
+                for script in ["cat '\(path)'", "echo x >> '\(path)'", "rm '\(path)'"] {
+                    let result = try run(script, second)
+                    XCTAssertNotEqual(result.status, 0, script)
+                    XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)")
+                }
+            }
+            // Resumed where it began, and in a later pane, it's the same file.
+            XCTAssertEqual(try run("echo again >> \(file)", first).output, "")
+            let later = open(app)
+            XCTAssertEqual(try run("echo later >> \(file); cat \(file)", later).output, "{\"cwd\":\"\(app)\"}\nagain\nlater\n")
+            XCTAssertEqual(try run("cat \(file)", first).output, "{\"cwd\":\"\(app)\"}\nagain\nlater\n")
+            Sandbox.removeClaudeFolder(in: later.sandboxRules)
+            XCTAssertEqual(Sandbox.realPath(real), real, "through no link")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: trap), [])
+    }
+
+    /// Claude Code's first use, in a pane started before there's a ~/.claude: its
+    /// conversation and prompt are in the real place once the pane's folder is gone,
+    /// and the conversation goes on in the next pane.
+    func testTheFirstConversationAndPromptOutlastThePane() throws {
+        let home = fixture.home, app = fixture.workspace
+        try FileManager.default.removeItem(atPath: home + "/.claude")
+        func pane(_ script: String) throws -> (output: String, rules: [Sandbox.Rule]) {
+            let plan = PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: app, homeDirectory: home,
+                command: ["/bin/sh", "-c", script],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)))
+            let result = try fixture.run(["/usr/bin/env", "-i"] + plan.environment + [plan.executable] + plan.args, in: app)
+            return (result.output, plan.sandboxRules)
+        }
+        let name = SandboxSessions.Agent.claude.name(app), id = "0f9a3c1e-first"
+        let talk = "{\"cwd\":\"\(app)\",\"sessionId\":\"\(id)\"}\n"
+        let prompt = "{\"display\":\"FIRST-PROMPT\",\"project\":\"\(app)\",\"sessionId\":\"\(id)\"}\n"
+        let transcript = "projects/\(name)/\(id).jsonl"
+        let first = try pane("""
+        cd "$CLAUDE_CONFIG_DIR" && mkdir -p 'projects/\(name)' && printf '%s\\n' '\(talk.dropLast())' > '\(transcript)' \
+          && printf '%s\\n' '\(prompt.dropLast())' >> history.jsonl && echo WRITTEN
+        """)
+        XCTAssertEqual(first.output, "WRITTEN\n")
+        let own = try XCTUnwrap(Sandbox.claudeFolder(in: first.rules))
+        Sandbox.removeClaudeFolder(in: first.rules)  // what cortlandd does when the pane's program ends
+        XCTAssertFalse(FileManager.default.fileExists(atPath: own), "its folder is gone")
+
+        // Where Claude Code outside looks, to resume it or show the prompt.
+        XCTAssertEqual(fixture.read(home + "/.claude/" + transcript), talk)
+        XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), prompt)
+        XCTAssertEqual(Sandbox.realPath(home + "/.claude/" + transcript), home + "/.claude/" + transcript, "through no link")
+        // Resumed in a later pane: the same file, with the prompt among this workspace's.
+        let later = try pane("""
+        cd "$CLAUDE_CONFIG_DIR" && echo '{"resumed":1}' >> '\(transcript)' && cat '\(transcript)' history.jsonl
+        """)
+        XCTAssertEqual(later.output, talk + "{\"resumed\":1}\n" + prompt)
+        Sandbox.removeClaudeFolder(in: later.rules)
+        XCTAssertEqual(fixture.read(home + "/.claude/" + transcript), talk + "{\"resumed\":1}\n")
+        XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), prompt)
+    }
+
+    /// Claude Code's memory of the main checkout, first written in a linked worktree's
+    /// pane before there's a ~/.claude: there for the main checkout, and for the
+    /// worktree's next pane, as one file.
+    func testAWorktreesFirstMemoryIsTheMainCheckouts() throws {
+        let home = fixture.home, app = fixture.workspace
+        try FileManager.default.removeItem(atPath: home + "/.claude")
+        try fixture.makeRepository()
+        let tree = try fixture.makeWorktree()
+        func pane(_ folder: String, _ script: String) throws -> String {
+            let plan = PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: folder, homeDirectory: home,
+                command: ["/bin/sh", "-c", script],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)))
+            let result = try fixture.run(["/usr/bin/env", "-i"] + plan.environment + [plan.executable] + plan.args, in: folder)
+            Sandbox.removeClaudeFolder(in: plan.sandboxRules)  // what cortlandd does when it ends
+            return result.output
+        }
+        let main = SandboxSessions.Agent.claude.name(app)
+        let memory = "projects/\(main)/memory/MEMORY.md", real = home + "/.claude/" + memory
+        XCTAssertEqual(try pane(tree, """
+        cd "$CLAUDE_CONFIG_DIR" && mkdir -p 'projects/\(main)/memory' && echo FIRST > '\(memory)' && echo WRITTEN
+        """), "WRITTEN\n")
+        XCTAssertEqual(fixture.read(real), "FIRST\n")
+        XCTAssertEqual(Sandbox.realPath(real), real, "through no link")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/.claude/projects/" + SandboxSessions.Agent.claude.name(tree) + "/memory"))
+        let first = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: real)[.systemFileNumber] as? Int)
+
+        // The main checkout's pane, and the worktree's next one, read and add to it.
+        XCTAssertEqual(try pane(app, "cd \"$CLAUDE_CONFIG_DIR\" && echo MAIN >> '\(memory)' && cat '\(memory)'"), "FIRST\nMAIN\n")
+        XCTAssertEqual(try pane(app, "cd \"$CLAUDE_CONFIG_DIR\" && mkdir -p 'projects/\(main)' && echo '{\"cwd\":\"\(app)\"}' > 'projects/\(main)/talk.jsonl'"), "")
+        XCTAssertEqual(try pane(tree, "cd \"$CLAUDE_CONFIG_DIR\" && echo TREE >> '\(memory)' && cat '\(memory)' && ls -A 'projects/\(main)'"),
+                       "FIRST\nMAIN\nTREE\nmemory\n", "not the main checkout's conversations")
+        XCTAssertEqual(fixture.read(real), "FIRST\nMAIN\nTREE\n")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: real)[.systemFileNumber] as? Int, first, "the same file")
     }
 
     func testALinkDoesNotOpenACredential() throws {
@@ -187,12 +607,357 @@ final class SandboxLiveTests: XCTestCase {
         try assertWorks("git init -q && echo x > f && git add f && git commit -qm f")
     }
 
+    // MARK: - Codex and agy
+
+    private func pane(_ folder: String, config: SandboxConfig = SandboxConfig(), id: String = UUID().uuidString) -> PaneLaunch.Plan {
+        PaneLaunch.build(.init(
+            paneID: id, shell: "/bin/sh", startDirectory: folder, homeDirectory: fixture.home,
+            command: ["/bin/sh", "-c", "eval \"$SCRIPT\""],
+            baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + fixture.home, "TMPDIR=" + fixture.userFolder + "/T"],
+            socketPath: fixture.controlSocket, approvalModeFilePath: fixture.home + "/approval-mode",
+            sandbox: .init(config: config, daemonSocketPath: fixture.daemonSocket)))
+    }
+    private func arguments(_ script: String, _ pane: PaneLaunch.Plan) -> [String] {
+        ["/usr/bin/env", "-i"] + pane.environment + ["SCRIPT=" + script, pane.executable] + pane.args
+    }
+    private func run(_ script: String, _ pane: PaneLaunch.Plan) throws -> (status: Int32, output: String) {
+        try fixture.run(arguments(script, pane), in: pane.workingDirectory)
+    }
+    private func assertDenied(_ script: String, _ pane: PaneLaunch.Plan, line: UInt = #line) throws {
+        let result = try run(script, pane)
+        XCTAssertNotEqual(result.status, 0, script, line: line)
+        XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)", line: line)
+    }
+    private func value(_ name: String, _ pane: PaneLaunch.Plan) throws -> String {
+        try XCTUnwrap(pane.environment.last { $0.hasPrefix(name + "=") }.map { String($0.dropFirst(name.count + 1)) }, name)
+    }
+
+    func testCodexConversationsAreOnlyThisProjects() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other", codex = home + "/.codex"
+        try fixture.makeRepository()
+        try fixture.makeRepository(other)
+        func file(_ n: Int) -> String { "sessions/2026/12/01/rollout-2026-12-01T10-00-00-0000000\(n)-0000-7000-8000-000000000000.jsonl" }
+        func talk(_ n: Int, _ cwd: String) -> String {
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"0000000\(n)-0000-7000-8000-000000000000\",\"cwd\":\"\(cwd)\"}}\n"
+        }
+        try fixture.write(talk(1, app), to: codex + "/" + file(1))
+        try fixture.write(talk(2, other), to: codex + "/" + file(2))
+        try fixture.write("OTHER-PROMPT\n", to: codex + "/history.jsonl")
+        try fixture.write("DB", to: codex + "/state_5.sqlite")
+        try fixture.write("model = \"m\"\n", to: codex + "/config.toml")
+        try fixture.write("RULES", to: codex + "/AGENTS.md")
+        try fixture.write("SKILL", to: codex + "/skills/s/SKILL.md")
+        try fixture.write(#"{"tokens":{"id_token":"i","access_token":"ACCESS","refresh_token":"REFRESH"}}"#, to: codex + "/auth.json")
+
+        let mine = pane(app, id: "mine"), theirs = pane(other)
+        XCTAssertFalse(mine.args.contains { $0.hasPrefix("printf ") }, "nothing to say")
+        XCTAssertEqual(try run("cd \"$CODEX_HOME\" && find sessions -type f", mine).output, file(1) + "\n")
+        XCTAssertEqual(try run("cd \"$CODEX_HOME\" && find sessions -type f", theirs).output, file(2) + "\n")
+        // By no other path either: the real folder, nor the other project's.
+        let theirFolder = try value("CODEX_HOME", theirs)
+        for path in [file(2), "history.jsonl", "state_5.sqlite", "auth.json"] {
+            for script in ["cat ~/.codex/\(path)", "ln ~/.codex/\(path) \"$CODEX_HOME/got\"", "echo x >> ~/.codex/\(path)"] { try assertDenied(script, mine) }
+        }
+        for script in ["ls ~/.codex/sessions", "ls ~/.codex", "ls '\(theirFolder)'", "cat '\(theirFolder)/\(file(2))'",
+                       "ls '\((theirFolder as NSString).deletingLastPathComponent)'", "ls '\(SandboxFolders.base(home: home))'"] { try assertDenied(script, mine) }
+        // Settings can be read by either path, and written by none.
+        XCTAssertEqual(try run("cat \"$CODEX_HOME/AGENTS.md\" ~/.codex/AGENTS.md \"$CODEX_HOME/skills/s/SKILL.md\"", mine).output, "RULESRULESSKILL")
+        for script in ["echo x > \"$CODEX_HOME/config.toml\"", "rm \"$CODEX_HOME/config.toml\"", "echo x > \"$CODEX_HOME/AGENTS.md\"",
+                       "rm \"$CODEX_HOME/AGENTS.md\"", "echo x > \"$CODEX_HOME/skills/s/SKILL.md\"", "echo x > ~/.codex/config.toml",
+                       "mkdir \"$CODEX_HOME/hooks\"", "echo x > \"$CODEX_HOME/hooks.json\"", "mkdir \"$CODEX_HOME/app-server-control\"",
+                       "mv \"$CODEX_HOME\" \"$TMPDIR/x\""] { try assertDenied(script, mine) }
+        let login = try run("cat \"$CODEX_HOME/auth.json\"", mine).output
+        XCTAssertTrue(login.contains("ACCESS") && !login.contains("REFRESH"), login)
+
+        // Continued inside, it's continued outside; and one begun inside is put there.
+        XCTAssertEqual(try run("echo inside >> \"$CODEX_HOME/\(file(1))\"", mine).output, "")
+        XCTAssertEqual(fixture.read(codex + "/" + file(1)), talk(1, app) + "inside\n")
+        XCTAssertEqual(try run("printf '%s\\n' '\(talk(3, app).dropLast())' > \"$CODEX_HOME/\(file(3))\"", mine).output, "")
+        let own = try value("CODEX_HOME", mine) + "/" + file(3)
+        XCTAssertEqual(Sandbox.realTranscript(own, in: mine.sandboxRules), codex + "/" + file(3), "once reported")
+        XCTAssertTrue(Sandbox.ended(mine.sandboxRules, paneID: "mine"))
+        XCTAssertEqual(try run("cat \"$CODEX_HOME/\(file(3))\"", pane(app)).output, talk(3, app))
+        XCTAssertEqual(try run("ls \"$CODEX_HOME/sessions/2026/12/01\" | wc -l | tr -d ' '", pane(other)).output, "1\n")
+
+        // The person's own choice opens the real one.
+        var config = SandboxConfig()
+        config.extraReadWrite = ["~/.codex"]
+        let opened = pane(app, config: config)
+        XCTAssertFalse(opened.environment.contains { $0.hasPrefix("CODEX_HOME=") })
+        XCTAssertEqual(try run("cat ~/.codex/history.jsonl", opened).output, "OTHER-PROMPT\n")
+    }
+
+    func testALinkDoesNotOpenAnAgentsLogin() throws {
+        try fixture.makeRepository()
+        try fixture.write("SECRET", to: fixture.home + "/.codex/auth.json")
+        try fixture.write("SECRET", to: fixture.home + "/.gemini/antigravity-cli/conversations/x.db")
+        symlink(fixture.home + "/.codex/auth.json", fixture.workspace + "/.envrc")
+        symlink(fixture.home + "/.gemini/antigravity-cli/conversations", fixture.workspace + "/.claude")
+        symlink(fixture.home + "/.ssh", fixture.home + "/.codex/skills")
+        for script in ["cat .envrc", "ls .claude/", "ls ~/.codex/skills/", "ls \"$CODEX_HOME/skills/\""] { try assertDenied(script, pane(fixture.workspace)) }
+    }
+
+    /// Someone's dotfiles: what's private in an agent's folder is a link to somewhere
+    /// else in home. No pane reads it there either, and each resumes its own.
+    func testPrivateFoldersThatAreLinksAreHiddenWhereTheyLead() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other", dots = home + "/dots"
+        let codex = home + "/.codex", agy = home + "/.gemini/antigravity-cli"
+        try fixture.makeRepository()
+        try fixture.makeRepository(other)
+        func file(_ n: Int) -> String { "2026/12/01/rollout-2026-12-01T10-00-00-0000000\(n)-0000-7000-8000-000000000000.jsonl" }
+        for (n, cwd) in [(1, app), (2, other)] {
+            try fixture.write("{\"type\":\"session_meta\",\"payload\":{\"id\":\"0000000\(n)-0000-7000-8000-000000000000\",\"cwd\":\"\(cwd)\"}}\n",
+                              to: dots + "/codex/talks/" + file(n))
+        }
+        try fixture.write(#"{"tokens":{"id_token":"i","access_token":"ACCESS","refresh_token":"REFRESH"}}"#, to: dots + "/codex/login.json")
+        try fixture.write("PROMPT", to: dots + "/codex/history")
+        try fixture.write("DB", to: dots + "/codex/state")
+        try fixture.write("RULES", to: dots + "/codex/AGENTS.md")
+        try fixture.write("{}", to: dots + "/agy/settings.json")
+        // The rest of what they keep of every project's conversations.
+        let kept = [codex: ["session_index.jsonl", ".codex-global-state.json", "history.jsonl.bak"],
+                    agy: ["jetbox_summaries_proto.pb", "conversation_summaries.db", "history.jsonl"]]
+        let theirs = "bbbbbbbb-0000-4000-8000-000000000002"
+        try fixture.write("THEIRS", to: dots + "/agy/talks/\(theirs).db")
+        try fixture.write("THEIRS", to: dots + "/agy/brains/\(theirs)/log")
+        try fixture.write(#"{"token":{"access_token":"AGY","refresh_token":"R"}}"#, to: dots + "/agy/login")
+        // agy's cache: what it last had open, and every project's conversation titles.
+        try fixture.write("THEIRS", to: dots + "/agy/cache/last_conversations.json")
+        try fixture.write("THEIRS", to: dots + "/agy/cache/conversation_metadata.json")
+        try fixture.write("ONBOARDED", to: dots + "/agy/cache/onboarding.json")
+        for folder in [codex, agy] { try fixture.makeFolder(folder) }
+        for (folder, names) in kept {
+            for name in names {
+                try fixture.write("SECRET", to: dots + "/kept/" + name)
+                XCTAssertEqual(symlink(dots + "/kept/" + name, folder + "/" + name), 0)
+            }
+        }
+        for (link, target) in [
+            (codex + "/sessions", "codex/talks"), (codex + "/auth.json", "codex/login.json"), (codex + "/history.jsonl", "codex/history"),
+            (codex + "/state_5.sqlite", "codex/state"), (codex + "/AGENTS.md", "codex/AGENTS.md"),
+            (agy + "/conversations", "agy/talks"), (agy + "/brain", "agy/brains"), (agy + "/antigravity-oauth-token", "agy/login"),
+            (agy + "/settings.json", "agy/settings.json"), (agy + "/cache", "agy/cache"),
+        ] { XCTAssertEqual(symlink(dots + "/" + target, link), 0) }
+
+        let mine = pane(app, id: "mine")
+        for path in ["codex/talks/" + file(2), "codex/talks/" + file(1), "codex/login.json", "codex/history", "codex/state",
+                     "agy/talks/\(theirs).db", "agy/brains/\(theirs)/log", "agy/login",
+                     "agy/cache/last_conversations.json", "agy/cache/conversation_metadata.json"] + kept.values.joined().map({ "kept/" + $0 }) {
+            for script in ["cat ~/dots/\(path)", "echo x >> ~/dots/\(path)", "ln ~/dots/\(path) got"] { try assertDenied(script, mine) }
+        }
+        for script in ["ls ~/dots/codex/talks", "ls ~/.codex/sessions/", "cat ~/.codex/auth.json", "ls ~/dots/agy/brains", "ls ~/dots/agy/cache",
+                       "cat ~/.gemini/antigravity-cli/cache/conversation_metadata.json"] { try assertDenied(script, mine) }
+        // The settings beside them stay.
+        XCTAssertEqual(try run("cat ~/dots/codex/AGENTS.md \"$CODEX_HOME/AGENTS.md\"", mine).output, "RULESRULES")
+        XCTAssertEqual(try run("cat ~/dots/agy/settings.json \"$CORTLAND_AGY_DIR/antigravity-cli/settings.json\"", mine).output, "{}{}")
+        // agy's own cache, with what it asks on its first run.
+        XCTAssertEqual(try run("cd \"$CORTLAND_AGY_DIR/antigravity-cli/cache\" && echo MINE > last_conversations.json && cat onboarding.json last_conversations.json && ls",
+                               mine).output, "ONBOARDEDMINE\nlast_conversations.json\nonboarding.json\n")
+
+        // Codex's own, inside and out.
+        XCTAssertEqual(try run("cd \"$CODEX_HOME/sessions\" && find . -type f && echo more >> \(file(1))", mine).output, "./\(file(1))\n")
+        XCTAssertTrue(fixture.read(dots + "/codex/talks/" + file(1))?.hasSuffix("more\n") == true)
+        // And agy's: its links go where the person's lead.
+        let own = "aaaaaaaa-0000-4000-8000-000000000001", cli = "\"$CORTLAND_AGY_DIR/antigravity-cli\""
+        XCTAssertEqual(try run("cd \(cli) && mkdir -p conversations brain/\(own) && echo MINE > conversations/\(own).db", mine).output, "")
+        XCTAssertTrue(Sandbox.ended(mine.sandboxRules, paneID: "mine"))
+        XCTAssertEqual(fixture.read(agy + "/conversations/\(own).db"), "MINE\n")
+        XCTAssertEqual(try run("cat \(cli)/conversations/\(own).db", pane(app)).output, "MINE\n")
+
+        // Opening the store opens those too.
+        var config = SandboxConfig()
+        config.extraReadWrite = ["~/.codex"]
+        XCTAssertEqual(try run("cat ~/.codex/history.jsonl && echo x >> ~/.codex/sessions/new && echo ok", pane(app, config: config)).output, "PROMPTok\n")
+    }
+
+    /// After `chmod -R 700`, an agent's data looks like scripts. It stays hidden, and
+    /// the real scripts and the pane's own login stay usable.
+    func testExecutableDataIsNoScript() throws {
+        let home = fixture.home, codex = home + "/.codex", agy = home + "/.gemini/antigravity-cli"
+        try fixture.makeRepository()
+        let login = #"{"tokens":{"id_token":"i","access_token":"ACCESS","refresh_token":"REFRESH"}}"#
+        let data = [codex + "/auth.json": login, codex + "/.credentials.json": "{}", codex + "/history.jsonl": "SECRET", codex + "/session_index.jsonl": "SECRET",
+                    codex + "/.codex-global-state.json": "SECRET", codex + "/state_5.sqlite": "SECRET", codex + "/history.jsonl.bak": "SECRET",
+                    agy + "/history.jsonl": "SECRET", agy + "/antigravity-oauth-token": #"{"token":{"access_token":"AGY","refresh_token":"R"}}"#,
+                    agy + "/conversation_summaries.db": "SECRET", agy + "/jetbox_summaries_proto.pb": "SECRET", agy + "/cli.log": "SECRET"]
+        for (path, text) in data { try fixture.write(text, to: path) }
+        for folder in [codex, agy] { for name in ["notify", "status.sh"] { try fixture.write("#!/bin/sh\necho RAN\n", to: folder + "/" + name) } }
+        for folder in [codex, agy] {
+            for name in try FileManager.default.contentsOfDirectory(atPath: folder) { XCTAssertEqual(chmod(folder + "/" + name, 0o700), 0) }
+        }
+        let pane = pane(fixture.workspace)
+        for path in data.keys { for script in ["cat '\(path)'", "echo x >> '\(path)'", "ln '\(path)' got"] { try assertDenied(script, pane) } }
+        let own = [codex: "\"$CODEX_HOME\"", agy: "\"$CORTLAND_AGY_DIR/antigravity-cli\""]
+        for (folder, inside) in own {
+            for name in ["notify", "status.sh"] {
+                XCTAssertEqual(try run("'\(folder)/\(name)' && \(inside)/\(name)", pane).output, "RAN\nRAN\n")
+                try assertDenied("echo x >> '\(folder)/\(name)'", pane)
+            }
+            // Of the agent's data, no link: only the copies of the logins.
+            XCTAssertFalse(try run("cat \(inside)/* \(inside)/.c*", pane).output.contains("SECRET"))
+        }
+        let copy = try run("cat \(own[codex]!)/auth.json && echo x >> \(own[codex]!)/auth.json", pane).output
+        XCTAssertTrue(copy.contains("ACCESS") && !copy.contains("REFRESH"), copy)
+        XCTAssertTrue(try run("cat \(own[agy]!)/antigravity-oauth-token", pane).output.contains("AGY"))
+    }
+
+    /// The older Gemini CLI's first start can be in a pane, which still can't supply
+    /// the folder that every project shares.
+    func testFirstUseOfGemini() throws {
+        let gemini = fixture.home + "/.gemini"
+        try fixture.makeRepository()
+        try? FileManager.default.removeItem(atPath: gemini)
+        let pane = pane(fixture.workspace)
+        XCTAssertEqual(try run("echo LOGIN > ~/.gemini/oauth_creds.json && mkdir ~/.gemini/tmp && cat ~/.gemini/oauth_creds.json", pane).output, "LOGIN\n")
+        for script in ["echo x > ~/.gemini/antigravity-cli/x", "rmdir ~/.gemini/antigravity-cli", "mv ~/.gemini g"] { try assertDenied(script, pane) }
+        // Gone while the pane is open.
+        try FileManager.default.removeItem(atPath: gemini)
+        for script in ["mkdir ~/.gemini", "ln -s /tmp ~/.gemini", "mkdir got && mv got ~/.gemini"] { try assertDenied(script, pane) }
+        // A link of the person's own is left as it is, wherever it leads.
+        XCTAssertEqual(symlink(fixture.home + "/nowhere", gemini), 0)
+        _ = self.pane(fixture.workspace)
+        XCTAssertFalse(SandboxSessions.exists(fixture.home + "/nowhere"))
+    }
+
+    /// Neither agent has run on this Mac, in or out of a sandbox. What's begun in a
+    /// pane is listed and can be resumed outside once it closes.
+    func testConversationsFromBeforeTheFirstUseOutside() throws {
+        let home = fixture.home, codex = home + "/.codex", agy = home + "/.gemini/antigravity-cli"
+        try fixture.makeRepository()
+        for folder in [codex, home + "/.gemini"] { try? FileManager.default.removeItem(atPath: folder) }
+        let pane = pane(fixture.workspace, id: "first")
+        for folder in [codex, agy] {
+            XCTAssertEqual(Sandbox.contents(of: folder), [:], "made, and empty")
+            for script in ["ls '\(folder)'", "echo x > '\(folder)/x'", "mv '\(folder)' got"] { try assertDenied(script, pane) }
+        }
+        let c = "aaaaaaaa-0000-7000-8000-000000000001", a = "bbbbbbbb-0000-4000-8000-000000000002"
+        let file = "sessions/2026/12/01/rollout-2026-12-01T10-00-00-\(c).jsonl"
+        XCTAssertEqual(try run("""
+        mkdir -p "$CODEX_HOME/sessions/2026/12/01"; cat > "$CODEX_HOME/\(file)" <<'E'
+        {"timestamp":"2026-12-01T10:00:00Z","type":"session_meta","payload":{"id":"\(c)","cwd":"\(fixture.workspace)"}}
+        {"timestamp":"2026-12-01T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"CODEX-FIRST"}]}}
+        E
+        d="$CORTLAND_AGY_DIR/antigravity-cli"; mkdir -p "$d/conversations" "$d/brain/\(a)/.system_generated/logs"; echo DB > "$d/conversations/\(a).db"
+        cat > "$d/brain/\(a)/.system_generated/logs/transcript_full.jsonl" <<'E'
+        {"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\\nAGY-FIRST\\n</USER_REQUEST>","created_at":"2026-12-01T10:00:00Z"}
+        E
+        """, pane).output, "")
+        XCTAssertTrue(Sandbox.ended(pane.sandboxRules, paneID: "first"))
+
+        let none = URL(fileURLWithPath: home + "/none")
+        let records = SessionRecallCache.refresh(
+            claudeProjectsRoot: none, codexSessionsRoot: URL(fileURLWithPath: codex + "/sessions"), agyRoot: URL(fileURLWithPath: agy),
+            agySandboxes: SandboxAgy.folders(home: home).map { URL(fileURLWithPath: $0) }, cacheURL: none)
+        XCTAssertEqual(records.map { "\($0.title) \($0.resumeID)" }.sorted(), ["AGY-FIRST \(a)", "CODEX-FIRST \(c)"])
+        for record in records { XCTAssertNil(record.whyNotResumable(sandbox: nil, home: home)) }
+        XCTAssertTrue(fixture.read(codex + "/" + file)?.contains("CODEX-FIRST") == true)
+        XCTAssertEqual(fixture.read(agy + "/conversations/\(a).db"), "DB\n")
+        XCTAssertTrue(fixture.read(agy + "/brain/\(a)/.system_generated/logs/transcript_full.jsonl")?.contains("AGY-FIRST") == true)
+    }
+
+    /// A project in a folder that a private one links to is still the pane's.
+    func testAWorkspaceInALinkedFolder() throws {
+        let app = fixture.home + "/talks/app"
+        try fixture.makeRepository(app)
+        try fixture.makeFolder(fixture.home + "/.codex")
+        symlink(fixture.home + "/talks", fixture.home + "/.codex/sessions")
+        XCTAssertEqual(try run("echo two > file.txt && cat file.txt", pane(app)).output, "two\n")
+        try assertDenied("ls ~/talks", pane(app))
+        try assertDenied("echo x > .git/config", pane(app))
+    }
+
+    /// Session Recall keeps a list of every project's prompts.
+    func testSessionRecallsListCannotBeRead() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other"
+        try fixture.makeRepository()
+        try fixture.makeRepository(other)
+        for (project, name, id) in [(app, "MINE", "aaaaaaaa-0000-4000-8000-000000000001"), (other, "THEIRS", "bbbbbbbb-0000-4000-8000-000000000002")] {
+            let line = #"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\n\#(name)-PROMPT\n</USER_REQUEST>","created_at":"2026-11-20T10:00:00Z"}"#
+            let pane = pane(project, id: name)
+            XCTAssertEqual(try run("d=\"$CORTLAND_AGY_DIR/antigravity-cli\"; mkdir -p \"$d/conversations\" \"$d/brain/\(id)/.system_generated/logs\"; "
+                + "echo db > \"$d/conversations/\(id).db\"; cat > \"$d/brain/\(id)/.system_generated/logs/transcript_full.jsonl\" <<'E'\n\(line)\nE", pane).output, "")
+        }
+        let cache = home + "/Library/Application Support/Cortland/session-recall-cache.json", none = URL(fileURLWithPath: home + "/none")
+        let records = SessionRecallCache.refresh(
+            claudeProjectsRoot: none, codexSessionsRoot: none, agySandboxes: SandboxAgy.folders(home: home).map { URL(fileURLWithPath: $0) },
+            cacheURL: URL(fileURLWithPath: cache))
+        XCTAssertEqual(Set(records.map(\.title)), ["MINE-PROMPT", "THEIRS-PROMPT"])
+        XCTAssertTrue(fixture.read(cache)?.contains("THEIRS-PROMPT") == true)
+        for project in [app, other] {
+            for script in ["cat '\(cache)'", "ln '\(cache)' got", "ls ~/Library/Application\\ Support/Cortland", "echo x > '\(cache)'"] { try assertDenied(script, pane(project)) }
+        }
+    }
+
+    /// The links outside are there only while no sandbox has the folder.
+    func testAgyConversationsAreOnlyThisProjects() throws {
+        let home = fixture.home, app = fixture.workspace, other = home + "/other", real = home + "/.gemini/antigravity-cli"
+        let a = "aaaaaaaa-0000-4000-8000-000000000001", b = "bbbbbbbb-0000-4000-8000-000000000002"
+        try fixture.makeRepository()
+        try fixture.makeRepository(other)
+        try fixture.write("OUTSIDE", to: real + "/conversations/\(b).db")
+        try fixture.write("OUTSIDE", to: home + "/.gemini/antigravity/conversations/\(b).db")
+        try fixture.write("{}", to: real + "/settings.json")
+        try fixture.write("{\"mcpServers\":{}}", to: home + "/.gemini/config/mcp_config.json")
+        try fixture.write(#"{"token":{"access_token":"FILE","refresh_token":"r"}}"#, to: real + "/antigravity-oauth-token")
+
+        let mine = pane(app, id: "mine"), theirs = pane(other, id: "theirs")
+        XCTAssertFalse(mine.args.contains { $0.hasPrefix("printf ") }, "nothing to say")
+        let cli = "\"$CORTLAND_AGY_DIR/antigravity-cli\""
+        XCTAssertEqual(try run("cd \(cli) && mkdir -p conversations brain/\(a) && echo MINE > conversations/\(a).db && echo log > brain/\(a)/log", mine).output, "")
+        XCTAssertEqual(try run("ls \(cli)/conversations 2>/dev/null; true", theirs).output, "")
+        let theirFolder = try value("CORTLAND_AGY_DIR", theirs), myFolder = try value("CORTLAND_AGY_DIR", mine)
+        for script in ["cat ~/.gemini/antigravity-cli/conversations/\(b).db", "ls ~/.gemini/antigravity-cli", "ls ~/.gemini/antigravity",
+                       "cat ~/.gemini/antigravity-cli/antigravity-oauth-token", "ls '\(theirFolder)'", "echo x > \(cli)/settings.json",
+                       "echo x > ~/.gemini/antigravity-cli/settings.json", "mkdir \(cli)/daemon", "echo x > \"$CORTLAND_AGY_DIR/config/mcp_config.json\"",
+                       "echo x > \"$CORTLAND_AGY_DIR/../starting/x\"", "rm \"$CORTLAND_AGY_DIR/config\""] { try assertDenied(script, mine) }
+        try assertDenied("cat '\(myFolder)/antigravity-cli/conversations/\(a).db'", theirs)
+        XCTAssertEqual(try run("cat \(cli)/settings.json", mine).output, "{}")
+        XCTAssertTrue(try run("cat \(cli)/antigravity-oauth-token", mine).output.contains("FILE"))
+
+        // A program that outlives its pane's shell keeps the links away.
+        let link = real + "/conversations/\(a).db"
+        XCTAssertFalse(SandboxSessions.isLink(link))
+        let running = Process(), input = Pipe(), output = Pipe(), all = arguments("echo on; cat", mine)
+        running.executableURL = URL(fileURLWithPath: all[0])
+        running.arguments = Array(all.dropFirst())
+        running.currentDirectoryURL = URL(fileURLWithPath: app)
+        running.standardInput = input
+        running.standardOutput = output
+        running.standardError = FileHandle.nullDevice
+        try running.run()
+        _ = output.fileHandleForReading.availableData
+        XCTAssertFalse(Sandbox.ended(mine.sandboxRules, paneID: "mine"))
+        XCTAssertFalse(SandboxSessions.isLink(link))
+        XCTAssertTrue(SandboxAgy.whyNotOutside(a, home: home)?.contains("one is still open") == true)
+        XCTAssertTrue(Sandbox.ended(theirs.sandboxRules, paneID: "theirs"), "another project's doesn't count")
+        // A second pane shares it.
+        XCTAssertEqual(try value("CORTLAND_AGY_DIR", pane(app, id: "second")), myFolder)
+        try input.fileHandleForWriting.close()
+        running.waitUntilExit()
+        XCTAssertFalse(Sandbox.showAgy(mine.sandboxRules, paneID: "mine"), "the second is about to start")
+        XCTAssertTrue(Sandbox.showAgy(mine.sandboxRules, paneID: "second"))
+        XCTAssertEqual(fixture.read(link), "MINE\n")
+        XCTAssertEqual(fixture.read(real + "/brain/\(a)/log"), "log\n")
+
+        // Continued outside, then inside again.
+        let outside = try XCTUnwrap(FileHandle(forWritingAtPath: link))
+        try outside.seekToEnd()
+        try outside.write(contentsOf: Data("outside\n".utf8))
+        try outside.close()
+        let began = Date(), again = pane(app, id: "third")
+        print("agy pane prepared in \(Date().timeIntervalSince(began)) s")
+        XCTAssertFalse(SandboxSessions.isLink(link))
+        XCTAssertEqual(try run("cat \(cli)/conversations/\(a).db", again).output, "MINE\noutside\n")
+    }
+
     func testAgentSettingsCannotBeWrittenOrMade() throws {
         try fixture.makeRepository()
         for path in [".mcp.json", ".envrc"] { try assertDenied("echo x > \(path)") }
         for path in [".claude", ".codex", ".gemini", ".agents", ".pi", ".cortland"] { try assertDenied("mkdir \(path)") }
         for path in ["settings.json", "CLAUDE.md"] { try assertDenied("echo x > ~/.claude/\(path)") }
         for path in ["hooks", "skills", "plugins", "shell-snapshots", "session-env"] { try assertDenied("mkdir ~/.claude/\(path)") }
+        try fixture.write("model = \"m\"\n", to: fixture.home + "/.codex/config.toml")
+        try assertDenied("echo x > ~/.codex/config.toml")
         try fixture.makeFolder(fixture.home + "/.codex/shell_snapshots")
         try fixture.makeFolder(fixture.home + "/.claude/shell-snapshots")
         try assertDenied("echo x > ~/.codex/shell_snapshots/s.sh")
@@ -285,6 +1050,117 @@ final class SandboxLiveTests: XCTestCase {
             try assertWorks(unix(fixture.controlSocket), sandbox)
             try assertDenied(unix(fixture.daemonSocket), sandbox)
         }
+    }
+
+    /// Runs sh in `sandbox` while `rig`'s proxy answers.
+    private func sh(_ script: String, _ sandbox: Sandbox, with rig: EgressRig) throws -> String {
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        process.arguments = ["-p", sandbox.profile, "/bin/sh", "-c", script]
+        process.currentDirectoryURL = URL(fileURLWithPath: fixture.workspace)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        XCTAssertTrue(rig.wait(30) { !process.isRunning }, script)
+        if process.isRunning { process.terminate() }
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+
+    /// Asks the proxy at `port` for `target`: says its answer's first line or why
+    /// there's none, and what an echo of "ping" gives.
+    private func ask(_ port: UInt16, _ target: String) -> String {
+        """
+        /usr/bin/perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => \(port)) \
+        or die "$!\n"; print $s "CONNECT \(target) HTTP/1.1\\r\\n\\r\\n"; $_ = <$s>; s/\\r//; print; \
+        if (/ 200 /) { <$s>; print $s "ping\\n"; print scalar <$s> } else { local $/; $_ = <$s>; print /Cortland: .*/g, "\\n" }'
+
+        """
+    }
+
+    /// The whole way out of a real sandbox: a program inside, the proxy outside
+    /// and a server on this machine.
+    func testAListedHostIsTheOnlyWayOut() throws {
+        let control = try listenUnix(fixture.controlSocket), daemon = try listenUnix(fixture.daemonSocket)
+        defer { close(control); close(daemon) }
+        let rig = EgressRig()
+        try rig.start(["example.com"], asksMacOS: true)
+        rig.serve("example.com")
+        let sandbox = fixture.sandbox(proxy: rig.access)
+
+        XCTAssertEqual(try sh(ask(rig.access.port, "example.com:443"), sandbox, with: rig),
+                       "HTTP/1.1 200 Connection established\nping\n")
+        // So may what a program starts and leaves behind.
+        XCTAssertEqual(try sh("(\(ask(rig.access.port, "example.com:443"))) & wait", sandbox, with: rig),
+                       "HTTP/1.1 200 Connection established\nping\n")
+        XCTAssertEqual(try sh(ask(rig.access.port, "evil.test:443"), sandbox, with: rig),
+                       "HTTP/1.1 403 Forbidden\nCortland: evil.test:443 isn't on the list of allowed hosts.\n")
+        XCTAssertEqual(rig.lookedUp, ["example.com", "example.com"])
+
+        // A program that ignores the proxy reaches nothing: not this machine, not
+        // the internet, not its DNS. Nor can it listen for others.
+        for script in ["/usr/bin/nc -v -w 2 -z 127.0.0.1 \(rig.echo.port)", "/usr/bin/nc -v -w 2 -z 1.1.1.1 443",
+                       "/usr/bin/nc -v -w 2 -z 1.1.1.1 \(rig.access.port)", "/usr/bin/nc -l 127.0.0.1 0"] {
+            try assertDenied(script, sandbox)
+        }
+        XCTAssertEqual(try sh("/usr/bin/perl -e 'print gethostbyname(\"localhost.\") ? \"found\" : \"none\"'", sandbox).output, "none")
+        // Cortland's own socket stays reachable, and cortlandd's doesn't.
+        let unix = "/usr/bin/perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => $ARGV[0]) or die \"$!\\n\"' "
+        try assertWorks(unix + fixture.controlSocket, sandbox)
+        try assertDenied(unix + fixture.daemonSocket, sandbox)
+    }
+
+    /// Linux's limitedPaneCantUseAWiderOne, and what only a Mac needs: a port that
+    /// was the pane's own and is another's now.
+    func testAPaneCannotUseAnothersProxy() throws {
+        let narrow = EgressRig(), wide = EgressRig()
+        try narrow.start(["example.com"], asksMacOS: true)
+        try wide.start(["example.com", "wide.example.org"], asksMacOS: true)
+        for rig in [narrow, wide] { rig.serve("example.com"); rig.serve("wide.example.org") }
+        let mine = fixture.sandbox(proxy: narrow.access)
+        let wideAsk = ask(wide.access.port, "wide.example.org:443")
+
+        XCTAssertEqual(try sh(wideAsk, fixture.sandbox(proxy: wide.access), with: wide), "HTTP/1.1 200 Connection established\nping\n")
+        XCTAssertEqual(try sh(wideAsk, mine, with: wide), "Operation not permitted\n")
+        XCTAssertEqual(try sh(wideAsk, fixture.sandbox(network: false), with: wide), "Operation not permitted\n")
+
+        // The narrow pane is gone, but not a program it left, and the wide one's
+        // proxy happens to get its port.
+        let port = narrow.access.port
+        narrow.proxy.stop()
+        wide.proxy.stop()
+        try wide.start(["example.com", "wide.example.org"], port: port, asksMacOS: true)
+        for target in ["wide.example.org:443", "example.com:443"] {
+            XCTAssertEqual(try sh(ask(port, target), mine, with: wide), "HTTP/1.1 403 Forbidden\nCortland: This proxy is another pane's.\n")
+        }
+        XCTAssertEqual(try sh(ask(port, "wide.example.org:443"), fixture.sandbox(proxy: wide.access), with: wide),
+                       "HTTP/1.1 200 Connection established\nping\n")
+        XCTAssertEqual(wide.lookedUp, ["wide.example.org", "wide.example.org"])
+    }
+
+    func testMacOSSaysWhoseAProxyIs() throws {
+        let mine = Sandbox.ProxyAccess(port: 50001, name: Sandbox.ProxyAccess.newName())
+        let other = Sandbox.ProxyAccess(port: 50001, name: Sandbox.ProxyAccess.newName())
+        func isGranted(_ sandbox: Sandbox?) throws -> Bool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+            process.arguments = ["-p", sandbox?.profile ?? "(version 1)(allow default)", "/bin/sh", "-c", "echo ready; exec sleep 30"]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            XCTAssertEqual(pipe.fileHandleForReading.availableData, Data("ready\n".utf8))
+            let granted = Sandbox.ProxyAccess.isGranted(mine.name, to: process.processIdentifier)
+            process.terminate()
+            process.waitUntilExit()
+            XCTAssertFalse(Sandbox.ProxyAccess.isGranted(mine.name, to: process.processIdentifier), "it has ended")
+            return granted
+        }
+        XCTAssertTrue(try isGranted(fixture.sandbox(proxy: mine)))
+        XCTAssertFalse(try isGranted(fixture.sandbox(proxy: other)))
+        XCTAssertFalse(try isGranted(fixture.sandbox(network: false)))
+        // These have the whole network already.
+        XCTAssertTrue(try isGranted(fixture.sandbox()))
+        XCTAssertTrue(try isGranted(nil))
     }
 
     private func listenUnix(_ path: String) throws -> Int32 {

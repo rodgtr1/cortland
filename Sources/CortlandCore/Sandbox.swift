@@ -1,5 +1,7 @@
+import CortlandDaemonProtocol
 import Darwin
 import Foundation
+import SandboxCheck
 
 /// The policy for sandboxed panes: a Seatbelt profile (`sandbox-exec -p`) for a
 /// pane's program. It can write the pane's workspace, temporary folders, caches
@@ -34,11 +36,17 @@ public struct Sandbox: Sendable {
         public var controlSocketPath: String
         /// cortlandd's PTY socket: never reachable, since it controls every session.
         public var daemonSocketPath: String
+        /// Where the pane starts, for whose conversations it sees. Nil: the workspace.
+        public var workingDirectory: String?
+        /// The pane's own proxy in cortlandd: all of the network it gets, whatever
+        /// `allowNetwork` says.
+        public var proxy: ProxyAccess?
 
         public init(workspaceRoot: String, allowNetwork: Bool = true, extraReadWrite: [String] = [],
                     extraReadOnly: [String] = [], home: String = NSHomeDirectory(),
                     temporaryDirectory: String = NSTemporaryDirectory(), userFolder: String = Sandbox.userFolder,
-                    controlSocketPath: String, daemonSocketPath: String) {
+                    controlSocketPath: String, daemonSocketPath: String, workingDirectory: String? = nil,
+                    proxy: ProxyAccess? = nil) {
             self.workspaceRoot = workspaceRoot
             self.allowNetwork = allowNetwork
             self.extraReadWrite = extraReadWrite
@@ -48,6 +56,67 @@ public struct Sandbox: Sendable {
             self.userFolder = userFolder
             self.controlSocketPath = controlSocketPath
             self.daemonSocketPath = daemonSocketPath
+            self.workingDirectory = workingDirectory
+            self.proxy = proxy
+        }
+    }
+
+    /// How a pane reaches its own proxy (cortlandd's EgressProxy), and no other's.
+    ///
+    /// Linux gives each pane a loopback of its own. A Mac has one for everybody,
+    /// so a pane's profile opens a single port on it. That isn't enough: a program
+    /// left behind by a closed pane may still use that port once it's another
+    /// pane's. So the profile also grants a name no other profile does, and the
+    /// proxy asks macOS whether the program at the other end has it. A password
+    /// wouldn't do: programs take a proxy's from their environment, which every
+    /// other program of this user can read, sandboxed or not.
+    public struct ProxyAccess: Equatable, Sendable {
+        /// On 127.0.0.1.
+        public var port: UInt16
+        /// Looked up as a Mach service, which it isn't: only the permission counts.
+        public var name: String
+
+        public init(port: UInt16, name: String) {
+            self.port = port
+            self.name = name
+        }
+
+        /// In place of the port of a proxy that isn't open yet (port 0): a pane's
+        /// profile is made before cortlandd opens its proxy. sandbox-exec takes no
+        /// such profile, so a pane whose proxy never opened doesn't start.
+        private static let noPort = "CORTLAND_PROXY_PORT"
+        private var portText: String { port == 0 ? Self.noPort : String(port) }
+        fileprivate var portRule: String { "(allow network-outbound (remote ip \"localhost:\(portText)\"))" }
+
+        /// Where programs look for a proxy, which plain http:// goes to as well: it
+        /// refuses that, but says so.
+        public var environment: [String: String] {
+            let url = "http://127.0.0.1:\(portText)", direct = "localhost,127.0.0.1,::1"
+            return ["HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url,
+                    "NO_PROXY": direct, "no_proxy": direct]
+        }
+
+        /// Puts this proxy's port in what a plan made for it (`PaneLaunch.Plan`)
+        /// starts: sandbox-exec's arguments, and their environment.
+        public func setPort(in arguments: inout [String], _ environment: inout [String]) {
+            let closed = ProxyAccess(port: 0, name: name)
+            if arguments.count > 1, arguments[0] == "-p" {
+                arguments[1] = arguments[1].replacingOccurrences(of: closed.portRule, with: portRule)
+            }
+            let entries = closed.environment
+            for (key, value) in self.environment {
+                environment = environment.map { $0 == "\(key)=\(entries[key] ?? "")" ? "\(key)=\(value)" : $0 }
+            }
+        }
+
+        fileprivate static let namePrefix = "app.cortland.proxy."
+        public static func newName() -> String { namePrefix + UUID().uuidString.lowercased() }
+
+        /// Whether process `pid` may use the proxy with this name. False for one
+        /// that has ended, true for one that isn't sandboxed or has the whole
+        /// network: neither gains anything by it.
+        public static func isGranted(_ name: String, to pid: pid_t) -> Bool {
+            cortland_sandbox_may_look_up(pid, name) != 0
         }
     }
 
@@ -66,10 +135,16 @@ public struct Sandbox: Sendable {
             self.path = path
             self.mode = mode
         }
+
+        /// As `pane_sandbox_info` lists it. A path that can't be read or written
+        /// has mode "none", which Linux doesn't have: there it's left out.
+        public var mount: JSONValue {
+            .object(["path": .string(path), "mode": .string(mode == .deny ? "none" : mode.rawValue)])
+        }
     }
 
     /// By path, so a folder always comes before what's inside it.
-    private let rules: [Rule]
+    private var rules: [Rule]
     private let options: Options
 
     public init(_ options: Options) {
@@ -78,13 +153,14 @@ public struct Sandbox: Sendable {
     }
 
     /// A sandbox a pane started with, from the rules kept of it (`describe`).
-    public init(rules: [Rule], allowNetwork: Bool, controlSocketPath: String, daemonSocketPath: String) {
+    public init(rules: [Rule], allowNetwork: Bool, controlSocketPath: String, daemonSocketPath: String,
+                proxy: ProxyAccess? = nil) {
         self.options = Options(workspaceRoot: "", allowNetwork: allowNetwork, controlSocketPath: controlSocketPath,
-                               daemonSocketPath: daemonSocketPath)
+                               daemonSocketPath: daemonSocketPath, proxy: proxy)
         self.rules = rules.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
     }
 
-    /// The rules, for `pane sandbox-info`: `[{path, mode}]`.
+    /// The rules, for `pane sandbox-info`.
     public func describe() -> [Rule] { rules }
 
     // MARK: - Profile
@@ -102,6 +178,8 @@ public struct Sandbox: Sendable {
             case .deny: lines.append("(deny file-read* file-write* \(path))")
             }
         }
+        // Programs look at each folder on the way to one, to resolve its path.
+        for path in foldersOnTheWay { lines.append("(allow file-read-metadata (literal \(Self.quoted(path))))") }
         // Terminals made in here (script, tmux, an agent's own), and no others.
         lines.append(#"(allow file-write* (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))"#)
         // Seatbelt checks a rename against the folder's own path, not what's in
@@ -112,9 +190,20 @@ public struct Sandbox: Sendable {
         for rule in rules where rule.mode == .readWrite && !Self.devices.contains(rule.path) {
             lines.append("(deny file-write-create (require-all (literal \(Self.quoted(rule.path))) (vnode-type SYMLINK)))")
         }
+        // An agent's folder in home that isn't there yet stays that way: a pane has
+        // its own. One made here could hold a link where every project's
+        // conversations go, also when it's moved in whole.
+        for path in agentFoldersInHome { lines.append("(deny file-write-create (literal \(Self.quoted(path))))") }
         lines.append("(deny mach-lookup (global-name-regex #\"\(Self.keychainServices)\"))")
-        if !options.allowNetwork {
+        // Every profile without the whole network denies the proxies' names, or an
+        // offline pane would seem to have them all.
+        if !options.allowNetwork || options.proxy != nil {
+            lines.append("(deny mach-lookup (global-name-prefix \(Self.quoted(ProxyAccess.namePrefix))))")
             lines.append("(deny network*)")
+            if let proxy = options.proxy {
+                lines.append(proxy.portRule)
+                lines.append("(allow mach-lookup (global-name \(Self.quoted(proxy.name))))")
+            }
             if !options.controlSocketPath.isEmpty {
                 lines.append("(allow network-outbound (literal \(Self.quoted(Self.realPath(options.controlSocketPath)))))")
             }
@@ -123,6 +212,35 @@ public struct Sandbox: Sendable {
             lines.append("(deny network-outbound (literal \(Self.quoted(Self.realPath(options.daemonSocketPath)))))")
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// The folders on the way from home to where agents keep every project's
+    /// conversations, unless the person opened those.
+    private var agentFoldersInHome: [String] {
+        rules.filter { $0.mode == .deny }.flatMap { rule -> [String] in
+            if rule.path.hasSuffix(SandboxAgy.real) { return [Self.parent(rule.path)] }
+            guard let agent = SandboxSessions.Agent.allCases.first(where: { rule.path.hasSuffix("/" + $0.store) }) else { return [] }
+            var folder = Self.parent(rule.path), out: [String] = []
+            for _ in agent.folder.split(separator: "/") {
+                out.append(folder)
+                folder = Self.parent(folder)
+            }
+            return out
+        }
+    }
+
+    /// The denied folders that something open is in.
+    private var foldersOnTheWay: [String] {
+        let modes = modes
+        var out: Set<String> = []
+        for rule in rules where rule.mode != .deny {
+            var folder = Self.parent(rule.path)
+            while folder != "/", Self.mode(of: folder, in: modes) == .deny {
+                out.insert(folder)
+                folder = Self.parent(folder)
+            }
+        }
+        return out.sorted()
     }
 
     /// Folders that can't be moved or removed: the writable ones, and those in
@@ -144,6 +262,34 @@ public struct Sandbox: Sendable {
     }
 
     private var modes: [String: Mode] { Dictionary(rules.map { ($0.path, $0.mode) }, uniquingKeysWith: { $1 }) }
+
+    /// What the rules allow at `path`.
+    func mode(of path: String) -> Mode? { Self.mode(of: path, in: modes) }
+
+    /// Opens the pane's own folder for Claude Code and Pi (`makeAgentFolder`).
+    mutating func openAgentFolder(_ folder: String) {
+        var modes = modes
+        modes[folder] = .readWrite
+        // Links to settings, which would be the pane's own if replaced.
+        for item in Self.agentConfig where item.hasPrefix(".claude/") || item.hasPrefix(".pi/") {
+            modes[Self.join(folder, item)] = .readOnly
+        }
+        rules = Self.sorted(modes)
+    }
+
+    /// Opens the workspace's own folder for an agent, but for `readOnly` in it, links
+    /// to settings, and `denied`.
+    mutating func openStore(_ folder: String, readOnly: [String], denied: [String]) {
+        var modes = modes
+        modes[folder] = .readWrite
+        for item in readOnly { modes[Self.join(folder, item)] = .readOnly }
+        for item in denied { modes[Self.join(folder, item)] = .deny }
+        rules = Self.sorted(modes)
+    }
+
+    private static func sorted(_ modes: [String: Mode]) -> [Rule] {
+        modes.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }.map { Rule(path: $0.key, mode: $0.value) }
+    }
 
     /// What the rules allow at `path`: the closest one's mode.
     private static func mode(of path: String, in modes: [String: Mode]) -> Mode? {
@@ -193,10 +339,45 @@ public struct Sandbox: Sendable {
         ".git-credentials", ".config/gcloud", ".azure", "Library/Keychains",
     ]
 
+    /// Files that hold nothing but logins and tokens, or (an npmrc) are where a
+    /// login is saved, in folders whose settings stay readable. Never readable
+    /// unless extra_ro or extra_rw names the file itself. `*` is any one folder.
+    /// Linux's list, and where fnm and pnpm keep the same on a Mac. Settings
+    /// that may also hold a token (~/.cargo/config.toml, git's config) aren't
+    /// here: the tools don't work as the person set them up without those.
+    private static let credentialFiles = [
+        ".cargo/credentials.toml", ".cargo/credentials",
+        ".config/git/credentials",
+        // mise's own tokens, and the key that decrypts secrets in its settings.
+        ".config/mise/github_tokens.toml", ".config/mise/gitlab_tokens.toml", ".config/mise/forgejo_tokens.toml",
+        ".config/mise/age.txt",
+        // Cargo's home when asdf installs Rust.
+        ".asdf/installs/rust/*/credentials.toml", ".asdf/installs/rust/*/credentials",
+        // `npm login --location=global`, for each installed Node.
+        ".npm-global/etc/npmrc", ".nvm/versions/node/*/etc/npmrc", ".local/share/mise/installs/node/*/etc/npmrc",
+        ".local/share/fnm/node-versions/*/installation/etc/npmrc", ".fnm/node-versions/*/installation/etc/npmrc",
+        "Library/Application Support/fnm/node-versions/*/installation/etc/npmrc",
+        ".volta/tools/image/node/*/etc/npmrc", ".asdf/installs/nodejs/*/etc/npmrc",
+        ".local/share/pnpm/nodejs/*/etc/npmrc", "Library/pnpm/nodejs/*/etc/npmrc",
+    ]
+
+    /// The paths a `credentialFiles` entry names, there or not.
+    private static func credentialPaths(_ entry: some Collection<Substring>, in folder: String) -> [String] {
+        guard let first = entry.first else { return isFolder(folder) ? [] : [folder] }
+        let names = first == "*" ? contents(of: folder).keys.filter { isFolder(join(folder, $0)) } : [String(first)]
+        return names.flatMap { credentialPaths(entry.dropFirst(), in: join(folder, $0)) }
+    }
+
     /// Agent state and login, and the caches agents and build tools need.
     private static let homeReadWrite = [
-        ".claude", ".claude.json", ".codex", ".gemini", ".pi", ".antigravity", ".cache", "Library/Caches",
+        ".claude", ".gemini", ".pi", ".antigravity", ".cache", "Library/Caches",
     ]
+
+    /// Every project's conversations, prompts and databases, of agents that don't
+    /// keep them by project, and Codex's login. Only the settings in them can be
+    /// read; a pane has its workspace's own folders instead (`SandboxCodex`,
+    /// `SandboxAgy`).
+    private static let agentStores = [".codex"] + (["antigravity-cli"] + SandboxAgy.otherApps).map { ".gemini/" + $0 }
 
     /// Inside the agent folders: settings, hooks, instructions, skills, plugins
     /// and installs, which an agent outside the sandbox would load or run.
@@ -206,30 +387,35 @@ public struct Sandbox: Sendable {
         ".claude/commands", ".claude/agents", ".claude/skills", ".claude/plugins", ".claude/output-styles",
         ".claude/themes", ".claude/keybindings.json", ".claude/local", ".claude/bin",
         // Codex.
-        ".codex/config.toml", ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/prompts", ".codex/rules",
-        ".codex/skills", ".codex/hooks.json", ".codex/packages",
+        ".codex/config.toml",
         // Gemini and Antigravity's CLI.
         ".gemini/settings.json", ".gemini/GEMINI.md", ".gemini/commands", ".gemini/extensions", ".gemini/skills",
         ".gemini/config/config.json", ".gemini/config/hooks.json", ".gemini/config/mcp_config.json",
-        ".gemini/config/skills", ".gemini/antigravity-cli/settings.json", ".gemini/antigravity-cli/bin",
-        ".gemini/antigravity-cli/builtin", ".gemini/antigravity-cli/updater",
+        ".gemini/config/skills",
         // Antigravity.
         ".antigravity/settings.json", ".antigravity/hooks.json", ".antigravity/mcp_config.json",
         ".antigravity/argv.json", ".antigravity/extensions", ".antigravity/skills",
         // Pi.
         ".pi/agent/settings.json", ".pi/agent/extensions", ".pi/agent/skills", ".pi/agent/prompts",
         ".pi/agent/themes", ".pi/agent/AGENTS.md", ".pi/agent/SYSTEM.md",
-    ]
+    ] + SandboxCodex.settings.map { ".codex/" + $0 } + SandboxAgy.settings.map { ".gemini/antigravity-cli/" + $0 }
 
-    /// What agents run later without asking: Claude Code sources its
-    /// shell-snapshots and session-env before a command and starts what jobs and
-    /// daemon describe, and Codex sources its shell_snapshots. Linux gives each
-    /// sandbox private copies. Seatbelt can't, but both CLIs work without them
-    /// (Claude Code 2.1.358, Codex 0.180.0): commands only lose the shell's
-    /// functions and aliases.
-    private static let agentRunState = [
-        ".claude/shell-snapshots", ".claude/session-env", ".claude/jobs", ".claude/daemon", ".codex/shell_snapshots",
-    ]
+    /// What Claude Code keeps for all projects together, and runs without. A
+    /// sandbox has its own, as on Linux, in the pane's folder (`makeAgentFolder`).
+    /// It runs some of it later without asking: it sources shell-snapshots and
+    /// session-env before a command, and starts what jobs and daemon describe. The
+    /// rest holds other projects' content: whole copies of ~/.claude.json
+    /// (backups), files as they were before edits, large pastes and images, plans
+    /// and task lists, running sessions and editors with their folders and keys,
+    /// logs and reports.
+    private static let claudePrivate = [
+        "shell-snapshots", "session-env", "jobs", "daemon", "backups", "file-history", "paste-cache", "image-cache",
+        "plans", "tasks", "todos", "teams", "sessions", "ide", "debug", "telemetry", "usage-data",
+    ].map { ".claude/" + $0 }
+
+    /// Codex sources these before a command. It (0.180.0) works without: commands
+    /// only lose the shell's functions and aliases.
+    private static let agentRunState = [".codex/shell_snapshots"]
 
     /// Agent folders whose own scripts (a status line command, say) are read-only too.
     private static let agentFolders = [
@@ -315,8 +501,30 @@ public struct Sandbox: Sendable {
         for folder in agentFolders {
             for script in scripts(in: join(home, folder)) { protect(script) }
         }
+        let codex = join(home, ".codex")
+        for item in codexSettings(home) { protect(join(codex, item)) }
         let ownRules = Set(modes.keys)
         for item in sensitiveHomePaths { protect(join(home, item), .deny) }
+        for item in credentialFiles {
+            for path in credentialPaths(item.split(separator: "/"), in: home) { protect(path, .deny) }
+        }
+        // Every project's settings, the copies Claude Code makes of them, and
+        // those of other panes. A pane has its own (`makeAgentFolder`).
+        let claudeStates = contents(of: home).keys.filter { $0.hasPrefix(".claude.json") }
+        for item in claudeStates + [".claude.json", ".claude/history.jsonl"] + claudePrivate { protect(join(home, item), .deny) }
+        // Every project's conversations, also before there are any.
+        let sessions = SandboxSessions.stores(sessionWorkspace(for: options))
+        for agent in SandboxSessions.Agent.allCases { protect(join(home, agent.store), .deny) }
+        protect(claudeFolders(home: home), .deny)
+        let stores = agentStores.map { realPath(join(home, $0)) }
+        for item in agentStores { protect(join(home, item), .deny) }
+        // Of those, what's a link: denied where it leads too. Not a folder that home is in.
+        let linked = privateLinks(home).filter { opens($0.target) }
+        for link in linked { modes[link.target] = .deny }
+        protect(SandboxFolders.base(home: home), .deny)
+        // Session Recall's list of every project's prompts is right in it, and beside
+        // it for a moment each time it's saved.
+        protect(join(home, "Library/Application Support/Cortland"), .deny)
         let sensitive = modes.filter { $0.value == .deny }.keys
 
         // The person's own additions, which may be what's otherwise kept out.
@@ -328,20 +536,115 @@ public struct Sandbox: Sendable {
                 return full.hasPrefix("/") ? realPath(full) : nil
             }
         }
-        let readOnly = extras(options.extraReadOnly), readWrite = extras(options.extraReadWrite)
+        /// A credential that's a link is denied by its own name too.
+        func links(_ paths: [String]) -> [String] {
+            paths.compactMap { path in
+                let trimmed = path.trimmingCharacters(in: .whitespaces)
+                let full = trimmed.hasPrefix("~/") ? join(home, String(trimmed.dropFirst(2))) : trimmed
+                guard full.hasPrefix("/") else { return nil }
+                let link = join(realPath(parent(full)), name(full))
+                return link != realPath(full) && modes[link] == .deny ? link : nil
+            }
+        }
+        let readOnly = extras(options.extraReadOnly) + links(options.extraReadOnly + options.extraReadWrite)
+        let readWrite = extras(options.extraReadWrite)
         for path in readOnly where modes[path] == nil || modes[path] == .deny { modes[path] = .readOnly }
         for path in readWrite { modes[path] = .readWrite }
+        // Someone who opens a store means what it links to as well.
+        for link in linked where !(readOnly + readWrite).contains(link.target) {
+            if readWrite.contains(link.store) { modes[link.target] = .readWrite } else if readOnly.contains(link.store) { modes[link.target] = .readOnly }
+        }
 
         // A rule inside a credential folder would open that part of it: a link in
         // the workspace, say .envrc, may lead to a key. Only the person's own may.
         let chosen = Set(readOnly + readWrite)
+        let settings = storeSettings(home)
         for path in ownRules.subtracting(chosen) {
             let around = (Array(sensitive) + chosen).filter { isWithin(path, $0) }.max { $0.utf8.count < $1.utf8.count }
-            if let around, around != path, modes[around] == .deny { modes[path] = nil }
+            guard let around, around != path, modes[around] == .deny else { continue }
+            // Of an agent's store, its settings, and a workspace in it (Codex's app
+            // makes worktrees in ~/.codex).
+            if stores.contains(around), settings.contains(path) { continue }
+            if stores.contains(around) || linked.contains(where: { $0.target == around }),
+               workspace != around, isWithin(path, workspace), isWithin(workspace, around) { continue }
+            modes[path] = nil
         }
 
-        return modes.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }.map { Rule(path: $0.key, mode: $0.value) }
+        // The workspace's own conversations, among every project's.
+        for store in sessions {
+            for folder in store.folders { modes[folder] = .readWrite }
+            let opened = chosen.filter { isWithin($0, store.parent) }
+            for file in store.foreign where !opened.contains(where: { isWithin(file, $0) }) {
+                modes[file] = .deny
+                modes[SandboxSessions.beside(file)] = .deny
+            }
+        }
+
+        return sorted(modes)
     }
+
+    /// What's a setting in ~/.codex, but for `config.toml`: those Codex names, and
+    /// right in the folder its profiles, instructions and scripts, such as a notify
+    /// command. Codex's own data there is never one of these.
+    static func codexSettings(_ home: String) -> [String] {
+        let folder = join(home, ".codex")
+        let files = contents(of: folder).keys.filter { ["toml", "md"].contains(($0 as NSString).pathExtension) } + storeScripts(folder, SandboxCodex.isPrivate)
+        return Array(Set(SandboxCodex.settings + files).subtracting(["config.toml"]))
+    }
+
+    /// Scripts right in agy's folder.
+    static func agyScripts(_ home: String) -> [String] { storeScripts(join(home, String(SandboxAgy.real.dropFirst())), SandboxAgy.isPrivate) }
+
+    /// The scripts right in a folder of `agentStores`. All of an agent's own data there
+    /// may be executable (`chmod -R 700`), so what has a data file's name isn't one.
+    private static func storeScripts(_ folder: String, _ isPrivate: (String) -> Bool) -> [String] {
+        scripts(in: folder).map(name).filter { !isPrivate($0) && scriptSuffixes.union([""]).contains(($0 as NSString).pathExtension.lowercased()) }
+    }
+
+    /// The settings in `agentStores`, by the name they have there, and where a link
+    /// among them leads in the same folder. Not to what the folder is denied for.
+    private static func storeSettings(_ home: String) -> Set<String> {
+        var out: Set<String> = []
+        let named = (codexSettings(home) + ["config.toml"]).map { (".codex", $0) }
+            + (SandboxAgy.settings + agyScripts(home)).map { (".gemini/antigravity-cli", $0) }
+        for (store, item) in named {
+            let folder = join(home, store), path = join(folder, item), leads = realPath(path)
+            out.insert(join(realPath(parent(path)), name(path)))
+            let hidden = contents(of: folder).keys.filter { SandboxCodex.isPrivate($0) || SandboxAgy.isPrivate($0) }.map { join(realPath(folder), $0) }
+            if !hidden.contains(where: { isWithin(leads, $0) || isWithin($0, leads) }) { out.insert(leads) }
+        }
+        return out
+    }
+
+    /// What's private in `agentStores` and is a link, as in someone's dotfiles: where
+    /// it leads, and the store.
+    private static func privateLinks(_ home: String) -> [(target: String, store: String)] {
+        agentStores.flatMap { item -> [(target: String, store: String)] in
+            let store = realPath(join(home, item)), isPrivate = item == ".codex" ? SandboxCodex.isPrivate : SandboxAgy.isPrivate
+            return contents(of: store).keys.filter(isPrivate).map { join(store, $0) }.filter { realPath($0) != $0 }.map { (realPath($0), store) }
+        }
+    }
+
+    /// Whose conversations a pane sees.
+    static func sessionWorkspace(for options: Options) -> SandboxSessions.Workspace {
+        let home = realPath(options.home), workspace = realPath(options.workspaceRoot)
+        let directory = realPath(options.workingDirectory ?? options.workspaceRoot)
+        guard workspace.hasPrefix("/"), !isWithin(home, workspace) else {
+            return .init(home: home, root: "", workingDirectory: directory)
+        }
+        var main: String?
+        // A submodule's git directory is a repository of its own; a linked
+        // worktree's is inside the one it shares.
+        if let common = gitCommonDir(workspaceRoot: workspace),
+           gitDirFromFile(join(workspace, ".git")).map({ realPath($0) }) != common {
+            main = checkout(of: common)
+        }
+        return .init(home: home, root: workspace, workingDirectory: directory, mainCheckout: main)
+    }
+
+    /// Where Claude Code files what belongs to a linked worktree's repository:
+    /// the main checkout, or a bare repository's own folder.
+    static func checkout(of commonDir: String) -> String { name(commonDir) == ".git" ? parent(commonDir) : commonDir }
 
     // MARK: - Git
 
@@ -617,17 +920,13 @@ public struct Sandbox: Sendable {
 
     /// What's in `path`, by name, and whether it's a folder. A link isn't one.
     /// Read directly, since a workspace can hold hundreds of thousands of files.
-    private static func contents(of path: String) -> [String: Bool] {
+    static func contents(of path: String) -> [String: Bool] {
         guard let folder = opendir(path) else { return [:] }
         defer { closedir(folder) }
         var out: [String: Bool] = [:]
-        while let entry = readdir(folder) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
-            }
-            if name == "." || name == ".." { continue }
-            var isFolder = entry.pointee.d_type == DT_DIR
-            if entry.pointee.d_type == DT_UNKNOWN {  // some network volumes
+        for (name, type) in names(folder) {
+            var isFolder = type == DT_DIR
+            if type == DT_UNKNOWN {  // some network volumes
                 var info = stat()
                 isFolder = lstat(join(path, name), &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
             }
@@ -636,16 +935,28 @@ public struct Sandbox: Sendable {
         return out
     }
 
-    private static func folders(in path: String) -> [String] {
+    /// What's in an open folder, and each one's type as listed.
+    static func names(_ folder: UnsafeMutablePointer<DIR>) -> [(name: String, type: Int32)] {
+        var out: [(name: String, type: Int32)] = []
+        while let entry = readdir(folder) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
+            }
+            if name != ".", name != ".." { out.append((name, Int32(entry.pointee.d_type))) }
+        }
+        return out
+    }
+
+    static func folders(in path: String) -> [String] {
         contents(of: path).filter(\.value).keys.sorted().map { join(path, $0) }
     }
 
+    private static let scriptSuffixes: Set<String> = ["sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl"]
     private static func scripts(in folder: String) -> [String] {
-        let suffixes: Set<String> = ["sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl"]
         let items = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
         return items.map { join(folder, $0) }.filter {
             isFile($0) && (FileManager.default.isExecutableFile(atPath: $0)
-                || suffixes.contains(($0 as NSString).pathExtension.lowercased()))
+                || scriptSuffixes.contains(($0 as NSString).pathExtension.lowercased()))
         }
     }
 
@@ -685,6 +996,8 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
     /// Agent edits inside a sandboxed pane's workspace need no review.
     public var autoApprove = true
     public var allowNetwork = true
+    /// The only hosts it can reach with the network on (`AllowedHosts`). Nil: any.
+    public var allowHosts: [String]?
     public var extraReadWrite: [String] = []
     public var extraReadOnly: [String] = []
     /// Environment variables passed in beyond the allowlist.
@@ -699,21 +1012,24 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
         public var extraReadOnly: [String]
         public var env: [String]
         public var allowNetwork: Bool
+        public var allowHosts: [String]?
 
         enum CodingKeys: String, CodingKey {
             case path, env
             case extraReadWrite = "extra_rw"
             case extraReadOnly = "extra_ro"
             case allowNetwork = "allow_network"
+            case allowHosts = "allow_hosts"
         }
 
         public init(path: String, extraReadWrite: [String] = [], extraReadOnly: [String] = [], env: [String] = [],
-                    allowNetwork: Bool = true) {
+                    allowNetwork: Bool = true, allowHosts: [String]? = nil) {
             self.path = path
             self.extraReadWrite = extraReadWrite
             self.extraReadOnly = extraReadOnly
             self.env = env
             self.allowNetwork = allowNetwork
+            self.allowHosts = allowHosts
         }
 
         public init(from decoder: Decoder) throws {
@@ -722,7 +1038,8 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
                       extraReadWrite: c.configValue([String].self, forKey: .extraReadWrite) ?? [],
                       extraReadOnly: c.configValue([String].self, forKey: .extraReadOnly) ?? [],
                       env: c.configValue([String].self, forKey: .env) ?? [],
-                      allowNetwork: c.configValue(Bool.self, forKey: .allowNetwork) ?? true)
+                      allowNetwork: c.configValue(Bool.self, forKey: .allowNetwork) ?? true,
+                      allowHosts: c.hostList(forKey: .allowHosts))
         }
     }
 
@@ -740,10 +1057,19 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
         }
     }
 
+    /// The hosts a workspace's panes are limited to: both lists, or the only one
+    /// there is. Nil: any host.
+    public func hosts(with profile: Profile?) -> [String]? {
+        guard let own = profile?.allowHosts else { return allowHosts }
+        let all = allowHosts ?? []
+        return all + own.filter { !all.contains($0) }
+    }
+
     enum CodingKeys: String, CodingKey {
         case enabled, env
         case autoApprove = "auto_approve"
         case allowNetwork = "allow_network"
+        case allowHosts = "allow_hosts"
         case extraReadWrite = "extra_rw"
         case extraReadOnly = "extra_ro"
         case profiles = "profile"
@@ -756,9 +1082,23 @@ public struct SandboxConfig: Codable, Equatable, Sendable {
         enabled = c.configValue(Bool.self, forKey: .enabled) ?? enabled
         autoApprove = c.configValue(Bool.self, forKey: .autoApprove) ?? autoApprove
         allowNetwork = c.configValue(Bool.self, forKey: .allowNetwork) ?? allowNetwork
+        allowHosts = c.hostList(forKey: .allowHosts)
         extraReadWrite = c.configValue([String].self, forKey: .extraReadWrite) ?? extraReadWrite
         extraReadOnly = c.configValue([String].self, forKey: .extraReadOnly) ?? extraReadOnly
         env = c.configValue([String].self, forKey: .env) ?? env
         profiles = c.configSection([Profile].self, forKey: .profiles, expected: "an array of tables")
+    }
+}
+
+private extension KeyedDecodingContainer {
+    /// Nil only without the key. Whatever else is there limits the pane: one host
+    /// needs no list, and a value that can't be read allows nothing.
+    func hostList(forKey key: Key) -> [String]? {
+        guard contains(key) else { return nil }
+        let entries = (try? decode(String.self, forKey: key)).map { [$0] } ?? configValue([String].self, forKey: key) ?? []
+        return entries.reduce(into: []) { list, entry in
+            let entry = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !entry.isEmpty, !list.contains(entry) { list.append(entry) }
+        }
     }
 }

@@ -37,6 +37,7 @@ class QueueSandboxDaemonCase: XCTestCase {
         say busy
         sleep 0.5
         . "$r/step" 2>&1 | tee "$r/said"
+        [ -e "$r/exit" ] && exit 3
         while :; do sleep 1; done
 
         """, to: fixture.root + "/bin/claude")
@@ -65,7 +66,8 @@ class QueueSandboxDaemonCase: XCTestCase {
 
     fileprivate func start(sandbox: Bool, check: String = "true", named: [(name: String, run: String)] = [],
                            apiKey: String? = nil, allowKey: Bool = true,
-                           profiles: [(path: String, env: String)] = [], autoResume: Int? = nil) throws {
+                           profiles: [(path: String, env: String)] = [], autoResume: Int? = nil,
+                           hosts: String? = nil) throws {
         // With a conversation to resume, for the tests that resume.
         let session = autoResume == nil ? "" : " --session-id 1234abcd-5678"
         let resume = autoResume.map { "auto_resume = \($0)\n" } ?? ""
@@ -77,6 +79,7 @@ class QueueSandboxDaemonCase: XCTestCase {
         [sandbox]
         enabled = \(sandbox)
         extra_rw = ["\(marks)"]
+        \(hosts.map { "allow_hosts = \($0)" } ?? "")
         env = [\(allowKey ? "\"ANTHROPIC_API_KEY\"" : "")]
         \(profiled)[verify]
         commands = [\(commands)]
@@ -162,8 +165,7 @@ class QueueSandboxDaemonCase: XCTestCase {
 
     /// `pane sandbox-info` of the item's worker.
     fileprivate func sandboxInfo(_ id: String) throws -> [String: Any] {
-        let reply = try json(ctl("pane", "sandbox-info", workerPane(id)))
-        return try XCTUnwrap(reply["result"] as? [String: Any], "\(reply)")
+        try json(ctl("pane", "sandbox-info", workerPane(id)))
     }
 
     /// What runs for a report of a docs-only change, in a repository with a
@@ -772,6 +774,84 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         try waitUntil("the unsandboxed run read it") { self.mark("read") != nil }
         try waitFor(other, .running)
         XCTAssertEqual(try sandboxInfo(other)["sandboxed"] as? Bool, false)
+    }
+
+    /// `queue show` of the item, and its worker's stop at `refused.test`, whose
+    /// lookup never happens: it isn't listed.
+    private func show(_ id: String) throws -> [String: Any] { try json(ctl("queue", "show", id)) }
+
+    func testAWorkerStoppedByARefusedHostSaysWhichUntilItsAllowed() throws {
+        try start(sandbox: true, hosts: #"["listed.test"]"#)
+        // What it shows reads as an API error, and as a rate limit.
+        try fixture.write("""
+        curl -sS -m 10 https://refused.test
+        echo 'API Error: Unable to connect. Rate limited?'
+        sleep 0.5
+        say done
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .blocked)
+        XCTAssertEqual(item(id).reason, "sandbox denied: refused.test")
+        XCTAssertEqual(try json(ctl("queue", "status"))["running"] as? Bool, true, "no usage limit paused it")
+        let shown = try show(id)
+        XCTAssertEqual(shown["denied_host"] as? String, "refused.test")
+        XCTAssertEqual(shown["blocked_kind"] as? String, "sandbox")
+        XCTAssertEqual(shown["network_mode"] as? String, "listed")
+        let host: NSDictionary = ["host": "refused.test", "port": 443, "count": 1, "config_table": "[sandbox]",
+                                  "config_line": #"allow_hosts = ["listed.test", "refused.test"]"#]
+        XCTAssertEqual(shown["refused_hosts"] as? [NSDictionary], [host])
+        XCTAssertEqual(try sandboxInfo(id)["refused_hosts"] as? [NSDictionary], [host])
+
+        // Its pane gone, the item still says how to allow it.
+        _ = try ctl("queue", "stop")
+        _ = try ctl("pane", "close", workerPane(id))
+        try waitUntil("the pane is gone") { try self.show(id)["pane"] == nil }
+        XCTAssertEqual(item(id).state, .blocked, item(id).reason)
+        XCTAssertEqual(try show(id)["refused_hosts"] as? [NSDictionary], [host])
+    }
+
+    func testAWorkerThatExitsAtARefusedHostSaysSo() throws {
+        try start(sandbox: true, hosts: "[]")
+        try fixture.write("curl -sS -m 10 https://refused.test:8443\ntouch \"$r/exit\"\n", to: marks + "/step")
+        let id = try addReady()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .blocked)
+        XCTAssertEqual(item(id).reason, "sandbox denied: refused.test:8443")
+        sleep(1)
+        XCTAssertEqual(item(id).state, .blocked, item(id).reason)
+        XCTAssertEqual((try show(id)["refused_hosts"] as? [NSDictionary])?.first?["config_line"] as? String,
+                       #"allow_hosts = ["refused.test:8443"]"#)
+    }
+
+    func testARefusalTheWorkerGotPastDoesNotBlock() throws {
+        try start(sandbox: true, hosts: #"["listed.test"]"#)
+        try fixture.write("""
+        curl -sS -m 10 https://refused.test
+        say busy
+        say busy
+        "$ctl" queue show "$(cat "$r/id")" > "$r/shown"
+        echo 'Did without it.'
+        sleep 0.5
+        say done
+        touch "$r/over"
+
+        """, to: marks + "/step")
+        let id = try addReady()
+        try fixture.write(id, to: marks + "/id")
+        _ = try ctl("queue", "start")
+        try waitUntil("its turn ended") { self.mark("over") != nil }
+        sleep(1)
+        XCTAssertEqual(item(id).state, .running, item(id).reason)
+        let shown = try show(id)
+        XCTAssertNil(shown["denied_host"])
+        XCTAssertEqual((shown["refused_hosts"] as? [[String: Any]])?.first?["host"] as? String, "refused.test", "still listed")
+        // Not to a caller in a sandbox: the lines have config.toml's lists in them.
+        let inside = try json((0, mark("shown") ?? ""))
+        XCTAssertEqual(inside["id"] as? String, id)
+        XCTAssertNil(inside["refused_hosts"])
+        XCTAssertNil(inside["network_mode"])
     }
 
     func testAToolThatStartsItsOwnSandboxSaysSo() throws {

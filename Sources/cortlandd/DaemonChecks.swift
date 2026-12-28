@@ -52,6 +52,7 @@ extension DaemonServer {
             let id = self.runCheckAsync(request, lock: lock, done: done)
             return { [weak self] in self?.cancelProcessAsync(id) }
         }
+        env.runProxy = { [weak self] loop in self?.runProxy(loop) ?? {} }
         // Every session, ended ones too: what any sandboxed one wrote in a
         // checkout runs only in its sandbox.
         env.confine = { [weak self] root, pane in
