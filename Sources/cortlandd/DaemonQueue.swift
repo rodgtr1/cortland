@@ -36,7 +36,9 @@ extension DaemonServer {
         // The verdict is the item's reviewer's alone, from its pane.
         if action == "queue_verdict" { return queueVerdict(client: client, req: req, callerPane: callerPane) }
         // An answer or escalation is the item's lead's alone, from its pane.
-        if action == "queue_answer" || action == "queue_escalate" {
+        // So is what it decides of a verdict it was given (--for its key).
+        if action == "queue_answer" || action == "queue_escalate"
+            || (req["for"] != nil && (action == "queue_send_back" || action == "queue_accept")) {
             return queueLeadReply(client: client, action: action, req: req, callerPane: callerPane)
         }
         // A draft of your answer is the asked pane's alone, from that pane.
@@ -380,6 +382,7 @@ extension DaemonServer {
             if !e.isEmpty { return fail(e) }
             let t = Queue.next(it.state, .accept)
             if t.state == nil { return fail(t.error) }
+            queueTakeVerdict(root, it)
             // The commit you accept: the branch as it is now.
             let iid = it.id, branch = it.branch, task = it.task
             let accept: (String) -> Void = { [weak self] commit in
@@ -410,6 +413,7 @@ extension DaemonServer {
             var it = targets[0]
             let text = (req["text"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { return fail("send-back needs your feedback") }
+            it = queueTakeVerdict(root, it)
             let e = queueSendBackError(root, it)
             if !e.isEmpty { return fail(it.state == .review ? queueKeepFeedback(root, it.id, text: text, why: e) : e) }
             let r = underReview(it)

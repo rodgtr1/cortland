@@ -397,6 +397,13 @@ extension DaemonServer {
         return t.workers.first { $0.role != "reviewer" }?.role ?? ""
     }
 
+    /// Why an agent's accept of `commit` is held for you; "" when nothing holds
+    /// it, or its spec allows weakened tests as you approved it.
+    func queueWeakenedHold(_ root: String, _ item: QueueItem, commit: String) -> String {
+        if Queue.allowsWeakenedTests(item) && Queue.privilegedTrusted(queueTrustStore, root: root, item: item).ok { return "" }
+        return Queue.weakenedHold(item, commit: commit)
+    }
+
     @discardableResult
     func queueApplyVerdict(_ root: String, _ item: inout QueueItem, _ verdict: QueueVerdict, text: String, by: String,
                            forYou: String = "", head: String = "") -> [String: JSONValue] {
@@ -406,8 +413,8 @@ extension DaemonServer {
         var (verdict, text, forYou) = (verdict, text, forYou)
         // An agent doesn't accept weakened tests, unless the spec allows them
         // as the person approved it.
-        if forYou.isEmpty, !(Queue.allowsWeakenedTests(item) && Queue.privilegedTrusted(queueTrustStore, root: root, item: item).ok) {
-            let held = Queue.weakenedHold(item, commit: head.isEmpty ? item.reviewHead : head)
+        if forYou.isEmpty {
+            let held = queueWeakenedHold(root, item, commit: head.isEmpty ? item.reviewHead : head)
             if !held.isEmpty, Queue.decideReview(verdict, mode: mode, round: round, maxRounds: queueSettings.maxReviewRounds,
                                                  held: held) == QueueReviewDecision(.forYou, held) {
                 text = (item.weakenedFound.isEmpty ? "It couldn't be checked for weakened tests" : "It weakens tests")
@@ -467,6 +474,24 @@ extension DaemonServer {
             let e = queueAcceptItem(root, &item, by: by, text: text, commit: head.isEmpty ? item.reviewHead : head)
             if e.isEmpty { acted = "accepted" } else { d = QueueReviewDecision(.forYou, e) }
         }
+        // Its history, whole: the drawer's, and Send back's feedback.
+        var reviews = Queue.readReviews(qdir, item.id)
+        // A send back past the automatic rounds is its lead's to decide first,
+        // unless its worker is gone and can't be resumed: that's yours.
+        var toLead: QueueLeadRoute?
+        if acted == "for_you", forYou.isEmpty,
+           Queue.leadMayDecide(verdict, mode: mode, round: round, maxRounds: queueSettings.maxReviewRounds),
+           queueSendBackError(root, item).isEmpty {
+            let sent = Queue.leadSendBacks(reviews)
+            let route = Queue.routeToLead(item, queueLeadPaneState(item, workerPane: queueWorkerPane(item)))
+            if route.toLead && sent.count < queueSettings.maxReviewRounds {
+                toLead = route
+                acted = "lead"
+            } else {
+                item.leadNote = sent.count < queueSettings.maxReviewRounds ? route.why : Queue.leadSendBacksUsed(sent)
+                if !item.leadNote.isEmpty { _ = Queue.saveItem(qdir, item) }
+            }
+        }
         if acted == "for_you" {
             if tasks[item.task] != nil {
                 logToTask(item.task, from: "Cortland", to: "", kind: "review", text: "For you: \(d.why).")
@@ -475,8 +500,6 @@ extension DaemonServer {
                           reason: "Reviewed by agent: \(verdict.label). \(item.verdictText)")
         }
 
-        // Its history, whole: the drawer's, and Send back's feedback.
-        var reviews = Queue.readReviews(qdir, item.id)
         var entry: [String: JSONValue] = [
             "round": .number(Double(round)), "verdict": .string(verdict.rawValue), "label": .string(verdict.label),
             "text": .string(text), "by": .string(by), "mode": .string(mode.rawValue), "action": .string(acted),
@@ -489,6 +512,7 @@ extension DaemonServer {
         if !readied.isEmpty { entry["readied"] = .array(readied.map { .string($0) }) }
         reviews.append(.object(entry))
         Queue.writeReviews(qdir, item.id, reviews)
+        if let toLead { queueGiveLeadVerdict(root, &item, toLead) }
         if let t = tasks[item.task] { saveTask(t) }
         queueChanged(root)
         queueTick(root)
@@ -496,6 +520,7 @@ extension DaemonServer {
         var out: [String: JSONValue] = ["id": .string(item.id), "verdict": .string(verdict.rawValue),
                                         "action": .string(acted), "state": .string(item.state.rawValue)]
         if acted == "for_you" { out["note"] = .string("For the person: \(d.why)") }
+        if acted == "lead" { out["note"] = .string("For the item's lead to decide") }
         if !item.followups.isEmpty { out["followups"] = .array(item.followups.map { .string($0) }) }
         return out
     }
@@ -665,7 +690,7 @@ extension DaemonServer {
         let before = queueReadySnap(root, stack: it.stack)
         guard Queue.apply(&it, .accept, error: &error) else { return error }
         it.finished = Queue.now()
-        it.acceptedBy = by == "you" ? "you" : "agent"
+        it.acceptedBy = by == "you" || by == "lead" ? by : "agent"
         it.acceptedCommit = commit
         if case .failure(let e) = Queue.saveItem(qdir, it) { return e.message }
         if var t = tasks[it.task], let i = t.workerIndex(id: it.workerId) {

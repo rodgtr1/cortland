@@ -361,16 +361,21 @@ public enum Queue {
             it.checks = "fail"
             if it.state == .running { it.autoRounds += 1 } else { it.reason = reason.isEmpty ? "checks failed" : reason }
         case .sendBack, .resume:
-            if e == .resume {
-                it.leadAsked = ""
-                it.leadNote = ""
-                it.leadDelivered = ""
-            }
+            it.leadAsked = ""
+            it.leadNote = ""
+            it.leadDelivered = ""
             it.checks = ""
             it.reason = ""
             it.autoRounds = 0
             clearReview()
+        case .accept:
+            it.leadAsked = ""
+            it.leadNote = ""
+            it.leadDelivered = ""
         case .recheck:
+            it.leadAsked = ""
+            it.leadNote = ""
+            it.leadDelivered = ""
             it.reason = ""
             it.autoRounds = maxAutoRounds
             clearReview()
@@ -1441,7 +1446,7 @@ public enum Queue {
         put("published_at", it.publishedAt)
         put("lead", leadOf(it))
         if !leadOf(it).isEmpty { put("lead_conversation", it.leadConversation) }
-        if it.state == .blocked {
+        if it.state == .blocked || (it.state == .review && QueueVerdict(name: it.verdict) == .send_back) {
             put("lead_asked", it.leadAsked)
             put("lead_note", it.leadNote)
             if !it.leadAsked.isEmpty { put("lead_delivered", it.leadDelivered) }
