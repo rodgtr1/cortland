@@ -209,9 +209,9 @@ final class QueuePanelModel {
     private var waiters: [(generation: Int, done: @MainActor () -> Void)] = []
     private var lastItems: [JSONValue] = []
     private var lastStacks: [JSONValue] = []
-    /// 30-second in-memory timer that updates elapsed minutes on running items
-    /// (matching Linux's QueueModel::m_clock) — zero daemon polling, and runs
-    /// only while `active` and at least one item is running/checking/reviewing.
+    /// 30-second in-memory timer that updates how long each item's step has gone
+    /// on (matching Linux's QueueModel::m_clock): zero daemon polling, and it runs
+    /// only while `active` and at least one item has a step, or is running/checking/reviewing.
     nonisolated(unsafe) private var clockTimer: Timer?
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     /// Items whose Ask an agent cortlandd hasn't answered yet.
@@ -512,6 +512,7 @@ final class QueuePanelModel {
     private var hasTickingItems: Bool {
         lastItems.contains { v in
             guard let o = v.objectValue else { return false }
+            if !(o["step"]?.objectValue ?? [:]).isEmpty { return true }
             let st = o["state"]?.stringValue ?? ""
             if st == "running" || st == "checking" { return true }
             return st == "review" && o["agent_review"]?.stringValue == "reviewing"

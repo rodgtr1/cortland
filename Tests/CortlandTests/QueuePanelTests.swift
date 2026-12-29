@@ -940,6 +940,7 @@ final class QueuePanelTests: XCTestCase {
                          ["round": 3, "action": "lead_escalated", "text": "A product choice.", "reply": "Keep both."]]
         d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
         vc.openDrawer("q1")
+        press(vc, "Agent review")
         let drawn = texts(vc.view.subviews.last!)
         XCTAssertTrue(drawn.contains("Lead, review 2: sent it back. Only rename it."), "\(drawn)")
         XCTAssertTrue(drawn.contains("Lead, review 3: left it to you. A product choice.\nFeedback it proposes: Keep both."), "\(drawn)")
@@ -1059,9 +1060,11 @@ final class QueuePanelTests: XCTestCase {
         vc.openDrawer("q1")
         XCTAssertEqual(vc.drawerId, "q1")
         XCTAssertEqual(vc.drawerItem?["spec"]?.stringValue, "Do the thing.")
+        for closed in ["Do the thing.", "claude: Changes requested", "Status"] { XCTAssertFalse(texts(vc.view).contains(closed), closed) }
+        for row in ["Original request", "Agent review", "Checks"] { press(vc, row) }
         let shown = texts(vc.view)
         for s in ["\u{2190} Back", "Do the thing.", "Checks failed: tests", "claude: Changes requested", "Missing a test.",
-                  "Which?", "lead (answer): The first.", "Status", "Review"].map({ $0 }) {
+                  "Which?", "lead (answer): The first.", "Agent: Changes requested", "Review"].map({ $0 }) {
             XCTAssertTrue(shown.contains { $0 == s || $0.hasPrefix(s) }, "\(s) in \(shown)")
         }
         let actions = vc.drawerActions(vc.drawerItem ?? [:]).map(\.title)
@@ -1142,6 +1145,12 @@ final class QueuePanelTests: XCTestCase {
         ((v as? T).map { [$0] } ?? []) + v.subviews.flatMap { views($0, type) }
     }
 
+    /// Opens or closes the drawer's row with this name.
+    private func press(_ vc: QueuePanelViewController, _ row: String) {
+        let head = views(vc.view, QueueFoldRow.self).first { texts($0).first == row }.flatMap { views($0, QueuePressView.self).first }
+        XCTAssertEqual(head?.accessibilityPerformPress(), true, row)
+    }
+
     func testTheDrawerShowsEvidenceAsThumbnailsAndFileLinesAndOpensThem() throws {
         let d = FakeDaemon()
         let (vc, spy) = panel(d, items: [["id": "q1", "state": "done", "title": "Show evidence"]])
@@ -1149,13 +1158,13 @@ final class QueuePanelTests: XCTestCase {
         let it = try evidenceItem("q1")
         d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
         vc.openDrawer("q1", readOnly: true)
+        // Closed, right after Report, with what's in it.
+        let closed = texts(vc.view).filter { !$0.isEmpty }, report = try XCTUnwrap(closed.firstIndex(of: "Report"))
+        XCTAssertEqual(closed[(report + 1)...(report + 2)], ["Evidence", "2 screenshots and 2 files"], "\(closed)")
+        XCTAssertTrue(views(vc.view, QueueEvidenceThumb.self).isEmpty)
+        press(vc, "Evidence")
         vc.view.layoutSubtreeIfNeeded()
         let shown = texts(vc.view)
-        XCTAssertTrue(shown.contains("EVIDENCE"), "\(shown)")
-        // Right after Report.
-        let report = try XCTUnwrap(shown.firstIndex(of: "REPORT")), evidence = try XCTUnwrap(shown.firstIndex(of: "EVIDENCE"))
-        XCTAssertEqual(shown[report + 2], "EVIDENCE", "\(shown[report...])")
-        XCTAssertGreaterThan(evidence, report)
 
         let thumbs = views(vc.view, QueueEvidenceThumb.self)
         XCTAssertEqual(thumbs.map(\.path), [dir + "/reports/q1/after.png", dir + "/reports/q1/before.png"])
@@ -1190,12 +1199,12 @@ final class QueuePanelTests: XCTestCase {
         d.replies["queue_show"] = ["ok": true, "result": ["item": ["id": "q1", "state": "done", "title": "Plain", "report": "Done."]]]
         vc.openDrawer("q1")
         let shown = texts(vc.view)
-        XCTAssertTrue(shown.contains("REPORT"), "\(shown)")
-        XCTAssertFalse(shown.contains("EVIDENCE"), "\(shown)")
+        XCTAssertTrue(shown.contains("Report"), "\(shown)")
+        XCTAssertFalse(shown.contains("Evidence"), "\(shown)")
         XCTAssertTrue(views(vc.view, QueueEvidenceThumb.self).isEmpty)
         d.replies["queue_show"] = ["ok": true, "result": ["item": ["id": "q1", "state": "done", "title": "Plain", "evidence": [] as [Any]]]]
         vc.openDrawer("q1")
-        XCTAssertFalse(texts(vc.view).contains("EVIDENCE"))
+        XCTAssertFalse(texts(vc.view).contains("Evidence"))
     }
 
     func testACardsEvidenceButtonOpensTheLatestPhaseWithEvidenceAtItsEvidence() throws {
@@ -1219,7 +1228,7 @@ final class QueuePanelTests: XCTestCase {
         d.replies["queue_show"] = ["ok": true, "result": ["item": try evidenceItem("q2", spec: long)]]
         button(vc.view, "Evidence")?.performClick(nil)
         XCTAssertEqual(vc.drawerId, "q2")
-        let heading = try XCTUnwrap(views(vc.view, NSTextField.self).first { $0.stringValue == "EVIDENCE" })
+        let heading = try XCTUnwrap(views(vc.view, NSTextField.self).first { $0.stringValue == "Evidence" })
         let scroll = try XCTUnwrap(heading.enclosingScrollView)
         XCTAssertGreaterThan(scroll.contentView.bounds.minY, 100, "scrolled down to Evidence")
         let visible = heading.convert(heading.bounds, to: scroll.contentView)

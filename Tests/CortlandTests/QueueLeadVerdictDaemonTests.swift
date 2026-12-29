@@ -369,7 +369,7 @@ while True:
         XCTAssertEqual(it.state, .review)
         let shown = try panel(id)
         XCTAssertNil(shown.card)
-        XCTAssertEqual(shown.status, "With its lead")
+        XCTAssertTrue(shown.status.hasPrefix("Waiting for the lead to decide · round 2"), shown.status)
         XCTAssertEqual(try needsEvents().count, 0)
 
         // Its feedback goes to the worker, and the item runs again.

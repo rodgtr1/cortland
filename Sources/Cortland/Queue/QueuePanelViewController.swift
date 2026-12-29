@@ -114,6 +114,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var drawerGoesToAnswer = false
     /// The question whose advice shows its background (`question_at`); nil for none.
     private var backgroundShownFor: String?
+    /// The steps ("step:" and its key) and rows ("evidence") open in the drawer, for the item it shows.
+    private var openParts: Set<String> = []
+    /// The item the drawer was last built for: it stays scrolled as it was for that one.
+    private var drawerBuiltFor: String?
     /// Set while the background opens or closes: the drawer stays scrolled as it is.
     private var drawerHoldsScroll = false
     private var isLayingOut = false
@@ -1494,8 +1498,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// The line under a station's label: its id, its PR if any, then its status. The status comes last, as the line can be cut.
-    private static func stationStatus(_ s: Object) -> String {
-        [s["id"]?.stringValue ?? "", s["pr_label"]?.stringValue ?? "", s["timing"]?.stringValue ?? s["status"]?.stringValue ?? ""]
+    /// `brief`: of its step only what it is, without the times, where there's little room.
+    private static func stationStatus(_ s: Object, brief: Bool = false) -> String {
+        let status = (brief ? s["brief"]?.stringValue : nil) ?? s["status"]?.stringValue ?? ""
+        return [s["id"]?.stringValue ?? "", s["pr_label"]?.stringValue ?? "", s["timing"]?.stringValue ?? status]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
@@ -1683,10 +1689,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let id = s["id"]?.stringValue ?? ""
         let dotSize: CGFloat = lines == nil ? 10 : 8
         let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: dotSize)
-        let text = QueueUI.vstack([
-            QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wraps: false),
-            QueueUI.label(Self.stationStatus(s), style: .secondary, color: AppTheme.secondaryText, wraps: false),
-        ], spacing: 1)
+        let status = QueueUI.label(Self.stationStatus(s, brief: true), style: .secondary, color: AppTheme.secondaryText, wraps: false)
+        if s["brief"] != nil { status.toolTip = Self.stationStatus(s) }
+        let text = QueueUI.vstack([QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wraps: false), status], spacing: 1)
         let line = QueueUI.hstack([dot, text], spacing: 6)
         var parts: [NSView] = [line]
         if let button = stationButton(s, wide: false) {
@@ -1747,7 +1752,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         // The same click again, with its read still out.
         if let o = drawerOpening, o.root == model.root, o.id == id, o.readOnly == readOnly,
            o.toEvidence == toEvidence, o.toAnswer == toAnswer { return }
-        if drawerId != id { backgroundShownFor = nil }
+        if drawerId != id || drawerRoot != model.root {
+            backgroundShownFor = nil
+            openParts = []
+        }
+        if toEvidence { openParts.insert(Self.evidencePart) }
         if drawerId != id || drawerReadOnly != readOnly || !drawerLoaded {
             drawerItem = model.itemsById[id]
             drawerLoaded = false
@@ -1812,6 +1821,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerScrollsToEvidence = false
         drawerGoesToAnswer = false
         backgroundShownFor = nil
+        openParts = []
+        drawerBuiltFor = nil
         drawerItem = nil
         drawerLoaded = false
         rebuild()
@@ -1821,7 +1832,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let it = drawerItem ?? [:]
         let id = drawerId ?? ""
         let box = waitsOnAnswer(it) ? claimAnswerBox(id) : nil
-        let scrolled = box != nil && box === answerBox ? drawerScrolled() : nil
+        let showing = "\(drawerRoot)\n\(id)"
+        var scrolled = drawerBuiltFor == showing ? drawerScrolled() : (y: 0, boxAt: nil)
+        if box !== answerBox { scrolled.boxAt = nil }
+        drawerBuiltFor = showing
 
         // Pinned non-scrolling top bar: id · where, Edit spec (for Draft/Ready), and Back / Close.
         for sub in drawerTopBar.subviews { sub.removeFromSuperview() }
@@ -1871,8 +1885,13 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             sub.widthAnchor.constraint(equalTo: drawerContent.widthAnchor, constant: -28).isActive = true
         }
         placeAnswerBox(box, wide: wide)
-        if box != nil { settleDrawerScroll(scrolled) }
-        scrollDrawerToEvidence()
+        settleDrawerScroll(scrolled, of: showing)
+    }
+
+    /// Opens or closes a step or a row of the drawer.
+    private func toggleDrawerPart(_ part: String) {
+        openParts.formSymmetricDifference([part])
+        rebuild()
     }
 
     /// Formats a stored UTC timestamp like `2026-12-19T13:15:45Z` as a local
@@ -1979,21 +1998,67 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             statusDot.bottomAnchor.constraint(equalTo: dotWrap.bottomAnchor),
         ])
         let titleLabel = QueueUI.label(it["title"]?.stringValue ?? id, size: SidebarText.size(wide ? 17 : 15), weight: .semibold)
-        let titleRow = NSStackView(views: [dotWrap, titleLabel])
+        let headline = QueueUI.label(drawerHeadline(it, station), style: .body, wide: wide, weight: .medium, color: QueueDotView.color(role: dotRole))
+        headline.identifier = NSUserInterfaceItemIdentifier("queueDrawerHeadline")
+        let titleRow = NSStackView(views: [dotWrap, QueueUI.vstack([titleLabel, headline], spacing: 4)])
         titleRow.orientation = .horizontal
         titleRow.alignment = .top
         titleRow.spacing = 8
         views.append(makeFullWidth(titleRow))
-        let finished = ["done", "dropped"].contains(it["state"]?.stringValue ?? "")
+        let state = it["state"]?.stringValue ?? ""
+        let finished = ["done", "dropped"].contains(state)
         if let lead = leadView(it["lead_pane"]?.objectValue, of: id, isStack: !(it["stack"]?.stringValue ?? "").isEmpty,
                                inDrawer: true, finished: finished || drawerReadOnly, wide: wide) {
             views.append(makeFullWidth(lead))
         }
+
+        // What needs you: an answer, a denial, or a decision with its buttons.
         let waits = waitsOnAnswer(it)
+        let denied = !drawerReadOnly && state == "blocked" && it["blocked_kind"]?.stringValue == "sandbox"
+        let decides = !waits && !denied && isYoursToDecide(it)
         if waits { views.append(answerSection(it, id: id, wide: wide)) }
-        if !drawerReadOnly, it["state"]?.stringValue == "blocked", it["blocked_kind"]?.stringValue == "sandbox" {
+        if denied {
             views.append(it["denied_host"] == nil ? sandboxDeniedSection(it, id: id, wide: wide)
                 : hostRefusedSection(it, id: id, wide: wide))
+        }
+        if decides { views += decisionViews(it, wide: wide) }
+        views += warningViews(it, wide: wide)
+        let actions = drawerButtons(it, id: id, wide: wide)
+        if decides, let actions { views.append(actions) }
+
+        if let timeline = it["timeline"]?.objectValue, !(timeline["steps"]?.arrayValue ?? []).isEmpty {
+            let steps = makeFullWidth(QueueStepsView(
+                timeline: timeline, color: QueueDotView.color(role: dotRole), wide: wide, now: model.now(),
+                isOpen: { openParts.contains("step:\($0)") }, toggle: { [weak self] in self?.toggleDrawerPart("step:\($0)") }))
+            steps.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-queueSteps")
+            views.append(steps)
+        }
+        let folds = foldRows(it, wide: wide)
+        if !folds.isEmpty {
+            let stack = QueueUI.vstack(folds, spacing: 0)
+            for f in folds { f.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+            views.append(makeFullWidth(stack))
+        }
+
+        if !waits, it["blocked_kind"]?.stringValue != "sandbox", let q = it["question"]?.stringValue, !q.isEmpty {
+            views.append(drawerSection("Question", content: [QueueUI.label(q, style: .body, wide: wide)], wide: wide))
+        }
+        // The escalation above the box isn't said again here.
+        let advice = waits ? drawerAdvice(it) : nil
+        let answers = (it["answers"]?.arrayValue ?? []).compactMap(\.objectValue).filter {
+            advice == nil || $0["kind"]?.stringValue != "escalate" || $0["at"]?.stringValue != advice?.at
+        }
+        if !answers.isEmpty {
+            let ansItems = answers.map { a in
+                QueueUI.label("\(a["by"]?.stringValue ?? "") (\(a["kind"]?.stringValue ?? "")): \(a["text"]?.stringValue ?? "")",
+                              style: .body, wide: wide)
+            }
+            views.append(drawerSection("Answers", content: ansItems, wide: wide))
+        }
+        // Already above, when that's what it's blocked on.
+        let refusals = Refusals(json: it)
+        if !refusals.hosts.isEmpty, drawerReadOnly || it["denied_host"] == nil {
+            views.append(drawerSection("Hosts its sandbox refused", content: [refusedHosts(refusals, wide: wide)], wide: wide))
         }
 
         var rows: [[NSView]] = []
@@ -2010,7 +2075,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         field("Id", id)
         field("Stack", it["stack"]?.stringValue ?? "")
-        field("Status", station?["status"]?.stringValue ?? it["state"]?.stringValue ?? "")
         let workerText = it["worker"]?.stringValue ?? ""
         field("Worker", workerText.isEmpty ? model.defaultWorker : workerText)
         let reviewerText = it["review_by"]?.stringValue ?? it["reviewer"]?.stringValue ?? ""
@@ -2044,75 +2108,111 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             views.append(makeFullWidth(grid))
         }
 
-        let actions = drawerActions(it)
-        let state = it["state"]?.stringValue ?? ""
-        let canChangeLead = !drawerReadOnly && !state.isEmpty && state != "done" && state != "dropped"
-        if !actions.isEmpty || canChangeLead {
-            let sendBackFirst = state == "review" && !timedOut(it) && Queue.sendBackIsPrimary(it["verdict"]?.stringValue ?? "")
-            var btns: [NSView] = actions.map {
-                if $0.title == "Mark ready" || $0.title == "Move to draft" {
-                    return readyButton($0.title, id, state: state, wide: wide)
-                }
-                let isSendBack = $0.title == "Send back\u{2026}"
-                let b = queueButton($0.title, primary: sendBackFirst && isSendBack, wide: wide, onClick: $0.run)
-                if isSendBack { b.isEnabled = sendingBack == nil }
-                return b
+        if !decides, let actions { views.append(actions) }
+        return views
+    }
+
+    /// Under the title: its step with the whole item's time, or for a finished
+    /// one what came of it. From an older cortlandd, its status.
+    private func drawerHeadline(_ it: Object, _ station: Object?) -> String {
+        if let headline = station?["headline"]?.stringValue { return headline }
+        let status = station?["status"]?.stringValue ?? ""
+        if ["", "Done", "Dropped"].contains(status), let told = it["timeline"]?.objectValue?["headline"]?.stringValue { return told }
+        return status.isEmpty ? Self.capital(it["state"]?.stringValue ?? "") : status
+    }
+
+    /// Yours to act on now, with no box for it: a review neither its reviewer
+    /// nor its lead has, a worker stuck on something, or a base that changed.
+    private func isYoursToDecide(_ it: Object) -> Bool {
+        guard !drawerReadOnly, !leadHasQuestion(it) else { return false }
+        switch it["state"]?.stringValue ?? "" {
+        case "review": return it["agent_review"]?.stringValue != "reviewing"
+        case "blocked", "stale": return true
+        default: return false
+        }
+    }
+
+    /// The verdict to decide on, or why it's stuck.
+    private func decisionViews(_ it: Object, wide: Bool) -> [NSView] {
+        func get(_ k: String) -> String { it[k]?.stringValue ?? "" }
+        guard get("state") == "review" else {
+            return get("reason").isEmpty ? [] : [drawerSection(Self.stuckHeading(it), content: [
+                QueueUI.label(get("reason"), style: .body, wide: wide),
+            ], wide: wide)]
+        }
+        var out: [NSView] = []
+        if !get("verdict_label").isEmpty || !get("verdict").isEmpty {
+            let (heading, tone): (String, NSColor)
+            switch QueueVerdict(name: get("verdict")) {
+            case .accept: (heading, tone) = ("\u{2713} Agent approved it", AppTheme.success)
+            case .follow_ups: (heading, tone) = ("\u{2713} Agent approved it, with follow-ups added to the queue", AppTheme.success)
+            case .send_back: (heading, tone) = ("Agent says send it back", AppTheme.error)
+            case .needs_you: (heading, tone) = ("Agent left the call to you", AppTheme.warning)
+            case nil: (heading, tone) = ("Agent: \(get("verdict_label"))", AppTheme.warning)
             }
-            if canChangeLead {
-                let more = queueButton("\u{22EF}", wide: wide) { [weak self] in self?.showDrawerMoreMenu(for: it, id: id) }
-                more.identifier = Self.drawerMoreId
-                more.toolTip = "More actions (Change lead\u{2026})"
-                btns.append(more)
-            }
-            views.append(makeFullWidth(QueueUI.buttons(btns)))
+            let round = it["review_round"]?.intValue ?? 1
+            let about = [get("review_model").isEmpty ? "" : "Reviewed by \(get("review_model"))", round > 1 ? "round \(round)" : "",
+                         checksSummary(it) == "passed" ? "checks passed" : get("checks") == "none" ? "no checks" : ""]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+            var parts = [QueueUI.label(heading, style: .body, wide: wide, weight: .semibold, color: tone)]
+            if !about.isEmpty { parts.append(QueueUI.label(about, style: .secondary, wide: wide, color: AppTheme.secondaryText)) }
+            let text = Self.verdictText(it)
+            if !text.isEmpty { parts.append(QueueUI.markdown(text, wide: wide)) }
+            let verdict = makeFullWidth(QueueUI.callout(QueueUI.vstack(parts, spacing: 4), tone: tone))
+            verdict.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-queueDrawerVerdict")
+            out.append(verdict)
         }
-        if !waits, it["blocked_kind"]?.stringValue != "sandbox", let q = it["question"]?.stringValue, !q.isEmpty {
-            views.append(drawerSection("Question", content: [QueueUI.label(q, style: .body, wide: wide)], wide: wide))
+        // Why the checks came to what they did, unless they passed.
+        if let why = it["checks_explain"]?.objectValue?["headline"]?.stringValue, !why.isEmpty,
+           !["passed", ""].contains(checksSummary(it)) || Self.checksUnclear(it) {
+            out.append(makeFullWidth(QueueUI.label(why, style: .body, wide: wide, color: AppTheme.warning)))
         }
-        // Already above, when that's what it's blocked on.
-        let refusals = Refusals(json: it)
-        if !refusals.hosts.isEmpty, drawerReadOnly || it["denied_host"] == nil {
-            views.append(drawerSection("Hosts its sandbox refused", content: [refusedHosts(refusals, wide: wide)], wide: wide))
+        if !get("lead_note").isEmpty { out.append(makeFullWidth(QueueUI.label("Lead: \(get("lead_note"))", style: .body, wide: wide))) }
+        return out
+    }
+
+    private static func stuckHeading(_ it: Object) -> String {
+        if it["state"]?.stringValue == "stale" { return "What it's built on changed" }
+        switch it["blocked_kind"]?.stringValue ?? "" {
+        case "prompt": return "The worker waits at a prompt in its pane"
+        case "limit": return "The worker hit a usage limit"
+        case "api_error": return "The worker hit an API error"
+        case "login": return "The worker isn't logged in"
+        case "idle": return "The worker went idle without reporting"
+        default: return "The worker is blocked"
         }
+    }
+
+    /// The whole verdict: its entry in the reviews, else what the item keeps.
+    private static func verdictText(_ it: Object) -> String {
+        let last = (it["reviews"]?.arrayValue ?? []).compactMap(\.objectValue).last { !($0["verdict"]?.stringValue ?? "").isEmpty }
+        if let last, last["verdict"] == it["verdict"], it["review_round"] == nil || last["round"]?.intValue == it["review_round"]?.intValue,
+           let text = last["text"]?.stringValue, !text.isEmpty {
+            return text
+        }
+        return it["verdict_text"]?.stringValue ?? ""
+    }
+
+    /// The checks' result needs a word: it isn't about the work as it is.
+    private static func checksUnclear(_ it: Object) -> Bool {
         let explain = it["checks_explain"]?.objectValue ?? [:]
-        if !(it["checks"]?.stringValue ?? "").isEmpty || !explain.isEmpty {
-            var checkItems: [NSView] = [
-                QueueUI.label(explain["headline"]?.stringValue ?? "Checks: \(it["checks"]?.stringValue ?? "")", style: .body, wide: wide),
-            ]
-            for c in (it["checks_results"]?.arrayValue ?? []).compactMap(\.objectValue) {
-                checkItems.append(QueueUI.label("\(c["name"]?.stringValue ?? "") · \(c["state"]?.stringValue ?? "")",
-                                                style: .secondary, wide: wide, color: AppTheme.secondaryText))
-            }
-            views.append(drawerSection("Checks", content: checkItems, wide: wide))
+        return ["pass", "fail"].contains(it["checks"]?.stringValue ?? "") && explain["cleared"]?.boolValue != true
+            && !(explain["headline"]?.stringValue ?? "").isEmpty
+    }
+
+    private func checksSummary(_ it: Object) -> String {
+        switch it["checks"]?.stringValue ?? "" {
+        case "pass": return Self.checksUnclear(it) ? "" : "passed"
+        case "fail": return "failed"
+        default: return ""
         }
+    }
+
+    /// Weakened tests and the worker's risky commands: always open.
+    private func warningViews(_ it: Object, wide: Bool) -> [NSView] {
+        var out: [NSView] = []
         if let w = it["weakened_text"]?.stringValue, !w.isEmpty {
-            views.append(drawerSection("Tests", content: [QueueUI.label("\u{26A0} \(w)", style: .body, wide: wide, color: AppTheme.warning)], wide: wide))
-        }
-        var revItems: [NSView] = []
-        if let v = it["verdict_label"]?.stringValue, !v.isEmpty {
-            let modelName = it["review_model"]?.stringValue ?? ""
-            revItems.append(QueueUI.label("\(modelName.isEmpty ? "Agent" : modelName): \(v)", style: .body, wide: wide, weight: .semibold))
-            if let t = it["verdict_text"]?.stringValue, !t.isEmpty {
-                revItems.append(QueueUI.label(t, style: .body, wide: wide))
-            }
-        }
-        // What the lead did with this run's verdicts.
-        for r in (it["reviews"]?.arrayValue ?? []).compactMap(\.objectValue) {
-            let text = Queue.leadReviewText(r)
-            if !text.isEmpty { revItems.append(QueueUI.label(text, style: .body, wide: wide)) }
-        }
-        if !revItems.isEmpty { views.append(drawerSection("Reviewer", content: revItems, wide: wide)) }
-        // The escalation above the box isn't said again here.
-        let advice = waits ? drawerAdvice(it) : nil
-        let answers = (it["answers"]?.arrayValue ?? []).compactMap(\.objectValue).filter {
-            advice == nil || $0["kind"]?.stringValue != "escalate" || $0["at"]?.stringValue != advice?.at
-        }
-        if !answers.isEmpty {
-            let ansItems = answers.map { a in
-                QueueUI.label("\(a["by"]?.stringValue ?? "") (\(a["kind"]?.stringValue ?? "")): \(a["text"]?.stringValue ?? "")",
-                              style: .body, wide: wide)
-            }
-            views.append(drawerSection("Answers", content: ansItems, wide: wide))
+            out.append(drawerSection("Tests", content: [QueueUI.label("\u{26A0} \(w)", style: .body, wide: wide, color: AppTheme.warning)], wide: wide))
         }
         if let pane = it["pane"]?.stringValue, let uuid = UUID(uuidString: pane) {
             let warnings = RiskCenter.shared.warnings(paneID: uuid)
@@ -2120,20 +2220,91 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 let warnItems = warnings.map { w in
                     QueueUI.label("\u{26A0} \(w.finding.message)", style: .secondary, wide: wide, color: AppTheme.warning)
                 }
-                views.append(drawerSection("Risk warnings", content: warnItems, wide: wide))
+                out.append(drawerSection("Risk warnings", content: warnItems, wide: wide))
             }
         }
-        if let spec = it["spec"]?.stringValue, !spec.isEmpty {
-            views.append(drawerSection("Spec", content: [QueueUI.label(spec, style: .body, wide: wide)], wide: wide))
+        return out
+    }
+
+    /// The item's buttons, by its state; nil for none.
+    private func drawerButtons(_ it: Object, id: String, wide: Bool) -> NSView? {
+        let actions = drawerActions(it)
+        let state = it["state"]?.stringValue ?? ""
+        let canChangeLead = !drawerReadOnly && !state.isEmpty && state != "done" && state != "dropped"
+        guard !actions.isEmpty || canChangeLead else { return nil }
+        let sendBackFirst = state == "review" && !timedOut(it) && Queue.sendBackIsPrimary(it["verdict"]?.stringValue ?? "")
+        var btns: [NSView] = actions.map {
+            if $0.title == "Mark ready" || $0.title == "Move to draft" {
+                return readyButton($0.title, id, state: state, wide: wide)
+            }
+            let isSendBack = $0.title == "Send back\u{2026}"
+            let b = queueButton($0.title, primary: sendBackFirst && isSendBack, wide: wide, onClick: $0.run)
+            if isSendBack { b.isEnabled = sendingBack == nil }
+            return b
         }
-        if let report = it["report"]?.stringValue, !report.isEmpty {
-            views.append(drawerSection("Report", content: [QueueUI.label(report, style: .body, wide: wide)], wide: wide))
+        if canChangeLead {
+            let more = queueButton("\u{22EF}", wide: wide) { [weak self] in self?.showDrawerMoreMenu(for: it, id: id) }
+            more.identifier = Self.drawerMoreId
+            more.toolTip = "More actions (Change lead\u{2026})"
+            btns.append(more)
         }
+        return makeFullWidth(QueueUI.buttons(btns))
+    }
+
+    private static let evidencePart = "evidence"
+
+    /// The long text and the lists, each a row that opens on a click; one with nothing in it isn't there.
+    private func foldRows(_ it: Object, wide: Bool) -> [NSView] {
+        func get(_ k: String) -> String { (it[k]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        func body(_ text: String) -> NSView { QueueUI.markdown(text, wide: wide) }
+        var out: [NSView] = []
+        func add(_ part: String, _ title: String, _ summary: String = "", _ content: () -> [NSView]) {
+            let open = openParts.contains(part)
+            let row = QueueFoldRow(title, summary: summary, open: open, content: open ? content() : [], wide: wide) { [weak self] in
+                self?.toggleDrawerPart(part)
+            }
+            row.identifier = NSUserInterfaceItemIdentifier("queueDrawerFold-\(part)")
+            out.append(row)
+        }
+
+        let spec = get("spec"), report = get("report")
+        if !spec.isEmpty { add("spec", "Original request") { [body(spec)] } }
+        // The list's item has no spec, so it can't say.
+        let doneWhen = drawerLoaded ? QueuePanel.doneWhen(spec: spec, field: get("done_when")) : ""
+        if !doneWhen.isEmpty { add("done_when", "Done when") { [body(doneWhen)] } }
+        if !report.isEmpty { add("report", "Report") { [body(report)] } }
         let evidence = (it["evidence"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !evidence.isEmpty {
-            views.append(evidenceSection(evidence, wide: wide))
+            add(Self.evidencePart, "Evidence", Self.evidenceSummary(evidence)) { evidenceViews(evidence, wide: wide) }
         }
-        return views
+
+        // The verdict, and what the lead did with this run's.
+        let verdict = get("verdict_label")
+        let byLead = (it["reviews"]?.arrayValue ?? []).compactMap(\.objectValue).map(Queue.leadReviewText).filter { !$0.isEmpty }
+        if !verdict.isEmpty || !byLead.isEmpty {
+            add("review", "Agent review", verdict) {
+                var items: [NSView] = []
+                if !verdict.isEmpty {
+                    let model = get("review_model")
+                    items.append(QueueUI.label("\(model.isEmpty ? "Agent" : model): \(verdict)", style: .body, wide: wide, weight: .semibold))
+                    let text = Self.verdictText(it)
+                    if !text.isEmpty { items.append(body(text)) }
+                }
+                return items + byLead.map { QueueUI.label($0, style: .body, wide: wide) }
+            }
+        }
+
+        let explain = it["checks_explain"]?.objectValue ?? [:]
+        if !get("checks").isEmpty || !explain.isEmpty {
+            add("checks", "Checks", checksSummary(it)) {
+                [QueueUI.label(explain["headline"]?.stringValue ?? "Checks: \(get("checks"))", style: .body, wide: wide)]
+                    + (it["checks_results"]?.arrayValue ?? []).compactMap(\.objectValue).map { c in
+                        QueueUI.label("\(c["name"]?.stringValue ?? "") · \(c["state"]?.stringValue ?? "")",
+                                      style: .secondary, wide: wide, color: AppTheme.secondaryText)
+                    }
+            }
+        }
+        return out
     }
 
     // MARK: - A sandbox denial
@@ -2421,23 +2592,26 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// After a rebuild: the drawer is scrolled as it was, and what came in above
-    /// the box doesn't move it while you type.
-    private func settleDrawerScroll(_ was: (y: CGFloat, boxAt: CGFloat?)?) {
+    /// the box doesn't move it while you type. Then to what it was opened for.
+    private func settleDrawerScroll(_ was: (y: CGFloat, boxAt: CGFloat?), of showing: String) {
         if isLayingOut {
             DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated { self?.settleDrawerScroll(was) }
+                MainActor.assumeIsolated { self?.settleDrawerScroll(was, of: showing) }
             }
             return
         }
-        guard let box = answerBox else { return }
+        guard drawerBuiltFor == showing, view.bounds.width > 0 else { return }
         layOutDrawer()
-        if let was {
-            let boxAt = drawerGoesToAnswer ? nil : was.boxAt
-            scrollDrawer(to: boxAt.map { box.view.frame.minY - $0 } ?? was.y)
+        if let box = answerBox, let boxAt = was.boxAt, !drawerGoesToAnswer {
+            scrollDrawer(to: box.view.frame.minY - boxAt)
+        } else {
+            scrollDrawer(to: was.y)
         }
-        guard drawerGoesToAnswer else { return }
-        if drawerLoaded { drawerGoesToAnswer = false }
-        focusAnswer()
+        if answerBox != nil, drawerGoesToAnswer {
+            if drawerLoaded { drawerGoesToAnswer = false }
+            focusAnswer()
+        }
+        scrollDrawerToEvidence()
     }
 
     /// Twice: a wrapping row learns its height in the first pass.
@@ -2497,7 +2671,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// The drawer's Evidence: images as thumbnails in a wrapping row, every other file a line.
-    private func evidenceSection(_ files: [Object], wide: Bool) -> NSView {
+    private func evidenceViews(_ files: [Object], wide: Bool) -> [NSView] {
         var content: [NSView] = []
         var thumbs: [NSView] = []
         var lines: [NSView] = []
@@ -2527,10 +2701,14 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             }
         }
         if !thumbs.isEmpty { content.append(QueueFlowView(views: thumbs, hSpacing: 10, vSpacing: 10)) }
-        content += lines
-        let section = drawerSection("Evidence", content: content, wide: wide)
-        section.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-queueDrawerEvidence")
-        return section
+        return content + lines
+    }
+
+    /// "1 screenshot and 2 files".
+    private static func evidenceSummary(_ files: [Object]) -> String {
+        let images = files.filter { $0["kind"]?.stringValue == "image" }.count, others = files.count - images
+        return [images == 0 ? "" : images == 1 ? "1 screenshot" : "\(images) screenshots",
+                others == 0 ? "" : others == 1 ? "1 file" : "\(others) files"].filter { !$0.isEmpty }.joined(separator: " and ")
     }
 
     /// Text and images open in Cortland's editor; videos and anything else in the Mac's default app.
@@ -2553,10 +2731,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// Once the drawer has its Evidence, scrolls the drawer so the section is at the top.
     private func scrollDrawerToEvidence() {
         guard drawerScrollsToEvidence,
-              let section = drawerContent.arrangedSubviews.first(where: { $0.identifier?.rawValue == "queueFullWidth-queueDrawerEvidence" })
+              let section = Self.find(NSUserInterfaceItemIdentifier("queueDrawerFold-\(Self.evidencePart)"), in: drawerContent)
         else { return }
         drawerScrollsToEvidence = false
-        layOutDrawer()
         scrollDrawer(to: section.convert(section.bounds, to: drawerDocument).minY - 8)
     }
 

@@ -264,7 +264,7 @@ extension Queue {
             + shortReason(last, max: 2000)
     }
 
-    /// One thing the lead did with a verdict, as the drawer's Reviewer section
+    /// One thing the lead did with a verdict, as the drawer's Agent review row
     /// says it; empty for any other entry of the review history.
     public static func leadReviewText(_ review: [String: JSONValue]) -> String {
         let did: String

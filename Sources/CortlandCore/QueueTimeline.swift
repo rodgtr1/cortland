@@ -232,6 +232,31 @@ extension Queue {
         return mins < 60 ? "\(mins)m" : "\(mins / 60)h \(mins % 60 < 10 ? "0" : "")\(mins % 60)m"
     }
 
+    /// How long a step of the timeline took, or the one going on now has gone
+    /// on; empty when that isn't known.
+    public static func stepTime(of step: [String: JSONValue], at: Date = Date()) -> String {
+        guard str(step, "state") == "now" else { return step["ms"]?.int64Value.map(stepTime) ?? "" }
+        let since = msOf(str(step, "since"))
+        return since == 0 ? "" : stepTime(ms(at) - since - (step["less_ms"]?.int64Value ?? 0))
+    }
+
+    /// Under the step going on now, how far its checks are: "3 of 5 passed · 1
+    /// failed", or for its worker's own, "Running the checks · 3 of 5 passed ·
+    /// 4m". Empty when none run, or that isn't known. `now`: the timeline's.
+    public static func stepProgress(_ step: [String: JSONValue], now: [String: JSONValue], at: Date = Date()) -> String {
+        guard str(step, "state") == "now" else { return "" }
+        var parts: [String] = []
+        let doing = step["doing"]?.objectValue ?? [:]
+        if !str(doing, "text").isEmpty { parts.append(str(doing, "text")) }
+        if let p = now["progress"]?.objectValue, let total = p["total"]?.intValue, total > 0 {
+            parts.append("\(p["passed"]?.intValue ?? 0) of \(total) passed")
+            if let failed = p["failed"]?.intValue, failed > 0 { parts.append("\(failed) failed") }
+        }
+        let since = msOf(str(doing, "since"))
+        if since != 0 && ms(at) - since >= 60_000 { parts.append(stepTime(ms(at) - since)) }
+        return parts.joined(separator: " · ")
+    }
+
     private static func stepName(_ now: [String: JSONValue]) -> String {
         let round = now["round"]?.intValue ?? 1
         return round > 1 ? "\(str(now, "text")) · round \(round)" : str(now, "text")
@@ -252,7 +277,8 @@ extension Queue {
         return out
     }
 
-    fileprivate static func stepHeadline(_ now: [String: JSONValue], _ nowMs: Int64) -> String {
+    /// The current step (`now`) with the whole item's time: "Being reviewed · round 2 · 50m so far".
+    static func stepHeadline(_ now: [String: JSONValue], _ nowMs: Int64) -> String {
         let began = msOf(str(now, "began"))
         return stepName(now) + (began == 0 ? "" : " · \(stepTime(nowMs - began)) so far")
     }
