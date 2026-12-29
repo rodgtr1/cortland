@@ -330,6 +330,13 @@ final class QueueRunnerTests: XCTestCase {
                        "  \u{23BF}  Not logged\n     in \u{00B7} Please\n     run /login",
                        "  \u{23BF}  Not log\nged in \u{00B7} Plea\nse run /lo\ngin",
                        "\u{25A0} Your access token could not be refreshed. Please log out and sign in again.",
+                       "  \u{23BF}  Login expired \u{00B7} Please run /login", "Login expired \u{00B7} Run /login to sign in again",
+                       "Login reached its time limit \u{00B7} Please run /login", "OAuth token revoked \u{00B7} Please run /login",
+                       "Session expired. Please run /login to sign in again.",
+                       "Your session has expired. Please run /login to sign in again.",
+                       "  \u{23BF}  Login exp\nired \u{00B7} Plea\nse run /login to\n sign in again",
+                       "\u{25A0} Not logged in. Run `codex login` or set CODEX_API_KEY.",
+                       "\u{25A0} Your authentication session could not be refreshed automatically. Please log out and sign in again.",
                        "not signed in; run 'agy login' to sign in",
                        "Error: authentication required. Run 'agy' to log in, then retry."] {
             XCTAssertFalse(Queue.loginLine(screen + box).isEmpty, screen)
@@ -340,6 +347,9 @@ final class QueueRunnerTests: XCTestCase {
         for screen in ["all tests passed", "I added a check for \"Not logged in \u{00B7} Please run /login\".",
                        "  42 +    print(\"Not logged in \u{00B7} Please run /login\")",
                        "+ Not logged in \u{00B7} Please run /login", "Not logged in to the registry, so I skipped the push.",
+                       "I handle \"Login expired \u{00B7} Please run /login\" now.",
+                       "+ Session expired. Please run /login to sign in again.", "Session expired. I signed in to the site again.",
+                       "Login expired after an hour in the test, as it should.",
                        "Not logged in\nto the registry, so I skipped the push.", "Please run /login\nbefore you push."] {
             XCTAssertEqual(Queue.loginLine(screen + box), "", screen)
         }

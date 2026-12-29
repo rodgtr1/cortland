@@ -688,8 +688,10 @@ extension Queue {
     /// wraps it, so the rows after are read with it, spaces aside.
     public static func loginLine(_ screen: String) -> String {
         // Claude Code's, then Codex's and agy's, as their binaries have them.
-        let pattern = #"^(notloggedin[·∙•](please)?run/login|pleaserun/login[·∙•]"#
-            + #"|youraccesstokencouldnotberefreshed|notsignedin;run.{1,40}login.?tosignin"#
+        let pattern = #"^((notloggedin|loginexpired|loginreacheditstimelimit|oauthtokenrevoked)[·∙•](please)?run/login"#
+            + #"|pleaserun/login[·∙•]|(session|yoursessionhas)expired\.pleaserun/logintosigninagain"#
+            + #"|notloggedin\.run`codexlogin`|your(accesstoken|authenticationsession)couldnotberefreshed"#
+            + #"|notsignedin;run.{1,40}login.?tosignin"#
             + #"|(error:)?authenticationrequired\.run.{1,40}tologin)"#
         let lines = screen.components(separatedBy: "\n")
         for i in lines.indices.reversed() {
