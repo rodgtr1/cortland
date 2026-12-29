@@ -210,9 +210,9 @@ class QueueSandboxDaemonCase: XCTestCase {
         try fixture.write("* filter=mark\n", to: repo + "/.gitattributes")
         try fixture.git("add", ".gitattributes")
         try fixture.git("commit", "-qm", "attributes")
-        try fixture.git("config", "filter.mark.clean", "test -z \"$GIT_INDEX_FILE\" || pwd -P >> '\(marks)/fingerprinted'; cat")
         try start(sandbox: false, check: "echo run >> '\(marks)/runs'")
         try fixture.write("""
+        while [ ! -e "$r/armed" ]; do sleep 0.1; done
         echo one > work.txt
         git add work.txt && git commit -qm work
         "$ctl" report "Did it."
@@ -226,6 +226,10 @@ class QueueSandboxDaemonCase: XCTestCase {
         """, to: marks + "/step")
         let id = try addReady(sandbox: sandbox)
         _ = try ctl("queue", "start")
+        // Only now: no worktree is made for a branch whose files use such a filter.
+        try waitFor(id, .running)
+        try fixture.git("config", "filter.mark.clean", "test -z \"$GIT_INDEX_FILE\" || pwd -P >> '\(marks)/fingerprinted'; cat")
+        try fixture.write("", to: marks + "/armed")
         try waitFor(id, .review)
         XCTAssertEqual(item(id).checks, "pass", "the report's checks ran")
         sleep(2)  // what the first turn's end started is through
