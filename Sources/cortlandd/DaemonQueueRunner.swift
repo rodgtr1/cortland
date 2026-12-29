@@ -616,7 +616,7 @@ extension DaemonServer {
         let argv = Queue.workerArgv(item, fallback: queueSettings.worker)
         guard !argv.isEmpty else { return giveUp("no worker command (set worker: or [queue] worker)") }
 
-        ensureWorktreeAsync(forBranch: branch, directory: root) { [weak self] result in
+        ensureWorktreeAsync(forBranch: branch, directory: root, agentBranch: true) { [weak self] result in
             guard let self else { return }
             let worktree: String
             switch result {

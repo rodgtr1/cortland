@@ -300,7 +300,7 @@ extension DaemonServer {
                     self.queueChanged(root)  // the card says what was found
                     return fail(p.error)
                 }
-                self.ensureWorktreeAsync(forBranch: rd.branch, directory: root) { [weak self] made in
+                self.ensureWorktreeAsync(forBranch: rd.branch, directory: root, agentBranch: true) { [weak self] made in
                     guard let self else { return }
                     guard case .success(let dir) = made else {
                         guard case .failure(let e) = made else { return }
@@ -314,9 +314,13 @@ extension DaemonServer {
                         let left = QI.uncommitted(root, branch: rd.branch, worktree: dir)
                         if !left.isEmpty || head == p.start { return left }
                         // On top of what Update branch merged in, so Update PR can push the fix.
-                        let ff = QI.git(dir, ["merge", "--quiet", "--ff-only", p.start])
-                        return ff.ok ? "" : "couldn't fast-forward \(rd.branch) to origin's: "
-                            + QI.lastLine(ff.err, "git merge failed")
+                        let failed = "couldn't fast-forward \(rd.branch) to origin's: "
+                        switch AgentWorktree.fastForwardOptions(worktree: dir, commit: p.start) {
+                        case .failure(let refusal): return failed + refusal.why
+                        case .success(let options):
+                            let ff = QI.git(dir, options + ["merge", "--quiet", "--ff-only", p.start])
+                            return ff.ok ? "" : failed + QI.lastLine(ff.err, "git merge failed")
+                        }
                     }) { [weak self] why in
                         guard let self else { return }
                         if !why.isEmpty { return fail("Nothing was started: \(why)") }

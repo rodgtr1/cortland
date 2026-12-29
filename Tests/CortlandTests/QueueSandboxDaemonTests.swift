@@ -22,8 +22,11 @@ class QueueSandboxDaemonCase: XCTestCase {
         Bundle(for: QueueSandboxDaemonCase.self).bundleURL.deletingLastPathComponent().appendingPathComponent(name).path
     }
 
+    /// Where the fixture goes.
+    class var folder: String { "/tmp" }
+
     override func setUpWithError() throws {
-        fixture = try SandboxFixture(in: "/tmp")
+        fixture = try SandboxFixture(in: Self.folder)
         try fixture.makeRepository()
         try fixture.git("config", "user.name", "Ada Person")
         try fixture.git("config", "user.email", "ada@example.invalid")
@@ -68,7 +71,7 @@ class QueueSandboxDaemonCase: XCTestCase {
     fileprivate func start(sandbox: Bool, check: String = "true", named: [(name: String, run: String)] = [],
                            apiKey: String? = nil, allowKey: Bool = true,
                            profiles: [(path: String, env: String)] = [], autoResume: Int = 0,
-                           hosts: String? = nil) throws {
+                           hosts: String? = nil, path: String = "/usr/bin:/bin") throws {
         let profiled = profiles.map { "[[sandbox.profile]]\npath = \"\($0.path)\"\nenv = [\($0.env)]\n" }.joined()
         let commands = named.isEmpty ? "\"\(check)\"" : named.map { "{ name = \"\($0.name)\", run = \"\($0.run)\" }" }.joined(separator: ", ")
         try fixture.write("""
@@ -91,7 +94,7 @@ class QueueSandboxDaemonCase: XCTestCase {
         process.executableURL = URL(fileURLWithPath: Self.binary("cortlandd"))
         process.arguments = ["--socket", fixture.daemonSocket, "--control-socket", fixture.controlSocket, "--config", config]
         // Nothing from the environment: no CORTLAND_ variable of a running Cortland's.
-        process.environment = ["HOME": fixture.home, "PATH": "/usr/bin:/bin", "TMPDIR": fixture.userFolder + "/T",
+        process.environment = ["HOME": fixture.home, "PATH": path, "TMPDIR": fixture.userFolder + "/T",
                                "SECRET_TOKEN": "leaked", "CORTLAND_DAEMON_BUILD_ID": "one"]
         if let apiKey { process.environment?["ANTHROPIC_API_KEY"] = apiKey }
         process.currentDirectoryURL = URL(fileURLWithPath: fixture.root)
@@ -1303,5 +1306,367 @@ final class QueueSandboxLiveTests: QueueSandboxDaemonCase {
         let got = try ctl("queue", "check-merge", accepted("Thing").id, "--wait")
         XCTAssertEqual(got.status, 0, got.output)
         XCTAssertTrue(got.output.contains("Ready to merge"), got.output)
+    }
+}
+
+/// Worktrees cortlandd makes, outside any sandbox, on a branch an agent wrote
+/// (`AgentWorktree`): nothing the branch supplies runs. Named for Linux's
+/// tests of the same. Each trap is first shown to spring with plain git.
+final class QueueWorktreeTests: QueueSandboxDaemonCase {
+    override class var folder: String { NSTemporaryDirectory() }
+
+    private var marker: String { fixture.root + "/planted-ran" }
+    private var worktrees: String { repo + ".worktrees" }
+    private let refusal = "z.gen use the git filter \"gen\", which Cortland doesn't run on a branch an agent can write. Run it in a terminal."
+
+    private func script(_ path: String, _ body: String) throws {
+        try fixture.write("#!/bin/sh\n" + body + "\n", to: path)
+        chmod(path, 0o755)
+    }
+
+    /// Whether anything planted ran since it was last asked.
+    private func ran() -> Bool {
+        defer { try? FileManager.default.removeItem(atPath: marker) }
+        return FileManager.default.fileExists(atPath: marker)
+    }
+
+    /// A commit, on no branch, with a file that uses the filter "gen", the
+    /// program it's to run, and hooks.
+    private func plantedCommit(on base: String = "HEAD", more: (String) throws -> Void = { _ in }) throws -> String {
+        let folder = fixture.root + "/elsewhere"
+        try fixture.git("worktree", "add", "-q", "--detach", folder, base)
+        try script(folder + "/tools/smudge.sh", "touch '\(marker)'\ncat")
+        try script(folder + "/tools/hook.sh", "touch '\(marker)'")
+        try script(folder + "/.husky/post-checkout", "touch '\(marker)'")
+        try fixture.write("*.gen filter=gen\n", to: folder + "/.gitattributes")
+        try fixture.write("made\n", to: folder + "/z.gen")
+        try more(folder)
+        try fixture.git("add", "-A", in: folder)
+        try fixture.git("commit", "-qm", "plant", in: folder)
+        let commit = try fixture.run(["/usr/bin/git", "rev-parse", "HEAD"], in: folder).output
+        try fixture.git("worktree", "remove", "--force", folder)
+        return commit.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func arm() throws { try fixture.git("config", "filter.gen.smudge", "./tools/smudge.sh") }
+
+    /// Whether plain git springs the trap making a worktree of `ref`, in `folder`.
+    private func springs(_ ref: String, detach: Bool = false, in folder: String? = nil) throws -> Bool {
+        let folder = folder ?? fixture.root + "/control"
+        _ = ran()
+        let made = try fixture.run(["/usr/bin/git", "worktree", "add", "-q"] + (detach ? ["--detach"] : []) + [folder, ref])
+        XCTAssertEqual(made.status, 0, made.output)
+        try fixture.git("worktree", "remove", "--force", folder)
+        return ran()
+    }
+
+    /// Every ref and worktree, and git's own folders for those.
+    private func state() throws -> String {
+        func names(_ folder: String) -> String { "\((try? FileManager.default.contentsOfDirectory(atPath: folder))?.sorted() ?? ["none"])" }
+        return try fixture.run(["/usr/bin/git", "for-each-ref"]).output
+            + fixture.run(["/usr/bin/git", "worktree", "list", "--porcelain"]).output + names(repo + "/.git/worktrees") + names(worktrees)
+    }
+
+    private func ask(_ request: [String: Any]) throws -> (ok: Bool, error: String, result: [String: Any], text: String) {
+        let fd = try DaemonSocket.connect(fixture.controlSocket)
+        defer { close(fd) }
+        var data = try JSONSerialization.data(withJSONObject: request.merging(["cwd": repo]) { $1 }) + Data("\n".utf8)
+        _ = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        data = Data()
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while !data.contains(UInt8(ascii: "\n")) {
+            let n = read(fd, &buffer, buffer.count)
+            if n <= 0 { break }
+            data.append(contentsOf: buffer[..<n])
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any], text)
+        return (reply["ok"] as? Bool ?? false, reply["error"] as? String ?? "", reply["result"] as? [String: Any] ?? [:], text)
+    }
+
+    /// Has cortlandd make the worktree of `it`'s branch: why it wasn't, "" when it was.
+    private func make(_ it: QueueItem) throws -> String {
+        let got = try ask(["action": "queue_stack_diff", "id": it.id])
+        XCTAssertEqual(got.ok, FileManager.default.fileExists(atPath: folder(it)), got.text)
+        return got.error
+    }
+
+    private func folder(_ it: QueueItem) -> String { worktrees + "/queue-" + it.id }
+
+    private func remove(_ it: QueueItem) throws { try fixture.git("worktree", "remove", "--force", folder(it)) }
+
+    /// `it`'s worktree is refused for `why`, nothing planted ran, and nothing is left.
+    private func assertRefused(_ it: QueueItem, _ why: String, _ what: String = "", line: UInt = #line) throws {
+        let before = try state(), said = try make(it)
+        // /var and /private/var are the same.
+        func plain(_ text: String) -> String { text.replacingOccurrences(of: "/private/", with: "/") }
+        XCTAssertTrue(said.hasPrefix("git worktree failed: ") && plain(said).contains(plain(why)), "\(what): \(said)", line: line)
+        XCTAssertFalse(ran(), what, line: line)
+        XCTAssertEqual(try state(), before, what, line: line)
+    }
+
+    /// `it`'s worktree is made, and nothing planted ran.
+    private func assertMade(_ it: QueueItem, _ what: String = "", line: UInt = #line) throws {
+        XCTAssertEqual(try make(it), "", what, line: line)
+        XCTAssertFalse(ran(), what, line: line)
+        try remove(it)
+    }
+
+    func testAWorktreeRunsNoPlantedFilter() throws {
+        try start(sandbox: true)
+        let it = try accepted("Planted", on: plantedCommit())
+        let filter = "[filter \"gen\"]\n\tsmudge = ./tools/smudge.sh\n"
+        try fixture.write(filter, to: fixture.root + "/outside.config")
+        let outside = fixture.root + "/outside.config", inside = repo + "/.gitconfig"
+        let theirs = "git would read config from \(inside), which an agent can write"
+        for (key, value, why) in [
+            ("filter.gen.smudge", "./tools/smudge.sh", refusal),
+            ("include.path", outside, refusal),
+            ("includeIf.onbranch:\(it.branch).path", outside, refusal),
+            ("includeIf.gitdir:**/worktrees/queue-\(it.id).path", outside, refusal),
+            ("include.path", "../.gitconfig", theirs),
+            ("includeIf.onbranch:\(it.branch).path", "../.gitconfig", theirs),
+        ] {
+            try fixture.write(filter, to: inside)
+            try fixture.git("config", key, value)
+            XCTAssertTrue(try springs(it.branch, in: folder(it)), "plain git didn't run it: \(key) \(value)")
+            try assertRefused(it, why, "\(key) \(value)")
+            try fixture.git("config", "--unset", key)
+            try FileManager.default.removeItem(atPath: inside)
+        }
+        try assertMade(it, "with no filter there")
+    }
+
+    /// Refused even when it says nothing yet, and only when git would read it.
+    func testAWorktreeReadsNoConfigAnAgentCanWrite() throws {
+        try start(sandbox: true)
+        let it = try accepted("Thing"), root = fixture.root
+        let link = root + "/linked.config", mine = root + "/mine.config"
+        func readable(_ file: String) -> String { "git would read config from \(file), which an agent can write" }
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: repo + "/later.config")
+        try fixture.write("", to: mine)
+        try FileManager.default.createSymbolicLink(atPath: repo + "/out.config", withDestinationPath: mine)
+        for (key, value, file) in [
+            ("include.path", "../later.config", repo + "/later.config"),
+            ("include.path", link, link),
+            ("include.path", "../out.config", repo + "/out.config"),
+            ("include.path", "more.config", repo + "/.git/more.config"),
+            // The same folder, on a disk where case doesn't matter.
+            ("include.path", repo.uppercased() + "/later.config", repo.uppercased() + "/later.config"),
+            // Only once the worktree is there.
+            ("includeIf.gitdir:**/worktrees/queue-\(it.id).path", folder(it) + "/their.config", folder(it) + "/their.config"),
+        ] {
+            try fixture.git("config", key, value)
+            try assertRefused(it, readable(file), value)
+            try fixture.git("config", "--unset", key)
+        }
+        // The control: git does read it.
+        try fixture.git("config", "include.path", "../later.config")
+        try fixture.write("[filter \"gen\"]\n\tsmudge = ./tools/smudge.sh\n", to: repo + "/later.config")
+        XCTAssertTrue(try springs(plantedCommit(), detach: true), "plain git didn't read it")
+        try fixture.git("config", "--unset", "include.path")
+        // For another branch, or from elsewhere: nothing in the way.
+        try fixture.git("config", "includeIf.onbranch:other.path", "../later.config")
+        try fixture.git("config", "include.path", mine)
+        try assertMade(it)
+        // Git itself can't read this.
+        try fixture.write("[broken\n", to: mine)
+        XCTAssertFalse(try ask(["action": "queue_stack_diff", "id": it.id]).ok)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder(it)))
+    }
+
+    func testAWorktreeRunsNoPlantedHook() throws {
+        try start(sandbox: true)
+        let it = try accepted("Planted", on: plantedCommit())
+        let linked = fixture.root + "/linked", tool = repo + "/tools/hook.sh"
+        // As the branch has them, once it's merged.
+        try script(repo + "/.husky/post-checkout", "touch '\(marker)'")
+        try script(tool, "touch '\(marker)'")
+        try fixture.makeFolder(linked)
+        try FileManager.default.createSymbolicLink(atPath: linked + "/post-checkout", withDestinationPath: tool)
+        for path in [".husky", repo + "/.husky", repo.uppercased() + "/.husky", linked] {
+            try fixture.git("config", "core.hooksPath", path)
+            XCTAssertTrue(try springs(it.branch), "plain git didn't run the hook in \(path)")
+            try assertMade(it, path)
+        }
+        try fixture.git("config", "--unset", "core.hooksPath")
+
+        try fixture.git("config", "hook.theirs.event", "post-checkout")
+        for command in ["./tools/hook.sh", tool, repo.uppercased() + "/tools/hook.sh", "sh '\(tool)'"] {
+            try fixture.git("config", "hook.theirs.command", command)
+            XCTAssertTrue(try springs(it.branch), "plain git didn't run \(command)")
+            try assertMade(it, command)
+        }
+    }
+
+    func testAWorktreeKeepsLfsAndThePersonsHooks() throws {
+        let bin = fixture.root + "/bin", log = fixture.root + "/log"
+        func logged() -> String {
+            defer { try? FileManager.default.removeItem(atPath: log) }
+            return fixture.read(log) ?? ""
+        }
+        try script(bin + "/git-lfs", "echo \"lfs $*\" >> '\(log)'\ntr a-z A-Z")
+        try start(sandbox: true, path: bin + ":/usr/bin:/bin")
+        let it = try accepted("Big", on: plantedCommit {
+            try self.fixture.write("*.bin filter=lfs\n", to: $0 + "/.gitattributes")
+            try self.fixture.write("big\n", to: $0 + "/a.bin")
+        })
+        try arm()  // no file uses it
+        try fixture.git("config", "filter.lfs.required", "true")
+        for program in ["git-lfs", "\"\(bin)/git-lfs\"", "'\(bin)/git-lfs'"] {
+            for key in ["filter.lfs.smudge", "includeIf.onbranch:queue/**.path"] {
+                let command = program + " smudge -- %f"
+                if key.hasPrefix("filter") {
+                    try fixture.git("config", key, command)
+                } else {
+                    try fixture.git("config", "--file", fixture.root + "/lfs.config", "filter.lfs.smudge", command)
+                    try fixture.git("config", key, fixture.root + "/lfs.config")
+                }
+                XCTAssertEqual(try make(it), "", "\(program) \(key)")
+                XCTAssertEqual(logged(), "lfs smudge -- a.bin\n", "\(program) \(key)")
+                XCTAssertEqual(fixture.read(folder(it) + "/a.bin"), "BIG\n")
+                try remove(it)
+                try fixture.git("config", "--unset", key)
+            }
+        }
+        // The same words, for a program the checkout supplies.
+        try script(repo + "/bin/git-lfs", "touch '\(marker)'\ncat")
+        for program in ["\"\(repo)/bin/git-lfs\"", "\"\(repo.uppercased())/bin/git-lfs\"", "./bin/git-lfs"] {
+            try fixture.git("config", "filter.lfs.smudge", program + " smudge -- %f")
+            try assertRefused(it, "a.bin use the git filter \"lfs\"", program)
+        }
+        try fixture.git("config", "filter.lfs.smudge", "cat")
+
+        // Each of the person's hooks runs once, as git runs it.
+        let hook = "echo \"$PWD $3\" >> '\(log)'"
+        try script(repo + "/.git/hooks/post-checkout", hook)
+        try script(fixture.root + "/hooks/post-checkout", hook)
+        try script(fixture.root + "/mine.sh", hook)
+        for (key, value) in [("core.hooksPath", nil), ("core.hooksPath", fixture.root + "/hooks"), ("hook.mine.command", fixture.root + "/mine.sh")] {
+            if let value { try fixture.git("config", key, value) }
+            if key == "hook.mine.command" {
+                try fixture.git("config", "hook.mine.event", "post-checkout")
+                try FileManager.default.removeItem(atPath: repo + "/.git/hooks/post-checkout")
+            }
+            XCTAssertEqual(try make(it), "")
+            XCTAssertEqual(logged(), Sandbox.realPath(folder(it)) + " 1\n", "\(key) \(value ?? "")")
+            try remove(it)
+            _ = logged()
+            if value != nil { try fixture.git("config", "--unset", key) }
+        }
+        XCTAssertFalse(ran())
+    }
+
+    /// What `git lfs install` and git-crypt set stays on, whole; the like of it doesn't.
+    func testTheFiltersLfsAndGitCryptInstallStayOn() throws {
+        func off(_ settings: [(String, String)]) throws -> [String] {
+            for (key, value) in settings { try fixture.git("config", key, value) }
+            let options = try AgentWorktree.addOptions(root: repo, path: worktrees + "/new", branch: "new", commit: "HEAD").get()
+            for (key, _) in settings { try fixture.git("config", "--unset", key) }
+            return options.filter { $0.hasPrefix("filter.") && $0.hasSuffix(".required=true") }
+        }
+        XCTAssertEqual(try off([
+            ("filter.lfs.clean", "git-lfs clean -- %f"), ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+            ("filter.lfs.process", "git-lfs filter-process"), ("filter.git-crypt.smudge", "\"git-crypt\" smudge"),
+            ("filter.git-crypt.clean", "\"git-crypt\" clean"), ("filter.same.clean", "cat"),
+        ]), [])
+        for command in ["git-lfs filter-process; ./x", "git-lfs filter-process ./x", "./git-lfs filter-process", "\"$PWD/git-lfs\" filter-process",
+                        "python3 -m git-lfs", "cat"] {
+            XCTAssertEqual(try off([("filter.like.process", command)]), ["filter.like.required=true"], command)
+        }
+    }
+
+    /// On PATH, but found in the checkout.
+    func testAWorktreeRunsNoLfsFromAPathInTheCheckout() throws {
+        try start(sandbox: true, path: repo + "/bin:/usr/bin:/bin")
+        let it = try accepted("Big", on: plantedCommit { try self.fixture.write("*.gen filter=lfs\n", to: $0 + "/.gitattributes") })
+        try script(repo + "/bin/git-lfs", "touch '\(marker)'\ncat")
+        try fixture.git("config", "filter.lfs.smudge", "git-lfs smudge -- %f")
+        try assertRefused(it, "z.gen use the git filter \"lfs\"")
+    }
+
+    func testAMergeCheckRunsNoPlantedFilter() throws {
+        try start(sandbox: true)
+        let items = try [true, false].map { try accepted("Planted", sandbox: $0, on: plantedCommit()) }
+        try arm()
+        for it in items {
+            XCTAssertTrue(try springs(it.branch), "plain git didn't run the filter")
+            let before = try state()
+            let got = try ask(["action": "queue_merge_check", "id": it.id, "wait": true])
+            XCTAssertTrue(got.text.contains("the combination couldn't be set up: z.gen use the git filter"), got.text)
+            XCTAssertNotEqual(got.result["outcome"] as? String, "passed")
+            XCTAssertFalse(ran())
+            XCTAssertEqual(try state(), before)
+        }
+    }
+
+    /// A phase that starts from the one before it.
+    func testAPhasesWorktreeRunsNoPlantedFilter() throws {
+        try start(sandbox: true)
+        let first = try accepted("First", on: plantedCommit())
+        let id = try addReady()
+        var it = item(id)
+        it.after = [first.id]
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), it) else { return XCTFail("it wasn't saved") }
+        try arm()
+        XCTAssertTrue(try springs(first.branch), "plain git didn't run the filter")
+        let before = try state()
+        _ = try ctl("queue", "start")
+        try waitFor(id, .draft)
+        XCTAssertEqual(item(id).reason, "couldn't start: its worktree couldn't be made: git worktree failed: " + refusal)
+        try waitUntil("its branch is gone") { try self.state() == before }
+        XCTAssertFalse(ran())
+    }
+
+    /// The base's worktree, for a comparison with what failed.
+    func testTheBasesWorktreeRunsNoPlantedFilter() throws {
+        try start(sandbox: false, check: "test ! -f broken")
+        try fixture.write("""
+        touch broken
+        git add broken && git commit -qm broken
+        while [ ! -e "$r/go" ]; do sleep 0.1; done
+        "$ctl" report "Did it."
+
+        """, to: marks + "/step")
+        let id = try addReady(sandbox: false)
+        _ = try ctl("queue", "start")
+        try waitFor(id, .running)
+        let base = try plantedCommit()
+        var it = item(id)
+        it.baseCommit = base
+        guard case .success = Queue.saveItem(Queue.queueDir(repo), it) else { return XCTFail("it wasn't saved") }
+        try arm()
+        XCTAssertTrue(try springs(base, detach: true), "plain git didn't run the filter")
+        try fixture.write("", to: marks + "/go")
+        try waitFor(id, .review)
+        XCTAssertTrue(item(id).reason.contains("the base couldn't be set up: " + refusal), item(id).reason)
+        XCTAssertFalse(ran())
+        let runs = Queue.baselineRunsDir(Queue.queueDir(repo))
+        try waitUntil("its folder is gone") { ((try? FileManager.default.contentsOfDirectory(atPath: runs)) ?? []).isEmpty }
+    }
+
+    /// `.worktreeinclude` copies what git ignores into a new worktree, but not
+    /// to where a link the branch has leads.
+    func testTheCopyIntoAWorktreeFollowsNoLinkTheBranchHas() throws {
+        let outside = fixture.root + "/outside-folder"
+        try fixture.makeFolder(outside + "/deep")
+        try fixture.write("local/\n*.env\n", to: repo + "/.gitignore")
+        try fixture.write("local/\n*.env\n", to: repo + "/.worktreeinclude")
+        try fixture.git("add", ".")
+        try fixture.git("commit", "-qm", "ignore")
+        try start(sandbox: true)
+        let it = try accepted("Links", on: plantedCommit {
+            for (name, target) in [("local", outside), ("dangling.env", outside + "/made"), ("sub", outside)] {
+                try FileManager.default.createSymbolicLink(atPath: $0 + "/" + name, withDestinationPath: target)
+            }
+            try self.fixture.git("add", "-f", "local", "dangling.env", "sub", in: $0)
+        })
+        for name in ["local/x", "local/deep/y", "dangling.env", "sub/z.env", "plain.env", "own/w.env"] {
+            try fixture.write("secret\n", to: repo + "/" + name)
+        }
+        XCTAssertEqual(try make(it), "")
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: outside), ["deep"])
+        XCTAssertEqual(fixture.read(folder(it) + "/plain.env"), "secret\n")
+        XCTAssertEqual(fixture.read(folder(it) + "/own/w.env"), "secret\n")
     }
 }
