@@ -429,6 +429,11 @@ final class DaemonServer {
     /// Panes in line for a permit with `verify --wait`: kept out of a queue
     /// item's running time.
     var checkWaits: [String: CheckWait] = [:]
+    /// The checks queue items' workers run themselves, while they run.
+    var ownRuns: [Int: OwnRun] = [:]
+    var ownRunNext = 0
+    /// How far a queue worker's checks were, as last pushed, by pane.
+    var checksProgress: [String: [String: JSONValue]] = [:]
     /// The attached window leaves headless sessions' checks to cortlandd, even
     /// one it shows (WindowAttach `headlessChecks`).
     var windowHeadlessChecks = false
@@ -1233,6 +1238,7 @@ final class DaemonServer {
         if wasPresent {
             dropChecks(session, ended: true)
             checksShown[session.paneId] = nil
+            checksProgress[session.paneId] = nil
             resolveStatusWaiters(sessionId: session.id, newState: nil, closed: true)
             resolveOutputWaitersOnClose(sessionId: session.id)
             queueLeadChanged(session)

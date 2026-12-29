@@ -1517,12 +1517,16 @@ public enum Queue {
     /// Created only if no file is there yet (O_EXCL), with its folder; no
     /// .gitignore: the queue folder is meant to be committable.
     public static func createItem(_ dir: String, _ it: QueueItem) -> Result<Void, QueueError> {
-        createNew(itemPath(dir, it.id), renderItem(it))
+        let made = createNew(itemPath(dir, it.id), renderItem(it))
+        if case .success = made { noteTimeline(dir, it) }
+        return made
     }
 
     /// Replaced atomically: a failed write (a full disk) leaves the old file.
     public static func saveItem(_ dir: String, _ it: QueueItem) -> Result<Void, QueueError> {
-        save(itemPath(dir, it.id), renderItem(it))
+        let saved = save(itemPath(dir, it.id), renderItem(it))
+        if case .success = saved { noteTimeline(dir, it) }
+        return saved
     }
 
     public static func createStack(_ dir: String, _ st: QueueStack) -> Result<Void, QueueError> {

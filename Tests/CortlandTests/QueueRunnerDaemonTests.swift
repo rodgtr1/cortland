@@ -116,6 +116,14 @@ elif mode == "verify":
     while "second" in os.getcwd() and not os.path.exists(os.path.join(root, "checking")): time.sleep(0.05)
     state["reply"] = ipc({"action": "verify_run", "wait": True})
     save()
+elif mode == "verifystopped":
+    # Its verify is stopped part way, as an agent's own timeout does.
+    child = os.fork()
+    if child == 0:
+        ipc({"action": "verify_run", "wait": True})
+        os._exit(0)
+    while not os.path.exists(os.path.join(root, "stop")): time.sleep(0.05)
+    os.kill(child, 9)
 elif mode == "apierrorinline":
     # The second item's turn ends on an API error while it's still in line.
     if "second" in os.getcwd():
@@ -754,6 +762,120 @@ while True:
         try waitForState(repo, second, .review, timeout: 40)
         XCTAssertEqual(item(repo, second).reason, "timed out after 12s: the worker was stopped")
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 20)
+    }
+
+    // MARK: - The timeline
+
+    /// queue show's timeline: its steps in words, its current step, and the steps whole.
+    private func timeline(_ repo: URL, _ id: String) throws -> (lines: [String], now: [String: Any], steps: [[String: Any]]) {
+        let shown = try ctlJSON(["queue", "show", id], in: repo)
+        let tl = shown["timeline"] as? [String: Any] ?? [:]
+        let steps = tl["steps"] as? [[String: Any]] ?? []
+        return (steps.map { "\($0["state"] ?? "") \($0["text"] ?? "")" }, tl["now"] as? [String: Any] ?? [:], steps)
+    }
+
+    /// The item's `step` in queue list.
+    private func step(_ repo: URL, _ id: String) throws -> [String: Any] {
+        let list = try ctl(["queue", "list"], in: repo)
+        let items = try JSONSerialization.jsonObject(with: Data(list.out.utf8)) as? [[String: Any]] ?? []
+        return items.first { $0["id"] as? String == id }?["step"] as? [String: Any] ?? [:]
+    }
+
+    /// A check that holds the only permit in First's worktree until a file named go is there.
+    private var heldCheck: String {
+        "case \"$PWD\" in *first*) touch \(root.path)/checking; while [ ! -e \(root.path)/go ]; do sleep 0.1; done;; esac"
+    }
+
+    func testTheTimelineSaysWhenAWorkersOwnChecksRunAndWait() throws {
+        try startDaemon(queue: "heavy_checks = 1\n", check: heldCheck)
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("verify")
+        let first = try addReady(repo, "First"), second = try addReady(repo, "Second")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+
+        try waitUntil("the first's checks run") { try self.step(repo, first)["progress"] != nil }
+        let running = try timeline(repo, first)
+        XCTAssertEqual(running.lines, ["now Worker is working on it", "next Checks", "next Review"])
+        XCTAssertEqual(running.now["text"] as? String, "Running the checks")
+        XCTAssertEqual(running.now["progress"] as? [String: Int], ["passed": 0, "failed": 0, "total": 1])
+        let doing = try XCTUnwrap(running.steps[0]["doing"] as? [String: Any])
+        XCTAssertEqual(doing["text"] as? String, "Running the checks")
+        XCTAssertEqual(doing["since"] as? String, running.now["since"] as? String)
+        XCTAssertEqual(item(repo, first).state, .running)
+
+        // Behind it, a wait of its own after what its worker had done.
+        try waitUntil("the second waits") { try self.step(repo, second)["text"] as? String == "Waiting for a checks slot" }
+        XCTAssertEqual(try timeline(repo, second).lines,
+                       ["done Worker started work", "now Waiting for a checks slot", "next Checks", "next Review"])
+        usleep(1_200_000)
+
+        FileManager.default.createFile(atPath: root.appendingPathComponent("go").path, contents: nil)
+        for id in [first, second] {
+            try waitUntil("\(id)'s worker works again") { try self.step(repo, id)["text"] as? String == "Working" }
+            XCTAssertNil(try step(repo, id)["progress"])
+            XCTAssertEqual(try timeline(repo, id).lines, ["now Worker is working on it", "next Checks", "next Review"])
+        }
+        // The wait is kept: it isn't the worker's time.
+        let waits = Queue.loadTimeline(Queue.queueDir(repo.path), second).filter { $0["event"]?.stringValue == "waited" }
+        XCTAssertEqual(waits.count, 1)
+    }
+
+    func testAVerifyThatWasStoppedNoLongerRunsInTheTimeline() throws {
+        try startDaemon(check: heldCheck)
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("verifystopped")
+        let id = try addReady(repo, "First")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitUntil("its checks run") { try self.step(repo, id)["text"] as? String == "Running the checks" }
+        FileManager.default.createFile(atPath: root.appendingPathComponent("stop").path, contents: nil)
+        try waitUntil("its worker works again") { try self.step(repo, id)["text"] as? String == "Working" }
+    }
+
+    func testTheTimelineIsTheSameAfterARestartAndATakeover() throws {
+        try startDaemon(queue: "heavy_checks = 1\n", check: heldCheck)
+        try attachWindow()
+        let repo = try makeRepo()
+        setMode("report")
+        let first = try addReady(repo, "First")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        try waitUntil("the first's checks run") {
+            FileManager.default.fileExists(atPath: self.root.appendingPathComponent("checking").path)
+        }
+        let second = try addReady(repo, "Second")
+        try waitUntil("the second waits") { try self.step(repo, second)["text"] as? String == "Waiting for a checks slot" }
+        XCTAssertEqual(try timeline(repo, second).lines,
+                       ["done Worker finished its work", "now Waiting for a checks slot", "next Review"])
+        let running = try timeline(repo, first)
+        XCTAssertEqual(running.lines, ["done Worker finished its work", "now Running the checks", "next Review"])
+        XCTAssertEqual(running.now["progress"] as? [String: Int], ["passed": 0, "failed": 0, "total": 1])
+
+        FileManager.default.createFile(atPath: root.appendingPathComponent("go").path, contents: nil)
+        try waitForState(repo, first, .review)
+        try waitForState(repo, second, .review)
+        let before = try [first, second].map { try timeline(repo, $0) }
+        for tl in before {
+            XCTAssertEqual(tl.lines, ["done Worker finished its work", "done Checks passed", "now Waiting for you to decide"])
+            XCTAssertNotNil(tl.steps[0]["ms"])
+            XCTAssertEqual(tl.steps[0]["body"] as? String, "Did the thing.")
+        }
+        XCTAssertEqual(Queue.loadTimeline(Queue.queueDir(repo.path), second).compactMap {
+            $0["state"]?.stringValue ?? $0["event"]?.stringValue
+        }, ["ready", "running", "checking", "checks_started", "review"])
+
+        let newer = try startDaemon(build: "new", takeover: true)
+        for (id, was) in zip([first, second], before) {
+            XCTAssertEqual(try timeline(repo, id).steps as NSArray, was.steps as NSArray)
+        }
+        kill(newer.processIdentifier, SIGKILL)
+        newer.waitUntilExit()
+        try startDaemon(build: "third")
+        for (id, was) in zip([first, second], before) {
+            let now = try timeline(repo, id)
+            XCTAssertEqual(now.steps as NSArray, was.steps as NSArray)
+            XCTAssertEqual(now.now as NSDictionary, was.now as NSDictionary)
+        }
     }
 
     func testAClosedWorkerIsResumedByItselfUpToAutoResumeThenGoesToReview() throws {

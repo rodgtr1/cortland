@@ -592,8 +592,9 @@ extension DaemonServer {
     }
 
     /// queue_list: every item in panel order (filtered by state or stack),
-    /// with why each ready one waits, and the stacks they belong to.
-    /// queue_show: one item, its spec and report too.
+    /// with why each ready one waits and each started one's current step, and
+    /// the stacks they belong to.
+    /// queue_show: one item, its spec, report and timeline too.
     func queueListOrShow(client: ControlClient, action: String, req: [String: JSONValue], root: String, id: String) {
         let qdir = Queue.queueDir(root)
         let wantState = (req["state"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -712,7 +713,11 @@ extension DaemonServer {
             let cache = queueBG()
             let merging = queueCandidateRuns(root)
             let next = IntegrationLookups()
-            inBackground({ () -> (view: [String: JSONValue]?, overlap: [String: JSONValue]?) in
+            let live = queueTimelineLive(root, it)
+            let known = tasks
+            inBackground({ () -> (view: [String: JSONValue]?, overlap: [String: JSONValue]?, timeline: [String: JSONValue]) in
+                let timeline = Queue.timeline(it, records: Queue.timelineRecords(qdir, it, items: items, known: known, deep: true),
+                                              live: live)
                 let def = QI.defaultBranch(root)
                 let view = unit.isEmpty ? nil : QI.integrationViews(root, items: items, def: def, refs: nil, cache: cache,
                                                                      only: unit, refresh: refresh, next: next).first
@@ -724,12 +729,14 @@ extension DaemonServer {
                     ? QI.integrationViews(root, items: items, def: def, refs: refs, cache: cache, only: "", refresh: false,
                                           next: nil)
                     : []
-                return (view, QI.overlapViews(root, items: items, def: def, refs: refs, views: views)[id])
+                return (view, QI.overlapViews(root, items: items, def: def, refs: refs, views: views)[id], timeline)
             }) { [weak self] got in
                 guard let self else { return }
                 var o = o
                 let view = got.view
                 if let ov = got.overlap, !ov.isEmpty { o["overlap"] = .object(ov) }
+                if !got.timeline.isEmpty { o["timeline"] = .object(got.timeline) }
+                if let step = got.timeline["now"] { o["step"] = step }
                 if let view {
                     self.queueAfterViews(root, views: [view], refresh: refresh, merging: merging, next: next)
                     o["integration"] = .object(self.withPublish(root, view))
@@ -748,6 +755,11 @@ extension DaemonServer {
             if !wantStack.isEmpty && it.stack != wantStack { continue }
             // Without git's facts here (a key left out is unknown): queue show has them.
             var o = annotated(it, body: false)
+            // Its current step, in its timeline's words.
+            if !it.task.isEmpty && it.state != .done && it.state != .dropped {
+                let records = Queue.timelineRecords(qdir, it, items: items, known: tasks, deep: false)
+                o["step"] = Queue.timeline(it, records: records, live: queueTimelineLive(root, it))["now"]
+            }
             let (last, n) = Queue.lastAttempt(qdir, it.id)
             if !(last.isEmpty && it.checks.isEmpty && it.state != .checking) {
                 o = explained(o, ["worker_pane": .bool(!queueWorkerPane(it).isEmpty),
@@ -1053,6 +1065,8 @@ extension DaemonServer {
                     return ipcFail(e.message)
                 }
                 made.append(Queue.itemPath(qdir, it.id))
+                let timeline = Queue.timelinePath(qdir, it.id)
+                if FileManager.default.fileExists(atPath: timeline) { made.append(timeline) }
             }
             for it in plan.items where yours && it.state == .ready { queueTrust(root: root, item: it) }
             var out: [String: JSONValue] = [
