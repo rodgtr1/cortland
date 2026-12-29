@@ -589,6 +589,8 @@ public enum PaneLaunch {
     // MARK: - Sandbox
 
     static let sandboxExec = "/usr/bin/sandbox-exec"
+    /// Whether this Mac can sandbox anything.
+    public static var canSandbox: Bool { FileManager.default.isExecutableFile(atPath: sandboxExec) }
     /// Shells that `-l` makes login shells, with other arguments after it.
     private static let shellsWithLoginFlag: Set<String> = ["sh", "bash", "zsh", "ksh", "dash", "fish", "nu"]
 

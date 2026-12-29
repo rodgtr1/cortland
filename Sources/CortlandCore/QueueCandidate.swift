@@ -39,6 +39,14 @@ public struct QueueCandidateFacts: Equatable, Sendable {
 extension Queue {
     private static func jstr(_ o: [String: JSONValue], _ k: String) -> String { o[k]?.stringValue ?? "" }
 
+    /// Whether `it`'s run was sandboxed, whatever `[sandbox]` says now. One
+    /// from before that was kept counts as sandboxed if anything says it may
+    /// have been. `enabled`: `[sandbox] enabled`, which decided it back then.
+    public static func ranSandboxed(_ it: QueueItem, enabled: Bool) -> Bool {
+        if !it.ranSandboxed.isEmpty { return it.ranSandboxed != "false" }
+        return it.sandbox && (enabled || (!it.worktree.isEmpty && SandboxedGit.guards(it.worktree)))
+    }
+
     /// Whether any of the work a unit's accepted commit holds was an agent's
     /// in a sandbox (`ran`): its items', and those of everything they were
     /// built on.

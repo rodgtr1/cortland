@@ -530,13 +530,13 @@ class PreferencesWindowController: NSWindowController {
         form.fullWidth(queueHelp, gapAbove: 6)
 
         sandboxEnabledCheckbox = NSButton(
-            checkboxWithTitle: "Sandbox (experimental)",
+            checkboxWithTitle: "Sandbox new panes by default",
             target: self,
             action: #selector(sandboxEnabledChanged(_:))
         )
         sandboxEnabledCheckbox.font = NSFont.systemFont(ofSize: 13)
         let sandboxHelp = Self.wrappingLabel(
-            "Queue workers run sandboxed when it's on, and new panes start sandboxed. A sandboxed pane writes only its repository or worktree (outside a repository, the folder it starts in), temporary folders, caches, agent state and any extra_rw folders. It can't read the keychain or folders such as ~/.ssh and ~/.aws, but it can read the rest of your files, including agent logins and transcripts, shell startup files and .env files.",
+            "New tabs and splits start sandboxed. Queue workers are sandboxed either way, unless their item says not to. A sandboxed pane writes only its repository or worktree (outside a repository, the folder it starts in), temporary folders, caches, agent state and any extra_rw folders. It can't read the keychain or folders such as ~/.ssh and ~/.aws, but it can read the rest of your files, including agent logins and transcripts, shell startup files and .env files.",
             fontSize: 11,
             maxLines: 8,
             preferredWidth: 420

@@ -475,9 +475,9 @@ enabled = true
 # macOS can't start a sandbox inside another, so a tool that starts its own, as
 #   SwiftPM does, fails there: turn that tool's sandbox off, or run it
 #   unsandboxed. Cortland does it for swift build, test, run and package.
-# enabled: true | false. New panes start sandboxed, and so do queue workers
-#   (unless their item says sandbox: false). A sandboxed agent's checks run in
-#   its sandbox too.
+# enabled: true | false. New panes start sandboxed. When false, ordinary panes
+#   aren't sandboxed; queue workers still are, unless their item says not to
+#   (sandbox: false). A sandboxed agent's checks run in its sandbox too.
 # enabled = false
 # auto_approve: true | false. Agent edits inside a sandboxed pane's workspace
 #   are approved without review (always_ask still asks).

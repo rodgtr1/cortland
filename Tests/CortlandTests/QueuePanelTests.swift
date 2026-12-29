@@ -542,7 +542,7 @@ final class QueuePanelTests: XCTestCase {
         let shown = texts(vc.view)
         XCTAssertTrue(shown.contains(QueuePanelViewController.sandboxNotice), "\(shown)")
         XCTAssertEqual(QueuePanelViewController.sandboxNotice,
-                       "Queue workers on the Mac run without a sandbox, each in its own worktree.")
+                       "This Mac has no sandbox-exec, so sandboxed queue items can't start.")
         for s in ["Start runner", "Plan work with an agent", "Proposed plan", "Needs you", "Needs review",
                   "Tracks", "Parser", "Open tab", "Loose items", "Past runs (1)"].map({ $0 }) {
             XCTAssertTrue(shown.contains { $0.caseInsensitiveCompare(s) == .orderedSame || $0.hasSuffix(s) }, "\(s) in \(shown)")

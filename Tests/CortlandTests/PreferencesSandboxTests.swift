@@ -38,7 +38,7 @@ final class PreferencesSandboxTests: XCTestCase {
         defer { preferences.close() }
         preferences.configPath = path
 
-        let enabled = try button("Sandbox (experimental)", preferences)
+        let enabled = try button("Sandbox new panes by default", preferences)
         let network = try button("Allow network in sandboxed panes", preferences)
         XCTAssertEqual(enabled.state, .off)
         XCTAssertEqual(network.state, .on)

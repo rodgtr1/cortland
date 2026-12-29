@@ -600,7 +600,7 @@ while True:
         XCTAssertEqual(model.error, "")
         XCTAssertTrue(model.isEmpty)
         XCTAssertEqual(model.root, real(repo))
-        XCTAssertTrue(model.unsandboxed, "the Mac's cortlandd says sandboxed: false")
+        XCTAssertFalse(model.unsandboxed, "cortlandd can sandbox, whatever [sandbox] says")
 
         _ = try from(agent, ["action": "queue_propose", "text": Self.stackPlan, "cwd": repo.path])
         model.refresh()

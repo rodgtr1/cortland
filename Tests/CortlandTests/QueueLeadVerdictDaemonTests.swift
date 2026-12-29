@@ -309,7 +309,8 @@ while True:
     /// An item you add, led by `lead`, whose worker runs.
     private func startItem(lead: String) throws -> String {
         let spec = root.appendingPathComponent("spec.md")
-        try "---\ntitle: Flag\nlead: \(lead)\ndone_when: It works.\n---\nAdd the flag.\n"
+        // Not sandboxed: the tests run in a sandbox, where no other can start (QueueSandboxDaemonTests has those).
+        try "---\ntitle: Flag\nlead: \(lead)\ndone_when: It works.\nsandbox: false\n---\nAdd the flag.\n"
             .write(to: spec, atomically: true, encoding: .utf8)
         let id = try XCTUnwrap(try ctlJSON(["queue", "add", "--file", spec.path, "--ready"])["id"]?.stringValue)
         try id.write(to: root.appendingPathComponent("rid"), atomically: true, encoding: .utf8)
