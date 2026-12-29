@@ -184,6 +184,7 @@ final class SandboxTests: XCTestCase {
             XCTAssertTrue(text.contains("(deny file-write-unlink (literal \"\(path)\"))\n"), path)
         }
         XCTAssertTrue(text.contains("(deny mach-lookup (global-name-regex #\"^com\\.apple\\.(SecurityServer|"), text)
+        XCTAssertTrue(text.contains("(deny signal)\n(allow signal (target self) (target same-sandbox) (target children))\n"), text)
         XCTAssertFalse(text.contains("(deny network*)"))
         XCTAssertTrue(text.hasSuffix("(deny network-outbound (literal \"\(fixture.daemonSocket)\"))\n"), text)
     }

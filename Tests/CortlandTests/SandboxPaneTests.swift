@@ -1016,6 +1016,153 @@ final class SandboxDaemonLiveTests: XCTestCase {
         }
     }
 
+    // MARK: - Signals
+
+    private func isGone(_ pid: pid_t) -> Bool { kill(pid, 0) != 0 && errno == ESRCH }
+
+    /// The process id written to `name` in the workspace, stopped when the test
+    /// ends if it's still there.
+    private func pid(_ name: String) throws -> pid_t {
+        var pid: pid_t?
+        try waitUntil("\(name) has a process id") {
+            pid = self.fixture.read(self.fixture.workspace + "/" + name).flatMap { $0.hasSuffix("\n") ? pid_t($0.dropLast()) : nil }
+            return pid != nil
+        }
+        let found = try XCTUnwrap(pid)
+        addTeardownBlock { kill(found, SIGKILL) }
+        return found
+    }
+
+    /// A program that hangups and requests to end don't stop, with its id in `name`.
+    private func stubborn(_ name: String) -> String {
+        #"/usr/bin/perl -e '$SIG{HUP} = $SIG{TERM} = "IGNORE"; open F, ">", "\#(name)"; print F "$$\n"; close F; sleep 60 while 1'"#
+    }
+
+    func testOrdinarySignalsWorkInASandboxedPane() throws {
+        let (pane, _) = try split("--sandbox")
+        func key(_ text: String) throws { XCTAssertEqual(try ctl(["pane", "send-text", pane, text]).status, 0) }
+        /// Runs a program in front, and returns once it is.
+        func inFront(_ name: String) throws -> pid_t {
+            XCTAssertEqual(try ctl(["pane", "run", pane, "sh -c 'echo $$ > \(name); exec sleep 300'"]).status, 0)
+            return try pid(name)
+        }
+        let interrupted = try inFront("interrupted")
+        try key("\u{03}")
+        try waitUntil("Ctrl-C ends it") { self.isGone(interrupted) }
+        try type("echo int-$?", in: pane, until: "int-130")
+
+        // Stopped, brought back, stopped again and killed.
+        let stopped = try inFront("stopped")
+        try key("\u{1A}")
+        try type("jobs | grep -c suspended; echo listed-$?", in: pane, until: "listed-0")
+        XCTAssertEqual(try ctl(["pane", "run", pane, "fg"]).status, 0)
+        try waitUntil("fg continues it") { try self.fixture.run(["/bin/ps", "-o", "stat=", "-p", "\(stopped)"]).output.contains("+") }
+        try key("\u{1A}")
+        try type("kill %1; echo kill-$?", in: pane, until: "kill-0")
+        try waitUntil("kill %1 ends it") { self.isGone(stopped) }
+        try type("sleep 300 & echo $! > job; kill %1; wait $!; echo job-$?", in: pane, until: "job-143")
+
+        // Not every macOS has one.
+        if FileManager.default.isExecutableFile(atPath: "/usr/bin/timeout") {
+            try type("timeout 1 sleep 300; echo timeout-$?", in: pane, until: "timeout-124")
+        }
+
+        // A server, stopped by its id from a later command.
+        try fixture.write("""
+        import os, socket, time
+        s = socket.create_server(("127.0.0.1", 0))
+        open("port", "w").write("%d\\n" % s.getsockname()[1])
+        open("server", "w").write("%d\\n" % os.getpid())
+        while True: s.accept()[0].close()
+        """, to: fixture.workspace + "/server.py")
+        XCTAssertEqual(try ctl(["pane", "run", pane, "/usr/bin/python3 server.py &"]).status, 0)
+        let server = try pid("server")
+        let port = try XCTUnwrap(fixture.read(fixture.workspace + "/port")).trimmingCharacters(in: .newlines)
+        func answers() throws -> Bool { try fixture.run(["/usr/bin/nc", "-z", "-w", "1", "127.0.0.1", port]).status == 0 }
+        XCTAssertTrue(try answers())
+        try type("sh -c 'kill $(cat server)'; echo server-$?", in: pane, until: "server-0")
+        try waitUntil("the server is gone") { self.isGone(server) }
+        XCTAssertFalse(try answers())
+
+        // One whose parent has ended is launchd's child, and still this sandbox's.
+        try type("sh -c '(sleep 300 & echo $! > orphan)'; echo left-$?", in: pane, until: "left-0")
+        let orphan = try pid("orphan")
+        try waitUntil("its parent has ended") {
+            try self.fixture.run(["/bin/ps", "-o", "ppid=", "-p", "\(orphan)"]).output.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+        }
+        try type("sh -c 'kill $(cat orphan)'; echo orphan-$?", in: pane, until: "orphan-0")
+        try waitUntil("it is gone") { self.isGone(orphan) }
+    }
+
+    func testAPaneCannotSignalAnotherInTheSameFolder() throws {
+        let (one, _) = try split("--sandbox"), (two, _) = try split("--sandbox")
+        XCTAssertEqual(try info(one)["root"] as? String, try info(two)["root"] as? String)
+        try type("sleep 300 & echo $! > theirs; echo started-$?", in: two, until: "started-0")
+        let theirs = try pid("theirs")
+        try type("kill $(cat theirs); echo kill-$?", in: one, until: "kill-1")
+        XCTAssertTrue(try ctl(["pane", "read", one, "--source", "recent"]).output.contains("operation not permitted"))
+        XCTAssertFalse(isGone(theirs))
+        try type("kill $(cat theirs); echo kill-$?", in: two, until: "kill-0")
+        try waitUntil("its own pane ends it") { self.isGone(theirs) }
+    }
+
+    /// The shell, a job of its own in the background, and a program in front that
+    /// ignores the hangup.
+    func testClosingASandboxedPaneEndsWhatRanInIt() throws {
+        let (pane, _) = try split("--sandbox")
+        try type("echo $$ > shell; sleep 300 & echo $! > job; echo started-$?", in: pane, until: "started-0")
+        XCTAssertEqual(try ctl(["pane", "run", pane, stubborn("front")]).status, 0)
+        let all = try [pid("shell"), pid("job"), pid("front")]
+        XCTAssertFalse(all.contains(where: isGone))
+        XCTAssertEqual(try ctl(["pane", "close", pane]).status, 0)
+        try waitUntil("they are gone") { all.allSatisfy(self.isGone) }
+    }
+
+    func testClosingASandboxedWorkerEndsIt() throws {
+        try fixture.write("[approval]\nmode = \"ask\"\n[shell]\nprogram = \"/bin/zsh\"\n[sandbox]\nenabled = true\n",
+                          to: fixture.root + "/c.toml")
+        try restartDaemon()
+        let (lead, _) = try split()
+        let made = try result(ask(lead, ["action": "task_new", "text": "Wait"]))
+        let task = try XCTUnwrap(made["task"] as? String, "\(made)")
+        let reply = try ask(lead, [
+            "action": "task_spawn", "task": task, "text": "Wait", "brief": false, "headless": true,
+            "command": ["/bin/sh", "-c", "cd '\(fixture.workspace)'; sleep 300 & echo $! > straggler; " + stubborn("worker") + "; :"],
+        ])
+        let spawned = try result(reply)
+        let all = try [pid("straggler"), pid("worker")]
+        let panes = try result(ctl(["pane", "list"]).output)["panes"] as? [[String: Any]] ?? []
+        let worker = try XCTUnwrap(panes.first { $0["worker"] as? String == "\(task).1" }, "\(spawned) \(panes)")
+        XCTAssertEqual(worker["sandboxed"] as? Bool, true)
+        let closed = try ask(lead, ["action": "task_close", "pane_id": "\(task).1", "force": true])
+        XCTAssertTrue(closed.contains("\"ok\":true"), closed)
+        try waitUntil("they are gone") { all.allSatisfy(self.isGone) }
+    }
+
+    /// One check passes and leaves a program behind; the other hangs until its time is up.
+    func testASandboxedPanesChecksEndWithTheirStragglers() throws {
+        try fixture.write(stubborn("left") + " &\nwhile [ ! -s left ]; do sleep 0.1; done\n", to: fixture.workspace + "/leaves.sh")
+        try fixture.write(stubborn("behind") + " &\n" + stubborn("hung") + "\n", to: fixture.workspace + "/hangs.sh")
+        try fixture.write("""
+        [approval]
+        mode = "ask"
+        [shell]
+        program = "/bin/zsh"
+        [verify]
+        timeout_seconds = 5
+        commands = [{ name = "leaves", run = "sh leaves.sh" }, { name = "hangs", run = "sh hangs.sh" }]
+
+        """, to: fixture.root + "/c.toml")
+        try restartDaemon()
+        let (pane, _) = try split("--sandbox")
+        let reply = try ctl(["verify", "--pane", pane, "--wait"]).output
+        let answer = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any], reply)
+        let checks = try XCTUnwrap(((answer["result"] as? [String: Any]) ?? answer)["checks"] as? [[String: Any]], reply)
+        XCTAssertEqual(checks.map { $0["state"] as? String }, ["passed", "timed_out"], reply)
+        let all = try [pid("left"), pid("behind"), pid("hung")]
+        try waitUntil("they are gone") { all.allSatisfy(self.isGone) }
+    }
+
     // MARK: - Callers inside
 
     /// Sends the request in a file to a socket, and writes the reply beside

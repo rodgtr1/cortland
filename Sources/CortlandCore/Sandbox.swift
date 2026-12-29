@@ -195,6 +195,11 @@ public struct Sandbox: Sendable {
         // conversations go, also when it's moved in whole.
         for path in agentFoldersInHome { lines.append("(deny file-write-create (literal \(Self.quoted(path))))") }
         lines.append("(deny mach-lookup (global-name-regex #\"\(Self.keychainServices)\"))")
+        // Only what this sandbox started can be stopped from in here. Another
+        // sandbox isn't the same one, even with the same rules: not another
+        // pane's in this folder, nor this pane's checks.
+        lines.append("(deny signal)")
+        lines.append("(allow signal (target self) (target same-sandbox) (target children))")
         // Every profile without the whole network denies the proxies' names, or an
         // offline pane would seem to have them all.
         if !options.allowNetwork || options.proxy != nil {
