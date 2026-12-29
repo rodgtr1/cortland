@@ -189,6 +189,8 @@ extension DaemonServer {
         if !e.granted, call.waiter != nil, checkWaits[call.pane] == nil {
             let date = Date()
             checkWaits[call.pane] = CheckWait(since: date, seen: date)
+            // The step is that wait now, not what its worker was doing.
+            if let own = call.own { queueChanged(own.root) }
         }
         // Granted now (new, or joining checks that run): they start. A call
         // joining a waiting ticket starts with it.
@@ -309,6 +311,7 @@ extension DaemonServer {
         for c in calls {
             guard let waiter = c.waiter, let wait = checkWaits.removeValue(forKey: c.pane) else { continue }
             queueSkipCheckWait(c.pane, from: wait.since, to: Self.stillWaits(waiter) ? Date() : wait.seen)
+            if let own = c.own, !handedOff { queueChanged(own.root) }
         }
     }
 
@@ -322,17 +325,20 @@ extension DaemonServer {
         ownRunNext += 1
         call.ownRun = ownRunNext
         ownRuns[call.ownRun] = run
-        if !handedOff { queueChanged(run.root) }
+        if handedOff { return }
+        pushDoing(pane: run.pane)
+        queueChanged(run.root)
     }
 
     func ownRunEnd(_ call: GateCall) {
         // After an upgrade, the new cortlandd says.
         guard let run = ownRuns.removeValue(forKey: call.ownRun), !handedOff else { return }
+        pushDoing(pane: run.pane)
         queueChanged(run.root)
     }
 
     /// Not once its verify was stopped, or its session ended.
-    private func ownRunLive(_ run: OwnRun) -> Bool {
+    func ownRunLive(_ run: OwnRun) -> Bool {
         findSession(paneId: run.pane).map { $0.exit == nil } == true
             && run.waiter.map(Self.stillWaits) != false
     }
@@ -345,6 +351,7 @@ extension DaemonServer {
             if let wait = checkWaits[pane] { live.ownWaitMs = Int64(wait.since.timeIntervalSince1970 * 1000) }
             live.ownRunMs = ownRuns.values.filter { $0.root == root && $0.workerId == it.workerId && ownRunLive($0) }
                 .map(\.sinceMs).min() ?? 0
+            live.doing = findSession(paneId: pane).map(doingNow) ?? [:]
         } else if it.state == .checking {
             live.waitsForSlot = !queueCheckWait(root, it.id).isEmpty
             live.waitsForWindow = queueRunners[root]?.windowWaiting[it.id] != nil
@@ -375,6 +382,7 @@ extension DaemonServer {
     func gateLookAtWaits() {
         for (id, run) in ownRuns where !ownRunLive(run) {
             ownRuns[id] = nil
+            pushDoing(pane: run.pane)
             queueChanged(run.root)
         }
         let date = Date()
@@ -388,6 +396,7 @@ extension DaemonServer {
             } else {
                 checkWaits[pane] = nil
                 queueSkipCheckWait(pane, from: wait.since, to: wait.seen)
+                if let ref = taskOfWorker(paneId: pane), let root = tasks[ref.id]?.queueRoot, !root.isEmpty { queueChanged(root) }
             }
         }
     }

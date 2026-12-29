@@ -1,5 +1,6 @@
 import CortlandCore
 import CortlandDaemonProtocol
+import CortlandIPCCore
 import Darwin
 import Foundation
 import XCTest
@@ -135,6 +136,17 @@ elif mode == "apierrorinline":
         status("done")
     else:
         ipc({"action": "verify_run", "wait": True})
+elif mode == "hooks":
+    # Runs its hooks as an agent does: one at a time, in the test's words, with a terminal or without.
+    import subprocess
+    file = os.path.join(root, "hook-" + pane)
+    while True:
+        time.sleep(0.02)
+        if not os.path.exists(file): continue
+        hook = json.load(open(file))
+        if "exit" in hook: os._exit(hook["exit"])
+        subprocess.run([hook["helper"], hook["status"]], input=hook["payload"].encode(), start_new_session=not hook["tty"])
+        os.remove(file)
 elif mode == "done":
     status("done")
 elif mode == "limit":
@@ -821,6 +833,142 @@ while True:
         XCTAssertEqual(waits.count, 1)
     }
 
+    /// What a worker is doing, from its hooks through the real helper: in queue
+    /// show and to the windows, gone with the tool, the turn, the program or the
+    /// pane, and never the command. Its tests' time stays in the timeline.
+    func test_queueSaysWhatAWorkerIsDoing() throws {
+        let daemon = try startDaemon(queue: "max_running = 3\n")
+        try attachWindow()
+        let window = WindowEvents(windows.removeLast())
+        defer { window.stop() }
+        let repo = try makeRepo()
+        setMode("hooks")
+        let id = try addReady(repo, "First"), quiet = try addReady(repo, "Second"), last = try addReady(repo, "Third")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let pane = try waitForRun(repo, id).pane, quietPane = try waitForRun(repo, quiet).pane, lastPane = try waitForRun(repo, last).pane
+
+        func doing(_ of: String) throws -> String {
+            let said = try timeline(repo, of).steps.compactMap { $0["doing"] as? [String: Any] }
+            return said.first?["text"] as? String ?? ""
+        }
+        func write(_ hook: [String: Any], _ pane: String) throws -> String {
+            let file = root.path + "/hook-" + pane
+            try JSONSerialization.data(withJSONObject: hook).write(to: URL(fileURLWithPath: file), options: .atomic)
+            return file
+        }
+        /// Runs a hook in the worker's pane, to its end.
+        func hook(_ status: String, _ payload: String, tty: Bool = false, in pane: String) throws {
+            let file = try write(["helper": Self.binaryDirectory.appendingPathComponent("cortland-agent-status").path,
+                                  "status": status, "payload": payload, "tty": tty], pane)
+            try waitUntil("the hook ran") { !FileManager.default.fileExists(atPath: file) }
+        }
+        func claude(_ event: String, _ tool: String, _ key: String, _ value: String, _ more: String = "") -> String {
+            #"{"cwd":"/tmp","hook_event_name":"\#(event)","tool_name":"\#(tool)","tool_use_id":"t1","tool_input":{"\#(key)":"\#(value)"}\#(more)}"#
+        }
+        func says(_ text: String, _ of: String, line: UInt = #line) throws {
+            XCTAssertEqual(try doing(of), text, line: line)
+            try waitUntil("the windows hear \(of) says '\(text)', not \(window.pushed(of))") { window.pushed(of).last == text }
+        }
+        func runs(_ of: String) -> [[String: JSONValue]] {
+            Queue.loadTimeline(Queue.queueDir(repo.path), of).filter { $0["event"]?.stringValue == "tests" }
+        }
+
+        try hook("busy", #"{"hook_event_name":"UserPromptSubmit","prompt":"hunter2"}"#, in: pane)
+        try says("Thinking", id)
+        try hook("busy", claude("PreToolUse", "Bash", "command", "TOKEN=hunter2 swift test"), in: pane)
+        try says("Running tests", id)
+        XCTAssertEqual(try doing(quiet), "", "its agent says nothing")
+        usleep(1_200_000)
+        try hook("busy", claude("PostToolUse", "Bash", "command", "TOKEN=hunter2 swift test"), in: pane)
+        try says("Thinking", id)
+        XCTAssertEqual(runs(id).count, 1)
+        XCTAssertNil(runs(id)[0]["unknown"])
+        let ran = try XCTUnwrap(Queue.time(runs(id)[0]["at"]?.stringValue ?? ""))
+            .timeIntervalSince(try XCTUnwrap(Queue.time(runs(id)[0]["from"]?.stringValue ?? "")))
+        XCTAssertTrue(ran >= 1 && ran < 20, "\(ran)")
+
+        // By its terminal too: the status there, what it does by the socket.
+        try hook("busy", #"{"hookEventName":"PreToolUse","toolCall":{"id":"k","name":"run_command","args":{"CommandLine":"deploy hunter2"}}}"#,
+                 tty: true, in: pane)
+        try says("Running a command", id)
+        // It needs the person: no line.
+        try hook("ready", "{}", in: pane)
+        try says("", id)
+        // Codex starts a tool, and nobody says when it ends: no line.
+        try hook("busy", claude("PreToolUse", "Bash", "command", "cargo test", #","turn_id":"u""#), in: pane)
+        try waitUntil("it works again") { window.state(of: pane) == "working" }
+        XCTAssertEqual(try doing(id), "")
+        // The turn ends with no word of the tool's end.
+        try hook("busy", claude("PreToolUse", "Bash", "command", "npm test"), in: pane)
+        try says("Running tests", id)
+        try hook("done", #"{"hook_event_name":"Stop"}"#, in: pane)
+        try says("", id)
+        XCTAssertEqual(runs(id).count, 2)
+        XCTAssertEqual(runs(id).last?["unknown"], .bool(true))
+        // Its program stops in the middle of one.
+        try hook("busy", claude("PreToolUse", "Read", "file_path", "/hunter2/a"), in: pane)
+        try says("Reading the code", id)
+        _ = try write(["exit": 1], pane)
+        try waitUntil("its line goes with it") { window.pushed(id).last == "" }
+        XCTAssertEqual(try doing(id), "")
+
+        // Its pane closes in the middle of a test run, so nothing says it
+        // exited: the windows drop its line, and how long it ran isn't known.
+        XCTAssertEqual(window.pushed(quiet), [])
+        try hook("busy", claude("PreToolUse", "Bash", "command", "npm test"), in: quietPane)
+        try says("Running tests", quiet)
+        let closing = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        defer { closing.close() }
+        try closing.hello()
+        try closing.send(.kill(sessionId: try XCTUnwrap(window.session(of: quietPane))))
+        try waitUntil("the windows drop its line") { window.pushed(quiet).last == "" }
+        XCTAssertEqual(runs(quiet).map { $0["unknown"] }, [.bool(true)])
+
+        // cortlandd stops in the middle of one.
+        try hook("busy", claude("PreToolUse", "Bash", "command", "npm test"), in: lastPane)
+        try says("Running tests", last)
+        daemon.terminate()
+        daemon.waitUntilExit()
+        XCTAssertEqual(runs(last).map { $0["unknown"] }, [.bool(true)])
+
+        XCTAssertFalse(window.wire.contains("hunter2"))
+        for of in [id, quiet, last] {
+            let kept = try String(contentsOfFile: Queue.timelinePath(Queue.queueDir(repo.path), of), encoding: .utf8)
+            XCTAssertFalse(kept.contains("hunter2") || kept.contains("npm"), kept)
+        }
+    }
+
+    /// Dropping an item, and handing over to a newer cortlandd, in the middle of a test run.
+    func testADropOrATakeoverEndsWhatAWorkerWasDoing() throws {
+        try startDaemon(queue: "max_running = 2\n")
+        try attachWindow()
+        let window = WindowEvents(windows.removeLast())
+        defer { window.stop() }
+        let repo = try makeRepo()
+        setMode("hooks")
+        let first = try addReady(repo, "First"), second = try addReady(repo, "Second")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        for id in [first, second] {
+            let pane = try waitForRun(repo, id).pane
+            let reply = try XCTUnwrap(CortlandIPCClient(socketPath: controlSocketPath).send([
+                "action": "agent_status", "pane_id": pane, "status": "busy", "protocol_version": 2,
+                "activity": ["event": "start", "kind": "tests", "id": "t"],
+            ]))
+            XCTAssertEqual(reply["ok"] as? Bool, true)
+            try waitUntil("\(id) runs tests") { window.pushed(id).last == "Running tests" }
+        }
+        func runs(_ of: String) -> [JSONValue?] {
+            Queue.loadTimeline(Queue.queueDir(repo.path), of).filter { $0["event"]?.stringValue == "tests" }.map { $0["unknown"] }
+        }
+        _ = try ctlJSON(["queue", "drop", first], in: repo)
+        try waitUntil("the dropped one's line goes") { window.pushed(first).last == "" }
+        XCTAssertEqual(runs(first), [.bool(true)])
+        XCTAssertEqual(runs(second), [])
+        try startDaemon(build: "new", takeover: true)
+        XCTAssertEqual(runs(second), [.bool(true)])
+        XCTAssertNil(try timeline(repo, second).steps[0]["doing"])
+    }
+
     func testAVerifyThatWasStoppedNoLongerRunsInTheTimeline() throws {
         try startDaemon(check: heldCheck)
         try attachWindow()
@@ -831,6 +979,25 @@ while True:
         try waitUntil("its checks run") { try self.step(repo, id)["text"] as? String == "Running the checks" }
         FileManager.default.createFile(atPath: root.appendingPathComponent("stop").path, contents: nil)
         try waitUntil("its worker works again") { try self.step(repo, id)["text"] as? String == "Working" }
+    }
+
+    /// Its own checks are its line, for any agent; closing its pane ends that too.
+    func testClosingThePaneOfAWorkerThatRunsItsChecksDropsItsLine() throws {
+        try startDaemon(check: heldCheck)
+        try attachWindow()
+        let window = WindowEvents(windows.removeLast())
+        defer { window.stop() }
+        let repo = try makeRepo()
+        setMode("verifystopped")
+        let id = try addReady(repo, "First")
+        _ = try ctlJSON(["queue", "start"], in: repo)
+        let pane = try waitForRun(repo, id).pane
+        try waitUntil("the windows hear of its checks") { window.pushed(id).last == "Running the checks" }
+        let closing = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        defer { closing.close() }
+        try closing.hello()
+        try closing.send(.kill(sessionId: try XCTUnwrap(window.session(of: pane))))
+        try waitUntil("the windows drop its line") { window.pushed(id).last == "" }
     }
 
     func testTheTimelineIsTheSameAfterARestartAndATakeover() throws {
@@ -1249,4 +1416,45 @@ while True:
         usleep(1_000_000)
         XCTAssertTrue(FileManager.default.fileExists(atPath: Queue.queueDir(repo.path) + "/qad22.md"))
     }
+}
+
+/// What a window hears of its queue's workers, read as it comes.
+private final class WindowEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private let client: DaemonTestClient
+    private var said: [(id: String, text: String)] = []
+    private var heard = ""
+    private var sessions: [String: String] = [:]
+    private var states: [String: String] = [:]
+    private var stopped = false
+
+    init(_ client: DaemonTestClient) {
+        self.client = client
+        Thread.detachNewThread { [self] in
+            while !lock.withLock({ stopped }) {
+                // Quiet for a while is an error too: it goes on until `stop`, or a pause after one.
+                guard let message = try? self.client.next() else {
+                    usleep(20_000)
+                    continue
+                }
+                guard case .stateEvent(let event) = message else { continue }
+                lock.withLock { note(event) }
+            }
+            self.client.close()
+        }
+    }
+
+    private func note(_ event: [String: JSONValue]) {
+        heard += (try? JSONEncoder().encode(event)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        if let pane = event["paneId"]?.stringValue, let session = event["sessionId"]?.stringValue { sessions[pane] = session }
+        if let pane = event["paneId"]?.stringValue, let state = event["agentState"]?.objectValue?["state"]?.stringValue { states[pane] = state }
+        guard event["kind"]?.stringValue == "queue_activity" else { return }
+        said.append((event["id"]?.stringValue ?? "", event["doing"]?.objectValue?["text"]?.stringValue ?? ""))
+    }
+
+    func pushed(_ id: String) -> [String] { lock.withLock { said.filter { $0.id == id }.map(\.text) } }
+    func session(of pane: String) -> String? { lock.withLock { sessions[pane] } }
+    func state(of pane: String) -> String? { lock.withLock { states[pane] } }
+    var wire: String { lock.withLock { heard } }
+    func stop() { lock.withLock { stopped = true } }
 }

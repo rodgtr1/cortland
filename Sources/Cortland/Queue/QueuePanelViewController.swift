@@ -73,6 +73,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private let drawerScroll = NSScrollView()
     private let drawerDocument = QueueFlippedView()
     private var drawerContent = NSStackView()
+    private weak var drawerSteps: QueueStepsView?
     private var drawerLeadingConstraint: NSLayoutConstraint?
     private var drawerWidthConstraint: NSLayoutConstraint?
     private lazy var drawerTopBarHeight = drawerTopBar.heightAnchor.constraint(equalToConstant: 0)
@@ -276,6 +277,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             guard let self, self.model.root == self.drawerRoot else { return }
             self.readDrawer()
         }
+        model.onDoing = { [weak self] id in self?.doingChanged(id) }
         say = { [weak self] text, isError in
             self?.showNotice(text, isError: isError)
         }
@@ -1810,6 +1812,27 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         rebuild()
     }
 
+    /// What a worker is doing changed (nil: cortlandd went, so nobody knows):
+    /// its line in the drawer changes in place, after a press that's on.
+    private func doingChanged(_ id: String?) {
+        if id == nil, let timeline = drawerItem?["timeline"] { drawerItem?["timeline"] = Self.withoutDoing(timeline) }
+        guard let shown = drawerId, id == nil || id == shown else { return }
+        model.whenLetGo { [weak self] in
+            guard let self, self.drawerId == shown else { return }
+            self.drawerSteps?.say(self.model.doing(shown) ?? [:], at: self.model.now())
+        }
+    }
+
+    private static func withoutDoing(_ timeline: JSONValue) -> JSONValue {
+        guard var t = timeline.objectValue, let steps = t["steps"]?.arrayValue else { return timeline }
+        t["steps"] = .array(steps.map { step in
+            guard var s = step.objectValue else { return step }
+            s["doing"] = nil
+            return .object(s)
+        })
+        return .object(t)
+    }
+
     @objc private func refusalsChanged(_ note: Notification) {
         guard let pane = note.object as? UUID, drawerItem?["pane"]?.stringValue == pane.uuidString.lowercased() else { return }
         readDrawer()
@@ -2027,9 +2050,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if decides, let actions { views.append(actions) }
 
         if let timeline = it["timeline"]?.objectValue, !(timeline["steps"]?.arrayValue ?? []).isEmpty {
-            let steps = makeFullWidth(QueueStepsView(
-                timeline: timeline, color: QueueDotView.color(role: dotRole), wide: wide, now: model.now(),
-                isOpen: { openParts.contains("step:\($0)") }, toggle: { [weak self] in self?.toggleDrawerPart("step:\($0)") }))
+            let stepsView = QueueStepsView(
+                timeline: timeline, doing: model.doing(id), color: QueueDotView.color(role: dotRole), wide: wide, now: model.now(),
+                isOpen: { openParts.contains("step:\($0)") }, toggle: { [weak self] in self?.toggleDrawerPart("step:\($0)") })
+            drawerSteps = stepsView
+            let steps = makeFullWidth(stepsView)
             steps.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-queueSteps")
             views.append(steps)
         }

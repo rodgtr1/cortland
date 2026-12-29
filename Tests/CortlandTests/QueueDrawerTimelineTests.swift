@@ -349,6 +349,78 @@ final class QueueDrawerTimelineTests: XCTestCase {
         XCTAssertEqual(labels(try row(vc, "Worker is fixing it")), ["Worker is fixing it", "Running the checks · 3 of 5 passed · 4m"])
     }
 
+    /// Under the step going on, what the worker is doing: live, else as the
+    /// detail has it, and never on a step that isn't the worker's. A finished
+    /// turn keeps how long it ran tests.
+    func testTheDrawerSaysWhatTheWorkerDoes() throws {
+        for wide in [false, true] {
+            var item = running
+            func show(_ now: [String: Any]) {
+                item.show["timeline"] = ["now": fixing, "steps": [step("done", "Worker finished its work", 50, ["tests_ms": 22 * 60_000]),
+                                                                  step("failed", "Reviewer sent it back", 1, ["reason": "It loses the flag."]),
+                                                                  now, step("next", "Checks"), step("next", "Review")] as [Any]]
+            }
+            let working = step("now", "Worker is fixing it", nil, ["since": ago(12), "worker": true,
+                                                                   "doing": ["text": "Running tests", "since": ago(6.5)]])
+            show(working)
+            let (vc, d) = open(item, wide: wide)
+            func said() throws -> [String] { try labels(row(vc, "Worker is fixing it")).filter { !$0.isEmpty } }
+            func live(_ text: String?, _ minutes: Double = 0, id: String = "q8abc", root: String = "/r/repo") {
+                vc.model.doingEvent(root: root, id: id, doing: text.map { ["text": .string($0), "since": .string(ago(minutes))] } ?? [:])
+                layOut(vc)
+            }
+            XCTAssertEqual(try said(), ["Worker is fixing it", "Running tests · 6m", "12m"])
+            XCTAssertEqual(labels(try row(vc, "Worker finished its work")), ["Worker finished its work", "22m of it running tests", "50m"])
+            try snapshot(vc, "running-tests-\(wide ? "tab" : "sidebar")")
+
+            let asked = d.asked.count, shown = try row(vc, "Worker is fixing it"), tall = shown.frame.height
+            live("Thinking", 0.1)
+            XCTAssertEqual(try said(), ["Worker is fixing it", "Thinking", "12m"], "no minutes yet")
+            live(nil)
+            XCTAssertLessThan(shown.frame.height, tall, "no empty line")
+            XCTAssertEqual(SidebarPanelFixtures.all(shown, NSTextField.self).filter { !$0.isHidden && $0.stringValue.contains("Thinking") }, [])
+            live("Building", 2.2)
+            XCTAssertEqual(try said(), ["Worker is fixing it", "Building · 2m", "12m"])
+            XCTAssertEqual(shown.frame.height, tall, accuracy: 0.5)
+            live("Editing files", id: "qother")
+            live("Editing files", root: "/r/other")
+            XCTAssertEqual(try said(), ["Worker is fixing it", "Building · 2m", "12m"])
+            XCTAssertNotNil(shown.window, "the drawer wasn't rebuilt")
+            XCTAssertEqual(d.asked.count, asked, "nothing was asked of cortlandd")
+            XCTAssertTrue(try XCTUnwrap(SidebarPanelFixtures.all(shown, QueuePressView.self).first).accessibilityLabel()?
+                .contains("Building · 2m") == true)
+
+            // The clock and a refresh keep the live one: it's newer than the detail's.
+            vc.model.now = { Self.now.addingTimeInterval(180) }
+            vc.model.tickClock()
+            XCTAssertEqual(try said(), ["Worker is fixing it", "Building · 5m", "15m"])
+            vc.model.now = { Self.now }
+            live(nil)
+            vc.model.refresh()
+            layOut(vc)
+            XCTAssertEqual(try said(), ["Worker is fixing it", "12m"], "not the detail's old one")
+
+            // Not on a step that isn't the worker's.
+            live("Running tests", 6)
+            show(step("now", "Waiting for a checks slot", nil, ["since": ago(1)]))
+            d.shown = item.show
+            vc.model.refresh()
+            layOut(vc)
+            XCTAssertEqual(labels(try row(vc, "Waiting for a checks slot")), ["Waiting for a checks slot", "1m"])
+
+            // cortlandd stops: neither the live one nor the detail's stays.
+            show(working)
+            d.shown = item.show
+            vc.model.refresh()
+            layOut(vc)
+            XCTAssertEqual(try said(), ["Worker is fixing it", "Running tests · 6m", "12m"])
+            vc.model.doingLost()
+            XCTAssertEqual(try said(), ["Worker is fixing it", "12m"])
+            vc.model.tickClock()
+            XCTAssertEqual(try said(), ["Worker is fixing it", "12m"])
+        }
+    }
+
     func testTheRingPulsesOnlyWhileItShowsAndWithoutReduceMotion() throws {
         QueueStepMark.reduceMotion = { false }
         let (vc, _) = open(running, wide: true)

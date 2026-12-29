@@ -407,8 +407,8 @@ extension DaemonServer {
 
     /// Something within an item's step, for its timeline. Not once a newer
     /// cortlandd has the queue: it says what happens from then on.
-    func queueNoteStep(_ root: String, _ id: String, _ event: String, from: Date? = nil, at: Date = Date()) {
-        if !handedOff { Queue.noteTimelineEvent(Queue.queueDir(root), id, event, from: from, at: at) }
+    func queueNoteStep(_ root: String, _ id: String, _ event: String, from: Date? = nil, at: Date = Date(), unknown: Bool = false) {
+        if !handedOff { Queue.noteTimelineEvent(Queue.queueDir(root), id, event, from: from, at: at, unknown: unknown) }
     }
 
     /// Waits so far, saved for the cortlandd taking over.

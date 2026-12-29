@@ -38,6 +38,9 @@ public struct QueueTimelineLive: Sendable {
     public var ownRunMs: Int64 = 0
     /// How far the checks that run are: {passed, failed, total}, empty when not known.
     public var progress: [String: JSONValue] = [:]
+    /// What its worker is doing, {text, since}, its own checks that run too;
+    /// empty when its agent doesn't say.
+    public var doing: [String: JSONValue] = [:]
 
     public init() {}
 }
@@ -112,12 +115,16 @@ extension Queue {
     }
 
     /// Adds something that happened within a step: "checks_started" (they got
-    /// their slot), "checks_held" (no window to run them in), or "waited" (its
-    /// worker's own checks waited for a slot, from `from` until now or `at`).
-    public static func noteTimelineEvent(_ dir: String, _ id: String, _ event: String, from: Date? = nil, at: Date = Date()) {
+    /// their slot), "checks_held" (no window to run them in), "waited" (its
+    /// worker's own checks waited for a slot, from `from` until now or `at`), or
+    /// "tests" (its worker ran tests itself, from `from` to `at`; `unknown`:
+    /// until when can't be told).
+    public static func noteTimelineEvent(_ dir: String, _ id: String, _ event: String, from: Date? = nil, at: Date = Date(),
+                                         unknown: Bool = false) {
         guard isItemId(id) else { return }
         var e: [String: JSONValue] = ["event": .string(event), "at": .string(isoOf(ms(at)))]
         if let from { e["from"] = .string(isoOf(ms(from))) }
+        if unknown { e["unknown"] = .bool(true) }
         appendTimeline(dir, id, e)
     }
 
@@ -177,7 +184,10 @@ extension Queue {
     ///   ms      how long it took; absent when that wasn't recorded
     ///   since, less_ms   on the step going on now, as in `now`
     ///   worker  true on the one going on now when its worker is at it; `doing`,
-    ///           {text, since}, is then its own checks while they run
+    ///           {text, since}, is then what it's doing, if its agent says, or
+    ///           its own checks while they run
+    ///   tests_ms  how much of a worker's turn it ran tests, from a minute on;
+    ///           absent when that isn't known
     ///   reason  why, in a line; body: the whole text (feedback, report,
     ///           question and answer), Markdown
     ///   checks  [{name, state, ms?}]
@@ -191,7 +201,7 @@ extension Queue {
     // MARK: - Its words
 
     /// The step going on while checks run, whoever started them.
-    static let checksRunText = "Running the checks"
+    public static let checksRunText = "Running the checks"
 
     /// The first sentence of a text, without its markup, in one line of at
     /// most `max` characters.
@@ -240,15 +250,19 @@ extension Queue {
         return since == 0 ? "" : stepTime(ms(at) - since - (step["less_ms"]?.int64Value ?? 0))
     }
 
-    /// Under the step going on now, how far its checks are: "3 of 5 passed · 1
-    /// failed", or for its worker's own, "Running the checks · 3 of 5 passed ·
-    /// 4m". Empty when none run, or that isn't known. `now`: the timeline's.
+    /// Under the step going on now, what its worker is doing, "Running tests ·
+    /// 6m", or how far its checks are: "3 of 5 passed · 1 failed", or for its
+    /// worker's own, "Running the checks · 3 of 5 passed · 4m". Empty when none
+    /// run, or that isn't known. `now`: the timeline's. Under a finished turn,
+    /// how much of it ran tests: "22m of it running tests".
     public static func stepProgress(_ step: [String: JSONValue], now: [String: JSONValue], at: Date = Date()) -> String {
+        if let tests = step["tests_ms"]?.int64Value { return "\(stepTime(tests)) of it running tests" }
         guard str(step, "state") == "now" else { return "" }
         var parts: [String] = []
         let doing = step["doing"]?.objectValue ?? [:]
         if !str(doing, "text").isEmpty { parts.append(str(doing, "text")) }
-        if let p = now["progress"]?.objectValue, let total = p["total"]?.intValue, total > 0 {
+        // Not of checks that ended before what it does now.
+        if parts.isEmpty || parts == [checksRunText], let p = now["progress"]?.objectValue, let total = p["total"]?.intValue, total > 0 {
             parts.append("\(p["passed"]?.intValue ?? 0) of \(total) passed")
             if let failed = p["failed"]?.intValue, failed > 0 { parts.append("\(failed) failed") }
         }
@@ -672,12 +686,31 @@ private struct TimelineBuilder {
     /// How long the worker's own checks waited for a slot within it; two at
     /// once count once.
     private func ownWaits(_ from: Int64, _ to: Int64) -> Int64 {
-        guard from != 0 else { return 0 }
-        var spans: [(Int64, Int64)] = []
-        for e in r.journal where Queue.str(e, "event") == "waited" {
-            let a = max(from, Queue.msOf(Queue.str(e, "from"))), b = min(to, Queue.msOf(Queue.str(e, "at")))
-            if b > a { spans.append((a, b)) }
+        from == 0 ? 0 : length(spans("waited", from, to))
+    }
+
+    /// How long it ran tests within it, those waits left out; 0 when that
+    /// isn't known for all of them.
+    private func ownTests(_ from: Int64, _ to: Int64) -> Int64 {
+        if from == 0 || to == 0 { return 0 }
+        let unknown = r.journal.contains {
+            Queue.str($0, "event") == "tests" && $0["unknown"]?.boolValue == true
+                && (from...max(from, to)).contains(Queue.msOf(Queue.str($0, "from")))
         }
+        if unknown { return 0 }
+        let waits = spans("waited", from, to)
+        return length(spans("tests", from, to) + waits) - length(waits)
+    }
+
+    private func spans(_ event: String, _ from: Int64, _ to: Int64) -> [(Int64, Int64)] {
+        r.journal.filter { Queue.str($0, "event") == event }.compactMap { e in
+            let a = max(from, Queue.msOf(Queue.str(e, "from"))), b = min(to, Queue.msOf(Queue.str(e, "at")))
+            return b > a ? (a, b) : nil
+        }
+    }
+
+    /// Two at once count once.
+    private func length(_ spans: [(Int64, Int64)]) -> Int64 {
         var sum: Int64 = 0, upTo: Int64 = 0
         for (a, b) in spans.sorted(by: { $0 < $1 }) {
             sum += max(0, b - max(a, upTo))
@@ -744,6 +777,8 @@ private struct TimelineBuilder {
         else if !began { text = fixing ? "Worker started on the fix" : "Worker started work" }
         else { text = "Worker carried on" }
         add("done", text, m.from, m.to, less: waited >= minute ? waited : 0)
+        let tests = ownTests(m.from, m.to)
+        if tests >= minute { put("tests_ms", .number(Double(tests))) }
         began = !reported
         if reported && m.to != 0,
            let e = entry(m.to, (m.from == 0 ? m.to : m.from) - slack, m.to + slack, { $0.kind == "report" && isWorker($0.from) }) {
@@ -778,6 +813,8 @@ private struct TimelineBuilder {
             less = 0
             progress = live.progress
             put("doing", .object(["text": .string(nowText), "since": .string(Queue.isoOf(since))]))
+        } else if !live.doing.isEmpty {
+            put("doing", .object(live.doing))
         }
     }
 

@@ -12,6 +12,10 @@ import CortlandProof
 //      route open to a hook process spawned without a controlling terminal,
 //      which is how Claude Code spawns them.
 //
+// A busy report also says what the agent is doing, as one of a few kinds
+// (AgentActivity): never the command, the path or the prompt. Only the socket
+// carries that.
+//
 // A hook must never disrupt the agent: every failure path exits 0 silently.
 
 // The edit-gate subcommand is a different animal from a status report: it
@@ -86,17 +90,21 @@ func reportOverTTY(_ status: AgentStatusReport.Status) -> Bool {
 
 /// Reports over Cortland's control socket, addressed to the pane whose shell the
 /// hook ran in. False when not running inside a Cortland pane (no pane ID in the
-/// environment) or the app isn't listening.
-func reportOverSocket(_ status: AgentStatusReport.Status) -> Bool {
+/// environment) or the app isn't listening. `told`: the terminal has the status.
+func reportOverSocket(_ status: AgentStatusReport.Status, activity: AgentActivity.Report?, told: Bool) -> Bool {
     guard let paneID = ProcessInfo.processInfo.environment["CORTLAND_PANE_ID"],
           !paneID.isEmpty else { return false }
     return CortlandIPCClient().sendFireAndForget(
-        AgentStatusReport.ipcCommand(status: status, paneID: paneID)
+        AgentStatusReport.ipcCommand(status: status, paneID: paneID, activity: activity, told: told)
     )
 }
 
-if !reportOverTTY(status) {
-    _ = reportOverSocket(status)
+let activity = status == .busy
+    ? AgentActivity.report(payload: payload, busy: true, home: ProcessInfo.processInfo.environment["HOME"] ?? "")
+    : nil
+let told = reportOverTTY(status)
+if !told || activity != nil {
+    _ = reportOverSocket(status, activity: activity, told: told)
 }
 
 /// Cortland's answer about the task of the pane this hook runs in (it finds the

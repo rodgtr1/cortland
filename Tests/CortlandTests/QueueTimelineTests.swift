@@ -454,6 +454,52 @@ final class QueueTimelineTests: XCTestCase {
         XCTAssertTrue(Queue.timeline(none, records: .init(), live: .init()).isEmpty)
     }
 
+    /// How long a turn ran tests: two at once count once, a wait for a slot not
+    /// at all, and nothing is said when any of them isn't known.
+    func test_timeline_keepsTheTimeTestsRan() {
+        func tests(_ t: Told, _ i: Int = 0) -> Double? { t.steps(90)[i]["tests_ms"]?.doubleValue.map { $0 / 60_000 } }
+        var t = Told()
+        t.running(0)
+        t.event(20, "tests", from: 5)
+        t.event(22, "tests", from: 10)
+        t.event(45, "tests", from: 40)
+        t.report(50)
+        t.reviewing(50.5)
+        t.approved(52)
+        XCTAssertEqual(t.lines(90).first, "done Worker finished its work 50m")
+        XCTAssertEqual(tests(t), 22)
+        XCTAssertEqual(Queue.stepProgress(t.steps(90)[0], now: [:]), "22m of it running tests")
+        var waited = t
+        waited.event(12, "waited", from: 6)
+        XCTAssertEqual(tests(waited, 1), 16)
+        var unknown = t
+        unknown.event(48, "tests", from: 30)
+        unknown.r.journal[unknown.r.journal.count - 1]["unknown"] = .bool(true)
+        XCTAssertNil(tests(unknown))
+        var brief = Told()
+        brief.running(0)
+        brief.event(5.9, "tests", from: 5)
+        brief.report(50)
+        XCTAssertNil(tests(brief), "under a minute")
+
+        var none = Told()  // its agent never said
+        none.running(0)
+        XCTAssertNil(none.steps(5)[0]["doing"])
+        none.report(50)
+        XCTAssertNil(none.steps(51)[0]["tests_ms"])
+
+        // Now: on the worker's own step, and not while its checks wait.
+        var now = Told()
+        now.running(0)
+        now.live.doing = ["text": .string("Running tests"), "since": .string(Told.iso(4))]
+        XCTAssertEqual(now.steps(10)[0]["worker"], .bool(true))
+        XCTAssertEqual(now.steps(10)[0]["doing"], .object(now.live.doing))
+        XCTAssertEqual(Queue.stepProgress(now.steps(10)[0], now: [:], at: Told.at(10)), "Running tests · 6m")
+        now.live.ownWaitMs = Told.ms(8)
+        XCTAssertEqual(now.steps(10)[1]["text"], .string("Waiting for a checks slot"))
+        XCTAssertTrue(now.steps(10)[1]["doing"] == nil && now.steps(10)[1]["worker"] == nil)
+    }
+
     /// Working, Running the checks, Being reviewed: whoever runs the checks, in
     /// a first turn and in a later round, and how far they are.
     func test_timeline_checksHaveTheirOwnWords() {

@@ -102,6 +102,10 @@ final class Session {
     var ranAgent = false
     var gated = false
     var staleHelper = false
+    /// What its agent is doing, as its hooks say, and the queue item that's for
+    /// (DaemonActivity.swift). Not kept over a takeover.
+    var activity = AgentActivity.Tracker()
+    var workedItem: QueueItemRef?
     var oscParser = ShellIntegrationParser()
     var telemetry: [String: JSONValue]?
     var telemetryUsage: TranscriptUsage?
@@ -432,6 +436,8 @@ final class DaemonServer {
     /// The checks queue items' workers run themselves, while they run.
     var ownRuns: [Int: OwnRun] = [:]
     var ownRunNext = 0
+    /// Items whose `queue_activity` event is on its way.
+    var doingToPush: Set<QueueItemRef> = []
     /// How far a queue worker's checks were, as last pushed, by pane.
     var checksProgress: [String: [String: JSONValue]] = [:]
     /// The attached window leaves headless sessions' checks to cortlandd, even
@@ -1155,6 +1161,7 @@ final class DaemonServer {
         // background job still has the PTY open and keeps writing.
         var reads = 0
         while reads < 8, readOutput(session) { reads += 1 }
+        endActivity(session)
         // Nobody is left to fix anything.
         dropChecks(session, ended: true)
         session.pid = 0
@@ -1236,6 +1243,7 @@ final class DaemonServer {
         closeMaster(session)
         closeProxy(session)
         if wasPresent {
+            endActivity(session)
             dropChecks(session, ended: true)
             checksShown[session.paneId] = nil
             checksProgress[session.paneId] = nil

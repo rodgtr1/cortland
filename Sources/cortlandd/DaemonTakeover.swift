@@ -72,6 +72,8 @@ extension DaemonServer {
         // The point of no return. Only what the new daemon needs before it can
         // serve happens before the answer.
         let handed = sessions.count
+        // The new daemon starts with nobody's activity: a test run going on now has no known length.
+        for session in sessions.values { endActivity(session) }
         releaseForHandoff(approvals: approvals)
         try? HandoffIO.writeFrame(fd, .ack, json: ["ok": .bool(true)], timeoutMs: 3000)
         DaemonLog.write("handed \(handed) sessions to build \(peerBuild); exiting (build \(Self.buildId))")

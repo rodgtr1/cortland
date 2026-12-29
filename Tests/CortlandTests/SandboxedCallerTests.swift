@@ -381,6 +381,21 @@ while True:
         XCTAssertEqual((current?["pane"] as? [String: Any])?["pane_id"] as? String, boxed, "itself, not the focused pane")
     }
 
+    /// Its hooks say what it does, and only it: not for a pane it may drive.
+    func testOnlyItsOwnHooksSayWhatItDoes() throws {
+        func say(_ caller: String, _ target: String, _ more: [String: Any] = [:]) throws -> String {
+            let request: [String: Any] = ["action": "agent_status", "pane_id": target, "status": "busy", "protocol_version": 2]
+            return try error(caller, request.merging(more) { $1 })
+        }
+        let activity: [String: Any] = ["activity": ["event": "start", "kind": "tests"]]
+        for more in [activity, activity.merging(["activity_only": true]) { $1 }] {
+            XCTAssertEqual(try say(boxed, boxed, more), "")
+            XCTAssertEqual(try say(boxed, mate, more), SandboxCaller.paneRefusal)
+            XCTAssertEqual(try say(boxed, plain, more), SandboxCaller.paneRefusal)
+        }
+        XCTAssertEqual(try say(boxed, mate), "", "its state is, as before")
+    }
+
     func testASplitTakesTheWorkspaceOfThePaneItSplits() throws {
         let sub = fixture.workspace + "/sub"
         try fixture.makeFolder(sub)

@@ -211,18 +211,32 @@ final class QueueStepsView: NSView {
     /// The space from a mark to its text.
     static let textGap: CGFloat = 12
 
-    /// `color`: the item's. `isOpen` and `toggle` take a step's key.
-    init(timeline: Object, color: NSColor, wide: Bool, now: Date, isOpen: (String) -> Bool, toggle: @escaping (String) -> Void) {
+    /// The line under the step its worker is at: what it's doing.
+    private var doingLine: ((Object, Date) -> Void)?
+
+    /// `doing`: what its worker is doing as cortlandd last said it, over what
+    /// `timeline` has; nil when it hasn't. `color`: the item's. `isOpen` and
+    /// `toggle` take a step's key.
+    init(timeline: Object, doing: Object? = nil, color: NSColor, wide: Bool, now: Date, isOpen: (String) -> Bool, toggle: @escaping (String) -> Void) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
         var marks: [QueueStepMark] = []
         var rows: [NSView] = []
-        func add(_ step: Object) {
+        func add(_ told: Object) {
+            var step = told
+            let isWorkers = step["state"]?.stringValue == "now" && step["worker"]?.boolValue == true
+            if isWorkers, let doing { step["doing"] = .object(doing) }
             let key = step["key"]?.stringValue ?? ""
             let open = isOpen(key)
-            let (row, mark) = Self.row(step, now: timeline["now"]?.objectValue ?? [:], color: color, wide: wide, at: now,
-                                       open: open) { toggle(key) }
+            let (row, mark, progress) = Self.row(step, now: timeline["now"]?.objectValue ?? [:], color: color, wide: wide, at: now,
+                                                 open: open) { toggle(key) }
+            if isWorkers {
+                doingLine = { doing, at in
+                    step["doing"] = .object(doing)
+                    progress(step, at)
+                }
+            }
             row.identifier = NSUserInterfaceItemIdentifier("queueStep-\(key)")
             rows.append(row)
             marks.append(mark)
@@ -261,8 +275,13 @@ final class QueueStepsView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    /// Its worker does something else now, or no longer says (empty).
+    func say(_ doing: Object, at: Date) { doingLine?(doing, at) }
+
+    /// A step's row, its mark, and what puts its progress line in step with a
+    /// newer `step`.
     private static func row(_ step: Object, now: Object, color: NSColor, wide: Bool, at: Date, open: Bool,
-                            toggle: @escaping () -> Void) -> (NSView, QueueStepMark) {
+                            toggle: @escaping () -> Void) -> (NSView, QueueStepMark, (Object, Date) -> Void) {
         func str(_ k: String) -> String { step[k]?.stringValue ?? "" }
         let state = str("state"), body = str("body")
         let checks = (step["checks"]?.arrayValue ?? []).compactMap(\.objectValue)
@@ -292,8 +311,9 @@ final class QueueStepsView: NSView {
         time.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         var under: [NSTextField] = []
-        let progress = Queue.stepProgress(step, now: now, at: at)
-        if !progress.isEmpty { under.append(QueueUI.label(progress, style: .secondary, wide: wide, color: AppTheme.secondaryText)) }
+        let progress = QueueUI.label("", style: .secondary, wide: wide, color: AppTheme.secondaryText)
+        progress.identifier = NSUserInterfaceItemIdentifier("queueStepProgress")
+        under.append(progress)
         // Opened, all of it is there in its place.
         if !str("reason").isEmpty, !open || body.isEmpty {
             let reason = QueueUI.label(str("reason"), style: .secondary, wide: wide, color: AppTheme.secondaryText)
@@ -325,12 +345,23 @@ final class QueueStepsView: NSView {
             head.bottomAnchor.constraint(greaterThanOrEqualTo: mark.bottomAnchor),
             head.bottomAnchor.constraint(greaterThanOrEqualTo: words.bottomAnchor),
             bottom,
-        ] + under.map { $0.widthAnchor.constraint(equalTo: words.widthAnchor) })
+        ] + under.dropFirst().map { $0.widthAnchor.constraint(equalTo: words.widthAnchor) })
         let when = state == "now" ? "now" : state == "next" ? "to come" : ""
-        head.setAccessibilityLabel(([str("text"), when, time.stringValue] + under.map(\.stringValue)).filter { !$0.isEmpty }.joined(separator: ", "))
+        let spoken = [str("text"), when, time.stringValue]
+        let progressWidth = progress.widthAnchor.constraint(equalTo: words.widthAnchor)
+        let sayProgress = { [weak head] (step: Object, at: Date) in
+            let line = Queue.stepProgress(step, now: now, at: at)
+            progress.stringValue = line
+            // Hidden, the stack leaves it out, and its width can't be tied to it.
+            if line.isEmpty { progressWidth.isActive = false }
+            progress.isHidden = line.isEmpty
+            if !line.isEmpty { progressWidth.isActive = true }
+            head?.setAccessibilityLabel((spoken + under.map(\.stringValue)).filter { !$0.isEmpty }.joined(separator: ", "))
+        }
+        sayProgress(step, at)
         if opens { head.setAccessibilityExpanded(open) }
 
-        guard open, state != "fold", opens else { return (head, mark) }
+        guard open, state != "fold", opens else { return (head, mark, sayProgress) }
         var more: [NSView] = checks.map { checkRow($0, wide: wide) }
         if !body.isEmpty { more.append(QueueUI.markdown(body, wide: wide)) }
         let inside = QueueUI.vstack(more, spacing: 6)
@@ -339,7 +370,7 @@ final class QueueStepsView: NSView {
         let all = QueueUI.vstack([head, inside], spacing: 6)
         NSLayoutConstraint.activate([head, inside].map { $0.widthAnchor.constraint(equalTo: all.widthAnchor) }
             + more.map { $0.widthAnchor.constraint(equalTo: inside.widthAnchor, constant: -inside.edgeInsets.left) })
-        return (all, mark)
+        return (all, mark, sayProgress)
     }
 
     /// One check of a step: whether it passed, its name and its own time.
