@@ -264,6 +264,7 @@ extension DaemonServer {
     /// task, and those whose runner you started on this cortlandd.
     func queueLoadRoots() {
         guard queueEnabled else { return }
+        queueOverviewLoad()
         var roots: [String] = []
         for t in tasks.values where !t.done && !t.queueRoot.isEmpty && !roots.contains(t.queueRoot) { roots.append(t.queueRoot) }
         for root in queueRunnerStore.roots(daemon: config.socketPath) where !roots.contains(root) { roots.append(root) }
@@ -281,6 +282,7 @@ extension DaemonServer {
         pushStateEvent(ev)
         publishQueueEvent(root: root, needs: needs)
         queueLeadsChanged(root)
+        queueOverviewTouch(root)
     }
 
     func queueNeedsYou(_ root: String, _ item: QueueItem, pane: String, kind: String = "", reason: String = "") {
@@ -427,6 +429,7 @@ extension DaemonServer {
     func queueConfigChanged() {
         queueRunners.keys.forEach(queueLeadsChanged)
         guard queueEnabled else { return }
+        queueOverviewLoad()
         for (root, run) in queueRunners where run.on { queueTick(root) }
     }
 

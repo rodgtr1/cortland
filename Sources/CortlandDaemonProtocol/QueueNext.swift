@@ -407,4 +407,101 @@ public enum QueueNext {
         out += "\n\(str(a, "note"))\n"
         return out
     }
+
+    // MARK: - A timeline's current step
+
+    /// "<1m", "50m", "2h 19m".
+    public static func stepTime(_ ms: Int64) -> String {
+        let mins = max(0, ms) / 60_000
+        if mins < 1 { return "<1m" }
+        return mins < 60 ? "\(mins)m" : "\(mins / 60)h \(mins % 60 < 10 ? "0" : "")\(mins % 60)m"
+    }
+
+    private static func utc(_ format: String) -> DateFormatter {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = format
+        return f
+    }
+    private static let withMs = utc("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
+    private static let withoutMs = utc("yyyy-MM-dd'T'HH:mm:ss'Z'")
+
+    /// In ms since 1970; 0 for a time that isn't known.
+    private static func msOf(_ iso: String) -> Int64 {
+        guard !iso.isEmpty, let d = withMs.date(from: iso) ?? withoutMs.date(from: iso) else { return 0 }
+        return Int64((d.timeIntervalSince1970 * 1000).rounded())
+    }
+
+    private static func stepName(_ now: [String: JSONValue]) -> String {
+        let round = now["round"]?.intValue ?? 1
+        return round > 1 ? "\(str(now, "text")) · round \(round)" : str(now, "text")
+    }
+
+    /// The step going on `now` (a timeline's, or queue_list's `step`) in a
+    /// line: "Being reviewed · round 2 · 3m (50m in all)".
+    public static func stepLine(_ now: [String: JSONValue], nowMs: Int64) -> String {
+        if now.isEmpty { return "" }
+        let since = msOf(str(now, "since")), began = msOf(str(now, "began"))
+        let own = since == 0 ? nil : max(0, nowMs - since - (now["less_ms"]?.int64Value ?? 0))
+        var out = stepName(now)
+        if let own { out += " · " + stepTime(own) }
+        // The first step's own time is all there is.
+        if began != 0 && own.map(stepTime) != stepTime(nowMs - began) {
+            out += own == nil ? " · \(stepTime(nowMs - began)) in all" : " (\(stepTime(nowMs - began)) in all)"
+        }
+        return out
+    }
+
+    /// The same with the whole item's time: "Being reviewed · round 2 · 50m so far".
+    public static func stepHeadline(_ now: [String: JSONValue], nowMs: Int64) -> String {
+        let began = msOf(str(now, "began"))
+        return stepName(now) + (began == 0 ? "" : " · \(stepTime(nowMs - began)) so far")
+    }
+
+    // MARK: - Every repository
+
+    /// queue_overview's answer as text for a terminal: each repository, then
+    /// what needs the person and what's at work.
+    public static func overviewText(_ overview: [String: JSONValue], nowMs: Int64) -> String {
+        func objects(_ o: [String: JSONValue], _ k: String) -> [[String: JSONValue]] {
+            (o[k]?.arrayValue ?? []).compactMap(\.objectValue)
+        }
+        func prText(_ o: [String: JSONValue]) -> String {
+            let pr = obj(o, "pr")
+            if pr.isEmpty { return "" }
+            let n = pr["number"]?.intValue ?? 0
+            return n != 0 ? " · PR #\(n)" : " · PR \(str(pr, "url"))"
+        }
+        let repos = objects(overview, "repos")
+        if repos.isEmpty { return "Nothing is open in any repository's queue.\n" }
+        return repos.map { repo in
+            let runner = obj(repo, "runner"), paused = str(runner, "paused_why")
+            let needs = repo["needs_you"]?.intValue ?? 0
+            let state = !paused.isEmpty ? "paused" : runner["running"]?.boolValue == true ? "on" : "off"
+            var out = "\(str(repo, "label")) · runner \(state)"
+                + (needs == 0 ? "" : needs == 1 ? " · 1 needs you" : " · \(needs) need you") + "\n  \(str(repo, "root"))\n"
+            if !paused.isEmpty { out += "  Paused: \(paused)\n" }
+            for p in objects(repo, "proposals") {
+                out += "  \(str(p, "id"))  \(str(p, "title"))\n         Needs you: a proposed plan to look at\n"
+            }
+            for r in objects(repo, "ready") {
+                out += "  \(str(r, "id"))  \(str(r, "title"))\(prText(r))\n         Needs you: \(str(r, "text"))\n"
+            }
+            for it in objects(repo, "items") {
+                out += "  \(str(it, "id"))  \(str(it, "title"))"
+                let stack = obj(it, "stack"), phase = obj(it, "phase")
+                if !stack.isEmpty {
+                    out += " · \(str(stack, "title"))"
+                    if !phase.isEmpty { out += ", phase \(phase["number"]?.intValue ?? 0) of \(phase["total"]?.intValue ?? 0)" }
+                }
+                let step = stepLine(obj(it, "step"), nowMs: nowMs), state = str(it, "state")
+                out += prText(it) + "\n         " + (step.isEmpty ? state.prefix(1).uppercased() + state.dropFirst() : step) + "\n"
+                let need = obj(it, "needs")
+                if !need.isEmpty { out += "         Needs you: \(str(need, "text").isEmpty ? str(need, "kind") : str(need, "text"))\n" }
+            }
+            for e in repo["errors"]?.arrayValue ?? [] { out += "  Can't be read: \(e.stringValue ?? "")\n" }
+            return out
+        }.joined(separator: "\n")
+    }
 }

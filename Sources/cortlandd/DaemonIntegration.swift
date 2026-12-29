@@ -779,6 +779,7 @@ extension DaemonServer {
             guard let self else { return }
             self.queuePrWatch(root)  // what it found may have others to ask about, or a merge to record
             if !changed { return }
+            self.queueOverviewLook(root)
             self.queueChanged(root)
             self.queueTick(root)  // a merge it found may release an after_mode: merged item
         }
@@ -806,6 +807,7 @@ extension DaemonServer {
             run.prNextMs = round.nextMs
             for (unit, commit) in round.merged { self.queuePrMerged(root, def: round.def, unit: unit, commit: commit) }
             if round.changed || !round.merged.isEmpty {
+                self.queueOverviewLook(root)
                 self.queueChanged(root)
                 self.queueTick(root)  // a merge may release an after_mode: merged item
             }

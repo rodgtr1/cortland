@@ -33,6 +33,24 @@ extension DaemonServer {
             replyControl(client, ipcFail(Self.queueOff))
             return
         }
+        // Every repository's at once: for the person, or an agent of theirs
+        // that may look anywhere. Not a sandboxed pane, which has its own
+        // repository's queue only, nor the queue's own workers, reviewers and fixes.
+        if action == "queue_overview" {
+            let pane = callerPane ?? ""
+            let task = taskOfWorker(paneId: pane).flatMap { tasks[$0.id] }
+            if client.restricted {
+                replyControl(client, ipcFail("A sandboxed pane can only use its own repository's queue: not every "
+                    + "repository's (cortland-ctl queue list has its own)"))
+            } else if task.map({ !$0.queueRoot.isEmpty || !$0.queueItem.isEmpty }) ?? false || !queueRootOf(parentOf[pane]).isEmpty
+                        || findSession(paneId: pane).map({ Queue.startsFix($0.launchArgv) }) ?? false {
+                replyControl(client, ipcFail("Not from a queue worker's or reviewer's pane: its item's own queue is all it "
+                    + "may read (cortland-ctl queue list)"))
+            } else {
+                queueOverview(client)
+            }
+            return
+        }
         // The verdict is the item's reviewer's alone, from its pane.
         if action == "queue_verdict" { return queueVerdict(client: client, req: req, callerPane: callerPane) }
         // An answer or escalation is the item's lead's alone, from its pane.
@@ -162,6 +180,9 @@ extension DaemonServer {
                      agent: Bool, adder: String) {
         let qdir = Queue.queueDir(root)
         queueWatch(root)
+        // Read, so on the list if something is open there; and what a change
+        // makes of it is in the next queue_overview at once.
+        if queueSeen[root]?.listed != true || action == "queue_add" || !Queue.agentMay(action) { queueOverviewTouch(root) }
         func reply(_ result: [String: JSONValue]) { replyControl(client, ipcOk(result)) }
         func fail(_ error: String) { replyControl(client, ipcFail(error)) }
         // An item change: windows and the events stream hear, and a runner
@@ -914,7 +935,10 @@ extension DaemonServer {
             if status == "merged", let was = run.viewStatus[unit], was != "merged" { newlyMerged = true }
             run.viewStatus[unit] = status
         }
-        if newlyMerged { queueChanged(root) }
+        if newlyMerged {
+            queueOverviewLook(root)
+            queueChanged(root)
+        }
         if refresh || (!run.prWorking && run.prNextMs == 0 && views.contains { v in
             let pr = v["pr"]?.objectValue ?? [:]
             let state = pr["state"]?.stringValue ?? ""

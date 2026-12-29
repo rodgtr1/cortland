@@ -349,6 +349,15 @@ final class DaemonServer {
     var queueSettings = QueueSettings()
     /// Each repository's runner, by its main checkout (DaemonQueueRunner.swift).
     var queueRunners: [String: QueueRunner] = [:]
+    /// The repositories with open work, by the same, as last read; those only
+    /// here have no runner (DaemonQueueOverview.swift).
+    var queueSeen: [String: QueueSeen] = [:]
+    var queueOverviewLoaded = false
+    /// A read of those that changed is set for soon.
+    var queueOverviewDue = false
+    /// queue_overview requests not answered yet, and whether their folders were looked at.
+    var queueOverviewWaiting: [Int: (client: ControlClient, looked: Bool)] = [:]
+    var queueOverviewAsked = 0
     /// Which panes lead what in each repository's queue, as the window was last told.
     var queueLeadWork: [String: [QueueLeadWork]] = [:]
     /// Repositories whose leads are about to be looked at again.
