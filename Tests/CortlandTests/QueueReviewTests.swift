@@ -251,6 +251,11 @@ final class QueueReviewTests: XCTestCase {
         XCTAssertTrue(part.contains("Don't change anything: no edits, commits, checkouts, merges or pushes."))
         XCTAssertTrue(part.contains("cortland-ctl queue verdict q7k2m <verdict> \"<text>\""))
         XCTAssertTrue(part.contains("Evidence: the worker's screenshots"))
+        XCTAssertTrue(part.contains("Ask what happens right after the changed step, and when it's quick with what's built, "
+            + "try the situation the person described, through to the end, not only the part that changed (leave no "
+            + "files or processes behind, and never touch the person's running Cortland)."))
+        XCTAssertTrue(part.contains("Say in your sign-off what you tried, or that you only read it: trying nothing is no "
+            + "reason for send_back or needs_you."))
         XCTAssertEqual(Queue.reviewerDoneWhen(it), "You gave one verdict for q7k2m with cortland-ctl queue verdict.")
     }
 

@@ -595,6 +595,7 @@ extension Queue {
             + "Read the change itself: git diff \(base)...\(branch) (and git log \(base)..\(branch)), and the code around it. "
             + "Judge it against the spec above and what it's done when. Don't go by the worker's report "
             + "or its commit messages: check the work, with fresh eyes.\n"
+            + "Ask what happens right after the changed step, and when it's quick with what's built, try the situation the person described, through to the end, not only the part that changed (leave no files or processes behind, and never touch the person's running Cortland). Say in your sign-off what you tried, or that you only read it: trying nothing is no reason for send_back or needs_you.\n"
         let c = checks.trimmingCharacters(in: .whitespacesAndNewlines)
         part += "Checks: \(c.isEmpty ? "none ran" : c)\n"
         if !evidence.isEmpty {
