@@ -427,8 +427,11 @@ class MainWindowController: NSWindowController {
     var keepsSessionsOnQuit: Bool { tabController.willKeepSessionsOnQuit }
 
     private func keepOrEndConfirmation() -> CloseConfirmation? {
-        .quitKeepingOrEnding(runningOn: CloseConfirmation.RunningOn(panes: closingPanes, headless: headlessWorkers),
-                             confirmSessionClose: config.behavior.confirmClose)
+        var runningOn = CloseConfirmation.RunningOn(panes: closingPanes, headless: headlessWorkers)
+        runningOn?.queueLeadCount = closingPanes.filter {
+            $0.terminalViewController?.canRunOnAfterQuit == true && automationCoordinator?.isActiveQueueLead($0) == true
+        }.count
+        return .quitKeepingOrEnding(runningOn: runningOn, confirmSessionClose: config.behavior.confirmClose)
     }
 
     /// `keep_running_on_quit` picks the default button.
@@ -483,7 +486,9 @@ class MainWindowController: NSWindowController {
             terminalPaneCount: panes.filter { $0.paneType == .terminal }.count,
             busyPaneCount: panes.filter { $0.agentState == .working || $0.agentState == .ready }.count,
             modifiedFileNames: editors.map(\.fileName),
-            confirmSessionClose: confirmSessionClose
+            confirmSessionClose: confirmSessionClose,
+            // A window's leads can run on, so quitting has words of its own.
+            leads: target == "window" ? nil : automationCoordinator?.leads(closing: panes)
         ) else { return true }
 
         // Closing the window quits.
@@ -501,22 +506,8 @@ class MainWindowController: NSWindowController {
     /// external-change or encoding prompt still applies); a save the user
     /// cancels, or one that fails, aborts the close too.
     private func runConfirmation(_ confirmation: CloseConfirmation, dirtyEditors: [EditorViewController]) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = confirmation.messageText
-        alert.informativeText = confirmation.informativeText
-        alert.alertStyle = .warning
-
-        guard confirmation.offersSave else {
-            alert.addButton(withTitle: confirmation.proceedButtonTitle)
-            alert.addButton(withTitle: "Cancel")
-            return alert.runModal() == .alertFirstButtonReturn
-        }
-
-        // Buttons lay out right to left in the order they're added, so this is
-        // the standard macOS document alert: [Discard] [Cancel] [Save].
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: confirmation.proceedButtonTitle)
+        let alert = Self.alert(for: confirmation)
+        guard confirmation.offersSave else { return alert.runModal() == .alertFirstButtonReturn }
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             return dirtyEditors.allSatisfy { $0.saveFile() }
@@ -525,6 +516,38 @@ class MainWindowController: NSWindowController {
         default:
             return false
         }
+    }
+
+    /// Internal for unit tests.
+    static func alert(for confirmation: CloseConfirmation) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = confirmation.messageText
+        alert.informativeText = confirmation.informativeText
+        alert.alertStyle = .warning
+        guard confirmation.offersSave else {
+            let proceed = alert.addButton(withTitle: confirmation.proceedButtonTitle)
+            let cancel = alert.addButton(withTitle: "Cancel")
+            if confirmation.cancelIsDefault {
+                proceed.keyEquivalent = ""
+                cancel.keyEquivalent = "\r"
+                // Return takes the place of Cancel's Escape, so an unseen button keeps that.
+                let escape = NSButton(title: "", target: cancel, action: #selector(NSButton.performClick(_:)))
+                escape.keyEquivalent = "\u{1B}"
+                escape.isBordered = false
+                escape.isTransparent = true
+                escape.refusesFirstResponder = true
+                escape.setAccessibilityElement(false)
+                escape.frame = .zero
+                alert.window.contentView?.addSubview(escape)
+            }
+            return alert
+        }
+        // Buttons lay out right to left in the order they're added, so this is
+        // the standard macOS document alert: [Discard] [Cancel] [Save].
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: confirmation.proceedButtonTitle)
+        return alert
     }
 
     @objc private func windowWillClose() {
@@ -1279,13 +1302,15 @@ extension MainWindowController: SidebarContainerDelegate {
     func sidebarContainerHeadless(_ container: SidebarContainerView) -> [AgentDashboardViewController.HeadlessEntry] {
         guard let coordinator = automationCoordinator else { return [] }
         let viewing = tabs[safe: activeTabIndex]?.isAgentView == true ? tabController.agentViewPane : nil
+        let queueLeads = coordinator.desk.queueLeadOfWorker
         return coordinator.headless.all.map { worker in
             AgentDashboardViewController.HeadlessEntry(
                 worker: worker,
                 telemetry: coordinator.paneTelemetry[worker.paneID].map {
                     PaneTelemetry(paneID: worker.paneID, usage: $0, costUSD: $0.estimatedCostUSD(rates: telemetryRates))
                 },
-                viewing: worker.paneID == viewing
+                viewing: worker.paneID == viewing,
+                queueLead: queueLeads[worker.paneID]?.paneID
             )
         }
     }
@@ -1316,6 +1341,20 @@ extension MainWindowController: SidebarContainerDelegate {
 
     func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String) {
         openQueueInNewTab(repositoryPath: repositoryPath)
+    }
+
+    /// A click in a pane's header: a worker's or a lead's pane, or a queue item
+    /// in the queue panel (in a tab, when the panel shows another repository's).
+    func goTo(_ target: PaneTaskTag.Target) {
+        switch target {
+        case .pane(let id):
+            automationRaiseAttention(paneID: id, approvals: false)
+        case .queueItem(let id, let root):
+            sidebarContainerView.openQueueItem(id, root: root, showPanel: { showPanel(.queue) }, openTab: {
+                openQueueInNewTab(repositoryPath: root)
+                return tabs[safe: activeTabIndex]?.activePane?.queuePanelViewController
+            })
+        }
     }
 
     private func openQueueInNewTab(repositoryPath: String) {

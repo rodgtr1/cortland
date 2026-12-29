@@ -1,4 +1,5 @@
 import AppKit
+import CortlandCore
 import CortlandDaemonProtocol
 import CortlandProof
 import Foundation
@@ -29,6 +30,26 @@ final class WorkerDesk {
     var childEvents: [UUID: [IPCWorkerEvent]] = [:]
     /// Tasks by id. They live in the running app, not across a restart.
     var tasks: [String: TaskBoard.Task] = [:]
+    /// Which panes lead what in every repository's queue, as cortlandd says.
+    var queueLeads: [QueueLeadWork] = []
+
+    /// The pane of a queue item's worker, open or not; nil before it starts.
+    func workerPane(of item: QueueLeadWork.Item) -> UUID? {
+        tasks[item.task]?.workers.first { $0.id == item.worker }?.paneID
+    }
+
+    /// The queue lead of each queue worker's pane.
+    var queueLeadOfWorker: [UUID: PaneTaskTag.Lead] {
+        var out: [UUID: PaneTaskTag.Lead] = [:]
+        for work in queueLeads {
+            guard let lead = UUID(uuidString: work.pane) else { continue }
+            // One waiting to start again has no worker now, whatever its last run left open.
+            for item in work.items where item.state != .ready && item.state != .draft {
+                if let worker = workerPane(of: item) { out[worker] = PaneTaskTag.Lead(label: work.label, paneID: lead) }
+            }
+        }
+        return out
+    }
 
     /// The task `pane` works on, and its index among that task's workers.
     func task(ofWorker pane: UUID) -> (id: String, index: Int)? {
@@ -467,27 +488,41 @@ extension AutomationCoordinator {
     /// tells the Agents panel.
     func refreshTaskViews() {
         guard let host else { return }
+        let queueLeadOf = desk.queueLeadOfWorker
         for tab in host.automationTabs {
             var summary: TabTaskSummary?
             for pane in tab.panes {
                 var tag: PaneTaskTag?
+                var taskCounts = (waiting: 0, open: 0)
                 for task in desk.tasks.values {
                     if let index = task.workerIndex(pane: pane.id) {
                         let worker = task.workers[index]
                         let badge = workerTag(worker)
-                        tag = PaneTaskTag(title: worker.id, role: worker.role, status: badge.status, tone: badge.tone)
+                        tag = PaneTaskTag(title: worker.id, role: worker.role, status: badge.status, tone: badge.tone,
+                                          ledBy: queueLeadOf[pane.id].flatMap { isOpenWorker($0.paneID) ? $0 : nil })
                     } else if task.leadPane == pane.id, !task.done {
                         let waiting = task.workers.filter { $0.status == "waiting on lead" || $0.status == "reported" }.count
                         // Its workers with a pane, and those with none (headless).
-                        let open = task.workers.filter { $0.paneID.map(isOpenWorker) ?? false }.count
+                        let open = task.workers.filter { $0.paneID.map(isOpenWorker) ?? false }
+                        taskCounts = (waiting, open.count)
                         tag = PaneTaskTag(
                             title: task.id,
                             role: task.title.isEmpty ? "lead" : "lead · \(task.title)",
-                            status: waiting > 0 ? "\(waiting) waiting on lead" : open == 1 ? "1 worker" : "\(open) workers",
-                            tone: waiting > 0 ? .waiting : .quiet
+                            status: waiting > 0 ? "\(waiting) waiting on lead" : Self.workersText(open.count),
+                            tone: waiting > 0 ? .waiting : .quiet,
+                            leads: open.compactMap { worker in
+                                worker.paneID.map {
+                                    .init(title: worker.role.isEmpty ? worker.id : worker.role,
+                                          state: workerTag(worker).status, target: .pane($0))
+                                }
+                            }
                         )
                         summary = taskSummary(task)
                     }
+                }
+                // A worker's header stays its own.
+                if !(tag.map { TaskBoard.isWorkerID($0.title) } ?? false) {
+                    tag = queueLeadTag(pane.id, task: tag, taskCounts: taskCounts) ?? tag
                 }
                 pane.taskTag = tag
             }
@@ -503,6 +538,83 @@ extension AutomationCoordinator {
             tab.task = summary
         }
         NotificationCenter.default.post(name: .workerDeskChanged, object: nil)
+    }
+
+    private static func workersText(_ count: Int) -> String { count == 1 ? "1 worker" : "\(count) workers" }
+
+    /// The header of a pane that leads queue items, with the `task` it leads
+    /// too, if any; nil when it leads none.
+    private func queueLeadTag(_ paneID: UUID, task: PaneTaskTag?, taskCounts: (waiting: Int, open: Int)) -> PaneTaskTag? {
+        let work = desk.queueLeads.filter { UUID(uuidString: $0.pane) == paneID }
+        let items = work.flatMap(\.items)
+        guard let first = items.first else { return nil }
+        let units = Set(work.flatMap { w in w.items.map { [w.root, $0.unit] } })
+        let what = units.count == 1 ? first.unitTitle
+            : "\(units.count) \(items.contains(where: \.inStack) ? "stacks" : "items")"
+        let waiting = taskCounts.waiting + items.filter(\.asked).count
+        let started = items.filter { Queue.started($0.state) }.count
+        let toStart = items.filter { !Queue.started($0.state) && $0.state != .draft }.count
+        let working = taskCounts.open + started
+        let status = waiting > 0 ? "\(waiting) waiting on lead"
+            : working > 0 ? Self.workersText(working)
+            : toStart > 0 ? "\(toStart) to start"
+            : task?.status ?? ""
+        let lines = work.flatMap { w in
+            w.items.filter { Queue.started($0.state) }.map { item in
+                let open = desk.workerPane(of: item).flatMap { pane($0)?.id }
+                return PaneTaskTag.Led(title: item.title.isEmpty ? item.id : item.title,
+                                       state: item.asked ? "waiting on lead" : item.state.rawValue,
+                                       target: open.map { .pane($0) } ?? .queueItem(id: item.id, root: w.root))
+            }
+        }
+        return PaneTaskTag(title: task?.title ?? "", role: task?.role ?? (what.isEmpty ? "lead" : "lead · \(what)"),
+                           status: status, tone: waiting > 0 ? .waiting : .quiet, leads: (task?.leads ?? []) + lines)
+    }
+
+    // MARK: - Closing a lead
+
+    /// An agent runs in the pane, its turn over or not.
+    private func runsAgent(_ pane: PaneModel) -> Bool {
+        pane.agentState != .idle && pane.terminalViewController?.isProcessRunning != false
+    }
+
+    /// The unfinished queue items `pane` leads, but drafts: they ask nothing.
+    private func activeQueueItems(_ pane: PaneModel) -> [QueueLeadWork.Item] {
+        desk.queueLeads.filter { UUID(uuidString: $0.pane) == pane.id }.flatMap(\.items).filter { $0.state != .draft }
+    }
+
+    func isActiveQueueLead(_ pane: PaneModel) -> Bool {
+        runsAgent(pane) && !activeQueueItems(pane).isEmpty
+    }
+
+    /// What the leads among `panes` lead, for the prompt before those close
+    /// together. A worker that closes with them isn't counted.
+    func leads(closing panes: [PaneModel]) -> CloseConfirmation.Leads {
+        let closing = Set(panes.map(\.id))
+        var out = CloseConfirmation.Leads()
+        for pane in panes where runsAgent(pane) {
+            let items = activeQueueItems(pane).filter { !(desk.workerPane(of: $0).map(closing.contains) ?? false) }
+            for item in items {
+                let title = item.title.isEmpty ? item.id : item.title
+                if Queue.started(item.state) { out.inProgress.append(title) } else { out.toStart.append(title) }
+            }
+            if !items.isEmpty { out.queueLeadCount += 1 }
+            let workers = desk.tasks.values.filter { $0.leadPane == pane.id && !$0.done }.sorted { $0.created < $1.created }
+                .flatMap(\.workers).filter { worker in
+                    TaskBoard.atWork(worker) && worker.paneID.map { isOpenWorker($0) && !closing.contains($0) } ?? false
+                }
+            out.taskWorkers += workers.map(\.label)
+            if !workers.isEmpty { out.taskLeadCount += 1 }
+        }
+        return out
+    }
+
+    /// `leads` is cortlandd's: which panes lead what in the queues.
+    func setQueueLeads(_ leads: JSONValue?) {
+        let new = (leads?.arrayValue ?? []).compactMap(QueueLeadWork.init)
+        guard new != desk.queueLeads else { return }
+        desk.queueLeads = new
+        refreshTaskViews()
     }
 
     /// A worker's pane is open here, or cortlandd runs it with none.

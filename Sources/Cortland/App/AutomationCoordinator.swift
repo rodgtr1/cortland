@@ -819,6 +819,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     func detachDaemonControlClient() {
         let mirroredIds = daemonTaskIDs
+        setQueueLeads(nil)
         if !headless.all.isEmpty {
             headless = HeadlessWorkers()
             headlessWorkersChanged()
@@ -950,6 +951,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     /// Internal for unit tests.
     func hydrateFromDaemonSnapshot(_ snapshot: [String: JSONValue]) {
+        setQueueLeads(snapshot["queueLeads"])
         if let approvals = snapshot["approvals"]?.arrayValue {
             hydrateDaemonApprovals(approvals)
         }
@@ -1168,6 +1170,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             // item that needs you is a notification (NotificationCoordinator).
             NotificationCenter.default.post(name: .queueChanged, object: event["root"]?.stringValue ?? "",
                                             userInfo: event["needs"]?.objectValue.map { ["needs": $0] })
+
+        case "queue_leads":
+            setQueueLeads(event["leads"])
 
         case "mail_held":
             guard let paneStr = event["paneId"]?.stringValue,

@@ -216,6 +216,7 @@ extension DaemonServer {
         let run = queueRunner(root)
         guard !run.recovered else { return }
         run.recovered = true
+        queueLeadsChanged(root)
         checksLater.append { [weak self] in
             guard let self else { return }
             self.queueRecoverChecks(root)
@@ -279,6 +280,7 @@ extension DaemonServer {
         if let needs { ev["needs"] = .object(needs) }
         pushStateEvent(ev)
         publishQueueEvent(root: root, needs: needs)
+        queueLeadsChanged(root)
     }
 
     func queueNeedsYou(_ root: String, _ item: QueueItem, pane: String, kind: String = "", reason: String = "") {
@@ -410,6 +412,7 @@ extension DaemonServer {
 
     /// config.toml changed: every runner that's on picks again, as max_running may be new.
     func queueConfigChanged() {
+        queueRunners.keys.forEach(queueLeadsChanged)
         guard queueEnabled else { return }
         for (root, run) in queueRunners where run.on { queueTick(root) }
     }

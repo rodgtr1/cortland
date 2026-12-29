@@ -78,7 +78,7 @@ final class AgentDashboardViewController: NSViewController {
     /// One agent pane's row. Internal (not private) for unit tests.
     struct Row: Equatable, AgentInbox.Sortable {
         let paneID: UUID
-        /// The lead's pane, for a task's worker.
+        /// The lead's pane, for a task's worker or a queue's.
         var parentPane: UUID? = nil
         let bucket: AgentInbox.Bucket
         /// When it entered its bucket, for the status clock.
@@ -137,6 +137,8 @@ final class AgentDashboardViewController: NSViewController {
         var telemetry: PaneTelemetry? = nil
         /// The agent view shows it, and is the tab shown.
         var viewing = false
+        /// A queue worker's lead.
+        var queueLead: UUID? = nil
     }
 
     var proofCenter = ProofCenter.shared
@@ -616,7 +618,7 @@ final class AgentDashboardViewController: NSViewController {
                 let directory = pane.currentDirectory
                 rows.append(Row(
                     paneID: pane.id,
-                    parentPane: worker?.task.leadPane,
+                    parentPane: worker?.task.leadPane ?? pane.taskTag?.ledBy?.paneID,
                     bucket: bucket,
                     since: stateBucket == .failed ? pane.failedCommandAttentionChangedAt : pane.agentStateChangedAt,
                     title: title,
@@ -651,7 +653,7 @@ final class AgentDashboardViewController: NSViewController {
             let lastReply = assigned?.worker.lastReply ?? ""
             rows.append(Row(
                 paneID: worker.paneID,
-                parentPane: assigned?.task.leadPane,
+                parentPane: assigned?.task.leadPane ?? entry.queueLead,
                 bucket: bucket,
                 since: worker.stateChangedAt,
                 title: rowTitle(name: worker.name, workerID: assigned?.worker.id, workerRole: assigned?.worker.role,
@@ -973,16 +975,9 @@ final class AgentDashboardViewController: NSViewController {
         if let kept = row.keptProof {
             return kept.task != nil || kept.tab.isEmpty ? "Pane closed" : "Pane closed · was in tab “\(kept.tab)”"
         }
-        let clock = elapsedString(since: row.since, now: now)
-        var status: String
-        switch row.statusBucket ?? row.bucket {
-        case .asking: status = "Needs input · \(clock)"
-        case .approval: status = "Edit waiting for review"
-        case .failed: status = "Command failed · \(clock)"
-        case .done: status = "Done · \(clock)"
-        case .working: status = "Working · \(clock)"
-        case .quiet: status = "Idle"
-        }
+        let bucket = row.statusBucket ?? row.bucket
+        var status = bucketWord(bucket)
+        if bucket != .approval && bucket != .quiet { status += " · \(elapsedString(since: row.since, now: now))" }
         if let note = row.workerNote { status += " · \(note)" }
         // The task, once: on its lead, or on a worker whose lead isn't listed.
         if row.depth == 0, let task = row.task { status += "  ·  \(task)" }
@@ -1018,6 +1013,18 @@ final class AgentDashboardViewController: NSViewController {
 
     /// "○" for a worker with no pane, else "●". Internal for unit tests.
     static func dotText(_ row: Row) -> String { row.headless ? "○" : "●" }
+
+    /// What a row says its agent is doing; the queue panel says it of a lead too.
+    static func bucketWord(_ bucket: AgentInbox.Bucket) -> String {
+        switch bucket {
+        case .asking: return "Needs input"
+        case .approval: return "Edit waiting for review"
+        case .failed: return "Command failed"
+        case .done: return "Done"
+        case .working: return "Working"
+        case .quiet: return "Idle"
+        }
+    }
 
     static func bucketColor(_ bucket: AgentInbox.Bucket) -> NSColor {
         switch bucket {

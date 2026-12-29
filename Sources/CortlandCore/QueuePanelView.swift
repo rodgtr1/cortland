@@ -9,7 +9,7 @@ import Foundation
 //           stacks (stack_held, each draft fix to Mark ready or drop), then
 //           review, blocked and stale items as cards, then unsent messages
 //   tracks: one per stack with an open item {stack, title, done, total,
-//           fixes_done, fixes_total, progress, worker, stations}
+//           fixes_done, fixes_total, progress, worker, stations, lead_pane?}
 //   loose:  items in no stack, as stations, each with its fixes (depth);
 //           an accepted one too while it waits for its base to have a PR
 //   units:  the draggable rows in display order
@@ -654,12 +654,14 @@ public enum QueuePanel {
             let total = phases + fixCount, done = phasesDone + fixesDone
             if done == total { continue }
             let first = tree.roots.first.flatMap { byId[$0] }
-            tracks.append(.object([
+            var track: Object = [
                 "stack": .string(sid), "title": .string(stackTitle(sid)), "done": .number(Double(phasesDone)),
                 "total": .number(Double(phases)), "fixes_done": .number(Double(fixesDone)),
                 "fixes_total": .number(Double(fixCount)), "progress": .number(Double(done) / Double(total)),
                 "worker": .string(workerOf(first)), "stations": .array(stations),
-            ]))
+            ]
+            if let lead = stackById[sid]?["lead_pane"] { track["lead_pane"] = lead }
+            tracks.append(.object(track))
             units.append(.object(["stack": .string(sid), "items": .array(all.map { .string($0) })]))
         }
 

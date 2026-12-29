@@ -98,6 +98,8 @@ final class Session {
     var agentState: AgentState = .idle
     var agentStateChangedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     var hookAuthoritative = false
+    /// `runsAgent` when a queue's lead was last looked at (`queueLeadSawState`).
+    var ranAgent = false
     var gated = false
     var staleHelper = false
     var oscParser = ShellIntegrationParser()
@@ -343,6 +345,10 @@ final class DaemonServer {
     var queueSettings = QueueSettings()
     /// Each repository's runner, by its main checkout (DaemonQueueRunner.swift).
     var queueRunners: [String: QueueRunner] = [:]
+    /// Which panes lead what in each repository's queue, as the window was last told.
+    var queueLeadWork: [String: [QueueLeadWork]] = [:]
+    /// Repositories whose leads are about to be looked at again.
+    var queueLeadsStale: Set<String> = []
     /// When the queue's clock (timeouts, idle workers, gone workers) next
     /// looks; nil while nothing runs.
     var queueClockAt: Int?
@@ -911,6 +917,8 @@ final class DaemonServer {
         if change(UInt(child.pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, UInt32(NOTE_EXIT)) != 0 {
             unreaped.insert(child.pid)
         }
+        // A lead's pane may be open again.
+        queueRunners.keys.forEach(queueLeadsChanged)
         return session
     }
 
@@ -1176,6 +1184,7 @@ final class DaemonServer {
             return
         }
         session.exit = (code, now())
+        queueLeadChanged(session)
         // Kept up to a day for a window to show how it ended: its last
         // output, not the whole replay (up to 4 MB, for each of 64).
         session.replay.keepLast(Self.exitedReplayBytes)
@@ -1226,6 +1235,7 @@ final class DaemonServer {
             checksShown[session.paneId] = nil
             resolveStatusWaiters(sessionId: session.id, newState: nil, closed: true)
             resolveOutputWaitersOnClose(sessionId: session.id)
+            queueLeadChanged(session)
             if !paneStillOpen {
                 onWorkerSessionClosed(paneId: session.paneId)
             }

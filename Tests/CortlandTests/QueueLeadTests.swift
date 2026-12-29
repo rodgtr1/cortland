@@ -71,6 +71,24 @@ final class QueueLeadTests: XCTestCase {
         XCTAssertEqual(Queue.routeQuestion(running, QueueLeadPane(live: true, agent: true)), QueueLeadRoute())
     }
 
+    // MARK: - A stack's lead
+
+    func testAStacksLeadIsItsFirstUnfinishedItems() {
+        func item(_ id: String, _ state: QueueState, stack: String = "sab23", order: Int? = nil) -> QueueItem {
+            var it = QueueItem(id: id)
+            (it.state, it.stack, it.order) = (state, stack, order)
+            return it
+        }
+        var stack = QueueStack(id: "sab23")
+        stack.items = ["qaaaa", "qbbbb", "qcccc"]
+        let items = [item("qzzzz", .running, stack: "sother", order: 1), item("qcccc", .draft, order: 2),
+                     item("qbbbb", .running, order: 3), item("qaaaa", .done, order: 4)]
+        XCTAssertEqual(Queue.leadItem(of: stack, items: items)?.id, "qbbbb", "the stack's order, past the finished one")
+        stack.items = ["qaaaa"]
+        XCTAssertEqual(Queue.leadItem(of: stack, items: items)?.id, "qcccc", "one it doesn't list, in panel order")
+        XCTAssertNil(Queue.leadItem(of: stack, items: [item("qaaaa", .done), item("qbbbb", .dropped)]))
+    }
+
     func testLeadMovedText() {
         XCTAssertEqual(Queue.leadMovedText("aaa", "bbb"), "lead moved from pane aaa to pane bbb: same conversation")
         XCTAssertEqual(Queue.leadMovedText("aaa", "none", why: "set by you"), "lead moved from pane aaa to pane none: set by you")

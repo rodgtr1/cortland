@@ -152,12 +152,36 @@ enum TaskTone: Equatable {
     case quiet, active, waiting, good, bad, attention
 }
 
-/// A task's line in a pane header: "tk3f9.2" "reviewer" "working".
+/// A task's line in a pane header: "tk3f9.2" "reviewer" "working". A queue
+/// lead's has no title of its own, so the pane's name stays there.
 struct PaneTaskTag: Equatable {
+    /// Where a click in the header goes.
+    enum Target: Equatable {
+        /// A pane here, or a worker cortlandd runs with none.
+        case pane(UUID)
+        case queueItem(id: String, root: String)
+    }
+
+    /// One worker or queue item in progress, in a lead's menu.
+    struct Led: Equatable {
+        let title: String
+        let state: String
+        let target: Target
+    }
+
+    struct Lead: Equatable {
+        let label: String
+        let paneID: UUID
+    }
+
     let title: String
     let role: String
     let status: String
     let tone: TaskTone
+    /// What a lead's status opens a menu of; empty for no menu.
+    var leads: [Led] = []
+    /// A queue worker's lead.
+    var ledBy: Lead? = nil
 }
 
 /// A tab's open task and its workers, for the Agents panel.

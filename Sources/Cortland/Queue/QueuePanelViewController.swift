@@ -59,6 +59,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 2), in: anchor)
     }
 
+    /// What this window knows of a pane's agent, for a lead's line. Tests replace it.
+    var paneState: (UUID) -> AgentState? = { PaneModel.agentState(of: $0) }
+
     private let mainScroll = NSScrollView()
     private let mainDocument = QueueFlippedView()
     private(set) var content = NSStackView()
@@ -87,6 +90,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var drawerLoaded = false
     /// The repository of the drawer's item.
     private var drawerRoot = ""
+    /// The item whose drawer opens once the queue is here.
+    private var drawerWaiting: (id: String, root: String)?
     /// The reads of the drawer's item asked for, and the newest one shown.
     private var drawerReads = 0
     private var drawerReadShown = 0
@@ -261,6 +266,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             self?.onHeaderInfoChanged?()
             self?.settlePreview()
             self?.rebuild()
+            self?.openWaitingDrawer()
         }
         model.onRefreshed = { [weak self] in
             guard let self, self.model.root == self.drawerRoot else { return }
@@ -1420,6 +1426,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             QueueUI.label(subParts.joined(separator: " · "), style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true),
             progress,
         ]
+        let lead = leadView(t["lead_pane"]?.objectValue, of: sid, isStack: true, wide: true)
+        if let lead { leftItems.insert(lead, at: 2) }
         let stations = (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue)
         let hasDraft = stations.contains { $0["state"]?.stringValue == "draft" }
         var leftButtons: [NSView] = []
@@ -1436,6 +1444,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         let leftCol = QueueUI.vstack(leftItems, spacing: 6)
         progress.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
+        lead?.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
 
         return wideRow(leftCol, stations: stations.enumerated().map { idx, s in
             metroStation(s, showConnector: idx < stations.count - 1)
@@ -1601,8 +1610,44 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         var items: [NSView] = [toggle, metaRow]
         if !trackButtons.isEmpty { items.append(QueueUI.buttons(trackButtons)) }
+        let lead = expanded ? leadView(t["lead_pane"]?.objectValue, of: sid, isStack: true, wide: false) : nil
+        if let lead { items.append(lead) }
         items.append(contentsOf: rows)
-        return QueueUI.vstack(items, spacing: 5)
+        let track = QueueUI.vstack(items, spacing: 5)
+        lead?.widthAnchor.constraint(equalTo: track.widthAnchor).isActive = true
+        return track
+    }
+
+    /// Who leads a stack, or the drawer's item (queue_list's and queue_show's
+    /// lead_pane): its pane and state, or that questions come to you, with
+    /// Change lead…. nil for no lead. As wide as the caller makes it. A
+    /// `finished` item has no more questions and its lead can't change.
+    private func leadView(_ lead: Object?, of id: String, isStack: Bool, inDrawer: Bool = false, finished: Bool = false,
+                          wide: Bool) -> NSView? {
+        guard let lead, let pane = lead["pane"]?.stringValue, let uuid = UUID(uuidString: pane) else { return nil }
+        let open = lead["open"]?.boolValue == true
+        if open, lead["agent"]?.boolValue == true {
+            let line = QueueLeadLine(pane: uuid, label: lead["label"]?.stringValue ?? pane, wide: wide, state: paneState) { [weak self] in
+                self?.delegate?.queuePanel(goToPane: uuid)
+            }
+            let row = QueueUI.vstack([line])
+            line.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor).isActive = true
+            return row
+        }
+        let what = open ? "No agent in the lead's pane" : "Lead closed"
+        if finished { return QueueUI.label(what, style: .secondary, wide: wide, color: AppTheme.secondaryText) }
+        let anchor = NSUserInterfaceItemIdentifier("queueChangeLead-\(inDrawer ? "drawer-" : "")\(id)")
+        let change = queueButton("Change lead\u{2026}", wide: wide) { [weak self] in
+            self?.withLeadMenu(id, isStack: isStack, lead: pane, while: { true }) { menu in
+                guard let self else { return }
+                self.view.layoutSubtreeIfNeeded()
+                if let button = Self.find(anchor, in: self.view) { self.popUp(menu, button) }
+            }
+        }
+        change.identifier = anchor
+        return QueueTextWithButton(
+            QueueUI.label("\(what) \u{B7} questions come to you", style: .secondary, wide: wide, color: AppTheme.warning),
+            button: change)
     }
 
     private func trackLegend(wide: Bool) -> NSView {
@@ -1721,6 +1766,19 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                                       toAnswer: toAnswer, read: drawerReads + 1)
         rebuild()
         readDrawer()
+    }
+
+    /// Opens the drawer of an item of `root`'s queue, in a panel just opened
+    /// once it has that queue. One that turns out to be another's opens nothing.
+    func openDrawerOnceLoaded(_ id: String, root: String) {
+        drawerWaiting = (id, root)
+        openWaitingDrawer()
+    }
+
+    private func openWaitingDrawer() {
+        guard let waiting = drawerWaiting, !model.isSwitching, !model.root.isEmpty else { return }
+        drawerWaiting = nil
+        if model.shows(waiting.root) { openDrawer(waiting.id) }
     }
 
     /// Reads the drawer's item again. A reply for another item, or older than
@@ -1930,6 +1988,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         titleRow.alignment = .top
         titleRow.spacing = 8
         views.append(makeFullWidth(titleRow))
+        let finished = ["done", "dropped"].contains(it["state"]?.stringValue ?? "")
+        if let lead = leadView(it["lead_pane"]?.objectValue, of: id, isStack: !(it["stack"]?.stringValue ?? "").isEmpty,
+                               inDrawer: true, finished: finished || drawerReadOnly, wide: wide) {
+            views.append(makeFullWidth(lead))
+        }
         let waits = waitsOnAnswer(it)
         if waits { views.append(answerSection(it, id: id, wide: wide)) }
         if !drawerReadOnly, it["state"]?.stringValue == "blocked", it["blocked_kind"]?.stringValue == "sandbox" {
@@ -2636,18 +2699,31 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
     }
 
-    /// Shows the drawer's `⋯` overflow menu with a native submenu/picker for
-    /// "Change lead…" populated from `queue_lead_panes`, matching Linux.
+    /// Shows the drawer's `⋯` overflow menu, with "Change lead" in it.
     /// The drawer can be rebuilt before the panes are back, so the menu opens
     /// under the button it has then, if it still shows the item.
     private func showDrawerMoreMenu(for it: Object, id: String) {
-        let currentLead = it["lead"]?.stringValue ?? ""
-        let isStack = !(it["stack"]?.stringValue ?? "").isEmpty
+        withLeadMenu(id, isStack: !(it["stack"]?.stringValue ?? "").isEmpty, lead: it["lead"]?.stringValue ?? "",
+                     while: { [weak self] in self?.drawerId == id }) { [weak self] leadMenu in
+            guard let self else { return }
+            let menu = NSMenu(title: "More")
+            let changeLead = NSMenuItem(title: "Change lead", action: nil, keyEquivalent: "")
+            changeLead.submenu = leadMenu
+            menu.addItem(changeLead)
+
+            self.layOutDrawer()
+            if let anchor = Self.find(Self.drawerMoreId, in: self.drawerContent) { self.popUp(menu, anchor) }
+        }
+    }
+
+    /// The Change lead menu of an item or stack whose lead is `lead`, from
+    /// `queue_lead_panes`, matching Linux; `show` gets it if `stillWanted` once they're back.
+    private func withLeadMenu(_ id: String, isStack: Bool, lead currentLead: String, while stillWanted: @escaping () -> Bool,
+                              show: @escaping (NSMenu) -> Void) {
         requestOnce(["action": "queue_lead_panes", "id": id]) { [weak self] ok, res, error in
-            guard let self, self.drawerId == id, self.view.window != nil else { return }
+            guard let self, stillWanted(), self.view.window != nil else { return }
             guard ok else { return self.say(error, true) }
             let panes = (res["panes"]?.arrayValue ?? []).compactMap(\.objectValue)
-            let menu = NSMenu(title: "More")
             let leadMenu = NSMenu(title: "Change lead")
             let hint = NSMenuItem(
                 title: isStack
@@ -2689,13 +2765,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 noneItem.isEnabled = false
             }
             leadMenu.addItem(noneItem)
-
-            let changeLead = NSMenuItem(title: "Change lead", action: nil, keyEquivalent: "")
-            changeLead.submenu = leadMenu
-            menu.addItem(changeLead)
-
-            self.layOutDrawer()
-            if let anchor = Self.find(Self.drawerMoreId, in: self.drawerContent) { self.popUp(menu, anchor) }
+            show(leadMenu)
         }
     }
 

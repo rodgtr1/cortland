@@ -35,9 +35,12 @@ protocol TabHost: AnyObject {
     func agentViewDidChange()
     /// An editor was restored: give it what Send Selection to Agent needs.
     func didRestoreEditor(_ editor: EditorViewController)
+    /// A click in a pane's header, on a worker, a queue item or a lead.
+    func goTo(_ target: PaneTaskTag.Target)
 }
 
 extension TabHost {
+    func goTo(_ target: PaneTaskTag.Target) {}
     func didReopenDaemonSessions() {}
     func didKeepHeadlessWorker(_ paneID: UUID) {}
     func agentViewDidChange() {}
@@ -1019,6 +1022,10 @@ extension TabController: PaneSplitControllerDelegate {
 
     func paneSplitController(_ controller: PaneSplitController, shouldClosePane pane: PaneModel) -> Bool {
         host?.confirmMouseClose(target: "pane", panes: [pane]) ?? true
+    }
+
+    func paneSplitController(_ controller: PaneSplitController, goTo target: PaneTaskTag.Target) {
+        host?.goTo(target)
     }
 
     func paneSplitController(_ controller: PaneSplitController, didClosePane pane: PaneModel, at index: Int) {

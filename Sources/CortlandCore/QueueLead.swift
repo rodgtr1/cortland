@@ -75,7 +75,96 @@ public struct QueueDraftContext: Sendable {
     public init() {}
 }
 
+/// What a pane leads in one repository's queue: its unfinished items. cortlandd
+/// tells the window (`queueLeads`, `queue_leads`), never a pane.
+public struct QueueLeadWork: Equatable, Sendable {
+    public struct Item: Equatable, Sendable {
+        public var id = ""
+        public var title = ""
+        public var state: QueueState = .draft
+        /// Its question or verdict waits on the lead.
+        public var asked = false
+        /// Its run's task, and its worker's id there; empty before it starts.
+        public var task = ""
+        public var worker = ""
+        /// Its stack, or the loose item it is or fixes, and that one's title.
+        public var unit = ""
+        public var unitTitle = ""
+        public var inStack = false
+
+        public init() {}
+    }
+
+    public var root: String
+    public var pane: String
+    /// How the lead's pane is named, as in the queue panel.
+    public var label: String
+    public var items: [Item]
+
+    public init(root: String, pane: String, label: String, items: [Item]) {
+        self.root = root
+        self.pane = pane
+        self.label = label
+        self.items = items
+    }
+
+    public var json: JSONValue {
+        .object(["root": .string(root), "pane": .string(pane), "label": .string(label), "items": .array(items.map { it in
+            .object(["id": .string(it.id), "title": .string(it.title), "state": .string(it.state.rawValue),
+                     "asked": .bool(it.asked), "task": .string(it.task), "worker": .string(it.worker),
+                     "unit": .string(it.unit), "unit_title": .string(it.unitTitle), "in_stack": .bool(it.inStack)])
+        })])
+    }
+
+    public init?(_ json: JSONValue) {
+        guard let o = json.objectValue, let pane = o["pane"]?.stringValue, !pane.isEmpty else { return nil }
+        self.init(root: o["root"]?.stringValue ?? "", pane: pane, label: o["label"]?.stringValue ?? "",
+                  items: (o["items"]?.arrayValue ?? []).compactMap { value in
+            guard let i = value.objectValue, let id = i["id"]?.stringValue,
+                  let state = QueueState(name: i["state"]?.stringValue ?? "") else { return nil }
+            var it = Item()
+            it.id = id
+            it.title = i["title"]?.stringValue ?? ""
+            it.state = state
+            it.asked = i["asked"]?.boolValue ?? false
+            it.task = i["task"]?.stringValue ?? ""
+            it.worker = i["worker"]?.stringValue ?? ""
+            it.unit = i["unit"]?.stringValue ?? ""
+            it.unitTitle = i["unit_title"]?.stringValue ?? ""
+            it.inStack = i["in_stack"]?.boolValue ?? false
+            return it
+        })
+    }
+}
+
 extension Queue {
+    /// Each open lead's unfinished items, in panel order. `leadPane` says which
+    /// pane an item's questions go to, and its label; nil for no lead or a closed one.
+    public static func leadWork(root: String, items: [QueueItem], stackTitle: (String) -> String,
+                                leadPane: (QueueItem) -> (pane: String, label: String)?) -> [QueueLeadWork] {
+        var out: [QueueLeadWork] = []
+        for it in panelOrder(items) where it.state != .done && it.state != .dropped {
+            guard let lead = leadPane(it) else { continue }
+            var one = QueueLeadWork.Item()
+            one.id = it.id
+            one.title = it.title
+            one.state = it.state
+            one.asked = !it.leadAsked.isEmpty
+            one.task = it.task
+            one.worker = it.workerId
+            let unit = unitIdOf(it, items)
+            one.unit = unit.isEmpty ? it.id : unit
+            one.inStack = isStackId(one.unit)
+            one.unitTitle = one.inStack ? stackTitle(one.unit) : items.first { $0.id == one.unit }?.title ?? it.title
+            if let at = out.firstIndex(where: { $0.pane == lead.pane }) {
+                out[at].items.append(one)
+            } else {
+                out.append(QueueLeadWork(root: root, pane: lead.pane, label: lead.label, items: [one]))
+            }
+        }
+        return out
+    }
+
     // MARK: - Where a question goes
 
     /// What became of the message an item's unsent_note is about: "held"
@@ -121,6 +210,14 @@ extension Queue {
         }
         if !lead.agent { return QueueLeadRoute(why: "Not asked the lead: no agent runs in its pane") }
         return QueueLeadRoute(toLead: true)
+    }
+
+    /// The item whose lead is the stack's: its first unfinished one, in the
+    /// stack's order (Change lead leaves finished items' alone). nil once all are finished.
+    public static func leadItem(of stack: QueueStack, items: [QueueItem]) -> QueueItem? {
+        let mine = panelOrder(items).filter { $0.stack == stack.id }
+        let listed = stack.items.compactMap { id in mine.first { $0.id == id } }
+        return (listed + mine.filter { !stack.items.contains($0.id) }).first { $0.state != .done && $0.state != .dropped }
     }
 
     /// The note logged when the lead moves to another pane: "lead moved from

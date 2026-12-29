@@ -396,8 +396,19 @@ class SidebarContainerView: NSView {
         updateExtensionPanelActivity()
     }
 
-    /// Test hook: the queue panel's controller, if created.
+    /// The queue panel's controller, if created.
     var _queueController: QueuePanelViewController? { panelControllers[.queue] as? QueuePanelViewController }
+
+    /// Shows an item of `root`'s queue: in this panel when it has that queue,
+    /// else in a queue tab, also while the panel is switching repositories.
+    func openQueueItem(_ id: String, root: String, showPanel: () -> Void, openTab: () -> QueuePanelViewController?) {
+        if queueModel.shows(root) {
+            showPanel()
+            // Showing it follows the active pane, which may be elsewhere.
+            if queueModel.shows(root), let panel = _queueController { return panel.openDrawerOnceLoaded(id, root: root) }
+        }
+        openTab()?.openDrawerOnceLoaded(id, root: root)
+    }
 
     // MARK: - Extension panels
 

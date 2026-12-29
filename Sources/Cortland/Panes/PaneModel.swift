@@ -47,6 +47,11 @@ class PaneModel: Identifiable, Hashable {
         PaneNames.shortID(id.uuidString, allIDs: liveIDs)
     }
 
+    /// The agent state of the live pane with `id`; nil when this window has no such pane.
+    static func agentState(of id: UUID) -> AgentState? {
+        livePanes.allObjects.first { $0.id == id }?.agentState
+    }
+
     /// What people call this pane; see `shortID(for:)`.
     var shortID: String {
         Self.shortID(for: id)

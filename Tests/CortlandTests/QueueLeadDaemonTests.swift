@@ -310,8 +310,8 @@ for line in sys.stdin:
         throw DaemonTestError("timed out waiting until \(what)")
     }
 
-    private func makeRepo() throws -> URL {
-        let repo = root.appendingPathComponent("repo")
+    private func makeRepo(_ name: String = "repo") throws -> URL {
+        let repo = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
         for args in [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"]] {
             try git(repo, args)
@@ -789,6 +789,216 @@ for line in sys.stdin:
         XCTAssertEqual(moved["from"] as? String, old)
         XCTAssertEqual(moved["to"] as? String, new)
         XCTAssertTrue((moved["text"] as? String ?? "").hasSuffix(": same conversation"))
+    }
+
+    // MARK: - lead_pane: who leads, for the queue panel
+
+    private func leadPane(_ o: [String: Any]?) -> [String: Any]? { o?["lead_pane"] as? [String: Any] }
+
+    /// queue_list's one stack.
+    private func listedStack(_ repo: URL) throws -> [String: Any] {
+        let res = try ipc(["action": "queue_list", "cwd": repo.path])["result"] as? [String: Any]
+        return try XCTUnwrap((res?["stacks"] as? [[String: Any]])?.first)
+    }
+
+    /// Waits for cortlandd's `queue` event, as the window gets it, within a couple of seconds.
+    private func waitForQueueEvent(_ what: String) throws {
+        let window = try XCTUnwrap(window)
+        let start = Date()
+        _ = try window.next {
+            if case .stateEvent(let e) = $0, e["kind"]?.stringValue == "queue" { return true }
+            return nil
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2, what)
+    }
+
+    /// Every queue event so far is read: the next one is new.
+    private func drainEvents(_ marker: String) throws {
+        _ = try ipc(["action": "pane_rename", "pane_id": marker, "name": "marker-\(UUID().uuidString.prefix(6).lowercased())"])
+        _ = try XCTUnwrap(window).next {
+            if case .stateEvent(let e) = $0, e["kind"]?.stringValue == "pane_renamed" { return true }
+            return nil
+        }
+    }
+
+    func testListAndShowSayWhichPaneLeads() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let old = try openLead()
+        let bystander = try openLead(conversation: "bbbb9999-8888")
+        _ = try ipc(["action": "pane_rename", "pane_id": old, "name": "plan-search"])
+        let plan = root.appendingPathComponent("plan.md")
+        try "---\ntitle: Search\nstack: true\nlead: \(old)\n---\n## Index\ndone_when: ok\nIndex.\n\n## Query\ndone_when: ok\nQuery.\n"
+            .write(to: plan, atomically: true, encoding: .utf8)
+        let added = try ctl(["queue", "add", "--file", plan.path], in: repo)
+        XCTAssertEqual(added.code, 0, added.err)
+        let sid = try XCTUnwrap(listedStack(repo)["id"] as? String)
+        XCTAssertEqual(leadPane(try listedStack(repo)) as NSDictionary?,
+                       ["pane": old, "label": "plan-search", "open": true, "agent": true])
+        let first = try XCTUnwrap((try listedStack(repo)["items"] as? [String])?.first)
+        XCTAssertEqual(leadPane(try show(repo, first))?["label"] as? String, "plan-search")
+
+        // Its agent stops, and its pane stays.
+        try drainEvents(bystander)
+        _ = try ipc(["action": "agent_status", "pane_id": old, "status": "idle", "protocol_version": 2])
+        try waitForQueueEvent("the agent stopped")
+        XCTAssertEqual(leadPane(try listedStack(repo))?["open"] as? Bool, true)
+        XCTAssertEqual(leadPane(try listedStack(repo))?["agent"] as? Bool, false)
+        _ = try ipc(["action": "agent_status", "pane_id": old, "status": "done", "protocol_version": 2])
+        try waitUntil("it's back") { self.leadPane(try self.listedStack(repo))?["agent"] as? Bool == true }
+
+        // Its pane closes.
+        try drainEvents(bystander)
+        try closeLead(old)
+        try waitForQueueEvent("the lead's pane closed")
+        var pane = try XCTUnwrap(leadPane(try listedStack(repo)))
+        XCTAssertEqual(pane["pane"] as? String, old)
+        XCTAssertEqual(pane["open"] as? Bool, false)
+        XCTAssertEqual(pane["agent"] as? Bool, false)
+        XCTAssertNil(pane["moved"])
+
+        // Its conversation opens in another pane: that one, and reading it moves nothing.
+        try drainEvents(bystander)
+        let new = try openLead()
+        try waitForQueueEvent("the lead's conversation opened")
+        pane = try XCTUnwrap(leadPane(try listedStack(repo)))
+        XCTAssertEqual(pane["pane"] as? String, new)
+        XCTAssertEqual(pane["moved"] as? Bool, true)
+        XCTAssertEqual(pane["open"] as? Bool, true)
+        XCTAssertEqual(pane["agent"] as? Bool, true)
+        XCTAssertEqual(leadPane(try show(repo, first))?["pane"] as? String, new)
+        XCTAssertEqual(item(repo, first).lead, old)
+
+        // In two panes: closed, as a question finds it.
+        _ = try openLead()
+        XCTAssertEqual(leadPane(try listedStack(repo))?["open"] as? Bool, false)
+
+        // No lead.
+        _ = try ctlJSON(["queue", "set-lead", sid, "none"], in: repo)
+        XCTAssertNil(leadPane(try listedStack(repo)))
+        XCTAssertNil(leadPane(try show(repo, first)))
+    }
+
+    func testALeadsTurnsDontReloadTheQueueAndAFinishedStackHasNoLeadPane() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        let plan = root.appendingPathComponent("plan.md")
+        try "---\ntitle: Search\nstack: true\nlead: \(leadPane)\n---\n## Index\ndone_when: ok\nIndex.\n"
+            .write(to: plan, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try ctl(["queue", "add", "--file", plan.path], in: repo).code, 0)
+        XCTAssertNotNil(self.leadPane(try listedStack(repo)))
+        let bystander = try openLead(conversation: "bbbb9999-8888")
+        try drainEvents(bystander)
+        for status in ["busy", "ready", "busy", "done"] {
+            _ = try ipc(["action": "agent_status", "pane_id": leadPane, "status": status, "protocol_version": 2])
+        }
+        _ = try ipc(["action": "pane_rename", "pane_id": bystander, "name": "marker"])
+        // The rename comes after whatever those turns pushed.
+        let event = try XCTUnwrap(window).next { (e: DaemonMessage) -> String? in
+            guard case .stateEvent(let o) = e, let kind = o["kind"]?.stringValue,
+                  kind == "queue" || (kind == "pane_renamed" && o["name"]?.stringValue == "marker") else { return nil }
+            return kind
+        }
+        XCTAssertEqual(event, "pane_renamed", "no queue event from a turn")
+
+        let id = try XCTUnwrap((try listedStack(repo)["items"] as? [String])?.first)
+        XCTAssertEqual(try ctl(["queue", "drop", id], in: repo).code, 0)
+        XCTAssertNil(self.leadPane(try listedStack(repo)))
+    }
+
+    // MARK: - queue_leads: which panes lead what, for pane headers
+
+    private typealias Leads = [QueueLeadWork]
+
+    private func leads(_ json: JSONValue?) -> Leads { (json?.arrayValue ?? []).compactMap(QueueLeadWork.init) }
+
+    /// The next `queue_leads` event that `matches`, as the window gets it.
+    private func waitForLeads(_ what: String, _ matches: @escaping (Leads) -> Bool) throws -> Leads {
+        do {
+            return try XCTUnwrap(window).next { (m: DaemonMessage) -> Leads? in
+                guard case .stateEvent(let e) = m, e["kind"]?.stringValue == "queue_leads" else { return nil }
+                let all = self.leads(e["leads"])
+                return matches(all) ? all : nil
+            }
+        } catch {
+            throw DaemonTestError("\(what): \(error)")
+        }
+    }
+
+    /// What a window that attaches now is told.
+    private func leadsOnAttach() throws -> Leads {
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        windows.insert(client, at: 0)
+        try client.hello()
+        try client.send(.windowAttach(WindowAttachRequest(controlSocketPath: controlSocketPath, configPath: configPath)))
+        let ack = try client.next { (m: DaemonMessage) -> WindowAttachAck? in
+            if case .windowAttachAck(let a) = m { return a } else { return nil }
+        }
+        return leads(ack.snapshot?["queueLeads"])
+    }
+
+    func testTheWindowHearsWhichPanesLeadWhatInEveryRepository() throws {
+        try startDaemon()
+        let repo = try makeRepo(), other = try makeRepo("other")
+        let first = try openLead()
+        let second = try openLead(conversation: "bbbb9999-8888")
+        _ = try ipc(["action": "pane_rename", "pane_id": first, "name": "plan-search"])
+        let plan = root.appendingPathComponent("plan.md")
+        try "---\ntitle: Search\nstack: true\nlead: \(first)\n---\n## Index\ndone_when: ok\nIndex.\n\n## Query\ndone_when: ok\nQuery.\n"
+            .write(to: plan, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try ctl(["queue", "add", "--file", plan.path], in: repo).code, 0)
+        var all = try waitForLeads("the stack's lead") { $0.first?.items.count == 2 }
+        XCTAssertEqual(all.map(\.pane), [first])
+        XCTAssertEqual(all[0].label, "plan-search")
+        XCTAssertEqual(all[0].items.map(\.title), ["Index", "Query"])
+        XCTAssertEqual(Set(all[0].items.map(\.unitTitle)), ["Search"])
+        XCTAssertTrue(all[0].items.allSatisfy { $0.inStack && $0.state == .draft && !$0.asked })
+        let sid = all[0].items[0].unit
+
+        // Another repository's loose item.
+        let loose = try addLed(other, lead: second)
+        all = try waitForLeads("the other repository's too") { $0.count == 2 }
+        let its = try XCTUnwrap(all.first { $0.pane == second })
+        XCTAssertEqual((its.root as NSString).lastPathComponent, "other")
+        XCTAssertEqual(its.items.map(\.unitTitle), ["Button"])
+        XCTAssertEqual(its.items.first?.inStack, false)
+        XCTAssertEqual(its.items.first?.state, .ready)
+
+        // A window that attaches is told the same.
+        XCTAssertEqual(try leadsOnAttach(), all)
+
+        // A pane's own socket hears nothing of it.
+        for action in ["pane_list", "pane_current"] {
+            let said = try JSONSerialization.data(withJSONObject: ipc(["action": action, "pane_id": second]))
+            XCTAssertFalse(String(decoding: said, as: UTF8.self).lowercased().contains("queue"), action)
+        }
+
+        // Change lead, then a finished stack, then a closed lead.
+        _ = try ctlJSON(["queue", "set-lead", sid, second], in: repo)
+        all = try waitForLeads("the lead changed") { $0.allSatisfy { $0.pane == second } }
+        XCTAssertEqual(all.flatMap(\.items).count, 3)
+        XCTAssertEqual(try ctl(["queue", "drop", sid], in: repo).code, 0)
+        all = try waitForLeads("the stack finished") { $0.count == 1 }
+        XCTAssertEqual(all[0].items.map(\.id), [loose])
+        try closeLead(second)
+        _ = try waitForLeads("the lead closed", \.isEmpty)
+        XCTAssertEqual(try leadsOnAttach(), [])
+    }
+
+    func testTheWindowHearsThatAQuestionWaitsOnTheLeadAndWhoseWorkerItIs() throws {
+        setLeadMode("silent")
+        try startDaemon()
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        let id = try addLed(repo, lead: leadPane)
+        let worker = try startAndAsk(repo, id)
+        let all = try waitForLeads("the question") { $0.first?.items.first?.asked == true }
+        let led = try XCTUnwrap(all.first?.items.first)
+        XCTAssertEqual(led.state, .blocked)
+        XCTAssertEqual(led.task, item(repo, id).task)
+        XCTAssertEqual(led.worker, item(repo, id).workerId)
+        XCTAssertEqual(workerPane(repo, item(repo, id)), worker)
     }
 
     func testTwoPanesWithTheLeadsConversationMakeItYours() throws {
