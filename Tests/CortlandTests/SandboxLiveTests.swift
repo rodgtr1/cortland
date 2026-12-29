@@ -1163,6 +1163,70 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertTrue(try isGranted(nil))
     }
 
+    // MARK: - Signals
+
+    /// A process with a group of its own, started here: outside any sandbox
+    /// unless `profile` is given.
+    private func startSleeper(_ profile: String? = nil) throws -> Process {
+        let process = Process(), sleeper = ["/usr/bin/perl", "-e", "setpgrp; $| = 1; print 1; exec 'sleep', 60"]
+        let command = (profile.map { ["/usr/bin/sandbox-exec", "-p", $0] } ?? []) + sleeper
+        process.executableURL = URL(fileURLWithPath: command[0])
+        process.arguments = Array(command.dropFirst())
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        addTeardownBlock { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
+        XCTAssertEqual(pipe.fileHandleForReading.availableData, Data("1".utf8))
+        XCTAssertEqual(getpgid(process.processIdentifier), process.processIdentifier)
+        return process
+    }
+
+    /// In a pane, in its checks and in a worktree's: a process outside can't be
+    /// signalled, and one started inside can.
+    func testOnlyWhatItStartedCanBeSignalled() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        let plan = pane(fixture.workspace)
+        XCTAssertEqual(plan.args.first, "-p")
+        let checks = try XCTUnwrap(Verify.Confinement.of(
+            root: fixture.workspace, own: plan.sandbox, panes: [], config: SandboxConfig(), home: fixture.home,
+            controlSocketPath: fixture.controlSocket, daemonSocketPath: fixture.daemonSocket).get())
+        let worktree = try Verify.Confinement.ofWorktree(
+            linked, config: SandboxConfig(), home: fixture.home, environment: ["TMPDIR": fixture.userFolder + "/T"],
+            controlSocketPath: fixture.controlSocket, daemonSocketPath: fixture.daemonSocket).get()
+
+        for (name, profile) in [("pane", plan.args[1]), ("checks", checks.profile), ("worktree", worktree.profile)] {
+            func signal(_ arguments: String, under profile: String) throws -> (status: Int32, output: String) {
+                try fixture.run(["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", "kill \(arguments)"])
+            }
+            let outside = try startSleeper(), pid = outside.processIdentifier
+            for arguments in ["-0 \(pid)", "-TERM \(pid)", "-KILL \(pid)", "-STOP \(pid)", "-KILL -- -\(pid)"] {
+                let result = try signal(arguments, under: profile)
+                XCTAssertNotEqual(result.status, 0, "\(name): \(arguments)")
+                XCTAssertTrue(result.output.contains("Operation not permitted"), "\(name): \(arguments): \(result.output)")
+            }
+            XCTAssertTrue(outside.isRunning, name)
+            let inside = try fixture.run(["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", "sleep 60 & kill $!; wait $!"])
+            XCTAssertEqual(inside.status, 128 + SIGTERM, "\(name): \(inside.output)")
+
+            // The control: the same sandbox without the rules for signals.
+            let without = profile.split(separator: "\n").filter { !$0.contains(" signal") }.joined(separator: "\n")
+            XCTAssertNotEqual(without + "\n", profile, name)
+            let result = try signal("-TERM \(pid)", under: without)
+            XCTAssertEqual(result.status, 0, "\(name): \(result.output)")
+            outside.waitUntilExit()
+            XCTAssertEqual(outside.terminationReason, .uncaughtSignal, name)
+            XCTAssertEqual(outside.terminationStatus, SIGTERM, name)
+        }
+    }
+
+    /// The very same rules, started twice, are two sandboxes.
+    func testTheSameRulesTwiceAreTwoSandboxes() throws {
+        let sandbox = fixture.sandbox(), other = try startSleeper(sandbox.profile)
+        try assertDenied("kill -TERM \(other.processIdentifier)", sandbox)
+        XCTAssertTrue(other.isRunning)
+    }
+
     private func listenUnix(_ path: String) throws -> Int32 {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         var address = sockaddr_un()

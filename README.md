@@ -323,6 +323,9 @@ What it blocks:
   below).
 - **Changing what runs later outside the sandbox**: git's config and hooks,
   and agents' settings, hooks and skills, are read-only.
+- **Signals to programs outside**: an agent can't `kill` Cortland, your editor
+  or another agent. It can stop what its own pane started, but not what another
+  pane or the pane's checks did, even in the same folder.
 - **The network**, only for an offline pane, or for all of them with **Allow
   network in sandboxed panes** off. With `allow_hosts`, all but [the hosts you
   list](#only-the-hosts-you-list). Cortland's own socket stays reachable.
