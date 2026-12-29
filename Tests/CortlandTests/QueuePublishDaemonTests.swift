@@ -1827,6 +1827,102 @@ sys.exit(1)
         XCTAssertEqual(try integration(repo, id, refresh: true)["status"] as? String, "published")
     }
 
+    /// The fix's worktree is made again, so no list says a sandboxed agent
+    /// worked there, and then fast-forwarded to what Update branch made: a
+    /// filter and a post-merge hook the branch supplies don't run.
+    func testTheFastForwardBeforeAFixRunsNothingTheBranchSupplies() throws {
+        let marker = root.appendingPathComponent("planted-ran").path, log = root.appendingPathComponent("log").path
+        func ran(_ file: String) -> String? {
+            defer { try? FileManager.default.removeItem(atPath: file) }
+            return try? String(contentsOfFile: file, encoding: .utf8)
+        }
+        func script(_ file: URL, _ body: String) throws {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "#!/bin/sh\n\(body)\n".write(to: file, atomically: true, encoding: .utf8)
+            chmod(file.path, 0o755)
+        }
+        try startDaemon()
+        let repo = try makeRepo()
+        try ghFile("joblog", "error: expected 2, got 3\n")
+        // The branch's: no file uses the filter until main's comes in.
+        var it = item(repo, try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n").id)
+        try git(repo, ["checkout", "-q", it.branch])
+        try script(repo.appendingPathComponent("tools/smudge.sh"), "echo filter >> '\(marker)'\ncat")
+        try script(repo.appendingPathComponent(".husky/post-merge"), "echo hook >> '\(marker)'")
+        try "*.gen filter=gen\n*.bin filter=lfs\n".write(to: repo.appendingPathComponent(".gitattributes"), atomically: true, encoding: .utf8)
+        try git(repo, ["add", ".gitattributes", "tools", ".husky"])
+        try git(repo, ["commit", "-q", "-m", "plant"])
+        it.acceptedCommit = try git(repo, ["rev-parse", "HEAD"])
+        try git(repo, ["checkout", "-q", "main"])
+        save(repo, it)
+        let id = it.id, branch = it.branch, accepted = it.acceptedCommit
+        XCTAssertEqual(try control(["action": "queue_stack_pr", "cwd": repo.path, "id": id])["ok"] as? Bool, true)
+        try editPrs { $0[0]["statusCheckRollup"] = [self.checkRun("build", "FAILURE", run: 7, job: 42)] }
+        try pushToOriginMain(file: "z.gen", text: "made\n")
+        try pushToOriginMain(file: "a.bin", text: "big\n")
+        let head = try updateOnGitHub(branch)
+        try fetch(repo)
+
+        /// What plain git runs, in a worktree made and fast-forwarded as Start a fix does.
+        func plain() throws -> String? {
+            let dir = root.appendingPathComponent("control")
+            try git(repo, ["worktree", "add", "-q", "--detach", dir.path, accepted])
+            XCTAssertNil(ran(marker), "only the fast-forward does")
+            try git(dir, ["merge", "--quiet", "--ff-only", head])
+            try git(repo, ["worktree", "remove", "--force", dir.path])
+            return ran(marker)
+        }
+        func assertRefused(_ why: String, line: UInt = #line) throws {
+            let said = error(try startFix(repo, id))
+            XCTAssertEqual(said, "Nothing was started: couldn't fast-forward \(branch) to origin's: " + why, line: line)
+            XCTAssertNil(ran(marker), line: line)
+            XCTAssertEqual(try git(repo, ["rev-parse", branch]), accepted, line: line)
+            XCTAssertEqual(item(repo, id).fixStarted, "", line: line)
+            let dir = try git(repo, ["worktree", "list", "--porcelain"]).components(separatedBy: "\n")
+                .last { $0.hasPrefix("worktree ") }.map { String($0.dropFirst(9)) } ?? ""
+            XCTAssertNotEqual(dir, "", line: line)
+            XCTAssertEqual(try git(URL(fileURLWithPath: dir), ["status", "--porcelain"]), "", line: line)
+            // Made again each time, as after the item was accepted.
+            try git(repo, ["worktree", "remove", dir])
+        }
+        let list = root.appendingPathComponent(".config/cortland/sandboxed-checkouts.json").path
+        XCTAssertFalse(FileManager.default.fileExists(atPath: list), "nothing says a sandboxed agent worked there")
+
+        try git(repo, ["config", "filter.gen.smudge", "./tools/smudge.sh"])
+        XCTAssertEqual(try plain(), "filter\n", "plain git runs it")
+        try assertRefused("z.gen use the git filter \"gen\", which Cortland doesn't run on a branch an agent can write. Run it in a terminal.")
+        try git(repo, ["config", "--unset", "filter.gen.smudge"])
+
+        // Read only from the worktree of that branch.
+        let config = "[filter \"gen\"]\n\tsmudge = ./tools/smudge.sh\n"
+        try config.write(to: root.appendingPathComponent("branch.config"), atomically: true, encoding: .utf8)
+        try git(repo, ["config", "includeIf.onbranch:\(branch).path", root.appendingPathComponent("branch.config").path])
+        try assertRefused("z.gen use the git filter \"gen\", which Cortland doesn't run on a branch an agent can write. Run it in a terminal.")
+        try git(repo, ["config", "--unset", "includeIf.onbranch:\(branch).path"])
+
+        // The hook is skipped; Git LFS and the person's own still run.
+        let lfs = root.appendingPathComponent("bin/git-lfs"), hooks = root.appendingPathComponent("hooks")
+        try script(lfs, "echo \"$*\" >> '\(log)'\ncat")
+        try script(hooks.appendingPathComponent("post-merge"), "echo hook >> '\(log)'")
+        try git(repo, ["config", "filter.lfs.smudge", "\"\(lfs.path)\" smudge -- %f"])
+        try git(repo, ["config", "core.hooksPath", ".husky"])
+        XCTAssertEqual(try plain(), "hook\n", "plain git runs it")
+        for (path, runs) in [(".husky", "smudge -- a.bin\n"), (hooks.path, "smudge -- a.bin\nhook\n")] {
+            try git(repo, ["config", "core.hooksPath", path])
+            _ = ran(log)
+            let started = try startFix(repo, id), out = started["result"] as? [String: Any]
+            XCTAssertEqual(out?["commit"] as? String, head, "\(started)")
+            XCTAssertNil(ran(marker), path)
+            XCTAssertEqual(ran(log), runs, path)
+            // As it was before.
+            try git(repo, ["worktree", "remove", "--force", XCTUnwrap(out?["worktree"] as? String)])
+            try git(repo, ["update-ref", "refs/heads/\(branch)", accepted])
+            it = item(repo, id)
+            it.fixStarted = ""
+            save(repo, it)
+        }
+    }
+
     func testAFixIsRefusedOverACommitThatWasntAccepted() throws {
         try startDaemon()
         let repo = try makeRepo()

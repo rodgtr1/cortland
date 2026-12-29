@@ -800,9 +800,9 @@ extension DaemonServer {
             return inBackground({ QI.branchExists(root, branch) }) { [weak self] exists in
                 guard let self else { return }
                 if !exists { return fail("The branch \(branch) is gone") }
-                self.ensureWorktreeAsync(forBranch: branch, directory: root) { result in
+                self.ensureWorktreeAsync(forBranch: branch, directory: root, agentBranch: true) { result in
                     switch result {
-                    case .failure(let e): fail("\(e)")
+                    case .failure(let e): fail(WorktreeCore.errorMessage(e))
                     case .success(let wt):
                         reply(ipcOk(["worktree": .string(wt), "base": .string(base), "branch": .string(branch)]))
                     }

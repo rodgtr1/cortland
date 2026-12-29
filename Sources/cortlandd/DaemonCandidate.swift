@@ -360,8 +360,12 @@ extension DaemonServer {
                 return Made(error: "couldn't make \(parent)")
             }
             // No hook runs, out here, in a checkout of a sandboxed agent's work.
-            let add = QI.git(root, (sandboxed ? ["-c", "core.hooksPath=/dev/null"] : [])
-                + ["worktree", "add", "--detach", "--quiet", dir, made], timeoutMs: 300_000)
+            let options: [String]
+            switch AgentWorktree.addOptions(root: root, path: dir, branch: nil, commit: made, hooks: sandboxed ? .none : .all) {
+            case .failure(let refusal): return Made(error: refusal.why)
+            case .success(let o): options = o
+            }
+            let add = QI.git(root, options + ["worktree", "add", "--detach", "--quiet", dir, made], timeoutMs: 300_000)
             if !add.ok { return Made(error: "git worktree add failed: \(add.err.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))") }
             if !sandboxed { return Made(commit: made) }
             // An agent's work, as its own checks ran: in a sandbox whose

@@ -560,10 +560,13 @@ extension DaemonServer {
     /// - Parameter sandboxWritable: a sandboxed agent can write the files at
     ///   `directory`. No hook runs, and nothing `.worktreeinclude` names is
     ///   copied, since a link there could lead out of the sandbox.
+    /// - Parameter agentBranch: an agent may have written the branch. Nothing
+    ///   it supplies runs (`AgentWorktree`), nor is written through a link it has.
     func ensureWorktreeAsync(
         forBranch branch: String,
         directory: String,
         sandboxWritable: Bool = false,
+        agentBranch: Bool = false,
         then completion: @escaping (Result<String, WorktreeError>) -> Void
     ) {
         guard WorktreeCore.isValidBranchName(branch) else {
@@ -584,32 +587,44 @@ extension DaemonServer {
                     return
                 }
                 let path = WorktreeCore.worktreePath(forBranch: branch, repoRoot: repoRoot)
-                try? FileManager.default.createDirectory(
-                    at: URL(fileURLWithPath: path).deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
                 self.runGitAsync(
                     arguments: ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"],
                     currentDirectory: repoRoot
                 ) { [weak self] verify in
                     guard let self else { return }
-                    let addArgs = (sandboxWritable ? ["-c", "core.hooksPath=/dev/null"] : []) + (verify.succeeded
-                        ? ["worktree", "add", path, branch]
-                        : ["worktree", "add", "-b", branch, path])
-                    self.runGitAsync(
-                        arguments: addArgs,
-                        currentDirectory: repoRoot,
-                        isMutatingWorktree: true
-                    ) { [weak self] addRes in
+                    let add: ([String]) -> Void = { [weak self] options in
                         guard let self else { return }
-                        guard addRes.succeeded else {
-                            let msg = addRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                            completion(.failure(.gitFailed(msg.isEmpty ? "git worktree add failed" : msg)))
-                            return
+                        try? FileManager.default.createDirectory(
+                            at: URL(fileURLWithPath: path).deletingLastPathComponent(),
+                            withIntermediateDirectories: true
+                        )
+                        self.runGitAsync(
+                            arguments: options + (verify.succeeded
+                                ? ["worktree", "add", path, branch]
+                                : ["worktree", "add", "-b", branch, path]),
+                            currentDirectory: repoRoot,
+                            isMutatingWorktree: true
+                        ) { [weak self] addRes in
+                            guard let self else { return }
+                            guard addRes.succeeded else {
+                                let msg = addRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                                completion(.failure(.gitFailed(msg.isEmpty ? "git worktree add failed" : msg)))
+                                return
+                            }
+                            if sandboxWritable { return completion(.success(path)) }
+                            self.copyWorktreeIncludedFilesAsync(repoRoot: repoRoot, into: path, skipLinks: agentBranch) {
+                                completion(.success(path))
+                            }
                         }
-                        if sandboxWritable { return completion(.success(path)) }
-                        self.copyWorktreeIncludedFilesAsync(repoRoot: repoRoot, into: path) {
-                            completion(.success(path))
+                    }
+                    guard agentBranch else { return add(sandboxWritable ? ["-c", "core.hooksPath=/dev/null"] : []) }
+                    self.inBackground({
+                        AgentWorktree.addOptions(root: repoRoot, path: path, branch: branch,
+                                                 commit: verify.succeeded ? "refs/heads/\(branch)" : "HEAD")
+                    }) { options in
+                        switch options {
+                        case .success(let options): add(options)
+                        case .failure(let refusal): completion(.failure(.gitFailed(refusal.why)))
                         }
                     }
                 }
@@ -617,7 +632,8 @@ extension DaemonServer {
         }
     }
 
-    private func copyWorktreeIncludedFilesAsync(repoRoot: String, into worktreePath: String, then completion: @escaping () -> Void) {
+    /// `skipLinks`: a file whose place in the worktree is a link, or is through one, isn't copied.
+    private func copyWorktreeIncludedFilesAsync(repoRoot: String, into worktreePath: String, skipLinks: Bool, then completion: @escaping () -> Void) {
         let includeFile = URL(fileURLWithPath: repoRoot).appendingPathComponent(".worktreeinclude").path
         guard FileManager.default.fileExists(atPath: includeFile) else {
             completion()
@@ -655,6 +671,7 @@ extension DaemonServer {
                     offset: 0,
                     repoRoot: repoRoot,
                     worktreePath: worktreePath,
+                    skipLinks: skipLinks,
                     then: completion
                 )
             }
@@ -668,6 +685,7 @@ extension DaemonServer {
         offset: Int,
         repoRoot: String,
         worktreePath: String,
+        skipLinks: Bool,
         then completion: @escaping () -> Void
     ) {
         guard offset < paths.count else {
@@ -678,8 +696,17 @@ extension DaemonServer {
         let end = min(offset + batchSize, paths.count)
         let batch = Array(paths[offset..<end])
         let script = #"""
-src="$1"; dst="$2"; shift 2
+src="$1"; dst="$2"; skip="$3"; shift 3
+through_link() {
+  left="${1%/}" at="$dst"
+  while :; do
+    at="$at/${left%%/*}"
+    [ -L "$at" ] && return 0
+    case "$left" in */*) left="${left#*/}" ;; *) return 1 ;; esac
+  done
+}
 for rel in "$@"; do
+  [ -n "$skip" ] && through_link "$rel" && continue
   [ -e "$dst/$rel" ] && continue
   mkdir -p "$(dirname "$dst/$rel")" 2>/dev/null || true
   cp -pR "$src/$rel" "$dst/$rel" 2>/dev/null || true
@@ -687,7 +714,7 @@ done
 """#
         runProcessAsync(
             executable: "/bin/sh",
-            arguments: ["-c", script, "cortland-copy", repoRoot, worktreePath] + batch
+            arguments: ["-c", script, "cortland-copy", repoRoot, worktreePath, skipLinks ? "1" : ""] + batch
         ) { [weak self] _ in
             guard let self else { return }
             self.copyRelativePathsOffLoop(
@@ -695,6 +722,7 @@ done
                 offset: end,
                 repoRoot: repoRoot,
                 worktreePath: worktreePath,
+                skipLinks: skipLinks,
                 then: completion
             )
         }

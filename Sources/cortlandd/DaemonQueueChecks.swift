@@ -320,10 +320,19 @@ extension DaemonServer {
             guard c.succeeded else {
                 return setUp("the pinned base commit \(baseCommit.prefix(12)) isn't in the repository")
             }
-            self.runGitAsync(arguments: ["worktree", "add", "--detach", "--quiet", dir, baseCommit], currentDirectory: root,
-                             isMutatingWorktree: true, timeoutMs: 300_000) { g in
-                let e = g.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                setUp(g.succeeded ? "" : "git worktree add failed: \(e.prefix(500))")
+            // A phase's base is the work of the agent before it.
+            self.inBackground({ AgentWorktree.addOptions(root: root, path: dir, branch: nil, commit: baseCommit) }) { [weak self] safe in
+                guard let self else { return }
+                let options: [String]
+                switch safe {
+                case .failure(let refusal): return setUp(refusal.why)
+                case .success(let o): options = o
+                }
+                self.runGitAsync(arguments: options + ["worktree", "add", "--detach", "--quiet", dir, baseCommit], currentDirectory: root,
+                                 isMutatingWorktree: true, timeoutMs: 300_000) { g in
+                    let e = g.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    setUp(g.succeeded ? "" : "git worktree add failed: \(e.prefix(500))")
+                }
             }
         }
         return true
