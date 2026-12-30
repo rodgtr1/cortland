@@ -2502,12 +2502,14 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// name right under it. The lines quote agents and file names, so they're plain text.
     private func verifiedGroup(_ group: Object, _ it: Object, wide: Bool) -> NSView {
         let by = group["by"]?.stringValue ?? ""
-        let title = ["cortland": "Cortland ran", "reviewer": "Reviewer", "worker": "Worker reported"][by] ?? ""
+        let title = ["cortland": "Cortland ran", "reviewer": "Reviewer", "worker": "Worker reported",
+                     "not_shown": "Not shown"][by] ?? ""
         var views: [NSView] = [QueueUI.label(title, style: .secondary, wide: wide, weight: .semibold, color: AppTheme.secondaryText)]
         for line in (group["lines"]?.arrayValue ?? []).compactMap(\.objectValue) {
             let parts = (line["open"]?.arrayValue ?? []).compactMap(\.stringValue)
             views.append(QueueVerifiedLine(mark: line["mark"]?.stringValue ?? "", text: line["text"]?.stringValue ?? "",
-                                           links: parts.map { verifiedLink($0, wide: wide) }, wide: wide))
+                                           links: parts.map { verifiedLink($0, wide: wide) }
+                                               + claimedFile(line["file"]?.stringValue, it, wide: wide), wide: wide))
             for part in parts where openParts.contains(part) {
                 let content = QueueUI.vstack(verifiedContent(part, it, wide: wide), spacing: 8)
                 content.identifier = NSUserInterfaceItemIdentifier("queueVerifiedContent-\(part)")
@@ -2530,11 +2532,28 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             self?.toggleDrawerPart(part)
         }
         link.identifier = NSUserInterfaceItemIdentifier("queueVerifiedOpen-\(part)")
+        Self.styleLink(link, wide: wide)
+        return link
+    }
+
+    /// The link to the evidence file a line names; none once it's gone.
+    private func claimedFile(_ name: String?, _ it: Object, wide: Bool) -> [NSView] {
+        let files = (it["evidence"]?.arrayValue ?? []).compactMap(\.objectValue)
+        guard let name, let file = files.first(where: { $0["name"]?.stringValue == name }) else { return [] }
+        let link = QueueActionButton("Open") { [weak self] in
+            self?.openEvidence(file["path"]?.stringValue ?? "", kind: file["kind"]?.stringValue ?? "file")
+        }
+        link.identifier = NSUserInterfaceItemIdentifier("queueVerifiedOpen-file:\(name)")
+        link.toolTip = file["path"]?.stringValue
+        Self.styleLink(link, wide: wide)
+        return [link]
+    }
+
+    private static func styleLink(_ link: NSButton, wide: Bool) {
         link.isBordered = false
-        link.attributedTitle = NSAttributedString(string: open ? name.1 : name.0, attributes: [
+        link.attributedTitle = NSAttributedString(string: link.title, attributes: [
             .font: QueueTextStyle.secondary.font(wide: wide, weight: .medium), .foregroundColor: AppTheme.accent,
         ])
-        return link
     }
 
     private func verifiedContent(_ part: String, _ it: Object, wide: Bool) -> [NSView] {
@@ -2562,7 +2581,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             var out: [NSView] = why.isEmpty ? [] : [QueueUI.label(why, style: .secondary, wide: wide)]
             for c in (it["checks_results"]?.arrayValue ?? []).compactMap(\.objectValue) {
                 let state = c["state"]?.stringValue ?? "", passed = state == "passed"
-                out.append(QueueUI.label("\(c["name"]?.stringValue ?? "") · \(state)", style: .secondary, wide: wide,
+                // It passed with nothing to run: unchanged since its last pass.
+                let says = passed && c["unchanged"]?.boolValue == true ? "unchanged" : state
+                out.append(QueueUI.label("\(c["name"]?.stringValue ?? "") · \(says)", style: .secondary, wide: wide,
                                          color: passed ? AppTheme.secondaryText : AppTheme.error))
                 let printed = (c["output_tail"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if printed.isEmpty { continue }

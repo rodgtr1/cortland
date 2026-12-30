@@ -329,7 +329,7 @@ extension DaemonServer {
         let text = (req["text"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty {
             return fail(verdict == .send_back ? "send_back needs your feedback for the worker"
-                : "The verdict needs its text: a sign-off (what you checked, why it passes), or what the person must decide")
+                : "The verdict needs its text: a sign-off (what you judged, any concern), or what the person must decide")
         }
         if text.count > 20000 { return fail("Keep the verdict's text under 20000 characters") }
         if verdict == .follow_ups {
@@ -341,6 +341,8 @@ extension DaemonServer {
                     + "name what has it")
             }
         }
+        // Its list, if it gave one: what's wrong in it is said, and stops nothing.
+        let claims = req["claims"].map { Queue.parseClaims(qdir, id, $0.stringValue ?? "") }
         let run = queueRunner(root)
         if run.verdicts.contains(id) { return fail("\(id) has its verdict already") }
         run.verdicts.insert(id)
@@ -375,13 +377,16 @@ extension DaemonServer {
                                                    treeNow: snap.tree, newCommits: newCommits, files: files)
                 var out: [String: JSONValue]
                 if changed.isEmpty {
-                    out = self.queueApplyVerdict(root, &fresh, verdict, text: text, by: by, forYou: "", head: snap.head)
+                    out = self.queueApplyVerdict(root, &fresh, verdict, text: text, by: by, forYou: "", head: snap.head,
+                                                 claims: claims?.kept ?? [:])
                 } else {
                     let reason = changed.prefix(1).uppercased() + changed.dropFirst()
                     let whole = "\(reason), so its verdict (\(verdict.label)) isn't acted on.\n\n\(text)"
-                    out = self.queueApplyVerdict(root, &fresh, .needs_you, text: whole, by: by, forYou: changed, head: "")
+                    out = self.queueApplyVerdict(root, &fresh, .needs_you, text: whole, by: by, forYou: changed, head: "",
+                                                 claims: claims?.kept ?? [:])
                     out["changed"] = .string(changed)
                 }
+                if let claims { Queue.noteClaims(&out, claims) }
                 reply(ipcOk(out))
             }
             guard !headBefore.isEmpty, !snap.head.isEmpty, snap.head != headBefore else { return counted(0) }
@@ -404,9 +409,10 @@ extension DaemonServer {
         return Queue.weakenedHold(item, commit: commit)
     }
 
+    /// `claims`: the reviewer's list with it (Queue.parseClaims), kept in its entry.
     @discardableResult
     func queueApplyVerdict(_ root: String, _ item: inout QueueItem, _ verdict: QueueVerdict, text: String, by: String,
-                           forYou: String = "", head: String = "") -> [String: JSONValue] {
+                           forYou: String = "", head: String = "", claims: [String: JSONValue] = [:]) -> [String: JSONValue] {
         let qdir = Queue.queueDir(root)
         let mode = Queue.reviewModeOf(item, configured: queueSettings.review)
         let round = max(1, item.reviewRound)
@@ -505,6 +511,7 @@ extension DaemonServer {
             "text": .string(text), "by": .string(by), "mode": .string(mode.rawValue), "action": .string(acted),
             "at": .string(Queue.now()),
         ]
+        entry.merge(claims) { $1 }  // claims, not_shown
         if !item.reviewModel.isEmpty { entry["review_model"] = .string(item.reviewModel) }
         if acted == "for_you" { entry["why"] = .string(d.why) }
         if !forYou.isEmpty { entry["not_acted_on"] = .bool(true) }

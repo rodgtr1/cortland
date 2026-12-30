@@ -26,8 +26,11 @@ extension Queue {
     /// known, and then nothing is said of a review it didn't get.
     ///
     /// {summary, exceptions: [text]}, and `whole` also groups: [{by: cortland |
-    /// reviewer | worker, lines: [{mark: ok | bad | ask | note, text, open?:
-    /// [checks | review | evidence | report]}]}]. The summary ("5 checks passed ·
+    /// reviewer | worker | not_shown, lines: [{mark: ok | bad | ask | note, text,
+    /// open?: [checks | review | evidence | report], file?: an evidence file's
+    /// name}]}]. What the worker and the reviewer say they ran (parseClaims) are
+    /// lines of their own groups, always a note; what they say they didn't show
+    /// is the group not_shown. The summary ("5 checks passed ·
     /// reviewed by Neon · 2 files") has the files only when `whole`, as counting
     /// them reads the evidence folder, and never says what an exception says.
     public static func verification(_ item: [String: JSONValue], last: [String: JSONValue], reviewMode: String,
@@ -51,22 +54,30 @@ extension Queue {
         if !whole { return out }
 
         var groups: [JSONValue] = []
-        func group(_ by: String, _ line: Object) {
-            if !str(line, "text").isEmpty { groups.append(.object(["by": .string(by), "lines": .array([.object(line)])])) }
+        func group(_ by: String, _ line: Object, _ more: [Object] = []) {
+            let lines = (str(line, "text").isEmpty ? [] : [line]) + more
+            if !lines.isEmpty { groups.append(.object(["by": .string(by), "lines": .array(lines.map { .object($0) })])) }
         }
+        let files = item["evidence"]?.arrayValue ?? []
+        let review = reviewNow(item), worker = item["report_claims"]?.objectValue ?? [:]
         let explain = item["checks_explain"]?.objectValue ?? [:]
         if checks != "none" && (!checks.isEmpty || !explain.isEmpty) {
             let passed = checks == "pass" && unclear.isEmpty && !underWay(explain)
-            group("cortland", line(passed ? "ok" : checks == "fail" && !unclear.isEmpty ? "bad" : "note", checksText(item, last), ["checks"]))
+            group("cortland", line(passed ? "ok" : checks == "fail" && !unclear.isEmpty ? "bad" : "note",
+                                   checksText(item, last) + unchangedText(item, last), ["checks"]))
         }
-        group("reviewer", reviewerLine(item))
+        group("reviewer", reviewerLine(item), claimLines(review, files))
         let report = !str(item, "report").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let open = (evidence.isEmpty ? [] : ["evidence"]) + (report ? ["report"] : [])
         if !open.isEmpty {
-            group("worker", line("note", evidence.isEmpty ? "Its report" : report ? "\(evidence), and its report" : evidence, open))
+            group("worker", line("note", evidence.isEmpty ? "Its report" : report ? "\(evidence), and its report" : evidence, open),
+                  claimLines(worker, files))
         } else if ["review", "done"].contains(str(item, "state")) {
             group("worker", line("note", "No report"))
         }
+        group("not_shown", [:], [("Worker", worker), ("Reviewer", review)].flatMap { who, from in
+            (from["not_shown"]?.arrayValue ?? []).compactMap(\.stringValue).map { line("note", "\(who): \($0)") }
+        })
         out["groups"] = .array(groups)
         return out
     }
@@ -107,6 +118,33 @@ extension Queue {
         }
         let bad = ran.filter { !["", "passed"].contains(str($0.objectValue ?? [:], "state")) }.count
         return bad == 0 ? "Its last run" : "\(bad) of \(plural(ran.count, "check", "checks")) didn't pass"
+    }
+
+    /// How many of a pass's checks said they had nothing to run
+    /// (Verify.unchangedMarker): ", 4 unchanged since last pass"; empty for none.
+    private static func unchangedText(_ item: Object, _ last: Object) -> String {
+        guard str(item, "checks") == "pass", str(last, "outcome") == "pass", !underWay(item["checks_explain"]?.objectValue ?? [:]) else { return "" }
+        let n = (last["checks"]?.arrayValue ?? []).filter { $0.objectValue?["unchanged"]?.boolValue == true }.count
+        return n == 0 ? "" : ", \(n) unchanged since last pass"
+    }
+
+    /// The current review's entry in the item's reviews, [:] for none: an earlier
+    /// round's isn't it, nor what the lead said of it.
+    private static func reviewNow(_ item: Object) -> Object {
+        guard decided(item) else { return [:] }
+        let last = (item["reviews"]?.arrayValue ?? []).compactMap(\.objectValue)
+            .last { !str($0, "verdict").isEmpty && str($0, "by") != "lead" } ?? [:]
+        return last["round"]?.intValue ?? 1 == max(1, item["review_round"]?.intValue ?? 0) ? last : [:]
+    }
+
+    /// What `from` (report_claims, or a review) says was run or looked at, a line
+    /// each: never marked as checked. `file` only while it's in the evidence.
+    private static func claimLines(_ from: Object, _ evidence: [JSONValue]) -> [Object] {
+        (from["claims"]?.arrayValue ?? []).compactMap(\.objectValue).map { c in
+            var l = line("note", "\(str(c, "what")): \(str(c, "result"))")
+            if let file = c["file"], evidence.contains(where: { $0.objectValue?["name"] == file }) { l["file"] = file }
+            return l
+        }
     }
 
     /// "3 screenshots", "1 screenshot and 2 files", "2 files"; empty without any.

@@ -140,6 +140,9 @@ public struct QueueItem: Equatable, Sendable {
     public var weakenedScanned = ""
     public var weakenedFound = ""
     public var weakenedNote = ""
+    /// report_claims: the list its worker gave with the report (parseClaims), as
+    /// compact JSON; cleared when that report no longer stands.
+    public var reportClaims = ""
     public var reviewer = ""
     public var reviewModel = ""
     public var reviewPending = ""
@@ -359,7 +362,12 @@ public enum Queue {
             it.reviewRestarted = false
         case .checksFail:
             it.checks = "fail"
-            if it.state == .running { it.autoRounds += 1 } else { it.reason = reason.isEmpty ? "checks failed" : reason }
+            if it.state == .running {
+                it.autoRounds += 1
+                it.reportClaims = ""
+            } else {
+                it.reason = reason.isEmpty ? "checks failed" : reason
+            }
         case .sendBack, .resume:
             it.leadAsked = ""
             it.leadNote = ""
@@ -367,6 +375,7 @@ public enum Queue {
             it.checks = ""
             it.reason = ""
             it.autoRounds = 0
+            it.reportClaims = ""  // the next report's its own
             clearReview()
         case .accept:
             it.leadAsked = ""
@@ -389,6 +398,7 @@ public enum Queue {
             it.ranSandboxed = ""
             it.started = ""
             it.reported = ""
+            it.reportClaims = ""
             it.checks = ""
             it.checksDetail = ""
             it.checked = ""
@@ -478,7 +488,7 @@ public enum Queue {
         "sandbox", "created", "task", "worker_id", "branch", "base", "worktree", "started", "reported", "checks",
         "reason", "auto_rounds", "fixes", "fix_of", "checked", "checks_detail", "finished", "worktree_note",
         "sandbox_allow", "review_by", "review", "weakened_tests", "reviewer", "weakened_scanned", "weakened_found",
-        "weakened_note", "review_model", "review_pending", "review_started",
+        "weakened_note", "report_claims", "review_model", "review_pending", "review_started",
         "review_round", "verdict", "verdict_text", "followups", "review_head", "review_tree", "accepted_by",
         "accepted_commit", "pr_dismissed", "pr_dismissed_commit", "pr_url", "pr_branch", "pr_pushed",
         "published_commit", "published_at", "lead", "lead_conversation", "lead_workspace", "lead_asked", "lead_note",
@@ -508,6 +518,7 @@ public enum Queue {
             "review_by": \.reviewBy, "reviewer": \.reviewer, "review_model": \.reviewModel,
             "weakened_tests": \.weakenedTests, "weakened_scanned": \.weakenedScanned,
             "weakened_found": \.weakenedFound, "weakened_note": \.weakenedNote,
+            "report_claims": \.reportClaims,
             "review_pending": \.reviewPending, "review_started": \.reviewStarted, "verdict": \.verdict,
             "verdict_text": \.verdictText, "review_head": \.reviewHead, "review_tree": \.reviewTree,
             "accepted_by": \.acceptedBy, "pr_dismissed": \.prDismissed, "pr_dismissed_commit": \.prDismissedCommit,
@@ -1087,6 +1098,7 @@ public enum Queue {
             || !it.worktreeNote.isEmpty || !it.reason.isEmpty || it.autoRounds != 0 || it.commitRounds != 0
             || !it.uncommitted.isEmpty || !it.commitNote.isEmpty || !it.reviewer.isEmpty || !it.reviewModel.isEmpty
             || !it.weakenedScanned.isEmpty || !it.weakenedFound.isEmpty || !it.weakenedNote.isEmpty
+            || !it.reportClaims.isEmpty
             || !it.reviewPending.isEmpty || !it.reviewStarted.isEmpty || it.reviewRound != 0 || !it.verdict.isEmpty
             || !it.verdictText.isEmpty || !it.followups.isEmpty || !it.reviewHead.isEmpty || !it.reviewTree.isEmpty
             || !it.acceptedBy.isEmpty || !it.acceptedCommit.isEmpty || !it.leadAsked.isEmpty || !it.leadNote.isEmpty

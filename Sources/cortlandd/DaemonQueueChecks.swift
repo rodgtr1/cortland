@@ -16,7 +16,8 @@ extension DaemonServer {
     /// A worker reported: first, is its work committed? Anything left goes
     /// back to it, still running, up to Queue.maxCommitRounds times a run;
     /// after that the checks run anyway and the leftover is kept on the item.
-    func queueReportCommitted(_ root: String, _ id: String, task: String, report: String) {
+    /// `claims`: its list (Queue.parseClaims).
+    func queueReportCommitted(_ root: String, _ id: String, task: String, report: String, claims: [String: JSONValue]) {
         let run = queueRunner(root)
         guard !run.committing.contains(id) else { return }
         let qdir = Queue.queueDir(root)
@@ -48,6 +49,7 @@ extension DaemonServer {
             self.queueSkipCheckWait(&it)
             guard Queue.apply(&it, .report) else { return }
             it.reported = Queue.now(ms: true)
+            it.reportClaims = Queue.claimsText(claims)
             run.reports[id, default: 0] += 1  // a review's snapshot from before this is stale
             let path = Queue.reportPath(qdir, id)
             try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,

@@ -108,6 +108,21 @@ final class CheckEvidenceTests: XCTestCase {
         XCTAssertNil(try json(Verify.CheckJSON(checks[2]))["nested_sandbox"])
     }
 
+    /// A check that passed with nothing to run says so with its last line
+    /// (Verify.unchangedMarker); one that failed, or ran something after, or
+    /// only says it in passing, doesn't.
+    func test_verifyKnowsAnUnchangedCheck() throws {
+        let marker = "echo '\(Verify.unchangedMarker)'"
+        let checks = runChecks(["echo git tests: skipped; \(marker); echo", "\(marker); echo 'ran: 5 passed'", "\(marker); exit 3",
+                                "echo 'git tests: unchanged since they last passed, skipped'", "echo \"it said $(\(marker))\"", "true"]
+            .enumerated().map { Verify.Command(name: "c\($0)", command: $1) })
+        XCTAssertEqual(checks.count, 6)
+        for (i, c) in checks.enumerated() {
+            XCTAssertEqual(c.state, i == 2 ? .failed : .passed, "\(i)")
+            XCTAssertEqual(try json(Verify.CheckJSON(c))["unchanged"] as? Bool, i == 0 ? true : nil, "\(i)")
+        }
+    }
+
     private func json(_ value: some Encodable) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
     }

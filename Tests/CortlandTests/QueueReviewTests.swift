@@ -254,7 +254,7 @@ final class QueueReviewTests: XCTestCase {
         XCTAssertTrue(part.contains("Ask what happens right after the changed step, and when it's quick with what's built, "
             + "try the situation the person described, through to the end, not only the part that changed (leave no "
             + "files or processes behind, and never touch the person's running Cortland)."))
-        XCTAssertTrue(part.contains("Say in your sign-off what you tried, or that you only read it: trying nothing is no "
+        XCTAssertTrue(part.contains("List what you tried, or that you only read it: trying nothing is no "
             + "reason for send_back or needs_you."))
         XCTAssertTrue(part.contains("what's wrong, where, and what done looks like. Its first sentence stands alone, as the "
             + "item's timeline shows it as why it went back: short and plain, what goes wrong for whoever uses it, for "

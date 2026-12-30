@@ -99,6 +99,24 @@ final class QueueVerifiedTests: XCTestCase {
                               ["round": 2, "verdict": "send_back", "label": "send it back", "text": text, "action": "for_you", "review_model": Self.model]] as [[String: Any]]])
     }
 
+    /// `approved`, with what its worker and its reviewer say they ran, and four
+    /// of its checks with nothing to run.
+    private var withClaims: [String: Any] {
+        var o = approved(["report_claims": [
+            "claims": [["what": "bin/test daemon", "result": "674 passed", "file": "after.txt"],
+                       ["what": "The drawer at 320 px", "result": "<b>nothing</b> cut off"]],
+            "not_shown": ["the new failure message was never seen failing"]] as [String: Any]])
+        var review = (o["reviews"] as? [[String: Any]])?.first ?? [:]
+        review["claims"] = [["what": "The one new test, by itself", "result": "passed"],
+                            ["what": "before.txt against after.txt", "result": "[only](x) the times differ", "file": "before.txt"]]
+        review["not_shown"] = ["a restart in the middle of a step"]
+        o["reviews"] = [review]
+        let checks = (o["checks_results"] as? [[String: Any]] ?? []).enumerated().map { i, c in i == 0 ? c : c.merging(["unchanged": true]) { $1 } }
+        o["checks_results"] = checks
+        o["check_attempts"] = [["outcome": "pass", "checks": checks, "evidence": ["revision": Self.head]] as [String: Any]]
+        return o
+    }
+
     // MARK: - The panel
 
     private func panel(_ d: Daemon, wide: Bool, height: CGFloat = 1500) -> QueuePanelViewController {
@@ -230,7 +248,7 @@ final class QueueVerifiedTests: XCTestCase {
     private func listed(_ item: [String: Any]) -> [String: Any] {
         var o = item
         o["verification"] = Self.verified(item, whole: false)
-        for k in ["report", "reviews", "evidence", "checks_results", "check_attempts", "spec", "timeline"] { o[k] = nil }
+        for k in ["report", "reviews", "evidence", "checks_results", "check_attempts", "spec", "timeline", "report_claims"] { o[k] = nil }
         return o
     }
 
@@ -440,6 +458,60 @@ final class QueueVerifiedTests: XCTestCase {
         try press(vc, "checks")
         XCTAssertEqual(whys(), 1)
         XCTAssertTrue(labels(try XCTUnwrap(opened(vc, "checks"))).contains("testTimes failed"))
+    }
+
+    @MainActor
+    private final class Opened: NSObject, QueuePanelDelegate {
+        var files: [String] = []
+        func queuePanel(openFile path: String) { files.append(path) }
+        func queuePanel(openDiff worktree: String, base: String) {}
+        func queuePanel(goToPane paneID: UUID) {}
+        func queuePanel(openAgentIn directory: String, argv: [String], title: String) {}
+        func queuePanel(openStackTab title: String, panes: [UUID]) -> Bool { false }
+    }
+
+    /// What the worker and the reviewer say they ran: lines in their own groups
+    /// once it's open, as they wrote them, and nothing more while it's closed. A
+    /// file one names opens as evidence does, while it's still there.
+    func test_verifiedSaysWhatTheyRan() throws {
+        for wide in [false, true] {
+            let at = wide ? "full" : "sidebar", plain = open(approved(), wide: wide), vc = open(withClaims, wide: wide)
+            let opened = Opened()
+            vc.delegate = opened
+            // Closed, it's as tall as without a list or a skipped check.
+            XCTAssertEqual(try labels(row(vc)), ["How this was verified", "5 checks passed · reviewed by Neon · 2 files"])
+            XCTAssertEqual(try drawerContent(vc).frame.height, try drawerContent(plain).frame.height)
+            XCTAssertEqual(try card(vc).frame.height, try card(plain).frame.height)
+            try shot(drawer(vc), vc, "claims-closed-\(at)", height: try drawerContent(vc).frame.height + 38)
+
+            try toggle(vc)
+            func lines(_ by: String) throws -> [String] { labels(try XCTUnwrap(named(drawer(vc), "queueVerified-\(by)"), by)) }
+            XCTAssertEqual(try lines("cortland"), ["Cortland ran", "\u{2713}", "5 checks passed, 4 unchanged since last pass"])
+            XCTAssertEqual(try lines("reviewer"), ["Reviewer", "\u{2713}", "\(Self.model) approved 5fb73d5", "\u{2022}", "The one new test, by itself: passed",
+                                                   "\u{2022}", "before.txt against after.txt: [only](x) the times differ"])
+            XCTAssertEqual(try lines("worker"), ["Worker reported", "\u{2022}", "2 files, and its report", "\u{2022}", "bin/test daemon: 674 passed",
+                                                 "\u{2022}", "The drawer at 320 px: <b>nothing</b> cut off"])
+            XCTAssertEqual(try lines("not_shown"), ["Not shown", "\u{2022}", "Worker: the new failure message was never seen failing",
+                                                    "\u{2022}", "Reviewer: a restart in the middle of a step"])
+            try shot(drawer(vc), vc, "claims-open-\(at)", height: try drawerContent(vc).frame.height + 38)
+
+            for (n, file) in ["before.txt", "after.txt"].enumerated() {
+                XCTAssertEqual(link(vc, "file:\(file)")?.title, "Open")
+                try press(vc, "file:\(file)")
+                XCTAssertEqual(opened.files.count, n + 1)
+                XCTAssertEqual(opened.files.last, "/tmp/none/\(file)")
+            }
+            try press(vc, "checks")
+            let output = labels(try XCTUnwrap(self.opened(vc, "checks")))
+            XCTAssertTrue(output.contains("build · passed") && output.contains("queueui · unchanged"), "\(output)")
+            try shot(drawer(vc), vc, "claims-open-output-\(at)", height: min(1500, try drawerContent(vc).frame.height + 38))
+
+            // Its file gone since: the line stays, with nothing to open.
+            let gone = open(withClaims.merging(["evidence": [] as [Any]]) { $1 }, wide: wide)
+            try toggle(gone)
+            XCTAssertTrue(try labels(row(gone)).contains("bin/test daemon: 674 passed"))
+            XCTAssertNil(link(gone, "file:after.txt"))
+        }
     }
 
     // MARK: - Past runs, and items with less to say

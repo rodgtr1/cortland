@@ -191,6 +191,7 @@ extension Verify {
             c.lockWaitMs = ended.lockWaitMs
             c.lockName = ended.lockName
             c.outputTail = redact(tidyOutput(ended.output), environment: options.environment)
+            c.unchanged = ended.state == .passed && saysUnchanged(c.outputTail)
             // The failing tests, from all the output kept.
             if ended.state == .failed && !command.tests.isEmpty {
                 c.tests = failingTests(stripAnsi(String(decoding: ended.output, as: UTF8.self)), format: command.tests)

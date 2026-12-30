@@ -762,6 +762,18 @@ public enum Verify {
         return out.joined(separator: "\n")
     }
 
+    /// A check that passed without running anything, because nothing it covers
+    /// has changed since it last passed, says so with this as the last line it
+    /// prints. Last, so that a check which goes on to run something after such
+    /// a step isn't taken for one.
+    public static let unchangedMarker = "cortland-check: unchanged since last pass"
+
+    /// Whether `output` (tidied) ends with that line, blank lines aside.
+    static func saysUnchanged(_ output: String) -> Bool {
+        output.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n").last?
+            .trimmingCharacters(in: .whitespaces) == unchangedMarker
+    }
+
     // MARK: - Results
 
     /// timedOut: it ran past timeoutSeconds (time it spent waiting for a
@@ -806,6 +818,8 @@ public enum Verify {
         public var waiting = false
         /// How it ended, when that needs saying (`endReason`).
         public var reason = ""
+        /// It passed, and said it had nothing to run (`unchangedMarker`).
+        public var unchanged = false
         /// Failing tests read from its output (Command.tests); safe
         /// identifiers only.
         public var tests: [String] = []

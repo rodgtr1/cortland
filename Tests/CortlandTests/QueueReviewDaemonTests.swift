@@ -78,7 +78,7 @@ final class QueueReviewDaemonTests: XCTestCase {
     /// first gives the verdict rmode says, for the item rid names.
     private static let agentScript = #"""
 #!/usr/bin/python3
-import json, os, signal, socket, sys, threading, time
+import json, os, signal, socket, subprocess, sys, threading, time
 root = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
 me = os.path.basename(sys.argv[0])
 pane = os.environ.get("CORTLAND_PANE_ID", "")
@@ -115,6 +115,9 @@ def ipc(obj):
 def reply(r):
     state["replies"].append(r)
     save()
+def ctl(args, given=""):
+    p = subprocess.run([os.path.join(root, "bin", "cortland-ctl")] + args, input=given, capture_output=True, text=True)
+    reply({"code": p.returncode, "out": p.stdout, "err": p.stderr})
 ipc({"action": "agent_status", "status": "busy", "protocol_version": 2})
 time.sleep(0.3)
 if me == "reviewer":
@@ -138,6 +141,12 @@ if me == "reviewer":
                    "text": "EmptyTests::testEmptyPageShows fails: there's no empty page yet."}))
         reply(ipc({"action": "queue_verdict", "id": rid, "verdict": "follow_ups",
                    "text": "Passes. Left: the empty page, added as a fix."}))
+    elif mode == "claims":
+        # Its list on stdin, when the test left one.
+        given = os.path.join(root, "verdict-list")
+        listed = open(given).read() if os.path.exists(given) else None
+        ctl(["report", "Not mine to give.", "--claims", given])
+        ctl(["queue", "verdict", rid, "send_back"] + (["--claims", "-"] if listed else []) + ["Add the empty case."], listed or "")
     if hung_up: sys.exit()
     signal.signal(signal.SIGHUP, signal.SIG_DFL)
 cmd = os.path.join(root, "cmd", pane + ".json")
@@ -149,6 +158,8 @@ while True:
     os.remove(cmd)
     if c["do"] == "report":
         reply(ipc({"action": "task_report", "text": c.get("text", "Did the thing.")}))
+    elif c["do"] == "ctl":
+        ctl(c["args"], c.get("stdin", ""))
     elif c["do"] == "poke":
         t = c["target"]
         out = {}
@@ -1123,6 +1134,111 @@ while True:
         XCTAssertEqual(item(repo, id).state, .running)
         try waitUntil("its history is saved") { !self.reviews(repo, id).isEmpty }
         XCTAssertEqual(reviews(repo, id).first?["action"] as? String, "sent_back")
+    }
+
+    /// The list a report and a verdict can carry (--claims): kept with the one it
+    /// came with and gone with the next round, said to be wrong when it is, and
+    /// never in the way of either. Only the item's worker and its reviewer give
+    /// one, each its own.
+    func test_queueReportsAndVerdictsCarryClaims() throws {
+        setReviewerMode("claims")
+        let fm = FileManager.default, list = root.appendingPathComponent("report-list"), verdictList = root.appendingPathComponent("verdict-list")
+        try fm.createSymbolicLink(at: root.appendingPathComponent("bin/cortland-ctl"),
+                                  withDestinationURL: Self.binaryDirectory.appendingPathComponent("cortland-ctl"))
+        func claim(_ what: String, _ file: String? = nil) -> [String: Any] {
+            file.map { ["what": what, "result": "ok", "file": $0] } ?? ["what": what, "result": "ok"]
+        }
+        func write(_ o: [String: Any], _ to: URL) throws { try JSONSerialization.data(withJSONObject: o).write(to: to) }
+        try startDaemon()
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        let folder = Queue.evidenceDir(Queue.queueDir(real(repo)), id)
+        try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        XCTAssertTrue(fm.createFile(atPath: folder + "/run.txt", contents: Data()))
+        try fm.createSymbolicLink(atPath: folder + "/link.txt", withDestinationPath: configPath)
+        func show() throws -> [String: Any] { try ctlJSON(["queue", "show", id], in: repo) }
+        func lines(_ by: String) throws -> [String] {
+            let groups = (try show()["verification"] as? [String: Any])?["groups"] as? [[String: Any]] ?? []
+            return (groups.first { $0["by"] as? String == by }?["lines"] as? [[String: Any]] ?? []).map {
+                "\($0["mark"] ?? "") \($0["text"] ?? "")" + (($0["file"] as? String).map { " @\($0)" } ?? "")
+            }
+        }
+        /// The worker's report, given with cortland-ctl, and what it said; then the review of it.
+        func round(_ n: Int, _ args: [String]) throws -> (report: [String: Any], reviewer: [[String: Any]]) {
+            let had = replies(pane).count
+            try command(pane, ["do": "ctl", "args": ["report", "round \(n)"] + args])
+            let said = try XCTUnwrap(try waitForReplies(pane, had + 1).last)
+            try waitUntil("review \(n) is in") { self.reviews(repo, id).count == n && self.item(repo, id).state == .review }
+            return (said, try waitForReplies(try XCTUnwrap(reviewerPane(repo, item(repo, id))), 2))
+        }
+        func sendBack() throws { XCTAssertEqual(try ctl(["queue", "send-back", id, "Again."], in: repo).code, 0) }
+
+        // Not the worker's to give as a verdict's.
+        try command(pane, ["do": "ctl", "args": ["queue", "verdict", id, "accept", "From the worker.", "--claims", "-"],
+                           "stdin": "{\"claims\":[{\"what\":\"mine\",\"result\":\"ok\"}]}"])
+        XCTAssertTrue((try waitForReplies(pane).first?["err"] as? String)?.contains("only from the pane of \(id)'s reviewer") == true)
+
+        // Round 1: both give one.
+        try write(["claims": [claim("<b>the suite</b>", folder + "/run.txt")], "not_shown": ["never seen failing"]], list)
+        try write(["claims": [claim("one test")], "not_shown": ["a restart"]], verdictList)
+        var (report, reviewer) = try round(1, ["--claims", list.path])
+        XCTAssertEqual(report["code"] as? Int, 0)
+        XCTAssertFalse((report["err"] as? String)?.contains("--claims") ?? true, "\(report)")
+        var o = try show()
+        XCTAssertEqual(o["report"] as? String, "round 1\n")
+        XCTAssertEqual((o["report_claims"] as? [String: Any])?["claims"] as? [[String: String]],
+                       [["what": "<b>the suite</b>", "result": "ok", "file": "run.txt"]])
+        XCTAssertEqual(reviews(repo, id)[0]["claims"] as? [[String: String]], [["what": "one test", "result": "ok"]])
+        XCTAssertEqual(reviews(repo, id)[0]["text"] as? String, "Add the empty case.")
+        XCTAssertEqual(try lines("worker").dropFirst(), ["note <b>the suite</b>: ok @run.txt"])
+        XCTAssertEqual(try lines("reviewer").dropFirst(), ["note one test: ok"])
+        XCTAssertEqual(try lines("not_shown"), ["note Worker: never seen failing", "note Reviewer: a restart"])
+        // Never as Cortland's, nor in what the checks came to.
+        XCTAssertEqual(try lines("cortland").count, 1)
+        XCTAssertEqual(o["checks"] as? String, "pass")
+        // Nor the reviewer's to give as a report's, nor anyone else's.
+        XCTAssertTrue((reviewer[0]["err"] as? String)?.contains("only a queue item's worker can give one") == true, "\(reviewer)")
+        XCTAssertFalse((reviewer[1]["out"] as? String)?.contains("claims_note") ?? true, "\(reviewer)")
+        XCTAssertNotEqual(try control(["action": "queue_verdict", "id": id, "verdict": "accept", "text": "x", "claims": "{}"])["ok"] as? Bool, true)
+        // queue_list says nothing of it.
+        let listed = (try control(["action": "queue_list", "cwd": repo.path])["result"] as? [String: Any])?["items"] as? [[String: Any]]
+        XCTAssertEqual(listed?.count, 1)
+        XCTAssertNil(listed?.first?["report_claims"])
+
+        // Round 2: gone as it's sent back; then both are wrong, and the report and the verdict are in.
+        try sendBack()
+        XCTAssertNil(try show()["report_claims"])
+        XCTAssertEqual(try lines("not_shown"), [])
+        XCTAssertEqual(try lines("reviewer").count, 1)
+        try "ran everything".write(to: list, atomically: true, encoding: .utf8)
+        try write(["claims": (0..<6).map { claim("\($0)", $0 == 0 ? folder + "/link.txt" : nil) }], verdictList)
+        (report, reviewer) = try round(2, ["--claims", list.path])
+        o = try show()
+        XCTAssertEqual(o["report"] as? String, "round 2\n")
+        XCTAssertNil(o["report_claims"])
+        XCTAssertEqual(try lines("worker").count, 1)
+        XCTAssertEqual(reviews(repo, id)[1]["text"] as? String, "Add the empty case.")
+        XCTAssertEqual(try lines("reviewer").dropFirst(), ["note 0: ok", "note 1: ok", "note 2: ok", "note 3: ok", "note 4: ok"])
+        XCTAssertEqual(try lines("not_shown"), [])
+        XCTAssertEqual(report["code"] as? Int, 0)
+        XCTAssertTrue((report["err"] as? String)?.contains("it isn't JSON") == true, "\(report)")
+        let said = reviewer[1]["err"] as? String ?? ""
+        XCTAssertTrue(said.contains("claims has 6, and only the first 5 are kept") && said.contains("claims 1 is kept without its file"), said)
+
+        // Round 3: none, and a list that can't be read isn't in the way either.
+        try sendBack()
+        try fm.removeItem(at: verdictList)
+        try fm.removeItem(at: list)
+        try fm.createDirectory(at: list, withIntermediateDirectories: true)
+        (report, _) = try round(3, ["--claims", list.path])
+        o = try show()
+        XCTAssertEqual(o["report"] as? String, "round 3\n")
+        XCTAssertNil(o["report_claims"])
+        XCTAssertNil(reviews(repo, id)[2]["claims"])
+        XCTAssertEqual(try lines("worker").count + lines("reviewer").count + lines("not_shown").count, 2)
+        XCTAssertEqual(report["code"] as? Int, 0)
+        XCTAssertTrue((report["err"] as? String)?.contains("The --claims list isn't sent: couldn't read") == true, "\(report)")
     }
 
     func testAReviewerThatChangesTheWorktreeIsNotActedOn() throws {

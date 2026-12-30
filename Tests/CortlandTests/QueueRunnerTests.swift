@@ -162,10 +162,10 @@ final class QueueRunnerTests: XCTestCase {
     func testTheWorkersBriefHasWhatTheSkillUsedToTellIt() {
         let part = Queue.workerPart(item("qbbbb"), evidence: "/q/reports/qbbbb")
         for s in ["If the sandbox denies something you need", "don't work around it: ask with cortland-ctl ask \"sandbox denied: ",
-                  "a correction from the person overruling the lead replaces the lead's answer: follow it",
+                  "a correction from the person overruling the lead replaces the lead's answer. If you're ",
                   "told to stop because your base changed, stop and commit nothing more",
                   "--distinct \"<why, naming each item>\"", "--uncertain \"<what you saw>\"",
-                  "report that the branch needs it brought in (you never merge or rebase)"] {
+                  "fixed on the default branch but not here, report that it needs bringing in"] {
             XCTAssertTrue(part.contains(s), "\(s) in \(part)")
         }
     }

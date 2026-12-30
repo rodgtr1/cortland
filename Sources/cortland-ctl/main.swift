@@ -166,6 +166,7 @@ struct CortlandCtl {
                 for line in proofLines(response["result"] as? [String: Any] ?? [:]) { print(line) }
                 for line in proofWarnings(response["result"] as? [String: Any] ?? [:]) { warn(line) }
             } else if args.first == "ask" || args.first == "report" {
+                sayClaims(request, response["result"] as? [String: Any])
                 let reply = TaskMessageReply.lines(command: args[0], result: response["result"] as? [String: Any])
                 if let out = reply.out { print(out) }
                 if let err = reply.err { warn(err) }
@@ -287,6 +288,7 @@ struct CortlandCtl {
                 }
                 for error in result["errors"] as? [String] ?? [] { warn(error) }
                 if let note = result["note"] as? String { warn(note) }
+                sayClaims(request, result)
             } else if args.prefix(2).elementsEqual(["worktree", "prune"]) {
                 if let text = (response["result"] as? [String: Any])?["text"] as? String, !text.isEmpty {
                     print(text)
@@ -337,7 +339,11 @@ struct CortlandCtl {
             return try proofRequest(Array(args.dropFirst()))
         case "ask", "report":
             guard args.count >= 2 else { throw CLIError("\(args[0]) requires the text (or - to read it from stdin)") }
-            return ["action": "task_\(args[0])", "text": try textArgument(Array(args.dropFirst()))]
+            var request: [String: Any] = ["action": "task_\(args[0])"], words = Array(args.dropFirst())
+            if args[0] == "report" { takeClaims(&words, &request) }
+            if words.isEmpty { throw CLIError("report requires the text, besides --claims") }
+            request["text"] = try textArgument(words)
+            return request
         case "send":
             guard args.count >= 3 else { throw CLIError("send requires a pane and a message") }
             return ["action": "pane_message", "pane_id": args[1], "text": args.dropFirst(2).joined(separator: " ")]
@@ -1023,7 +1029,10 @@ struct CortlandCtl {
                     + "text (or - to read it from stdin)")
             }
             request["verdict"] = args[2]
-            request["text"] = try textArgument(Array(args.dropFirst(3)))
+            var words = Array(args.dropFirst(3))
+            takeClaims(&words, &request)
+            if words.isEmpty { throw CLIError("queue verdict requires its text, besides --claims") }
+            request["text"] = try textArgument(words)
         case "answer", "escalate":
             // The item's lead's, from its pane: the answer goes to the worker, an
             // escalation hands the question to the person.
@@ -1138,6 +1147,38 @@ struct CortlandCtl {
             return text
         }
         return words.joined(separator: " ")
+    }
+
+    /// `--claims <file | ->` out of a report's or verdict's words, into the
+    /// request: the list is sent as it is, and cortlandd says what's wrong with it.
+    /// One that can't be read is left out and said so here: the text still goes.
+    private static func takeClaims(_ words: inout [String], _ request: inout [String: Any]) {
+        guard let at = words.firstIndex(of: "--claims") else { return }
+        let path = at + 1 < words.count ? words[at + 1] : ""
+        words.removeSubrange(at..<min(at + 2, words.count))
+        let most = 64 * 1024
+        var why = "", json = Data()
+        if path.isEmpty {
+            why = "--claims needs a file, or - for stdin"
+        } else if path == "-" && words == ["-"] {
+            why = "the text and the list can't both come from stdin"
+        } else {
+            do {
+                let file = path == "-" ? FileHandle.standardInput : try FileHandle(forReadingFrom: URL(fileURLWithPath: expandTilde(path)))
+                while json.count <= most, let more = try file.read(upToCount: most + 1 - json.count), !more.isEmpty { json += more }
+                if json.count > most { why = "it's over 64 KiB" }
+            } catch {
+                why = "couldn't read \(path): \(error.localizedDescription)"
+            }
+        }
+        if why.isEmpty { request["claims"] = String(decoding: json, as: UTF8.self) } else { warn("The --claims list isn't sent: \(why)") }
+    }
+
+    /// What cortlandd made of that list, after the text went.
+    private static func sayClaims(_ request: [String: Any], _ result: [String: Any]?) {
+        guard request["claims"] != nil else { return }
+        if result?["claims"] == nil { return warn("The --claims list wasn't taken: the running Cortland doesn't know it") }
+        if let note = result?["claims_note"] as? String { warn(note) }
     }
 
     private static func taskRequest(_ args: [String]) throws -> [String: Any] {
@@ -1484,7 +1525,13 @@ struct CortlandCtl {
                               wait work the same); --pane overrides [tasks] headless_workers
           task status [task] | note <task> <text | -> | accept <worker> [message]
           task close <worker> [--force] | done <task> [--summary text] [--force]
-          ask <text | -> | report <text | ->               from a task's worker, to its lead
+          ask <text | -> | report <text | -> [--claims <file | ->]
+                              from a task's worker, to its lead; --claims (a queue item's worker): what
+                              it ran or looked at, as JSON, at most 5 claims and 3 gaps, a line each (120
+                              characters); file: in the evidence folder. What's wrong in it is said and
+                              left out; the report goes in all the same:
+                              {"claims": [{"what": "swift test", "result": "3745 passed", "file": "tests.txt"}],
+                               "not_shown": ["the new failure message was never seen failing"]}
           … | proof                                        show the work works, as JSON on stdin:
                               {"summary": "<one sentence: what was done>",
                                "parts": [{"asked": "<a part of the request, in the person's words>",
@@ -1598,8 +1645,9 @@ struct CortlandCtl {
                                                            goes in allow_hosts in config.toml, then retry)
           queue decide <id>                                while the agent reviews it: stop the reviewer, and
                                                            the item is yours
-          queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->
-                              from the item's reviewer only: its one verdict, with a sign-off or feedback
+          queue verdict <id> accept|follow_ups|send_back|needs_you <text | -> [--claims <file | ->]
+                              from the item's reviewer only: its one verdict, with a sign-off or feedback;
+                              --claims: what it ran, as report takes it
           queue answer <id> [--for <key>] <answer | ->
           queue escalate <id> [--for <key>] <why | -> [--reply <text>]
                               from the item's lead only (the pane that added it): answer its worker's

@@ -10,7 +10,7 @@ final class QueueVerificationTests: XCTestCase {
 
     private struct Case {
         let name: String, item: Object, last: Object, mode: String, summary: String, exceptions: [String]
-        let groups: [String]  // "by|mark|text|links"
+        let groups: [String]  // "by|mark|text|links", and "|file" for a line with one
         init(_ name: String, _ item: Object, _ last: Object, _ mode: String, _ summary: String, _ exceptions: [String], _ groups: [String]) {
             (self.name, self.item, self.last, self.mode) = (name, item, last, mode)
             (self.summary, self.exceptions, self.groups) = (summary, exceptions, groups)
@@ -40,6 +40,27 @@ final class QueueVerificationTests: XCTestCase {
         let noReview = ["verdict", "review_model", "review_round", "review_head", "reviews"]
         let ran = "cortland|ok|5 checks passed|checks", said = "reviewer|ok|gemini-4-neon-medium approved 5fb73d5|review"
         let gave = "worker|note|2 files, and its report|evidence,report"
+        // What they say they ran: lines of their own, never marked as checked.
+        func claim(_ what: String, _ result: String, _ file: String? = nil) -> JSONValue {
+            var c: Object = ["what": .string(what), "result": .string(result)]
+            if let file { c["file"] = .string(file) }
+            return .object(c)
+        }
+        let workerSays: Object = ["claims": .array([claim("bin/test daemon", "674 passed", "a.txt"), claim("<b>x</b>", "ok", "gone.txt")]),
+                                  "not_shown": .array([.string("never seen failing")])]
+        func reviewed(_ round: Int, _ verdict: String, _ what: String) -> JSONValue {
+            .object(["round": .number(Double(round)), "verdict": .string(verdict), "label": .string("approved"), "by": .string("t.2 reviewer"),
+                     "claims": .array([claim(what, "ok")]), "not_shown": .array([.string(what)])])
+        }
+        // Checks that had nothing to run still passed; the closed line is as long.
+        func unchanged(_ n: Int) -> Object {
+            var a = five
+            a["checks"] = .array((five["checks"]?.arrayValue ?? []).enumerated().map { i, c in
+                i < n ? .object((c.objectValue ?? [:]).merging(["unchanged": .bool(true)]) { $1 }) : c
+            })
+            return a
+        }
+        let round2 = "reviewer|ok|gemini-4-neon-medium approved 5fb73d5, round 2|review"
         let all = [ran, said, gave], whole = "5 checks passed · reviewed by Neon · 2 files"
         return [
             Case("passed and approved", approved, five, "suggest", whole, [], all),
@@ -81,6 +102,28 @@ final class QueueVerificationTests: XCTestCase {
             // None of the newer fields: only what it says, and no guess.
             Case("an older item", ["state": .string("done"), "checks": .string("pass"), "report": .string("Done.")], [:], "suggest", "Checks passed", [],
                  ["cortland|ok|Checks passed|checks", "worker|note|Its report|report"]),
+            Case("both say what they ran",
+                 with(["report_claims": .object(workerSays), "reviews": .array([reviewed(1, "accept", "one test")])]), five, "suggest", whole, [],
+                 [ran, said, "reviewer|note|one test: ok|", gave, "worker|note|bin/test daemon: 674 passed||a.txt", "worker|note|<b>x</b>: ok|",
+                  "not_shown|note|Worker: never seen failing|", "not_shown|note|Reviewer: one test|"]),
+            // An earlier round's never count, nor what the lead's entry might hold.
+            Case("an earlier review's list", with(["review_round": .number(2), "reviews": .array([reviewed(1, "send_back", "old")])]), five, "suggest",
+                 whole, [], [ran, round2, gave]),
+            Case("the current one's, after the lead's word on it",
+                 with(["review_round": .number(2), "reviews": .array([
+                     reviewed(1, "send_back", "old"), reviewed(2, "accept", "new"),
+                     .object(["round": .number(2), "verdict": .string(""), "by": .string("lead")])])]), five, "suggest", whole, [],
+                 [ran, round2, "reviewer|note|new: ok|", gave, "not_shown|note|Reviewer: new|"]),
+            Case("sent back: its review's list is over",
+                 with(["state": .string("running"), "reviews": .array([reviewed(1, "send_back", "old")])],
+                      ["checks", "checks_explain", "verdict", "review_model", "review_round", "review_head"]), [:], "suggest", "2 files", [],
+                 ["reviewer|note|Review 1 · approved|review", gave]),
+            Case("1 of 5 checks unchanged", approved, unchanged(1), "suggest", whole, [],
+                 ["cortland|ok|5 checks passed, 1 unchanged since last pass|checks", said, gave]),
+            Case("4 of 5 checks unchanged", approved, unchanged(4), "suggest", whole, [],
+                 ["cortland|ok|5 checks passed, 4 unchanged since last pass|checks", said, gave]),
+            Case("5 of 5 checks unchanged", approved, unchanged(5), "suggest", whole, [],
+                 ["cortland|ok|5 checks passed, 5 unchanged since last pass|checks", said, gave]),
             Case("not started", ["state": .string("draft")], [:], "suggest", "", [], []),
         ]
     }
@@ -88,7 +131,7 @@ final class QueueVerificationTests: XCTestCase {
     private func texts(_ v: JSONValue?) -> [String]? { v?.arrayValue?.compactMap(\.stringValue) }
 
     func test_verificationSaysWhoDidWhat() {
-        XCTAssertEqual(cases.count, 17)
+        XCTAssertEqual(cases.count, 24)
         for c in cases {
             let v = Queue.verification(c.item, last: c.last, reviewMode: c.mode, whole: true)
             XCTAssertEqual(v["summary"]?.stringValue, c.summary, c.name)
@@ -96,12 +139,12 @@ final class QueueVerificationTests: XCTestCase {
             let groups = (v["groups"]?.arrayValue ?? []).compactMap(\.objectValue).flatMap { g in
                 (g["lines"]?.arrayValue ?? []).compactMap(\.objectValue).map { l in
                     [g["by"]?.stringValue ?? "", l["mark"]?.stringValue ?? "", l["text"]?.stringValue ?? "",
-                     (texts(l["open"]) ?? []).joined(separator: ",")].joined(separator: "|")
+                     (texts(l["open"]) ?? []).joined(separator: ",")].joined(separator: "|") + (l["file"]?.stringValue.map { "|" + $0 } ?? "")
                 }
             }
             XCTAssertEqual(groups, c.groups, c.name)
             // The list's: the same, without what only the evidence folder knows.
-            let listed = c.item.filter { !["report", "evidence", "reviews"].contains($0.key) }
+            let listed = c.item.filter { !["report", "evidence", "reviews", "report_claims"].contains($0.key) }
             let l = Queue.verification(listed, last: c.last, reviewMode: c.mode, whole: false)
             XCTAssertEqual(l.keys.sorted(), ["exceptions", "summary"], c.name)
             XCTAssertEqual(l["exceptions"], v["exceptions"], c.name)
