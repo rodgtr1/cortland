@@ -595,6 +595,32 @@ while True:
         XCTAssertEqual(try error(boxed, ["action": "queue_add", "text": "---\ntitle: t\nlead: none\n---\nDo it"]), "")
     }
 
+    /// queue_item_diff and queue_evidence_read are the person's.
+    func test_queueItemReadsAreNotForAgents() throws {
+        let (agent, member) = (try pane(sandboxRoot: nil), try pane(sandboxRoot: nil))
+        XCTAssertEqual(try error(agent, ["action": "agent_status", "pane_id": agent, "status": "busy", "protocol_version": 2]), "")
+        var item = QueueItem()
+        (item.id, item.title, item.state, item.task, item.workerId) = ("qaaaa", "t", .running, "tqqqq", "tqqqq.1")
+        let folder = Queue.queueDir(fixture.workspace)
+        try fixture.makeFolder(folder)
+        try Queue.saveItem(folder, item).get()
+        try fixture.write("log", to: Queue.evidenceDir(folder, "qaaaa") + "/a.txt")
+        var task = TaskBoard.Task(
+            id: "tqqqq", title: "Queue", request: "r", leadPane: UUID(), file: fixture.workspace + "/.cortland/tasks/tqqqq.md",
+            created: Date(), workers: [worker("tqqqq.1", member, role: "qaaaa")], nextWorker: 2)
+        (task.queueItem, task.queueRoot) = ("qaaaa", fixture.workspace)
+        try adopt(task, lead: TaskBoard.queueLeadPrefix + fixture.workspace)
+
+        for action in ["queue_item_diff", "queue_evidence_read"] {
+            let request: [String: Any] = ["action": action, "id": "qaaaa", "name": "a.txt", "cwd": fixture.workspace]
+            for (who, caller) in [("an agent's", agent), ("a queue worker's", member), ("a sandboxed one", boxed)] {
+                XCTAssertTrue(try error(caller, request).hasPrefix("Not from an agent's pane"), "\(action) from \(who)")
+            }
+            XCTAssertFalse(try error(plain, request).contains("agent's pane"), "the person's own shell may")
+        }
+        XCTAssertEqual(try error(plain, ["action": "queue_evidence_read", "id": "qaaaa", "name": "a.txt", "cwd": fixture.workspace]), "")
+    }
+
     /// A plan's `lead:` may be a name, which another pane can have by the time it's added.
     func testAClosedProposersPlanHasNoLead() throws {
         func rename(_ pane: String, _ name: String) throws {

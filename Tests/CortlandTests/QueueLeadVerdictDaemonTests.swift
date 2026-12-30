@@ -536,6 +536,31 @@ while True:
                        "\(id) isn't waiting on a question (it's done)")
     }
 
+    /// An accept refused for its commit (expect_commit) isn't you acting: the
+    /// lead still has the verdict, and its reply counts. One that isn't is.
+    func testAnAcceptRefusedForItsCommitLeavesTheVerdictWithTheLead() throws {
+        try startDaemon()
+        let lead = try openLead()
+        let (id, key) = try toTheLead(lead)
+        func accept(_ commit: String) throws -> [String: Any] {
+            try askControlSocket(controlSocketPath, ["action": "queue_accept", "id": id, "cwd": repo.path, "expect_commit": commit])
+        }
+        let path = Queue.itemPath(Queue.queueDir(repo.path), id), before = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(error(try accept(String(repeating: "a", count: 40))).hasPrefix("Nothing was accepted: \(id)'s branch "))
+        XCTAssertTrue(error(try accept("main")).hasPrefix("Invalid argument: expect_commit"))
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), before)
+        XCTAssertTrue(Queue.leadHasVerdict(item(id)))
+        XCTAssertEqual(try from(lead, ["action": "queue_send_back", "id": id, "for": key, "text": "Only rename it."])["ok"] as? Bool, true)
+
+        // Its next verdict, or yours: the commit it's at is accepted, and the lead's late reply isn't.
+        try report(id, 4)
+        let head = try XCTUnwrap(try ctlJSON(["queue", "show", id])["head"]?.stringValue)
+        XCTAssertEqual(try accept(head)["ok"] as? Bool, true)
+        XCTAssertEqual(item(id).acceptedCommit, head)
+        XCTAssertEqual(item(id).acceptedBy, "you")
+        XCTAssertEqual(item(id).leadAsked, "")
+    }
+
     func testNoReplyInTimeMakesItYours() throws {
         try startDaemon(queue: "lead_timeout = \"3s\"\n")
         let lead = try openLead()
