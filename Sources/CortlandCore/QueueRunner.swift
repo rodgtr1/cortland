@@ -130,6 +130,56 @@ public struct QueueRunnerStore: Sendable {
     }
 }
 
+/// The repositories with open work, for each cortlandd (its socket):
+/// queue-roots.json, {socket: {root: what git and GitHub last said of its
+/// accepted work}} (Queue.overviewFact). How queue_overview knows them after a
+/// restart. Being in it starts nothing: that's QueueRunnerStore's.
+public struct QueueRootStore: Sendable {
+    public typealias Facts = [String: JSONValue]
+    public let path: String
+
+    /// Empty: ~/.config/cortland/queue-roots.json, beside queue-runners.json.
+    public init(path: String = "") {
+        self.path = path.isEmpty
+            ? (NSHomeDirectory() as NSString).appendingPathComponent(".config/cortland/queue-roots.json") : path
+    }
+
+    private func load() -> [String: JSONValue] {
+        guard let data = FileManager.default.contents(atPath: path) else { return [:] }
+        return (try? JSONDecoder().decode([String: JSONValue].self, from: data)) ?? [:]
+    }
+
+    /// Each root with its facts. The first time this cortlandd asks, those
+    /// whose runner it was running (`runners`).
+    public func roots(daemon: String, runners: QueueRunnerStore) -> [String: Facts] {
+        guard let mine = load()[daemon]?.objectValue else {
+            return Dictionary(uniqueKeysWithValues: runners.roots(daemon: daemon).map { ($0, [:]) })
+        }
+        return mine.mapValues { $0.objectValue ?? [:] }
+    }
+
+    /// Puts `root` on the list with its facts, or takes it off (nil). Writes only a change.
+    public func set(root: String, daemon: String, facts: Facts?) -> Result<Void, QueueError> {
+        var all = load()
+        let before = all[daemon]?.objectValue
+        var mine = before ?? [:]
+        mine[Queue.cleanPath(root)] = facts.map { .object($0) }
+        // An empty list is written too: it says the runners were picked up.
+        if mine == before { return .success(()) }
+        all[daemon] = .object(mine)
+        do {
+            try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
+                                                    withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            try AtomicFile.replace(URL(fileURLWithPath: path), with: encoder.encode(all), permissions: 0o600)
+        } catch {
+            return .failure(QueueError("couldn't write \(path): \(error.localizedDescription)"))
+        }
+        return .success(())
+    }
+}
+
 extension Queue {
     /// A time as the queue writes it ("…Z", with or without ms); nil for anything else.
     public static func time(_ s: String) -> Date? { clockTime(s) }

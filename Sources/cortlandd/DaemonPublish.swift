@@ -707,7 +707,7 @@ extension DaemonServer {
     func withPublish(_ root: String, _ integration: [String: JSONValue]) -> [String: JSONValue] {
         var v = integration
         let unit = integration["unit"]?.stringValue ?? "", accepted = integration["accepted"]?.objectValue ?? [:]
-        if queueRunners[root]?.fixBranches[accepted["branch"]?.stringValue ?? ""] != nil,
+        if queueFixes[root]?.branches[accepted["branch"]?.stringValue ?? ""] != nil,
            let it = QI.itemOf(Queue.queueDir(root), accepted["item"]?.stringValue ?? "") {
             let pane = queueFixPane(unit, it)
             if !pane.isEmpty { v["fix_pane"] = .string(pane) }

@@ -847,6 +847,30 @@ final class QueuePanelTests: XCTestCase {
                        ["Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop"])
     }
 
+    /// The card offers what its PR's entry in All does: Refresh, and a push at work.
+    func testAStackReadyCardHasRefreshAndSaysAPushIsAtWork() throws {
+        let d = FakeDaemon()
+        func stack(_ view: [String: Any]) -> [String: Any] {
+            ["id": "s2222", "title": "Parser", "items": ["q1"], "ready": ["branch": "queue/s2222", "commit": "abc", "base": "def"],
+             "integration": ["unit": "s2222"].merging(view) { $1 }]
+        }
+        let pr: [String: Any] = ["url": "https://github.com/a/b/pull/7", "number": 7]
+        for (view, title, on) in [(["status": "unknown", "next_action": "refresh", "pr": pr], "Refresh", true),
+                                  (["status": "not_published", "next_action": "open_pr", "publishing": true], "Opening PR\u{2026}", false),
+                                  (["status": "outstanding", "next_action": "push_to_pr", "publishing": true, "pr": pr],
+                                   "Updating PR\u{2026}", false)] as [([String: Any], String, Bool)] {
+            let (vc, _) = panel(d, items: [["id": "q1", "state": "done", "title": "One", "stack": "s2222"]], stacks: [stack(view)],
+                                status: ["gh": true])
+            let b = try XCTUnwrap(button(vc.view, title), title)
+            XCTAssertEqual(b.isEnabled, on, title)
+            guard on else { continue }
+            d.asked = []
+            b.performClick(nil)
+            XCTAssertEqual(d.asked.first as NSDictionary?,
+                           ["action": "queue_list", "stack": "s2222", "refresh": true, "cwd": "/r/repo"] as NSDictionary)
+        }
+    }
+
     func testAStackReadyCardPublishesWithWhatItShowed() {
         let d = FakeDaemon()
         let (vc, spy) = panel(d, items: [["id": "q1", "state": "done", "title": "One", "stack": "s1"]],

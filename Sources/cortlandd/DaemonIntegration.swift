@@ -67,6 +67,23 @@ struct QueueRefs {
     func onOrigin(_ b: String) -> Bool { !b.isEmpty && names.contains("refs/remotes/origin/" + b) }
 }
 
+/// Watching a repository's open PRs: one round at a time, and one more after
+/// it for what was asked meanwhile. Apart from its runner: a repository that's
+/// only on the list of those with open work has its PRs watched too.
+struct QueuePrWatch {
+    var working = false
+    var again = false
+    var againOlderThan: Int64 = -1
+    /// When the next round is due (0: no PR is open).
+    var nextMs: Int64 = 0
+    /// In `queuePrLine`, for answers older than `lineOlderThan`.
+    var inLine = false
+    var lineOlderThan: Int64 = -1
+
+    /// The shorter of two `olderThanMs`; -1 is only those due.
+    static func shorter(_ a: Int64, _ b: Int64) -> Int64 { a < 0 ? b : b < 0 ? a : min(a, b) }
+}
+
 /// One round of watching a repository's open PRs.
 struct QueuePrRound {
     var changed = false
@@ -87,6 +104,8 @@ enum QI {
     static let activatedOlderThanMs: Int64 = 15 * 1000
     /// PRs due this soon are asked about along with one that's due now.
     static let togetherMs: Int64 = 10 * 1000
+    /// From one repository's round to the next one's, when several are due.
+    static let spreadMs = 2000
 
     static func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
@@ -318,6 +337,7 @@ enum QI {
             cache.locked {
                 let old = cache.heads[root] ?? QueueRemoteHeads()
                 // The same answer after a stale one is news too.
+                h.okAt = h.ok ? at : old.okAt
                 changed = changed || !old.asked || at - old.at > Queue.integrationFreshMs || old.ok != h.ok
                     || old.heads != h.heads || old.error != h.error
                 cache.heads[root] = h
@@ -347,6 +367,7 @@ enum QI {
                 let old = cache.prs[prKey(root, url)] ?? QueueRemotePr()
                 p.headSince = old.headSince != 0 && (!p.ok || old.headRefOid == p.headRefOid) ? old.headSince : at
                 p.failures = p.ok ? 0 : old.failures + 1
+                p.okAt = p.ok ? at : old.okAt
                 // GitHub may still answer for the commit before the one origin has.
                 let onOrigin = cache.heads[root]?.heads[p.headRefName] ?? ""
                 // Or with a job's old result, just after Re-run CI.
@@ -779,56 +800,88 @@ extension DaemonServer {
             guard let self else { return }
             self.queuePrWatch(root)  // what it found may have others to ask about, or a merge to record
             if !changed { return }
+            self.queueOverviewLook(root)
             self.queueChanged(root)
             self.queueTick(root)  // a merge it found may release an after_mode: merged item
         }
     }
 
     /// A round of watching `root`'s open PRs, unless one is under way (then
-    /// once more after it).
+    /// once more after it). At once: for what the person asks.
     func queuePrWatch(_ root: String, olderThanMs: Int64 = -1) {
         guard queueEnabled else { return }
         let cache = queueBG()
         if cache.locked({ cache.prPace }) <= 0 { return }
-        let run = queueRunner(root)
-        if run.prWorking {
-            run.prAgain = true
-            if olderThanMs >= 0 {
-                run.prAgainOlderThan = run.prAgainOlderThan < 0 ? olderThanMs : min(olderThanMs, run.prAgainOlderThan)
-            }
+        var watch = queuePrWatches[root] ?? QueuePrWatch()
+        defer { queuePrWatches[root] = watch }
+        if watch.working {
+            watch.again = true
+            watch.againOlderThan = QueuePrWatch.shorter(watch.againOlderThan, olderThanMs)
             return
         }
-        run.prWorking = true
+        watch.working = true
         inBackground({ QI.prRound(root, olderThanMs: olderThanMs, cache: cache) }) { [weak self] round in
             guard let self else { return }
-            let run = self.queueRunner(root)
-            run.prWorking = false
-            run.prNextMs = round.nextMs
+            self.queuePrWatches[root, default: QueuePrWatch()].working = false
+            self.queuePrWatches[root]?.nextMs = round.nextMs
             for (unit, commit) in round.merged { self.queuePrMerged(root, def: round.def, unit: unit, commit: commit) }
+            self.queueOverviewSeen(root)
             if round.changed || !round.merged.isEmpty {
+                self.queueOverviewLook(root)
                 self.queueChanged(root)
-                self.queueTick(root)  // a merge may release an after_mode: merged item
+                // A merge may release an after_mode: merged item. A repository
+                // that's only on the list has no runner, and isn't given one.
+                if self.queueRunners[root] != nil { self.queueTick(root) }
             }
-            if run.prAgain {
-                run.prAgain = false
-                let older = run.prAgainOlderThan
-                run.prAgainOlderThan = -1
-                self.queuePrWatch(root, olderThanMs: older)
+            if let watch = self.queuePrWatches[root], watch.again {
+                self.queuePrWatches[root]?.again = false
+                self.queuePrWatches[root]?.againOlderThan = -1
+                self.queuePrWatch(root, olderThanMs: watch.againOlderThan)
             }
             self.queuePrSchedule()
         }
     }
 
-    /// A window came back: every repository's PRs not asked about lately.
+    /// The same in its turn: one repository starts at a time, the next a
+    /// moment later. For what the clock, a window or a restart asks.
+    func queuePrWatchSoon(_ root: String, olderThanMs: Int64 = -1) {
+        guard queueEnabled else { return }
+        var watch = queuePrWatches[root] ?? QueuePrWatch()
+        if watch.working { return queuePrWatch(root, olderThanMs: olderThanMs) }  // once it's done
+        watch.lineOlderThan = QueuePrWatch.shorter(watch.lineOlderThan, olderThanMs)
+        if !watch.inLine { queuePrLine.append(root) }
+        watch.inLine = true
+        queuePrWatches[root] = watch
+        queuePrWatchNext()
+    }
+
+    private func queuePrWatchNext() {
+        guard !queuePrLineWaits, !queuePrLine.isEmpty else { return }
+        queuePrLineWaits = true
+        queueAfter(Int(Double(QI.spreadMs) * integration.locked { integration.prPace })) { [weak self] in
+            self?.queuePrLineWaits = false
+            self?.queuePrWatchNext()
+        }
+        let root = queuePrLine.removeFirst()
+        let older = queuePrWatches[root]?.lineOlderThan ?? -1
+        queuePrWatches[root]?.inLine = false
+        queuePrWatches[root]?.lineOlderThan = -1
+        queuePrWatch(root, olderThanMs: older)
+    }
+
+    /// A window came back: every repository's PRs not asked about lately,
+    /// those with one open first. A queue in use may have one that's open again.
     func queuePrWatchAll() {
-        for root in queueRunners.keys { queuePrWatch(root, olderThanMs: QI.activatedOlderThanMs) }
+        let open = queuePrWatches.filter { $0.value.nextMs != 0 }.keys
+        let rest = queueRunners.keys.filter { !open.contains($0) }
+        for root in Array(open) + rest { queuePrWatchSoon(root, olderThanMs: QI.activatedOlderThanMs) }
     }
 
     /// The next round due, of any repository's.
     func queuePrSchedule() {
         var next: Int64 = 0
-        for q in queueRunners.values where !q.prWorking && q.prNextMs != 0 && (next == 0 || q.prNextMs < next) {
-            next = q.prNextMs
+        for w in queuePrWatches.values where !w.working && !w.inLine && w.nextMs != 0 && (next == 0 || w.nextMs < next) {
+            next = w.nextMs
         }
         prClockAt = next
         if next == 0 { return }
@@ -836,7 +889,9 @@ extension DaemonServer {
             guard let self, self.prClockAt == next else { return }
             self.prClockAt = 0
             let now = QI.nowMs()
-            for (root, q) in self.queueRunners where q.prNextMs != 0 && q.prNextMs <= now { self.queuePrWatch(root) }
+            for (root, w) in self.queuePrWatches where !w.working && !w.inLine && w.nextMs != 0 && w.nextMs <= now {
+                self.queuePrWatchSoon(root)
+            }
             self.queuePrSchedule()
         }
     }
@@ -860,7 +915,7 @@ extension DaemonServer {
             it.prDismissedCommit = rd.commit
             if case .failure(let e) = Queue.saveItem(qdir, it) { error = e.message }
         }
-        queueWatchFixes(root)
+        if queueRunners[root] != nil { queueWatchFixes(root) }
         DaemonLog.write(error.isEmpty ? "queue \(root): \(unit)'s PR was merged: its card is done"
                                       : "queue \(root): \(unit)'s merged PR wasn't recorded: \(error)")
     }

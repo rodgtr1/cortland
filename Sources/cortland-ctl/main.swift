@@ -180,6 +180,13 @@ struct CortlandCtl {
             } else if args.first == "queue" {
                 let result = response["result"] as? [String: Any] ?? [:]
                 switch args.dropFirst().first(where: { $0 != "--repo" }) ?? "" {
+                case "list" where args.contains("--all"):
+                    if args.contains("--json") {
+                        printJSON(result)
+                    } else {
+                        let text = QueueNext.overviewText(jsonValues(result), nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+                        FileHandle.standardOutput.write(Data(text.utf8))
+                    }
                 case "list": printJSON(result["items"] as? [Any] ?? [])
                 case "show": printJSON(result["item"] ?? [:])
                 case "new": print(result["file"] as? String ?? "")
@@ -864,6 +871,13 @@ struct CortlandCtl {
                     index += 1
                 }
             }
+        case "list" where args.contains("--all"):
+            // Every repository with open work, whichever this folder is in.
+            guard args.dropFirst().allSatisfy({ $0 == "--all" || $0 == "--json" }) else {
+                throw CLIError("queue list --all supports only --json")
+            }
+            if request["repo"] != nil { throw CLIError("queue list takes --repo or --all, not both") }
+            return ["action": "queue_overview"]
         case "list":
             request["action"] = "queue_list"
             var index = 1
@@ -876,7 +890,7 @@ struct CortlandCtl {
                     index += 1
                     request[String(a.dropFirst(2))] = args[index]
                 } else {
-                    throw CLIError("queue list supports only --state S, --stack s…, --refresh and --json")
+                    throw CLIError("queue list supports only --state S, --stack s…, --refresh, --json and --all")
                 }
                 index += 1
             }
@@ -1540,6 +1554,10 @@ struct CortlandCtl {
           queue proposal change <p…> [what to change] | queue proposal discard <p…>
                               yours, as the panel's Add, Change and Discard
           queue list [--state S] [--stack s…] [--json]     its items in panel order, as JSON
+          queue list --all [--json]
+                              every repository with open work: its runner, what needs you, and each open
+                              item's step, phase and PR as last known. Not from a sandboxed pane or a
+                              queue worker's
           queue show <id>                                  one item, its spec too, as JSON
           queue ready <id|stack> | unready <id>            draft → ready (approving its worker, review and
                               sandbox fields as they are) | back to draft before it starts

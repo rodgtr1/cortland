@@ -137,18 +137,10 @@ final class QueueRunner {
     // Publishing (DaemonPublish.swift, DaemonIntegration.swift).
     /// Open PR / Update PR under way, or failed with nobody left to tell, by unit.
     var publishes: [String: QueuePublishRun] = [:]
-    /// The round of watching its open PRs: under way, again after it, when next due.
-    var prWorking = false
-    var prAgain = false
-    var prAgainOlderThan: Int64 = -1
-    var prNextMs: Int64 = 0
     /// Each unit's integration status as the last queue_list read it.
     var viewStatus: [String: String] = [:]
-    /// Fixes being started, by unit; and the branches with one started, each
-    /// as last looked at (DaemonStartFix.swift).
+    /// Fixes being started, by unit (DaemonStartFix.swift).
     var fixStarting: Set<String> = []
-    var fixBranches: [String: QueueFixWatch] = [:]
-    var fixWatching = false
     /// Merge checks under way, by unit (DaemonCandidate.swift).
     var candidates: [String: QueueCandidateRun] = [:]
 
@@ -264,6 +256,7 @@ extension DaemonServer {
     /// task, and those whose runner you started on this cortlandd.
     func queueLoadRoots() {
         guard queueEnabled else { return }
+        queueOverviewLoad()
         var roots: [String] = []
         for t in tasks.values where !t.done && !t.queueRoot.isEmpty && !roots.contains(t.queueRoot) { roots.append(t.queueRoot) }
         for root in queueRunnerStore.roots(daemon: config.socketPath) where !roots.contains(root) { roots.append(root) }
@@ -281,6 +274,9 @@ extension DaemonServer {
         pushStateEvent(ev)
         publishQueueEvent(root: root, needs: needs)
         queueLeadsChanged(root)
+        queueOverviewTouch(root)
+        // An open PR's next step goes by its items, its fix and its push too.
+        if queueSeen[root]?.entry["prs"] != nil { queueOverviewLook(root) }
     }
 
     func queueNeedsYou(_ root: String, _ item: QueueItem, pane: String, kind: String = "", reason: String = "") {
@@ -427,12 +423,16 @@ extension DaemonServer {
     func queueConfigChanged() {
         queueRunners.keys.forEach(queueLeadsChanged)
         guard queueEnabled else { return }
+        queueOverviewLoad()
         for (root, run) in queueRunners where run.on { queueTick(root) }
     }
 
     /// A window attached: what waited for one (starts, resumes) goes on.
     func queueWindowAttached() {
-        guard queueEnabled, !queueRunners.isEmpty else { return }
+        guard queueEnabled else { return }
+        // Back at a window: open PRs not asked about lately are (DaemonIntegration.swift).
+        defer { queuePrWatchAll() }
+        guard !queueRunners.isEmpty else { return }
         queueStartClock()
         queueCheckLimits()
         queueRunHeldChecks()
@@ -440,8 +440,6 @@ extension DaemonServer {
             queueSweepGoneReviewers(root)
             queueTick(root)
         }
-        // Back at a window: open PRs not asked about lately are (DaemonIntegration.swift).
-        queuePrWatchAll()
     }
 
     /// What git says for a tick: the default branch, each local branch's

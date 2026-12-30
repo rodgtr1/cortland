@@ -236,11 +236,7 @@ extension Queue {
     }
 
     /// A step's time: "<1m", "12m", "1h 05m".
-    public static func stepTime(_ ms: Int64) -> String {
-        let mins = Swift.max(0, ms) / 60_000
-        if mins < 1 { return "<1m" }
-        return mins < 60 ? "\(mins)m" : "\(mins / 60)h \(mins % 60 < 10 ? "0" : "")\(mins % 60)m"
-    }
+    public static func stepTime(_ ms: Int64) -> String { QueueNext.stepTime(ms) }
 
     /// How long a step of the timeline took, or the one going on now has gone
     /// on; empty when that isn't known.
@@ -271,30 +267,15 @@ extension Queue {
         return parts.joined(separator: " · ")
     }
 
-    private static func stepName(_ now: [String: JSONValue]) -> String {
-        let round = now["round"]?.intValue ?? 1
-        return round > 1 ? "\(str(now, "text")) · round \(round)" : str(now, "text")
-    }
-
     /// The current step (`now`, or queue_list's `step`) in a line: "Being
     /// reviewed · round 2 · 3m (50m in all)".
     public static func stepLine(_ now: [String: JSONValue], at: Date = Date()) -> String {
-        if now.isEmpty { return "" }
-        let t = ms(at), since = msOf(str(now, "since")), began = msOf(str(now, "began"))
-        let own = since == 0 ? nil : Swift.max(0, t - since - (now["less_ms"]?.int64Value ?? 0))
-        var out = stepName(now)
-        if let own { out += " · " + stepTime(own) }
-        // The first step's own time is all there is.
-        if began != 0 && own.map(stepTime) != stepTime(t - began) {
-            out += own == nil ? " · \(stepTime(t - began)) in all" : " (\(stepTime(t - began)) in all)"
-        }
-        return out
+        QueueNext.stepLine(now, nowMs: ms(at))
     }
 
     /// The current step (`now`) with the whole item's time: "Being reviewed · round 2 · 50m so far".
     static func stepHeadline(_ now: [String: JSONValue], _ nowMs: Int64) -> String {
-        let began = msOf(str(now, "began"))
-        return stepName(now) + (began == 0 ? "" : " · \(stepTime(nowMs - began)) so far")
+        QueueNext.stepHeadline(now, nowMs: nowMs)
     }
 
     // MARK: - Times, in ms since 1970; 0 for one that isn't known
