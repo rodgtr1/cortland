@@ -65,6 +65,9 @@ class PaneSplitController: NSViewController {
             self, selector: #selector(paneSandboxChanged(_:)), name: .paneSandboxChanged, object: nil
         )
         NotificationCenter.default.addObserver(
+            self, selector: #selector(agentWorkChanged), name: .agentWorkChanged, object: nil
+        )
+        NotificationCenter.default.addObserver(
             self, selector: #selector(themeDidChange), name: .themeDidChange, object: nil
         )
     }
@@ -248,7 +251,12 @@ class PaneSplitController: NSViewController {
                 sandbox: sandbox,
                 refusals: TerminalViewController.refusals[pane.id] ?? Refusals()
             )
+            header.view.work = AgentWork.lines(pane.id)
         }
+    }
+
+    @objc private func agentWorkChanged() {
+        for (pane, header) in paneHeaders { header.view.work = AgentWork.lines(pane.id) }
     }
 
     private func findParentSplitView(for pane: PaneModel) -> NSSplitView? {
@@ -935,8 +943,9 @@ private final class PaneHeader {
 }
 
 /// "#482  reviewer" above a pane in a split tab, and a task pane's id, role,
-/// and status ("#482  tk3f9.2  reviewer   working"). Hover shows the full id;
-/// a click focuses the pane, as anywhere in it. A lead's status opens a menu of
+/// and status ("#482  tk3f9.2  reviewer   working"). Hover shows what its agent
+/// is doing and what it's for, and the full id over the short one, or anywhere
+/// when neither is known; a click focuses the pane, as anywhere in it. A lead's status opens a menu of
 /// what it leads, and a queue worker's "led by …" goes to its lead.
 final class PaneHeaderView: NSView {
     static let height: CGFloat = 24
@@ -957,6 +966,12 @@ final class PaneHeaderView: NSView {
     private(set) var sandboxPopover: NSPopover?
     private var refusals = Refusals()
     private var sandboxInfo = ""
+    private var idTip = ""
+    private var idWidth: CGFloat = 0
+    /// What the pane's agent is doing and what it's for (`AgentWork.lines`).
+    var work = "" {
+        didSet { if work != oldValue { showTooltips() } }
+    }
 
     init() {
         super.init(frame: .zero)
@@ -1041,8 +1056,20 @@ final class PaneHeaderView: NSView {
         sandboxBadge.toolTip = sandbox == nil ? nil
             : sandboxInfo + (refusals.hosts.isEmpty ? "" : "\nClick to see the hosts it was refused.")
         statusLabel.textColor = task.map { Self.color(for: $0.tone) } ?? AppTheme.mutedText
-        toolTip = "Pane id \(fullID)"
+        idWidth = ceil(NSAttributedString(string: "#\(shortID)", attributes: text.attributes(at: 0, effectiveRange: nil)).size().width)
+        idTip = "Pane id \(fullID)"
+        showTooltips()
         layer?.backgroundColor = Theme.shared.palette.mantle.cgColor
+    }
+
+    private func showTooltips() {
+        let tip = work.isEmpty ? idTip : work
+        if toolTip != tip { toolTip = tip }
+        label.removeAllToolTips()
+        // The short id keeps its own.
+        if !work.isEmpty {
+            label.addToolTip(NSRect(x: 0, y: 0, width: idWidth, height: Self.height), owner: self, userData: nil)
+        }
     }
 
     /// How far its network goes, and how many hosts it was refused.
@@ -1164,7 +1191,11 @@ private final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
-extension PaneHeaderView {
+extension PaneHeaderView: NSViewToolTipOwner {
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        idTip
+    }
+
     /// Working is yellow, waiting on the lead or reported is blue, accepted or
     /// exited 0 is green, and a failure or a worker that needs you is red.
     static func color(for tone: TaskTone) -> NSColor {

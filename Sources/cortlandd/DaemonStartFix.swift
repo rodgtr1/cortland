@@ -10,6 +10,8 @@ import Foundation
 /// open pane of the fix's agent.
 struct QueueFixWatch {
     var unit = ""
+    /// The unit's.
+    var title = ""
     var item = QueueItem()
     var mark = ""
     var pane = ""
@@ -381,9 +383,13 @@ extension DaemonServer {
     static func queueFixesStarted(_ qdir: String, _ items: [QueueItem]) -> [(fix: QueueFixWatch, gone: Bool)] {
         items.filter { !$0.fixStarted.isEmpty && $0.state == .done && !$0.branch.isEmpty }.map { it in
             let unit = Queue.unitIdOf(it, items)
-            let gone = Queue.isStackId(unit) ? QI.stackOf(qdir, unit)?.dismissed == it.branch
-                : items.contains { $0.id == unit && $0.prDismissed == it.branch && $0.prDismissedCommit == it.acceptedCommit }
-            return (QueueFixWatch(unit: unit, item: it), gone)
+            if Queue.isStackId(unit) {
+                let stack = QI.stackOf(qdir, unit)
+                return (QueueFixWatch(unit: unit, title: stack?.title ?? "", item: it), stack?.dismissed == it.branch)
+            }
+            let own = items.first { $0.id == unit }
+            let gone = own?.prDismissed == it.branch && own?.prDismissedCommit == it.acceptedCommit
+            return (QueueFixWatch(unit: unit, title: own?.title ?? "", item: it), gone)
         }
     }
 
@@ -423,12 +429,17 @@ extension DaemonServer {
                 moved = moved || before.mark != fix.mark || before.pane != fix.pane
             }
             branches[branch] = fix
+            if !fix.pane.isEmpty { pushFix(root, fix.unit) }  // said only when it's news
         }
+        // Its pane closed, or that fix is over: its line goes.
+        for (branch, before) in was where !before.pane.isEmpty && branches[branch]?.pane.isEmpty != false { pushFix(root, before.unit) }
         if branches.isEmpty {
             queueFixes[root]?.branches = [:]
         } else {
             queueFixes[root, default: QueueFixes()].branches = branches
         }
+        let ofPanes = { (fixes: [String: QueueFixWatch]) in fixes.mapValues { [$0.pane, $0.unit, $0.title] } }
+        if ofPanes(was) != ofPanes(branches) { agentWorkSoon() }
         // Its next step is another one, in the list of every repository too.
         if committed { queueOverviewLook(root) }
         queueFixWatchNext(root)
@@ -442,6 +453,8 @@ extension DaemonServer {
             guard let self, let fixes = self.queueFixes[root] else { return }
             self.queueFixes[root]?.watching = false
             guard self.queueEnabled else { return }
+            // A verify its agent stopped: the queue's clock may be at rest.
+            if fixes.branches.values.contains(where: { !$0.pane.isEmpty }) { self.gateLookAtWaits() }
             if self.queueKeepFixes(root, fixes.branches.values.map { ($0, false) }) {
                 if self.queueRunners[root] != nil { self.queueWatchFixes(root) }
                 self.queueChanged(root)

@@ -1,5 +1,6 @@
 import Cocoa
 import CortlandCore
+import CortlandDaemonProtocol
 import CortlandProof
 import CortlandTelemetryCore
 
@@ -49,7 +50,9 @@ extension AgentDashboardDelegate {
 /// the task, on the lead), repo and branch with cost and turns, what it last
 /// said, the files its turn changed (a link to them) and a context bar; a
 /// worker row keeps only its branch, cost and a thin bar. A click or Enter
-/// focuses the agent's pane. A worker cortlandd runs with no pane has a row
+/// focuses the agent's pane. An agent that says what it's doing has that as its
+/// status, and one Cortland knows the purpose of a line for it under that
+/// (`AgentWork`). A worker cortlandd runs with no pane has a row
 /// with a hollow dot: a click or Enter shows it in the agent view (a tab of its
 /// own, until you leave it), Cmd+Return keeps it in a tab, and Esc closes the
 /// view. Rows are updated in place by pane id, never reloaded wholesale.
@@ -129,6 +132,8 @@ final class AgentDashboardViewController: NSViewController {
         /// On a lead: its task's workers' proof cards kept after their panes
         /// closed, a line each.
         var workerProofs: [ProofCenter.Kept] = []
+        /// What its agent is doing and what it's for (`AgentWork.byPane`).
+        var work: [String: JSONValue] = [:]
     }
 
     /// A worker cortlandd runs with no pane, as the inbox lists it.
@@ -159,6 +164,7 @@ final class AgentDashboardViewController: NSViewController {
     /// would reset its tooltip tracking).
     private static let detailLabelTag = 0x5DE7A11   // "sidetail"
     private static let runningLabelTag = 0x5DE7A12
+    private static let workForLabelTag = 0x5DE7A13
 
     /// Identifier of a row's "N files changed" line, so a click can tell it
     /// landed there.
@@ -265,6 +271,12 @@ final class AgentDashboardViewController: NSViewController {
             self,
             selector: #selector(agentStateChanged),
             name: .riskWarningsChanged,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(agentStateChanged),
+            name: .agentWorkChanged,
             object: nil
         )
     }
@@ -506,7 +518,8 @@ final class AgentDashboardViewController: NSViewController {
             checks: VerifyModel.shared?.paneChecks ?? [:],
             headless: delegate?.agentDashboardHeadless(self) ?? [],
             risks: Self.riskSummaries(tabs),
-            refusals: TerminalViewController.refusals
+            refusals: TerminalViewController.refusals,
+            work: AgentWork.byPane
         )
         addProofs(&rows, tabs: tabs)
         apply(AgentInbox.sort(rows))
@@ -576,7 +589,8 @@ final class AgentDashboardViewController: NSViewController {
         checks: [UUID: VerifyModel.PaneChecks] = [:],
         headless: [HeadlessEntry] = [],
         risks: [UUID: RiskRowSummary] = [:],
-        refusals: [UUID: Refusals] = [:]
+        refusals: [UUID: Refusals] = [:],
+        work: [UUID: [String: JSONValue]] = [:]
     ) -> [Row] {
         func sandboxLabel(_ paneID: UUID, _ sandbox: PaneLaunch.SandboxState?) -> String? {
             sandbox.map { PaneHeaderView.sandboxLabel($0, refusals[paneID] ?? Refusals()) }
@@ -636,7 +650,8 @@ final class AgentDashboardViewController: NSViewController {
                     checks: checks[pane.id],
                     isActive: tab.isActive && tab.activePane?.id == pane.id,
                     statusBucket: bucket == stateBucket ? nil : stateBucket,
-                    risk: risk
+                    risk: risk,
+                    work: work[pane.id] ?? [:]
                 ))
             }
         }
@@ -672,7 +687,8 @@ final class AgentDashboardViewController: NSViewController {
                 isActive: entry.viewing,
                 headless: true,
                 headlessChecks: worker.checks,
-                statusBucket: bucket == stateBucket ? nil : stateBucket
+                statusBucket: bucket == stateBucket ? nil : stateBucket,
+                work: work[worker.paneID] ?? [:]
             ))
         }
         return rows
@@ -866,6 +882,11 @@ final class AgentDashboardViewController: NSViewController {
             let rowData = rows[row]
             (cell.viewWithTag(Self.detailLabelTag) as? NSTextField)?.stringValue = Self.statusText(rowData)
             (cell.viewWithTag(Self.runningLabelTag) as? NSTextField)?.stringValue = Self.runningText(rowData)
+            let workFor = Self.workForText(rowData)
+            if let label = cell.viewWithTag(Self.workForLabelTag) as? NSTextField, label.stringValue != workFor {
+                label.stringValue = workFor
+                label.toolTip = workFor
+            }
         }
     }
 
@@ -969,8 +990,9 @@ final class AgentDashboardViewController: NSViewController {
         return [title, "from \(kept.task?.label ?? kept.agent)", kept.row.line].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    /// "Needs input · 12s", "· reported" after a worker waiting on its lead,
-    /// then the task on a top row. Internal for unit tests.
+    /// "Needs input · 12s", or what it's doing in place of "Working" when it
+    /// says ("Running tests · 6m"), "· reported" after a worker waiting on its
+    /// lead, then the task on a top row. Internal for unit tests.
     static func statusText(_ row: Row, now: Date = Date()) -> String {
         if let kept = row.keptProof {
             return kept.task != nil || kept.tab.isEmpty ? "Pane closed" : "Pane closed · was in tab “\(kept.tab)”"
@@ -978,10 +1000,23 @@ final class AgentDashboardViewController: NSViewController {
         let bucket = row.statusBucket ?? row.bucket
         var status = bucketWord(bucket)
         if bucket != .approval && bucket != .quiet { status += " · \(elapsedString(since: row.since, now: now))" }
+        // One with no pane that's quiet hasn't started.
+        if bucket == .working || (bucket == .quiet && !row.headless) {
+            let doing = QueueNext.doingText(row.work["doing"]?.objectValue ?? [:], nowMs: Int64(now.timeIntervalSince1970 * 1000))
+            if !doing.isEmpty { status = doing }
+        }
         if let note = row.workerNote { status += " · \(note)" }
         // The task, once: on its lead, or on a worker whose lead isn't listed.
-        if row.depth == 0, let task = row.task { status += "  ·  \(task)" }
+        // A queue item's own is what the line under this says.
+        let said = ["working", "reviewing"].contains(row.work["for"]?.objectValue?["as"]?.stringValue)
+        if row.depth == 0, !said, let task = row.task { status += "  ·  \(task)" }
         return status
+    }
+
+    /// What it's for, "Working on qczcd · Stop the timeout"; empty when Cortland
+    /// doesn't know. Internal for unit tests.
+    static func workForText(_ row: Row, now: Date = Date()) -> String {
+        QueueNext.workForText(row.work, nowMs: Int64(now.timeIntervalSince1970 * 1000))
     }
 
     /// "cortland ⎇ main  ·  opus-4.8 · $0.36 · 7t": repo and branch, then the
@@ -1077,11 +1112,12 @@ extension AgentDashboardViewController: NSTableViewDelegate {
     }
 
     /// The lines a row shows below its title, in order.
-    private enum Line { case status, placeAndUsage, sandbox, reply, files, headlessChecks, risk, proof, workerProof(ProofCenter.Kept), contextBar }
+    private enum Line { case status, workFor, placeAndUsage, sandbox, reply, files, headlessChecks, risk, proof, workerProof(ProofCenter.Kept), contextBar }
 
     private static func lines(for row: Row) -> [Line] {
         let nested = row.depth > 0
         var lines: [Line] = [.status]
+        if !workForText(row).isEmpty { lines.append(.workFor) }
         if !placeAndUsageText(row).isEmpty { lines.append(.placeAndUsage) }
         if row.sandbox != nil { lines.append(.sandbox) }
         if row.lastReply != nil { lines.append(.reply) }
@@ -1106,7 +1142,7 @@ extension AgentDashboardViewController: NSTableViewDelegate {
         var height: CGFloat = (nested ? 3 : 5) + lineHeight(fonts.title) + (nested ? 5 : 8)
         for line in lines(for: row) {
             switch line {
-            case .status, .placeAndUsage, .sandbox: height += spacing + lineHeight(fonts.line)
+            case .status, .workFor, .placeAndUsage, .sandbox: height += spacing + lineHeight(fonts.line)
             case .reply: height += spacing + lineHeight(fonts.reply)
             case .files, .headlessChecks, .risk, .proof, .workerProof: height += spacing + lineHeight(SidebarText.font(11))
             case .contextBar: height += contextBarGap(nested: nested) + contextBarHeight(nested: nested)
@@ -1223,6 +1259,11 @@ extension AgentDashboardViewController: NSTableViewDelegate {
                 let status = label(Self.statusText(rowData), font: fonts.line, color: rowData.bucket == .quiet ? AppTheme.secondaryText : tone)
                 status.tag = Self.detailLabelTag
                 view = status
+            case .workFor:
+                let workFor = label(Self.workForText(rowData), font: fonts.line, color: AppTheme.secondaryText)
+                workFor.toolTip = workFor.stringValue
+                workFor.tag = Self.workForLabelTag
+                view = workFor
             case .placeAndUsage:
                 let usage = label(Self.placeAndUsageText(rowData), font: fonts.line, color: AppTheme.secondaryText)
                 usage.toolTip = rowData.usage.map(Self.telemetryTooltip)

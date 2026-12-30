@@ -702,15 +702,18 @@ extension DaemonServer {
         return out
     }
 
-    /// The integration view with the open pane of its fix's agent, and what
-    /// Open PR is doing for it, or why it failed.
+    /// The integration view with the open pane of its fix's agent and what
+    /// that's doing, and what Open PR is doing for it, or why it failed.
     func withPublish(_ root: String, _ integration: [String: JSONValue]) -> [String: JSONValue] {
         var v = integration
         let unit = integration["unit"]?.stringValue ?? "", accepted = integration["accepted"]?.objectValue ?? [:]
         if queueFixes[root]?.branches[accepted["branch"]?.stringValue ?? ""] != nil,
            let it = QI.itemOf(Queue.queueDir(root), accepted["item"]?.stringValue ?? "") {
             let pane = queueFixPane(unit, it)
-            if !pane.isEmpty { v["fix_pane"] = .string(pane) }
+            if !pane.isEmpty {
+                v["fix_pane"] = .string(pane)
+                v["fix_agent"] = .object(fixAgentNow(pane: pane))
+            }
         }
         guard let p = queueRunners[root]?.publishes[unit] else { return v }
         if p.working {

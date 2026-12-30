@@ -17,6 +17,8 @@ final class QueueOverviewModel {
     var onChange: (() -> Void)?
     /// The same, for the rail's badge.
     var onAttention: (() -> Void)?
+    /// What the agent of a unit's fix is doing changed, or nobody knows any more (nil).
+    var onFix: (((root: String, unit: String)?) -> Void)?
 
     /// Shown, or its badge is: refreshes only while either is true.
     var active = false { didSet { wake() } }
@@ -29,6 +31,8 @@ final class QueueOverviewModel {
     private(set) var loaded = false
 
     private var overview: [String: JSONValue] = [:]
+    /// What cortlandd last said of the fixes' agents, by root, then unit.
+    private var fixes: [String: [String: [String: JSONValue]]] = [:]
     private var dirty = true
     private var pendingRefresh = false
     private var asked = 0
@@ -38,20 +42,40 @@ final class QueueOverviewModel {
     private var holds = 0
     private var changedWhileHeld = false
     nonisolated(unsafe) private var clockTimer: Timer?
-    nonisolated(unsafe) private var observer: NSObjectProtocol?
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
     init(send: @escaping QueuePanelModel.Send = QueuePanelModel.liveSend, observeEvents: Bool = true) {
         self.send = send
         guard observeEvents else { return }
-        observer = NotificationCenter.default.addObserver(forName: .queueChanged, object: nil, queue: .main) { [weak self] _ in
+        observers.append(NotificationCenter.default.addObserver(forName: .queueChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.scheduleRefresh() }
-        }
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: .queueDoingChanged, object: nil, queue: .main) { [weak self] n in
+            let root = n.object as? String, unit = n.userInfo?["unit"] as? String
+            let agent = n.userInfo?["agent"] as? [String: JSONValue] ?? [:]
+            MainActor.assumeIsolated { self?.fixEvent(root: root, unit: unit, agent: agent) }
+        })
     }
 
     deinit {
         clockTimer?.invalidate()
-        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observers.forEach(NotificationCenter.default.removeObserver)
     }
+
+    /// As QueuePanelModel's; no `root` once cortlandd went, no `unit` for a worker's.
+    private func fixEvent(root: String?, unit: String?, agent: [String: JSONValue]) {
+        guard let root else {
+            fixes = [:]
+            onFix?(nil)
+            return
+        }
+        guard let unit else { return }
+        fixes[root, default: [:]][unit] = agent
+        onFix?((root, unit))
+    }
+
+    /// What the agent of a fix is at, newer than the list; nil when cortlandd hasn't said.
+    func fixAgent(_ root: String, _ unit: String) -> [String: JSONValue]? { fixes[root]?[unit] }
 
     /// "2 need you"; empty for none.
     var needsText: String { needsYou == 0 ? "" : needsYou == 1 ? "1 needs you" : "\(needsYou) need you" }

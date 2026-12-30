@@ -368,6 +368,8 @@ final class DaemonServer {
     var queueOverviewAsked = 0
     /// Which panes lead what in each repository's queue, as the window was last told.
     var queueLeadWork: [String: [QueueLeadWork]] = [:]
+    /// The titles of each one's unfinished items, by id, read with the leads.
+    var queueTitles: [String: [String: String]] = [:]
     /// Repositories whose leads are about to be looked at again.
     var queueLeadsStale: Set<String> = []
     /// When the queue's clock (timeouts, idle workers, gone workers) next
@@ -450,11 +452,25 @@ final class DaemonServer {
     /// Panes in line for a permit with `verify --wait`: kept out of a queue
     /// item's running time.
     var checkWaits: [String: CheckWait] = [:]
-    /// The checks queue items' workers run themselves, while they run.
+    /// The checks panes run themselves, while they run.
     var ownRuns: [Int: OwnRun] = [:]
     var ownRunNext = 0
     /// Items whose `queue_activity` event is on its way.
     var doingToPush: Set<QueueItemRef> = []
+    /// The same for a fix's agent, by the unit it fixes, and what the windows
+    /// were last told of each.
+    var fixesToPush: Set<QueueItemRef> = []
+    var fixPushed: [QueueItemRef: [String: JSONValue]] = [:]
+    /// The tests or build a worker runs itself, as its item's row was last to
+    /// say, and items whose row may have read one since.
+    var rowsSay: [QueueItemRef: AgentActivity.Tracker.Doing] = [:]
+    var rowsMaySay: Set<QueueItemRef> = []
+    /// What the window was last told of each pane's agent (`agent_work`), and
+    /// whether the next event is on its way.
+    var agentWorkTold: [String: [String: JSONValue]] = [:]
+    var agentWorkDue = false
+    /// A look for stopped checks is set (`ownChecksWatch`).
+    var ownChecksWatched = false
     /// How far a queue worker's checks were, as last pushed, by pane.
     var checksProgress: [String: [String: JSONValue]] = [:]
     /// The attached window leaves headless sessions' checks to cortlandd, even

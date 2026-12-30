@@ -41,6 +41,8 @@ public struct QueueTimelineLive: Sendable {
     /// What its worker is doing, {text, since}, its own checks that run too;
     /// empty when its agent doesn't say.
     public var doing: [String: JSONValue] = [:]
+    /// That's tests or a build it runs itself: `now` says it too.
+    public var doingOnRow = false
 
     public init() {}
 }
@@ -202,6 +204,7 @@ extension Queue {
 
     /// The step going on while checks run, whoever started them.
     public static let checksRunText = "Running the checks"
+    public static let checksWaitText = "Waiting for a checks slot"
 
     /// The first sentence of a text, without its markup, in one line of at
     /// most `max` characters.
@@ -774,7 +777,7 @@ private struct TimelineBuilder {
             // Its worker's own checks: what it did until then is the worker's.
             let since = max(m.from, live.ownWaitMs)
             add("done", fixing ? "Worker started on the fix" : "Worker started work", m.from, since, less: waited)
-            return current("Waiting for a checks slot", "Waiting for a checks slot", since)
+            return current(Queue.checksWaitText, Queue.checksWaitText, since)
         }
         let words: String
         switch fix {
@@ -796,6 +799,13 @@ private struct TimelineBuilder {
             put("doing", .object(["text": .string(nowText), "since": .string(Queue.isoOf(since))]))
         } else if !live.doing.isEmpty {
             put("doing", .object(live.doing))
+            let from = Queue.msOf(Queue.str(live.doing, "since"))
+            if live.doingOnRow && from != 0 {
+                // As with its own checks.
+                nowText = Queue.str(live.doing, "text")
+                since = from
+                less = 0
+            }
         }
     }
 

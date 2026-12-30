@@ -421,6 +421,7 @@ extension DaemonServer {
     }
 
     func pushTasksState() {
+        agentWorkSoon()
         guard windowClient != nil else { return }
         var ev = boundedTasksSnapshotJSON()
         ev["kind"] = .string("tasks")
@@ -428,6 +429,7 @@ extension DaemonServer {
     }
 
     func pushTaskChange(changed: TaskBoard.Task?, removedId: String? = nil) {
+        agentWorkSoon()  // whose worker a pane is
         guard windowClient != nil else { return }
         var ev: [String: JSONValue] = [
             "kind": .string("tasks"),

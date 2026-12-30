@@ -17,8 +17,8 @@ struct GateCall {
     var alive: () -> Bool = { true }
     /// `verify --wait` from the pane itself: the pane waits while this is in line.
     var waiter: ControlClient?
-    /// A queue item's worker checking its own work (`verify` from its pane),
-    /// and its place in `ownRuns` while those checks run.
+    /// A pane checking its own work (`verify` from that pane), and its place in
+    /// `ownRuns` while those checks run.
     var own: OwnRun?
     var ownRun = 0
     /// The checks' answer (a whole response), and how long the permit took.
@@ -36,7 +36,9 @@ struct CheckWait {
     var seen: Date
 }
 
-/// Checks a queue item's worker runs itself, for the item's timeline.
+/// Checks a pane runs itself: for what its agent is doing, and a queue item's
+/// worker's for the item's timeline. `root` and `workerId` are that worker's,
+/// empty for any other pane.
 struct OwnRun {
     var root = ""
     var workerId = ""
@@ -108,12 +110,14 @@ extension DaemonServer {
             }
             self.replyControl(c, out)
         }
+        if callerPane == pane { call.own = OwnRun(pane: pane, waiter: call.waiter) }
         var ownItem: QueueItem?
         if let ref = taskOfWorker(paneId: pane), let t = tasks[ref.id], !t.queueRoot.isEmpty,
            case .success(let item) = Queue.loadItem(Queue.queueDir(t.queueRoot), queueTaskItem(t)),
            item.workerId == t.workers[ref.index].id {
             ownItem = item
-            if callerPane == pane { call.own = OwnRun(root: t.queueRoot, workerId: item.workerId, pane: pane, waiter: call.waiter) }
+            call.own?.root = t.queueRoot
+            call.own?.workerId = item.workerId
         }
         let full: (String) -> Void = { [weak self, call] _ in
             self?.gatedFull(call, client: fd, pane: pane, label: label, wait: wait)
@@ -190,7 +194,7 @@ extension DaemonServer {
             let date = Date()
             checkWaits[call.pane] = CheckWait(since: date, seen: date)
             // The step is that wait now, not what its worker was doing.
-            if let own = call.own { queueChanged(own.root) }
+            if let own = call.own { ownChecksMoved(own) }
         }
         // Granted now (new, or joining checks that run): they start. A call
         // joining a waiting ticket starts with it.
@@ -311,13 +315,34 @@ extension DaemonServer {
         for c in calls {
             guard let waiter = c.waiter, let wait = checkWaits.removeValue(forKey: c.pane) else { continue }
             queueSkipCheckWait(c.pane, from: wait.since, to: Self.stillWaits(waiter) ? Date() : wait.seen)
-            if let own = c.own, !handedOff { queueChanged(own.root) }
+            if let own = c.own, !handedOff { ownChecksMoved(own) }
         }
     }
 
     private static func stillWaits(_ client: ControlClient) -> Bool { !client.closed && !isPeerHungUp(client.fd) }
 
     // MARK: - What the timeline says of the checks that run
+
+    /// A pane's own checks got in line, began or ended. Only a queue item's
+    /// worker's are its queue's news.
+    private func ownChecksMoved(_ run: OwnRun) {
+        ownChecksWatch()
+        agentChanged(pane: run.pane)
+        if !run.root.isEmpty { queueChanged(run.root) }
+    }
+
+    /// A verify that's stopped says nothing: looked for while any runs or is in line.
+    private func ownChecksWatch() {
+        guard !ownChecksWatched, !ownRuns.isEmpty || !checkWaits.isEmpty else { return }
+        ownChecksWatched = true
+        queueAfter(2000) { [weak self] in
+            guard let self else { return }
+            self.ownChecksWatched = false
+            if self.handedOff { return }
+            self.gateLookAtWaits()
+            self.ownChecksWatch()
+        }
+    }
 
     func ownRunBegin(_ call: inout GateCall, sinceMs: Int64) {
         guard var run = call.own, call.ownRun == 0 else { return }
@@ -326,15 +351,18 @@ extension DaemonServer {
         call.ownRun = ownRunNext
         ownRuns[call.ownRun] = run
         if handedOff { return }
-        pushDoing(pane: run.pane)
-        queueChanged(run.root)
+        ownRunSay(run)
     }
 
     func ownRunEnd(_ call: GateCall) {
         // After an upgrade, the new cortlandd says.
         guard let run = ownRuns.removeValue(forKey: call.ownRun), !handedOff else { return }
-        pushDoing(pane: run.pane)
-        queueChanged(run.root)
+        ownRunSay(run)
+    }
+
+    private func ownRunSay(_ run: OwnRun) {
+        if !run.root.isEmpty { pushDoing(pane: run.pane) }
+        ownChecksMoved(run)
     }
 
     /// Not once its verify was stopped, or its session ended.
@@ -351,7 +379,9 @@ extension DaemonServer {
             if let wait = checkWaits[pane] { live.ownWaitMs = Int64(wait.since.timeIntervalSince1970 * 1000) }
             live.ownRunMs = ownRuns.values.filter { $0.root == root && $0.workerId == it.workerId && ownRunLive($0) }
                 .map(\.sinceMs).min() ?? 0
-            live.doing = findSession(paneId: pane).map(doingNow) ?? [:]
+            let session = findSession(paneId: pane)
+            live.doing = session.map(doingNow) ?? [:]
+            live.doingOnRow = session?.activity.doing?.kind.onRows ?? false
         } else if it.state == .checking {
             live.waitsForSlot = !queueCheckWait(root, it.id).isEmpty
             live.waitsForWindow = queueRunners[root]?.windowWaiting[it.id] != nil
@@ -377,13 +407,12 @@ extension DaemonServer {
         roots.forEach { queueChanged($0) }
     }
 
-    /// From the queue's clock: a wait whose caller went (its verify was
-    /// stopped) ended when it was last seen.
+    /// From the queue's clock, and with the look at the fixes: a wait whose
+    /// caller went (its verify was stopped) ended when it was last seen.
     func gateLookAtWaits() {
         for (id, run) in ownRuns where !ownRunLive(run) {
             ownRuns[id] = nil
-            pushDoing(pane: run.pane)
-            queueChanged(run.root)
+            ownRunSay(run)
         }
         let date = Date()
         for (pane, wait) in checkWaits {
@@ -396,6 +425,7 @@ extension DaemonServer {
             } else {
                 checkWaits[pane] = nil
                 queueSkipCheckWait(pane, from: wait.since, to: wait.seen)
+                agentChanged(pane: pane)
                 if let ref = taskOfWorker(paneId: pane), let root = tasks[ref.id]?.queueRoot, !root.isEmpty { queueChanged(root) }
             }
         }
