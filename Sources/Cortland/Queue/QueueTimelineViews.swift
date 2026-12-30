@@ -395,12 +395,15 @@ final class QueueStepsView: NSView {
 final class QueueFoldRow: NSView {
     private let name, words: NSTextField
     private let head: QueuePressView
+    /// Where the name starts: after the chevron and a gap. Its frame isn't set
+    /// yet when the row first lays out.
+    private static let chevronSize: CGFloat = 16, nameX = chevronSize + 6
     private var beside: [NSLayoutConstraint] = [], below: [NSLayoutConstraint] = []
 
     override func layout() {
         super.layout()
         guard bounds.width > 0, let line = words.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 10_000)) else { return }
-        let fits = words.stringValue.isEmpty || name.frame.minX + name.intrinsicContentSize.width + 12 + ceil(line.width) <= bounds.width
+        let fits = words.stringValue.isEmpty || Self.nameX + name.intrinsicContentSize.width + 12 + ceil(line.width) <= bounds.width
         guard fits == below.first?.isActive else { return }
         NSLayoutConstraint.deactivate(fits ? below : beside)
         NSLayoutConstraint.activate(fits ? beside : below)
@@ -417,7 +420,7 @@ final class QueueFoldRow: NSView {
         translatesAutoresizingMaskIntoConstraints = false
 
         let divider = QueueDivider()
-        let chevron = QueueStepMark(.fold(open: open), size: 16)
+        let chevron = QueueStepMark(.fold(open: open), size: Self.chevronSize)
         head.setAccessibilityLabel([title, open ? "" : summary].filter { !$0.isEmpty }.joined(separator: ", "))
         head.setAccessibilityExpanded(open)
         for v in [chevron, name, words] {
@@ -436,7 +439,7 @@ final class QueueFoldRow: NSView {
             head.trailingAnchor.constraint(equalTo: trailingAnchor),
             chevron.leadingAnchor.constraint(equalTo: head.leadingAnchor),
             chevron.centerYAnchor.constraint(equalTo: name.centerYAnchor),
-            name.leadingAnchor.constraint(equalTo: chevron.trailingAnchor, constant: 6),
+            name.leadingAnchor.constraint(equalTo: head.leadingAnchor, constant: Self.nameX),
             name.topAnchor.constraint(equalTo: head.topAnchor, constant: SidebarText.size(9)),
             body.topAnchor.constraint(equalTo: head.bottomAnchor),
             body.leadingAnchor.constraint(equalTo: leadingAnchor),

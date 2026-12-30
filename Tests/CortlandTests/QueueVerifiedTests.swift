@@ -358,6 +358,22 @@ final class QueueVerifiedTests: XCTestCase {
                                              "\(Self.model) approved 5fb73d5", "Worker reported", "\u{2022}", "2 files, and its report"])
         XCTAssertEqual(SidebarPanelFixtures.all(try row(vc), NSButton.self).map(\.title), ["Output", "Read review", "Files", "Read report"])
 
+        // A summary that nearly fits beside the row's name goes under it, on one line and inside the row.
+        for wide in [false, true] {
+            let vc = open(approved(["checks": "none"], without: ["checks_explain", "checks_results", "check_attempts"]), wide: wide)
+            let row = try row(vc), texts = SidebarPanelFixtures.all(row, NSTextField.self).filter { !$0.stringValue.isEmpty }
+            XCTAssertEqual(texts.map(\.stringValue), ["How this was verified", "reviewed by Neon · 2 files"])
+            let name = texts[0].convert(texts[0].bounds, to: row), words = texts[1].convert(texts[1].bounds, to: row)
+            let head = try XCTUnwrap(SidebarPanelFixtures.all(row, QueuePressView.self).first), at = head.convert(head.bounds, to: row)
+            XCTAssertEqual(words.height, try XCTUnwrap(texts[1].cell).cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 10_000)).height,
+                           accuracy: 1, "one line, wide \(wide)")
+            XCTAssertGreaterThanOrEqual(words.minY, at.minY + SidebarText.size(9) - 1, "wide \(wide)")
+            if !wide {
+                XCTAssertLessThanOrEqual(words.maxY, name.minY + 1, "under the name")
+                XCTAssertEqual(words.minX, name.minX, accuracy: 1)
+            }
+        }
+
         // Being reviewed: not yours yet, so no card, and nothing to know.
         let reviewing = open(approved(["agent_review": "reviewing"], without: ["verdict", "verdict_label", "verdict_text", "reviews"]), wide: false)
         XCTAssertEqual(reviewing.model.view["needs"]?.arrayValue?.count, 0)
