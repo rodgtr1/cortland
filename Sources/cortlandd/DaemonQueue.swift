@@ -695,6 +695,11 @@ extension DaemonServer {
             o["checks_explain"] = .object(QueueExplain.checksExplain(item: o, last: last, attempts: attempts, facts: f))
             return o
         }
+        /// How it was verified: from what's here already, so no git and no more files.
+        func verified(_ o: [String: JSONValue], _ it: QueueItem, _ last: [String: JSONValue], whole: Bool) -> JSONValue {
+            .object(Queue.verification(o, last: last, reviewMode: Queue.reviewModeOf(it, configured: queueSettings.review).rawValue,
+                                       whole: whole))
+        }
         if show {
             guard let it = byId[id] else {
                 replyControl(client, ipcFail("No queue item \(id) in \(root)"))
@@ -703,6 +708,9 @@ extension DaemonServer {
             var o = annotated(it, body: true)
             let report = (qdir as NSString).appendingPathComponent("reports/\(it.id).md")
             if let text = try? String(contentsOfFile: report, encoding: .utf8), !text.isEmpty { o["report"] = .string(text) }
+            if let claims = try? JSONDecoder().decode([String: JSONValue].self, from: Data(it.reportClaims.utf8)), !claims.isEmpty {
+                o["report_claims"] = .object(claims)
+            }
             let evidence = Queue.evidence(qdir, it.id)
             if !evidence.isEmpty { o["evidence"] = .array(evidence.map(\.json)) }
             // The last checks, one entry each; every run of them; each review's verdict.
@@ -800,7 +808,9 @@ extension DaemonServer {
                 }
                 self.queueChecksFacts(root, it, items: items) { [weak self] f, last, n in
                     guard let self, !client.closed else { return }
-                    self.replyControl(client, ipcOk(["item": .object(explained(o, f, last, n))]))
+                    var o = explained(o, f, last, n)
+                    o["verification"] = verified(o, it, last, whole: true)
+                    self.replyControl(client, ipcOk(["item": .object(o)]))
                 }
             }
             return
@@ -822,6 +832,7 @@ extension DaemonServer {
                 o = explained(o, ["worker_pane": .bool(!queueWorkerPane(it).isEmpty),
                                   "updating": .bool(queueRunners[root]?.updating.contains(it.id) ?? false)], last, n)
             }
+            o["verification"] = verified(o, it, last, whole: false)
             out.append(.object(o))
             if !it.stack.isEmpty && !stackIds.contains(it.stack) { stackIds.append(it.stack) }
         }
@@ -831,8 +842,9 @@ extension DaemonServer {
             let def = facts.defaultBranch
             // A ready or held card: what stackReadyJSON says, with what git knows
             // of its branch (Publishing adds the rest).
+            let reviewMode = Queue.reviewModeOf(QueueItem(), configured: self.queueSettings.review).rawValue
             func readyJSON(_ rd: QueueStackReady) -> [String: JSONValue] {
-                var ro = Queue.stackReadyJSON(rd, items: items)
+                var ro = Queue.stackReadyJSON(rd, items: items, reviewMode: reviewMode)
                 let exists = facts.tips[rd.branch] != nil
                 ro["exists"] = .bool(exists)
                 ro["merged"] = .bool(exists && facts.merged.contains(rd.branch))

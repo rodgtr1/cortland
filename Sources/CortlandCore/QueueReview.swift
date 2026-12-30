@@ -590,17 +590,17 @@ extension Queue {
     public static func reviewerPart(_ it: QueueItem, checks: String, evidence: String = "") -> String {
         let base = it.base.isEmpty ? "<base>" : it.base
         let branch = it.branch.isEmpty ? "HEAD" : it.branch
-        var part = "Review queue item \(it.id), as the request above describes it: you are its reviewer, not its "
-            + "worker. A worker did it on branch \(branch), started from \(base); this worktree is that branch.\n"
+        var part = "Review queue item \(it.id), as the request above describes it: you are its reviewer. A "
+            + "worker did it on branch \(branch), started from \(base); this worktree is that branch.\n"
             + "Read the change itself: git diff \(base)...\(branch) (and git log \(base)..\(branch)), and the code around it. "
-            + "Judge it against the spec above and what it's done when. Don't go by the worker's report "
-            + "or its commit messages: check the work, with fresh eyes.\n"
-            + "Ask what happens right after the changed step, and when it's quick with what's built, try the situation the person described, through to the end, not only the part that changed (leave no files or processes behind, and never touch the person's running Cortland). Say in your sign-off what you tried, or that you only read it: trying nothing is no reason for send_back or needs_you.\n"
+            + "Judge it against the spec above and what it's done when. Don't go by the worker's report, "
+            + "its list or its commit messages: check the work.\n"
+            + "Ask what happens right after the changed step, and when it's quick with what's built, try the situation the person described, through to the end, not only the part that changed (leave no files or processes behind, and never touch the person's running Cortland). List what you tried, or that you only read it: trying nothing is no reason for send_back or needs_you.\n"
         let c = checks.trimmingCharacters(in: .whitespacesAndNewlines)
         part += "Checks: \(c.isEmpty ? "none ran" : c)\n"
         if !evidence.isEmpty {
             part += "Evidence: the worker's screenshots, recordings and other evidence are in \(evidence) (you can "
-                + "read it, not change it). For a change to the interface, look at them: they're how you see it.\n"
+                + "read it, not change it). For a change to the interface, look at them.\n"
         }
         let weakened = weakenedText(it)
         if !weakened.isEmpty {
@@ -615,25 +615,25 @@ extension Queue {
         part += fixOrigin(it)
         let id = it.id
         part += "Don't change anything: no edits, commits, checkouts, merges or pushes. You may run read-only "
-            + "commands and the tests, leaving no new files. Cortland records the branch and the worktree as your "
-            + "review starts: if either has changed when you give your verdict, it isn't acted on and goes to the "
-            + "person.\n"
+            + "commands and the tests, leaving no new files. If the branch or the worktree has changed when you give "
+            + "your verdict, it isn't acted on and goes to the person.\n"
             + "Keep the bar high for real bugs: always flag a regression this change introduced, or a requirement of the "
             + "spec it misses, however many fixes came before.\n"
             + "Before you add a fix item, check for drift, above all when this item is itself a fix or the stack already "
-            + "has follow-ups: pause and compare what you found with the original task's intent. If it's an edge case "
-            + "that was there before this work, or a cleanup beside the original goal, don't chain another fix onto the "
-            + "stack, where it holds up the PR. It's no reason to send the work back either: if nothing else is left, "
-            + "give accept. Note it briefly in the sign-off, so the person can decide whether to queue it separately.\n"
-            + "Give exactly one verdict, with cortland-ctl queue verdict \(id) <verdict> \"<text>\":\n"
-            + "- accept: it does what the spec asks. The text is a short sign-off: what you checked and why it passes.\n"
+            + "has follow-ups: compare what you found with the original task's intent. If it's an edge case that was there "
+            + "before this work, or a cleanup beside the goal, don't chain another fix onto the stack, nor send the work "
+            + "back for it: if nothing else is left, give accept. Note it briefly in the sign-off.\n"
+            + "Give exactly one verdict, with cortland-ctl queue verdict \(id) <verdict> \"<text>\" --claims -. What you ran "
+            + "or looked at goes in the list on stdin, not in the text too: \(claimsForm).\n"
+            + "- accept: it does what the spec asks. The text is a sign-off of at most two sentences: what you judged, "
+            + "and any concern.\n"
             + "- follow_ups: it passes, but something the original task needs is left. First add each as a fix item, "
             + "cortland-ctl queue add --fix-of \(id) --test <each failing test> \"<what's left, where, how to tell it's fixed>\", then give "
-            + "follow_ups with a sign-off that names them. It's compared with the queue and the default branch first: "
-            + "if it isn't added because it may be known, compare the failing tests and causes, not titles, then do as "
-            + "it says: --distinct \"<why, naming each item>\" for another problem, --uncertain \"<what you saw>\" when "
+            + "follow_ups, its sign-off naming them. It's compared with the queue and the default branch first: "
+            + "if it isn't added because it may be known, compare the failing tests and causes, not titles: "
+            + "--distinct \"<why, naming each item>\" for another problem, --uncertain \"<what you saw>\" when "
             + "you can't tell, and the rest alone when part is known. Related fixes small enough to review in one sitting "
-            + "are one fix item. Write each in plain English: what goes wrong, and when. No labels or code phrases. "
+            + "are one item. Write each in plain English: what goes wrong, and when. No labels or code phrases. "
             + "When all that's left is known already, give accept, naming what has it: follow_ups needs an item you added. "
             + "Never leave a finding out: each is added or in your sign-off.\n"
             + "- send_back: it doesn't do what the spec asks yet. The text is your feedback to the worker: what's "
@@ -644,7 +644,7 @@ extension Queue {
             + "something you can't judge; and a change to the interface you can't see (no screenshots of it"
             + (evidence.isEmpty ? "" : " in \(evidence)") + "). The "
             + "text says what the person must decide.\n"
-            + "The verdict ends your review (your pane closes): don't report with cortland-ctl report, and don't ask "
+            + "The verdict closes your pane: don't report with cortland-ctl report, and don't ask "
             + "questions (a question is a needs_you)."
         return part
     }

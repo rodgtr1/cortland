@@ -1159,10 +1159,11 @@ extension DaemonServer {
     /// goes. True when an open wait took it.
     @discardableResult
     func workerEvent(child: String, type: String, exitCode: Int? = nil, state: String? = nil,
-                     text: String? = nil, envelope: String? = nil, tag: MailTag = MailTag()) -> Bool {
+                     text: String? = nil, envelope: String? = nil, tag: MailTag = MailTag(),
+                     claims: [String: JSONValue] = [:]) -> Bool {
         guard let lead = parentOf[child], !lead.isEmpty else { return false }
         // A queue worker's lead is the queue's runner, not a pane.
-        if queueWorkerEvent(child: child, type: type, state: state, exitCode: exitCode) { return false }
+        if queueWorkerEvent(child: child, type: type, state: state, exitCode: exitCode, claims: claims) { return false }
         var ev: [String: JSONValue] = [
             "type": .string(type),
             "pane_id": .string(child),
@@ -1537,16 +1538,32 @@ extension DaemonServer {
             )
 
         case "task_ask", "task_report":
+            let asking = action == "task_ask"
+            let notTheirs = QueueClaims(problems: ["only a queue item's worker can give one"])
             guard !caller.isEmpty, let (id, index) = callerTask, var task = tasks[id] else {
                 if windowClient != nil {
-                    forwardToWindow(client, request: req, callerPane: callerPane)
+                    guard !asking, req["claims"] != nil else {
+                        forwardToWindow(client, request: req, callerPane: callerPane)
+                        return
+                    }
+                    // A window's own worker: never a queue item's.
+                    let fd = client.fd
+                    forwardToWindow(client, request: req, callerPane: callerPane) { [weak self] reply in
+                        guard let self, let c = self.controlClients[fd], !c.closed else { return }
+                        var reply = reply
+                        if reply["ok"]?.boolValue == true {
+                            var result = reply["result"]?.objectValue ?? [:]
+                            Queue.noteClaims(&result, notTheirs)
+                            reply["result"] = .object(result)
+                        }
+                        self.replyControl(c, reply)
+                    }
                     return
                 }
                 replyControl(client, ipcFail("ask and report work only from a task's worker pane"))
                 return
             }
             guard !isBlank else { invalid(); return }
-            let asking = action == "task_ask"
             let kind = asking ? "question" : "report"
             let label = task.workers[index].label
             let leadId = task.leadPane.uuidString.lowercased()
@@ -1561,8 +1578,20 @@ extension DaemonServer {
             task.workers[index].status = asking ? "waiting on lead" : "reported"
             tasks[id] = task
             logToTask(id, from: label, to: "lead", kind: kind, text: text)
+            // What a queue item's worker says it ran, beside its report: no one
+            // else's is kept, and what's wrong in it is said, and stops nothing.
+            var claims: QueueClaims?
+            if !asking, let sent = req["claims"] {
+                let worker = task.workers[index], qdir = Queue.queueDir(task.queueRoot)
+                if !task.queueRoot.isEmpty, case .success(let item) = Queue.loadItem(qdir, worker.role),
+                   item.task == id, item.workerId == worker.id {
+                    claims = Queue.parseClaims(qdir, item.id, sent.stringValue ?? "")
+                } else {
+                    claims = notTheirs
+                }
+            }
             let waited = workerEvent(child: caller, type: kind, text: text,
-                                     envelope: delivered || queued ? envelope : nil)
+                                     envelope: delivered || queued ? envelope : nil, claims: claims?.kept ?? [:])
             if !asking {
                 checksWorkerReported(pane: caller)
                 lookAtWorkerFiles(caller, mayAsk: true)
@@ -1580,6 +1609,7 @@ extension DaemonServer {
                 result["queued"] = .bool(true)
                 result["note"] = .string("No agent is running in the lead's pane: the message is queued until one is")
             }
+            if let claims { Queue.noteClaims(&result, claims) }
             replyControl(client, ipcOk(result))
 
         case "task_proof":

@@ -921,8 +921,10 @@ extension DaemonServer {
     // MARK: - What workers send their lead
 
     /// A queue worker's event (its lead is the queue). True when it was one.
+    /// `claims`: the list that came with a report.
     @discardableResult
-    func queueWorkerEvent(child: String, type: String, state: String? = nil, exitCode: Int? = nil) -> Bool {
+    func queueWorkerEvent(child: String, type: String, state: String? = nil, exitCode: Int? = nil,
+                          claims: [String: JSONValue] = [:]) -> Bool {
         let root = queueRootOf(parentOf[child])
         guard !root.isEmpty else { return false }
         // A turn that's over, however it ended: what its sandbox's proxy saw in it
@@ -945,7 +947,7 @@ extension DaemonServer {
             if item.state == .blocked, Queue.apply(&item, .answer) { _ = Queue.saveItem(qdir, item) }
             queueEndDraft(root, item)  // no question waits now
             guard item.state == .running else { return true }
-            queueReportCommitted(root, item.id, task: t.id, report: lastLog("report"))
+            queueReportCommitted(root, item.id, task: t.id, report: lastLog("report"), claims: claims)
         case "question":
             let question = lastLog("question")
             if ["question", "sandbox"].contains(Queue.blockedKind(item)) {

@@ -159,8 +159,8 @@ final class QueuePanelTests: XCTestCase {
         let v = QueuePanel.view(items: [item("q1", "review", extra: ["weakened_text": .string(text)]), item("q2", "review")],
                                 stacks: [], nowMs: 0)
         let needs = (v["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
-        XCTAssertEqual(needs.first { $0["id"]?.stringValue == "q1" }?["weakened"]?.stringValue, text)
-        XCTAssertNil(needs.first { $0["id"]?.stringValue == "q2" }?["weakened"])
+        XCTAssertEqual(needs.first { $0["id"]?.stringValue == "q1" }?["exceptions"], .array([.string(text)]))
+        XCTAssertNil(needs.first { $0["id"]?.stringValue == "q2" }?["exceptions"])
     }
 
     func testAStackReadyForItsPRIsACardAndCounts() {
@@ -964,7 +964,8 @@ final class QueuePanelTests: XCTestCase {
                          ["round": 3, "action": "lead_escalated", "text": "A product choice.", "reply": "Keep both."]]
         d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
         vc.openDrawer("q1")
-        press(vc, "Agent review")
+        press(vc, "How this was verified")
+        button(vc.view.subviews.last!, "Read review")?.performClick(nil)
         let drawn = texts(vc.view.subviews.last!)
         XCTAssertTrue(drawn.contains("Lead, review 2: sent it back. Only rename it."), "\(drawn)")
         XCTAssertTrue(drawn.contains("Lead, review 3: left it to you. A product choice.\nFeedback it proposes: Keep both."), "\(drawn)")
@@ -1077,7 +1078,7 @@ final class QueuePanelTests: XCTestCase {
         d.replies["queue_show"] = ["ok": true, "result": ["item": [
             "id": "q1", "state": "review", "title": "R", "spec": "Do the thing.", "worktree": wt, "base": "main",
             "pane": pane.uuidString, "file": "/r/repo/.cortland/queue/q1.md", "checks": "fail",
-            "checks_explain": ["headline": "Checks failed: tests"], "verdict_label": "Changes requested",
+            "checks_explain": ["headline": "Checks failed: tests"], "verdict": "changes", "verdict_label": "Changes requested",
             "verdict_text": "Missing a test.", "review_model": "claude", "question": "Which?",
             "answers": [["by": "lead", "kind": "answer", "text": "The first."]],
         ] as [String: Any]]]
@@ -1085,7 +1086,8 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(vc.drawerId, "q1")
         XCTAssertEqual(vc.drawerItem?["spec"]?.stringValue, "Do the thing.")
         for closed in ["Do the thing.", "claude: Changes requested", "Status"] { XCTAssertFalse(texts(vc.view).contains(closed), closed) }
-        for row in ["Original request", "Agent review", "Checks"] { press(vc, row) }
+        for row in ["Original request", "How this was verified"] { press(vc, row) }
+        for link in ["Output", "Read review"] { button(vc.view.subviews.last!, link)?.performClick(nil) }
         let shown = texts(vc.view)
         for s in ["\u{2190} Back", "Do the thing.", "Checks failed: tests", "claude: Changes requested", "Missing a test.",
                   "Which?", "lead (answer): The first.", "Agent: Changes requested", "Review"].map({ $0 }) {
@@ -1125,11 +1127,11 @@ final class QueuePanelTests: XCTestCase {
             "verdict_text": verdict, "review_model": "opus", "weakened_tests": "allow", "weakened_text": weakened,
         ]
         let (vc, _) = panel(d, items: [it])
-        XCTAssertTrue(texts(vc.view).contains("\u{26A0} \(weakened)"), "\(texts(vc.view))")
+        XCTAssertTrue(texts(vc.view).contains(weakened), "\(texts(vc.view))")
         d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
         vc.openDrawer("q1")
         let shown = texts(vc.view)
-        XCTAssertTrue(shown.contains("\u{26A0} \(weakened)"), "\(shown)")
+        XCTAssertTrue(shown.contains(weakened), "\(shown)")
         XCTAssertTrue(shown.contains { $0.contains("weakened tests: an agent may accept them") }, "\(shown)")
     }
 
@@ -1182,11 +1184,12 @@ final class QueuePanelTests: XCTestCase {
         let it = try evidenceItem("q1")
         d.replies["queue_show"] = ["ok": true, "result": ["item": it]]
         vc.openDrawer("q1", readOnly: true)
-        // Closed, right after Report, with what's in it.
-        let closed = texts(vc.view).filter { !$0.isEmpty }, report = try XCTUnwrap(closed.firstIndex(of: "Report"))
-        XCTAssertEqual(closed[(report + 1)...(report + 2)], ["Evidence", "2 screenshots and 2 files"], "\(closed)")
+        // Closed; then what the worker reported, with what's in it.
+        XCTAssertFalse(texts(vc.view).contains("Worker reported"))
+        press(vc, "How this was verified")
+        XCTAssertTrue(texts(vc.view).contains("2 screenshots and 2 files, and its report"), "\(texts(vc.view))")
         XCTAssertTrue(views(vc.view, QueueEvidenceThumb.self).isEmpty)
-        press(vc, "Evidence")
+        button(vc.view.subviews.last!, "Files")?.performClick(nil)
         vc.view.layoutSubtreeIfNeeded()
         let shown = texts(vc.view)
 
@@ -1222,13 +1225,16 @@ final class QueuePanelTests: XCTestCase {
         let (vc, _) = panel(d, items: [["id": "q1", "state": "done", "title": "Plain"]])
         d.replies["queue_show"] = ["ok": true, "result": ["item": ["id": "q1", "state": "done", "title": "Plain", "report": "Done."]]]
         vc.openDrawer("q1")
+        press(vc, "How this was verified")
         let shown = texts(vc.view)
-        XCTAssertTrue(shown.contains("Report"), "\(shown)")
-        XCTAssertFalse(shown.contains("Evidence"), "\(shown)")
+        XCTAssertTrue(shown.contains("Its report"), "\(shown)")
+        XCTAssertNotNil(button(vc.view, "Read report"))
+        XCTAssertNil(button(vc.view, "Files"))
         XCTAssertTrue(views(vc.view, QueueEvidenceThumb.self).isEmpty)
         d.replies["queue_show"] = ["ok": true, "result": ["item": ["id": "q1", "state": "done", "title": "Plain", "evidence": [] as [Any]]]]
         vc.openDrawer("q1")
-        XCTAssertFalse(texts(vc.view).contains("Evidence"))
+        XCTAssertTrue(texts(vc.view).contains("No report"))
+        XCTAssertNil(button(vc.view, "Files"))
     }
 
     func testACardsEvidenceButtonOpensTheLatestPhaseWithEvidenceAtItsEvidence() throws {
@@ -1252,9 +1258,10 @@ final class QueuePanelTests: XCTestCase {
         d.replies["queue_show"] = ["ok": true, "result": ["item": try evidenceItem("q2", spec: long)]]
         button(vc.view, "Evidence")?.performClick(nil)
         XCTAssertEqual(vc.drawerId, "q2")
-        let heading = try XCTUnwrap(views(vc.view, NSTextField.self).first { $0.stringValue == "Evidence" })
+        let heading = try XCTUnwrap(views(vc.view, NSTextField.self).first { $0.stringValue == "Worker reported" })
         let scroll = try XCTUnwrap(heading.enclosingScrollView)
-        XCTAssertGreaterThan(scroll.contentView.bounds.minY, 100, "scrolled down to Evidence")
+        XCTAssertGreaterThan(scroll.contentView.bounds.minY, 100, "scrolled down to its files")
+        XCTAssertNotNil(button(vc.view, "Hide files"))
         let visible = heading.convert(heading.bounds, to: scroll.contentView)
         XCTAssertTrue(scroll.contentView.bounds.contains(visible), "\(visible) in \(scroll.contentView.bounds)")
 
@@ -1462,22 +1469,15 @@ final class QueuePanelTests: XCTestCase {
         }
     }
 
-    func testAnAcceptedCardShowsTheAgentsVerdictCutToThreeLines() throws {
-        let vc = structurePanel(FakeDaemon(), wide: false)
-        let card = try XCTUnwrap((vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
-            .first { $0["id"]?.stringValue == "s1" })
-        XCTAssertEqual(card["signoff"]?.stringValue, "One.\nTwo.\nThree.")
-        XCTAssertEqual(card["verdict"]?.stringValue, "accept")
-        let body = try XCTUnwrap(find(vc.content) { ($0 as? NSTextField)?.stringValue == "One.\nTwo.\nThree." } as? NSTextField)
-        XCTAssertEqual(body.maximumNumberOfLines, 3)
-        let callouts = all(vc.content) { ($0 as? NSTextField)?.stringValue == "\u{2713} Agent approved it" }
-        XCTAssertEqual(callouts.count, 2, "the review card's and the accepted card's")
-
-        for verdict in ["send_back", ""] {
-            let other = structurePanel(FakeDaemon(), wide: false, verdict: verdict)
-            let c = (other.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue).first { $0["id"]?.stringValue == "s1" }
-            XCTAssertNil(c?["signoff"], verdict)
-            XCTAssertEqual(all(other.content) { ($0 as? NSTextField)?.stringValue == "\u{2713} Agent approved it" }.count, 1,
+    func testAnAcceptedCardLeavesTheAgentsSignOffToTheDrawer() throws {
+        for verdict in ["accept", "send_back", ""] {
+            let vc = structurePanel(FakeDaemon(), wide: false, verdict: verdict)
+            let card = try XCTUnwrap((vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+                .first { $0["id"]?.stringValue == "s1" })
+            XCTAssertNil(card["signoff"], verdict)
+            XCTAssertNil(card["verdict"], verdict)
+            XCTAssertNil(find(vc.content) { (($0 as? NSTextField)?.stringValue ?? "").hasPrefix("One.\nTwo.") }, verdict)
+            XCTAssertEqual(all(vc.content) { ($0 as? NSTextField)?.stringValue == "\u{2713} Agent approved it" }.count, 1,
                            "only the review card's: \(verdict)")
         }
     }

@@ -637,6 +637,29 @@ while not stop_flag.is_set():
         XCTAssertEqual(forwardedMsgAction, "pane_message", "pane_message to unknown/LocalPty pane must forward to window")
         XCTAssertEqual(sem2.wait(timeout: .now() + 3), .success)
         XCTAssertEqual(msgReply["ok"] as? Bool, true)
+
+        // 3. A report with a list from a window's own worker: the report goes,
+        // and the reply says the list isn't kept.
+        let sem3 = DispatchSemaphore(value: 0)
+        var reported: [String: Any] = [:]
+        DispatchQueue.global().async {
+            reported = (try? self.sendControl(["action": "task_report", "text": "Done.", "claims": "{}"], timeout: 4)) ?? [:]
+            sem3.signal()
+        }
+        let deadline3 = Date().addingTimeInterval(3)
+        while Date() < deadline3 {
+            if let msg = try readDaemonMessage(from: winFd, decoder: &winDec, timeout: 0.5), case .forwardRequest(let req) = msg {
+                XCTAssertEqual(req.request["text"]?.stringValue, "Done.")
+                try sendDaemonMessage(.forwardResponse(ForwardResponseMessage(
+                    reqId: req.reqId, response: ["ok": .bool(true), "result": .object(["task": .string("tloc1"), "delivered": .bool(true)])])), to: winFd)
+                break
+            }
+        }
+        XCTAssertEqual(sem3.wait(timeout: .now() + 3), .success)
+        let result = reported["result"] as? [String: Any] ?? [:]
+        XCTAssertEqual(result["delivered"] as? Bool, true)
+        XCTAssertEqual(result["claims"] as? Int, 0)
+        XCTAssertTrue((result["claims_note"] as? String)?.contains("only a queue item's worker can give one") == true, "\(reported)")
     }
 
     // MARK: - Window never overwrites daemon-owned task file on pane close
