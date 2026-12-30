@@ -34,6 +34,8 @@ struct PaneSandboxChoice {
     var within: PaneLaunch.SandboxState? = nil
     /// How the program the pane reopens is sandboxed.
     var running: PaneLaunch.SandboxState? = nil
+    /// What it can read beside `[sandbox]` extra_ro. Only cortlandd asks for any.
+    var extraReadOnly: [String] = []
 }
 
 extension PaneSandboxChoice {

@@ -1421,7 +1421,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         let sandboxConfig = config.sandbox ?? SandboxConfig()
         let sandboxRequest = sandboxChoice.sandboxed ?? sandboxConfig.enabled ? PaneLaunch.SandboxRequest(
             config: sandboxConfig, allowNetwork: sandboxChoice.allowNetwork,
-            daemonSocketPath: DaemonPty.launcher?.socketPath ?? "", within: sandboxChoice.within
+            daemonSocketPath: DaemonPty.launcher?.socketPath ?? "", within: sandboxChoice.within,
+            extraReadOnly: sandboxChoice.extraReadOnly
         ) : nil
         let plan = PaneLaunch.build(PaneLaunch.Request(
             paneID: paneID.uuidString.lowercased(),

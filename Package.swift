@@ -73,6 +73,16 @@ let package = Package(
                 .swiftLanguageMode(.v5)
             ]
         ),
+        // The agents' own conversation logs: Session Recall reads them in the
+        // window, cortlandd for a queue's new lead.
+        .target(
+            name: "CortlandSessionLog",
+            dependencies: ["CortlandCore", "CortlandTelemetryCore"],
+            path: "Sources/CortlandSessionLog",
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
         // Supplies tree-sitter-python's external (indentation) scanner, which the
         // grammar's own SwiftPM manifest fails to compile when consumed as a
         // dependency. Just the ~15KB scanner.c + the matching tree_sitter headers
@@ -95,6 +105,7 @@ let package = Package(
                 "SwiftTerm",
                 "TOMLKit",
                 "CortlandCore",
+                "CortlandSessionLog",
                 "CortlandTelemetryCore",
                 // The app parses what the CLI helpers send, so it shares their
                 // wire definitions (AgentStatusReport) rather than keeping a
@@ -185,6 +196,7 @@ let package = Package(
                 "CortlandDaemonProtocol",
                 "CortlandIPCCore",
                 "CortlandProof",
+                "CortlandSessionLog",
                 "CortlandTelemetryCore",
                 // Draws the screen of a pane no window shows, for pane_read and wait_output.
                 "SwiftTerm",
@@ -206,7 +218,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CortlandTests",
-            dependencies: ["Cortland", "CortlandCore", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandDaemonProtocol", "CortlandProof", "cortlandd", "cortland-api"],
+            dependencies: ["Cortland", "CortlandCore", "CortlandSessionLog", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandDaemonProtocol", "CortlandProof", "cortlandd", "cortland-api"],
             path: "Tests/CortlandTests"
         ),
     ]

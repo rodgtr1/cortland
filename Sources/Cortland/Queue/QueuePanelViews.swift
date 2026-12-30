@@ -681,6 +681,130 @@ final class QueueLeadLine: NSView {
     }
 }
 
+/// A new lead on its way ("New lead · reading the discussion and 3 items · 20s"),
+/// which a click goes to once its pane is open. While its agent needs you, it's
+/// the lead's own line, so that isn't hidden behind "reading".
+final class QueueNewLeadLine: NSView {
+    /// Nil until its pane is open.
+    private let pane: UUID?
+    private let state: (UUID) -> AgentState?
+    private let onClick: () -> Void
+    private let text: () -> String
+    private let label: NSTextField
+    private let words = NSView()
+    private let lead: QueueLeadLine?
+    private weak var pressHolder: QueuePressHolder?
+    nonisolated(unsafe) private var timer: Timer?
+
+    /// `starting`: lead_pane's; `name`: its pane's label.
+    init(_ starting: [String: JSONValue], pane: UUID?, name: String, wide: Bool, now: @escaping () -> Date,
+         state: @escaping (UUID) -> AgentState?, onClick: @escaping () -> Void) {
+        self.pane = pane
+        self.state = state
+        self.onClick = onClick
+        text = {
+            guard pane != nil else { return "New lead \u{B7} gathering the discussion\u{2026}" }
+            let count = starting["items"]?.intValue ?? 0
+            let items = count == 1 ? "1 item" : "\(count) items"
+            let what = starting["discussion"]?.boolValue == true ? "the discussion and \(items)" : items
+            let time = Queue.clockTime(starting["since"]?.stringValue ?? "")
+                .map { AgentDashboardViewController.elapsedString(since: $0, now: now()) } ?? ""
+            return ["New lead", "reading \(what)", time].filter { !$0.isEmpty }.joined(separator: " \u{B7} ")
+        }
+        label = QueueUI.label("", style: .secondary, wide: wide, color: AppTheme.secondaryText)
+        label.isSelectable = false
+        lead = pane.map { QueueLeadLine(pane: $0, label: name, wide: wide, state: state, onClick: onClick) }
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let dot = QueueDotView(dot: "filled", role: "running", size: 8, pulses: true)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        words.addSubview(dot)
+        words.addSubview(label)
+        let rows = QueueUI.vstack([words] + [lead].compactMap { $0 }, spacing: 0)
+        rows.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(rows)
+        NSLayoutConstraint.activate([
+            rows.topAnchor.constraint(equalTo: topAnchor),
+            rows.bottomAnchor.constraint(equalTo: bottomAnchor),
+            rows.leadingAnchor.constraint(equalTo: leadingAnchor),
+            rows.trailingAnchor.constraint(equalTo: trailingAnchor),
+            words.widthAnchor.constraint(equalTo: rows.widthAnchor),
+            dot.leadingAnchor.constraint(equalTo: words.leadingAnchor),
+            dot.centerYAnchor.constraint(equalTo: label.firstBaselineAnchor, constant: -SidebarText.size(4)),
+            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 5),
+            label.trailingAnchor.constraint(equalTo: words.trailingAnchor),
+            label.topAnchor.constraint(equalTo: words.topAnchor),
+            label.bottomAnchor.constraint(equalTo: words.bottomAnchor),
+        ])
+        lead?.widthAnchor.constraint(lessThanOrEqualTo: rows.widthAnchor).isActive = true
+        words.setAccessibilityElement(true)
+        words.setAccessibilityRole(pane == nil ? .staticText : .button)
+        say()
+        showState()
+        NotificationCenter.default.addObserver(self, selector: #selector(stateChanged(_:)), name: .paneAgentStateChanged, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit { timer?.invalidate() }
+
+    @objc private func stateChanged(_ n: Notification) {
+        if (n.object as? PaneModel)?.id == pane { showState() }
+    }
+
+    private func showState() {
+        let needsYou = pane.flatMap(state) == .ready
+        lead?.isHidden = !needsYou
+        words.isHidden = needsYou
+    }
+
+    private func say() {
+        let said = text()
+        guard said != label.stringValue else { return }
+        label.stringValue = said
+        words.setAccessibilityLabel(said)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        timer?.invalidate()
+        timer = window == nil || pane == nil ? nil : Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.say() }
+        }
+    }
+
+    /// Where the words are, not beside them.
+    private var target: NSRect {
+        let size = label.cell?.cellSize(forBounds: label.bounds) ?? label.bounds.size
+        return pane == nil || words.isHidden ? .zero
+            : convert(NSRect(x: 0, y: 0, width: min(label.frame.minX + size.width, words.bounds.width), height: words.bounds.height), from: words)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let lead, !lead.isHidden { return super.hitTest(point) }
+        return target.contains(convert(point, from: superview)) ? self : nil
+    }
+
+    override func resetCursorRects() { addCursorRect(target, cursor: .pointingHand) }
+
+    override func mouseDown(with event: NSEvent) {
+        pressHolder = queuePressHolder
+        pressHolder?.queuePress(true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        pressHolder?.queuePress(false)
+        pressHolder = nil
+        if target.contains(convert(event.locationInWindow, from: nil)) { onClick() }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard pane != nil else { return false }
+        onClick()
+        return true
+    }
+}
+
 /// Text with a button beside it, or under it where both don't fit on a line.
 final class QueueTextWithButton: NSView {
     override var isFlipped: Bool { true }

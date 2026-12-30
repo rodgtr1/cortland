@@ -443,6 +443,91 @@ final class SandboxWindowSplitTests: XCTestCase {
         return sandbox
     }
 
+    /// The window's real tabs, for what cortlandd opens in it.
+    private final class TabsHost: AutomationHost, TabHost {
+        lazy var tabController = TabController(host: self)
+        let tabContentView = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        let tabConfig = Config()
+        func reloadTabBar() {}
+        func syncSidebarToActiveTab() {}
+        func refreshAgentsBadge() {}
+        func updateSidebarDirectory(_ path: String) {}
+        func confirmMouseClose(target: String, panes: [PaneModel]) -> Bool { true }
+
+        var automationTabs: [TabModel] { tabController.tabs }
+        var activeAutomationTabID: UUID? { tabController.activeTab?.id }
+        var telemetryRates: [String: TelemetryRate] { [:] }
+        func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { tabController.splitController(forTab: tabID) }
+        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],
+                                         sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)? {
+            tabController.openBackgroundTab(title: title, workingDirectory: workingDirectory, command: command, sandbox: sandbox)
+        }
+        func automationOpenFile(_ url: URL) {}
+        func automationSetActiveTabAgentState(_ state: AgentState) {}
+        var shouldAutoApproveEdits: Bool { false }
+        var approvalConfig: ApprovalConfig { ApprovalConfig() }
+        var automationWindow: NSWindow? { nil }
+        func workingDirectory(forPane paneID: UUID?) -> String? { nil }
+    }
+
+    /// A queue's new lead: a tab "Lead" behind the one in front, where its agent
+    /// starts, with its files opened to it. Nobody but cortlandd opens either.
+    func test_onlyCortlanddOpensExtraPaths() throws {
+        let tabs = TabsHost()
+        let coordinator = AutomationCoordinator(host: tabs)
+        let client = DaemonControlClient()
+        coordinator.attachDaemonControlClient(client) {}
+        defer {
+            coordinator.detachDaemonControlClient()
+            tabs.tabController.tabs.flatMap(\.panes).forEach { $0.shutdown() }
+        }
+        tabs.tabController.createNewTab(workingDirectory: fixture.workspace, command: ["/bin/sleep", "60"])
+        let front = try XCTUnwrap(tabs.tabController.activeTab), pane = try XCTUnwrap(front.panes.first)
+        let files = Sandbox.realPath(fixture.home) + "/files", started = fixture.workspace + "/started"
+        try fixture.write("brief\n", to: files + "/brief.md")
+        func ask(peerPid: Int64 = 0, restricted: Bool = false, _ more: [String: JSONValue]) {
+            client.onForwardRequest?(ForwardRequestMessage(reqId: 1, restricted: restricted, peerPid: peerPid, request: [
+                "action": .string("pane_split"), "direction": .string("right"), "new_tab_title": .string("Lead"),
+                "cwd": .string(fixture.workspace), "sandbox_ro": .array([.string(files)]),
+                "command": .array([.string("/usr/bin/touch"), .string(started)]),
+            ].merging(more) { $1 }))
+            RunLoop.main.run(until: Date() + 0.1)
+        }
+        func opensFiles(_ pane: PaneModel) -> Bool {
+            pane.terminalViewController?.sandbox?.rules.contains { $0.path == files } == true
+        }
+
+        ask([:])
+        XCTAssertEqual(tabs.tabController.tabs.count, 2)
+        let lead = try XCTUnwrap(tabs.tabController.tabs.last)
+        XCTAssertEqual(lead.customTitle, "Lead")
+        XCTAssertTrue(tabs.tabController.activeTab === front, "in the background")
+        let deadline = Date() + 15
+        while !FileManager.default.fileExists(atPath: started), Date() < deadline { RunLoop.main.run(until: Date() + 0.05) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: started), "its program starts though its tab was never in front")
+        XCTAssertNil(lead.panes.first?.terminalViewController?.sandbox)
+
+        ask(["sandbox": .bool(true)])
+        XCTAssertEqual(tabs.tabController.tabs.count, 3)
+        let boxed = try XCTUnwrap(tabs.tabController.tabs.first { $0.panes.first?.terminalViewController?.sandbox != nil }?.panes.first)
+        XCTAssertEqual(boxed.terminalViewController?.sandbox?.workspace, Sandbox.realPath(fixture.workspace))
+        XCTAssertEqual(boxed.terminalViewController?.sandbox?.rules.first { $0.path == files }?.mode, .readOnly)
+
+        // Anyone else's request is a plain split, or nothing.
+        for (pid, restricted) in [(Int64(getpid()), false), (Int64(getpid()), true), (0, true)] {
+            for named in [true, false] {
+                ask(peerPid: pid, restricted: restricted,
+                    ["sandbox": .bool(true)].merging(named ? ["pane_id": .string(pane.id.uuidString)] : [:]) { $1 })
+            }
+        }
+        XCTAssertEqual(tabs.tabController.tabs.count, 3)
+        let all = tabs.tabController.tabs.flatMap(\.panes)
+        all.forEach { $0.terminalViewController?.loadViewIfNeeded() }
+        XCTAssertGreaterThan(front.panes.count, 1, "a program's own split opens")
+        XCTAssertEqual(all.filter(opensFiles).map(\.id), [boxed.id])
+    }
+
     func testASplitStartsSandboxedWhenAsked() throws {
         let asked = try XCTUnwrap(split(#","sandbox":true"#))
         XCTAssertEqual(asked.workspace, fixture.workspace)

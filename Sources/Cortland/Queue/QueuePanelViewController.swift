@@ -151,6 +151,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The last message shown at the top (a failure, or what was done).
     private(set) var notice = ""
     /// Fixes cortlandd was asked to start and hasn't answered for, by unit.
+    /// New leads asked for here, by the closed lead's pane: "" until cortlandd
+    /// has answered and the queue shows it, else why it couldn't start.
+    private var newLeads: [String: String] = [:]
     private var startingFix: Set<String> = [] { didSet { onPrWork?() } }
     /// Units whose PR is being asked about, for Refresh or before a step from the All list.
     private var checkingPr: Set<String> = [] { didSet { onPrWork?() } }
@@ -1757,13 +1760,22 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// Who leads a stack, or the drawer's item (queue_list's and queue_show's
-    /// lead_pane): its pane and state, or that questions come to you, with
-    /// Change lead…. nil for no lead. As wide as the caller makes it. A
+    /// lead_pane): its pane and state, how far a new one is, or that questions
+    /// come to you, with New lead (Change lead… from a cortlandd without it).
+    /// nil for no lead. As wide as the caller makes it. A
     /// `finished` item has no more questions and its lead can't change.
     private func leadView(_ lead: Object?, of id: String, isStack: Bool, inDrawer: Bool = false, finished: Bool = false,
                           wide: Bool) -> NSView? {
         guard let lead, let pane = lead["pane"]?.stringValue, let uuid = UUID(uuidString: pane) else { return nil }
         let open = lead["open"]?.boolValue == true
+        let starting = lead["starting"]?.objectValue ?? (newLeads[pane] == "" ? [:] : nil)
+        if let starting, !finished {
+            let reading = starting["step"]?.stringValue == "reading"
+            return QueueNewLeadLine(starting, pane: reading ? uuid : nil, name: lead["label"]?.stringValue ?? pane, wide: wide,
+                                    now: model.now, state: paneState) { [weak self] in
+                self?.delegate?.queuePanel(goToPane: uuid)
+            }
+        }
         if open, lead["agent"]?.boolValue == true {
             let line = QueueLeadLine(pane: uuid, label: lead["label"]?.stringValue ?? pane, wide: wide, state: paneState) { [weak self] in
                 self?.delegate?.queuePanel(goToPane: uuid)
@@ -1776,7 +1788,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if finished { return QueueUI.label(what, style: .secondary, wide: wide, color: AppTheme.secondaryText) }
         let root = inDrawer ? drawerRoot : model.root
         let anchor = NSUserInterfaceItemIdentifier("queueChangeLead-\(inDrawer ? "drawer-" : "")\(id)")
-        let change = queueButton("Change lead\u{2026}", wide: wide) { [weak self] in
+        let starts = lead["new_lead"]?.boolValue == true
+        let change = queueButton(starts ? "New lead" : "Change lead\u{2026}", wide: wide) { [weak self] in
+            if starts { self?.newLead(id, for: pane, in: root); return }
             self?.withLeadMenu(id, in: root, isStack: isStack, lead: pane, while: { true }) { menu in
                 guard let self else { return }
                 self.view.layoutSubtreeIfNeeded()
@@ -1784,8 +1798,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             }
         }
         change.identifier = anchor
+        if starts { change.toolTip = "Starts an agent that reads the original discussion and these items, then leads them" }
+        let problem = newLeads[pane].map { "Couldn't start a new lead: \($0)" }
         return QueueTextWithButton(
-            QueueUI.label("\(what) \u{B7} questions come to you", style: .secondary, wide: wide, color: AppTheme.warning),
+            QueueUI.label(problem ?? "\(what) \u{B7} questions come to you", style: .secondary, wide: wide, color: AppTheme.warning),
             button: change)
     }
 
@@ -1925,13 +1941,19 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     /// Reads the drawer's item again. A reply for another item, or older than
     /// what's shown, is dropped.
-    private func readDrawer() {
-        guard let id = drawerId else { return }
+    private func readDrawer(then done: (() -> Void)? = nil) {
+        guard let id = drawerId else {
+            done?()
+            return
+        }
         drawerReads += 1
         let mine = drawerReads
         model.show(id, in: drawerRoot) { [weak self] item, _ in
             if self?.drawerOpening?.read == mine { self?.drawerOpening = nil }
-            self?.model.whenLetGo { self?.showDrawerRead(id, item, read: mine) }
+            self?.model.whenLetGo {
+                self?.showDrawerRead(id, item, read: mine)
+                done?()
+            }
         }
     }
 
@@ -3113,6 +3135,27 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let dir = model.root.isEmpty || model.isSwitching ? model.directory : model.root
         guard dir.hasPrefix("/") else { return say("Focus a pane in a git repository first.", true) }
         delegate?.queuePanel(openAgentIn: dir, argv: model.planAgentArgv(), title: "Plan work")
+    }
+
+    /// New lead: an agent that takes over all that `pane` led, of which `id` is one.
+    /// The click shows until the list and the drawer both have what became of it.
+    private func newLead(_ id: String, for pane: String, in root: String) {
+        guard newLeads[pane] != "" else { return }
+        newLeads[pane] = ""
+        rebuild()
+        model.request(["action": "queue_new_lead", "id": id, "cwd": root]) { [weak self] ok, _, error in
+            guard let self else { return }
+            guard ok else {
+                self.newLeads[pane] = error
+                return self.rebuild()
+            }
+            self.model.readAnew { [weak self] in
+                self?.readDrawer { [weak self] in
+                    self?.newLeads[pane] = nil
+                    self?.rebuild()
+                }
+            }
+        }
     }
 
     /// Fix with an agent: opens the agent cortlandd answers with in a new tab,

@@ -2581,6 +2581,11 @@ extension MainWindowController: AutomationHost {
         tabController.createNewTab(workingDirectory: workingDirectory, sandbox: sandbox)
     }
 
+    func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],
+                                     sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)? {
+        tabController.openBackgroundTab(title: title, workingDirectory: workingDirectory, command: command, sandbox: sandbox)
+    }
+
     func automationClosePane(_ pane: PaneModel) {
         tabController.closePanes([pane])
     }

@@ -901,7 +901,7 @@ public struct Sandbox: Sendable {
     private static func name(_ path: String) -> String { (path as NSString).lastPathComponent }
 
     /// Whether `path` is `root` or inside it, by whole components.
-    static func isWithin(_ path: String, _ root: String) -> Bool {
+    public static func isWithin(_ path: String, _ root: String) -> Bool {
         path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
     }
 

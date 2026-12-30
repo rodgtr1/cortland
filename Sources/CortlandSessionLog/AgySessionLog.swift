@@ -7,23 +7,20 @@ import SQLite3
 /// `brain/<id>/.system_generated/logs/transcript_full.jsonl`, a line per step;
 /// its cwd, agy's own title, and a subagent's parent live in
 /// `conversation_summaries.db`, which agy writes and Cortland only reads.
-///
-/// `nonisolated` so scans run off the main thread despite the module's
-/// `@MainActor` default isolation.
-nonisolated enum AgySessionLog {
+public enum AgySessionLog {
     /// The transcript of conversation `id` under `root`.
-    static func transcriptURL(root: URL, conversationID id: String) -> URL {
+    public static func transcriptURL(root: URL, conversationID id: String) -> URL {
         root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript_full.jsonl")
     }
 
     /// The root it's under.
-    static func root(ofTranscript url: URL) -> URL {
+    public static func root(ofTranscript url: URL) -> URL {
         (0..<5).reduce(url) { url, _ in url.deletingLastPathComponent() }
     }
 
     /// True for a line of an agy transcript (a step), whose shape is unlike
     /// Claude's and Codex's: a top-level `type` beside a `step_index`.
-    static func isStep(_ object: [String: Any]) -> Bool {
+    public static func isStep(_ object: [String: Any]) -> Bool {
         object["step_index"] != nil
     }
 
@@ -31,11 +28,13 @@ nonisolated enum AgySessionLog {
     /// DONE); each `step_index` counts once, as its latest sighting, in the
     /// order steps first appeared (as `AgyTranscriptParser` counts them). A
     /// step without an index counts every time.
-    struct LatestSteps {
-        private(set) var texts: [StepText] = []
+    public struct LatestSteps {
+        public private(set) var texts: [StepText] = []
         private var slots: [Int: Int] = [:]
 
-        mutating func add(_ step: [String: Any]) {
+        public init() {}
+
+        public mutating func add(_ step: [String: Any]) {
             let text = AgySessionLog.stepText(step)
             if let index = (step["step_index"] as? NSNumber)?.intValue {
                 if let slot = slots[index] {
@@ -51,7 +50,7 @@ nonisolated enum AgySessionLog {
     /// What the person typed in a USER_INPUT step: agy wraps it as
     /// `<USER_REQUEST>…</USER_REQUEST>` followed by metadata blocks, so this is
     /// the text between those tags, or the whole content when they're missing.
-    static func userText(_ content: String) -> String {
+    public static func userText(_ content: String) -> String {
         guard let open = content.range(of: "<USER_REQUEST>") else { return content }
         let rest = content[open.upperBound...]
         guard let close = rest.range(of: "</USER_REQUEST>") else { return String(rest) }
@@ -61,13 +60,13 @@ nonisolated enum AgySessionLog {
     /// What a step adds to search and the preview, by role: the typed prompt
     /// (USER_EXPLICIT input only), the model's reply, and each tool call as its
     /// name and command (or agy's one-line summary of it), never tool output.
-    struct StepText: Equatable {
-        var user = ""
-        var assistant = ""
-        var tools: [String] = []
+    public struct StepText: Equatable {
+        public var user = ""
+        public var assistant = ""
+        public var tools: [String] = []
     }
 
-    static func stepText(_ step: [String: Any]) -> StepText {
+    public static func stepText(_ step: [String: Any]) -> StepText {
         var out = StepText()
         switch step["type"] as? String {
         case "USER_INPUT":
@@ -94,19 +93,25 @@ nonisolated enum AgySessionLog {
     }
 
     /// What agy's conversation index says about one conversation.
-    struct Summary: Equatable {
+    public struct Summary: Equatable {
         /// The first workspace, as a local path; nil when none is a file URL.
-        var cwd: String?
+        public var cwd: String?
         /// agy's generated title; often empty.
-        var title: String
+        public var title: String
         /// The parent conversation of a subagent; empty for a root.
-        var parent: String
+        public var parent: String
+
+        public init(cwd: String?, title: String, parent: String) {
+            self.cwd = cwd
+            self.title = title
+            self.parent = parent
+        }
     }
 
     /// One row of `<root>/conversation_summaries.db`, opened read-only (agy may
     /// be writing it; WAL lets a reader in). Nil when the file or the row is
     /// missing or unreadable, and the session still lists without it.
-    static func summary(root: URL, conversationID: String) -> Summary? {
+    public static func summary(root: URL, conversationID: String) -> Summary? {
         let path = root.appendingPathComponent("conversation_summaries.db").path
         guard FileManager.default.isReadableFile(atPath: path) else { return nil }
         // A sandbox's is read as it stands, without the files SQLite keeps beside
