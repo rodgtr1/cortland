@@ -634,6 +634,7 @@ elif args[:2] != ["run", "rerun"]:
         // On origin's main since: the same line, changed otherwise.
         _ = try commit(three.root, "theirs", "Other work")
         try git(three.root, ["push", "-q", "origin", "main"])
+        try waitUntil("all are kept") { try self.roots().count == 4 && self.kept(self.first)?.count == 4 }
         stop(first)
         try startDaemon(prPace: "0.005")
 
@@ -754,7 +755,8 @@ elif args[:2] != ["run", "rerun"]:
         try waitUntil("all are kept") { try self.roots().count == 5 && self.kept(self.first)?.count == 5 }
         stop(first)
         try? FileManager.default.removeItem(atPath: root.path + "/gh/log")
-        try startDaemon(prPace: "0.25")  // 2 s: 500 ms; five minutes: over a minute
+        // 2 s: 1 s, so 4 s for the five, as a busy machine starts a gh late; five minutes: over two.
+        try startDaemon(prPace: "0.5")
         _ = try ask("queue_overview")
         try waitUntil("every PR was asked about, not only \(self.ghCalls())") { Set(self.ghCalls().map { $0.args[2] }).count == 5 }
         let calls = ghCalls()
