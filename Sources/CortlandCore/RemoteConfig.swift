@@ -3,14 +3,27 @@ import Foundation
 import TOMLKit
 
 /// `[remote]`: the HTTP API that cortland-api serves on the Mac's Tailscale address.
-public struct RemoteConfig: Equatable, Sendable {
+public struct RemoteConfig: Codable, Equatable, Sendable {
     public var enabled = false
     /// The Tailscale logins let in. Empty: only this Mac's owner.
     public var allowedLogins: [String] = []
     /// The web pages let in. Empty: none, only callers that send no `Origin`.
     public var allowedOrigins: [String] = []
 
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case allowedLogins = "allowed_logins"
+        case allowedOrigins = "allowed_origins"
+    }
+
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = c.configValue(Bool.self, forKey: .enabled) ?? enabled
+        allowedLogins = c.configValue([String].self, forKey: .allowedLogins) ?? allowedLogins
+        allowedOrigins = c.configValue([String].self, forKey: .allowedOrigins) ?? allowedOrigins
+    }
 
     /// A key that's missing or of the wrong type is its default, as on Linux.
     public init(table: TOMLTable) {

@@ -29,6 +29,8 @@ public struct Config: Codable {
     public var queue: QueueConfig?
     /// `[sandbox]`: sandboxed panes. Optional for backwards compatibility.
     public var sandbox: SandboxConfig?
+    /// `[remote]`: cortland-api. Optional for backwards compatibility.
+    public var remote: RemoteConfig?
     /// Per-project checks after an agent turn (`Verify`). Nil when the file
     /// has no `[verify]` section.
     public var verify: VerifyConfig?
@@ -54,6 +56,7 @@ public struct Config: Codable {
         case alarm
         case queue
         case sandbox
+        case remote
         case onboarding
     }
 
@@ -79,6 +82,7 @@ public struct Config: Codable {
         self.alarm = AlarmConfig()
         self.queue = QueueConfig()
         self.sandbox = SandboxConfig()
+        self.remote = RemoteConfig()
     }
 
     /// A section that's missing or isn't a table means its defaults. The
@@ -109,6 +113,7 @@ public struct Config: Codable {
         alarm = container.configSection(AlarmConfig.self, forKey: .alarm)
         queue = container.configSection(QueueConfig.self, forKey: .queue)
         sandbox = container.configSection(SandboxConfig.self, forKey: .sandbox)
+        remote = container.configSection(RemoteConfig.self, forKey: .remote)
         verify = container.configSection(VerifyConfig.self, forKey: .verify)
         onboarding = container.configSection(OnboardingConfig.self, forKey: .onboarding)
     }
@@ -123,6 +128,9 @@ public struct Config: Codable {
 
     /// `[queue] all_repos`; off when the file doesn't say.
     var queueAllRepos: Bool { queue?.allRepos ?? false }
+
+    /// `[remote] enabled`; off when the file doesn't say.
+    var remoteEnabled: Bool { remote?.enabled ?? false }
 
     /// `[alarm] enabled`; on when the file doesn't say.
     var alarmEnabled: Bool { alarm?.enabled ?? true }
@@ -524,6 +532,15 @@ all_repos = false
 # extra_ro = ["~/Repos/shared-assets"]
 # env = ["NETLIFY_AUTH_TOKEN"]
 # allow_network = true
+
+[remote]
+# The remote API (cortland-api): your other devices on Tailscale can watch and
+#   drive Cortland. Off by default. Preferences ▸ Remote shows how to pair one.
+enabled = false
+# allowed_logins: the Tailscale logins let in; [] is only this Mac's own.
+allowed_logins = []
+# allowed_origins: the web pages let in, e.g. ["https://homelab.example.ts.net"].
+allowed_origins = []
 
 [session_titles]
 # The Agents panel titles each agent session in a few words: the agent's own

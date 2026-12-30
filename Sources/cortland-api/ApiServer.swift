@@ -19,6 +19,9 @@ struct ServerOptions {
         logPath = ApiLog.defaultPath(home: home)
     }
 
+    /// Told each time what it's doing changes.
+    var report: (RemoteReport.State) -> Void = { _ in }
+
     // What only tests change, in code: no flag, variable or config key does.
 
     /// Runs `tailscale` with these arguments.
@@ -53,6 +56,7 @@ struct ServerOptions {
     private let whoisQueue = DispatchQueue(label: "cortland-api.whois", attributes: .concurrent)
     private let nextLook = Delay()
     private var lastNote = ""
+    private var lastState: RemoteReport.State?
     /// The last config.toml that could be read.
     private var lastConfig: RemoteConfig?
 
@@ -73,6 +77,7 @@ struct ServerOptions {
     func start() -> Bool {
         guard ApiToken.ensure(options.tokenPath) != nil else { return false }
         isRunning = true
+        report(.starting)
         look()
         return true
     }
@@ -99,20 +104,27 @@ struct ServerOptions {
 
         let status = (try? result.get()) ?? TailscaleStatus()
         owner = status.owner
-        guard status.address != address || address == nil else { return }
-        stopListening()
-        guard let wanted = status.address else {
-            var why = TailscaleFailure.failed.text
-            if case .failure(let failure) = result { why = failure.text }
-            return note("not listening: \(why)")
+        if status.address != address || address == nil {
+            stopListening()
+            guard let wanted = status.address else {
+                var why = TailscaleFailure.failed
+                if case .failure(let failure) = result { why = failure }
+                report(why == .notInstalled ? .tailscaleMissing : .tailscaleStopped)
+                return note("not listening: \(why.text)")
+            }
+            listen(on: wanted)
         }
-        listen(on: wanted)
+        if let address { report(.running(url: "http://\(status.name ?? address):\(ServerOptions.port)")) }
     }
 
     private func listen(on wanted: String) {
         let (host, port) = options.endpoint(wanted)
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return note("can't listen: \(String(cString: strerror(errno)))") }
+        guard fd >= 0 else {
+            let why = String(cString: strerror(errno))
+            report(.failed(why: why))
+            return note("can't listen: \(why)")
+        }
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         // Without it, connections that just ended keep the port for a while.
@@ -125,14 +137,17 @@ struct ServerOptions {
         name.sin_port = port.bigEndian
         guard inet_pton(AF_INET, host, &name.sin_addr) == 1, name.sin_addr.s_addr != INADDR_ANY else {
             Darwin.close(fd)
+            report(.failed(why: "can't listen on \(host)"))
             return note("can't listen on \(host)")
         }
         let bound = withUnsafePointer(to: &name) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
         guard bound == 0, Darwin.listen(fd, 64) == 0 else {
-            let why = errno == EADDRINUSE ? "the port is taken" : String(cString: strerror(errno))
+            let isTaken = errno == EADDRINUSE
+            let why = isTaken ? "the port is taken" : String(cString: strerror(errno))
             Darwin.close(fd)
+            report(.failed(why: isTaken ? "port \(port) is taken" : why))
             return note("can't listen on \(host):\(port): \(why). Trying again every \(Int(options.lookInterval)) s")
         }
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
@@ -150,6 +165,11 @@ struct ServerOptions {
         listener = nil
         address = nil
         for connection in connections.values { connection.close() }
+    }
+
+    private func report(_ state: RemoteReport.State) {
+        if state != lastState { options.report(state) }
+        lastState = state
     }
 
     /// Logged once, not each time it looks.

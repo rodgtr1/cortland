@@ -61,6 +61,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // you're done" true for someone who has no repo and no scripts.
         AgentIntegrationInstaller.reconcileOnLaunch()
 
+        // The agent that runs cortland-api follows [remote] enabled, from this
+        // copy of the app and this build of it.
+        if !launchConfig.loadDidFail { RemoteAgent.shared.apply(launchConfig.remoteEnabled, launching: true) }
+
         // Clear out yesterday's pasted-image temp files
         DispatchQueue.global(qos: .utility).async {
             ImagePasteStore.pruneOldFiles()
