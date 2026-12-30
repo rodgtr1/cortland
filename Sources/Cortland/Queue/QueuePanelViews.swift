@@ -41,7 +41,7 @@ protocol QueuePressHolder: AnyObject {
     func queuePress(_ on: Bool)
 }
 
-private extension NSResponder {
+extension NSResponder {
     /// The nearest one up the responder chain: the queue panel, for a button in it.
     @MainActor var queuePressHolder: QueuePressHolder? {
         sequence(first: self, next: \.nextResponder).lazy.compactMap { $0 as? QueuePressHolder }.first

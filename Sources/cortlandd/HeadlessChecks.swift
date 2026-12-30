@@ -1,4 +1,5 @@
 import CortlandCore
+import CortlandDaemonProtocol
 import Foundation
 
 /// The project's checks for sessions no window has as a pane: what the
@@ -715,6 +716,17 @@ final class HeadlessChecks {
         guard let result = results[pane] else { return nil }
         return PaneStatus(state: result.passed ? "passed" : result.sent ? "fixing" : "failed", root: result.root,
                           tries: result.tries, trigger: result.trigger)
+    }
+
+    /// How far the pane's checks that run now are: {passed, failed, total};
+    /// empty when none run.
+    func progress(pane: String) -> [String: JSONValue] {
+        guard let r = roots.values.first(where: { $0.run?.runner != nil && ($0.pane == pane || $0.due.contains(pane)) }) else {
+            return [:]
+        }
+        return ["passed": .number(Double(r.checks.filter { $0.state == .passed }.count)),
+                "failed": .number(Double(r.checks.filter(\.state.isFailure).count)),
+                "total": .number(Double(r.checks.count))]
     }
 
     /// A run is due for the pane (or waits for something before it can be).

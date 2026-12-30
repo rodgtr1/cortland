@@ -44,6 +44,9 @@ nonisolated struct IPCCommand: Codable, Sendable {
     /// pre-handshake helpers, which is exactly what makes them detectable —
     /// see `AgentStatusReport.legacyProtocolVersion`.
     let protocolVersion: Int?
+    /// An `agent_status` whose status went through the terminal already: only
+    /// cortlandd reads the rest of it (`activity`).
+    var activityOnly: Bool? = nil
     /// Repository location for `extension_install`.
     let url: String?
     /// Extension id for `extension_update`.
@@ -80,6 +83,7 @@ nonisolated struct IPCCommand: Codable, Sendable {
         case paneID = "pane_id"
         case timeoutMS = "timeout_ms"
         case protocolVersion = "protocol_version"
+        case activityOnly = "activity_only"
         case logPath = "log_path"
         case agent
     }
@@ -112,6 +116,7 @@ nonisolated struct IPCCommand: Codable, Sendable {
         logPath = try c.decodeIfPresent(String.self, forKey: .logPath)
         agent = try c.decodeIfPresent(String.self, forKey: .agent)
         protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion)
+        activityOnly = try c.decodeIfPresent(Bool.self, forKey: .activityOnly)
         url = try c.decodeIfPresent(String.self, forKey: .url)
         if c.contains(.id), try !c.decodeNil(forKey: .id) {
             if let intVal = try? c.decode(Int.self, forKey: .id) {
@@ -617,6 +622,8 @@ nonisolated enum IPCCommandType {
             guard let paneID = uuid(command.paneID),
                   let rawStatus = command.status,
                   AgentStateDetector.state(fromStatus: rawStatus) != nil else { return .invalidArguments }
+            // Counted once: there's nothing here to do but answer.
+            if command.activityOnly == true { return .command(.ping) }
             return .command(.agentStatus(paneID: paneID, status: rawStatus))
         case "pane_list":
             return .command(.paneList)

@@ -170,7 +170,10 @@ extension DaemonServer {
                 + n.rule.paths.joined(separator: ", ")
             DaemonLog.write("checks for \(checkout): \(what)")
             started?(what)
-            let answer: ([String: JSONValue]) -> Void = { resp in
+            var call = call
+            self.ownRunBegin(&call, sinceMs: currentEpochMs())
+            let answer: ([String: JSONValue]) -> Void = { [weak self, call] resp in
+                self?.ownRunEnd(call)
                 if resp["ok"]?.boolValue == true { return call.done(resp, 0) }
                 // It didn't run to an end. Nothing is known from it.
                 guard call.alive() else { return }
@@ -184,7 +187,10 @@ extension DaemonServer {
                     }
                 }
             }
-            guard self.queueHasWindow else { return full("") }  // no window runs either: they're held (gateLaunch)
+            guard self.queueHasWindow else {
+                self.ownRunEnd(call)
+                return full("")
+            }  // no window runs either: they're held (gateLaunch)
             self.forwardToWindow(nil, request: ["action": .string("verify_narrow"), "pane_id": .string(call.pane),
                                                 "base": .string(base)], callerPane: nil, onResponse: answer)
         }
@@ -540,6 +546,7 @@ extension DaemonServer {
         run.checking.remove(id)
         guard case .success(let it) = Queue.loadItem(Queue.queueDir(root), id), it.state == .checking else { return }
         run.windowWaiting[id] = trigger
+        queueNoteStep(root, id, "checks_held")
         DaemonLog.write("queue \(root): \(id)'s checks wait for a window to run in")
         if tasks[it.task] != nil {
             logToTask(it.task, from: "Cortland", to: "", kind: "note",

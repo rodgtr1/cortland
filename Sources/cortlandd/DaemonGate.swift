@@ -17,6 +17,10 @@ struct GateCall {
     var alive: () -> Bool = { true }
     /// `verify --wait` from the pane itself: the pane waits while this is in line.
     var waiter: ControlClient?
+    /// A queue item's worker checking its own work (`verify` from its pane),
+    /// and its place in `ownRuns` while those checks run.
+    var own: OwnRun?
+    var ownRun = 0
     /// The checks' answer (a whole response), and how long the permit took.
     var done: ([String: JSONValue], Int) -> Void = { _, _ in }
     /// Runs something else than the pane's checks under the permit: `answer`
@@ -30,6 +34,15 @@ struct CheckWait {
     var since: Date
     /// When its caller was last seen waiting.
     var seen: Date
+}
+
+/// Checks a queue item's worker runs itself, for the item's timeline.
+struct OwnRun {
+    var root = ""
+    var workerId = ""
+    var pane = ""
+    var waiter: ControlClient?
+    var sinceMs: Int64 = 0
 }
 
 struct GateTicket {
@@ -95,12 +108,19 @@ extension DaemonServer {
             }
             self.replyControl(c, out)
         }
-        let full: (String) -> Void = { [weak self] _ in self?.gatedFull(call, client: fd, pane: pane, label: label, wait: wait) }
-        // A queue item's own worker, not asking for every check: narrowed as
-        // its report's checks would be.
-        if !askedFull, let ref = taskOfWorker(paneId: pane), let t = tasks[ref.id], !t.queueRoot.isEmpty,
+        var ownItem: QueueItem?
+        if let ref = taskOfWorker(paneId: pane), let t = tasks[ref.id], !t.queueRoot.isEmpty,
            case .success(let item) = Queue.loadItem(Queue.queueDir(t.queueRoot), queueTaskItem(t)),
            item.workerId == t.workers[ref.index].id {
+            ownItem = item
+            if callerPane == pane { call.own = OwnRun(root: t.queueRoot, workerId: item.workerId, pane: pane, waiter: call.waiter) }
+        }
+        let full: (String) -> Void = { [weak self, call] _ in
+            self?.gatedFull(call, client: fd, pane: pane, label: label, wait: wait)
+        }
+        // A queue item's own worker, not asking for every check: narrowed as
+        // its report's checks would be.
+        if !askedFull, let item = ownItem {
             let worktree = item.worktree
             return queueNarrowOr(call, base: item.baseCommit, worktree: worktree, started: { [weak self] _ in
                 guard !wait, let self, let c = self.controlClients[fd], !c.closed else { return }
@@ -169,6 +189,8 @@ extension DaemonServer {
         if !e.granted, call.waiter != nil, checkWaits[call.pane] == nil {
             let date = Date()
             checkWaits[call.pane] = CheckWait(since: date, seen: date)
+            // The step is that wait now, not what its worker was doing.
+            if let own = call.own { queueChanged(own.root) }
         }
         // Granted now (new, or joining checks that run): they start. A call
         // joining a waiting ticket starts with it.
@@ -213,11 +235,21 @@ extension DaemonServer {
             gateGranted(checkGate.leave(id, nowMs: now()))
             return
         }
+        // All before the first starts: it may answer at once. Checks joined
+        // began when their ticket got its permit.
+        let since = currentEpochMs() - Int64(now() - tk.grantedMs)
+        for i in pending.indices {
+            // Its wait for a permit ends here, for its timeline.
+            if !pending[i].item.isEmpty { queueNoteStep(pending[i].queueRoot, pending[i].item, "checks_started") }
+            ownRunBegin(&pending[i], sinceMs: since)
+        }
         for c in pending { gateLaunch(id, c, waitedMs: waited) }
+        if !handedOff { Set(pending.map(\.queueRoot)).filter { !$0.isEmpty }.forEach { queueChanged($0) } }
     }
 
     func gateLaunch(_ id: Int, _ call: GateCall, waitedMs: Int) {
         let done = { [weak self] (response: [String: JSONValue]) in
+            self?.ownRunEnd(call)  // before its caller hears, and asks
             call.done(response, waitedMs)
             if id != 0 { self?.gateCallEnded(id) }
         }
@@ -279,14 +311,80 @@ extension DaemonServer {
         for c in calls {
             guard let waiter = c.waiter, let wait = checkWaits.removeValue(forKey: c.pane) else { continue }
             queueSkipCheckWait(c.pane, from: wait.since, to: Self.stillWaits(waiter) ? Date() : wait.seen)
+            if let own = c.own, !handedOff { queueChanged(own.root) }
         }
     }
 
     private static func stillWaits(_ client: ControlClient) -> Bool { !client.closed && !isPeerHungUp(client.fd) }
 
+    // MARK: - What the timeline says of the checks that run
+
+    func ownRunBegin(_ call: inout GateCall, sinceMs: Int64) {
+        guard var run = call.own, call.ownRun == 0 else { return }
+        run.sinceMs = sinceMs
+        ownRunNext += 1
+        call.ownRun = ownRunNext
+        ownRuns[call.ownRun] = run
+        if handedOff { return }
+        pushDoing(pane: run.pane)
+        queueChanged(run.root)
+    }
+
+    func ownRunEnd(_ call: GateCall) {
+        // After an upgrade, the new cortlandd says.
+        guard let run = ownRuns.removeValue(forKey: call.ownRun), !handedOff else { return }
+        pushDoing(pane: run.pane)
+        queueChanged(run.root)
+    }
+
+    /// Not once its verify was stopped, or its session ended.
+    func ownRunLive(_ run: OwnRun) -> Bool {
+        findSession(paneId: run.pane).map { $0.exit == nil } == true
+            && run.waiter.map(Self.stillWaits) != false
+    }
+
+    /// What only cortlandd knows of where an item is, for its timeline.
+    func queueTimelineLive(_ root: String, _ it: QueueItem) -> QueueTimelineLive {
+        var live = QueueTimelineLive()
+        let pane = queueWorkerPane(it)
+        if it.state == .running {
+            if let wait = checkWaits[pane] { live.ownWaitMs = Int64(wait.since.timeIntervalSince1970 * 1000) }
+            live.ownRunMs = ownRuns.values.filter { $0.root == root && $0.workerId == it.workerId && ownRunLive($0) }
+                .map(\.sinceMs).min() ?? 0
+            live.doing = findSession(paneId: pane).map(doingNow) ?? [:]
+        } else if it.state == .checking {
+            live.waitsForSlot = !queueCheckWait(root, it.id).isEmpty
+            live.waitsForWindow = queueRunners[root]?.windowWaiting[it.id] != nil
+        }
+        if live.ownRunMs != 0 || (it.state == .checking && !live.waitsForSlot && !live.waitsForWindow) {
+            live.progress = headlessChecksModel?.progress(pane: pane) ?? [:]
+        }
+        return live
+    }
+
+    /// The checks moved on: a queue item's step says how far they are.
+    func queueChecksProgressed(_ model: HeadlessChecks) {
+        if handedOff { return }
+        var roots: Set<String> = []
+        for s in orderedSessions() where ownsChecks(s) {
+            let root = queueRootOf(parentOf[s.paneId])
+            guard !root.isEmpty else { continue }
+            let progress = model.progress(pane: s.paneId)
+            if progress == checksProgress[s.paneId] ?? [:] { continue }
+            checksProgress[s.paneId] = progress
+            roots.insert(root)
+        }
+        roots.forEach { queueChanged($0) }
+    }
+
     /// From the queue's clock: a wait whose caller went (its verify was
     /// stopped) ended when it was last seen.
     func gateLookAtWaits() {
+        for (id, run) in ownRuns where !ownRunLive(run) {
+            ownRuns[id] = nil
+            pushDoing(pane: run.pane)
+            queueChanged(run.root)
+        }
         let date = Date()
         for (pane, wait) in checkWaits {
             let waits = gateTickets.contains { id, ticket in
@@ -298,6 +396,7 @@ extension DaemonServer {
             } else {
                 checkWaits[pane] = nil
                 queueSkipCheckWait(pane, from: wait.since, to: wait.seen)
+                if let ref = taskOfWorker(paneId: pane), let root = tasks[ref.id]?.queueRoot, !root.isEmpty { queueChanged(root) }
             }
         }
     }

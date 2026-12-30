@@ -912,6 +912,7 @@ extension DaemonServer {
             resolveStatusWaiters(sessionId: session.id, newState: state, closed: false)
             onSessionAgentStateChanged(session, newState: state, emitWorkerEvent: true)
             checksSawState(session, from: previous, to: state)
+            activitySawState(session, to: state)
             proofSawState(session, from: previous, to: state)
         } else if session.runsAgent, mailOutbox[session.paneId] != nil {
             flushOutbox(session.paneId)
@@ -1005,6 +1006,7 @@ extension DaemonServer {
         resolveStatusWaiters(sessionId: session.id, newState: newState, closed: false)
         onSessionAgentStateChanged(session, newState: newState, emitWorkerEvent: emitWorkerEvent)
         checksSawState(session, from: previous, to: newState)
+        activitySawState(session, to: newState)
         proofSawState(session, from: previous, to: newState)
         queueLeadSawState(session)
 
@@ -1354,13 +1356,17 @@ extension DaemonServer {
             if stale {
                 session.staleHelper = true
             }
-            applyHookStatusToken(
-                statusTok,
-                to: session,
-                fromOutput: false,
-                protocolVersion: rawProtoVer ?? AgentStatusReport.legacyProtocolVersion,
-                isStaleHelper: stale
-            )
+            // With `activity_only` the status came through its terminal already.
+            if req[AgentActivity.activityOnlyKey]?.boolValue != true {
+                applyHookStatusToken(
+                    statusTok,
+                    to: session,
+                    fromOutput: false,
+                    protocolVersion: rawProtoVer ?? AgentStatusReport.legacyProtocolVersion,
+                    isStaleHelper: stale
+                )
+            }
+            if let report = req[AgentActivity.key]?.objectValue.flatMap(AgentActivity.Report.init) { agentDid(report, session) }
             replyControl(client, ipcOk())
 
         case "pane_list":

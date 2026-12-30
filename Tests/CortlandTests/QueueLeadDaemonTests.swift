@@ -606,7 +606,8 @@ for line in sys.stdin:
         let secondAsked = try XCTUnwrap(Queue.time(item(repo, id).leadAsked))
         try waitUntil("it's yours") { self.item(repo, id).leadNote == "The lead didn't answer within 6s" }
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(secondAsked), 6)
-        XCTAssertEqual(answers(repo, id).last?["question"] as? String, "Real question: which font?")
+        // Written just after the item is saved.
+        try waitUntil("the fallback is kept") { self.answers(repo, id).last?["question"] as? String == "Real question: which font?" }
 
         // It went to you, so the next one does too, without the last one's note.
         try askAgain(repo, id, "And which size?")

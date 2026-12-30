@@ -256,6 +256,9 @@ final class QueueReviewTests: XCTestCase {
             + "files or processes behind, and never touch the person's running Cortland)."))
         XCTAssertTrue(part.contains("Say in your sign-off what you tried, or that you only read it: trying nothing is no "
             + "reason for send_back or needs_you."))
+        XCTAssertTrue(part.contains("what's wrong, where, and what done looks like. Its first sentence stands alone, as the "
+            + "item's timeline shows it as why it went back: short and plain, what goes wrong for whoever uses it, for "
+            + "someone who hasn't read the code (no file names, functions or line numbers: they come after it).\n"))
         XCTAssertEqual(Queue.reviewerDoneWhen(it), "You gave one verdict for q7k2m with cortland-ctl queue verdict.")
     }
 

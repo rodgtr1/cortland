@@ -383,6 +383,7 @@ extension DaemonServer {
         let qdir = Queue.queueDir(t.queueRoot)
         guard case .success(var it) = Queue.loadItem(qdir, queueTaskItem(t)), it.task == t.id,
               it.workerId == t.workers[ref.index].id else { return }
+        queueNoteWaited(t.queueRoot, it.id, from: from, to: to)
         let before = it.runningSince
         Queue.skipCheckWait(&it, from: from, to: to)
         if it.runningSince != before { _ = Queue.saveItem(qdir, it) }
@@ -394,8 +395,20 @@ extension DaemonServer {
         let pane = queueWorkerPane(it)
         guard let wait = checkWaits[pane] else { return }
         let date = Date()
+        if let root = tasks[it.task]?.queueRoot { queueNoteWaited(root, it.id, from: wait.since, to: date) }
         Queue.skipCheckWait(&it, from: wait.since, to: date)
         checkWaits[pane] = CheckWait(since: date, seen: date)
+    }
+
+    /// Kept for the item's timeline, where it isn't the worker's time.
+    private func queueNoteWaited(_ root: String, _ id: String, from: Date, to: Date) {
+        if to.timeIntervalSince(from) >= 1 { queueNoteStep(root, id, "waited", from: from, at: to) }
+    }
+
+    /// Something within an item's step, for its timeline. Not once a newer
+    /// cortlandd has the queue: it says what happens from then on.
+    func queueNoteStep(_ root: String, _ id: String, _ event: String, from: Date? = nil, at: Date = Date(), unknown: Bool = false) {
+        if !handedOff { Queue.noteTimelineEvent(Queue.queueDir(root), id, event, from: from, at: at, unknown: unknown) }
     }
 
     /// Waits so far, saved for the cortlandd taking over.

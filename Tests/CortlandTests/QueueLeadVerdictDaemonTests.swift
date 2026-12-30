@@ -369,7 +369,7 @@ while True:
         XCTAssertEqual(it.state, .review)
         let shown = try panel(id)
         XCTAssertNil(shown.card)
-        XCTAssertEqual(shown.status, "With its lead")
+        XCTAssertTrue(shown.status.hasPrefix("Waiting for the lead to decide · round 2"), shown.status)
         XCTAssertEqual(try needsEvents().count, 0)
 
         // Its feedback goes to the worker, and the item runs again.
@@ -394,6 +394,36 @@ while True:
         XCTAssertEqual(actions(id), ["sent_back", "lead", "lead_sent_back", "for_you"])
         XCTAssertEqual(keys(lead).count, 1)
         try assertYours(id, note: "The lead has sent it back once already. Its last note: Only rename it.")
+    }
+
+    func testTheTimelineTellsTwoRoundsAndTheLeadsDecision() throws {
+        try startDaemon()
+        let lead = try openLead()
+        let (id, key) = try toTheLead(lead)
+        func timeline() throws -> [String: JSONValue] {
+            try ctlJSON(["queue", "show", id])["timeline"]?.objectValue ?? [:]
+        }
+        func lines(_ tl: [String: JSONValue]) -> [String] {
+            (tl["steps"]?.arrayValue ?? []).compactMap(\.objectValue).map {
+                "\($0["state"]?.stringValue ?? "") \($0["text"]?.stringValue ?? "")"
+            }
+        }
+        let rounds = ["done Worker finished its work", "done Checks passed", "failed Reviewer sent it back",
+                      "done Worker fixed it", "done Checks passed", "failed Reviewer sent it back"]
+        let waiting = try timeline()
+        XCTAssertEqual(lines(waiting), rounds + ["now Waiting for the lead to decide"])
+        XCTAssertEqual(waiting["round"]?.intValue, 2)
+        XCTAssertEqual(waiting["steps"]?.arrayValue?[2].objectValue?["reason"]?.stringValue, "Finding 1: rename the flag.")
+        XCTAssertEqual(waiting["steps"]?.arrayValue?[5].objectValue?["reason"]?.stringValue, "Finding 2: rename the flag.")
+
+        let sent = try from(lead, ["action": "queue_send_back", "id": id, "for": key, "text": "Only rename it. Leave the rest."])
+        XCTAssertEqual(sent["ok"] as? Bool, true, "\(sent)")
+        let back = try timeline()
+        XCTAssertEqual(lines(back), rounds + ["failed The lead sent it back", "now Worker is fixing it", "next Checks", "next Review"])
+        XCTAssertEqual(back["now"]?.objectValue?["text"]?.stringValue, "Fixing what the lead sent back")
+        XCTAssertEqual(back["round"]?.intValue, 3)
+        XCTAssertEqual(back["steps"]?.arrayValue?[6].objectValue?["reason"]?.stringValue, "Only rename it.")
+        XCTAssertEqual(back["steps"]?.arrayValue?[6].objectValue?["body"]?.stringValue, "Only rename it. Leave the rest.")
     }
 
     // MARK: - Accept

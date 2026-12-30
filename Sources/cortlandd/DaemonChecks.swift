@@ -349,6 +349,7 @@ extension DaemonServer {
     func updateChecks() {
         guard let model = headlessChecksModel else { return }
         startHeldProofRuns()
+        queueChecksProgressed(model)
         for s in orderedSessions() where ownsChecks(s) {  // an ended one keeps its last result
             let pane = s.paneId
             let now = model.status(pane: pane)

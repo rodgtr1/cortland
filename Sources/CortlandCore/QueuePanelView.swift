@@ -16,7 +16,9 @@ import Foundation
 //   past:   finished runs, newest first
 //   counts: {review, reviewing, blocked, stale, running, checking, open,
 //           startable, stack_ready, pr_open, stack_held, with_lead, unsent, past}
-// A station is its item plus label, status, pr_label ("PR #7", when its stack or
+// A station is its item plus label, status, brief (its step alone, for a
+// narrow row) and headline (the drawer's: its step with the whole item's
+// time), both only when queue_list gave its `step`, pr_label ("PR #7", when its stack or
 // it has a PR), role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed).
 public enum QueuePanel {
@@ -43,6 +45,29 @@ public enum QueuePanel {
     /// stale, stacks ready for their PR), plus plans agents proposed.
     public static func attention(counts: Object, proposals: Int) -> Int {
         proposals + ["review", "blocked", "stale", "stack_ready"].reduce(0) { $0 + (counts[$1]?.intValue ?? 0) }
+    }
+
+    /// What an item is done when, as its drawer says it: that part of its
+    /// spec, else its `done_when`, else that its checks pass.
+    public static func doneWhen(spec: String, field: String) -> String {
+        var level = 0
+        var fenced = false
+        var out: [String] = []
+        for line in spec.components(separatedBy: "\n") {
+            if line.range(of: #"^\s*(```|~~~)"#, options: .regularExpression) != nil { fenced.toggle() }
+            let heading = fenced ? 0 : line.range(of: #"^#{1,6}(?=\s)"#, options: .regularExpression).map { line[$0].count } ?? 0
+            if level > 0 {
+                if heading > 0 && heading <= level { break }
+                out.append(line)
+            } else if heading > 0, line.range(of: #"^#+\s+(done when|how to tell it['’]?s done|definition of done)\b"#,
+                                              options: [.regularExpression, .caseInsensitive]) != nil {
+                level = heading
+            }
+        }
+        let section = out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !section.isEmpty { return section }
+        let field = field.trimmingCharacters(in: .whitespacesAndNewlines)
+        return field.isEmpty || field.lowercased() == "verify" ? "The repository's checks pass." : field
     }
 
     // MARK: - The view
@@ -237,8 +262,14 @@ public enum QueuePanel {
             default: return "ring"
             }
         }
-        func statusOf(_ o: Object) -> String {
+        // Its current step in its timeline's words (QueueTimeline.swift); what
+        // only its state says follows its times. `soFar`: with the whole item's
+        // time. No step (an older cortlandd): its state's own words.
+        func statusOf(_ o: Object, soFar: Bool = false) -> String {
             let st = str(o, "state")
+            let now = o["step"]?.objectValue ?? [:]
+            let step = now.isEmpty ? "" : soFar ? Queue.stepHeadline(now, nowMs)
+                : Queue.stepLine(now, at: Date(timeIntervalSince1970: Double(nowMs) / 1000))
             let fixOf = str(o, "fix_of")
             switch st {
             case "running":
@@ -252,7 +283,7 @@ public enum QueuePanel {
                 if e.isEmpty { e = elapsedText(str(o, "started"), nowMs: nowMs) }
                 let round = o["review_round"]?.intValue ?? 0
                 let verb = round > 0 ? "Revising (round \(round + 1))" : "Running"
-                var out = e.isEmpty ? verb : "\(verb) · \(e)"
+                var out = !step.isEmpty ? step : e.isEmpty ? verb : "\(verb) · \(e)"
                 let shells = o["shells"]?.intValue ?? 0
                 if shells > 0 {
                     out += shells == 1 ? " · waiting on 1 background shell" : " · waiting on \(shells) background shells"
@@ -262,27 +293,31 @@ public enum QueuePanel {
                 return out
             case "checking":
                 let waiting = str(o, "waiting")
+                let line = waiting.range(of: "\\d+ of \\d+ in line", options: .regularExpression).map { String(waiting[$0]) }
+                if !step.isEmpty { return line.map { "\(step) · \($0)" } ?? step }
                 if waiting.isEmpty { return "Checking" }
                 if o["waits_for_window"]?.boolValue == true { return "Checking · waiting for a window" }
-                if let r = waiting.range(of: "(\\d+) of (\\d+) in line", options: .regularExpression) {
-                    let nums = waiting[r].split(separator: " ")
-                    return "Checking · waiting its turn, \(nums[0]) of \(nums[2]) in line"
-                }
+                if let line { return "Checking · waiting its turn, \(line)" }
                 return "Checking · waiting its turn"
             case "review":
                 let checks = str(o, "checks")
-                if str(o, "agent_review") == "reviewing" { return "Agent reviewing\u{2026}" }
-                if !str(o, "lead_asked").isEmpty { return "With its lead" }
+                if str(o, "agent_review") == "reviewing" { return step.isEmpty ? "Agent reviewing\u{2026}" : step }
+                if !str(o, "lead_asked").isEmpty { return step.isEmpty ? "With its lead" : step }
                 let limit = str(o, "timed_out")
-                if !limit.isEmpty { return "Timed out after \(limit)" }
+                if !limit.isEmpty { return step.isEmpty ? "Timed out after \(limit)" : "\(step) · timed out after \(limit)" }
+                let what = step.isEmpty ? "Review" : step
                 let v = Queue.verdictLabel(str(o, "verdict"))
-                if !v.isEmpty { return "Review · agent: \(v)" }
-                if checks == "pass" { return "Review · checks pass" }
-                if checks == "fail" { return "Review · checks failing" }
-                if checks == "none" { return "Review · no checks" }
+                if !v.isEmpty { return "\(what) · agent: \(v)" }
+                if checks == "pass" { return "\(what) · checks pass" }
+                if checks == "fail" { return "\(what) · checks failing" }
+                if checks == "none" { return "\(what) · no checks" }
                 let reason = str(o, "reason")
-                return reason.isEmpty ? "Review" : "Review · \(reason)"
+                return reason.isEmpty ? what : "\(what) · \(reason)"
             case "blocked":
+                if !step.isEmpty {
+                    let onItsWay = !str(o, "lead_asked").isEmpty && str(o, "lead_delivered").isEmpty
+                    return onItsWay ? "\(step) · on its way to the lead" : step
+                }
                 switch str(o, "blocked_kind") {
                 case "prompt": return "Blocked · at a prompt"
                 case "sandbox": return "Blocked · sandbox denied"
@@ -296,7 +331,7 @@ public enum QueuePanel {
                     return str(o, "lead_delivered").isEmpty ? "Blocked · on its way to the lead" : "Blocked · asked the lead"
                 }
                 return "Blocked · asks you"
-            case "stale": return "Stale · base changed"
+            case "stale": return (step.isEmpty ? "Stale" : step) + " · base changed"
             case "done": return "Done"
             case "dropped": return "Dropped"
             case "draft": return fixOf.isEmpty ? "Draft" : "Draft · fix for \(shortName(fixOf))"
@@ -324,6 +359,10 @@ public enum QueuePanel {
             s["role"] = .string(r)
             s["dot"] = .string(agentReviewing(s) ? "filled" : dotOf(r))
             s["status"] = .string(statusOf(s))
+            if let step = s["step"]?.objectValue, ["running", "checking", "review", "blocked", "stale"].contains(str(s, "state")) {
+                s["brief"] = .string(str(step, "text"))
+                s["headline"] = .string(statusOf(s, soFar: true))
+            }
             s["where"] = .string(str(s, "stack").isEmpty ? "Loose item" : stackTitle(str(s, "stack")))
             s["worker_short"] = .string(workerOf(s))
             let pr = prLabel(str(s, "stack").isEmpty ? id : str(s, "stack"))

@@ -160,14 +160,20 @@ public enum AgentStatusReport {
     /// used when the hook has no controlling terminal to write the escape to.
     ///
     /// Carries `protocol_version` so the app can tell a helper this build shipped
-    /// from one an upgrade left behind in `~/.local/bin`.
-    public static func ipcCommand(status: Status, paneID: String) -> [String: Any] {
-        [
+    /// from one an upgrade left behind in `~/.local/bin`. `activity`: what the
+    /// agent is doing. `told`: the terminal has the status already, so only the
+    /// activity counts.
+    public static func ipcCommand(status: Status, paneID: String, activity: AgentActivity.Report? = nil,
+                                  told: Bool = false) -> [String: Any] {
+        var command: [String: Any] = [
             "action": "agent_status",
             "pane_id": paneID,
             "status": status.rawValue,
             protocolVersionKey: protocolVersion
         ]
+        if let activity { command[AgentActivity.key] = activity.json }
+        if told { command[AgentActivity.activityOnlyKey] = true }
+        return command
     }
 }
 

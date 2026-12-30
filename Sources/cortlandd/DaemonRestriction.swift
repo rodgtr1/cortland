@@ -1,5 +1,6 @@
 import CortlandCore
 import CortlandDaemonProtocol
+import CortlandIPCCore
 import Darwin
 import Foundation
 
@@ -111,6 +112,10 @@ extension DaemonServer {
                 }
                 // One cortlandd doesn't run is the window's own, so not sandboxed.
                 guard let target, Self.driven.contains(action) ? mayDrive(client, target) : maySee(client, target) else {
+                    return refuse(SandboxCaller.paneRefusal)
+                }
+                // What an agent does is its own hooks' to say.
+                if action == "agent_status", req[AgentActivity.key] != nil, target !== caller.session {
                     return refuse(SandboxCaller.paneRefusal)
                 }
                 // Its workers' news is of its tasks, and goes to one waiter only.
