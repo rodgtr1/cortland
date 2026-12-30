@@ -379,7 +379,7 @@ while True:
             .appendingPathComponent(it.task + ".md").path
         let taskText = try String(contentsOfFile: taskFile, encoding: .utf8)
         XCTAssertTrue(taskText.contains("queue:\(real(repo))"), taskText)
-        XCTAssertEqual(run.argv.prefix(3), [worker, "--session-id", "1234abcd-5678"])
+        XCTAssertEqual(run.argv.prefix(5), [worker, "--permission-mode", "default", "--session-id", "1234abcd-5678"])
         XCTAssertTrue(run.argv.last?.contains(it.task) == true, "the brief names the task")
         XCTAssertEqual(it.workerConversation, "claude:1234abcd-5678", "read from the argv it launched with")
         XCTAssertFalse(pane.isEmpty)
@@ -624,7 +624,7 @@ while True:
         XCTAssertNotEqual(it.workerId, oldWorker)
         let (second, run) = try waitForRun(repo, id)
         XCTAssertNotEqual(second, first)
-        XCTAssertEqual(Array(run.argv.prefix(3)), [worker, "--resume", "1234abcd-5678"])
+        XCTAssertEqual(Array(run.argv.prefix(5)), [worker, "--permission-mode", "default", "--resume", "1234abcd-5678"])
         XCTAssertTrue(run.argv.last?.contains("time limit") == true, run.argv.last ?? "")
         XCTAssertEqual(run.cwd, realPath(it.worktree))
         let answers = (Queue.reportPath(Queue.queueDir(repo.path), id) as NSString).deletingPathExtension + ".answers.json"
@@ -1058,7 +1058,7 @@ while True:
         let (second, run) = try waitForRun(repo, id)
         XCTAssertNotEqual(second, first)
         XCTAssertEqual(item(repo, id).state, .running)
-        XCTAssertEqual(Array(run.argv.prefix(3)), [worker, "--resume", "1234abcd-5678"])
+        XCTAssertEqual(Array(run.argv.prefix(5)), [worker, "--permission-mode", "default", "--resume", "1234abcd-5678"])
         XCTAssertTrue(run.argv.last?.contains("the worker's pane closed before it reported") == true, run.argv.last ?? "")
 
         XCTAssertEqual(try ctl(["pane", "close", second], in: repo).code, 0)
@@ -1270,7 +1270,7 @@ while True:
         try attachWindow()
         try waitUntil("its gone worker is resumed") { self.item(repo, id).autoResumes == 1 }
         let (_, run) = try waitForRun(repo, id)
-        XCTAssertEqual(Array(run.argv.prefix(3)), [worker, "--resume", "1234abcd-5678"])
+        XCTAssertEqual(Array(run.argv.prefix(5)), [worker, "--permission-mode", "default", "--resume", "1234abcd-5678"])
         XCTAssertTrue(run.argv.last?.contains("Cortland restarted before it reported") == true, run.argv.last ?? "")
     }
 

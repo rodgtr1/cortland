@@ -1506,7 +1506,8 @@ while not stop_flag.is_set():
             "action": "pane_split",
             "pane_id": src.paneId,
             "direction": "right",
-            "command": ["claude", "-p", "hi"],
+            // Wrapped, so the flag can only come from the shim, which reads the file.
+            "command": ["sh", "-c", "exec claude -p hi"],
         ])
         XCTAssertEqual(sp["ok"] as? Bool, true)
         try waitUntil("shimmed fake claude dumped argv") {
@@ -1514,7 +1515,7 @@ while not stop_flag.is_set():
         }
         let dumped = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: dumpPath))) as? [String: Any])
         let argv = try XCTUnwrap(dumped["argv"] as? [String])
-        XCTAssertEqual(argv, ["-p", "hi"],
+        XCTAssertEqual(argv, ["--permission-mode", "default", "-p", "hi"],
                        "Real claudeShim must not add acceptEdits from stale approval-mode file, got: \(argv)")
         XCTAssertEqual(try String(contentsOf: modeFile, encoding: .utf8), "ask\n")
 
@@ -1547,7 +1548,7 @@ while not stop_flag.is_set():
             "action": "pane_split",
             "pane_id": src.paneId,
             "direction": "right",
-            "command": ["claude", "-p", "ro"],
+            "command": ["sh", "-c", "exec claude -p ro"],
         ])
         XCTAssertEqual(sp2["ok"] as? Bool, true)
         try waitUntil("shimmed fake claude dumped argv for read-only mode file") {
@@ -1555,7 +1556,7 @@ while not stop_flag.is_set():
         }
         let dumped2 = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: dumpPath))) as? [String: Any])
         let argv2 = try XCTUnwrap(dumped2["argv"] as? [String])
-        XCTAssertEqual(argv2, ["-p", "ro"],
+        XCTAssertEqual(argv2, ["--permission-mode", "default", "-p", "ro"],
                        "Unwritable stale mode file must fail closed to ask through real claudeShim, got: \(argv2)")
     }
 }

@@ -201,6 +201,10 @@ __cortland_approval_mode() {
 # flags always win, so one-off agent launches remain possible.
 claude() {
     local arg mode
+    # Claude's background session commands aren't commands after a flag.
+    case "${1-}" in
+        attach|logs|stop|kill|rm|respawn) command claude "$@"; return ;;
+    esac
     for arg in "$@"; do
         case "$arg" in
             --permission-mode|--permission-mode=*) command claude "$@"; return ;;
@@ -211,7 +215,7 @@ claude() {
         auto) command claude --permission-mode acceptEdits "$@" ;;
         review) command claude --permission-mode auto "$@" ;;
         bypass) command claude --permission-mode bypassPermissions "$@" ;;
-        *) command claude "$@" ;;
+        *) command claude --permission-mode default "$@" ;;
     esac
 }
 
@@ -329,6 +333,10 @@ __cortland_approval_mode() {
 # flags always win, so one-off agent launches remain possible.
 claude() {
     local arg mode
+    # Claude's background session commands aren't commands after a flag.
+    case "${1-}" in
+        attach|logs|stop|kill|rm|respawn) command claude "$@"; return ;;
+    esac
     for arg in "$@"; do
         case "$arg" in
             --permission-mode|--permission-mode=*) command claude "$@"; return ;;
@@ -339,7 +347,7 @@ claude() {
         auto) command claude --permission-mode acceptEdits "$@" ;;
         review) command claude --permission-mode auto "$@" ;;
         bypass) command claude --permission-mode bypassPermissions "$@" ;;
-        *) command claude "$@" ;;
+        *) command claude --permission-mode default "$@" ;;
     esac
 }
 
@@ -497,6 +505,11 @@ fi
 """# + shimPreamble + #"""
 
 
+# Claude's background session commands aren't commands after a flag.
+case "${1-}" in
+    attach|logs|stop|kill|rm|respawn) exec claude "$@" ;;
+esac
+
 for arg in "$@"; do
     case "$arg" in
         --permission-mode|--permission-mode=*) exec claude "$@" ;;
@@ -507,7 +520,7 @@ case "$mode" in
     auto) exec claude --permission-mode acceptEdits "$@" ;;
     review) exec claude --permission-mode auto "$@" ;;
     bypass) exec claude --permission-mode bypassPermissions "$@" ;;
-    *) exec claude "$@" ;;
+    *) exec claude --permission-mode default "$@" ;;
 esac
 """#
 

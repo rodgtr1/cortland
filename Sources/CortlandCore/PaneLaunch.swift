@@ -17,6 +17,8 @@ public enum PaneLaunch {
     public static let userReviewer = "user"
     public static let autoReviewReviewer = "auto_review"
 
+    /// The mode that asks, whatever `defaultMode` Claude's own settings have.
+    private static let claudeAskMode = "default"
     private static let claudeAutoApproveMode = "acceptEdits"
     private static let claudeAutoPermissionMode = "auto"
     private static let claudeBypassMode = "bypassPermissions"
@@ -334,17 +336,17 @@ public enum PaneLaunch {
 
     // MARK: - Per-agent approval flags
 
-    public static func claudeMode(forApprovalMode mode: String) -> String? {
+    public static func claudeMode(forApprovalMode mode: String) -> String {
         switch ApprovalMode(configValue: mode) {
-        case .ask: return nil
+        case .ask: return claudeAskMode
         case .auto: return claudeAutoApproveMode
         case .review: return claudeAutoPermissionMode
         case .bypass: return claudeBypassMode
         }
     }
 
-    public static func claudePermissionMode(forApprovalMode mode: String) -> String? {
-        guard let target = claudeMode(forApprovalMode: mode) else { return nil }
+    public static func claudePermissionMode(forApprovalMode mode: String) -> String {
+        let target = claudeMode(forApprovalMode: mode)
         if target == claudeBypassMode, managedClaudeBypassDisabled() {
             return claudeAutoApproveMode
         }
@@ -449,10 +451,14 @@ public enum PaneLaunch {
         return [program, "--gemini_dir=" + folder, "--no-server"] + command.dropFirst()
     }
 
-    public static func applyingClaudePermissionMode(_ command: [String], mode: String?) -> [String] {
-        guard let mode,
-              let program = command.first,
+    /// Claude's background session commands. After a flag they aren't commands:
+    /// Claude takes them as the prompt of a new conversation.
+    private static let claudeBackgroundCommands: Set<String> = ["attach", "logs", "stop", "kill", "rm", "respawn"]
+
+    public static func applyingClaudePermissionMode(_ command: [String], mode: String) -> [String] {
+        guard let program = command.first,
               URL(fileURLWithPath: program).lastPathComponent == "claude",
+              !(command.count > 1 && claudeBackgroundCommands.contains(command[1])),
               !command.contains(where: { $0 == "--permission-mode" || $0.hasPrefix("--permission-mode=") })
         else { return command }
         return [program, "--permission-mode", mode] + command.dropFirst()

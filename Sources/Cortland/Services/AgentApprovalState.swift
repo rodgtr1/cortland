@@ -18,9 +18,10 @@ enum AgentApprovalState {
     /// `[sandbox] auto_approve`, for the mode sandboxed panes read.
     static var sandboxAutoApprove = true
 
-    /// The `--permission-mode` value for Cortland-launched `claude` sessions,
-    /// or `nil` for normal prompting.
-    static var claudePermissionMode: String?
+    /// The `--permission-mode` value for Cortland-launched `claude` sessions.
+    /// Never empty, since `ask` has to choose Claude's `default` over a
+    /// `defaultMode` in its settings.
+    static var claudePermissionMode = AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "ask")
 
     /// The approval/sandbox flags (e.g. `--sandbox … --ask-for-approval …`) for
     /// Cortland-launched `codex` sessions, or `[]` for normal prompting.

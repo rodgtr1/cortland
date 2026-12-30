@@ -223,8 +223,8 @@ final class AgentIntegrationInstallerTests: XCTestCase {
     }
 
     func testClaudePermissionModeMapsApprovalLevels() {
-        XCTAssertNil(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "ask"))
-        XCTAssertNil(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "unknown"))
+        XCTAssertEqual(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "ask"), "default")
+        XCTAssertEqual(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "unknown"), "default")
         XCTAssertEqual(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "auto"), "acceptEdits")
         XCTAssertEqual(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "review"), "auto")
         // Backwards compatibility for configs written before the shared name.
