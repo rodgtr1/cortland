@@ -191,6 +191,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             name: .terminalProcessDidExit,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appDidBecomeActive),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
     }
 
     deinit {
@@ -906,12 +912,21 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         ])
     }
 
-    func notifyDaemonFocus(paneID: UUID?) {
+    /// `activated`: Cortland itself came to the front, not just another pane in it.
+    func notifyDaemonFocus(paneID: UUID?, activated: Bool = false) {
         guard let client = daemonControlClient, client.isAttached else { return }
-        client.sendWindowUpdate([
+        var update: [String: JSONValue] = [
             "kind": .string("focus"),
             "paneId": .string(paneID?.uuidString.lowercased() ?? ""),
-        ])
+        ]
+        if activated { update["activated"] = .bool(true) }
+        client.sendWindowUpdate(update)
+    }
+
+    @objc private func appDidBecomeActive() {
+        guard let host else { return }
+        let tab = host.automationTabs.first { $0.id == host.activeAutomationTabID }
+        notifyDaemonFocus(paneID: tab?.activePane?.id, activated: true)
     }
 
     func notifyDaemonTabTitles() {

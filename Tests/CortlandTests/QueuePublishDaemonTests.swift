@@ -1,8 +1,11 @@
+import AppKit
 import CortlandCore
 import CortlandDaemonProtocol
+import CortlandTelemetryCore
 import Darwin
 import Foundation
 import XCTest
+@testable import Cortland
 
 /// Publishing through the real cortlandd and cortland-ctl (mac-parity.md
 /// section 7, phase 6), with origin a bare repository on disk and a fake gh
@@ -901,6 +904,78 @@ sys.exit(1)
         let views = try list(repo)["integration"] as? [[String: Any]] ?? []
         XCTAssertEqual(views.first { $0["unit"] as? String == a.id }?["status"] as? String, "merged")
         XCTAssertFalse(ghCalls().contains { $0.contains("merge") })
+    }
+
+    @MainActor
+    private final class TestWindowHost: AutomationHost {
+        var automationTabs: [TabModel]
+        var activeAutomationTabID: UUID? { automationTabs.first?.id }
+        let controller: PaneSplitController
+        var telemetryRates: [String: TelemetryRate] = TelemetryRates.defaults
+        var shouldAutoApproveEdits = false
+        var approvalConfig = ApprovalConfig()
+        var automationWindow: NSWindow? = nil
+
+        init(tab: TabModel, controller: PaneSplitController) {
+            self.automationTabs = [tab]
+            self.controller = controller
+        }
+
+        func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { controller }
+        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationOpenFile(_ url: URL) {}
+        func automationSetActiveTabAgentState(_ state: AgentState) {}
+        func workingDirectory(forPane paneID: UUID?) -> String? { nil }
+    }
+
+    /// You merge on GitHub and come back to Cortland: it asks at once, not when
+    /// the next look is due (45 s or more after the last).
+    @MainActor
+    func testComingBackToCortlandAsksAboutAnOpenPrAtOnce() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let controller = PaneSplitController(config: Config())
+        _ = controller.view
+        let tab = TabModel()
+        tab.panes = [PaneModel()]
+        controller.rebuildSplitView(for: tab)
+        let host = TestWindowHost(tab: tab, controller: controller)
+        let coordinator = AutomationCoordinator(host: host)
+        let window = DaemonControlClient()
+        let launcher = DaemonLauncher(socketPath: socketPath,
+                                      binaryPath: Self.binaryDirectory.appendingPathComponent("cortlandd").path,
+                                      controlSocketPath: controlSocketPath, configPath: configPath)
+        XCTAssertTrue(window.attach(launcher: launcher, controlSocketPath: controlSocketPath, configPath: configPath, timeout: 2))
+        coordinator.attachDaemonControlClient(window) {}
+        defer { coordinator.detachDaemonControlClient() }
+
+        let opened = try control(["action": "queue_stack_pr", "cwd": repo.path, "id": a.id])
+        XCTAssertEqual(opened["ok"] as? Bool, true, "\(opened)")
+        _ = try list(repo)  // a PR nobody watches yet is watched from now on
+        func looks() -> Int { ghCalls().filter { $0.starts(with: ["pr", "view"]) }.count }
+        try waitUntil("GitHub is asked about the PR") { looks() > 0 }
+
+        let squash = try squashMerge(a.branch)
+        try editPrs { prs in
+            prs[0]["state"] = "MERGED"
+            prs[0]["headRefOid"] = a.commit
+            prs[0]["frozen"] = true
+            prs[0]["mergeCommit"] = ["oid": squash]
+        }
+        usleep(16_000_000)  // an answer 15 s old or newer isn't asked for again
+        let before = looks()
+
+        // Another pane in it: nothing is asked.
+        coordinator.notifyDaemonFocus(paneID: tab.activePane?.id)
+        usleep(1_000_000)
+        XCTAssertEqual(looks(), before)
+        XCTAssertNotEqual(item(repo, a.id).prDismissed, a.branch)
+
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        try waitUntil("the merged PR takes its card with it", timeout: 10) {
+            self.item(repo, a.id).prDismissed == a.branch
+        }
     }
 
     // MARK: - Start a fix, and Update PR accepting what it commits
