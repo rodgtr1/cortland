@@ -350,11 +350,9 @@ extension Verify {
         guard base.range(of: "^([0-9a-f]{40}|[0-9a-f]{64})$", options: .regularExpression) != nil else {
             return no("there's no pinned base commit")
         }
-        // A replacement ref can't stand in for the base; fsmonitor and the
-        // untracked cache never decide what changed.
-        let env = ["GIT_NO_REPLACE_OBJECTS": "1"]
+        // fsmonitor and the untracked cache never decide what changed.
         let run = { (args: [String], next: @escaping (ProcessResult?) -> Void) in
-            git(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"] + args, env, next)
+            git(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"] + args, [:], next)
         }
         let unread = "git couldn't say what changed"
 

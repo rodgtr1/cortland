@@ -310,6 +310,22 @@ final class QueueReadDaemonTests: XCTestCase {
         XCTAssertEqual(try git(["-c", "core.fsmonitor=false", "worktree", "list"]), trees)
     }
 
+    /// However the repository's git data has it (RealCommitsTests).
+    func test_queueItemDiffShowsTheRealCommit() throws {
+        let lying = try LyingRepository(at: repo.path, branch: "queue/qreal")
+        try saveItem("qreal", branch: lying.branch)
+        try startDaemon()
+        func ask() throws -> [String: Any] { try result(call("queue_item_diff", "qreal")) }
+        let real = try ask()
+        XCTAssertEqual(real["commit"] as? String, lying.second)
+        XCTAssertEqual((real["files"] as? [[String: Any]])?.compactMap { $0["path"] as? String }, LyingRepository.real)
+        let patch = try XCTUnwrap(real["patch"] as? String)
+        XCTAssertTrue(patch.contains("b/first.txt") && patch.contains("b/second.txt"), patch)
+        for lie in GitLie.allCases {
+            try lying.telling(lie) { XCTAssertEqual(try ask() as NSDictionary, real as NSDictionary, "\(lie)") }
+        }
+    }
+
     /// `files` stops at 5000, and `path` still names any of them.
     func test_queueItemDiffListsAtMost5000Files() throws {
         try git(["checkout", "-qb", "queue/qmany"])

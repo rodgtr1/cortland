@@ -192,6 +192,24 @@ public enum SandboxedGit {
     public static let checked = [filtersVariable: "checked"]
     private static let filtersVariable = "CORTLAND_GIT_FILTERS"
 
+    /// Has git, started with `environment`, read the commits a push sends.
+    /// Three things in a repository's git data show others in their place, and
+    /// any agent can write them, a sandboxed one too: replacement refs, the old
+    /// grafts file (.git/info/grafts), and the commit graph, git's cache of each
+    /// commit's parents, which it doesn't check against the commits. All three
+    /// are off, whatever the environment has or the repository's config says.
+    public static func readRealCommits(_ environment: inout [String: String]) {
+        environment["GIT_NO_REPLACE_OBJECTS"] = "1"
+        // A path that can't exist, so there's no grafts file. Not /dev/null: git
+        // reads that as an empty one, and says on stderr that grafts are deprecated.
+        environment["GIT_GRAFT_FILE"] = "/dev/null/none"
+        // As `git -c` hands a setting on. Not GIT_CONFIG_COUNT, whose settings are
+        // numbered: the script below and `environment(_:directory:)` add their
+        // own. Last, so it wins over any there.
+        let settings = environment["GIT_CONFIG_PARAMETERS"].flatMap { $0.isEmpty ? nil : $0 + " " } ?? ""
+        environment["GIT_CONFIG_PARAMETERS"] = settings + "'core.commitGraph=false'"
+    }
+
     /// `environment` for another program that runs git in `directory` (gh,
     /// which only asks it about branches and remotes).
     public static func environment(_ environment: [String: String], directory: String) -> [String: String] {

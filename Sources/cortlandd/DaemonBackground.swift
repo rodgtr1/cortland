@@ -112,8 +112,11 @@ enum BGProcess {
     static func run(_ executable: String, _ args: [String], dir: String, env: [String: String], timeoutMs: Int,
                     keepBytes: Int = 0, headBytes: Int = 0, timedOut: String) -> BGRun {
         let task = Process()
-        var program = (executable: executable, arguments: args)
-        if executable == SandboxedGit.executable { program = SandboxedGit.command(args, directory: dir) }
+        var program = (executable: executable, arguments: args), env = env
+        if executable == SandboxedGit.executable {
+            program = SandboxedGit.command(args, directory: dir)
+            SandboxedGit.readRealCommits(&env)
+        }
         task.executableURL = URL(fileURLWithPath: program.executable)
         task.arguments = program.arguments
         if !dir.isEmpty { task.currentDirectoryURL = URL(fileURLWithPath: dir) }

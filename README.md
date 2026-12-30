@@ -356,7 +356,11 @@ What a sandboxed pane can still reach:
   can't work.
 - **The repository's other branches.** A linked worktree shares its
   repository's `.git`. Config and hooks there are read-only, but an agent can
-  still change other branches.
+  still change other branches. It can also write replacement refs, the old
+  `.git/info/grafts` file and git's commit graph, which can make git show other
+  commits than those a push sends. Cortland's own git and the queue's reviewer
+  ignore all three, so a diff in Cortland shows the commit that ships, while git
+  in your terminal still follows them.
 
 Claude Code and Pi keep a folder of conversations for each directory they're
 started in. A sandboxed pane has those of its workspace and the directories

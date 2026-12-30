@@ -15,9 +15,8 @@ extension QI {
     private static let maxPathBytes = 1024 * 1024
     /// What git may say to list them.
     private static let maxListBytes = 32 * 1024 * 1024
-    /// The commits as they are, not what a replacement ref an agent made says
-    /// they are; and what a partial clone lacks isn't fetched.
-    private static let readEnv = ["GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"]
+    /// What a partial clone lacks isn't fetched.
+    private static let readEnv = ["GIT_NO_LAZY_FETCH": "1"]
 
     private struct Changed {
         var path = ""

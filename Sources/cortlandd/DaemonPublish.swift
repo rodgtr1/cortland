@@ -459,8 +459,6 @@ extension QI {
         var absent: [String: Bool] = [:]
         init(_ root: String) { self.root = root }
 
-        func plain(_ args: [String]) -> BGRun { git(root, ["--no-replace-objects"] + args) }
-
         func know(_ commits: [String]) {
             var ask: [String] = []
             for c in commits where isCommit(c) && !asked.contains(c) {
@@ -468,7 +466,7 @@ extension QI {
                 ask.append(c)
             }
             if ask.isEmpty { return }
-            let g = plain(["rev-list", "--no-walk", "--parents", "--ignore-missing"] + ask)
+            let g = git(root, ["rev-list", "--no-walk", "--parents", "--ignore-missing"] + ask)
             for line in g.out.split(separator: "\n") {
                 let f = line.split(separator: " ").map(String.init)
                 if let first = f.first { here[first] = f.count > 1 ? f[1] : "" }
@@ -480,7 +478,7 @@ extension QI {
             if here[a] == nil || here[b] == nil { return nil }
             if a == b { return true }
             if without[b] == nil {
-                let g = plain(["rev-list"] + Array(here.keys) + ["^" + b])
+                let g = git(root, ["rev-list"] + Array(here.keys) + ["^" + b])
                 if !g.ok { return nil }
                 var w: Set<String> = []
                 for c in g.out.split(separator: "\n") where here[String(c)] != nil { w.insert(String(c)) }
@@ -490,7 +488,7 @@ extension QI {
             // A walk can miss one when commit dates are out of order.
             let pair = a + b
             if absent[pair] == nil {
-                let g = plain(["merge-base", "--is-ancestor", a, b])
+                let g = git(root, ["merge-base", "--is-ancestor", a, b])
                 if g.code != 0 && g.code != 1 { return nil }
                 absent[pair] = g.code == 1
             }
@@ -580,12 +578,12 @@ extension QI {
         commits += files.items.map(\.publishedCommit)
         history.know(commits)
         f.targetHere = history.here[target] != nil
-        f.shallow = history.plain(["rev-parse", "--is-shallow-repository"]).out.trimmingCharacters(in: .whitespacesAndNewlines) != "false"
+        f.shallow = git(root, ["rev-parse", "--is-shallow-repository"]).out.trimmingCharacters(in: .whitespacesAndNewlines) != "false"
         f.contains = { a, b in history.contains(a, b) }
         f.copied = { commit, base in
             var args = ["cherry", target, commit]
-            if isCommit(base) && history.plain(["cat-file", "-e", base]).ok { args.append(base) }
-            let g = history.plain(args)
+            if isCommit(base) && git(root, ["cat-file", "-e", base]).ok { args.append(base) }
+            let g = git(root, args)
             let lines = g.out.split(separator: "\n")
             return g.ok && !lines.isEmpty && lines.allSatisfy { $0.hasPrefix("-") }
         }
