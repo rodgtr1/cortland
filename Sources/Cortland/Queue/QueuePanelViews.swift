@@ -645,6 +645,16 @@ final class QueueTextWithButton: NSView {
     }
 }
 
+/// A panel's own view: over the All list only its drawer takes clicks, and the
+/// rest go to the list under it.
+final class QueuePanelRootView: NSView {
+    var passesClicks = false
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return passesClicks && hit === self ? nil : hit
+    }
+}
+
 /// A flipped stack's document view, so the panel scrolls from the top.
 final class QueueFlippedView: NSView {
     override var isFlipped: Bool { true }
@@ -1086,6 +1096,29 @@ enum QueueUI {
             content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
         ])
         return box
+    }
+
+    /// A tab's title row: `left` and `right` at its ends.
+    static func headerRow(_ left: NSView, _ right: NSView) -> NSView {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        left.translatesAutoresizingMaskIntoConstraints = false
+        right.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(left)
+        row.addSubview(right)
+        NSLayoutConstraint.activate([
+            left.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            left.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            right.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+            right.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            left.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -12),
+            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
+            left.topAnchor.constraint(greaterThanOrEqualTo: row.topAnchor),
+            left.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor),
+            right.topAnchor.constraint(greaterThanOrEqualTo: row.topAnchor),
+            right.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor),
+        ])
+        return row
     }
 
     /// Wrapping button row.

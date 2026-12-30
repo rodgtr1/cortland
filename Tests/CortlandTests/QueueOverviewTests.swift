@@ -40,6 +40,57 @@ final class QueueOverviewTests: XCTestCase {
         XCTAssertEqual(QueueNext.overviewText([:], nowMs: now), "Nothing is open in any repository's queue.\n")
     }
 
+    /// The queue panel's All list: an entry per piece of work, a stack's at the
+    /// phase that needs the person, else the one at work; the rest in one line.
+    func test_overviewListHasAnEntryPerPieceOfWork() throws {
+        let now = Int64(try XCTUnwrap(Queue.time("2026-12-28T12:00:00Z")).timeIntervalSince1970 * 1000)
+        func item(_ id: String, _ state: String, _ more: Object = [:]) -> JSONValue {
+            .object(more.merging(["id": .string(id), "title": .string("T " + id), "state": .string(state)]) { $1 })
+        }
+        func phase(_ n: Double, _ more: Object = [:]) -> Object {
+            more.merging(["stack": .object(["id": .string("sone1"), "title": .string("Accounts")]),
+                          "phase": .object(["number": .number(n), "total": .number(5)])]) { $1 }
+        }
+        func step(_ text: String, _ since: String, _ round: Double) -> Object {
+            ["step": .object(["text": .string(text), "since": .string(since), "round": .number(round)])]
+        }
+        func needs(_ kind: String) -> Object { ["needs": .object(["kind": .string(kind), "text": .string("Which?")])] }
+        var repo: Object = ["root": .string("/w/web"), "label": .string("web")]
+        func list(_ items: [JSONValue]) throws -> QueueNext.OverviewRepo {
+            repo["items"] = .array(items)
+            return try XCTUnwrap(QueueNext.overviewList(["repos": .array([.object(repo)])], nowMs: now).first)
+        }
+        let tests = step("Running tests", "2026-12-28T10:44:00Z", 1)
+        let third = step("Fixing what the reviewer found", "2026-12-28T11:44:00Z", 3)
+
+        var r = try list([item("qrun1", "running", tests), item("qrun2", "running", third), item("qdra1", "draft"),
+                          item("qrea1", "ready"), item("qrea2", "ready"), item("qled1", "blocked")])
+        XCTAssertEqual(r.entries.map(\.id), ["qrun1", "qrun2", "qled1"])
+        XCTAssertEqual(r.idle, "2 waiting · 1 draft")
+        XCTAssertEqual(r.entries.map(\.status), ["Running tests · 1h 16m", "Fixing what the reviewer found · round 3", "With its lead"])
+        XCTAssertEqual(r.entries.compactMap(\.action), [])
+        // A stack: phase 2 runs, a fix of phase 1 asks you.
+        r = try list([item("qpha2", "running", phase(2, tests)), item("qfix1", "blocked", phase(1, needs("question"))),
+                      item("qpha3", "draft", phase(3)), item("qpha4", "ready", phase(4))])
+        XCTAssertEqual(r.entries.map(\.id), ["qfix1"])
+        let e = try XCTUnwrap(r.entries.first)
+        XCTAssertEqual([e.count, e.stack, e.status], ["1 of 5", "Accounts", "Needs your answer"])
+        XCTAssertEqual(e.action, .answer)
+        XCTAssertEqual(e.role, .blocked)
+        XCTAssertEqual(r.idle, "", "its entry stands for the rest")
+        // None of it moves: its phases are counted.
+        r = try list([item("qpha3", "draft", phase(3)), item("qpha4", "draft", phase(4))])
+        XCTAssertEqual(r.entries, [])
+        XCTAssertEqual(r.idle, "2 drafts")
+        // A review, a changed base, accepted work and a plan.
+        repo["ready"] = .array([.object(["id": .string("sdon1"), "title": .string("Done"), "text": .string("x")])])
+        repo["proposals"] = .array([.object(["id": .string("p1"), "title": .string("A plan")])])
+        r = try list([item("qrev1", "review", needs("review")), item("qsta1", "stale", needs("stale"))])
+        XCTAssertEqual(r.entries.map(\.id), ["p1", "sdon1", "qrev1", "qsta1"])
+        XCTAssertEqual(r.entries.map(\.action), [.plan, .review, .review, .review])
+        XCTAssertEqual(QueueNext.overviewList([:], nowMs: now), [])
+    }
+
     /// Each cortlandd's own, and the runners it had the first time only.
     func test_rootStoreIsPerCortlandd() throws {
         let runners = QueueRunnerStore(path: dir + "/s/queue-runners.json")

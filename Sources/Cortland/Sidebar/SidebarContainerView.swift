@@ -92,17 +92,26 @@ class SidebarContainerView: NSView {
     /// Queue badge counts while the panel has never been shown.
     private(set) lazy var queueModel: QueuePanelModel = {
         let model = QueuePanelModel()
-        model.onAttention = { [weak self] n in
-            guard let self else { return }
-            self.delegate?.sidebarContainer(self, queueAttentionChanged: n)
-        }
+        model.onAttention = { [weak self] _ in self?.queueAttentionChanged() }
         return model
     }()
+    /// Every repository's, for the All list and, while that's on, the badge.
+    private(set) lazy var queueOverview: QueueOverviewModel = {
+        let model = QueueOverviewModel()
+        model.onAttention = { [weak self] in self?.queueAttentionChanged() }
+        return model
+    }()
+    nonisolated(unsafe) private var scopeObserver: NSObjectProtocol?
     /// `[queue] enabled`: the Queue panel and its badge only while on.
     private(set) var queueEnabled = false
 
     private var headerHeightConstraint: NSLayoutConstraint!
     private var headerView: NSView!
+    /// The header's title row: all of it, but for the queue's switch under it.
+    private let titleRow = NSLayoutGuide()
+    private var titleRowHeight: NSLayoutConstraint!
+    private var queueSwitch: QueueScopeSwitch!
+    private var queueNeedsLabel: NSTextField!
     private var titleLabel: NSTextField!
     private var repoNameLabel: NSTextField!
     private var changesHeaderButtons: NSStackView!
@@ -140,12 +149,20 @@ class SidebarContainerView: NSView {
         // current panel is materialized when the sidebar first becomes visible.
 
         themeObserver = ThemeObserver { [weak self] in self?.applyThemeColors() }
+        scopeObserver = NotificationCenter.default.addObserver(forName: .queueScopeChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.queueScopeChanged() }
+        }
+    }
+
+    deinit {
+        if let scopeObserver { NotificationCenter.default.removeObserver(scopeObserver) }
     }
 
     private func applyThemeColors() {
         applyBackground(enableBlur: true)
         titleLabel?.textColor = AppTheme.primaryText
         repoNameLabel?.textColor = AppTheme.mutedText
+        queueNeedsLabel?.textColor = AppTheme.accent
         addWorktreeButton?.contentTintColor = AppTheme.mutedText
         refreshChangesButton?.contentTintColor = AppTheme.mutedText
         expandQueueButton?.contentTintColor = AppTheme.mutedText
@@ -155,11 +172,19 @@ class SidebarContainerView: NSView {
     private func applyTextSizes() {
         titleLabel.font = SidebarText.font(11, weight: .semibold)
         repoNameLabel.font = SidebarText.font(11)
-        headerHeightConstraint.constant = SidebarText.size(32)
+        queueNeedsLabel.font = SidebarText.font(11, weight: .medium)
+        titleRowHeight.constant = SidebarText.size(32)
+        queueSwitch.style()
+        applyHeaderHeight()
         for button in [addWorktreeButton, refreshChangesButton, expandQueueButton] {
             button?.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: SidebarText.size(13), weight: .regular)
             button?.constraints.forEach { if $0.firstItem === button { $0.constant = SidebarText.size(20) } }
         }
+    }
+
+    /// The queue's switch has a row of its own under the title's, the same height in both modes.
+    private func applyHeaderHeight() {
+        headerHeightConstraint.constant = SidebarText.size(32) + (queueSwitch.isHidden ? 0 : SidebarText.size(24) + 8)
     }
 
     private func setupHeader() {
@@ -202,6 +227,20 @@ class SidebarContainerView: NSView {
         expandQueueButton.isHidden = true
         headerView.addSubview(expandQueueButton)
 
+        queueNeedsLabel = NSTextField(labelWithString: "")
+        queueNeedsLabel.textColor = AppTheme.accent
+        queueNeedsLabel.isHidden = true
+        queueNeedsLabel.identifier = NSUserInterfaceItemIdentifier("queueNeeds")
+        queueNeedsLabel.translatesAutoresizingMaskIntoConstraints = false
+        headerView.addSubview(queueNeedsLabel)
+
+        queueSwitch = QueueScopeSwitch(halves: true)
+        queueSwitch.isHidden = true
+        queueSwitch.onPick = { [weak self] in self?.queueHost?.pick(all: $0) }
+        headerView.addSubview(queueSwitch)
+
+        headerView.addLayoutGuide(titleRow)
+        titleRowHeight = titleRow.heightAnchor.constraint(equalToConstant: 0)
         headerHeightConstraint = headerView.heightAnchor.constraint(equalToConstant: 0)
         applyTextSizes()
         NSLayoutConstraint.activate([
@@ -209,19 +248,28 @@ class SidebarContainerView: NSView {
             headerView.leadingAnchor.constraint(equalTo: leadingAnchor),
             headerView.trailingAnchor.constraint(equalTo: trailingAnchor),
             headerHeightConstraint,
+            titleRow.topAnchor.constraint(equalTo: headerView.topAnchor),
+            titleRowHeight,
 
-            titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            queueSwitch.topAnchor.constraint(equalTo: titleRow.bottomAnchor),
+            queueSwitch.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 12),
+            queueSwitch.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -12),
+
+            queueNeedsLabel.centerYAnchor.constraint(equalTo: titleRow.centerYAnchor),
+            queueNeedsLabel.trailingAnchor.constraint(equalTo: expandQueueButton.leadingAnchor, constant: -6),
+
+            titleLabel.centerYAnchor.constraint(equalTo: titleRow.centerYAnchor),
             titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 12),
 
-            repoNameLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            repoNameLabel.centerYAnchor.constraint(equalTo: titleRow.centerYAnchor),
             repoNameLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
             repoNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: changesHeaderButtons.leadingAnchor, constant: -6),
             repoNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: expandQueueButton.leadingAnchor, constant: -6),
 
-            changesHeaderButtons.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            changesHeaderButtons.centerYAnchor.constraint(equalTo: titleRow.centerYAnchor),
             changesHeaderButtons.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -8),
 
-            expandQueueButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            expandQueueButton.centerYAnchor.constraint(equalTo: titleRow.centerYAnchor),
             expandQueueButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -8)
         ])
     }
@@ -252,6 +300,10 @@ class SidebarContainerView: NSView {
     }
 
     @objc private func expandQueueClicked() {
+        if let repo = queueHost?.repo, !repo.isEmpty {
+            delegate?.sidebarContainer(self, didRequestQueueTabFor: repo)
+            return
+        }
         let path = !queueModel.root.isEmpty ? queueModel.root : (currentPath ?? "")
         guard !path.isEmpty else { return }
         delegate?.sidebarContainer(self, didRequestQueueTabFor: path)
@@ -262,6 +314,12 @@ class SidebarContainerView: NSView {
         let showingQueue = currentExtensionPanelID == nil && currentPanel == .queue
         changesHeaderButtons?.isHidden = !showingChanges
         expandQueueButton?.isHidden = !showingQueue
+        queueSwitch.isHidden = !showingQueue
+        queueNeedsLabel.isHidden = true
+        applyHeaderHeight()
+        // The queue's name is whole in its tooltip, and shortened in the middle.
+        repoNameLabel.lineBreakMode = showingQueue ? .byTruncatingMiddle : .byTruncatingTail
+        repoNameLabel.toolTip = nil
         if showingChanges, let changesVC = panelControllers[.changes] as? ChangesPanelViewController {
             titleLabel.stringValue = "CHANGES"
             let repo = changesVC.headerRepoName
@@ -269,9 +327,13 @@ class SidebarContainerView: NSView {
             repoNameLabel?.isHidden = repo.isEmpty
         } else if showingQueue {
             titleLabel.stringValue = "QUEUE"
-            let repo = queueModel.repoName
-            repoNameLabel?.stringValue = repo.isEmpty ? "" : "· \(repo)"
-            repoNameLabel?.isHidden = repo.isEmpty
+            queueSwitch.all = QueueScope.shared.all
+            let repo = queueHost?.repoName ?? ""
+            repoNameLabel.stringValue = repo
+            repoNameLabel.isHidden = repo.isEmpty
+            repoNameLabel.toolTip = repo
+            queueNeedsLabel.stringValue = queueOverview.needsText
+            queueNeedsLabel.isHidden = queueHost?.showsList != true || queueOverview.needsText.isEmpty
         } else {
             repoNameLabel?.isHidden = true
         }
@@ -341,7 +403,7 @@ class SidebarContainerView: NSView {
             return agentDashboardVC
         case .queue:
             if let currentPath { queueModel.follow(directory: currentPath, paneId: currentPaneID) }
-            let queueVC = QueuePanelViewController(model: queueModel)
+            let queueVC = QueueHostViewController(model: queueModel, overview: queueOverview)
             queueVC.delegate = self
             queueVC.onHeaderInfoChanged = { [weak self] in self?.updateHeaderChrome() }
             return queueVC
@@ -391,17 +453,35 @@ class SidebarContainerView: NSView {
     func setQueueEnabled(_ on: Bool) {
         queueEnabled = on
         queueModel.counting = on
+        queueOverview.counting = on && QueueScope.shared.all
         if on, let currentPath { queueModel.follow(directory: currentPath, paneId: currentPaneID) }
         if !on && currentPanel == .queue && currentExtensionPanelID == nil { showPanel(.agents) }
         updateExtensionPanelActivity()
     }
 
-    /// The queue panel's controller, if created.
-    var _queueController: QueuePanelViewController? { panelControllers[.queue] as? QueuePanelViewController }
+    /// The queue panel, if created, and This repo's part of it.
+    var queueHost: QueueHostViewController? { panelControllers[.queue] as? QueueHostViewController }
+    var _queueController: QueuePanelViewController? { queueHost?.here }
 
-    /// Shows an item of `root`'s queue: in this panel when it has that queue,
-    /// else in a queue tab, also while the panel is switching repositories.
+    private func queueScopeChanged() {
+        queueOverview.counting = queueEnabled && QueueScope.shared.all
+        queueAttentionChanged()
+        updateHeaderChrome()
+    }
+
+    /// The badge counts every repository while All is on, else this one.
+    private func queueAttentionChanged() {
+        delegate?.sidebarContainer(self, queueAttentionChanged: QueueScope.shared.all ? queueOverview.needsYou : queueModel.attention)
+    }
+
+    /// Shows an item of `root`'s queue: in this panel when it has that queue or
+    /// All is on, else in a queue tab, also while the panel is switching repositories.
     func openQueueItem(_ id: String, root: String, showPanel: () -> Void, openTab: () -> QueuePanelViewController?) {
+        if QueueScope.shared.all {
+            showPanel()
+            queueHost?.openItem(root, id)
+            return
+        }
         if queueModel.shows(root) {
             showPanel()
             // Showing it follows the active pane, which may be elsewhere.
@@ -508,8 +588,7 @@ class SidebarContainerView: NSView {
             controller.setActive(visible && id == currentExtensionPanelID)
         }
         // The queue panel refreshes only while it shows (its badge counts anyway).
-        (panelControllers[.queue] as? QueuePanelViewController)?
-            .setActive(queueEnabled && visible && currentExtensionPanelID == nil && currentPanel == .queue)
+        queueHost?.setActive(queueEnabled && visible && currentExtensionPanelID == nil && currentPanel == .queue)
     }
 
     /// Test hook: extension panels whose controllers exist so far.

@@ -1,0 +1,388 @@
+import Cocoa
+import CortlandDaemonProtocol
+
+/// Every repository with open work: under each one's name its entries, a title
+/// and one status line each, with Answer… or Review where it needs the person,
+/// then what isn't moving yet in one line. At full width it's the same list
+/// with more room.
+final class QueueAllViewController: NSViewController, QueuePressHolder {
+    typealias Repo = QueueNext.OverviewRepo
+    typealias Entry = QueueNext.OverviewEntry
+
+    let model: QueueOverviewModel
+    let inTab: Bool
+    /// An entry was clicked, or its button.
+    var onOpen: ((_ root: String, _ entry: Entry) -> Void)?
+    /// A repository's name was clicked, or its line of what isn't moving.
+    var onOpenRepo: ((_ root: String) -> Void)?
+    var onPlan: (() -> Void)?
+    var onAdd: (() -> Void)?
+    /// A tab's switch, for the list's own header; the sidebar has it in its own.
+    var makeScopeSwitch: ((_ halves: Bool) -> NSView)?
+    /// What an action from here came to, at the top.
+    var notice = "" { didSet { if notice != oldValue { rebuild() } } }
+    /// The entry whose drawer is open.
+    var opened: (root: String, id: String)? { didSet { markOpened() } }
+
+    private let scroll = NSScrollView()
+    private let document = QueueFlippedView()
+    private var content = NSStackView()
+    private var rows: [QueueAllRow] = []
+    private var builtFor: [Bool]?
+    private var themeObserver: ThemeObserver?
+
+    init(model: QueueOverviewModel, inTab: Bool) {
+        self.model = model
+        self.inTab = inTab
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func loadView() {
+        let root = NSView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.autohidesScrollers = true
+        root.addSubview(scroll)
+        document.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = document
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: root.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            document.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+        ])
+        view = root
+        themeObserver = ThemeObserver { [weak self] in self?.rebuild() }
+        rebuild()
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        if builtFor != shape { rebuild() }
+    }
+
+    func queuePress(_ on: Bool) { model.setHeld(on) }
+
+    private var isWide: Bool {
+        view.bounds.width > 0 ? view.bounds.width >= SidebarText.size(620) : inTab
+    }
+
+    private func margin(wide: Bool) -> CGFloat { wide ? 24 : 12 }
+
+    /// What the width decides: the layout, and which entries have their button under the status.
+    private var shape: [Bool] {
+        let wide = isWide, width = view.bounds.width - 2 * margin(wide: wide)
+        return [wide] + model.repos.flatMap(\.entries).map { QueueAllRow.stacks($0, width: width, wide: wide) }
+    }
+
+    func rebuild() {
+        guard isViewLoaded else { return }
+        let wide = isWide, shape = shape, at = scroll.contentView.bounds.origin
+        builtFor = shape
+        content.removeFromSuperview()
+        rows = []
+        let views = listViews(wide: wide, stacked: Array(shape.dropFirst()))
+        content = QueueUI.vstack(views, spacing: wide ? 26 : 18)
+        let side = margin(wide: wide)
+        content.edgeInsets = NSEdgeInsets(top: wide ? 18 : 12, left: side, bottom: wide ? 24 : 16, right: side)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: document.topAnchor),
+            content.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            content.bottomAnchor.constraint(equalTo: document.bottomAnchor),
+        ] + views.map { $0.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -2 * side) })
+        markOpened()
+        // The list stays where it was scrolled to.
+        if at.y > 0 {
+            document.layoutSubtreeIfNeeded()
+            scroll.contentView.scroll(to: NSPoint(x: at.x, y: min(at.y, max(0, document.frame.height - scroll.contentView.bounds.height))))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
+    private func listViews(wide: Bool, stacked: [Bool]) -> [NSView] {
+        var out: [NSView] = []
+        if let makeScopeSwitch {
+            let needs = QueueUI.label(model.needsText, style: .body, wide: true, color: AppTheme.accent, wraps: false)
+            needs.identifier = NSUserInterfaceItemIdentifier("queueAllNeeds")
+            if wide {
+                let title = QueueUI.label("Queue", size: SidebarText.size(20), weight: .semibold, wraps: false)
+                out.append(QueueUI.headerRow(QueueUI.hstack([title, makeScopeSwitch(false)], spacing: 14), needs))
+            } else {
+                out.append(makeScopeSwitch(true))
+                if !model.needsText.isEmpty { out.append(needs) }
+            }
+        }
+        for text in [notice, model.error] where !text.isEmpty {
+            out.append(QueueUI.label(text, style: .body, wide: wide, color: AppTheme.secondaryText))
+        }
+        if !model.loaded {
+            out.append(QueueUI.label("Loading the queues\u{2026}", style: .body, wide: wide, color: AppTheme.secondaryText))
+        }
+        var stacked = stacked[...]
+        for repo in model.repos { out.append(repoView(repo, wide: wide, stacked: &stacked)) }
+        if model.nothingOpen { out.append(emptyState(wide: wide)) }
+        return out
+    }
+
+    private func repoView(_ repo: Repo, wide: Bool, stacked: inout ArraySlice<Bool>) -> NSView {
+        let open = { [weak self] in self?.onOpenRepo?(repo.root) }
+        let name = QueueAllLink(repo.label, font: .systemFont(ofSize: SidebarText.size(wide ? 15 : 13), weight: .semibold),
+                                color: AppTheme.primaryText, onClick: { open() })
+        name.identifier = NSUserInterfaceItemIdentifier("queueAllRepo-\(repo.root)")
+        name.toolTip = "Open this repository's queue\n\(repo.root)"
+        var views: [NSView] = [name]
+        for e in repo.entries {
+            let row = QueueAllRow(e, root: repo.root, wide: wide, stacked: stacked.popFirst() ?? false) { [weak self] in
+                self?.onOpen?(repo.root, e)
+            }
+            rows.append(row)
+            views.append(row)
+        }
+        if !repo.idle.isEmpty {
+            let idle = QueueAllLink(repo.idle, font: QueueTextStyle.secondary.font(wide: wide), color: AppTheme.secondaryText,
+                                    inset: SidebarText.size(QueueAllRow.textX), onClick: { open() })
+            idle.identifier = NSUserInterfaceItemIdentifier("queueAllIdle-\(repo.root)")
+            idle.toolTip = "Open this repository's queue"
+            views.append(idle)
+        }
+        let stack = QueueUI.vstack(views, spacing: wide ? 4 : 2)
+        for v in views where v is QueueAllRow { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        for v in views where v is QueueAllLink { v.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true }
+        return stack
+    }
+
+    /// Nothing open anywhere: the ways to add work, for the focused pane's repository.
+    private func emptyState(wide: Bool) -> NSView {
+        func button(_ title: String, primary: Bool, _ onClick: @escaping () -> Void) -> NSView {
+            QueueActionButton(title, primary: primary, fontSize: wide ? 13 : 12, controlSize: wide ? .regular : .small,
+                              inSidebar: true, onClick: onClick)
+        }
+        return QueueUI.vstack([
+            QueueUI.label("Nothing is open in any repository.", style: .title, wide: wide, weight: .semibold),
+            button("Plan work with an agent", primary: true) { [weak self] in self?.onPlan?() },
+            button("+ Add item", primary: false) { [weak self] in self?.onAdd?() },
+        ], spacing: 6)
+    }
+
+    private func markOpened() {
+        for row in rows { row.isOpened = opened?.root == row.root && opened?.id == row.entry.id }
+    }
+}
+
+/// An entry of the All list: a mark, its title, its status line, and at most
+/// one button, beside the status or under it. A click opens its drawer.
+final class QueueAllRow: NSView {
+    static let textX: CGFloat = 22
+
+    let entry: QueueNext.OverviewEntry
+    let root: String
+    var isOpened = false { didSet { fill() } }
+    private let onClick: () -> Void
+    private var hovered = false
+    private var tracking: NSTrackingArea?
+    private weak var pressHolder: QueuePressHolder?
+
+    init(_ entry: QueueNext.OverviewEntry, root: String, wide: Bool, stacked: Bool, onClick: @escaping () -> Void) {
+        self.entry = entry
+        self.root = root
+        self.onClick = onClick
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        translatesAutoresizingMaskIntoConstraints = false
+        identifier = NSUserInterfaceItemIdentifier("queueAllEntry-\(root)-\(entry.id)")
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel([entry.title, entry.count, entry.status].filter { !$0.isEmpty }.joined(separator: ", "))
+        setAccessibilityChildren(nil)
+
+        let tone = QueueDotView.color(role: entry.role == .blocked ? "blocked" : entry.role == .needs ? "review" : "running")
+        let mark: NSView
+        if entry.action == .answer {
+            mark = QueueUI.label("?", style: .body, wide: wide, weight: .bold, color: tone, wraps: false)
+        } else {
+            mark = QueueDotView(dot: "filled", role: entry.role == .blocked ? "blocked" : "running", size: 10)
+        }
+        let title = QueueUI.label(entry.title, style: .body, wide: wide, weight: .medium)
+        title.isSelectable = false
+        title.maximumNumberOfLines = 2
+        title.cell?.truncatesLastVisibleLine = true
+        title.toolTip = entry.stack.isEmpty ? entry.title : "\(entry.title)\nIn \(entry.stack)"
+        let count = QueueUI.label(entry.count, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false)
+        count.setContentCompressionResistancePriority(.required, for: .horizontal)
+        count.setContentHuggingPriority(.required, for: .horizontal)
+        count.isHidden = entry.count.isEmpty
+        let status = QueueUI.label(entry.status, style: .secondary, wide: wide,
+                                   color: entry.action == nil ? AppTheme.secondaryText : tone, wraps: false)
+        status.toolTip = entry.status
+        let button = Self.button(entry, wide: wide, onClick: onClick)
+
+        for v in [mark, title, count, status] + (button.map { [$0] } ?? []) {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        let x = SidebarText.size(Self.textX)
+        let snug = count.leadingAnchor.constraint(equalTo: title.trailingAnchor, constant: 6)
+        snug.priority = .defaultHigh
+        title.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        let titleEnd = entry.count.isEmpty ? title.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6)
+            : count.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6)
+        NSLayoutConstraint.activate([
+            mark.centerXAnchor.constraint(equalTo: leadingAnchor, constant: x / 2),
+            mark.centerYAnchor.constraint(equalTo: title.firstBaselineAnchor, constant: -SidebarText.size(wide ? 4.5 : 4)),
+            title.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: x),
+            snug, titleEnd,
+            count.leadingAnchor.constraint(greaterThanOrEqualTo: title.trailingAnchor, constant: 6),
+            count.firstBaselineAnchor.constraint(equalTo: title.firstBaselineAnchor),
+            status.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            status.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6),
+        ])
+        guard let button else {
+            NSLayoutConstraint.activate([
+                status.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
+                status.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            ])
+            return
+        }
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        button.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4).isActive = true
+        NSLayoutConstraint.activate(stacked ? [
+            status.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
+            button.topAnchor.constraint(equalTo: status.bottomAnchor, constant: 4),
+            button.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+        ] : [
+            button.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
+            button.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            status.centerYAnchor.constraint(equalTo: button.centerYAnchor),
+            status.trailingAnchor.constraint(lessThanOrEqualTo: button.leadingAnchor, constant: -8),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private static func button(_ entry: QueueNext.OverviewEntry, wide: Bool, onClick: @escaping () -> Void) -> NSButton? {
+        guard let action = entry.action else { return nil }
+        let title = action == .answer ? "Answer\u{2026}" : "Review"
+        let b = QueueActionButton(title, primary: true, fontSize: wide ? 13 : 12, controlSize: wide ? .regular : .small,
+                                  inSidebar: true, onClick: onClick)
+        if entry.role == .blocked {
+            b.bezelColor = AppTheme.warning
+            let text = NSMutableAttributedString(attributedString: b.attributedTitle)
+            text.addAttribute(.foregroundColor, value: AppTheme.readableText(on: AppTheme.warning), range: NSRange(location: 0, length: text.length))
+            b.attributedTitle = text
+        }
+        return b
+    }
+
+    /// The button goes under the status where beside it would leave that too little room.
+    static func stacks(_ entry: QueueNext.OverviewEntry, width: CGFloat, wide: Bool) -> Bool {
+        guard width > 0, let button = button(entry, wide: wide, onClick: {}) else { return false }
+        let status = (entry.status as NSString).size(withAttributes: [.font: QueueTextStyle.secondary.font(wide: wide)]).width
+        let room = width - SidebarText.size(textX) - button.intrinsicContentSize.width - 14
+        return room < min(status, SidebarText.size(90))
+    }
+
+    private func fill() {
+        layer?.backgroundColor = (isOpened || hovered ? AppTheme.buttonBackground : .clear).cgColor
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        fill()
+    }
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        fill()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        pressHolder = queuePressHolder
+        pressHolder?.queuePress(true)
+    }
+    override func mouseUp(with event: NSEvent) {
+        pressHolder?.queuePress(false)
+        pressHolder = nil
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick() }
+    }
+    override func accessibilityPerformPress() -> Bool {
+        onClick()
+        return true
+    }
+}
+
+/// A line of the All list that opens its repository's queue.
+final class QueueAllLink: NSView {
+    let label: NSTextField
+    private let color: NSColor
+    private let onClick: () -> Void
+    private var tracking: NSTrackingArea?
+    private weak var pressHolder: QueuePressHolder?
+
+    init(_ text: String, font: NSFont, color: NSColor, inset: CGFloat = 0, onClick: @escaping () -> Void) {
+        label = NSTextField(labelWithString: text)
+        self.color = color
+        self.onClick = onClick
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        label.font = font
+        label.textColor = color
+        label.lineBreakMode = .byTruncatingMiddle
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(text)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { label.textColor = AppTheme.accent }
+    override func mouseExited(with event: NSEvent) { label.textColor = color }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+    override func mouseDown(with event: NSEvent) {
+        pressHolder = queuePressHolder
+        pressHolder?.queuePress(true)
+    }
+    override func mouseUp(with event: NSEvent) {
+        pressHolder?.queuePress(false)
+        pressHolder = nil
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick() }
+    }
+    override func accessibilityPerformPress() -> Bool {
+        onClick()
+        return true
+    }
+}

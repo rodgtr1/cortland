@@ -153,6 +153,8 @@ final class QueuePanelModel {
 
     /// Any directory in the repository (a worktree's is its main checkout's queue).
     private(set) var directory = ""
+    /// One repository's for good, opened from the All list: it follows no pane.
+    let isFixed: Bool
     /// The focused pane: a queue worker's shows its queue.
     private(set) var paneId = ""
     /// Shown: refreshes only while true (or `counting`).
@@ -228,8 +230,11 @@ final class QueuePanelModel {
     private var changingReady: [String: (action: String, number: Int)] = [:]
     private var readyChanges = 0
 
-    init(send: @escaping Send = QueuePanelModel.liveSend, observeEvents: Bool = true) {
+    /// `repository`: its root, for one that stays on it.
+    init(repository: String = "", send: @escaping Send = QueuePanelModel.liveSend, observeEvents: Bool = true) {
         self.send = send
+        directory = repository
+        isFixed = !repository.isEmpty
         guard observeEvents else { return }
         observers.append(NotificationCenter.default.addObserver(forName: .queueChanged, object: nil, queue: .main) { [weak self] n in
             let changed = n.object as? String ?? ""
@@ -266,7 +271,7 @@ final class QueuePanelModel {
 
     /// The focused pane's folder and id; a change refreshes.
     func follow(directory: String, paneId: String) {
-        guard directory != self.directory || paneId != self.paneId else { return }
+        guard !isFixed, directory != self.directory || paneId != self.paneId else { return }
         self.directory = directory
         self.paneId = paneId
         scheduleRefresh()
@@ -447,6 +452,14 @@ final class QueuePanelModel {
         if active || counting { startRefresh() } else { dirty = true }
     }
 
+    /// Runs `done` with the queue read: at once when it is, and has no change to
+    /// catch up with, else after a refresh (`error` says why one failed).
+    func whenRead(_ done: @escaping @MainActor () -> Void) {
+        if loaded, error.isEmpty, !dirty, atWork == nil { return done() }
+        if dirty || atWork == nil { startRefresh() }
+        waiters.append((generation, done))
+    }
+
     /// The view has new data: what waited for it, then the panel.
     private func changed() {
         let ready = waiters.filter { $0.generation <= shownGeneration }
@@ -576,11 +589,12 @@ final class QueuePanelModel {
         onAttention?(n)
     }
 
-    /// A queue action for this repository (`cwd` added); `done(ok, result
-    /// or error text)`. A success refreshes (cortlandd's event does too).
+    /// A queue action; `done(ok, result or error text)`. A success refreshes
+    /// (cortlandd's event does too). One on an item names the item's
+    /// repository as `cwd`; without one it's for the folder followed now.
     func request(_ r: [String: Any], done: (@MainActor (Bool, Object, String) -> Void)? = nil) {
         var r = r
-        if r["cwd"] == nil { r["cwd"] = askDirectory }
+        if (r["cwd"] as? String ?? "").isEmpty { r["cwd"] = askDirectory }
         send(r) { [weak self] answer in
             let o = Self.json(answer ?? [:])
             let ok = o["ok"]?.boolValue == true
@@ -594,9 +608,10 @@ final class QueuePanelModel {
 
     /// One item as queue_show has it (spec, report, checks, reviews, answers).
     /// It changes nothing, so unlike `request` it doesn't refresh.
-    func show(_ id: String, done: @escaping @MainActor (Object?, String) -> Void) {
+    func show(_ id: String, in repository: String = "", done: @escaping @MainActor (Object?, String) -> Void) {
         var r = base("queue_show")
         r["id"] = id
+        if !repository.isEmpty { r["cwd"] = repository }
         send(r) { answer in
             let o = Self.json(answer ?? [:])
             done(o["result"]?.objectValue?["item"]?.objectValue, o["error"]?.stringValue ?? "")
@@ -611,10 +626,10 @@ final class QueuePanelModel {
 
     /// Ask an agent, or (`another`) Get a second opinion: the card says it's
     /// asked from the click on. `done` gets the error, "" for none.
-    func askAgent(_ id: String, another: Bool, done: @escaping @MainActor (String) -> Void) {
+    func askAgent(_ id: String, in repository: String, another: Bool, done: @escaping @MainActor (String) -> Void) {
         guard askingAgent.insert(id).inserted else { return }
         setAsking(id, by: "")
-        var r: [String: Any] = ["action": "queue_ask_agent", "id": id]
+        var r: [String: Any] = ["action": "queue_ask_agent", "id": id, "cwd": repository]
         if another { r["another"] = true }
         request(r) { [weak self] ok, res, error in
             guard let self else { return }
@@ -630,13 +645,13 @@ final class QueuePanelModel {
     /// Mark ready (`queue_ready`) or Move to draft (`queue_unready`) on an item
     /// or a stack: its buttons say so from the click until the panel shows what
     /// cortlandd confirmed. `done` gets the error, "" for none.
-    func changeReady(_ action: String, _ id: String, done: @escaping @MainActor (String) -> Void) {
+    func changeReady(_ action: String, _ id: String, in repository: String, done: @escaping @MainActor (String) -> Void) {
         guard changingReady[id]?.action != action else { return }
         readyChanges += 1
         let mine = readyChanges
         changingReady[id] = (action, mine)
         onChange?()
-        request(["action": action, "id": id]) { [weak self] ok, _, error in
+        request(["action": action, "id": id, "cwd": repository]) { [weak self] ok, _, error in
             @MainActor func over() {
                 if self?.changingReady[id]?.number == mine { self?.changingReady[id] = nil }
             }
