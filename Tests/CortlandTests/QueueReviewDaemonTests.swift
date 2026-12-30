@@ -84,7 +84,8 @@ me = os.path.basename(sys.argv[0])
 pane = os.environ.get("CORTLAND_PANE_ID", "")
 sock_path = os.environ.get("CORTLAND_SOCKET_PATH", "")
 record = os.path.join(root, "runs", pane + ".json")
-state = {"argv": sys.argv, "cwd": os.getcwd(), "typed": [], "replies": []}
+state = {"argv": sys.argv, "cwd": os.getcwd(), "typed": [], "replies": [],
+         "git": {k: v for k, v in os.environ.items() if k.startswith("GIT_")}}
 lock = threading.Lock()
 def save():
     with lock:
@@ -852,6 +853,22 @@ while True:
         XCTAssertEqual(accepted["state"] as? String, "done")
         XCTAssertEqual(accepted["accepted_commit"] as? String, try git(repo, ["rev-parse", it.branch]).out)
         XCTAssertEqual(item(repo, id).acceptedBy, "you")
+    }
+
+    /// The reviewer runs git itself, on the commits that ship. A worker's git is as it was.
+    func testReviewerGitReadsTheRealCommits() throws {
+        setReviewerMode("accept")
+        try startDaemon()
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try command(pane, ["do": "report"])
+        try waitForVerdict(repo, id)
+        let rpane = try XCTUnwrap(reviewerPane(repo, item(repo, id)))
+        XCTAssertEqual(run(rpane)?["git"] as? [String: String], [
+            "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": "/dev/null/none", "GIT_CONFIG_PARAMETERS": "'core.commitGraph=false'",
+        ])
+        XCTAssertEqual(run(pane)?["git"] as? [String: String], [:])
     }
 
     func testAutoLetsTheWorkerAndReviewerSaveEvidenceButNotElsewhere() throws {

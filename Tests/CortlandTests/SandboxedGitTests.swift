@@ -77,14 +77,16 @@ struct GitTrap {
                                                ofItemAtPath: path + "/f")
     }
 
+    /// `dated`: the committer's date.
     @discardableResult
-    static func git(_ folder: String, _ arguments: String...) throws -> String {
+    static func git(_ folder: String, dated: String? = nil, _ arguments: String...) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = ["-C", folder] + arguments
         process.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
                                "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                                "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.invalid"]
+            .merging(dated.map { ["GIT_COMMITTER_DATE": $0] } ?? [:]) { $1 }
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
@@ -1240,6 +1242,25 @@ final class SandboxedGitTests: XCTestCase {
                 XCTAssertEqual(try add(.core, pane, sandboxWritable: true), "")
                 XCTAssertEqual(ran(), "", folder)
                 try removeAdded()
+            }
+        }
+    }
+
+    /// As RealCommitsTests has it, but here git runs through the script.
+    func testGitReadsTheRealCommitsHereToo() throws {
+        let lying = try LyingRepository(at: work)
+        try sandboxed()
+        let diff = ["diff", "--name-only", "main...item"]
+        XCTAssertEqual(SandboxedGit.command(diff, directory: work).executable, "/bin/bash")
+        for lie in GitLie.allCases {
+            try lying.telling(lie) {
+                for (name, run) in GitRunners.all {
+                    for caller in [nil, ["GIT_GRAFT_FILE": lying.graftsFile]] {
+                        let r = try run(SandboxedGit.executable, diff, work, caller)
+                        XCTAssertEqual(LyingRepository.files(r.stdout), LyingRepository.real, "\(name), \(lie)")
+                        XCTAssertEqual(r.stderr, "", "\(name), \(lie)")
+                    }
+                }
             }
         }
     }

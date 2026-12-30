@@ -132,6 +132,7 @@ public final class ProcessRunner: ProcessRunning {
         if let environment { env.merge(environment) { _, new in new } }
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_ASKPASS"] = "/usr/bin/true"
+        if executableURL.path == SandboxedGit.executable { SandboxedGit.readRealCommits(&env) }
         task.environment = env
 
         let outputPipe = Pipe()

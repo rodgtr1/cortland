@@ -93,9 +93,18 @@ extension DaemonServer {
         inheritFd: Int32 = -1,
         completion: @escaping (ProcessResult) -> Void
     ) -> Int {
-        var executable = executable, arguments = arguments
+        var executable = executable, arguments = arguments, environment = environment
         if executable == SandboxedGit.executable {
             (executable, arguments) = SandboxedGit.command(arguments, directory: directory)
+            var env = ProcessInfo.processInfo.environment
+            if let environment {
+                // Of a name that's there twice, the first counts, as for git.
+                env = Dictionary(environment.compactMap { entry in
+                    entry.firstIndex(of: "=").map { (String(entry[..<$0]), String(entry[entry.index(after: $0)...])) }
+                }, uniquingKeysWith: { first, _ in first })
+            }
+            SandboxedGit.readRealCommits(&env)
+            environment = env.map { "\($0.key)=\($0.value)" }
         }
         var outPipe: [Int32] = [-1, -1]
         var errPipe: [Int32] = [-1, -1]
