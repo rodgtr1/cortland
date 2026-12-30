@@ -330,6 +330,9 @@ extension DaemonServer {
             if !error.isEmpty { return fail(error) }
             replyControl(client, queueSetLead(root, id: id, to: to))
             return
+        // New lead: opens an agent that takes over from a closed one (DaemonQueueNewLead.swift).
+        case "queue_new_lead":
+            return queueNewLead(client, root: root, id: id)
 
         case "queue_start", "queue_stop", "queue_status", "queue_resume":
             // The runner (DaemonQueueRunner.swift).
@@ -728,7 +731,7 @@ extension DaemonServer {
                !unsent.isEmpty {
                 o["unsent_feedback"] = .string(unsent)
             }
-            if let lead = queueLeadPaneJSON(it) { o["lead_pane"] = lead }
+            if let lead = queueLeadPaneJSON(root, it) { o["lead_pane"] = lead }
             // The lead's answers to its worker, and what became of them.
             let answers = Queue.readAnswers(qdir, it.id)
             if !answers.isEmpty { o["answers"] = .array(answers) }
@@ -859,7 +862,7 @@ extension DaemonServer {
                 var so: [String: JSONValue] = ["id": .string(st.id), "title": .string(st.title),
                                                "items": .array(st.items.map { .string($0) })]
                 if !st.prUrl.isEmpty { so["pr_url"] = .string(st.prUrl) }
-                if let it = Queue.leadItem(of: st, items: items), let lead = self.queueLeadPaneJSON(it) { so["lead_pane"] = lead }
+                if let it = Queue.leadItem(of: st, items: items), let lead = self.queueLeadPaneJSON(root, it) { so["lead_pane"] = lead }
                 // Every phase accepted: the stack's review. Every phase accepted
                 // but a fix still open (a draft included): held, never ready.
                 let rd = Queue.stackReady(st, items: items, defaultBranch: def)
@@ -1122,10 +1125,12 @@ extension DaemonServer {
             if !leadError.isEmpty { return ipcFail(leadError) }
             // Cortland's own record of the lead's conversation: a plan's is ignored.
             (plan.stack.leadConversation, plan.stack.leadWorkspace) = queueLeadConversation(plan.stack.lead)
+            plan.stack.leadDiscussion = ""
             for i in plan.items.indices {
                 plan.items[i].lead = plan.stack.lead
                 plan.items[i].leadConversation = plan.stack.leadConversation
                 plan.items[i].leadWorkspace = plan.stack.leadWorkspace
+                plan.items[i].leadDiscussion = ""
                 override(&plan.items[i], i)
                 plan.items[i].created = created(i)
                 let pathsError = Queue.plannedPathsError(plan.items[i])
@@ -1226,10 +1231,12 @@ extension DaemonServer {
             it.lead = owner.lead
             it.leadConversation = owner.leadConversation
             it.leadWorkspace = owner.leadWorkspace
+            it.leadDiscussion = owner.leadDiscussion
         } else {
             let leadError = resolveLead(&it.lead)
             if !leadError.isEmpty { return ipcFail(leadError) }
             (it.leadConversation, it.leadWorkspace) = queueLeadConversation(it.lead)
+            it.leadDiscussion = ""
         }
         let readyError = makeReady(&it)
         if !readyError.isEmpty { return ipcFail(readyError) }

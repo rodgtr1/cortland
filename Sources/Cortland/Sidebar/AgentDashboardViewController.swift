@@ -1072,7 +1072,7 @@ final class AgentDashboardViewController: NSViewController {
         }
     }
 
-    fileprivate static func elapsedString(since date: Date, now: Date = Date()) -> String {
+    static func elapsedString(since date: Date, now: Date = Date()) -> String {
         let seconds = max(0, Int(now.timeIntervalSince(date)))
         if seconds < 60 { return "\(seconds)s" }
         if seconds < 3600 { return "\(seconds / 60)m \(seconds % 60)s" }

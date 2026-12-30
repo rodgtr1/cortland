@@ -397,7 +397,7 @@ extension Queue {
 
     // MARK: - Ask an agent: a draft of your answer
 
-    private static func draftCut(_ text: String, _ max: Int) -> String {
+    static func draftCut(_ text: String, _ max: Int) -> String {
         let t = trimmed(text)
         return t.count > max ? String(t.prefix(max)) + "\n[… cut]" : t
     }

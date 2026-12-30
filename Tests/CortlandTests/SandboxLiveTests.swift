@@ -65,6 +65,23 @@ final class SandboxLiveTests: XCTestCase {
         try assertDenied("echo x > ~/.ssh/config", extra)
     }
 
+    /// A new lead's folder is opened to its own pane: to read, and no other's.
+    func test_newLeadsFilesAreReadOnlyInItsSandbox() throws {
+        let leads = Queue.newLeadsDir(home: fixture.home, controlSocket: fixture.controlSocket)
+        for lead in ["mine", "other"] {
+            for file in ["brief.md", "discussion.md"] { try fixture.write(lead + "\n", to: "\(leads)/\(lead)/\(file)") }
+        }
+        let sandbox = fixture.sandbox(ro: [leads + "/mine"])
+        for file in ["brief.md", "discussion.md"] {
+            try assertWorks("cat '\(leads)/mine/\(file)'", sandbox)
+            try assertDenied("echo x > '\(leads)/mine/\(file)'", sandbox)
+            try assertDenied("cat '\(leads)/other/\(file)'", sandbox)
+        }
+        try assertDenied("echo x > '\(leads)/mine/new'", sandbox)
+        try assertDenied("ls '\(leads)'", sandbox)
+        try assertDenied("cat '\(leads)/mine/brief.md'")
+    }
+
     /// Logins saved in tools' folders can't be read by any path, while the
     /// settings beside them can, in the same sandbox.
     func testSavedLoginsCannotBeRead() throws {

@@ -26,17 +26,33 @@ extension DaemonServer {
 
     /// queue_list's (a stack's) and queue_show's lead_pane: the pane the item's
     /// questions go to, or its lead's own when they'd come to you; nil with no
-    /// lead. Reading it moves nothing.
-    func queueLeadPaneJSON(_ item: QueueItem) -> JSONValue? {
+    /// lead. Reading it moves nothing. While a new lead starts, it's that one's,
+    /// with how far it is; `new_lead` says one can be started.
+    func queueLeadPaneJSON(_ root: String, _ item: QueueItem) -> JSONValue? {
         let lead = Queue.leadOf(item)
         guard !lead.isEmpty else { return nil }
         let state = queueLeadPaneState(item, workerPane: queueWorkerPane(item))
-        let movedTo = Queue.routeToLead(item, state).movedTo
+        let route = Queue.routeToLead(item, state)
+        let movedTo = route.movedTo
         let moved = !movedTo.isEmpty
         let pane = moved ? movedTo : lead
         var o: [String: JSONValue] = ["pane": .string(pane), "label": .string(senderLabel(paneId: pane)),
                                       "open": .bool(moved || state.live), "agent": .bool(moved || state.agent)]
         if moved { o["moved"] = .bool(true) }
+        if !moved, let n = queueStartingLead(root, lead) {
+            if !n.pane.isEmpty {
+                let s = findSession(paneId: n.pane)
+                o["pane"] = .string(n.pane)
+                o["label"] = .string(senderLabel(paneId: n.pane))
+                o["open"] = .bool(true)
+                o["agent"] = .bool(s?.exit == nil && s?.runsAgent == true)
+            }
+            o["starting"] = .object(["step": .string(n.pane.isEmpty ? "gathering" : "reading"),
+                                     "discussion": .bool(n.discussion), "items": .number(Double(n.items)),
+                                     "since": .string(n.since)])
+        } else if !route.toLead {
+            o["new_lead"] = .bool(true)
+        }
         return .object(o)
     }
 
@@ -69,7 +85,7 @@ extension DaemonServer {
             if case .success(let st) = Queue.loadStack(qdir, id) { return st.title }
             return ""
         }, leadPane: { it in
-            guard let o = self.queueLeadPaneJSON(it)?.objectValue, o["open"]?.boolValue == true,
+            guard let o = self.queueLeadPaneJSON(root, it)?.objectValue, o["open"]?.boolValue == true,
                   let pane = o["pane"]?.stringValue else { return nil }
             return (pane, o["label"]?.stringValue ?? "")
         })
@@ -171,8 +187,9 @@ extension DaemonServer {
         let argv = (s.meta["argv"]?.arrayValue ?? []).compactMap(\.stringValue)
         var conversation = Queue.launchConversation(argv)
         if conversation.isEmpty { conversation = Queue.transcriptConversation(s.logPath ?? "") }
-        // Kept in the real home, sandboxed or not: no workspace of its own.
-        return (conversation, "")
+        // Its sandbox's, which a new lead in its place gets too (queueNewLead).
+        // Not where its conversation is: that's in the real home either way.
+        return (conversation, s.sandbox?.workspace ?? "")
     }
 
     /// The other live panes running an agent Cortland itself launched into
@@ -484,27 +501,44 @@ extension DaemonServer {
         if let st = stack {
             for x in Queue.loadItems(qdir) where x.stack == st.id && unfinished(x) { items.append(x) }
         }
+        var out: [String: JSONValue] = ["id": .string(id), "lead": .string(to)]
+        if let stack { out["stack"] = .string(stack.id) }
+        switch queueGiveLead(root, stacks: stack.map { [$0] } ?? [], items: items, to: to) {
+        case .failure(let e): return ipcFail(e.message)
+        case .success(let done): return ipcOk(out.merging(done) { $1 })
+        }
+    }
+
+    /// The move itself, of exactly these stacks and items. What it did, for queue_set_lead's reply.
+    func queueGiveLead(_ root: String, stacks: [QueueStack], items: [QueueItem], to: String) -> Result<[String: JSONValue], QueueError> {
+        let qdir = Queue.queueDir(root)
         let (conversation, workspace) = queueLeadConversation(to)
         let none = to == Queue.noLead
         let paneText: (String) -> String = { [weak self] p in
             p.isEmpty || p == Queue.noLead ? "none" : (self?.shortIdOf(paneId: p) ?? p)
         }
-        if var st = stack {
+        for var st in stacks {
+            // The conversation it was planned in stays known, whoever leads next.
+            if st.lead.trimmingCharacters(in: .whitespacesAndNewlines) != to, st.leadDiscussion.isEmpty {
+                st.leadDiscussion = st.leadConversation
+            }
             st.lead = to
             st.leadConversation = conversation
             st.leadWorkspace = workspace
-            if case .failure(let e) = Queue.saveStack(qdir, st) { return ipcFail(e.message) }
-            stack = st
+            if case .failure(let e) = Queue.saveStack(qdir, st) { return .failure(e) }
         }
         var moved: [JSONValue] = [], asked: [JSONValue] = [], yours: [JSONValue] = []
         var reask: [QueueItem] = []
         for var x in items {
             let from = Queue.leadOf(x)
             let was = from.isEmpty ? "none" : from
+            if x.lead.trimmingCharacters(in: .whitespacesAndNewlines) != to, x.leadDiscussion.isEmpty {
+                x.leadDiscussion = x.leadConversation
+            }
             x.lead = to
             x.leadConversation = conversation
             x.leadWorkspace = workspace
-            if case .failure(let e) = Queue.saveItem(qdir, x) { return ipcFail(e.message) }
+            if case .failure(let e) = Queue.saveItem(qdir, x) { return .failure(e) }
             if was == to { continue }
             moved.append(.string(x.id))
             let text = Queue.leadMovedText(paneText(from), paneText(to), why: "set by you")
@@ -542,12 +576,11 @@ extension DaemonServer {
             (x.leadAsked.isEmpty ? { yours.append(.string(x.id)) } : { asked.append(.string(x.id)) })()
         }
         queueChanged(root)
-        var out: [String: JSONValue] = ["id": .string(id), "lead": .string(to), "moved": .array(moved)]
-        if let st = stack { out["stack"] = .string(st.id) }
+        var out: [String: JSONValue] = ["moved": .array(moved)]
         if !conversation.isEmpty { out["lead_conversation"] = .string(conversation) }
         if !asked.isEmpty { out["asked"] = .array(asked) }
         if !yours.isEmpty { out["yours"] = .array(yours) }
-        return ipcOk(out)
+        return .success(out)
     }
 
     // MARK: - Overrule

@@ -108,4 +108,62 @@ final class SessionTranscriptTests: XCTestCase {
         let missing = tempDir.appendingPathComponent("does-not-exist.jsonl")
         XCTAssertTrue(SessionTranscript.turns(at: missing).isEmpty)
     }
+
+    /// What a new lead reads: all that was said, with what the preview leaves
+    /// out, and no tool calls, output or subagents.
+    func test_leadDiscussionHasWhatALeadNeeds() throws {
+        func jsonl(_ records: [[String: Any]]) throws -> String {
+            try records.map { String(decoding: try JSONSerialization.data(withJSONObject: $0), as: UTF8.self) }.joined(separator: "\n")
+        }
+        func user(_ text: String, _ more: [String: Any] = [:]) -> [String: Any] {
+            ["type": "user", "timestamp": "2026-12-28T21:04:05.000Z", "message": ["role": "user", "content": text]].merging(more) { $1 }
+        }
+        func agent(_ part: [String: Any]) -> [String: Any] {
+            ["type": "assistant", "message": ["role": "assistant", "content": [part]]]
+        }
+        func queued(_ prompt: Any) -> [String: Any] {
+            ["type": "attachment", "timestamp": "2026-12-28T21:06:00.000Z",
+             "attachment": ["type": "queued_command", "prompt": prompt]]
+        }
+        let question = "<cortland from=\"tk1.1\" kind=\"question\">\nMerge from the card?\n</cortland>"
+        let pasted = "<pasted_content id=\"1\">\nthe old spec\n</pasted_content> do this"
+        let log = try writeLog(jsonl([
+            user("Plan the search work"), agent(["type": "text", "text": "Which index?"]), queued("Mid-turn: keep it local"),
+            queued([["type": "text", "text": "and small"]]), queued("<task-notification>shell done</task-notification>"),
+            agent(["type": "tool_use", "input": ["command": "grep TOOLCALL"]]),
+            ["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "content": "TOOLOUTPUT"]]]],
+            user(question), user(pasted), user("<system-reminder>REMINDER</system-reminder>"),
+            user("SUBAGENT", ["isSidechain": true]), user("INJECTED", ["isMeta": true]),
+        ]))
+        let turns = SessionTranscript.discussion(at: log)
+        XCTAssertEqual(turns.map(\.text), ["Plan the search work", "Which index?", "Mid-turn: keep it local", "and small", question, pasted])
+        XCTAssertEqual(turns.map(\.role), [.user, .assistant, .user, .user, .user, .user])
+        let text = SessionTranscript.discussionText(turns, agent: .claude)
+        XCTAssertTrue(text.hasPrefix("## The person · 2026-12-28 21:04 UTC\n\nPlan the search work\n\n## Claude\n\nWhich index?\n\n"), text)
+        XCTAssertTrue(text.contains("## Cortland · 2026-12-28 21:04 UTC\n\n" + question), text)
+        for out in ["TOOLCALL", "TOOLOUTPUT", "SUBAGENT", "REMINDER", "INJECTED", "shell done"] {
+            XCTAssertFalse(text.contains(out), out)
+        }
+        let shown = SessionTranscript.turns(at: log).map(\.text)
+        XCTAssertFalse(shown.contains(question) || shown.contains(pasted) || shown.contains("and small"), "the preview is as it was")
+
+        // Codex: each prompt once, though it's logged on two channels.
+        func item(_ type: String, _ payload: [String: Any]) -> [String: Any] { ["type": type, "payload": payload] }
+        func said(_ role: String, _ text: String) -> [String: Any] {
+            item("response_item", ["type": "message", "role": role, "content": [["type": "input_text", "text": text]]])
+        }
+        let codex = try writeLog(jsonl([
+            said("developer", "SETUP"), said("user", "Plan it"), item("event_msg", ["type": "user_message", "message": "Plan it"]),
+            item("event_msg", ["type": "agent_message", "message": "Planned"]),
+            item("response_item", ["type": "function_call", "name": "shell", "arguments": "TOOLCALL"]),
+            item("response_item", ["type": "function_call_output", "output": "TOOLOUTPUT"]),
+        ]), name: "codex-lead.jsonl")
+        XCTAssertEqual(SessionTranscript.discussionText(SessionTranscript.discussion(at: codex), agent: .codex),
+                       "## The person\n\nPlan it\n\n## Codex\n\nPlanned\n\n")
+
+        // The cut: the start and the end, saying how much went.
+        XCTAssertEqual(SessionTranscript.cutMiddle("abcdef", first: 2, last: 4), "abcdef")
+        XCTAssertEqual(SessionTranscript.cutMiddle("ab" + String(repeating: "x", count: 500) + "cdef", first: 2, last: 4),
+                       "ab\n\n[… 500 characters left out here …]\n\ncdef")
+    }
 }

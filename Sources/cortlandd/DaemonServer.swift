@@ -378,6 +378,11 @@ final class DaemonServer {
     /// When this cortlandd started (or the one it took over from), in ms:
     /// a run started before it lost its worker with the restart.
     var queueSinceMs = currentEpochMs()
+    /// The leads started to replace closed ones, by their folder's name, as
+    /// long as their panes are open, and whether the next look at them is set
+    /// (DaemonQueueNewLead.swift).
+    var newLeads: [String: QueueNewLead] = [:]
+    var newLeadsWatched = false
     /// Queue work due at a time (ms): a reviewer's pane closing after its verdict.
     var queueLater: [(at: Int, work: () -> Void)] = []
     var sessionAutoApprove = false
@@ -1209,6 +1214,7 @@ final class DaemonServer {
             transitionAgentState(session, to: .idle, hookAuthoritative: false, emitWorkerEvent: false)
         }
         onWorkerSessionExited(session, exitCode: Int(code))
+        queueNewLeadGone(session.paneId)
         resolveOutputWaitersOnClose(sessionId: session.id)
         pushStateEvent([
             "kind": .string("session_exited"),
@@ -1282,6 +1288,7 @@ final class DaemonServer {
             checksProgress[session.paneId] = nil
             resolveStatusWaiters(sessionId: session.id, newState: nil, closed: true)
             resolveOutputWaitersOnClose(sessionId: session.id)
+            queueNewLeadGone(session.paneId)
             queueLeadChanged(session)
             if !paneStillOpen {
                 onWorkerSessionClosed(paneId: session.paneId)

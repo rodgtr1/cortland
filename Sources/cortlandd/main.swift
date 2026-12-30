@@ -65,6 +65,7 @@ do {
     DaemonLog.write("\(error)")
     fail("\(error)", status: 1)
 }
+server.queueRecoverNewLeads()
 // The queues whose runner was on, or with work under way.
 server.queueLoadRoots()
 server.run()

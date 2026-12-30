@@ -172,6 +172,15 @@ final class TabController: NSObject {
         return installTab(tab, byUser: byUser)
     }
 
+    /// A tab running `command`, added behind the one in front. Nil when the tab cap refused it.
+    func openBackgroundTab(title: String, workingDirectory: String, command: [String], sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)? {
+        let tab = TabModel()
+        guard let pane = tab.panes.first else { return nil }
+        pane.createTerminalViewController(config: config, initialDirectory: workingDirectory, command: command, sandbox: sandbox)
+        tab.customTitle = title
+        return installTab(tab, activate: false) ? (tab, pane) : nil
+    }
+
     /// Shared plumbing for adding a fully-built tab: detaches the current tab,
     /// inserts the new one just after the active tab, activates it, and installs
     /// its split controller into the content view. Used by new-tab, session

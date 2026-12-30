@@ -1,14 +1,6 @@
 import CortlandCore
 import Foundation
 
-/// Which agent CLI produced a session log.
-nonisolated enum SessionAgent: String, Codable, Sendable {
-    case claude
-    case codex
-    case agy
-    case pi
-}
-
 /// One past agent session, unified across Claude Code and Codex CLI logs.
 ///
 /// This is a pure value type produced by `SessionLogScanner` off the main

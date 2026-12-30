@@ -167,6 +167,9 @@ public struct QueueItem: Equatable, Sendable {
     public var lead = ""
     public var leadConversation = ""
     public var leadWorkspace = ""
+    /// The conversation it was planned in: the first lead's, kept once the lead
+    /// changed. Empty until then: `leadConversation` is it (`discussionOf`).
+    public var leadDiscussion = ""
     public var leadAsked = ""
     public var leadNote = ""
     public var leadDelivered = ""
@@ -211,6 +214,7 @@ public struct QueueStack: Equatable, Sendable {
     public var lead = ""
     public var leadConversation = ""
     public var leadWorkspace = ""
+    public var leadDiscussion = ""
     public var body = ""  // text above the first phase in the stack file
     public var fields: [QueueField] = []
 
@@ -274,7 +278,7 @@ public enum Queue {
         utcFormatter("yyyy-MM-dd'T'HH:mm:ss'Z'").string(from: date)
     }
 
-    static func clockTime(_ s: String) -> Date? {
+    public static func clockTime(_ s: String) -> Date? {
         if let d = utcFormatter("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").date(from: s) { return d }
         return utcFormatter("yyyy-MM-dd'T'HH:mm:ss'Z'").date(from: s)
     }
@@ -491,7 +495,7 @@ public enum Queue {
         "weakened_note", "report_claims", "review_model", "review_pending", "review_started",
         "review_round", "verdict", "verdict_text", "followups", "review_head", "review_tree", "accepted_by",
         "accepted_commit", "pr_dismissed", "pr_dismissed_commit", "pr_url", "pr_branch", "pr_pushed",
-        "published_commit", "published_at", "lead", "lead_conversation", "lead_workspace", "lead_asked", "lead_note",
+        "published_commit", "published_at", "lead", "lead_conversation", "lead_workspace", "lead_discussion", "lead_asked", "lead_note",
         "lead_delivered", "unsent", "unsent_pane", "unsent_note", "worker_conversation", "worker_workspace",
         "reviewer_conversation", "reviewer_workspace", "auto_resumes", "review_restarted", "commit_rounds",
         "uncommitted", "commit_note", "running_since", "ran_secs", "timed_out", "checks_wait_ms", "base_commit",
@@ -499,7 +503,7 @@ public enum Queue {
     ]
     private static let stackKeys = [
         "title", "items", "dismissed", "pr_url", "pr_branch", "pr_pushed", "published_commit", "published_at", "lead",
-        "lead_conversation", "lead_workspace",
+        "lead_conversation", "lead_workspace", "lead_discussion",
     ]
     /// What a phase of a stack plan may set under its heading.
     private static let phaseKeys = ["worker", "done_when", "after_mode", "timeout", "budget_usd", "sandbox", "review_by",
@@ -524,7 +528,8 @@ public enum Queue {
             "accepted_by": \.acceptedBy, "pr_dismissed": \.prDismissed, "pr_dismissed_commit": \.prDismissedCommit,
             "pr_url": \.prUrl, "pr_branch": \.prBranch, "pr_pushed": \.prPushed, "accepted_commit": \.acceptedCommit,
             "published_commit": \.publishedCommit, "published_at": \.publishedAt, "lead": \.lead,
-            "lead_conversation": \.leadConversation, "lead_workspace": \.leadWorkspace, "lead_asked": \.leadAsked,
+            "lead_conversation": \.leadConversation, "lead_workspace": \.leadWorkspace,
+            "lead_discussion": \.leadDiscussion, "lead_asked": \.leadAsked,
             "lead_note": \.leadNote, "lead_delivered": \.leadDelivered, "unsent": \.unsent,
             "unsent_pane": \.unsentPane, "unsent_note": \.unsentNote, "worker_conversation": \.workerConversation,
             "worker_workspace": \.workerWorkspace, "reviewer_conversation": \.reviewerConversation,
@@ -892,7 +897,8 @@ public enum Queue {
     private static func stackStrings() -> [String: WritableKeyPath<QueueStack, String>] {
         ["title": \.title, "dismissed": \.dismissed, "pr_url": \.prUrl, "pr_branch": \.prBranch,
          "pr_pushed": \.prPushed, "published_commit": \.publishedCommit, "published_at": \.publishedAt,
-         "lead": \.lead, "lead_conversation": \.leadConversation, "lead_workspace": \.leadWorkspace]
+         "lead": \.lead, "lead_conversation": \.leadConversation, "lead_workspace": \.leadWorkspace,
+         "lead_discussion": \.leadDiscussion]
     }
 
     public static func parseStackFile(_ text: String, id: String) -> Result<QueueStack, QueueError> {

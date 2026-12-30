@@ -14,6 +14,8 @@ final class QueueLeadLineTests: XCTestCase {
         var lead: [String: Any]?
         var stackDone = false
         var looseLead: [String: Any]?
+        /// Answers the queue_new_lead that waits.
+        var newLead: (([String: Any]) -> Void)?
         private(set) var asked: [[String: Any]] = []
 
         func asked(_ action: String) -> [[String: Any]] { asked.filter { $0["action"] as? String == action } }
@@ -42,6 +44,8 @@ final class QueueLeadLineTests: XCTestCase {
                         reply(["ok": true, "result": ["item": item]])
                     case "queue_lead_panes":
                         reply(["ok": true, "result": ["panes": [["pane": QueueLeadLineTests.other, "label": "Plan again"]]]])
+                    case "queue_new_lead":
+                        self.newLead = { reply($0) }
                     default:
                         reply(["ok": true, "result": [:] as [String: Any]])
                     }
@@ -269,6 +273,123 @@ final class QueueLeadLineTests: XCTestCase {
         let shown = labels(try XCTUnwrap(vc.view.subviews.last))
         XCTAssertTrue(shown.contains("Lead closed"))
         XCTAssertFalse(shown.contains { $0.contains("questions come to you") })
+    }
+
+    /// New lead, on the stack and in the drawer: each line on the way, the
+    /// button only where there's one to start, and one request for two clicks.
+    /// Each line is saved as a picture under the temporary folder.
+    func test_leadLineStartsANewLead() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-new-lead")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (wide, inDrawer) in [(true, false), (false, false), (true, true), (false, true)] {
+            let what = "\(wide ? "tab" : "sidebar")\(inDrawer ? "-drawer" : "")"
+            let d = Daemon()
+            let closed = lead(open: false, agent: false).merging(["new_lead": true]) { $1 }
+            d.lead = closed
+            var state = AgentState.working
+            let (vc, spy) = panel(d, wide: wide, state: { _ in state })
+            var now = Date(timeIntervalSince1970: 1_798_000_000)
+            vc.model.now = { now }
+            if inDrawer { vc.openDrawer("q2") } else if !wide { try expand(vc) }
+            settle(vc)
+            func shown() -> [String] { labels(inDrawer ? vc.view.subviews.last! : vc.content) }
+            func buttons(_ title: String) -> [NSButton] {
+                SidebarPanelFixtures.all(inDrawer ? vc.view.subviews.last! : vc.content, NSButton.self)
+                    .filter { $0.title == title && !$0.isHiddenOrHasHiddenAncestor }
+            }
+            func check(_ line: String, button: Bool, _ name: String, at: UInt = #line) throws {
+                settle(vc)
+                XCTAssertTrue(shown().contains(line), "\(what): \(line) not in \(shown())", line: at)
+                XCTAssertEqual(buttons("New lead").count, button ? 1 : 0, "\(what): \(line)", line: at)
+                XCTAssertTrue(buttons("Change lead\u{2026}").isEmpty, what, line: at)
+                if !line.hasPrefix("Lead closed") {
+                    XCTAssertFalse(labels(vc.view).contains { $0.hasPrefix("Lead closed") }, "the stack and the drawer agree: \(what)", line: at)
+                }
+                try save(vc.view, to: folder.appendingPathComponent("\(what)-\(name).png"))
+            }
+            func reload() { vc.model.refresh() }
+            func starting(_ discussion: Bool, _ items: Int) -> [String: Any] {
+                let since = ISO8601DateFormatter().string(from: now)
+                return lead(label: "Claude").merging(["starting": ["step": "reading", "discussion": discussion, "items": items,
+                                                                  "since": since] as [String: Any]]) { $1 }
+            }
+
+            d.lead = lead(agent: false).merging(["new_lead": true]) { $1 }
+            reload()
+            try check("No agent in the lead's pane · questions come to you", button: true, "no-agent")
+            d.lead = closed
+            reload()
+            try check("Lead closed · questions come to you", button: true, "closed")
+            let button = try XCTUnwrap(buttons("New lead").first)
+            XCTAssertEqual(button.toolTip, "Starts an agent that reads the original discussion and these items, then leads them")
+
+            // At once, before cortlandd answers; a second click does nothing.
+            button.performClick(nil)
+            try check("New lead · gathering the discussion…", button: false, "gathering")
+            button.performClick(nil)
+            XCTAssertEqual(d.asked("queue_new_lead").map { $0 as NSDictionary },
+                           [["action": "queue_new_lead", "id": inDrawer ? "q2" : "s1", "cwd": "/r/repo"]])
+            XCTAssertTrue(d.asked("queue_lead_panes").isEmpty)
+            reload()
+            try check("New lead · gathering the discussion…", button: false, "gathering")
+
+            try XCTUnwrap(d.newLead)(["ok": false, "error": "Couldn't open an agent's pane: no room"])
+            try check("Couldn't start a new lead: Couldn't open an agent's pane: no room", button: true, "failed")
+            try XCTUnwrap(buttons("New lead").first).performClick(nil)
+            try check("New lead · gathering the discussion…", button: false, "gathering")
+
+            // Its pane is open: the line counts up by itself, and a click goes there.
+            d.lead = starting(true, 3)
+            try XCTUnwrap(d.newLead)(["ok": true, "result": [:] as [String: Any]])
+            try check("New lead · reading the discussion and 3 items · 0s", button: false, "reading-0s")
+            now += 20
+            let asked = d.asked.count
+            RunLoop.main.run(until: Date() + 1.1)
+            try check("New lead · reading the discussion and 3 items · 20s", button: false, "reading")
+            XCTAssertEqual(d.asked.count, asked, "without reading the queue again")
+            let line = try XCTUnwrap(SidebarPanelFixtures.all(inDrawer ? vc.view.subviews.last! : vc.content, QueueNewLeadLine.self).first)
+            let dot = try XCTUnwrap(SidebarPanelFixtures.all(line, QueueDotView.self).first)
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { XCTAssertNotNil(dot.layer?.animation(forKey: "pulse")) }
+            try click(dot)
+            XCTAssertEqual(spy.panes, [paneID])
+
+            // It needs you: its state says so.
+            state = .ready
+            reload()
+            settle(vc)
+            XCTAssertFalse(shown().contains { $0.hasPrefix("New lead") }, "\(what): \(shown())")
+            try check("· needs input", button: false, "needs-you")
+            state = .working
+
+            d.lead = starting(false, 3)
+            now += 20
+            reload()
+            try check("New lead · reading 3 items · 20s", button: false, "reading-no-discussion")
+            d.lead = starting(true, 1)
+            reload()
+            try check("New lead · reading the discussion and 1 item · 0s", button: false, "reading-one-item")
+
+            // Its first turn ended; then it closed.
+            d.lead = lead(label: "Claude")
+            state = .idle
+            reload()
+            try check("· idle", button: false, "leads")
+            d.lead = closed
+            reload()
+            try check("Lead closed · questions come to you", button: true, "closed-again")
+        }
+
+        // Change lead stays in the drawer's ⋯ menu.
+        let d = Daemon()
+        d.lead = lead(open: false, agent: false).merging(["new_lead": true]) { $1 }
+        let (vc, _) = panel(d, wide: true)
+        vc.openDrawer("q2")
+        settle(vc)
+        var opened: [NSMenu] = []
+        vc.popUp = { menu, _ in opened.append(menu) }
+        try XCTUnwrap(SidebarPanelFixtures.all(vc.view, NSButton.self).first { $0.identifier?.rawValue == "queueDrawerMore" }).performClick(nil)
+        settle(vc)
+        XCTAssertEqual(opened.first?.items.map(\.title), ["Change lead"])
     }
 
     /// Whole and inside the panel at each sidebar text size, the label cut and

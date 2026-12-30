@@ -24,6 +24,10 @@ protocol AutomationHost: DiffApprovalHost {
     /// Returns false when the tab cap refused the tab.
     func automationCreateNewTab(workingDirectory: String?) -> Bool
     func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) -> Bool
+    /// A tab running `command`, behind the one in front: a queue's new lead.
+    /// Nil when the tab cap refused the tab.
+    func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],
+                                     sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)?
     /// Closes the pane without asking, and its tab if it's alone there.
     func automationClosePane(_ pane: PaneModel)
     func automationOpenFile(_ url: URL)
@@ -47,6 +51,8 @@ protocol AutomationHost: DiffApprovalHost {
 extension AutomationHost {
     var diffContextLines: Int { DiffConfig().contextLines }
     func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) -> Bool { false }
+    func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],
+                                     sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)? { nil }
     func automationClosePane(_ pane: PaneModel) {}
     func automationRaiseAttention(paneID: UUID?, approvals: Bool) {}
     func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {}
@@ -1305,6 +1311,13 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             }
             return
         }
+        // cortlandd's own, for a queue's new lead: a tab of its own, and folders
+        // opened in its sandbox. Asked by anyone else, both fields do nothing.
+        if msg.request["action"]?.stringValue == "pane_split", msg.request["pane_id"] == nil,
+           let title = msg.request["new_tab_title"]?.stringValue, !msg.restricted, msg.peerPid == 0 {
+            sendForwardReply(reqId: reqId, response: openTab(title: title, for: msg.request))
+            return
+        }
         let caller: SandboxedCaller?
         switch sandboxedCaller(forwarded: msg) {
         case .success(let found): caller = found
@@ -1338,6 +1351,21 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .unknownAction:
             sendForwardReply(reqId: reqId, response: IPCResponse(ok: false, error: "Unknown command: \(command.action)"))
         }
+    }
+
+    private func openTab(title: String, for request: [String: JSONValue]) -> IPCResponse {
+        let command = (request["command"]?.arrayValue ?? []).compactMap(\.stringValue)
+        guard let cwd = request["cwd"]?.stringValue, !command.isEmpty else {
+            return IPCResponse(ok: false, error: "Invalid arguments for command: pane_split")
+        }
+        let sandbox = PaneSandboxChoice(sandboxed: request["sandbox"]?.boolValue,
+                                        extraReadOnly: (request["sandbox_ro"]?.arrayValue ?? []).compactMap(\.stringValue))
+        guard let (tab, pane) = host?.automationOpenBackgroundTab(title: title, workingDirectory: cwd, command: command, sandbox: sandbox),
+              let controller = host?.automationSplitController(forTab: tab.id) else {
+            return IPCResponse(ok: false, error: "Tab limit (\(Limits.maxTabs)) reached; close a tab first")
+        }
+        notifyDaemonPaneMeta(pane: pane)
+        return IPCResponse(result: IPCResult(pane: automationPaneInfo(tab: tab, pane: pane, controller: controller, for: nil)))
     }
 
     /// `verify_run` (Linux protocol §13.7): the per-project checks for a
