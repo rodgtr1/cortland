@@ -12,6 +12,7 @@ let package = Package(
         .executable(name: "cortland-agent-status", targets: ["CortlandAgentStatus"]),
         .executable(name: "cortland-telemetry", targets: ["CortlandTelemetry"]),
         .executable(name: "cortlandd", targets: ["cortlandd"]),
+        .executable(name: "cortland-api", targets: ["cortland-api"]),
     ],
     dependencies: [
         .package(url: "https://github.com/migueldeicaza/SwiftTerm", from: "1.13.0"),
@@ -194,9 +195,18 @@ let package = Package(
                 .swiftLanguageMode(.v6)
             ]
         ),
+        // The control socket over HTTP, on the Mac's Tailscale address only.
+        .executableTarget(
+            name: "cortland-api",
+            dependencies: ["CortlandCore", "CortlandDaemonProtocol"],
+            path: "Sources/cortland-api",
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
         .testTarget(
             name: "CortlandTests",
-            dependencies: ["Cortland", "CortlandCore", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandDaemonProtocol", "CortlandProof", "cortlandd"],
+            dependencies: ["Cortland", "CortlandCore", "CortlandTelemetryCore", "CortlandIPCCore", "CortlandDaemonProtocol", "CortlandProof", "cortlandd", "cortland-api"],
             path: "Tests/CortlandTests"
         ),
     ]
