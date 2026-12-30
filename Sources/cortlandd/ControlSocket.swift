@@ -655,6 +655,8 @@ extension DaemonServer {
             }
         case "focus":
             focusedPaneId = (update["paneId"]?.stringValue ?? "").lowercased()
+            // Cortland itself came to the front, not just another pane in it.
+            if update["activated"]?.boolValue == true { queuePrWatchAll() }
         case "tab_titles":
             if let titles = update["titles"]?.objectValue {
                 for (tabId, val) in titles {
