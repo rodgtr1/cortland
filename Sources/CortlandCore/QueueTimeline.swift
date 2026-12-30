@@ -202,6 +202,7 @@ extension Queue {
 
     /// The step going on while checks run, whoever started them.
     public static let checksRunText = "Running the checks"
+    public static let checksWaitText = "Waiting for a checks slot"
 
     /// The first sentence of a text, without its markup, in one line of at
     /// most `max` characters.
@@ -774,7 +775,7 @@ private struct TimelineBuilder {
             // Its worker's own checks: what it did until then is the worker's.
             let since = max(m.from, live.ownWaitMs)
             add("done", fixing ? "Worker started on the fix" : "Worker started work", m.from, since, less: waited)
-            return current("Waiting for a checks slot", "Waiting for a checks slot", since)
+            return current(Queue.checksWaitText, Queue.checksWaitText, since)
         }
         let words: String
         switch fix {

@@ -546,6 +546,152 @@ final class QueueAllTests: XCTestCase {
         }
     }
 
+    /// What a fix's agent is doing, under what it's fixing, in All, on its card
+    /// and in its drawer. At work, nothing there asks for the person; else Go to
+    /// agent is the filled button. It changes with nothing asked of cortlandd.
+    func test_aFixsAgentSaysWhatItIsDoing() throws {
+        func agent(_ state: String, _ text: String = "", _ since: String = "", ended: Bool = false) -> Object {
+            var o: Object = ["state": state]
+            if !text.isEmpty { o["text"] = text }
+            if !since.isEmpty { o["since"] = "2026-12-28T\(since):00.000Z" }
+            if ended { o["ended"] = true }
+            return o
+        }
+        let checks = agent("working", "Running the checks", "11:56"), unknown = agent("unknown")
+        let waiting = agent("waiting", "", "11:57", ended: true)
+        let says: [(name: String, agent: Object, text: String, fills: Bool)] = [
+            ("working", agent("working", "Working", "11:48"), "An agent is fixing it · Working · 12m", false),
+            ("tests", agent("working", "Running tests", "11:59"), "An agent is fixing it · Running tests · 1m", false),
+            ("checks", checks, "An agent is fixing it · Running the checks · 4m", false),
+            ("slot", agent("working", "Waiting for a checks slot", "11:58"), "An agent is fixing it · Waiting for a checks slot · 2m", false),
+            ("waiting", waiting, "The fix's agent is waiting for you · 3m", true),
+            ("unknown", unknown, "An agent is open on this fix", true),
+        ]
+        let clash = "Conflict with main · 1 file"
+        for wide in [false, true] {
+            QueueScope.shared.set(true)
+            let d = daemon(), size = wide ? "wide" : "narrow"
+            addAccepted(d, Self.orchard, "simp2", "Import from CSV", [
+                "candidate": ["state": "conflict", "headline": clash, "action": "start_fix", "label": "Fix with an agent"],
+                "fix_pane": Self.pane, "fix_agent": unknown,
+            ])
+            addPr(d, Self.linux, "qrel1", "Release notes", 37,
+                  ["pr": Self.pr(37, "app-tests", "fail"), "fix_pane": Self.pane, "fix_agent": checks])
+            let (vc, _) = host(d, wide: wide, height: 900)
+            /// As AutomationCoordinator posts cortlandd's event.
+            func now(_ root: String, _ unit: String, _ agent: Object) {
+                NotificationCenter.default.post(name: .queueDoingChanged, object: root,
+                                                userInfo: ["unit": unit, "agent": QueuePanelModel.json(agent)])
+                settle(vc.view)
+            }
+            func line(_ view: NSView) -> String? { visible(view, QueueAgentLine.self).first?.text }
+            func pulses(_ view: NSView) -> Bool { visible(view, QueueDotView.self).contains(where: \.pulses) }
+
+            XCTAssertEqual(line(try row(vc, "qrel1")), "An agent is fixing it · Running the checks · 4m")
+            XCTAssertTrue(texts(try row(vc, "qrel1")).contains("CI failed · app-tests"))
+            XCTAssertEqual(line(try row(vc, "simp2")), "An agent is open on this fix")
+            var asked = d.asked.count
+            for s in says {
+                now(Self.orchard, "simp2", s.agent)
+                let row = try row(vc, "simp2")
+                XCTAssertEqual(line(row), s.text)
+                XCTAssertEqual(try button(row, "Go to agent").isPrimary, s.fills, s.name)
+                XCTAssertEqual(pulses(row), !s.fills, s.name)
+                let status = try XCTUnwrap(visible(row, NSTextField.self).first { $0.stringValue == clash })
+                XCTAssertEqual(status.textColor, s.fills ? AppTheme.warning : AppTheme.primaryText, s.name)
+                XCTAssertEqual(visible(row, QueueDotView.self).first { !$0.pulses }?.role, s.fills ? "blocked" : "running", s.name)
+                XCTAssertTrue(row.accessibilityLabel()?.contains(s.text) == true)
+                for part in visible(row, NSControl.self) {
+                    let at = part.convert(part.bounds, to: row)
+                    XCTAssertTrue(row.bounds.insetBy(dx: -1, dy: -1).contains(at), "\(s.name): \(part) at \(at) in \(row.bounds)")
+                }
+                let label = try XCTUnwrap(visible(row, NSTextField.self).first { $0.stringValue == s.text })
+                XCTAssertLessThanOrEqual(try XCTUnwrap(label.cell).cellSize(forBounds: NSRect(x: 0, y: 0, width: label.frame.width, height: 999)).height,
+                                         label.frame.height + 1, "\(s.name) is cut short")
+                try save(vc.view, "fix-agent-all-\(s.name)-\(size)")
+            }
+            // Only its words change: the row stays, and so does a press on it.
+            let tests = says[1].agent
+            now(Self.orchard, "simp2", tests)
+            let kept = try row(vc, "simp2")
+            now(Self.orchard, "simp2", checks)
+            XCTAssertTrue(try row(vc, "simp2") === kept)
+            XCTAssertEqual(line(kept), says[2].text)
+            // A worker's isn't a fix's, and another repository's isn't this one's.
+            NotificationCenter.default.post(name: .queueDoingChanged, object: Self.orchard, userInfo: ["id": "simp2", "doing": QueuePanelModel.json(tests)])
+            now(Self.handbook, "simp2", waiting)
+            XCTAssertEqual(line(try row(vc, "simp2")), says[2].text)
+            now(Self.orchard, "simp2", [:])
+            XCTAssertNil(line(try row(vc, "simp2")), "its pane closed")
+            XCTAssertEqual(d.asked.count, asked, "nothing is read again")
+
+            // Its card.
+            click(try link(vc, "orchard-api"))
+            settle(vc.view)
+            let panel = try XCTUnwrap(vc.opened[Self.orchard])
+            asked = d.asked.count
+            /// The headline above the agent's line.
+            func headline(_ view: NSView) -> NSTextField? {
+                visible(view, NSTextField.self).last { $0.identifier?.rawValue == "queueNextHeadline" }
+            }
+            for s in says {
+                now(Self.orchard, "simp2", s.agent)
+                XCTAssertEqual(visible(panel.view, QueueAgentLine.self).map(\.text), [s.text])
+                XCTAssertEqual(headline(panel.view)?.stringValue, clash)
+                XCTAssertEqual(headline(panel.view)?.textColor, s.fills ? AppTheme.warning : AppTheme.primaryText, s.name)
+                XCTAssertEqual(try button(panel.view, "Go to agent").isPrimary, s.fills, s.name)
+                XCTAssertEqual(pulses(panel.view), !s.fills, s.name)
+                XCTAssertEqual(visible(panel.view, QueueDotView.self).contains { $0.role == "stack_ready" }, s.fills, "\(s.name): its mark")
+                try save(vc.view, "fix-agent-card-\(s.name)-\(size)")
+            }
+            // Then its drawer.
+            panel.openDrawer(panel.needsCardTargetId(["id": .string("simp2"), "role": .string("stack_ready"),
+                                                      "ready": .object(["phases": .array([.object(["id": .string("qimp3")])])])]))
+            settle(vc.view)
+            asked = d.asked.count
+            for s in says {
+                now(Self.orchard, "simp2", s.agent)
+                // At full width its card is beside the drawer.
+                XCTAssertEqual(Set(visible(panel.view, QueueAgentLine.self).map(\.text)), [s.text])
+                let buttons = visible(panel.view, QueueActionButton.self).filter { $0.title == "Go to agent" }
+                XCTAssertEqual(buttons.count, 2, "the card's and the drawer's")
+                XCTAssertEqual(buttons.map(\.isPrimary), [s.fills, s.fills], s.name)
+                XCTAssertEqual(headline(panel.view)?.textColor, s.fills ? AppTheme.warning : AppTheme.primaryText, s.name)
+                try save(vc.view, "fix-agent-drawer-\(s.name)-\(size)")
+            }
+            XCTAssertEqual(d.asked.count, asked, "nothing is read again")
+
+            // Commits, while it's still at it, then not.
+            now(Self.orchard, "simp2", checks)
+            say(d, Self.orchard, "simp2", ["candidate": [:] as Object, "status": "fix_commits",
+                                           "fix": ["tip": "beef", "commits": 1, "text": "1 new commit from your fix"] as Object])
+            changed(vc, Self.orchard)
+            panel.model.refresh()
+            settle(vc.view)
+            let still = "The fix's agent is still working · Running the checks · 4m"
+            XCTAssertEqual(visible(panel.view, QueueAgentLine.self).map(\.text), [still, still])
+            XCTAssertEqual(headline(panel.view)?.stringValue, "1 new commit from your fix")
+            let opens = visible(panel.view, QueueActionButton.self).filter { $0.title == "Open PR" }
+            XCTAssertEqual(opens.map(\.isPrimary), [true, true])
+            try save(vc.view, "fix-agent-drawer-commits-\(size)")
+            now(Self.orchard, "simp2", agent("waiting", "", "11:57"))
+            XCTAssertEqual(Set(visible(panel.view, QueueAgentLine.self).map(\.text)), ["The fix's agent is waiting for you · 3m"])
+            now(Self.orchard, "simp2", waiting)
+            XCTAssertEqual(visible(panel.view, QueueAgentLine.self).count, 0, "its turn ended")
+            panel.closeDrawer()
+            now(Self.orchard, "simp2", checks)
+            try save(vc.view, "fix-agent-card-commits-\(size)")
+
+            // cortlandd went, and what it said with it.
+            vc.showList()
+            settle(vc.view)
+            XCTAssertEqual(line(try row(vc, "simp2")), still)
+            NotificationCenter.default.post(name: .queueDoingChanged, object: nil)
+            settle(vc.view)
+            XCTAssertEqual(line(try row(vc, "simp2")), "An agent is open on this fix")
+        }
+    }
+
     /// Its button, in a repository that isn't the focused one: that queue is
     /// read again first, the action goes there, and only when it's still the one
     /// shown. An update over someone else's push is confirmed in the drawer.

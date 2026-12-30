@@ -1172,6 +1172,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             NotificationCenter.default.post(name: .queueChanged, object: event["root"]?.stringValue ?? "",
                                             userInfo: event["needs"]?.objectValue.map { ["needs": $0] })
 
+        case "queue_activity" where event["unit"] != nil:
+            NotificationCenter.default.post(name: .queueDoingChanged, object: event["root"]?.stringValue ?? "",
+                                            userInfo: ["unit": event["unit"]?.stringValue ?? "", "agent": event["agent"]?.objectValue ?? [:]])
+
         case "queue_activity":
             NotificationCenter.default.post(name: .queueDoingChanged, object: event["root"]?.stringValue ?? "",
                                             userInfo: ["id": event["id"]?.stringValue ?? "", "doing": event["doing"]?.objectValue ?? [:]])

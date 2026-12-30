@@ -419,7 +419,10 @@ extension DaemonServer {
                 moved = moved || before.mark != fix.mark || before.pane != fix.pane
             }
             branches[branch] = fix
+            if !fix.pane.isEmpty { pushFix(root, fix.unit) }  // said only when it's news
         }
+        // Its pane closed, or that fix is over: its line goes.
+        for (branch, before) in was where !before.pane.isEmpty && branches[branch]?.pane.isEmpty != false { pushFix(root, before.unit) }
         if branches.isEmpty {
             queueFixes[root]?.branches = [:]
         } else {
@@ -438,6 +441,8 @@ extension DaemonServer {
             guard let self, let fixes = self.queueFixes[root] else { return }
             self.queueFixes[root]?.watching = false
             guard self.queueEnabled else { return }
+            // A verify its agent stopped: the queue's clock may be at rest.
+            if fixes.branches.values.contains(where: { !$0.pane.isEmpty }) { self.gateLookAtWaits() }
             if self.queueKeepFixes(root, fixes.branches.values.map { ($0, false) }) {
                 if self.queueRunners[root] != nil { self.queueWatchFixes(root) }
                 self.queueChanged(root)

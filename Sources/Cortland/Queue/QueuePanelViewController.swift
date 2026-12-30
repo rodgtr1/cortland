@@ -89,6 +89,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private let drawerDocument = QueueFlippedView()
     private var drawerContent = NSStackView()
     private weak var drawerSteps: QueueStepsView?
+    /// The next steps with a fix's agent open, as built, and the agent's line under each, if it has one.
+    private var shownFixes: [(unit: String, next: Object, line: QueueAgentLine?)] = []
     private var drawerLeadingConstraint: NSLayoutConstraint?
     private var drawerWidthConstraint: NSLayoutConstraint?
     private lazy var drawerTopBarHeight = drawerTopBar.heightAnchor.constraint(equalToConstant: 0)
@@ -293,6 +295,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             self.readDrawer()
         }
         model.onDoing = { [weak self] id in self?.doingChanged(id) }
+        model.onFix = { [weak self] unit in self?.fixChanged(unit) }
         say = { [weak self] text, isError in
             self?.showNotice(text, isError: isError)
         }
@@ -369,6 +372,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         let wide = isWide
         lastRenderedWide = wide
+        shownFixes = []
         drawerTopBarHeight.constant = SidebarText.size(38)
 
         // Main panel body.
@@ -1111,9 +1115,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private func needsCard(_ c: Object, wide: Bool) -> NSView {
         let role = c["role"]?.stringValue ?? ""
         let targetId = needsCardTargetId(c)
-        let roleColor = QueueDotView.color(role: role)
+        let next = c["next"]?.objectValue ?? [:]
+        let markRole = agentAtWork(c["id"]?.stringValue ?? "", next) ? "running" : role
+        let roleColor = QueueDotView.color(role: markRole)
 
-        let dot = QueueDotView(dot: "filled", role: role, size: 7)
+        let dot = QueueDotView(dot: "filled", role: markRole, size: 7)
         let kindText = c["kind"]?.stringValue ?? ""
         let whereText = c["where"]?.stringValue ?? ""
         let headerAttr = NSMutableAttributedString(string: kindText, attributes: [
@@ -1151,13 +1157,13 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         views.append(makeFullWidth(titleButton))
 
         var meta = c["meta"]?.stringValue ?? ""
-        let next = c["next"]?.objectValue ?? [:]
         let headline = next["headline"]?.stringValue ?? ""
         let running = next["tone"]?.stringValue == "run" && !headline.isEmpty
         // Work under way (CI running) gets its own row, after the rest of the meta line.
         // So does CI that GitHub stopped: what happened, then what it means.
-        let rerun = next["action"]?.stringValue == "rerun_ci"
-        if (running || rerun) && meta.hasSuffix(" · \(headline)") { meta.removeLast(headline.count + 3) }
+        // And what a fix's agent is at, under what it's fixing.
+        let rerun = next["action"]?.stringValue == "rerun_ci", fixing = next["agent"] != nil
+        if (running || rerun || fixing) && meta.hasSuffix(" · \(headline)") { meta.removeLast(headline.count + 3) }
         if !meta.isEmpty { views.append(QueueUI.label(meta, style: .secondary, wide: wide, color: AppTheme.secondaryText)) }
         if running {
             let color = QueueDotView.color(role: "running")
@@ -1174,6 +1180,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             }
             views.append(QueueUI.vstack(lines, spacing: 4))
         }
+        if fixing { views.append(fixLines(c["id"]?.stringValue ?? "", next, wide: wide)) }
         for beside in ["also", "update"] {
             if let p = next[beside]?.objectValue?["problem"]?.stringValue {
                 views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
@@ -1230,6 +1237,34 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return QueueUI.card(stack, tone: role == "blocked" || role == "stale" ? AppTheme.warning : nil, padding: wide ? 14 : 10, cornerRadius: 12)
     }
 
+    /// What's to fix, or its commits to accept, and what the fix's open agent is doing.
+    private func fixLines(_ unit: String, _ next: Object, wide: Bool) -> NSView {
+        let color = agentAtWork(unit, next) ? AppTheme.primaryText : QueueAgentLine.color(tone: next["tone"]?.stringValue ?? "")
+        let headline = QueueUI.label(next["headline"]?.stringValue ?? "", style: .body, wide: wide, weight: .semibold, color: color)
+        headline.identifier = NSUserInterfaceItemIdentifier("queueNextHeadline")
+        let line = QueueAgentLine(next, live: model.fixAgent(unit), wide: wide, now: model.now)
+        shownFixes.append((unit, next, line))
+        return QueueUI.vstack([headline] + [line].compactMap { $0 }, spacing: 3)
+    }
+
+    private func agentAtWork(_ unit: String, _ next: Object) -> Bool {
+        QueueNext.agentAtWork(QueueNext.agentLine(next, live: model.fixAgent(unit)), next)
+    }
+
+    /// What the agent of a unit's fix is doing changed (nil: cortlandd went):
+    /// its line changes in place, after a press that's on, unless the button
+    /// and the colors are others too.
+    private func fixChanged(_ unit: String?) {
+        model.whenLetGo { [weak self] in
+            guard let self else { return }
+            let follows = self.shownFixes.filter { unit == nil || $0.unit == unit }.allSatisfy { shown in
+                let live = self.model.fixAgent(shown.unit)
+                return shown.line?.follow(live) ?? QueueNext.agentLine(shown.next, live: live).isEmpty
+            }
+            if !follows { self.rebuild() }
+        }
+    }
+
     /// What Preview update found for a unit, or why it failed.
     private func previewLines(_ unit: String, wide: Bool) -> [NSView] {
         var out: [NSView] = []
@@ -1281,62 +1316,71 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return out
     }
 
+    /// The buttons of accepted work's next step itself, on its card and in its drawer.
+    private func stepButtons(_ c: Object, wide: Bool) -> [NSView] {
+        let id = c["id"]?.stringValue ?? ""
+        var out: [NSView] = []
+        let next = c["next"]?.objectValue ?? [:]
+        let ready = c["ready"]?.objectValue ?? [:]
+        let action = next["action"]?.stringValue ?? "open_pr"
+        let label = next["label"]?.stringValue ?? ""
+        let preview = pushPreview?.stack == id ? pushPreview : nil
+        switch action {
+        case _ where preview != nil:
+            if let preview { out += previewButtons(preview, wide: wide) }
+        case "open_pr", "push_to_pr", "preview_push":
+            let b = queueButton(label.isEmpty ? "Open PR" : label, primary: true, wide: wide) { [weak self] in
+                var expect: [String: String] = [:]
+                if let e = next["expect_commit"]?.stringValue ?? ready["commit"]?.stringValue { expect["expect_commit"] = e }
+                if let e = next["expect_base"]?.stringValue ?? ready["base"]?.stringValue { expect["expect_base"] = e }
+                if action == "preview_push" { self?.previewPush(id, expect: expect); return }
+                self?.publish(["action": "queue_stack_pr", "id": id].merging(expect) { $1 })
+            }
+            b.isEnabled = (next.isEmpty || next["enabled"]?.boolValue != false) && !previewing.contains(id)
+            out.append(b)
+        case "start_fix":
+            let title = c["title"]?.stringValue ?? id
+            let b = queueButton("Fix with an agent", primary: true, wide: wide) { [weak self] in self?.startFix(id, title: title) }
+            b.isEnabled = next["enabled"]?.boolValue != false && !startingFix.contains(id)
+            out.append(b)
+            if let also = next["also"]?.objectValue, also["action"]?.stringValue == "rerun_ci" {
+                let r = queueButton("Re-run CI", wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
+                r.isEnabled = also["enabled"]?.boolValue != false
+                out.append(r)
+            }
+        case "go_to_agent":
+            if let uuid = UUID(uuidString: next["pane"]?.stringValue ?? "") {
+                out.append(queueButton("Go to agent", primary: !agentAtWork(id, next), wide: wide) { [weak self] in
+                    self?.delegate?.queuePanel(goToPane: uuid)
+                })
+            }
+        case "rerun_ci":
+            let b = queueButton("Re-run CI", primary: true, wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
+            b.isEnabled = next["enabled"]?.boolValue != false
+            out.append(b)
+        case "refresh":
+            let asking = checkingPr.contains(id)
+            let b = queueButton(asking ? "Checking\u{2026}" : label, primary: true, wide: wide) { [weak self] in self?.refreshPr(id) }
+            b.isEnabled = !asking
+            out.append(b)
+        case "publishing":
+            let b = queueButton(label, primary: true, wide: wide) {}
+            b.isEnabled = false
+            out.append(b)
+        default:
+            break
+        }
+        return out
+    }
+
     /// The card's buttons, by its role (docs/queue.md's list by state).
     func needsActions(_ c: Object, wide: Bool = false) -> [NSView] {
         let id = c["id"]?.stringValue ?? ""
         switch c["role"]?.stringValue ?? "" {
         case "stack_ready":
-            var out: [NSView] = []
+            var out = stepButtons(c, wide: wide)
             let next = c["next"]?.objectValue ?? [:]
             let ready = c["ready"]?.objectValue ?? [:]
-            let action = next["action"]?.stringValue ?? "open_pr"
-            let label = next["label"]?.stringValue ?? ""
-            let preview = pushPreview?.stack == id ? pushPreview : nil
-            switch action {
-            case _ where preview != nil:
-                if let preview { out += previewButtons(preview, wide: wide) }
-            case "open_pr", "push_to_pr", "preview_push":
-                let b = queueButton(label.isEmpty ? "Open PR" : label, primary: true, wide: wide) { [weak self] in
-                    var expect: [String: String] = [:]
-                    if let e = next["expect_commit"]?.stringValue ?? ready["commit"]?.stringValue { expect["expect_commit"] = e }
-                    if let e = next["expect_base"]?.stringValue ?? ready["base"]?.stringValue { expect["expect_base"] = e }
-                    if action == "preview_push" { self?.previewPush(id, expect: expect); return }
-                    self?.publish(["action": "queue_stack_pr", "id": id].merging(expect) { $1 })
-                }
-                b.isEnabled = (next.isEmpty || next["enabled"]?.boolValue != false) && !previewing.contains(id)
-                out.append(b)
-            case "start_fix":
-                let title = c["title"]?.stringValue ?? id
-                let b = queueButton("Fix with an agent", primary: true, wide: wide) { [weak self] in self?.startFix(id, title: title) }
-                b.isEnabled = next["enabled"]?.boolValue != false && !startingFix.contains(id)
-                out.append(b)
-                if let also = next["also"]?.objectValue, also["action"]?.stringValue == "rerun_ci" {
-                    let r = queueButton("Re-run CI", wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
-                    r.isEnabled = also["enabled"]?.boolValue != false
-                    out.append(r)
-                }
-            case "go_to_agent":
-                if let uuid = UUID(uuidString: next["pane"]?.stringValue ?? "") {
-                    out.append(queueButton("Go to agent", primary: true, wide: wide) { [weak self] in
-                        self?.delegate?.queuePanel(goToPane: uuid)
-                    })
-                }
-            case "rerun_ci":
-                let b = queueButton("Re-run CI", primary: true, wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
-                b.isEnabled = next["enabled"]?.boolValue != false
-                out.append(b)
-            case "refresh":
-                let asking = checkingPr.contains(id)
-                let b = queueButton(asking ? "Checking\u{2026}" : label, primary: true, wide: wide) { [weak self] in self?.refreshPr(id) }
-                b.isEnabled = !asking
-                out.append(b)
-            case "publishing":
-                let b = queueButton(label, primary: true, wide: wide) {}
-                b.isEnabled = false
-                out.append(b)
-            default:
-                break
-            }
             var update: [NSView] = []
             if let o = next["update"]?.objectValue {
                 let b = queueButton(o["label"]?.stringValue ?? "Update branch", wide: wide) { [weak self] in
@@ -1915,6 +1959,20 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return card?["id"]?.stringValue ?? id
     }
 
+    /// The drawer's unit while a fix's agent is open on it: its card, or with
+    /// none, as a phase or a fix is still open, what queue_show has.
+    private func drawerFix() -> Object? {
+        let unit = drawerUnit
+        guard !unit.isEmpty else { return nil }
+        var fix = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+            .first { $0["role"]?.stringValue == "stack_ready" && $0["id"]?.stringValue == unit }
+        if fix == nil, let view = drawerItem?["integration"]?.objectValue, view["unit"]?.stringValue == unit {
+            fix = ["id": .string(unit), "title": view["title"] ?? .string(unit),
+                   "next": .object(QueueNext.nextStep(view, gh: model.status["gh"]?.boolValue ?? true))]
+        }
+        return fix?["next"]?.objectValue?["agent"] == nil ? nil : fix
+    }
+
     private func rebuildDrawer(wide: Bool) {
         let it = drawerItem ?? [:]
         let id = drawerId ?? ""
@@ -2099,8 +2157,15 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             views.append(makeFullWidth(lead))
         }
 
-        // An update over someone else's push, to confirm.
         let unit = drawerUnit
+        if let fix = drawerFix() {
+            // A preview has its own buttons, below.
+            let buttons = pushPreview?.stack == unit ? [] : stepButtons(fix, wide: wide)
+            views.append(drawerSection("PR", content: [fixLines(unit, fix["next"]?.objectValue ?? [:], wide: wide)]
+                + (buttons.isEmpty ? [] : [QueueUI.buttons(buttons)]), wide: wide))
+        }
+
+        // An update over someone else's push, to confirm.
         if !unit.isEmpty {
             if previewing.contains(unit) {
                 views.append(QueueUI.label("Checking what's on its pull request\u{2026}", style: .body, wide: wide, color: AppTheme.secondaryText))

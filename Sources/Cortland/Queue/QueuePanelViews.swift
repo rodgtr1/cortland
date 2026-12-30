@@ -432,6 +432,93 @@ final class QueueDivider: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+/// What a fix's agent is doing, under what it's fixing: on its card, in its
+/// drawer and in All. Its time goes on by itself.
+final class QueueAgentLine: NSView {
+    typealias Object = [String: JSONValue]
+
+    private let next: Object
+    private var line: Object
+    private let now: () -> Date
+    private let label: NSTextField
+    /// Its words or its time changed.
+    var onText: (() -> Void)?
+    nonisolated(unsafe) private var timer: Timer?
+
+    var text: String { label.stringValue }
+
+    /// `next`: the next step it's under. `live`: `QueueNext.agentLine`'s. nil with nothing to say.
+    init?(_ next: Object, live: Object?, wide: Bool, now: @escaping () -> Date) {
+        let line = QueueNext.agentLine(next, live: live)
+        guard let tone = line["tone"]?.stringValue else { return nil }
+        (self.next, self.line, self.now) = (next, line, now)
+        label = QueueUI.label("", style: .secondary, wide: wide, weight: .medium, color: Self.color(tone: tone))
+        label.isSelectable = false
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        identifier = NSUserInterfaceItemIdentifier("queueAgentLine")
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+        if tone == "run" {
+            let dot = QueueDotView(dot: "filled", role: "running", size: 8, pulses: true)
+            addSubview(dot)
+            NSLayoutConstraint.activate([
+                dot.leadingAnchor.constraint(equalTo: leadingAnchor),
+                dot.centerYAnchor.constraint(equalTo: label.firstBaselineAnchor, constant: -SidebarText.size(4)),
+                label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 5),
+            ])
+        } else {
+            label.leadingAnchor.constraint(equalTo: leadingAnchor).isActive = true
+        }
+        say()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit { timer?.invalidate() }
+
+    /// Shows what the agent does now; false when more than the words is another,
+    /// so what it's in must be built anew.
+    func follow(_ live: Object?) -> Bool {
+        let new = QueueNext.agentLine(next, live: live)
+        guard new["state"] == line["state"] else { return false }
+        line = new
+        say()
+        return true
+    }
+
+    private func say() {
+        let text = QueueNext.agentText(line, nowMs: Int64(now().timeIntervalSince1970 * 1000))
+        guard text != label.stringValue else { return }
+        label.stringValue = text
+        onText?()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        timer?.invalidate()
+        timer = window == nil ? nil : Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.say() }
+        }
+    }
+
+    /// A next step's tone, or an agent's line's.
+    static func color(tone: String) -> NSColor {
+        switch tone {
+        case "run": return QueueDotView.color(role: "running")
+        case "needs": return QueueDotView.color(role: "review")
+        case "blocked": return QueueDotView.color(role: "blocked")
+        case "done": return QueueDotView.color(role: "done")
+        default: return AppTheme.secondaryText
+        }
+    }
+}
+
 /// A station's dot on a track: filled (done, running), halo (needs you),
 /// ring (waiting, ready) or dashed (draft), as docs/queue.md draws them.
 final class QueueDotView: NSView {

@@ -39,10 +39,56 @@ public enum QueueNext {
                     : "Also cancelled: \(others.joined(separator: ", "))")
     }
 
+    /// What a fix's agent is doing, in words, from an integration view's
+    /// `fix_agent` or a `queue_activity` event's `agent`: {state, text, tone
+    /// (run, needs or sub), since?}, or empty with nothing to say. `commits`:
+    /// it has some to accept, so a turn that ended isn't a wait.
+    static func fixAgentLine(_ agent: [String: JSONValue], commits: Bool) -> [String: JSONValue] {
+        let state = str(agent, "state")
+        var out: [String: JSONValue] = ["state": .string(state)]
+        switch state {
+        case "working":
+            let doing = str(agent, "text")
+            var text = commits ? "The fix's agent is still working" : "An agent is fixing it"
+            if !doing.isEmpty && !(commits && doing == "Working") { text += " · \(doing)" }
+            (out["text"], out["tone"]) = (.string(text), .string("run"))
+        case "waiting":
+            if commits && agent["ended"]?.boolValue == true { return [:] }
+            (out["text"], out["tone"]) = (.string("The fix's agent is waiting for you"), .string("needs"))
+        default:  // no hook has said, or an older cortlandd
+            return ["state": .string("unknown"), "text": .string("An agent is open on this fix"), "tone": .string("sub")]
+        }
+        if !str(agent, "since").isEmpty { out["since"] = agent["since"] }
+        return out
+    }
+
+    /// The line under `next` (a `nextStep`); empty for none. `live`: the fix's
+    /// agent as cortlandd's last event had it (empty: its pane closed), newer
+    /// than `next`; nil when none came.
+    public static func agentLine(_ next: [String: JSONValue], live: [String: JSONValue]?) -> [String: JSONValue] {
+        guard let said = next["agent"]?.objectValue else { return [:] }
+        guard let live else { return said }
+        if live.isEmpty { return [:] }
+        return fixAgentLine(live, commits: str(next, "status") == "fix_commits" && str(next, "action") != "go_to_agent")
+    }
+
+    /// The agent is at the fix, so nothing is the person's to do.
+    public static func agentAtWork(_ line: [String: JSONValue], _ next: [String: JSONValue]) -> Bool {
+        str(line, "state") == "working" && str(next, "action") == "go_to_agent"
+    }
+
+    /// An agent's line with how long that has gone on: "… · Running the checks · 4m".
+    public static func agentText(_ line: [String: JSONValue], nowMs: Int64) -> String {
+        guard let ms = ownTime(line, nowMs: nowMs), ms >= 60_000 else { return str(line, "text") }
+        return "\(str(line, "text")) · \(stepTime(ms))"
+    }
+
     /// {status, headline, tone, reason, pr?, onto?, remains, action, label,
     /// enabled, note?, problem?, view_url?, expect_commit?, expect_base?, ci?,
-    /// merge?, also?, update?}. `action` is the one thing to do, never more;
-    /// `update` offers Update branch beside it.
+    /// merge?, also?, update?, agent?}. `action` is the one thing to do, never
+    /// more; `update` offers Update branch beside it. `agent`: what its fix's
+    /// open agent is doing (`fixAgentLine`), while there's something to fix or
+    /// commits to accept; empty when it has no line.
     public static func nextStep(_ v: [String: JSONValue], gh: Bool = true) -> [String: JSONValue] {
         let status = str(v, "status")
         let next = str(v, "next_action")
@@ -217,6 +263,9 @@ public enum QueueNext {
             label = "Go to agent"
             enabled = true
             out["pane"] = .string(str(v, "fix_pane"))
+        }
+        if !str(v, "fix_pane").isEmpty && (action == "go_to_agent" || status == "fix_commits") {
+            out["agent"] = .object(fixAgentLine(obj(v, "fix_agent"), commits: action != "go_to_agent"))
         }
         // A conflict needs no gh to be fixed.
         if (["open_pr", "push_to_pr", "preview_push", "rerun_ci"].contains(action) || (action == "start_fix" && !enabled)) && !gh {

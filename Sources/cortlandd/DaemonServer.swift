@@ -450,11 +450,15 @@ final class DaemonServer {
     /// Panes in line for a permit with `verify --wait`: kept out of a queue
     /// item's running time.
     var checkWaits: [String: CheckWait] = [:]
-    /// The checks queue items' workers run themselves, while they run.
+    /// The checks panes run themselves, while they run.
     var ownRuns: [Int: OwnRun] = [:]
     var ownRunNext = 0
     /// Items whose `queue_activity` event is on its way.
     var doingToPush: Set<QueueItemRef> = []
+    /// The same for a fix's agent, by the unit it fixes, and what the windows
+    /// were last told of each.
+    var fixesToPush: Set<QueueItemRef> = []
+    var fixPushed: [QueueItemRef: [String: JSONValue]] = [:]
     /// How far a queue worker's checks were, as last pushed, by pane.
     var checksProgress: [String: [String: JSONValue]] = [:]
     /// The attached window leaves headless sessions' checks to cortlandd, even

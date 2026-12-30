@@ -167,6 +167,59 @@ final class QueueStartFixTests: XCTestCase {
         XCTAssertEqual(QueueNext.nextStep(ready)["label"]?.stringValue, "Update PR")
     }
 
+    /// Each line under what's to fix and with commits to accept, and none when
+    /// nothing needs fixing.
+    func test_nextStepSaysWhatAFixsAgentIsDoing() throws {
+        let at = "2026-12-29T10:00:00.000Z"
+        func working(_ text: String) -> JSONValue { .object(["state": .string("working"), "text": .string(text), "since": .string(at)]) }
+        let asked: JSONValue = .object(["state": .string("waiting"), "since": .string(at)])
+        let ended: JSONValue = .object(["state": .string("waiting"), "since": .string(at), "ended": .bool(true)])
+        let unknown: JSONValue = .object(["state": .string("unknown")])
+        let open = "An agent is open on this fix", waits = "The fix's agent is waiting for you"
+        func line(_ v: [String: JSONValue], _ agent: JSONValue?) -> [String]? {
+            var v = v
+            v["fix_agent"] = agent
+            guard let o = QueueNext.nextStep(v)["agent"]?.objectValue else { return nil }
+            return ["text", "tone", "since"].map { o[$0]?.stringValue ?? "" }
+        }
+        for conflict in [true, false] {
+            let v = try broken(conflict: conflict, fixPane: "p1")
+            for text in ["Working", "Running tests", "Running the checks", "Waiting for a checks slot"] {
+                XCTAssertEqual(line(v, working(text)), ["An agent is fixing it · \(text)", "run", at])
+            }
+            XCTAssertEqual(line(v, asked), [waits, "needs", at])
+            XCTAssertEqual(line(v, ended), [waits, "needs", at])
+            XCTAssertEqual(line(v, unknown), [open, "sub", ""])
+            XCTAssertEqual(line(v, nil), [open, "sub", ""], "an older cortlandd")
+            XCTAssertNil(line(try broken(conflict: conflict), nil), "its pane closed")
+        }
+        var ready = try view(remote: accepted)
+        XCTAssertNil(line(ready, nil))
+        ready["fix_pane"] = .string("p1")
+        XCTAssertEqual(line(ready, working("Working")), ["The fix's agent is still working", "run", at])
+        XCTAssertEqual(line(ready, working("Running tests")), ["The fix's agent is still working · Running tests", "run", at])
+        XCTAssertEqual(line(ready, asked), [waits, "needs", at])
+        XCTAssertEqual(line(ready, ended), ["", "", ""])
+        XCTAssertEqual(line(ready, unknown), [open, "sub", ""])
+        // Nothing left to fix, and nothing to accept.
+        var fine = try broken(conflict: false, fixPane: "p1")
+        fine["pr"] = .object((fine["pr"]?.objectValue ?? [:]).merging(["ci": .object(["state": .string("pass"), "checks": .array([])])]) { $1 })
+        XCTAssertNil(line(fine, working("Working")))
+
+        // What came since is newer than the step it's under, and its time goes on.
+        let fixing = QueueNext.nextStep(try broken(conflict: true, fixPane: "p1")), commits = QueueNext.nextStep(ready)
+        XCTAssertEqual(QueueNext.agentLine(fixing, live: nil)["text"], .string(open))
+        XCTAssertEqual(QueueNext.agentLine(fixing, live: ended.objectValue)["text"], .string(waits))
+        XCTAssertEqual(QueueNext.agentLine(fixing, live: [:]), [:])
+        XCTAssertEqual(QueueNext.agentLine(commits, live: ended.objectValue), [:])
+        let now = QueueNext.agentLine(fixing, live: working("Running tests").objectValue)
+        XCTAssertTrue(QueueNext.agentAtWork(now, fixing))
+        XCTAssertFalse(QueueNext.agentAtWork(QueueNext.agentLine(commits, live: working("Working").objectValue), commits))
+        let since = Int64(ISO8601DateFormatter().date(from: "2026-12-29T10:00:00Z")!.timeIntervalSince1970 * 1000)
+        XCTAssertEqual(QueueNext.agentText(now, nowMs: since + 59_000), "An agent is fixing it · Running tests")
+        XCTAssertEqual(QueueNext.agentText(now, nowMs: since + 245_000), "An agent is fixing it · Running tests · 4m")
+    }
+
     private final class Spy: QueuePanelDelegate {
         var panes: [UUID] = []
         var agents: [(directory: String, argv: [String], title: String)] = []

@@ -11,7 +11,8 @@ extension Notification.Name {
     static let queueChanged = Notification.Name("CortlandQueueChanged")
     /// cortlandd's `{kind: "queue_activity", root, id, doing}` state event: what
     /// an item's worker is doing changed. `object` is the root, `userInfo` its
-    /// `id` and `doing`; none of them once cortlandd went.
+    /// `id` and `doing`; none of them once cortlandd went. Or, with `unit` and
+    /// `agent` in place of those two, what the agent of a unit's fix is doing.
     static let queueDoingChanged = Notification.Name("CortlandQueueDoingChanged")
 }
 
@@ -142,6 +143,8 @@ final class QueuePanelModel {
     var onRefreshed: (() -> Void)?
     /// What an item's worker is doing changed, or nobody knows any more (nil).
     var onDoing: ((String?) -> Void)?
+    /// The same for the agent of a unit's fix.
+    var onFix: ((String?) -> Void)?
     /// `attention` changed.
     var onAttention: ((Int) -> Void)?
     /// How long a burst of events is gathered into one refresh.
@@ -185,6 +188,8 @@ final class QueuePanelModel {
     private(set) var proposals: [Object] = []
     /// What workers are doing, by repository and item, as cortlandd says it live.
     private var doing: [String: [String: Object]] = [:]
+    /// The same for the agents of its fixes, by root, then unit.
+    private var fixes: [String: [String: Object]] = [:]
     /// The items as queue_list gave them, by id (the drawer's starting point).
     private(set) var itemsById: [String: Object] = [:]
     private(set) var errors: [String] = []
@@ -243,8 +248,9 @@ final class QueuePanelModel {
         observers.append(NotificationCenter.default.addObserver(forName: .queueDoingChanged, object: nil, queue: .main) { [weak self] n in
             let root = n.object as? String, id = n.userInfo?["id"] as? String ?? ""
             let doing = n.userInfo?["doing"] as? Object ?? [:]
+            let unit = n.userInfo?["unit"] as? String, agent = n.userInfo?["agent"] as? Object ?? [:]
             MainActor.assumeIsolated {
-                if let root { self?.doingEvent(root: root, id: id, doing: doing) } else { self?.doingLost() }
+                if let root, let unit { self?.fixEvent(root: root, unit: unit, agent: agent) } else if let root { self?.doingEvent(root: root, id: id, doing: doing) } else { self?.doingLost() }
             }
         })
         // No queue event says that the pane asked for a draft closed without one.
@@ -293,8 +299,21 @@ final class QueuePanelModel {
     /// cortlandd went, and what it last said with it.
     func doingLost() {
         doing = [:]
+        fixes = [:]
         onDoing?(nil)
+        onFix?(nil)
     }
+
+    /// The agent of a unit's fix does something else now, or its pane closed
+    /// (empty). Nothing is asked of cortlandd for it.
+    func fixEvent(root changed: String, unit: String, agent: Object) {
+        fixes[changed, default: [:]][unit] = agent
+        if changed == root { onFix?(unit) }
+    }
+
+    /// What the agent of `unit`'s fix is at, newer than any answer; nil when
+    /// cortlandd hasn't said since this panel opened.
+    func fixAgent(_ unit: String) -> Object? { fixes[root]?[unit] }
 
     /// What `item`'s worker is doing, newer than any queue_show: empty when it
     /// doesn't say, nil when cortlandd hasn't said since this panel opened.
