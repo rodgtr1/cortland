@@ -791,8 +791,10 @@ extension Queue {
 
     // MARK: - Landing (after_mode: merged)
 
-    static func isCommitId(_ s: String) -> Bool {
-        s.range(of: "^[0-9a-f]{40}([0-9a-f]{24})?$", options: .regularExpression) != nil
+    /// Whether `s` is a whole commit id (lowercase hex, SHA-1 or SHA-256),
+    /// never a name, a short id or one with a line break after it.
+    public static func isCommitId(_ s: String) -> Bool {
+        s.range(of: "\\A[0-9a-f]{40}([0-9a-f]{24})?\\z", options: .regularExpression) != nil
     }
 
     /// Whether `target` has `d`'s accepted commit. Two proofs count: the

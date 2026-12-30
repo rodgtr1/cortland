@@ -82,6 +82,8 @@ struct BGRun {
     var err = ""
     /// Its exit code; -1 when it didn't run, crashed or timed out.
     var code: Int32 = -1
+    /// It printed more than `headBytes`, and was stopped there.
+    var cut = false
 }
 
 /// git and gh, blocking: for background work only (never on the loop).
@@ -89,11 +91,13 @@ enum BGProcess {
     private final class Box: @unchecked Sendable {
         let lock = NSLock()
         var data = Data()
-        func append(_ d: Data, keep: Int) {
+        /// How much there is now.
+        func append(_ d: Data, keep: Int) -> Int {
             lock.lock()
+            defer { lock.unlock() }
             data.append(d)
             if keep > 0 && data.count > 2 * keep { data = data.suffix(keep) }
-            lock.unlock()
+            return data.count
         }
         var value: Data {
             lock.lock()
@@ -103,8 +107,10 @@ enum BGProcess {
     }
 
     /// `keepBytes`: only the last so many (up to twice that) of a long output.
+    /// `headBytes`: only the first so many: past them it's stopped, so an
+    /// output of any size isn't held in memory.
     static func run(_ executable: String, _ args: [String], dir: String, env: [String: String], timeoutMs: Int,
-                    keepBytes: Int = 0, timedOut: String) -> BGRun {
+                    keepBytes: Int = 0, headBytes: Int = 0, timedOut: String) -> BGRun {
         let task = Process()
         var program = (executable: executable, arguments: args)
         if executable == SandboxedGit.executable { program = SandboxedGit.command(args, directory: dir) }
@@ -121,14 +127,17 @@ enum BGProcess {
         do { try task.run() } catch { return BGRun(ok: false, out: "", err: "\(error)", code: -1) }
         let outBox = Box(), errBox = Box()
         let reads = DispatchGroup()
-        for (pipe, box, keep) in [(out, outBox, keepBytes), (err, errBox, 0)] {
+        for (pipe, box, keep, head) in [(out, outBox, keepBytes, headBytes), (err, errBox, 0, 0)] {
             reads.enter()
             DispatchQueue.global(qos: .utility).async {
                 let h = pipe.fileHandleForReading
                 while true {
                     let d = h.availableData
                     if d.isEmpty { break }
-                    box.append(d, keep: keep)
+                    if box.append(d, keep: keep) > head && head > 0 {
+                        task.terminate()
+                        break
+                    }
                 }
                 reads.leave()
             }
@@ -145,6 +154,9 @@ enum BGProcess {
         _ = reads.wait(timeout: .now() + 5)
         let normal = task.terminationReason == .exit
         var o = outBox.value
+        if headBytes > 0 && o.count > headBytes {
+            return BGRun(ok: true, out: String(decoding: o.prefix(headBytes), as: UTF8.self), code: 0, cut: true)
+        }
         if keepBytes > 0 && o.count > keepBytes { o = o.suffix(keepBytes) }
         return BGRun(ok: normal && task.terminationStatus == 0, out: String(decoding: o, as: UTF8.self),
                      err: String(decoding: errBox.value, as: UTF8.self), code: normal ? task.terminationStatus : -1)
@@ -152,12 +164,13 @@ enum BGProcess {
 
     /// git in `dir`, with no prompt, no optional locks and no fsmonitor a
     /// repository's config chose.
-    static func git(_ dir: String, _ args: [String], timeoutMs: Int = 60_000) -> BGRun {
-        var env = ProcessInfo.processInfo.environment
+    static func git(_ dir: String, _ args: [String], env more: [String: String] = [:], timeoutMs: Int = 60_000,
+                    headBytes: Int = 0) -> BGRun {
+        var env = ProcessInfo.processInfo.environment.merging(more) { $1 }
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_OPTIONAL_LOCKS"] = "0"
         return run("/usr/bin/git", ["-c", "core.fsmonitor=false"] + args, dir: dir, env: env, timeoutMs: timeoutMs,
-                   timedOut: "git \(args.first ?? "") timed out after \(durationText(timeoutMs))")
+                   headBytes: headBytes, timedOut: "git \(args.first ?? "") timed out after \(durationText(timeoutMs))")
     }
 
     /// "30 minutes", "60 s", "500 ms".

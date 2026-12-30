@@ -1,4 +1,5 @@
 import CortlandDaemonProtocol
+import Darwin
 import Foundation
 
 // The queue's runner, phase 2 (docs/queue.md in the Linux repository, "The
@@ -376,7 +377,8 @@ extension Queue {
         switch (name as NSString).pathExtension.lowercased() {
         case "png", "jpg", "jpeg", "gif", "webp": return "image"
         case "mp4", "webm", "mkv", "mov", "avi": return "video"
-        case "txt", "md", "log", "json", "jsonl", "csv", "diff", "patch", "yaml", "yml", "toml", "xml", "svg": return "text"
+        case "txt", "md", "log", "json", "jsonl", "csv", "diff", "patch", "yaml", "yml", "toml", "xml", "svg",
+             "html", "htm": return "text"
         default: return "file"
         }
     }
@@ -408,6 +410,65 @@ extension Queue {
     /// The evidence queue_show sends: the first `max` of evidenceFiles.
     public static func evidence(_ dir: String, _ id: String, max: Int = 200) -> [EvidenceFile] {
         Array(evidenceFiles(dir, id).prefix(max))
+    }
+
+    /// The type an evidence file is given to a remote client as: a picture's
+    /// own, or text/plain for any text (SVG and HTML too: never a type a
+    /// browser would run). Empty for the rest, which isn't given.
+    public static func evidenceMime(_ name: String) -> String {
+        switch evidenceKind(name) {
+        case "text": return "text/plain"
+        case "image":
+            let ext = (name as NSString).pathExtension.lowercased()
+            return ext == "jpg" ? "image/jpeg" : "image/" + ext
+        default: return ""
+        }
+    }
+
+    public static let maxEvidenceBytes = 8 * 1024 * 1024
+
+    /// The bytes of the evidence file `name` (relative to the item's folder).
+    /// What's there may change after it was listed, so each step is opened from
+    /// the one before, following no link, and what was opened must be a regular
+    /// file inside the folder.
+    public static func readEvidence(_ dir: String, _ id: String, _ name: String) -> Result<Data, QueueError> {
+        func no(_ why: String) -> Result<Data, QueueError> { .failure(QueueError(why)) }
+        guard isItemId(id) else { return no("not an item id") }
+        let parts = name.utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false).map { String(Substring($0)) }
+        if parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || $0.utf8.contains(0) }) {
+            return no("not a name in the evidence folder")
+        }
+        let folder = open(evidenceDir(dir, id), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else { return no("no evidence folder") }
+        defer { close(folder) }
+        var at = folder
+        for (i, part) in parts.enumerated() where at >= 0 {
+            // O_NONBLOCK: a pipe put in the file's place mustn't hang the open.
+            let last = i + 1 == parts.count
+            let next = openat(at, part, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? O_NONBLOCK : O_DIRECTORY))
+            if at != folder { close(at) }
+            at = next
+        }
+        guard at >= 0 else { return no("it's gone, a link or behind one, or can't be opened") }
+        defer { close(at) }
+        var info = stat()
+        guard fstat(at, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return no("not a regular file") }
+        // Where they are now: a folder on the way may have been moved out.
+        func place(_ fd: Int32) -> [CChar] {
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            return fcntl(fd, F_GETPATH, &path) == 0 ? Array(path.prefix { $0 != 0 }) : []
+        }
+        let top = place(folder)
+        guard !top.isEmpty, place(at).starts(with: top + [CChar(UInt8(ascii: "/"))]) else { return no("outside the evidence folder") }
+        let tooBig = "it's over 8 MiB, the most that can be read here"
+        if info.st_size > maxEvidenceBytes { return no(tooBig) }
+        // It may be growing: never more than the limit.
+        do {
+            let data = try FileHandle(fileDescriptor: at, closeOnDealloc: false).read(upToCount: maxEvidenceBytes + 1) ?? Data()
+            return data.count > maxEvidenceBytes ? no(tooBig) : .success(data)
+        } catch {
+            return no(error.localizedDescription)
+        }
     }
 
     /// "Sort results by updated_at!" → "sort-results-by-updated-at", at most

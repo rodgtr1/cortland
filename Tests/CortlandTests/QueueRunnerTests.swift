@@ -53,10 +53,60 @@ final class QueueRunnerTests: XCTestCase {
     func testEvidenceKindsByExtension() {
         for e in ["png", "jpg", "JPEG", "gif", "webp"] { XCTAssertEqual(Queue.evidenceKind("x.\(e)"), "image", e) }
         for e in ["mp4", "webm", "mkv", "MOV", "avi"] { XCTAssertEqual(Queue.evidenceKind("x.\(e)"), "video", e) }
-        for e in ["txt", "md", "log", "json", "jsonl", "csv", "diff", "patch", "yaml", "yml", "toml", "xml", "SVG"] {
+        for e in ["txt", "md", "log", "json", "jsonl", "csv", "diff", "patch", "yaml", "yml", "toml", "xml", "SVG", "html", "HTM"] {
             XCTAssertEqual(Queue.evidenceKind("x.\(e)"), "text", e)
         }
         for n in ["x.pdf", "x", "x.tar.gz", ".png.bak"] { XCTAssertEqual(Queue.evidenceKind(n), "file", n) }
+    }
+
+    func test_evidenceMime_neverActive() {
+        for (name, mime) in [
+            ("a.png", "image/png"), ("a.JPG", "image/jpeg"), ("a.jpeg", "image/jpeg"), ("a.gif", "image/gif"), ("a.webp", "image/webp"),
+            ("a.svg", "text/plain"), ("a.html", "text/plain"), ("a.HTM", "text/plain"), ("a.xml", "text/plain"), ("a.md", "text/plain"),
+            ("a.jsonl", "text/plain"), ("a.webm", ""), ("a.bin", ""), ("a", ""),
+        ] { XCTAssertEqual(Queue.evidenceMime(name), mime, name) }
+    }
+
+    /// Opened step by step, so a link put in place of the file, a folder on
+    /// the way or the evidence folder itself after it was listed isn't followed.
+    func test_evidenceReadFollowsNoLink() throws {
+        let q = dir.path, folder = Queue.evidenceDir(q, "qaaaa"), outside = q + "/out", fm = FileManager.default
+        try write(folder + "/a.txt", "a")
+        try write(folder + "/more/b.txt", "b")
+        try write(outside + "/b.txt", "secret")
+        func read(_ name: String, _ id: String = "qaaaa") -> String {
+            switch Queue.readEvidence(q, id, name) {
+            case .success(let data): return String(decoding: data, as: UTF8.self)
+            case .failure(let e): return "no: " + e.message
+            }
+        }
+        let link = "no: it's gone, a link or behind one, or can't be opened"
+        XCTAssertEqual(read("a.txt"), "a")
+        XCTAssertEqual(read("more/b.txt"), "b")
+        for bad in ["", ".", "..", "../qaaaa/a.txt", "more/../a.txt", "more//b.txt", "./a.txt", folder + "/a.txt", outside + "/b.txt",
+                    "a.txt\0.png"] {
+            XCTAssertEqual(read(bad), "no: not a name in the evidence folder", bad)
+        }
+        XCTAssertEqual(read("more"), "no: not a regular file")
+        XCTAssertEqual(read("gone.txt"), link)
+        XCTAssertEqual(read("b.txt", "../out"), "no: not an item id")
+
+        // Swapped for links after a listing.
+        XCTAssertEqual(Queue.evidence(q, "qaaaa").count, 2)
+        try fm.removeItem(atPath: folder + "/a.txt")
+        try fm.createSymbolicLink(atPath: folder + "/a.txt", withDestinationPath: outside + "/b.txt")
+        XCTAssertEqual(read("a.txt"), link)
+        try fm.removeItem(atPath: folder + "/more")
+        try fm.createSymbolicLink(atPath: folder + "/more", withDestinationPath: outside)
+        XCTAssertEqual(read("more/b.txt"), link)
+        // A pipe: refused, without waiting for a writer.
+        XCTAssertEqual(mkfifo(folder + "/pipe.txt", 0o600), 0)
+        XCTAssertEqual(read("pipe.txt"), "no: not a regular file")
+        try write(folder + "/over.txt", String(repeating: "x", count: Queue.maxEvidenceBytes + 1))
+        XCTAssertEqual(read("over.txt"), "no: it's over 8 MiB, the most that can be read here")
+        try fm.removeItem(atPath: folder)
+        try fm.createSymbolicLink(atPath: folder, withDestinationPath: outside)
+        XCTAssertEqual(read("b.txt"), "no: no evidence folder")
     }
 
     func testEvidenceStopsAt200AndTheCountDoesNot() throws {

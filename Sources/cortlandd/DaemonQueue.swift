@@ -297,6 +297,19 @@ extension DaemonServer {
             }
             return
 
+        // An item's diff, and a file its worker saved, for a client reviewing
+        // it away from the desktop: reads only (DaemonQueueRead.swift).
+        case "queue_item_diff", "queue_evidence_read":
+            guard Queue.isItemId(id) else { return fail("\(action) needs an item id (q…)") }
+            let diff = action == "queue_item_diff"
+            let key = diff ? "path" : "name"
+            let which = req[key]?.stringValue
+            if which == nil && !(diff && req[key] == nil) { return fail("Invalid argument: \(key) must be a string") }
+            inBackground({ diff ? QI.itemDiff(root, id, path: which) : QI.evidenceRead(root, id, name: which ?? "") }) { [weak self] o in
+                if !client.closed { self?.replyControl(client, o) }
+            }
+            return
+
         // A Stack ready card's actions: Dismiss, Open diff, Open PR / Push to
         // PR (pushes the accepted commit, creates its PR unless one is open;
         // never merges).
@@ -399,11 +412,18 @@ extension DaemonServer {
 
         case "queue_accept":
             let it = targets[0]
+            // The commit the caller was looking at (queue_show's `head`): given,
+            // only that one is accepted. A bad value is refused, not ignored.
+            let expected = req["expect_commit"].map { ($0.stringValue ?? "").lowercased() }
+            if let expected, !Queue.isCommitId(expected) {
+                return fail("Invalid argument: expect_commit must be a full commit id (40 or 64 hex digits)")
+            }
             let e = underReview(it)
             if !e.isEmpty { return fail(e) }
             let t = Queue.next(it.state, .accept)
             if t.state == nil { return fail(t.error) }
-            queueTakeVerdict(root, it)
+            // One that may be refused for its commit takes the verdict from the lead only once it isn't.
+            if expected == nil { queueTakeVerdict(root, it) }
             // The commit you accept: the branch as it is now.
             let iid = it.id, branch = it.branch, task = it.task
             let accept: (String) -> Void = { [weak self] commit in
@@ -416,6 +436,17 @@ extension DaemonServer {
                 }
                 if self.queueRunner(root).updating.contains(iid) {
                     return self.replyControl(client, ipcFail("\(iid) is being updated onto its base: try again once that's done"))
+                }
+                if let expected {
+                    if commit.isEmpty {
+                        return self.replyControl(client, ipcFail("Nothing was accepted: can't read the commit of \(iid)'s branch "
+                            + "\(branch.isEmpty ? "(none)" : branch), which was to be at \(QI.shortSha(expected)). Look again."))
+                    }
+                    if commit != expected {
+                        return self.replyControl(client, ipcFail("Nothing was accepted: \(iid)'s branch \(branch) is at "
+                            + "\(QI.shortSha(commit)) now, not \(QI.shortSha(expected)). Look again."))
+                    }
+                    cur = self.queueTakeVerdict(root, cur)
                 }
                 let e = self.queueAcceptItem(root, &cur, by: "you", text: "", commit: commit)
                 if !e.isEmpty { return self.replyControl(client, ipcFail(e)) }
@@ -736,7 +767,11 @@ extension DaemonServer {
             let next = IntegrationLookups()
             let live = queueTimelineLive(root, it)
             let known = tasks
-            inBackground({ () -> (view: [String: JSONValue]?, overlap: [String: JSONValue]?, timeline: [String: JSONValue]) in
+            inBackground({ () -> (head: String, view: [String: JSONValue]?, overlap: [String: JSONValue]?,
+                                  timeline: [String: JSONValue]) in
+                // Read before the rest: if the branch moves meanwhile, `head` is the older
+                // commit, and accepting with it (queue_accept's expect_commit) is refused.
+                let head = it.state == .review && !it.branch.isEmpty ? QI.branchCommit(root, "refs/heads/" + it.branch) : ""
                 let timeline = Queue.timeline(it, records: Queue.timelineRecords(qdir, it, items: items, known: known, deep: true),
                                               live: live)
                 let def = QI.defaultBranch(root)
@@ -750,11 +785,12 @@ extension DaemonServer {
                     ? QI.integrationViews(root, items: items, def: def, refs: refs, cache: cache, only: "", refresh: false,
                                           next: nil)
                     : []
-                return (view, QI.overlapViews(root, items: items, def: def, refs: refs, views: views)[id], timeline)
+                return (head, view, QI.overlapViews(root, items: items, def: def, refs: refs, views: views)[id], timeline)
             }) { [weak self] got in
                 guard let self else { return }
                 var o = o
                 let view = got.view
+                if !got.head.isEmpty { o["head"] = .string(got.head) }
                 if let ov = got.overlap, !ov.isEmpty { o["overlap"] = .object(ov) }
                 if !got.timeline.isEmpty { o["timeline"] = .object(got.timeline) }
                 if let step = got.timeline["now"] { o["step"] = step }
