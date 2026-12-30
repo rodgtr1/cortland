@@ -12,9 +12,9 @@ import Foundation
 // folder), in the background, and kept; the request answers from that, so it
 // runs no git and asks nobody. What git and GitHub know of accepted work is
 // looked at only when it may have changed (queueOverviewLook), from this
-// repository and the answers already had. Being on the list starts nothing: no
-// runner, review, checks or PR lookup, so nothing here may call queueRunner(),
-// which makes one.
+// repository and the answers already had. Being on the list starts no runner,
+// review or checks, so nothing here may call queueRunner(), which makes one.
+// While one has a PR open, that's watched as any queue's is (DaemonIntegration.swift).
 
 /// A repository as it was last read.
 struct QueueSeen {
@@ -31,6 +31,8 @@ struct QueueSeen {
     /// Its part of queue_overview's answer (Queue.overviewRepo); empty with nothing open.
     var entry: [String: JSONValue] = [:]
     var facts: QueueRootStore.Facts = [:]
+    /// When `facts` were last looked at (ms).
+    var lookedMs: Int64 = 0
     /// runner.json's, for one with no runner here.
     var paused = ""
     var watch: QueueFolderWatch?
@@ -235,6 +237,9 @@ extension DaemonServer {
         if case .failure(let e) = saved { DaemonLog.write("queue \(root): the list of open queues wasn't saved: \(e.message)") }
         queueSeen[root] = seen
         if !repo.unknown.isEmpty { queueOverviewLook(root) }
+        // An open PR nobody watches yet.
+        let watch = queuePrWatches[root] ?? QueuePrWatch()
+        if seen.entry["prs"] != nil && !watch.working && watch.nextMs == 0 { queuePrWatchSoon(root) }
         if !seen.listed && !seen.dirty && queueSeen[root]?.looking != true { queueSeen[root] = nil }
         if was.tell && (seen.entry != was.entry || seen.listed != was.listed) {
             pushStateEvent(["kind": .string("queue"), "root": .string(root)])
@@ -252,17 +257,15 @@ extension DaemonServer {
             return
         }
         queueSeen[root]?.looking = true
+        queueSeen[root]?.lookedMs = QI.nowMs()
         let cache = queueBG()
-        inBackground({ Self.queueOverviewFacts(root, cache: cache) }) { [weak self] found in
+        inBackground({ Self.queueOverviewFacts(root, was: seen.facts, cache: cache) }) { [weak self] found in
             guard let self, !self.handedOff, let seen = self.queueSeen[root] else { return }
             self.queueSeen[root]?.looking = false
             self.queueSeen[root]?.lookAgain = false
-            if let found {
-                let facts = Queue.overviewFacts(found, keeping: seen.facts)
-                if facts != seen.facts {
-                    self.queueSeen[root]?.facts = facts
-                    self.queueOverviewTouch(root, tell: true)
-                }
+            if let found, found != seen.facts {
+                self.queueSeen[root]?.facts = found
+                self.queueOverviewTouch(root, tell: true)
             }
             if seen.lookAgain {
                 self.queueOverviewLook(root)
@@ -273,8 +276,54 @@ extension DaemonServer {
         }
     }
 
-    /// Each unit's Queue.overviewFact, by id; nil when git or the queue can't be read.
-    private static func queueOverviewFacts(_ root: String, cache: IntegrationCache) -> QueueRootStore.Facts? {
+    /// When origin and GitHub last both answered about a PR (0: never), and
+    /// whether what they said still holds, as on its card. Nobody is asked.
+    private static func queuePrSeen(_ root: String, _ url: String, cache: IntegrationCache) -> (at: Int64, ok: Bool, fresh: Bool) {
+        let (pr, heads) = cache.locked { (cache.prs[QI.prKey(root, url)] ?? QueueRemotePr(), cache.heads[root] ?? QueueRemoteHeads()) }
+        let at = min(pr.okAt, heads.okAt)
+        let ok = pr.ok && heads.ok
+        return (at, ok, ok && QI.nowMs() - at <= Queue.prFreshMs)
+    }
+
+    private static func factUrl(_ fact: JSONValue) -> String {
+        fact.objectValue?["pr"]?.objectValue?["url"]?.stringValue ?? ""
+    }
+
+    /// After a round of asking about its PRs: when they answered is kept, so a
+    /// status nobody can check later says how old it really is.
+    func queueOverviewSeen(_ root: String) {
+        guard !handedOff, let seen = queueSeen[root], seen.listed else { return }
+        var facts = seen.facts
+        for (unit, v) in facts where v.objectValue?["at"] != nil {
+            let answered = Self.queuePrSeen(root, Self.factUrl(v), cache: integration)
+            guard answered.fresh, var f = v.objectValue else { continue }
+            f["at"] = .string(Queue.now(at: Date(timeIntervalSince1970: Double(answered.at) / 1000)))
+            facts[unit] = .object(f)
+        }
+        guard facts != seen.facts else { return }
+        queueSeen[root]?.facts = facts
+        if case .failure(let e) = queueRootStore.set(root: root, daemon: config.socketPath, facts: facts) {
+            DaemonLog.write("queue \(root): the list of open queues wasn't saved: \(e.message)")
+        }
+    }
+
+    /// What was said of a PR too long ago (this Mac slept, or cortlandd was
+    /// just started) doesn't hold any more: looked at again, once.
+    private func queueOverviewExpire() {
+        for (root, seen) in queueSeen where seen.listed && !seen.looking {
+            let over = seen.facts.values.contains { v in
+                guard v.objectValue?["view"] != nil else { return false }
+                let answered = Self.queuePrSeen(root, Self.factUrl(v), cache: integration)
+                return seen.lookedMs == 0 || (answered.ok && !answered.fresh && seen.lookedMs <= answered.at + Queue.prFreshMs)
+            }
+            if over { queueOverviewLook(root) }
+        }
+    }
+
+    /// Each unit's Queue.overviewFact, by id; nil when git or the queue can't
+    /// be read. `was`: what they were, which is kept of a PR nobody can ask about.
+    private static func queueOverviewFacts(_ root: String, was: QueueRootStore.Facts,
+                                           cache: IntegrationCache) -> QueueRootStore.Facts? {
         let qdir = Queue.queueDir(root)
         guard QueueFolder.at(qdir) == .there else { return nil }
         let items = Queue.loadItems(qdir)
@@ -293,7 +342,9 @@ extension DaemonServer {
             let merged = here && QI.merged(root, u.ready.branch, def)
             // As queue_list: a loose item whose branch is merged or deleted has no card.
             facts[u.id] = .object(Queue.overviewFact(u, view: views[u.id] ?? [:], merged: merged,
-                                                     settled: u.loose && u.ready.ready && (!here || merged)))
+                                                     settled: u.loose && u.ready.ready && (!here || merged),
+                                                     was: was[u.id]?.objectValue ?? [:],
+                                                     seenMs: u.prUrl.isEmpty ? 0 : queuePrSeen(root, u.prUrl, cache: cache).at))
         }
         return facts
     }
@@ -302,6 +353,7 @@ extension DaemonServer {
 
     func queueOverview(_ client: ControlClient) {
         queueOverviewLoad()
+        queueOverviewExpire()
         let listed = queueSeen.filter { $0.value.listed }.map(\.key)
         queueOverviewAsked += 1
         let ask = queueOverviewAsked
@@ -355,8 +407,17 @@ extension DaemonServer {
             let paused = run?.paused ?? seen.paused
             if !paused.isEmpty { runner["paused_why"] = .string(paused) }
             o["runner"] = .object(runner)
+            // Its push at work, and a fix's open pane, as queue_list has them.
+            if let prs = o["prs"]?.arrayValue {
+                o["prs"] = .array(prs.map { v in
+                    guard var p = v.objectValue, let view = p["integration"]?.objectValue else { return v }
+                    p["integration"] = .object(withPublish(root, view))
+                    return .object(p)
+                })
+            }
             repos.append(.object(o))
         }
-        return ["repos": .array(repos), "needs_you": .number(Double(needs))]
+        return ["repos": .array(repos), "needs_you": .number(Double(needs)),
+                "gh": .bool(!BGProcess.ghPath(checkEnvironment()).isEmpty)]
     }
 }

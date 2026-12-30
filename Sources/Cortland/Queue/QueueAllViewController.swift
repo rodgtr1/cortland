@@ -15,6 +15,11 @@ final class QueueAllViewController: NSViewController, QueuePressHolder {
     var onOpen: ((_ root: String, _ entry: Entry) -> Void)?
     /// A repository's name was clicked, or its line of what isn't moving.
     var onOpenRepo: ((_ root: String) -> Void)?
+    /// An open PR's next step, and its View PR.
+    var onRunPr: ((String, QueueNext.OverviewEntry) -> Void)?
+    var onViewPr: ((QueueNext.OverviewEntry) -> Void)?
+    /// What a PR's button says while a click on it is at work, by repository and unit; nil when none is.
+    var workingOn: ((String, String) -> String?)?
     var onPlan: (() -> Void)?
     var onAdd: (() -> Void)?
     /// A tab's switch, for the list's own header; the sidebar has it in its own.
@@ -141,9 +146,11 @@ final class QueueAllViewController: NSViewController, QueuePressHolder {
         name.toolTip = "Open this repository's queue\n\(repo.root)"
         var views: [NSView] = [name]
         for e in repo.entries {
-            let row = QueueAllRow(e, root: repo.root, wide: wide, stacked: stacked.popFirst() ?? false) { [weak self] in
-                self?.onOpen?(repo.root, e)
-            }
+            let row = QueueAllRow(e, root: repo.root, wide: wide, stacked: stacked.popFirst() ?? false,
+                                  working: e.action == .pr ? workingOn?(repo.root, e.id) : nil,
+                                  onRunPr: { [weak self] in self?.onRunPr?(repo.root, e) },
+                                  onViewPr: { [weak self] in self?.onViewPr?(e) },
+                                  onClick: { [weak self] in self?.onOpen?(repo.root, e) })
             rows.append(row)
             views.append(row)
         }
@@ -179,7 +186,8 @@ final class QueueAllViewController: NSViewController, QueuePressHolder {
 }
 
 /// An entry of the All list: a mark, its title, its status line, and at most
-/// one button, beside the status or under it. A click opens its drawer.
+/// one button, beside the status or under it. An open PR has View PR too, and
+/// says when it was last checked and what went wrong. A click opens its drawer.
 final class QueueAllRow: NSView {
     static let textX: CGFloat = 22
 
@@ -191,7 +199,9 @@ final class QueueAllRow: NSView {
     private var tracking: NSTrackingArea?
     private weak var pressHolder: QueuePressHolder?
 
-    init(_ entry: QueueNext.OverviewEntry, root: String, wide: Bool, stacked: Bool, onClick: @escaping () -> Void) {
+    /// `working`: what an open PR's button says while a click on it is at work.
+    init(_ entry: QueueNext.OverviewEntry, root: String, wide: Bool, stacked: Bool, working: String? = nil,
+         onRunPr: @escaping () -> Void = {}, onViewPr: @escaping () -> Void = {}, onClick: @escaping () -> Void) {
         self.entry = entry
         self.root = root
         self.onClick = onClick
@@ -202,15 +212,17 @@ final class QueueAllRow: NSView {
         identifier = NSUserInterfaceItemIdentifier("queueAllEntry-\(root)-\(entry.id)")
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel([entry.title, entry.count, entry.status].filter { !$0.isEmpty }.joined(separator: ", "))
+        setAccessibilityLabel([entry.title, entry.count, entry.status, entry.checked].filter { !$0.isEmpty }.joined(separator: ", "))
         setAccessibilityChildren(nil)
 
-        let tone = QueueDotView.color(role: entry.role == .blocked ? "blocked" : entry.role == .needs ? "review" : "running")
+        let isPr = entry.action == .pr
+        let role = Self.dotRole(entry.role)
+        let tone = QueueDotView.color(role: role)
         let mark: NSView
         if entry.action == .answer {
             mark = QueueUI.label("?", style: .body, wide: wide, weight: .bold, color: tone, wraps: false)
         } else {
-            mark = QueueDotView(dot: "filled", role: entry.role == .blocked ? "blocked" : "running", size: 10)
+            mark = QueueDotView(dot: "filled", role: role, size: 10)
         }
         let title = QueueUI.label(entry.title, style: .body, wide: wide, weight: .medium)
         title.isSelectable = false
@@ -222,11 +234,26 @@ final class QueueAllRow: NSView {
         count.setContentHuggingPriority(.required, for: .horizontal)
         count.isHidden = entry.count.isEmpty
         let status = QueueUI.label(entry.status, style: .secondary, wide: wide,
-                                   color: entry.action == nil ? AppTheme.secondaryText : tone, wraps: false)
-        status.toolTip = entry.status
-        let button = Self.button(entry, wide: wide, onClick: onClick)
+                                   color: entry.action == nil ? AppTheme.secondaryText : tone, wraps: isPr)
+        status.toolTip = [entry.status, entry.tip].filter { !$0.isEmpty }.joined(separator: "\n")
+        if isPr {
+            // Whole: "All checks passed" alone isn't "GitHub blocks the merge".
+            status.isSelectable = false
+            status.maximumNumberOfLines = 2
+            status.cell?.truncatesLastVisibleLine = true
+        }
+        let checked = QueueUI.label(entry.checked, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false)
+        checked.identifier = NSUserInterfaceItemIdentifier("queueAllChecked")
+        let lines = QueueUI.vstack(entry.checked.isEmpty ? [status] : [status, checked], spacing: 1)
+        let actions = Self.buttons(entry, wide: wide, working: working, onRunPr: onRunPr, onViewPr: onViewPr, onClick: onClick)
+        let buttons: NSView? = actions.isEmpty ? nil : stacked ? QueueUI.buttons(actions) : QueueUI.hstack(actions, spacing: 6)
+        if isPr { setAccessibilityChildren(actions) }
+        let problems = [entry.next, entry.next["also"]?.objectValue, entry.next["update"]?.objectValue]
+            .compactMap { $0?["problem"]?.stringValue }
+        let problem = QueueUI.label(problems.joined(separator: "\n"), style: .secondary, wide: wide, color: AppTheme.warning)
+        problem.isSelectable = false
 
-        for v in [mark, title, count, status] + (button.map { [$0] } ?? []) {
+        for v in [mark, title, count, lines] + [buttons].compactMap({ $0 }) + (problems.isEmpty ? [] : [problem]) {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
@@ -244,52 +271,101 @@ final class QueueAllRow: NSView {
             snug, titleEnd,
             count.leadingAnchor.constraint(greaterThanOrEqualTo: title.trailingAnchor, constant: 6),
             count.firstBaselineAnchor.constraint(equalTo: title.firstBaselineAnchor),
-            status.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-            status.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6),
+            lines.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            lines.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6),
         ])
-        guard let button else {
+        // The status and the buttons: as high as the higher one.
+        let low = NSLayoutGuide()
+        addLayoutGuide(low)
+        let snugLow = low.heightAnchor.constraint(equalToConstant: 0)
+        snugLow.priority = .fittingSizeCompression
+        NSLayoutConstraint.activate([
+            low.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1), snugLow,
+            lines.topAnchor.constraint(greaterThanOrEqualTo: low.topAnchor),
+            lines.bottomAnchor.constraint(lessThanOrEqualTo: low.bottomAnchor),
+        ])
+        if problems.isEmpty {
+            low.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4).isActive = true
+        } else {
             NSLayoutConstraint.activate([
-                status.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
-                status.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+                problem.topAnchor.constraint(equalTo: low.bottomAnchor, constant: 3),
+                problem.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+                problem.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -6),
+                problem.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
             ])
+        }
+        guard let buttons else {
+            lines.topAnchor.constraint(equalTo: low.topAnchor).isActive = true
             return
         }
-        button.setContentCompressionResistancePriority(.required, for: .horizontal)
-        button.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4).isActive = true
+        for b in actions { b.setContentCompressionResistancePriority(.required, for: .horizontal) }
         NSLayoutConstraint.activate(stacked ? [
-            status.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
-            button.topAnchor.constraint(equalTo: status.bottomAnchor, constant: 4),
-            button.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            lines.topAnchor.constraint(equalTo: low.topAnchor),
+            buttons.topAnchor.constraint(equalTo: lines.bottomAnchor, constant: 4),
+            buttons.bottomAnchor.constraint(equalTo: low.bottomAnchor),
+            buttons.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            buttons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
         ] : [
-            button.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
-            button.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            status.centerYAnchor.constraint(equalTo: button.centerYAnchor),
-            status.trailingAnchor.constraint(lessThanOrEqualTo: button.leadingAnchor, constant: -8),
+            buttons.topAnchor.constraint(greaterThanOrEqualTo: low.topAnchor),
+            buttons.bottomAnchor.constraint(lessThanOrEqualTo: low.bottomAnchor),
+            buttons.centerYAnchor.constraint(equalTo: low.centerYAnchor),
+            buttons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            lines.centerYAnchor.constraint(equalTo: low.centerYAnchor),
+            lines.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -8),
         ])
+    }
+
+    private static func dotRole(_ role: QueueNext.OverviewEntry.Role) -> String {
+        switch role {
+        case .needs: return "review"
+        case .blocked: return "blocked"
+        case .running: return "running"
+        case .done: return "done"
+        case .sub: return ""
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private static func button(_ entry: QueueNext.OverviewEntry, wide: Bool, onClick: @escaping () -> Void) -> NSButton? {
-        guard let action = entry.action else { return nil }
-        let title = action == .answer ? "Answer\u{2026}" : "Review"
-        let b = QueueActionButton(title, primary: true, fontSize: wide ? 13 : 12, controlSize: wide ? .regular : .small,
-                                  inSidebar: true, onClick: onClick)
+    private static func buttons(_ entry: QueueNext.OverviewEntry, wide: Bool, working: String? = nil, onRunPr: @escaping () -> Void = {},
+                                onViewPr: @escaping () -> Void = {}, onClick: @escaping () -> Void = {}) -> [NSButton] {
+        func button(_ title: String, primary: Bool, _ onClick: @escaping () -> Void) -> NSButton {
+            QueueActionButton(title, primary: primary, fontSize: wide ? 13 : 12, controlSize: wide ? .regular : .small,
+                              inSidebar: true, onClick: onClick)
+        }
+        guard let action = entry.action else { return [] }
+        if action == .pr {
+            var out: [NSButton] = []
+            let label = entry.next["label"]?.stringValue ?? "", views = entry.next["action"]?.stringValue == "view_pr"
+            if !label.isEmpty, !views {
+                let b = button(working ?? label, primary: true, onRunPr)
+                b.isEnabled = working == nil && entry.next["enabled"]?.boolValue == true
+                out.append(b)
+            }
+            if !entry.url.isEmpty { out.append(button("View PR", primary: false, onViewPr)) }
+            return out
+        }
+        let b = button(action == .answer ? "Answer\u{2026}" : "Review", primary: true, onClick)
         if entry.role == .blocked {
             b.bezelColor = AppTheme.warning
             let text = NSMutableAttributedString(attributedString: b.attributedTitle)
             text.addAttribute(.foregroundColor, value: AppTheme.readableText(on: AppTheme.warning), range: NSRange(location: 0, length: text.length))
             b.attributedTitle = text
         }
-        return b
+        return [b]
     }
 
-    /// The button goes under the status where beside it would leave that too little room.
+    /// The buttons go under the status where beside it would leave that too little room.
     static func stacks(_ entry: QueueNext.OverviewEntry, width: CGFloat, wide: Bool) -> Bool {
-        guard width > 0, let button = button(entry, wide: wide, onClick: {}) else { return false }
-        let status = (entry.status as NSString).size(withAttributes: [.font: QueueTextStyle.secondary.font(wide: wide)]).width
-        let room = width - SidebarText.size(textX) - button.intrinsicContentSize.width - 14
-        return room < min(status, SidebarText.size(90))
+        let buttons = buttons(entry, wide: wide)
+        guard width > 0, !buttons.isEmpty else { return false }
+        func long(_ text: String) -> CGFloat {
+            ceil((text as NSString).size(withAttributes: [.font: QueueTextStyle.secondary.font(wide: wide)]).width) + 4
+        }
+        let room = width - SidebarText.size(textX) - 14
+            - buttons.reduce(CGFloat(6 * (buttons.count - 1))) { $0 + $1.intrinsicContentSize.width }
+        // The status may wrap or be cut short; how old it is may not.
+        return room < min(long(entry.status), SidebarText.size(90)) || (!entry.checked.isEmpty && room < long(entry.checked))
     }
 
     private func fill() {

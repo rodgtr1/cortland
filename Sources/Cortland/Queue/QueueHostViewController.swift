@@ -153,6 +153,21 @@ final class QueueHostViewController: NSViewController {
         }
     }
 
+    /// An open PR's button in the list: its next step, in its own repository's
+    /// queue. An update that must be confirmed is, in its drawer.
+    private func runPr(_ root: String, _ entry: QueueNext.OverviewEntry) {
+        if entry.next["action"]?.stringValue == "view_pr" { return viewPr(entry) }
+        panel(root).runFromList(entry.id, shown: entry.next) { [weak self] in
+            guard let self, self.showsList else { return false }
+            self.openItem(root, entry.id)
+            return true
+        }
+    }
+
+    private func viewPr(_ entry: QueueNext.OverviewEntry) {
+        if let url = URL(string: entry.url) { here.openURL(url) }
+    }
+
     // MARK: - What shows
 
     private func makeList() -> QueueAllViewController {
@@ -162,6 +177,9 @@ final class QueueHostViewController: NSViewController {
             self?.list.notice = ""
             self?.showRepo(root)
         }
+        list.onRunPr = { [weak self] root, entry in self?.runPr(root, entry) }
+        list.onViewPr = { [weak self] entry in self?.viewPr(entry) }
+        list.workingOn = { [weak self] root, id in self?.opened[root]?.prWork(id) }
         list.onPlan = { [weak self] in self?.here.planWithAgent() }
         list.onAdd = { [weak self] in self?.here.addItem() }
         if inTab { list.makeScopeSwitch = { [weak self] in self?.makeSwitch(halves: $0) ?? NSView() } }
@@ -181,6 +199,10 @@ final class QueueHostViewController: NSViewController {
         model.now = here.model.now
         let panel = QueuePanelViewController(model: model, inTab: inTab)
         panel.delegate = delegate
+        panel.openURL = here.openURL
+        panel.onPrWork = { [weak self] in
+            if let self, self.showsList { self.overview.showAgain() }
+        }
         wire(panel)
         panel.onDrawerClosed = { [weak self] in
             guard let self, self.over == root else { return }

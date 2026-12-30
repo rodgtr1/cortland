@@ -19,6 +19,13 @@ final class QueueAllTests: XCTestCase {
         var proposals: [String: [Object]] = [:]
         var entries: [String: [Object]] = [:]
         var fails: [String: String] = [:]
+        /// What the list knew of a PR before, by unit (queue_overview's `known`).
+        var known: [String: Object] = [:]
+        /// The list isn't told of a change: queue_overview answers as it last did.
+        var quiet = false
+        private var overview: Object = [:]
+        /// What queue_stack_pr answers.
+        var pushed: Object = [:]
         /// Actions whose answer waits for `release`.
         var held: Set<String> = []
         private var waiting: [() -> Void] = []
@@ -42,19 +49,30 @@ final class QueueAllTests: XCTestCase {
             }
         }
 
+        private func prs(_ root: String) -> [Object] {
+            (repos[root]?.stacks ?? []).compactMap { s in
+                guard let id = s["id"] as? String, let view = s["integration"] as? Object, let pr = view["pr"] else { return nil }
+                var p: Object = ["id": id, "title": s["title"]!, "loose": s["loose"] ?? false, "pr": pr, "integration": view]
+                p["known"] = known[id]
+                return p
+            }
+        }
+
         private func answer(_ action: String, _ cwd: String, _ request: Object) -> Object {
             if let error = fails[action] { return ["ok": false, "error": error] }
             func ok(_ result: Object) -> Object { ["ok": true, "result": result] }
             switch action {
             case "queue_overview":
                 let shown = entries.keys.sorted { ($0 as NSString).lastPathComponent < ($1 as NSString).lastPathComponent }
-                    .filter { !entries[$0]!.isEmpty || !(proposals[$0] ?? []).isEmpty }
+                    .filter { !entries[$0]!.isEmpty || !(proposals[$0] ?? []).isEmpty || !prs($0).isEmpty }
+                if quiet { return ok(overview) }
                 let repos: [Object] = shown.map { root in
                     let needs = entries[root]!.filter { $0["needs"] != nil }.count + (proposals[root]?.count ?? 0)
-                    return ["root": root, "label": (root as NSString).lastPathComponent, "items": entries[root]!, "needs_you": needs,
+                    return ["root": root, "label": (root as NSString).lastPathComponent, "items": entries[root]!, "needs_you": needs, "prs": prs(root),
                             "proposals": (proposals[root] ?? []).map { ["id": $0["id"]!, "title": $0["title"]!] }]
                 }
-                return ok(["repos": repos, "needs_you": repos.reduce(0) { $0 + ($1["needs_you"] as! Int) }])
+                overview = ["repos": repos, "needs_you": repos.reduce(0) { $0 + ($1["needs_you"] as! Int) }]
+                return ok(overview)
             case "queue_list":
                 let of = repos[cwd] ?? ([], [])
                 return ok(["root": cwd, "default_branch": "main", "items": of.items, "stacks": of.stacks,
@@ -64,11 +82,46 @@ final class QueueAllTests: XCTestCase {
                 guard let item = repos[cwd]?.items.first(where: { $0["id"] as? String == request["id"] as? String }) else {
                     return ["ok": false, "error": "No such item in \(cwd)"]
                 }
-                return ok(["item": item])
+                let view = repos[cwd]?.stacks.first { ($0["items"] as? [String])?.contains(item["id"] as? String ?? "") == true }?["integration"]
+                return ok(["item": view.map { item.merging(["integration": $0]) { $1 } } ?? item])
             case "queue_template": return ok(["file": cwd + "/.cortland/queue/new.md"])
+            case "queue_stack_pr": return ok(pushed)
             default: return ok([:])
             }
         }
+    }
+
+    /// An open PR of an accepted loose item, and what its view says beside that.
+    private func addPr(_ d: Daemon, _ root: String, _ id: String, _ title: String, _ n: Int, _ says: Object = [:]) {
+        d.repos[root]!.items.append(["id": id, "title": title, "state": "done"])
+        d.repos[root]!.stacks.append([
+            "id": id, "title": title, "items": [id], "loose": true,
+            "ready": ["branch": "queue/" + id, "base": "main", "exists": true, "phases": [["id": id, "label": title, "accepted_by": "you"]]],
+            "integration": ["unit": id, "kind": "loose", "title": title, "status": "published", "next_action": "none",
+                            "accepted": ["commit": "f00dfeed"], "base": ["onto": "main"], "pr": Self.pr(n)].merging(says) { $1 },
+        ])
+    }
+
+    private static func pr(_ n: Int, _ check: String = "", _ state: String = "", _ more: Object = [:], stopped: String = "") -> Object {
+        var o: Object = ["url": "https://example.invalid/pull/\(n)", "number": n, "state": "OPEN", "base": "main", "head": "f00dfeed",
+                         "branch": "queue/x", "merge_state": "CLEAN", "mergeable": "MERGEABLE"]
+        if !check.isEmpty {
+            var c: Object = ["name": check, "state": state]
+            if !stopped.isEmpty { c["stopped"] = stopped }
+            o["ci"] = ["state": state, "checks": [c]]
+        }
+        return o.merging(more) { $1 }
+    }
+
+    /// Its view says this too from now on.
+    private func say(_ d: Daemon, _ root: String, _ id: String, _ says: Object) {
+        let i = d.repos[root]!.stacks.firstIndex { $0["id"] as? String == id }!
+        d.repos[root]!.stacks[i]["integration"] = (d.repos[root]!.stacks[i]["integration"] as! Object).merging(says) { $1 }
+    }
+
+    private func changed(_ vc: QueueHostViewController, _ root: String) {
+        NotificationCenter.default.post(name: .queueChanged, object: root)
+        settle(vc.view)
     }
 
     @MainActor
@@ -149,7 +202,7 @@ final class QueueAllTests: XCTestCase {
     }
 
     /// The panel on `focus`'s queue, All on or off as the switch is.
-    private func host(_ d: Daemon, wide: Bool = false, focus: String = linux) -> (QueueHostViewController, Spy) {
+    private func host(_ d: Daemon, wide: Bool = false, focus: String = linux, height: CGFloat = 520) -> (QueueHostViewController, Spy) {
         let model = QueuePanelModel(send: d.send, observeEvents: false)
         let overview = QueueOverviewModel(send: d.send)
         model.debounce = 0
@@ -159,7 +212,7 @@ final class QueueAllTests: XCTestCase {
         let vc = QueueHostViewController(model: model, overview: overview, inTab: wide), spy = Spy()
         vc.delegate = spy
         keep += [vc, spy]
-        show(vc, size: NSSize(width: wide ? 1000 : 300, height: 520))
+        show(vc, size: NSSize(width: wide ? 1000 : 300, height: height))
         model.follow(directory: focus, paneId: "")
         vc.setActive(true)
         settle(vc.view)
@@ -334,6 +387,146 @@ final class QueueAllTests: XCTestCase {
         }
         here.addItem()
         XCTAssertEqual(d.of("queue_template").map { $0["cwd"] as? String }, [Self.handbook], "adding is for the focused pane's")
+    }
+
+    /// Each open PR is an entry with its card's headline and button, and View PR
+    /// once; one that can't be asked about says what it last did, and when.
+    func test_allHasEachOpenPr() throws {
+        for wide in [false, true] {
+            QueueScope.shared.set(true)
+            let d = daemon()
+            addPr(d, Self.linux, "qrel1", "Release notes", 37, ["pr": Self.pr(37, "app-tests", "fail")])
+            addPr(d, Self.linux, "qkey1", "Shortcuts", 38, ["pr": Self.pr(38, "app-tests", "pending")])
+            addPr(d, Self.orchard, "qlog1", "Request log", 12, ["pr": Self.pr(12, "build", "pass", ["merge_state": "BLOCKED"])])
+            addPr(d, Self.orchard, "qkeys", "API keys", 13,
+                  ["pr": Self.pr(13, "build", "pass", ["merge_state": "DIRTY", "mergeable": "CONFLICTING"])])
+            addPr(d, Self.handbook, "qidx1", "New index", 5,
+                  ["status": "unknown", "next_action": "refresh", "reason": "GitHub can't be asked", "pr": Self.pr(5)])
+            d.known["qidx1"] = ["at": "2026-12-28T09:59:00Z", "integration": [
+                "status": "published", "next_action": "none", "accepted": ["commit": "f00dfeed"], "base": ["onto": "main"],
+                "pr": Self.pr(5, "spelling", "fail"),
+            ]]
+            let (vc, _) = host(d, wide: wide, height: 1000)
+            var opened: [String] = []
+            vc.here.openURL = { opened.append($0.absoluteString) }
+            let want = [("qrel1", "PR #37 · Release notes", "CI failed · app-tests", ["Fix with an agent", "View PR"]),
+                        ("qkey1", "PR #38 · Shortcuts", "CI running", ["View PR"]),
+                        ("qlog1", "PR #12 · Request log", "All checks passed · GitHub blocks the merge", ["View PR"]),
+                        ("qkeys", "PR #13 · API keys", "Conflict with main", ["Fix with an agent", "View PR"]),
+                        ("qidx1", "PR #5 · New index", "CI failed · spelling", ["Refresh", "View PR"])]
+            for (id, title, status, buttons) in want {
+                let row = try row(vc, id)
+                XCTAssertEqual(row.entry.title, title)
+                XCTAssertEqual(row.entry.status, status)
+                XCTAssertEqual(visible(row, NSButton.self).map(\.title), buttons)
+                XCTAssertEqual(texts(row).contains("Last checked 2h ago"), id == "qidx1")
+                if let checked = visible(row, NSTextField.self).first(where: { $0.stringValue.hasPrefix("Last checked") }) {
+                    XCTAssertGreaterThanOrEqual(checked.frame.width, checked.intrinsicContentSize.width - 1, "cut short")
+                }
+                for part in visible(row, NSControl.self) {
+                    let at = part.convert(part.bounds, to: row)
+                    XCTAssertTrue(row.bounds.insetBy(dx: -1, dy: -1).contains(at), "\(title): \(part) at \(at) in \(row.bounds)")
+                }
+                // The status is all there.
+                let label = try XCTUnwrap(visible(row, NSTextField.self).first { $0.stringValue == status })
+                XCTAssertLessThanOrEqual(try XCTUnwrap(label.cell).cellSize(forBounds: NSRect(x: 0, y: 0, width: label.frame.width, height: 999)).height,
+                                         label.frame.height + 1, title)
+            }
+            XCTAssertEqual(visible(vc.view, QueueAllRow.self).prefix(2).map(\.entry.id), ["qrel1", "qkey1"], "before the items")
+            XCTAssertEqual(vc.overview.needsText, "2 need you", "a PR adds nothing")
+            try save(vc.view, "all-prs-\(wide ? "wide" : "narrow")")
+
+            try press(vc, button(row(vc, "qrel1"), "View PR"))
+            try press(vc, button(row(vc, "qlog1"), "View PR"))
+            XCTAssertEqual(opened, ["https://example.invalid/pull/37", "https://example.invalid/pull/12"])
+            XCTAssertNil(vc.opened[Self.orchard], "looking at a PR reads no queue")
+            // A click opens what its card opens.
+            click(try row(vc, "qkeys"))
+            settle(vc.view)
+            XCTAssertEqual(vc.opened[Self.orchard]?.drawerId, "qkeys")
+            vc.cancelOperation(nil)
+            // Merged: the entry goes.
+            d.repos[Self.handbook]!.stacks.removeLast()
+            changed(vc, Self.handbook)
+            XCTAssertFalse(visible(vc.view, QueueAllRow.self).contains { $0.entry.id == "qidx1" })
+        }
+    }
+
+    /// Its button, in a repository that isn't the focused one: that queue is
+    /// read again first, the action goes there, and only when it's still the one
+    /// shown. An update over someone else's push is confirmed in the drawer.
+    func test_allRunsAPrsNextStepInItsOwnRepository() throws {
+        for wide in [false, true] {
+            QueueScope.shared.set(true)
+            let d = daemon(), name = wide ? "wide" : "narrow"
+            addPr(d, Self.orchard, "qlog1", "Request log", 12, ["pr": Self.pr(12, "build", "fail", stopped: "cancelled")])
+            let (vc, _) = host(d, wide: wide)
+            d.held = ["queue_rerun_ci"]
+            try press(vc, button(row(vc, "qlog1"), "Re-run CI"))
+            XCTAssertEqual(d.of("queue_list").last?["cwd"] as? String, Self.orchard, "read again first")
+            XCTAssertEqual(d.of("queue_rerun_ci").map { $0["cwd"] as? String }, [Self.orchard])
+            XCTAssertEqual(d.of("queue_rerun_ci").map { $0["id"] as? String }, ["qlog1"])
+            XCTAssertFalse(try button(row(vc, "qlog1"), "Re-running CI\u{2026}").isEnabled)
+            d.release()
+            settle(vc.view)
+            XCTAssertTrue(try button(row(vc, "qlog1"), "Re-run CI").isEnabled)
+            // Refused: said in the list.
+            d.held = []
+            d.fails["queue_rerun_ci"] = "GitHub refused: too old to re-run"
+            try press(vc, button(row(vc, "qlog1"), "Re-run CI"))
+            XCTAssertTrue(texts(vc.view).contains("GitHub refused: too old to re-run"))
+
+            // It conflicts by now, which the list hasn't heard: nothing is done.
+            d.quiet = true
+            say(d, Self.orchard, "qlog1", ["pr": Self.pr(12, "build", "pass", ["mergeable": "CONFLICTING"])])
+            try press(vc, button(row(vc, "qlog1"), "Re-run CI"))
+            XCTAssertTrue(texts(vc.view).contains("Nothing was done, as it changed meanwhile: Conflict with main"), "\(texts(vc.view))")
+            XCTAssertEqual(d.of("queue_rerun_ci").count, 2)
+            XCTAssertEqual(d.of("queue_start_fix").count, 0)
+            try save(vc.view, "all-pr-changed-\(name)")
+            // Its queue can't be read: nothing is done either.
+            d.fails["queue_list"] = "The queue is off."
+            try press(vc, button(row(vc, "qlog1"), "Re-run CI"))
+            XCTAssertTrue(texts(vc.view).contains("The queue is off."))
+            XCTAssertEqual(d.of("queue_rerun_ci").count, 2)
+            d.fails = [:]
+            d.quiet = false
+
+            // GitHub couldn't be asked: Refresh asks again, there.
+            say(d, Self.orchard, "qlog1", ["status": "unknown", "next_action": "refresh"])
+            changed(vc, Self.orchard)
+            try press(vc, button(row(vc, "qlog1"), "Refresh"))
+            let refreshed = d.asked.filter { $0["refresh"] as? Bool == true }
+            XCTAssertEqual(refreshed.map { $0["cwd"] as? String }, [Self.orchard])
+            XCTAssertEqual(refreshed.map { $0["id"] as? String }, ["qlog1"])
+
+            // Someone else pushed: the preview, then Update PR in the drawer.
+            say(d, Self.orchard, "qlog1", ["status": "outstanding", "next_action": "push_to_pr", "external_push": true, "pr": Self.pr(12),
+                                               "outstanding": [["id": "qlog1", "kind": "phase", "title": "Request log", "in": "local"]]])
+            changed(vc, Self.orchard)
+            d.held = ["queue_stack_pr"]
+            d.pushed = ["remote_head": "beefcafe", "commit": "f00dfeed", "pr_branch": "queue/qlog1"]
+            focus(vc, Self.handbook)
+            try press(vc, button(row(vc, "qlog1"), "Preview update"))
+            let panel = try XCTUnwrap(vc.opened[Self.orchard])
+            XCTAssertEqual(panel.drawerId, "qlog1")
+            XCTAssertEqual(d.of("queue_stack_pr").count, 1)
+            XCTAssertEqual(d.of("queue_stack_pr").last?["preview"] as? Bool, true)
+            XCTAssertEqual(d.of("queue_stack_pr").last?["cwd"] as? String, Self.orchard)
+            d.release()
+            settle(vc.view)
+            XCTAssertEqual(d.of("queue_stack_pr").count, 1, "nothing is pushed before it's confirmed")
+            let drawer = try XCTUnwrap(visible(panel.view, QueueActionButton.self).last { $0.title == "Update PR" })
+            XCTAssertTrue(texts(panel.view).contains("Update PR would move queue/qlog1 from beefcaf to f00dfee."), "\(texts(panel.view))")
+            try save(vc.view, "all-pr-confirm-\(name)")
+            press(vc, drawer)
+            let sent = try XCTUnwrap(d.of("queue_stack_pr").last)
+            XCTAssertEqual(d.of("queue_stack_pr").count, 2)
+            XCTAssertNil(sent["preview"])
+            XCTAssertEqual(sent["expect_remote"] as? String, "beefcafe")
+            XCTAssertEqual(sent["expect_commit"] as? String, "f00dfeed")
+            XCTAssertEqual(sent["cwd"] as? String, Self.orchard)
+        }
     }
 
     func test_allSitsStillAsTheFocusChanges() throws {

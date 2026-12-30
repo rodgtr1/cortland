@@ -101,13 +101,13 @@ time.sleep(120)
     }
 
     @discardableResult
-    private func startDaemon(_ name: String = "d") throws -> Daemon {
+    private func startDaemon(_ name: String = "d", prPace: String = "1") throws -> Daemon {
         try write(Self.binaryDirectory.path, to: "ctl")
         let d = Daemon(process: Process(), socket: root.path + "/run/\(name).sock", control: root.path + "/run/\(name)c.sock")
         d.process.executableURL = Self.binaryDirectory.appendingPathComponent("cortlandd")
         d.process.arguments = ["--socket", d.socket, "--control-socket", d.control, "--config", configPath, "--idle-timeout", "60000"]
         d.process.environment = ["HOME": root.path, "PATH": root.path + "/bin:/usr/bin:/bin", "GIT_TRACE": gitTrace,
-                                 "CORTLAND_DAEMON_BUILD_ID": "one"]
+                                 "CORTLAND_DAEMON_BUILD_ID": "one", "CORTLANDD_PR_PACE": prPace]
         d.process.currentDirectoryURL = root
         d.process.standardError = FileHandle.nullDevice
         try d.process.run()
@@ -514,6 +514,256 @@ time.sleep(120)
         XCTAssertEqual(try roots(), [one])
         XCTAssertEqual(try kept(first), [one])
         XCTAssertEqual(try kept(other), [two])
+    }
+
+    // MARK: - Their open PRs
+
+    /// GitHub for these: `pr view` prints gh/<number>.json, `run rerun`
+    /// succeeds, and with a file gh/out nobody is signed in. Every call is
+    /// logged with its time.
+    private static let gitHub = #"""
+#!/usr/bin/python3
+import json, os, sys, time
+d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0]))), "gh")
+args = sys.argv[1:]
+with open(os.path.join(d, "log"), "a") as f: f.write(json.dumps([time.time(), args]) + "\n")
+if os.path.exists(os.path.join(d, "out")):
+    sys.exit(sys.stderr.write("To get started with GitHub CLI, please run:  gh auth login\n") and 4)
+if args[:2] == ["pr", "view"]:
+    print(open(os.path.join(d, args[2].rsplit("/", 1)[1] + ".json")).read())
+elif args[:2] != ["run", "rerun"]:
+    sys.exit(sys.stderr.write("gh: not here (HTTP 403)\n") and 1)
+"""#
+
+    private func useGitHub() throws {
+        try FileManager.default.createDirectory(atPath: root.path + "/gh", withIntermediateDirectories: true)
+        try write(Self.gitHub, to: "bin/gh", mode: 0o755)
+    }
+
+    private func ghCalls() -> [(at: Double, args: [String])] {
+        let log = (try? String(contentsOfFile: root.path + "/gh/log", encoding: .utf8)) ?? ""
+        return log.split(separator: "\n").compactMap {
+            guard let o = try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [Any], o.count == 2,
+                  let at = o[0] as? Double, let args = o[1] as? [String] else { return nil }
+            return (at, args)
+        }
+    }
+
+    /// A repository with one accepted item, whose PR #n is open.
+    private struct WithPr {
+        let root: String, unit: String, head: String, n: Int
+        var branch: String { "queue/pr\(n)" }
+    }
+
+    private func commit(_ repo: String, _ text: String, _ subject: String) throws -> String {
+        try (text + "\n").write(toFile: repo + "/code.txt", atomically: true, encoding: .utf8)
+        try git(repo, ["add", "code.txt"])
+        try git(repo, ["commit", "-q", "-m", subject])
+        return try git(repo, ["rev-parse", "HEAD"])
+    }
+
+    private func makePr(_ name: String, _ n: Int) throws -> WithPr {
+        let repo = try makeRepo(name), branch = "queue/pr\(n)"
+        _ = try commit(repo, "start", "start")
+        try git(root.path, ["init", "-q", "--bare", "-b", "main", repo + ".git"])
+        try git(repo, ["remote", "add", "origin", repo + ".git"])
+        try git(repo, ["checkout", "-q", "-b", branch])
+        let head = try commit(repo, "done", "Do it")
+        try git(repo, ["checkout", "-q", "main"])
+        try git(repo, ["push", "-q", "origin", "main", branch])
+        let id = try add(repo, "Work in \(name)")
+        try change(repo, id) {
+            $0.state = .done
+            $0.base = "main"
+            $0.branch = branch
+            $0.acceptedCommit = head
+            $0.publishedCommit = head
+            $0.acceptedBy = "you"
+            $0.prUrl = "https://github.com/o/r/pull/\(n)"
+            $0.prBranch = branch
+        }
+        return WithPr(root: repo, unit: id, head: head, n: n)
+    }
+
+    /// What GitHub says of its PR from now on; a check with no conclusion runs.
+    private func say(_ p: WithPr, _ checks: [(name: String, conclusion: String)], state: String = "OPEN", merge: String = "",
+                     run: Int = 5) throws {
+        let rollup: [[String: Any]] = checks.map {
+            ["__typename": "CheckRun", "name": $0.name, "workflowName": "CI", "status": $0.conclusion.isEmpty ? "IN_PROGRESS" : "COMPLETED",
+             "conclusion": $0.conclusion, "startedAt": "2026-12-21T10:00:00Z",
+             "detailsUrl": "https://github.com/o/r/actions/runs/\(run)/job/\(run)8"]
+        }
+        let pr: [String: Any] = ["url": "https://github.com/o/r/pull/\(p.n)", "number": p.n, "state": state, "headRefName": p.branch,
+                                 "headRefOid": p.head, "baseRefName": "main", "isCrossRepository": false,
+                                 "mergeCommit": merge.isEmpty ? NSNull() : ["oid": merge] as Any, "statusCheckRollup": rollup]
+        try write(String(decoding: JSONSerialization.data(withJSONObject: pr), as: UTF8.self), to: "gh/\(p.n).json")
+    }
+
+    private func prEntries(_ repo: String) throws -> [QueueNext.OverviewEntry] {
+        let all = try JSONDecoder().decode([String: JSONValue].self, from: JSONSerialization.data(withJSONObject: ask("queue_overview")))
+        return QueueNext.overviewList(all, nowMs: Int64(Date().timeIntervalSince1970 * 1000)).first { $0.root == repo }?.entries ?? []
+    }
+
+    private func waitForStatus(_ p: WithPr, _ status: String) throws {
+        var last = "no entry"
+        try waitUntil("PR #\(p.n) says \(status), not \(last)") {
+            last = try self.prEntries(p.root).first?.status ?? "no entry"
+            return last == status
+        }
+    }
+
+    /// Its card's next step in its own repository's queue, which is read for it.
+    private func cardStep(_ p: WithPr) throws -> [String: JSONValue] {
+        let list = try JSONDecoder().decode([String: JSONValue].self,
+                                            from: JSONSerialization.data(withJSONObject: ask("queue_list", ["cwd": p.root])))
+        let view = QueuePanel.view(items: list["items"]?.arrayValue ?? [], stacks: list["stacks"]?.arrayValue ?? [], nowMs: 0)
+        return view["needs"]?.arrayValue?.compactMap(\.objectValue).first { $0["id"]?.stringValue == p.unit }?["next"]?.objectValue ?? [:]
+    }
+
+    /// CI failed, CI running, a conflict and one that's ready, in four
+    /// repositories that nothing but the list uses: each PR is an entry, and
+    /// says and offers what its card in its own queue does.
+    func test_queueOverviewHasEachOpenPr() throws {
+        try useGitHub()
+        try startDaemon(prPace: "0")
+        let one = try makePr("one", 7), two = try makePr("two", 8), three = try makePr("three", 9), four = try makePr("four", 4)
+        try say(one, [("build", "FAILURE")])
+        try say(two, [("build", "SUCCESS"), ("tests", "")])
+        try say(three, [("build", "SUCCESS")])
+        try say(four, [("build", "SUCCESS")])
+        // On origin's main since: the same line, changed otherwise.
+        _ = try commit(three.root, "theirs", "Other work")
+        try git(three.root, ["push", "-q", "origin", "main"])
+        stop(first)
+        try startDaemon(prPace: "0.005")
+
+        let want = [(one, "CI failed · build", "Fix with an agent"), (two, "CI running", "View PR"),
+                    (three, "Conflict with main · 1 file", "Fix with an agent"),
+                    (four, "All checks passed · Ready to merge", "View PR")]
+        for (p, status, label) in want {
+            try waitForStatus(p, status)
+            let all = try prEntries(p.root), e = try XCTUnwrap(all.first)
+            XCTAssertEqual(all.count, 1, "accepted work with a PR is that entry only")
+            XCTAssertEqual(e.title, "PR #\(p.n) · Work in \((p.root as NSString).lastPathComponent)")
+            XCTAssertEqual(e.url, "https://github.com/o/r/pull/\(p.n)")
+            XCTAssertEqual(e.next["label"], .string(label))
+            XCTAssertEqual(e.checked, "")
+            XCTAssertEqual(try entry(p.root)["needs_you"] as? Int, 0)
+        }
+        let text = try ctl("queue", "list", "--all").out
+        for (p, status, _) in want {
+            XCTAssertTrue(text.contains("PR #\(p.n) · Work in \((p.root as NSString).lastPathComponent)\n         \(status)\n"), text)
+        }
+        // As its card.
+        for (p, _, _) in want {
+            let card = try cardStep(p), e = try XCTUnwrap(try prEntries(p.root).first)
+            XCTAssertEqual(.string(e.status), card["headline"])
+            for k in ["action", "label", "enabled", "expect_commit", "also", "update", "note", "pane"] {
+                XCTAssertEqual(e.next[k], card[k], "\(k) of PR #\(p.n)")
+            }
+        }
+    }
+
+    /// Merged on GitHub: the entry goes, and its repository with it, as nothing
+    /// else is open there. Nobody asks about it again.
+    func test_queueOverviewDropsAMergedPr() throws {
+        try useGitHub()
+        try startDaemon(prPace: "0.005")
+        let two = try makePr("two", 8)
+        try say(two, [("build", "SUCCESS")])
+        try waitForStatus(two, "All checks passed · Ready to merge")
+        // Squashed in: git alone can't tell.
+        let squash = try commit(two.root, "done", "Do it (#8)")
+        try git(two.root, ["push", "-q", "origin", "main"])
+        try git(two.root, ["reset", "-q", "--hard", "HEAD~1"])
+        try say(two, [("build", "SUCCESS")], state: "MERGED", merge: squash)
+        try waitUntil("its repository goes") { try self.roots().isEmpty }
+        try waitUntil("the kept list forgets it") { try self.kept(self.first) == [] }
+        XCTAssertEqual(try Queue.loadItem(Queue.queueDir(two.root), two.unit).get().prDismissed, two.branch, "as Dismiss records it")
+        settle()
+        let asked = ghCalls().count
+        settle()
+        XCTAssertEqual(ghCalls().count, asked)
+    }
+
+    /// gh signed out: what was last known stays, with how old it is, also over
+    /// a restart, and the button is the card's Refresh. Signed in, it's as ever.
+    func test_queueOverviewKeepsWhatAPrLastSaid() throws {
+        try useGitHub()
+        try startDaemon(prPace: "0.005")
+        let two = try makePr("two", 8)
+        try say(two, [("build", "FAILURE")])
+        try waitForStatus(two, "CI failed · build")
+        try write("", to: "gh/out")
+        func stale() throws {
+            try waitUntil("it says when it was checked") { try self.prEntries(two.root).first?.checked.isEmpty == false }
+            let e = try XCTUnwrap(try prEntries(two.root).first)
+            XCTAssertEqual([e.status, e.checked], ["CI failed · build", "Last checked less than a minute ago"])
+            XCTAssertEqual(e.next["action"], .string("refresh"))
+            XCTAssertEqual(e.next["enabled"], .bool(true))
+            XCTAssertEqual(try entry(two.root)["needs_you"] as? Int, 0)
+        }
+        try stale()
+        let tip = try XCTUnwrap(try prEntries(two.root).first).tip
+        XCTAssertTrue(tip.hasPrefix("Couldn't be checked"), tip)
+        XCTAssertEqual(try cardStep(two)["action"], .string("refresh"))
+
+        stop(first)
+        try startDaemon(prPace: "0.005")
+        try stale()
+        try FileManager.default.removeItem(atPath: root.path + "/gh/out")
+        try waitUntil("it's checked again") { try self.prEntries(two.root).first?.checked == "" }
+        let e = try XCTUnwrap(try prEntries(two.root).first)
+        XCTAssertEqual(e.status, "CI failed · build")
+        XCTAssertEqual(e.next["action"], .string("start_fix"))
+    }
+
+    /// Its button, in one of two repositories: GitHub is asked about that PR
+    /// again first, and only that one's checks are re-run.
+    func test_queueOverviewButtonActsInItsOwnRepository() throws {
+        try useGitHub()
+        try startDaemon(prPace: "0.05")
+        let one = try makePr("one", 7), two = try makePr("two", 8)
+        try say(one, [("build", "FAILURE")])
+        try say(two, [("tests", "CANCELLED")], run: 6)
+        try waitForStatus(one, "CI failed · build")
+        try waitUntil("PR #8 offers Re-run CI") { try self.prEntries(two.root).first?.next["action"] == .string("rerun_ci") }
+        let before = ghCalls().count
+        _ = try ask("queue_rerun_ci", ["id": two.unit, "cwd": two.root])
+        let since = ghCalls().dropFirst(before).map(\.args)
+        let rerun = try XCTUnwrap(since.firstIndex { $0.prefix(2) == ["run", "rerun"] }, "\(since)")
+        XCTAssertEqual(Array(since[rerun].prefix(4)), ["run", "rerun", "6", "--failed"])
+        XCTAssertTrue(since[..<rerun].contains { $0.prefix(2) == ["pr", "view"] && $0[2].hasSuffix("/pull/8") }, "\(since)")
+        func reruns() -> Int { ghCalls().filter { $0.args.prefix(2) == ["run", "rerun"] }.count }
+        XCTAssertEqual(reruns(), 1)
+        try waitForStatus(two, "CI running")
+        XCTAssertEqual(try prEntries(one.root).first?.status, "CI failed · build")
+
+        // Passed by now, which the entry doesn't know: nothing is re-run.
+        try say(two, [("tests", "SUCCESS")], run: 6)
+        XCTAssertEqual(try ask("queue_rerun_ci", ["id": two.unit, "cwd": two.root])["ci"] as? String, "pass")
+        XCTAssertEqual(reruns(), 1)
+    }
+
+    /// Many repositories after a restart: one starts at a time. The list asked
+    /// for again and again asks GitHub nothing.
+    func test_queueOverviewSpreadsItsPrLookups() throws {
+        try useGitHub()
+        try startDaemon(prPace: "0")
+        for n in 2...6 { try say(try makePr("r\(n)", n), [("build", "SUCCESS")]) }
+        try waitUntil("all are kept") { try self.roots().count == 5 && self.kept(self.first)?.count == 5 }
+        stop(first)
+        try? FileManager.default.removeItem(atPath: root.path + "/gh/log")
+        try startDaemon(prPace: "0.25")  // 2 s: 500 ms; five minutes: over a minute
+        _ = try ask("queue_overview")
+        try waitUntil("every PR was asked about, not only \(self.ghCalls())") { Set(self.ghCalls().map { $0.args[2] }).count == 5 }
+        let calls = ghCalls()
+        XCTAssertEqual(calls.count, 5)
+        let took = (calls.last?.at ?? 0) - (calls.first?.at ?? 0)
+        XCTAssertGreaterThanOrEqual(took, 1.5, "\(calls)")
+        for _ in 0..<5 { _ = try ask("queue_overview") }
+        settle()
+        XCTAssertEqual(ghCalls().count, 5)
     }
 
     // MARK: - Who may ask

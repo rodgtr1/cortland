@@ -45,6 +45,8 @@ public struct QueueRemoteHeads: Equatable, Sendable {
     public var ok = false
     public var error = ""
     public var at: Int64 = 0
+    /// When it last answered, kept while it doesn't.
+    public var okAt: Int64 = 0
     public var heads: [String: String] = [:]
     public init() {}
 }
@@ -55,6 +57,8 @@ public struct QueueRemotePr: Equatable, Sendable {
     public var ok = false
     public var error = ""
     public var at: Int64 = 0
+    /// When GitHub last answered, kept while it doesn't.
+    public var okAt: Int64 = 0
     public var url = ""
     public var number = 0
     public var state = ""        // OPEN | CLOSED | MERGED

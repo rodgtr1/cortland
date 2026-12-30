@@ -490,7 +490,13 @@ public enum QueueNext {
             for p in objects(repo, "proposals") {
                 out += "  \(str(p, "id"))  \(str(p, "title"))\n         Needs you: a proposed plan to look at\n"
             }
-            for r in objects(repo, "ready") {
+            var needing = Set(objects(repo, "ready").map { str($0, "id") })
+            for p in objects(repo, "prs") {
+                let e = prEntry(p, gh: overview["gh"]?.boolValue ?? true, nowMs: nowMs)
+                out += "  \(e.id)  \(e.title)\n         \(needing.remove(e.id) == nil ? "" : "Needs you: ")\(e.status)"
+                    + (e.checked.isEmpty ? "" : " · \(e.checked)") + "\n"
+            }
+            for r in objects(repo, "ready") where needing.contains(str(r, "id")) {
                 out += "  \(str(r, "id"))  \(str(r, "title"))\(prText(r))\n         Needs you: \(str(r, "text"))\n"
             }
             for it in objects(repo, "items") {
@@ -511,11 +517,11 @@ public enum QueueNext {
     }
 
     /// One piece of work in the queue panel's All list: an item, a stack at
-    /// one of its phases, accepted work, or a proposed plan.
+    /// one of its phases, accepted work, an open PR, or a proposed plan.
     public struct OverviewEntry: Equatable, Sendable {
-        public enum Role: Sendable { case needs, blocked, running }
-        public enum Action: Sendable { case answer, review, plan }
-        /// The item's, the unit's of accepted work, or the plan's.
+        public enum Role: Sendable { case needs, blocked, running, done, sub }
+        public enum Action: Sendable { case answer, review, plan, pr }
+        /// The item's, the unit's of accepted work or a PR, or the plan's.
         public var id: String
         public var title: String
         public var status: String
@@ -526,6 +532,13 @@ public enum QueueNext {
         public var count = ""
         /// Its stack's title.
         public var stack = ""
+        /// An open PR's next step, as its card has it (`nextStep`), and its page.
+        public var next: [String: JSONValue] = [:]
+        public var url = ""
+        /// "Last checked 2h ago": `status` is from then, as the PR can't be asked about now.
+        public var checked = ""
+        /// More about an open PR, for a tooltip.
+        public var tip = ""
     }
 
     public struct OverviewRepo: Equatable, Sendable {
@@ -534,6 +547,42 @@ public enum QueueNext {
         public var entries: [OverviewEntry]
         /// "3 waiting · 1 draft": the items no entry stands for; empty for none.
         public var idle: String
+    }
+
+    /// "less than a minute ago", "12m ago", "3h ago", "2 days ago".
+    private static func agoText(_ ms: Int64) -> String {
+        let mins = max(0, ms) / 60_000
+        if mins < 1 { return "less than a minute ago" }
+        if mins < 60 { return "\(mins)m ago" }
+        return mins < 48 * 60 ? "\(mins / 60)h ago" : "\(mins / (24 * 60)) days ago"
+    }
+
+    /// An open PR (queue_overview's `prs`) as its entry: its card's headline
+    /// and next step. While it can't be asked about, the headline it last had.
+    private static func prEntry(_ p: [String: JSONValue], gh: Bool, nowMs: Int64) -> OverviewEntry {
+        let pr = obj(p, "pr"), known = obj(p, "known")
+        let number = pr["number"]?.intValue ?? 0
+        let label = number != 0 ? "PR #\(number)" : "PR"
+        var next = nextStep(obj(p, "integration"), gh: gh)
+        let said = known.isEmpty ? next : nextStep(obj(known, "integration"), gh: gh)
+        // The title has the number, as a card's first line does.
+        var status = str(said, "headline")
+        if number != 0, status.hasPrefix(label + " ") { status = "PR" + status.dropFirst(label.count) }
+        let error = str(p, "error")
+        let tip = [error.isEmpty ? str(next, "reason") : "Couldn't be checked: \(error)", str(next, "note")]
+        // The drawer has these.
+        for k in ["merge", "remains", "ci"] { next[k] = nil }
+        let roles: [String: OverviewEntry.Role] = ["needs": .needs, "blocked": .blocked, "done": .done, "sub": .sub]
+        var e = OverviewEntry(id: str(p, "id"), title: "\(label) · \(str(p, "title"))", status: status,
+                              role: roles[str(said, "tone")] ?? .running, action: .pr)
+        e.next = next
+        e.url = str(pr, "url")
+        e.tip = tip.filter { !$0.isEmpty }.joined(separator: "\n")
+        if !known.isEmpty {
+            let at = msOf(str(known, "at"))
+            e.checked = at == 0 ? "Not checked lately" : "Last checked \(agoText(nowMs - at))"
+        }
+        return e
     }
 
     /// An open item in its one line: what the person has to do, else its step.
@@ -580,6 +629,7 @@ public enum QueueNext {
             var entries = objects(repo, "proposals").map {
                 OverviewEntry(id: str($0, "id"), title: str($0, "title"), status: "A proposed plan", role: .needs, action: .plan)
             }
+            let prs = objects(repo, "prs").map { prEntry($0, gh: overview["gh"]?.boolValue ?? true, nowMs: nowMs) }
             let items = objects(repo, "items")
             // Each stack's entry: its first item that needs the person, else its first at work.
             var shown: [String: String] = [:]
@@ -589,11 +639,12 @@ public enum QueueNext {
                     if !stack.isEmpty && shown[stack] == nil { shown[stack] = str(it, "id") }
                 }
             }
-            for r in objects(repo, "ready") where shown[str(r, "id")] == nil {
+            for r in objects(repo, "ready") where shown[str(r, "id")] == nil && !prs.contains(where: { $0.id == str(r, "id") }) {
                 entries.append(OverviewEntry(id: str(r, "id"), title: str(r, "title"),
                                              status: r["pr"] != nil ? "Accepted, and its PR needs you" : "Accepted, ready for a PR",
                                              role: .needs, action: .review))
             }
+            entries += prs
             var waiting = 0, drafts = 0
             for it in items {
                 let id = str(it, "id"), stack = obj(it, "stack")

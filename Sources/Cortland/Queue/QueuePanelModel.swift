@@ -452,10 +452,16 @@ final class QueuePanelModel {
         if active || counting { startRefresh() } else { dirty = true }
     }
 
+    /// Reads the queue anew, shown or not, then runs `done` (`error` says why it failed).
+    func readAnew(_ done: @escaping @MainActor () -> Void) {
+        waiters.append((generation + 1, done))
+        startRefresh()
+    }
+
     /// Runs `done` with the queue read: at once when it is, and has no change to
     /// catch up with, else after a refresh (`error` says why one failed).
     func whenRead(_ done: @escaping @MainActor () -> Void) {
-        if loaded, error.isEmpty, !dirty, atWork == nil { return done() }
+        if loaded, error.isEmpty, !dirty, atWork == nil || shownGeneration == generation { return done() }
         if dirty || atWork == nil { startRefresh() }
         waiters.append((generation, done))
     }

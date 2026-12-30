@@ -137,11 +137,6 @@ final class QueueRunner {
     // Publishing (DaemonPublish.swift, DaemonIntegration.swift).
     /// Open PR / Update PR under way, or failed with nobody left to tell, by unit.
     var publishes: [String: QueuePublishRun] = [:]
-    /// The round of watching its open PRs: under way, again after it, when next due.
-    var prWorking = false
-    var prAgain = false
-    var prAgainOlderThan: Int64 = -1
-    var prNextMs: Int64 = 0
     /// Each unit's integration status as the last queue_list read it.
     var viewStatus: [String: String] = [:]
     /// Fixes being started, by unit; and the branches with one started, each
@@ -283,6 +278,8 @@ extension DaemonServer {
         publishQueueEvent(root: root, needs: needs)
         queueLeadsChanged(root)
         queueOverviewTouch(root)
+        // An open PR's next step goes by its items, its fix and its push too.
+        if queueSeen[root]?.entry["prs"] != nil { queueOverviewLook(root) }
     }
 
     func queueNeedsYou(_ root: String, _ item: QueueItem, pane: String, kind: String = "", reason: String = "") {
@@ -435,7 +432,10 @@ extension DaemonServer {
 
     /// A window attached: what waited for one (starts, resumes) goes on.
     func queueWindowAttached() {
-        guard queueEnabled, !queueRunners.isEmpty else { return }
+        guard queueEnabled else { return }
+        // Back at a window: open PRs not asked about lately are (DaemonIntegration.swift).
+        defer { queuePrWatchAll() }
+        guard !queueRunners.isEmpty else { return }
         queueStartClock()
         queueCheckLimits()
         queueRunHeldChecks()
@@ -443,8 +443,6 @@ extension DaemonServer {
             queueSweepGoneReviewers(root)
             queueTick(root)
         }
-        // Back at a window: open PRs not asked about lately are (DaemonIntegration.swift).
-        queuePrWatchAll()
     }
 
     /// What git says for a tick: the default branch, each local branch's

@@ -42,6 +42,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// `notice` changed.
     var onNotice: ((String) -> Void)?
     var onDrawerClosed: (() -> Void)?
+    /// What `prWork` says changed.
+    var onPrWork: (() -> Void)?
     /// A tab's This repo | All, for its header; the sidebar has it in its own.
     var makeScopeSwitch: ((_ halves: Bool) -> NSView)?
     /// Over the All list: only its drawer shows.
@@ -140,9 +142,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The last message shown at the top (a failure, or what was done).
     private(set) var notice = ""
     /// Fixes cortlandd was asked to start and hasn't answered for, by unit.
-    private var startingFix: Set<String> = []
+    private var startingFix: Set<String> = [] { didSet { onPrWork?() } }
+    /// Units whose PR is being asked about, for Refresh or before a step from the All list.
+    private var checkingPr: Set<String> = [] { didSet { onPrWork?() } }
     /// Requests of card and drawer buttons cortlandd hasn't answered yet, by action and item.
-    private var working: Set<String> = []
+    private var working: Set<String> = [] { didSet { onPrWork?() } }
     /// A rebuild waits for the press that's on.
     private var rebuildWaits = false
     /// The item whose Send back is reading or has its box open.
@@ -156,7 +160,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
     private var pushPreview: PushPreview?
     /// Units whose preview cortlandd hasn't answered yet.
-    private var previewing: Set<String> = []
+    private var previewing: Set<String> = [] { didSet { onPrWork?() } }
     /// Why a unit's preview failed, said on its card.
     private var previewProblems: [String: String] = [:]
     /// How long a message that isn't an error stays; an error stays until the next one.
@@ -1203,12 +1207,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if role == "blocked" { views += draftViews(QueueDraft(c["draft"]?.objectValue), wide: wide) }
         if role == "stack_ready" {
             let id = c["id"]?.stringValue ?? ""
-            if let p = pushPreview, p.stack == id {
-                views.append(QueueUI.label(p.note, style: .body, wide: wide))
-            }
-            if let p = previewProblems[id] {
-                views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
-            }
+            views += previewLines(id, wide: wide)
         }
         let actions = needsActions(c, wide: wide)
         if !actions.isEmpty {
@@ -1229,6 +1228,28 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             sub.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         return QueueUI.card(stack, tone: role == "blocked" || role == "stale" ? AppTheme.warning : nil, padding: wide ? 14 : 10, cornerRadius: 12)
+    }
+
+    /// What Preview update found for a unit, or why it failed.
+    private func previewLines(_ unit: String, wide: Bool) -> [NSView] {
+        var out: [NSView] = []
+        if let p = pushPreview, p.stack == unit { out.append(QueueUI.label(p.note, style: .body, wide: wide)) }
+        if let p = previewProblems[unit] {
+            out.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
+        }
+        return out
+    }
+
+    private func previewButtons(_ preview: PushPreview, wide: Bool) -> [NSView] {
+        [
+            queueButton("Update PR", primary: true, wide: wide) { [weak self] in
+                self?.publish(["action": "queue_stack_pr", "id": preview.stack].merging(preview.expect) { $1 })
+            },
+            queueButton("Cancel", wide: wide) { [weak self] in
+                self?.pushPreview = nil
+                self?.rebuild()
+            },
+        ]
     }
 
     private static func capital(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
@@ -1273,13 +1294,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             let preview = pushPreview?.stack == id ? pushPreview : nil
             switch action {
             case _ where preview != nil:
-                out.append(queueButton("Update PR", primary: true, wide: wide) { [weak self] in
-                    self?.publish(["action": "queue_stack_pr", "id": id].merging(preview?.expect ?? [:]) { $1 })
-                })
-                out.append(queueButton("Cancel", wide: wide) { [weak self] in
-                    self?.pushPreview = nil
-                    self?.rebuild()
-                })
+                if let preview { out += previewButtons(preview, wide: wide) }
             case "open_pr", "push_to_pr", "preview_push":
                 let b = queueButton(label.isEmpty ? "Open PR" : label, primary: true, wide: wide) { [weak self] in
                     var expect: [String: String] = [:]
@@ -1309,6 +1324,15 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             case "rerun_ci":
                 let b = queueButton("Re-run CI", primary: true, wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
                 b.isEnabled = next["enabled"]?.boolValue != false
+                out.append(b)
+            case "refresh":
+                let asking = checkingPr.contains(id)
+                let b = queueButton(asking ? "Checking\u{2026}" : label, primary: true, wide: wide) { [weak self] in self?.refreshPr(id) }
+                b.isEnabled = !asking
+                out.append(b)
+            case "publishing":
+                let b = queueButton(label, primary: true, wide: wide) {}
+                b.isEnabled = false
                 out.append(b)
             default:
                 break
@@ -1850,6 +1874,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     func closeDrawer() {
+        // Asked for in the All list, it's confirmed here or not at all.
+        if isOverList { pushPreview = nil }
         drawerId = nil
         drawerOpening = nil
         drawerScrollsToEvidence = false
@@ -1863,12 +1889,30 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         onDrawerClosed?()
     }
 
-    /// The item an entry of the All list opens: its own, or the last phase of
-    /// accepted work. nil when it isn't in the queue any more.
+    /// The item an entry of the All list opens: its own, the last phase of
+    /// accepted work, or for a stack with a PR that's still at work the phase or
+    /// fix it's at. nil when it isn't in the queue any more.
     func drawerTarget(_ id: String) -> String? {
         if model.itemsById[id] != nil { return id }
-        return (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
-            .first { $0["id"]?.stringValue == id }.map(needsCardTargetId)
+        if let card = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue).first(where: { $0["id"]?.stringValue == id }) {
+            return needsCardTargetId(card)
+        }
+        let track = (model.view["tracks"]?.arrayValue ?? []).compactMap(\.objectValue).first { $0["stack"]?.stringValue == id }
+        guard let phases = track?["stations"]?.arrayValue?.compactMap(\.objectValue) else { return nil }
+        let fixes = phases.flatMap { ($0["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) }
+        func yours(_ s: Object) -> Bool { ["review", "blocked", "stale"].contains(s["role"]?.stringValue ?? "") }
+        func open(_ s: Object) -> Bool { s["role"]?.stringValue != "done" }
+        let at = phases.first(where: yours) ?? fixes.first(where: yours) ?? phases.first(where: open) ?? fixes.first(where: open) ?? phases.first
+        return at?["id"]?.stringValue
+    }
+
+    /// The unit (a stack, or a loose item) whose PR the drawer's item is on; empty with no drawer.
+    private var drawerUnit: String {
+        guard let id = drawerId, !drawerReadOnly else { return "" }
+        if let stack = drawerItem?["stack"]?.stringValue, !stack.isEmpty { return stack }
+        let card = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+            .first { $0["role"]?.stringValue == "stack_ready" && needsCardTargetId($0) == id }
+        return card?["id"]?.stringValue ?? id
     }
 
     private func rebuildDrawer(wide: Bool) {
@@ -2053,6 +2097,16 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if let lead = leadView(it["lead_pane"]?.objectValue, of: id, isStack: !(it["stack"]?.stringValue ?? "").isEmpty,
                                inDrawer: true, finished: finished || drawerReadOnly, wide: wide) {
             views.append(makeFullWidth(lead))
+        }
+
+        // An update over someone else's push, to confirm.
+        let unit = drawerUnit
+        if !unit.isEmpty {
+            if previewing.contains(unit) {
+                views.append(QueueUI.label("Checking what's on its pull request\u{2026}", style: .body, wide: wide, color: AppTheme.secondaryText))
+            }
+            views += previewLines(unit, wide: wide).map(makeFullWidth)
+            if let p = pushPreview, p.stack == unit { views.append(makeFullWidth(QueueUI.buttons(previewButtons(p, wide: wide)))) }
         }
 
         // What needs you: an answer, a denial, or a decision with its buttons.
@@ -2862,6 +2916,79 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
     }
 
+    /// What a unit's button says while a click on it is at work; nil when none is.
+    func prWork(_ unit: String) -> String? {
+        if isWorking("queue_stack_pr", unit) { return "Updating PR\u{2026}" }
+        if isWorking("queue_rerun_ci", unit) { return "Re-running CI\u{2026}" }
+        return checkingPr.contains(unit) || previewing.contains(unit) || startingFix.contains(unit) ? "Checking\u{2026}" : nil
+    }
+
+    /// Refresh: asks origin and GitHub about a unit's PR now.
+    func refreshPr(_ unit: String) {
+        guard checkingPr.insert(unit).inserted else { return }
+        rebuild()
+        let r: [String: Any] = Queue.isStackId(unit) ? ["action": "queue_list", "stack": unit] : ["action": "queue_show", "id": unit]
+        model.request(r.merging(["refresh": true, "cwd": model.root]) { $1 }) { [weak self] ok, _, error in
+            guard let self else { return }
+            self.checkingPr.remove(unit)
+            if ok { self.rebuild() } else { self.say(error, true) }
+        }
+    }
+
+    /// An open PR's next step from the All list, `shown` as its entry had it.
+    /// This queue is read first, so it's the card's own step that runs, and only
+    /// when that's still the one shown. (cortlandd asks origin and GitHub once
+    /// more before it changes anything.) `openDrawer` opens its drawer, where an
+    /// update over someone else's push is confirmed; false when it can't.
+    func runFromList(_ unit: String, shown: Object, openDrawer: @escaping @MainActor () -> Bool) {
+        guard prWork(unit) == nil else { return }
+        checkingPr.insert(unit)
+        say("", false)
+        func run(_ now: Object?, title: String) {
+            checkingPr.remove(unit)
+            guard let now else { return say("That isn't open any more.", true) }
+            func same(_ key: String) -> Bool { (now[key]?.stringValue ?? "") == (shown[key]?.stringValue ?? "") }
+            guard now["enabled"]?.boolValue == true, same("action"), same("expect_commit"), same("expect_base") else {
+                return say("Nothing was done, as it changed meanwhile: \(now["headline"]?.stringValue ?? "")", true)
+            }
+            var expect: [String: String] = [:]
+            for key in ["expect_commit", "expect_base"] { expect[key] = now[key]?.stringValue }
+            switch now["action"]?.stringValue ?? "" {
+            case "open_pr", "push_to_pr": publish(["action": "queue_stack_pr", "id": unit].merging(expect) { $1 })
+            case "preview_push": if openDrawer() { previewPush(unit, expect: expect) }
+            case "start_fix": startFix(unit, title: title)
+            case "rerun_ci": act("queue_rerun_ci", unit)
+            case "refresh": refreshPr(unit)
+            case "go_to_agent":
+                if let pane = UUID(uuidString: now["pane"]?.stringValue ?? "") { delegate?.queuePanel(goToPane: pane) }
+            default: break
+            }
+        }
+        model.readAnew { [weak self] in
+            guard let self else { return }
+            guard self.model.error.isEmpty else {
+                self.checkingPr.remove(unit)
+                return self.say(self.model.error, true)
+            }
+            let card = (self.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+                .first { $0["role"]?.stringValue == "stack_ready" && $0["id"]?.stringValue == unit }
+            if let next = card?["next"]?.objectValue { return run(next, title: card?["title"]?.stringValue ?? unit) }
+            guard let item = self.drawerTarget(unit) else { return run(nil, title: unit) }
+            // No card, as a phase or a fix is still open: its item has the view.
+            self.model.show(item, in: self.model.root) { [weak self] item, error in
+                guard let self else { return }
+                guard let item else {
+                    self.checkingPr.remove(unit)
+                    return self.say(error.isEmpty ? "Cortland's daemon didn't answer." : error, true)
+                }
+                let view = item["integration"]?.objectValue
+                let mine = view?["unit"]?.stringValue == unit ? view : nil
+                run(mine.map { QueueNext.nextStep($0, gh: self.model.status["gh"]?.boolValue ?? true) },
+                    title: mine?["title"]?.stringValue ?? unit)
+            }
+        }
+    }
+
     /// Send back…: its box starts from what queue_show has, read once unless the
     /// drawer holds it already. One at a time, until the box is closed.
     func sendBack(_ id: String, in root: String? = nil) {
@@ -3057,16 +3184,19 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     /// A preview is over once its unit has no ready card (a fix holds it) or the
     /// card has another commit to publish; a failed one's problem, once the
-    /// card's next step is another.
+    /// card's next step is another. One with no card stays while its drawer is open.
     private func settlePreview() {
         var next: [String: Object] = [:]
         for c in (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue) where c["role"]?.stringValue == "stack_ready" {
             next[c["id"]?.stringValue ?? ""] = c["next"]?.objectValue ?? [:]
         }
-        previewProblems = previewProblems.filter { next[$0.key]?["action"]?.stringValue == "preview_push" }
+        let inDrawer = drawerUnit
+        previewProblems = previewProblems.filter {
+            next[$0.key].map { $0["action"]?.stringValue == "preview_push" } ?? ($0.key == inDrawer)
+        }
         guard let p = pushPreview else { return }
         let commit = next[p.stack]?["expect_commit"]?.stringValue
-        if next[p.stack] == nil || (commit != nil && commit != p.expect["expect_commit"]) { pushPreview = nil }
+        if (next[p.stack] == nil && p.stack != inDrawer) || (commit != nil && commit != p.expect["expect_commit"]) { pushPreview = nil }
     }
 
     func publish(_ r: [String: Any]) {

@@ -939,7 +939,10 @@ extension DaemonServer {
             queueOverviewLook(root)
             queueChanged(root)
         }
-        if refresh || (!run.prWorking && run.prNextMs == 0 && views.contains { v in
+        // What it found is news to the list of every repository too.
+        if refresh { queueOverviewLook(root) }
+        let watch = queuePrWatches[root] ?? QueuePrWatch()
+        if refresh || (!watch.working && watch.nextMs == 0 && views.contains { v in
             let pr = v["pr"]?.objectValue ?? [:]
             let state = pr["state"]?.stringValue ?? ""
             return !pr.isEmpty && (state.isEmpty || state == "OPEN")

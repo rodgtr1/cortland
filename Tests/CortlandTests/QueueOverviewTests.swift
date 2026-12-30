@@ -122,7 +122,8 @@ final class QueueOverviewTests: XCTestCase {
         func fact(_ view: Object, merged: Bool = false) throws -> Object {
             let unit = try XCTUnwrap(Queue.overviewUnits(dir, known.items).first)
             XCTAssertTrue(unit.ready.ready)
-            return ["qrest": .object(Queue.overviewFact(unit, view: view, merged: merged, settled: merged))]
+            return ["qrest": .object(Queue.overviewFact(unit, view: view, merged: merged, settled: merged,
+                                                        was: known.facts["qrest"]?.objectValue ?? [:]))]
         }
         XCTAssertEqual(repo().unknown, ["qrest"])
         XCTAssertEqual(counted(), 0)
@@ -143,14 +144,95 @@ final class QueueOverviewTests: XCTestCase {
         known.facts = try fact(on(["url": .string(url), "number": .number(7), "state": .string("OPEN")]))
         XCTAssertEqual(counted(), 0)
         // A restarted cortlandd, with GitHub not asked yet, keeps what was known.
-        let unasked = try fact(on(["url": .string(url)]))
-        XCTAssertEqual(Queue.overviewFacts(unasked, keeping: known.facts), known.facts)
-        let merged = try fact(on(["url": .string(url)]), merged: true)
-        XCTAssertEqual(Queue.overviewFacts(merged, keeping: known.facts), merged)
+        let unasked: Object = ["status": .string("unknown"), "next_action": .string("refresh"), "pr": .object(["url": .string(url)])]
+        let before = known.facts
+        known.facts = try fact(unasked)
+        XCTAssertEqual(counted(), 0)
+        XCTAssertEqual(known.facts["qrest"]?.objectValue?["pr"], before["qrest"]?.objectValue?["pr"])
+        XCTAssertEqual(known.facts["qrest"]?.objectValue?["status"], .string("published"))
+        known.facts = try fact(unasked, merged: true)
+        XCTAssertFalse(repo().open)
+        known.facts = before
         known.pr = { ["url": .string($0), "number": .number(7), "state": .string("CLOSED")] }
         XCTAssertEqual(counted(), 1)
         // Accepted again at another commit: what was known isn't about that.
         known.items[0].acceptedCommit = String(repeating: "b", count: 40)
         XCTAssertEqual(repo().unknown, ["qrest"])
+    }
+
+    /// An open PR in the list of every repository: what its view says, kept
+    /// with its age while nobody can say more, and one entry for its stack.
+    func test_overviewHasAnEntryPerOpenPr() throws {
+        let commit = String(repeating: "a", count: 40), url = "https://github.com/a/b/pull/37"
+        var it = QueueItem(id: "qrest")
+        it.title = "Release notes"
+        it.state = .done
+        it.branch = "queue/one"
+        it.acceptedCommit = commit
+        it.prUrl = url
+        try Queue.createItem(dir, it).get()
+        var known = QueueOverviewIn()
+        known.items = Queue.loadItems(dir)
+        let unit = try XCTUnwrap(Queue.overviewUnits(dir, known.items).first)
+        XCTAssertEqual(Queue.overviewRepo(dir, known).unknown, ["qrest"], "looked at first")
+
+        let seen = Int64(try XCTUnwrap(Queue.time("2026-12-28T10:00:00Z")).timeIntervalSince1970 * 1000)
+        let now = seen + 2 * 3600 * 1000 + 5000
+        func pr(_ state: String) -> JSONValue {
+            .object(["url": .string(url), "number": .number(37), "state": .string(state), "head": .string(commit),
+                     "ci": .object(["state": .string("fail"),
+                                    "checks": .array([.object(["name": .string("build"), "state": .string("fail")])])])])
+        }
+        func failed(_ state: String = "OPEN") -> Object {
+            ["unit": .string("qrest"), "status": .string("published"), "next_action": .string("none"),
+             "accepted": .object(["commit": .string(commit)]), "pr": pr(state)]
+        }
+        let lost: Object = ["unit": .string("qrest"), "status": .string("unknown"), "next_action": .string("refresh"),
+                            "reason": .string("GitHub can't be asked"), "pr": .object(["url": .string(url)]),
+                            "evidence": .object(["error": .string("gh: signed out")])]
+        func overview() -> Object {
+            var repo = Queue.overviewRepo(dir, known).json
+            repo["root"] = .string("/w/web")
+            repo["label"] = .string("web")
+            return ["repos": .array([.object(repo)])]
+        }
+        func entries() -> [QueueNext.OverviewEntry] { QueueNext.overviewList(overview(), nowMs: now).first?.entries ?? [] }
+
+        let one = Queue.overviewFact(unit, view: failed(), merged: false, settled: false, seenMs: seen)
+        known.facts = ["qrest": .object(one)]
+        XCTAssertTrue(Queue.overviewRepo(dir, known).open)
+        XCTAssertEqual(overview()["repos"]?.arrayValue?.first?.objectValue?["needs_you"], .number(0))
+        XCTAssertEqual(entries().count, 1)
+        let e = try XCTUnwrap(entries().first)
+        XCTAssertEqual([e.title, e.url, e.status, e.checked], ["PR #37 · Release notes", url, "CI failed · build", ""])
+        XCTAssertEqual(e.action, .pr)
+
+        // Nobody can be asked: the same status, its age, and the card's step.
+        let two = Queue.overviewFact(unit, view: lost, merged: false, settled: false, was: one, seenMs: seen)
+        known.facts = ["qrest": .object(two)]
+        let stale = try XCTUnwrap(entries().first)
+        XCTAssertEqual([stale.status, stale.checked], [e.status, "Last checked 2h ago"])
+        XCTAssertEqual(stale.next["action"], .string("refresh"))
+        XCTAssertTrue(stale.tip.contains("gh: signed out"), stale.tip)
+        XCTAssertEqual(overview()["repos"]?.arrayValue?.first?.objectValue?["needs_you"], .number(0))
+        // Again and again, and after a restart, when nobody asked yet.
+        let three = Queue.overviewFact(unit, view: lost, merged: false, settled: false, was: two)
+        XCTAssertEqual(three["known"], two["known"])
+        XCTAssertEqual(three["next_action"], two["next_action"])
+        let said = QueueNext.overviewText(overview(), nowMs: now)
+        XCTAssertTrue(said.contains("  qrest  PR #37 · Release notes\n         CI failed · build · Last checked 2h ago\n"), said)
+        // For other work than it was: nothing is known.
+        var other = one
+        other["key"] = .string("x")
+        XCTAssertNil(Queue.overviewFact(unit, view: lost, merged: false, settled: false, was: other, seenMs: seen)["known"])
+
+        // Merged, closed, or its card closed: no entry.
+        known.facts = ["qrest": .object(Queue.overviewFact(unit, view: failed(), merged: true, settled: true, was: one, seenMs: seen))]
+        XCTAssertFalse(Queue.overviewRepo(dir, known).open)
+        known.facts = ["qrest": .object(Queue.overviewFact(unit, view: failed("CLOSED"), merged: false, settled: false, was: one, seenMs: seen))]
+        XCTAssertNil(Queue.overviewRepo(dir, known).json["prs"])
+        known.facts = ["qrest": .object(one)]
+        known.items[0].prDismissed = unit.ready.branch
+        XCTAssertNil(Queue.overviewRepo(dir, known).json["prs"])
     }
 }

@@ -355,6 +355,11 @@ final class DaemonServer {
     var queueOverviewLoaded = false
     /// A read of those that changed is set for soon.
     var queueOverviewDue = false
+    /// Watching open PRs, by repository, and those waiting for their turn (DaemonIntegration.swift).
+    var queuePrWatches: [String: QueuePrWatch] = [:]
+    var queuePrLine: [String] = []
+    /// One started a moment ago: the next in line waits.
+    var queuePrLineWaits = false
     /// queue_overview requests not answered yet, and whether their folders were looked at.
     var queueOverviewWaiting: [Int: (client: ControlClient, looked: Bool)] = [:]
     var queueOverviewAsked = 0

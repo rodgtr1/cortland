@@ -20,8 +20,11 @@ public struct QueueOverviewUnit: Sendable {
     var items: [String] = []
 
     /// What its facts are for: the branch, the accepted commit, the PR and
-    /// what's on it. Facts with another key say nothing of it as it is now.
-    public var key: String { [ready.branch, ready.commit, prUrl, ready.publishedCommit].joined(separator: "\n") }
+    /// what's on it, and whether all of it is accepted. Facts with another key
+    /// say nothing of it as it is now.
+    public var key: String {
+        [ready.branch, ready.commit, prUrl, ready.publishedCommit, ready.ready ? "ready" : ""].joined(separator: "\n")
+    }
 }
 
 public struct QueueOverviewIn {
@@ -39,11 +42,11 @@ public struct QueueOverviewIn {
 }
 
 public struct QueueOverviewRepo: Sendable {
-    /// {needs_you, items, ready?, proposals?, errors?} (docs/protocol.md there, queue_overview).
+    /// {needs_you, items, ready?, prs?, proposals?, errors?} (docs/protocol.md there, queue_overview).
     public var json: [String: JSONValue] = [:]
-    /// It belongs on the list: something is open, or needs the person.
+    /// It belongs on the list: something is open (a PR too), or needs the person.
     public var open = false
-    /// Accepted units with no facts as they are now: not counted until looked at.
+    /// Accepted units, or ones with a PR, with no facts as they are now: not counted until looked at.
     public var unknown: [String] = []
     public init() {}
 }
@@ -70,9 +73,16 @@ extension Queue {
 
     /// What's known of a unit: {key, gone? (merged, or its branch is gone: no
     /// card), merged?, status, next_action, waits?, pr?: {url, number?, state?,
-    /// checks?}}. `view`: its integration view; `settled`: a loose one with no card.
-    public static func overviewFact(_ unit: QueueOverviewUnit, view: [String: JSONValue], merged: Bool,
-                                    settled: Bool) -> [String: JSONValue] {
+    /// checks?}, view?, at?, known?: {view, at?}, error?}. `view`: its
+    /// integration view; `settled`: a loose one with no card.
+    ///
+    /// With a PR that's open the view is kept, for its next step. When it only
+    /// says to ask again (origin or GitHub can't be asked, or wasn't yet),
+    /// `known` is the last one that said more, from `was` (the unit's fact
+    /// before), and when that was so; what it counts as stays too. `seenMs`:
+    /// when origin and GitHub last both answered, 0 for never.
+    public static func overviewFact(_ unit: QueueOverviewUnit, view: [String: JSONValue], merged: Bool, settled: Bool,
+                                    was: [String: JSONValue] = [:], seenMs: Int64 = 0) -> [String: JSONValue] {
         var f: [String: JSONValue] = ["key": .string(unit.key)]
         if settled { f["gone"] = .bool(true) }
         if merged { f["merged"] = .bool(true) }
@@ -85,21 +95,45 @@ extension Queue {
             if let ci = text(pr["ci"]?.objectValue, "state") { p["checks"] = .string(ci) }
             f["pr"] = .object(p)
         }
+        if unit.prUrl.isEmpty || settled || merged || view.isEmpty { return f }
+        let before = was["key"] == f["key"] ? was : [:]
+        if text(f["pr"]?.objectValue, "state") == nil, text(before["pr"]?.objectValue, "url") == unit.prUrl { f["pr"] = before["pr"] }
+        let asking = asksAgain(view)
+        if asking && before["status"] != nil {
+            for k in ["status", "next_action", "waits"] { f[k] = before[k] }
+        }
+        if text(view, "status") == "merged" || !isOpenPr(f["pr"]?.objectValue ?? [:]) { return f }
+        // Not what changes with each look, nor what a next step doesn't go by.
+        f["view"] = .object(view.filter { !["items", "evidence"].contains($0.key) })
+        // ISO times: the later is the greater.
+        let seen = seenMs > 0 ? now(at: Date(timeIntervalSince1970: Double(seenMs) / 1000)) : ""
+        func latest(_ o: [String: JSONValue]) -> JSONValue? {
+            let at = max(seen, text(o, "at") ?? "")
+            return at.isEmpty ? nil : .string(at)
+        }
+        if !asking {
+            f["at"] = latest(before)
+            return f
+        }
+        f["error"] = text(view["evidence"]?.objectValue, "error").map { .string($0) }
+        var known = before["known"]?.objectValue ?? [:]
+        if let last = before["view"]?.objectValue, !asksAgain(last) {
+            known = ["view": .object(last)]
+            known["at"] = before["at"]
+        }
+        if !known.isEmpty {
+            known["at"] = latest(known)
+            f["known"] = .object(known)
+        }
         return f
     }
 
-    /// `new` facts, but for a unit whose PR GitHub was heard of before and
-    /// isn't now (a restarted cortlandd hasn't asked yet): what was known of
-    /// it stays, unless git says its work is merged or gone.
-    public static func overviewFacts(_ new: [String: JSONValue], keeping old: [String: JSONValue]) -> [String: JSONValue] {
-        var out = new
-        for (id, v) in new {
-            guard let n = v.objectValue, let o = old[id]?.objectValue, n["key"] == o["key"], n["gone"] == nil, n["merged"] == nil,
-                  text(n["pr"]?.objectValue, "state") == nil, text(o["pr"]?.objectValue, "state") != nil else { continue }
-            out[id] = old[id]
-        }
-        return out
+    /// Open, or not known to be anything else.
+    private static func isOpenPr(_ pr: [String: JSONValue]) -> Bool {
+        !pr.isEmpty && ["", "OPEN"].contains(text(pr, "state") ?? "")
     }
+
+    private static func asksAgain(_ view: [String: JSONValue]) -> Bool { text(view, "next_action") == "refresh" }
 
     /// nil when it's missing or empty.
     private static func text(_ o: [String: JSONValue]?, _ k: String) -> String? {
@@ -125,7 +159,7 @@ extension Queue {
         func openPr(_ u: QueueOverviewUnit?) -> JSONValue? {
             guard let u else { return nil }
             let pr = prOf(u)
-            return pr.isEmpty || !["", "OPEN"].contains(text(pr, "state") ?? "") ? nil : .object(pr)
+            return isOpenPr(pr) ? .object(pr) : nil
         }
 
         // The stacks as queue_list gives them, for the panel's view to count:
@@ -154,6 +188,27 @@ extension Queue {
                 }
             }
             if !u.loose || st["ready"] != nil { stacks.append(.object(st)) }
+        }
+
+        // Each open PR, with the view its next step comes from. Not one whose
+        // card you closed: nobody follows it any more.
+        var prs: [JSONValue] = []
+        for u in units where !u.prUrl.isEmpty && !(u.ready.ready && u.ready.dismissed) {
+            let fact = known.facts[u.id]?.objectValue ?? [:]
+            if fact["key"]?.stringValue != u.key {
+                if !out.unknown.contains(u.id) { out.unknown.append(u.id) }
+                continue
+            }
+            guard let view = fact["view"], let pr = openPr(u) else { continue }
+            var o: [String: JSONValue] = ["id": .string(u.id), "title": .string(u.title), "loose": .bool(u.loose), "pr": pr,
+                                          "integration": view]
+            if let last = fact["known"]?.objectValue, let view = last["view"] {
+                var said: [String: JSONValue] = ["integration": view]
+                said["at"] = last["at"]
+                o["known"] = .object(said)
+            }
+            o["error"] = fact["error"]
+            prs.append(.object(o))
         }
 
         let ordered = panelOrder(known.items)
@@ -209,9 +264,10 @@ extension Queue {
         }
 
         let count = QueuePanel.attention(counts: view["counts"]?.objectValue ?? [:], proposals: proposals.count)
-        out.open = !open.isEmpty || count > 0
+        out.open = !open.isEmpty || !prs.isEmpty || count > 0
         out.json = ["needs_you": .number(Double(count)), "items": .array(open)]
         if !ready.isEmpty { out.json["ready"] = .array(ready) }
+        if !prs.isEmpty { out.json["prs"] = .array(prs) }
         if !proposals.isEmpty { out.json["proposals"] = .array(proposals) }
         if !known.errors.isEmpty { out.json["errors"] = .array(known.errors.map { .string($0) }) }
         return out

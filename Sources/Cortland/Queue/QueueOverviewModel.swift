@@ -116,6 +116,11 @@ final class QueueOverviewModel {
 
     private func changed() {
         onAttention?()
+        showAgain()
+    }
+
+    /// Has the list built anew, after a press that's on.
+    func showAgain() {
         if held { changedWhileHeld = true } else { onChange?() }
     }
 
@@ -143,10 +148,12 @@ final class QueueOverviewModel {
         }
     }
 
-    /// Each step's time goes on by itself, with nothing asked of cortlandd.
+    /// Each step's time, and a PR's "Last checked", go on by themselves, with
+    /// nothing asked of cortlandd.
     private func syncClock() {
         let ticks = active && (overview["repos"]?.arrayValue ?? []).contains { repo in
             (repo.objectValue?["items"]?.arrayValue ?? []).contains { $0.objectValue?["step"] != nil }
+                || (repo.objectValue?["prs"]?.arrayValue ?? []).contains { $0.objectValue?["known"] != nil }
         }
         if ticks && clockTimer == nil {
             clockTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
