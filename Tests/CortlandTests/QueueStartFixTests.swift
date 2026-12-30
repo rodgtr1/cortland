@@ -111,7 +111,7 @@ final class QueueStartFixTests: XCTestCase {
             vc.openDrawer("q2222")
             vc.view.layoutSubtreeIfNeeded()
             let details = SidebarPanelFixtures.all(vc.view, NSTextField.self).map(\.stringValue)
-            XCTAssertTrue(details.contains("commits after aaaaaaa, from a fix you accepted"), "\(details)")
+            XCTAssertTrue(details.contains("Commits since aaaaaaa are from a fix, not reviewed"), "\(details)")
             try save(vc.view, to: folder.appendingPathComponent("fix-accepted-details-\(wide ? "tab" : "sidebar").png"))
         }
     }

@@ -1466,6 +1466,7 @@ public enum Queue {
         put("pr_repair", it.prRepair)
         put("fix_started", it.fixStarted)
         put("reviewed_commit", it.reviewedCommit)
+        put("review_head", it.reviewHead)
         if !it.fixOf.isEmpty { put("fix_summary", fixSummary(it.body)) }
         put("review_by", it.reviewBy)
         put("review", it.review)

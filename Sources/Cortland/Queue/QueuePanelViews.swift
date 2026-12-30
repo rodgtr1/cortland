@@ -687,11 +687,14 @@ final class QueueTextWithButton: NSView {
 
     private let text: NSTextField
     private let button: NSView
+    /// The button is at the right edge, not right after the text.
+    private let atEnd: Bool
     private var height: CGFloat = 0
 
-    init(_ text: NSTextField, button: NSView) {
+    init(_ text: NSTextField, button: NSView, atEnd: Bool = false) {
         self.text = text
         self.button = button
+        self.atEnd = atEnd
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         for v in [text, button] {
@@ -718,7 +721,7 @@ final class QueueTextWithButton: NSView {
         if line.width - ends + gap + b.width <= bounds.width {
             new = max(line.height, b.height)
             text.frame = NSRect(x: -inset.left, y: (new - line.height) / 2, width: line.width, height: line.height)
-            button.frame = NSRect(x: line.width - ends + gap, y: (new - b.height) / 2, width: b.width, height: b.height)
+            button.frame = NSRect(x: atEnd ? bounds.width - b.width : line.width - ends + gap, y: (new - b.height) / 2, width: b.width, height: b.height)
         } else {
             let h = size(bounds.width + ends).height
             text.frame = NSRect(x: -inset.left, y: 0, width: bounds.width + ends, height: h)

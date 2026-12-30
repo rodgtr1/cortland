@@ -728,6 +728,13 @@ while True:
         XCTAssertEqual(Queue.loadAttempts(Queue.queueDir(repo.path), id).last?["outcome"]?.stringValue, "not_new")
         XCTAssertFalse(typed(pane).contains("The checks failed"), "nothing went to the worker")
 
+        // What failed is the first thing to know, in the list and whole.
+        let how = try verification(repo, id)
+        let explain = try XCTUnwrap(try ctlJSON(["queue", "show", id], in: repo)["checks_explain"] as? [String: Any])
+        XCTAssertEqual(how.shown["exceptions"] as? [String], [explain["headline"] as? String ?? ""])
+        XCTAssertEqual(how.listed["exceptions"] as? [String], how.shown["exceptions"] as? [String])
+        XCTAssertEqual((how.shown["groups"] as? [[String: Any]])?.first?["by"] as? String, "cortland")
+
         // Nothing to update onto yet.
         let none = try ctl(["queue", "update", id], in: repo)
         XCTAssertNotEqual(none.code, 0)
@@ -820,6 +827,14 @@ while True:
         let shown = try ctlJSON(["queue", "show", id], in: repo)
         XCTAssertEqual(shown["verdict_label"] as? String, "approved")
         XCTAssertNil(shown["agent_review"])
+        // How it was verified: whole here, without who did what in the list.
+        let how = try verification(repo, id)
+        XCTAssertEqual(how.listed.keys.sorted(), ["exceptions", "summary"])
+        XCTAssertEqual(how.listed["exceptions"] as? [String], [])
+        XCTAssertEqual(how.shown["exceptions"] as? [String], [])
+        XCTAssertTrue((how.listed["summary"] as? String)?.hasSuffix("passed · reviewed by Reviewer") == true, "\(how.listed)")
+        let lines = (how.shown["groups"] as? [[String: Any]] ?? []).map { ($0["lines"] as? [[String: Any]])?.first?["text"] as? String ?? "" }
+        XCTAssertEqual(lines.dropFirst().first, "reviewer approved \(it.reviewHead.prefix(7))", "\(how.shown)")
 
         // Yours: accept it, at the branch's commit.
         let accepted = try ctlJSON(["queue", "accept", id], in: repo)
@@ -885,6 +900,14 @@ while True:
     }
 
     // MARK: - Follow-ups (phase 5)
+
+    /// An item's `verification`, as queue_list and queue_show have it.
+    private func verification(_ repo: URL, _ id: String) throws -> (listed: [String: Any], shown: [String: Any]) {
+        let list = try control(["action": "queue_list", "cwd": repo.path])
+        let items = (list["result"] as? [String: Any])?["items"] as? [[String: Any]] ?? []
+        let listed = items.first { $0["id"] as? String == id }?["verification"] as? [String: Any]
+        return (try XCTUnwrap(listed), try XCTUnwrap(try ctlJSON(["queue", "show", id], in: repo)["verification"] as? [String: Any]))
+    }
 
     /// A control request as is, its whole reply (queue_list's stacks too).
     private func control(_ request: [String: Any]) throws -> [String: Any] {

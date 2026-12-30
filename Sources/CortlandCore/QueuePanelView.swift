@@ -376,6 +376,10 @@ public enum QueuePanel {
                 if !t.isEmpty { s["timing"] = .string(t) }
             }
             s["label"] = .string(label)
+            // cortlandd's; from an older one, what the item says of it.
+            if s["verification"] == nil {
+                s["verification"] = .object(Queue.verification(s, last: [:], reviewMode: str(s, "review"), whole: false))
+            }
             return s
         }
         // An item's own card: its id and PR before where it is, as a long stack title can be cut.
@@ -430,26 +434,22 @@ public enum QueuePanel {
             card["kind"] = .string(capitalized(r))
             var meta = ""
             if r == "review" {
-                var parts: [String] = []
-                let checks = str(o, "checks")
-                let explain = o["checks_explain"]?.objectValue ?? [:]
-                let explained = (checks == "fail" || checks == "pass") && !explain.isEmpty
-                    && explain["cleared"]?.boolValue != true && !(explain["headline"]?.stringValue ?? "").isEmpty
-                parts.append(explained ? explain["headline"]?.stringValue ?? ""
-                    : checks == "pass" ? "Checks pass" : checks == "fail" ? "Checks failing"
-                    : checks == "none" ? "No checks" : str(o, "reason"))
-                if explained { card["checks_explain"] = .object(explain) }
-                let verdict = Queue.verdictLabel(str(o, "verdict"))
-                if !verdict.isEmpty {
-                    if checks == "pass" && !explained { parts[0] = "Checks passed" }
-                    let model = str(o, "review_model")
-                    parts.append(model.isEmpty ? "reviewed by agent: \(verdict)" : "reviewed by agent (\(model)): \(verdict)")
-                    card["signoff"] = .string(str(o, "verdict_text"))
-                    card["verdict"] = .string(str(o, "verdict"))
+                // How it was verified, in a line. What's wrong with its checks
+                // starts it; the rest that needs a look has lines of its own.
+                let how = card["verification"]?.objectValue ?? [:]
+                let unclear = Queue.checksException(o)
+                var exceptions = (how["exceptions"]?.arrayValue ?? []).compactMap(\.stringValue)
+                if !unclear.isEmpty && exceptions.first == unclear { exceptions.removeFirst() }
+                if !exceptions.isEmpty { card["exceptions"] = .array(exceptions.map { .string($0) }) }
+                var parts = [str(o, "checks").isEmpty ? str(o, "reason") : unclear, str(how, "summary")]
+                let verdict = str(o, "verdict")
+                if !Queue.verdictLabel(verdict).isEmpty {
+                    card["verdict"] = .string(verdict)
+                    // Feedback and a call left to you are acted on; an approval's
+                    // sign-off is in the item's drawer.
+                    if ["send_back", "needs_you"].contains(verdict) { card["signoff"] = .string(str(o, "verdict_text")) }
                 }
                 if !str(o, "lead_note").isEmpty { card["lead_note"] = .string(str(o, "lead_note")) }
-                // On its own line: a held accept's text has it too, but that text can be cut.
-                if !str(o, "weakened_text").isEmpty { card["weakened"] = .string(str(o, "weakened_text")) }
                 if !str(o, "diff").isEmpty { parts.append(str(o, "diff")) }
                 parts.append(workerOf(o))
                 meta = parts.filter { !$0.isEmpty }.joined(separator: " · ")
@@ -516,19 +516,6 @@ public enum QueuePanel {
             if !next.isEmpty {
                 card["integration"] = .object(integ)
                 card["next"] = .object(next)
-            }
-            // The latest phase an agent approved: its verdict, cut to three
-            // lines, in the review card's callout.
-            let approved = (ready["phases"]?.arrayValue ?? []).compactMap(\.objectValue).last {
-                QueueVerdict(name: str($0, "verdict")) == .accept
-                    && !str($0, "verdict_text").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-            if let approved {
-                let lines = str(approved, "verdict_text").split(whereSeparator: \.isNewline).filter {
-                    !$0.trimmingCharacters(in: .whitespaces).isEmpty
-                }
-                card["signoff"] = .string(lines.prefix(3).joined(separator: "\n"))
-                card["verdict"] = .string(QueueVerdict.accept.rawValue)
             }
             sortedNeeds.append(.object(card))
             counts[onPr ? "pr_open" : "stack_ready", default: 0] += 1

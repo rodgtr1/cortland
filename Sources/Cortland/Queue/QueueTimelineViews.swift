@@ -390,18 +390,34 @@ final class QueueStepsView: NSView {
 }
 
 /// A part of the drawer in one row, its name and a few words of what's in it,
-/// that opens on a click. A thin line is above it.
+/// that opens on a click. The words are at the right edge, or under the name
+/// when both don't fit. A thin line is above it.
 final class QueueFoldRow: NSView {
+    private let name, words: NSTextField
+    private let head: QueuePressView
+    private var beside: [NSLayoutConstraint] = [], below: [NSLayoutConstraint] = []
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 0, let line = words.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 10_000)) else { return }
+        let fits = words.stringValue.isEmpty || name.frame.minX + name.intrinsicContentSize.width + 12 + ceil(line.width) <= bounds.width
+        guard fits == below.first?.isActive else { return }
+        NSLayoutConstraint.deactivate(fits ? below : beside)
+        NSLayoutConstraint.activate(fits ? beside : below)
+        super.layout()
+    }
+
     init(_ title: String, summary: String, open: Bool, content: [NSView], wide: Bool, toggle: @escaping () -> Void) {
+        name = QueueUI.label(title, style: .body, wide: wide, weight: .semibold, color: AppTheme.secondaryText, wraps: false)
+        name.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        words = QueueUI.label(open ? "" : summary, style: .secondary, wide: wide, color: AppTheme.secondaryText)
+        words.toolTip = nil
+        head = QueuePressView(onClick: toggle)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
         let divider = QueueDivider()
         let chevron = QueueStepMark(.fold(open: open), size: 16)
-        let name = QueueUI.label(title, style: .body, wide: wide, weight: .semibold, color: AppTheme.secondaryText, wraps: false)
-        name.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        let words = QueueUI.label(open ? "" : summary, style: .secondary, wide: wide, color: AppTheme.secondaryText, wraps: false)
-        let head = QueuePressView(onClick: toggle)
         head.setAccessibilityLabel([title, open ? "" : summary].filter { !$0.isEmpty }.joined(separator: ", "))
         head.setAccessibilityExpanded(open)
         for v in [chevron, name, words] {
@@ -419,19 +435,63 @@ final class QueueFoldRow: NSView {
             head.leadingAnchor.constraint(equalTo: leadingAnchor),
             head.trailingAnchor.constraint(equalTo: trailingAnchor),
             chevron.leadingAnchor.constraint(equalTo: head.leadingAnchor),
-            chevron.centerYAnchor.constraint(equalTo: head.centerYAnchor),
+            chevron.centerYAnchor.constraint(equalTo: name.centerYAnchor),
             name.leadingAnchor.constraint(equalTo: chevron.trailingAnchor, constant: 6),
             name.topAnchor.constraint(equalTo: head.topAnchor, constant: SidebarText.size(9)),
-            name.bottomAnchor.constraint(equalTo: head.bottomAnchor, constant: -SidebarText.size(9)),
-            words.leadingAnchor.constraint(greaterThanOrEqualTo: name.trailingAnchor, constant: 12),
-            words.trailingAnchor.constraint(equalTo: head.trailingAnchor),
-            words.firstBaselineAnchor.constraint(equalTo: name.firstBaselineAnchor),
             body.topAnchor.constraint(equalTo: head.bottomAnchor),
             body.leadingAnchor.constraint(equalTo: leadingAnchor),
             body.trailingAnchor.constraint(equalTo: trailingAnchor),
             body.bottomAnchor.constraint(equalTo: bottomAnchor, constant: open ? -SidebarText.size(14) : 0),
         ] + (open ? content : []).map { $0.widthAnchor.constraint(equalTo: body.widthAnchor) })
         if !open { body.heightAnchor.constraint(equalToConstant: 0).isActive = true }
+        beside = [
+            name.bottomAnchor.constraint(equalTo: head.bottomAnchor, constant: -SidebarText.size(9)),
+            words.leadingAnchor.constraint(greaterThanOrEqualTo: name.trailingAnchor, constant: 12),
+            words.trailingAnchor.constraint(equalTo: head.trailingAnchor),
+            words.firstBaselineAnchor.constraint(equalTo: name.firstBaselineAnchor),
+        ]
+        below = [
+            words.topAnchor.constraint(equalTo: name.bottomAnchor, constant: 2),
+            words.leadingAnchor.constraint(equalTo: name.leadingAnchor),
+            words.trailingAnchor.constraint(equalTo: head.trailingAnchor),
+            words.bottomAnchor.constraint(equalTo: head.bottomAnchor, constant: -SidebarText.size(9)),
+        ]
+        NSLayoutConstraint.activate(beside)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
+/// A line of "How this was verified": its mark, its text, and the links to what
+/// it's about at the right edge, or under the text when both don't fit.
+final class QueueVerifiedLine: NSView {
+    init(mark: String, text: String, links: [NSView], wide: Bool) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let (glyph, color): (String, NSColor) = switch mark {
+        case "ok": ("\u{2713}", AppTheme.success)
+        case "bad": ("\u{2715}", AppTheme.error)
+        case "ask": ("?", AppTheme.warning)
+        default: ("\u{2022}", AppTheme.secondaryText)
+        }
+        let sign = QueueUI.label(glyph, style: .body, wide: wide, weight: .semibold, color: color, wraps: false)
+        let said = QueueUI.label(text, style: .body, wide: wide)
+        let row = QueueUI.hstack(links, spacing: 12)
+        // Its frame is set by hand, and is nothing until the first layout.
+        for o in [NSLayoutConstraint.Orientation.horizontal, .vertical] { row.setClippingResistancePriority(.defaultLow, for: o) }
+        let line = links.isEmpty ? said : QueueTextWithButton(said, button: row, atEnd: true)
+        for v in [sign, line] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            sign.leadingAnchor.constraint(equalTo: leadingAnchor),
+            sign.topAnchor.constraint(equalTo: topAnchor),
+            line.leadingAnchor.constraint(equalTo: leadingAnchor, constant: SidebarText.size(18)),
+            line.trailingAnchor.constraint(equalTo: trailingAnchor),
+            line.topAnchor.constraint(equalTo: topAnchor),
+            line.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

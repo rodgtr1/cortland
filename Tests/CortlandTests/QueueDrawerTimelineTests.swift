@@ -231,11 +231,10 @@ final class QueueDrawerTimelineTests: XCTestCase {
             XCTAssertEqual(time.textColor, AppTheme.secondaryText)
 
             // The long text under them, in order and closed; then the fields, then the buttons.
-            XCTAssertEqual(folds(vc).map { labels($0) }, [["Original request"], ["Done when"], ["Report"], ["Evidence", "1 file"],
-                                                         ["Agent review", "send it back"], ["Checks", "passed"]])
+            XCTAssertEqual(folds(vc).map { labels($0) }, [["Original request"], ["Done when"], ["How this was verified"]])
             let more = try XCTUnwrap(SidebarPanelFixtures.all(drawer(vc), NSButton.self).first { $0.title == "\u{22EF}" })
             let field = try XCTUnwrap(SidebarPanelFixtures.all(drawer(vc), NSTextField.self).first { $0.stringValue == "Worker" })
-            let order = try [headline, steps, folds(vc)[0], folds(vc)[5], field, more].map { try top($0, vc) }
+            let order = try [headline, steps, folds(vc)[0], folds(vc)[2], field, more].map { try top($0, vc) }
             XCTAssertEqual(order, order.sorted(), "wide \(wide)")
             XCTAssertFalse(labels(drawer(vc)).contains { $0.contains("What came of it.") })
             try snapshot(vc, "running-\(wide ? "tab" : "sidebar")")
@@ -273,19 +272,21 @@ final class QueueDrawerTimelineTests: XCTestCase {
                            ["1 earlier round", "Worker finished its work", "Checks passed", "Reviewer sent it back", "Worker fixed it"])
             // Nothing more to say: a click does nothing.
             XCTAssertEqual(SidebarPanelFixtures.all(try row(vc, "Checks"), QueuePressView.self).first?.accessibilityRole(), .staticText)
-            try click(try fold(vc, "Report"))
+            try click(try fold(vc, "How this was verified"))
             layOut(vc)
-            XCTAssertTrue(labels(try fold(vc, "Report")).contains("What came of it."))
-            try click(try fold(vc, "Checks"))
-            layOut(vc)
-            XCTAssertEqual(labels(try fold(vc, "Checks")), ["Checks", "Checks: pass", "app · passed"])
+            for link in ["Read report", "Output"] {
+                try XCTUnwrap(SidebarPanelFixtures.all(drawer(vc), NSButton.self).first { $0.title == link }).performClick(nil)
+                layOut(vc)
+            }
+            XCTAssertTrue(labels(try fold(vc, "How this was verified")).contains("What came of it."))
+            XCTAssertEqual(labels(try XCTUnwrap(named(drawer(vc), "queueVerified-cortland"))), ["Cortland ran", "\u{2713}", "Checks passed", "app · passed"])
             try snapshot(vc, "opened-\(wide ? "tab" : "sidebar")")
 
             // A refresh, one that lands during a press, and the clock keep what's open and where it's scrolled.
             let scroll = try XCTUnwrap(try row(vc, "Worker fixed it").enclosingScrollView)
             let open = labels(drawer(vc)), y = scroll.contentView.bounds.minY
             XCTAssertGreaterThan(y, 0)
-            let old = try fold(vc, "Report")
+            let old = try fold(vc, "How this was verified")
             vc.model.refresh()
             layOut(vc)
             XCTAssertNil(old.window, "rebuilt")
@@ -295,7 +296,7 @@ final class QueueDrawerTimelineTests: XCTestCase {
             XCTAssertEqual(labels(drawer(vc)), open)
             XCTAssertEqual(scroll.contentView.bounds.minY, y, accuracy: 0.5)
 
-            let pressed = try fold(vc, "Report")
+            let pressed = try fold(vc, "How this was verified")
             try click(pressed) {
                 XCTAssertTrue(vc.model.held)
                 vc.model.refresh()
@@ -480,7 +481,7 @@ final class QueueDrawerTimelineTests: XCTestCase {
         for wide in [false, true] {
             let (vc, _) = open(item, wide: wide)
             let verdict = try XCTUnwrap(named(drawer(vc), "queueFullWidth-queueDrawerVerdict"))
-            XCTAssertEqual(labels(verdict), ["\u{2713} Agent approved it", "Reviewed by opus · round 2 · checks passed", "Looks right."])
+            XCTAssertEqual(labels(verdict), ["\u{2713} Agent approved it"])
             let warning = try XCTUnwrap(SidebarPanelFixtures.all(drawer(vc), NSTextField.self).first { $0.stringValue.contains("a.py:12") })
             for title in ["Accept", "Send back\u{2026}", "Drop", "\u{22EF}"] { XCTAssertEqual(buttons(vc, title).count, 1, title) }
             let order = try [verdict, warning, buttons(vc, "Accept")[0], rows(vc)[0], folds(vc)[0]].map { try top($0, vc) }
@@ -546,8 +547,11 @@ final class QueueDrawerTimelineTests: XCTestCase {
                 layOut(vc)
             }
             try evidence()
-            let row = try fold(vc, "Evidence")
-            XCTAssertEqual(SidebarPanelFixtures.all(row, NSButton.self).map(\.title), ["log.txt"], "open")
+            func files() -> [String] {
+                named(drawer(vc), "queueVerifiedContent-evidence").map { SidebarPanelFixtures.all($0, NSButton.self).map(\.title) } ?? []
+            }
+            let row = try fold(vc, "How this was verified")
+            XCTAssertEqual(files(), ["log.txt"], "open")
             let scroll = try XCTUnwrap(row.enclosingScrollView)
             XCTAssertGreaterThan(scroll.contentView.bounds.minY, 100)
             XCTAssertTrue(scroll.contentView.bounds.intersects(row.convert(row.bounds, to: scroll.contentView)))
@@ -555,9 +559,9 @@ final class QueueDrawerTimelineTests: XCTestCase {
             // Closed by hand, the button opens it again.
             try click(row)
             layOut(vc)
-            XCTAssertEqual(SidebarPanelFixtures.all(try fold(vc, "Evidence"), NSButton.self).count, 0)
+            XCTAssertEqual(files(), [])
             try evidence()
-            XCTAssertEqual(SidebarPanelFixtures.all(try fold(vc, "Evidence"), NSButton.self).count, 1)
+            XCTAssertEqual(files(), ["log.txt"])
         }
     }
 
@@ -572,7 +576,7 @@ final class QueueDrawerTimelineTests: XCTestCase {
         XCTAssertEqual((named(drawer(vc), "queueDrawerHeadline") as? NSTextField)?.stringValue, "Revising (round 3) · 1h 16m")
         XCTAssertTrue(labels(vc.content).contains("q8abc · Revising (round 3) · 1h 16m"))
         XCTAssertNil(named(drawer(vc), "queueFullWidth-queueSteps"))
-        XCTAssertEqual(folds(vc).count, 6)
+        XCTAssertEqual(folds(vc).count, 3)
     }
 
     // MARK: - The words

@@ -1065,6 +1065,8 @@ sys.exit(1)
         XCTAssertEqual([it.acceptedCommit, it.acceptedBy, it.reviewedCommit, it.publishedCommit], [tip, "you", accepted, tip])
         let entry = (Queue.readReviews(Queue.queueDir(repo.path), id).last)?.objectValue
         XCTAssertEqual(entry?["action"]?.stringValue, "fix_accepted")
+        let how = (try ctlJSON(["queue", "show", id], in: repo) as? [String: Any])?["verification"] as? [String: Any]
+        XCTAssertTrue((how?["exceptions"] as? [String])?.contains("Commits since \(accepted.prefix(7)) are from a fix, not reviewed") == true, "\(how ?? [:])")
         XCTAssertTrue(entry?["text"]?.stringValue?.contains("1 commit from a fix you accepted, not reviewed") == true)
         XCTAssertNotEqual(try integration(repo, id, refresh: true)["status"] as? String, "fix_commits")
 

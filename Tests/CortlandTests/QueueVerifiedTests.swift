@@ -1,0 +1,532 @@
+import AppKit
+import CortlandCore
+import CortlandDaemonProtocol
+import XCTest
+@testable import Cortland
+
+/// How work was verified, on the card, in the drawer and on a stack's card
+/// (cortland-linux's queue_ui_tests, howItWasVerified and those after it).
+/// cortlandd is a fake request function that says it as the real one does.
+/// Each picture is saved in cortland-queue-verified under the temporary
+/// folder, with the heights in heights.tsv.
+@MainActor
+final class QueueVerifiedTests: XCTestCase {
+    private typealias Object = [String: JSONValue]
+
+    @MainActor
+    private final class Daemon {
+        var items: [[String: Any]] = []
+        var stacks: [[String: Any]] = []
+        var shown: [String: Any] = [:]
+
+        var send: QueuePanelModel.Send {
+            { [unowned self] request, reply in
+                MainActor.assumeIsolated {
+                    switch request["action"] as? String ?? "" {
+                    case "queue_list":
+                        reply(["ok": true, "result": ["root": "/r/repo", "items": self.items, "stacks": self.stacks,
+                                                      "proposals": [] as [Any], "errors": [] as [Any]] as [String: Any]])
+                    case "queue_status": reply(["ok": true, "result": ["running": true, "sandboxed": true, "gh": true]])
+                    case "queue_show": reply(["ok": true, "result": ["item": self.shown]])
+                    default: reply(["ok": true, "result": [:] as [String: Any]])
+                    }
+                }
+            }
+        }
+    }
+
+    private var windows: [NSWindow] = []
+    private var daemons: [Daemon] = []
+
+    override func tearDown() async throws {
+        windows.forEach { $0.orderOut(nil) }
+        windows = []
+        daemons = []
+    }
+
+    // MARK: - An item
+
+    private static let head = "5fb73d5c0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+    private static let model = "gemini-4-neon-medium"
+    private static let signoff = "Accepted. Each step now says how long it took, and the running one counts up from its own start. I read the "
+        + "diff against the spec, ran the suites it names on the branch, and tried the drawer at both widths. The times add up to the item's "
+        + "own, also over a restart. No tests were removed or skipped. One small thing for later: the tooltip repeats the step's name."
+    private static let report = "Done, and committed. Every step in the drawer now says how long it took.\n\n- The running step counts up.\n"
+        + "- Earlier rounds fold into one row.\n\nChecks pass, and both files are in the evidence folder."
+
+    /// In review, its checks passed and approved, as queue_show has it.
+    private func approved(_ more: [String: Any] = [:], without: [String] = []) -> [String: Any] {
+        let names = ["build", "app", "queue", "queueui", "panel"]
+        let checks: [[String: Any]] = names.map { ["name": $0, "state": "passed", "output_tail": "\($0) ran\nok"] }
+        let steps: [[String: Any]] = [["key": "1", "state": "done", "text": "Worker finished its work", "ms": 1_080_000],
+                                      ["key": "2", "state": "done", "text": "Checks passed", "ms": 240_000],
+                                      ["key": "3", "state": "done", "text": "Reviewer approved it", "ms": 190_000],
+                                      ["key": "4", "state": "wait", "text": "Waiting for you", "ms": 60_000]]
+        var o: [String: Any] = [
+            "id": "qrev1", "title": "Say how long each step took", "state": "review", "checks": "pass", "worker": "claude --model opus",
+            "checks_explain": ["status": "pass", "headline": "Checks pass", "cleared": true, "current": true,
+                               "reason": "Every check passed on 5fb73d5c0a1b, the branch as it is."] as [String: Any],
+            "verdict": "accept", "verdict_label": "approved", "verdict_text": Self.signoff, "review_model": Self.model, "review_round": 1,
+            "review_head": Self.head, "diff": "+412 \u{2212}38", "branch": "queue/qrev1", "base": "main",
+            "spec": "Show each step's time.\n\n## Done when\n\nThe checks pass, and each step says its time.", "report": Self.report,
+            "reviews": [["round": 1, "verdict": "accept", "label": "approved", "text": Self.signoff, "by": "reviewer", "action": "for_you",
+                         "review_model": Self.model] as [String: Any]],
+            "checks_results": checks,
+            "check_attempts": [["outcome": "pass", "checks": checks, "evidence": ["revision": Self.head]] as [String: Any]],
+            "evidence": [["name": "before.txt", "path": "/tmp/none/before.txt", "kind": "text"], ["name": "after.txt", "path": "/tmp/none/after.txt", "kind": "text"]],
+            "timeline": ["headline": "Ready for you", "steps": steps] as [String: Any],
+        ]
+        for k in without { o[k] = nil }
+        return o.merging(more) { $1 }
+    }
+
+    private static let noReview = ["verdict", "verdict_label", "verdict_text", "review_model", "review_round", "review_head", "reviews"]
+
+    private var failed: [String: Any] {
+        approved(["checks": "fail", "checks_explain": [
+            "status": "fail", "tone": "danger", "headline": "1 new failure against the base", "cleared": false, "current": true,
+            "reason": "app: testTimes fails here and passes on the pinned base 4e5f60718293.",
+            "next": ["action": "review", "text": "The automatic round is used: send it back with what to fix, or retry or drop it."],
+        ] as [String: Any], "check_attempts": [["outcome": "fail", "checks": [["name": "build", "state": "passed"], ["name": "app", "state": "failed"]],
+                                                "evidence": ["revision": Self.head]] as [String: Any]],
+            "checks_results": [["name": "build", "state": "passed", "output_tail": "ok"], ["name": "app", "state": "failed", "output_tail": "testTimes failed"]]],
+                 without: Self.noReview)
+    }
+
+    private func sentBack(_ text: String) -> [String: Any] {
+        approved(["verdict": "send_back", "verdict_label": "send it back", "verdict_text": text, "review_round": 2,
+                  "reviews": [["round": 1, "verdict": "send_back", "label": "send it back", "text": "The first round's.", "action": "sent_back", "review_model": Self.model],
+                              ["round": 2, "verdict": "send_back", "label": "send it back", "text": text, "action": "for_you", "review_model": Self.model]] as [[String: Any]]])
+    }
+
+    // MARK: - The panel
+
+    private func panel(_ d: Daemon, wide: Bool, height: CGFloat = 1500) -> QueuePanelViewController {
+        daemons.append(d)
+        let m = QueuePanelModel(send: d.send, observeEvents: false)
+        m.debounce = 0
+        let vc = QueuePanelViewController(model: m, inTab: wide, boxes: QueueAnswerBoxes())
+        let size = NSSize(width: wide ? 1000 : 320, height: height)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentViewController = vc
+        window.setContentSize(size)
+        windows.append(window)
+        m.active = true
+        m.follow(directory: "/r/repo", paneId: "")
+        m.refresh()
+        layOut(vc)
+        return vc
+    }
+
+    private func layOut(_ vc: NSViewController) { for _ in 0..<4 { vc.view.layoutSubtreeIfNeeded() } }
+
+    private func card(_ vc: QueuePanelViewController) throws -> NSView {
+        try XCTUnwrap(SidebarPanelFixtures.all(vc.content, NSView.self).first { $0.layer?.cornerRadius == 12 })
+    }
+
+    private func drawer(_ vc: QueuePanelViewController) -> NSView { vc.view.subviews.last! }
+
+    private func drawerContent(_ vc: QueuePanelViewController) throws -> NSView {
+        let scroll = try XCTUnwrap(SidebarPanelFixtures.all(drawer(vc), NSScrollView.self).first { $0.documentView is QueueFlippedView })
+        return try XCTUnwrap(scroll.documentView?.subviews.first { $0 is NSStackView })
+    }
+
+    // MARK: - Pictures
+
+    private static let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-verified")
+
+    /// `view` as drawn, down to `height`, and that height in heights.tsv.
+    private func shot(_ view: NSView, _ vc: QueuePanelViewController, _ name: String, height: CGFloat) throws {
+        try FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+        vc.view.wantsLayer = true
+        vc.view.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+        let rep = try XCTUnwrap(vc.view.bitmapImageRepForCachingDisplay(in: vc.view.bounds))
+        vc.view.effectiveAppearance.performAsCurrentDrawingAppearance { vc.view.cacheDisplay(in: vc.view.bounds, to: rep) }
+        var at = view.convert(view.bounds, to: vc.view)
+        let scale = CGFloat(rep.pixelsWide) / vc.view.bounds.width
+        // The panel isn't flipped; a picture is.
+        at = NSRect(x: at.minX * scale, y: (vc.view.bounds.height - at.maxY) * scale, width: at.width * scale, height: height * scale)
+        let image = try XCTUnwrap(rep.cgImage?.cropping(to: at))
+        let png = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+        try png.write(to: Self.folder.appendingPathComponent("\(name).png"))
+        let file = Self.folder.appendingPathComponent("heights.tsv")
+        let was = ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n").filter { !$0.hasPrefix(name + "\t") }
+        try (was + ["\(name)\t\(Int(height.rounded()))"]).joined(separator: "\n").appending("\n").write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    /// Three accepted phases, the second with uncommitted changes left behind.
+    private var stackItems: [QueueItem] {
+        (1...3).map { n in
+            var it = QueueItem()
+            it.id = "qph\(n)a"
+            it.title = ["Phase 1: Keep each step's start", "Phase 2: Say how long each step took", "Phase 3: Fold earlier rounds"][n - 1]
+            it.state = .done
+            it.stack = "sone1"
+            it.checks = "pass"
+            it.verdict = "accept"
+            it.verdictText = Self.signoff
+            it.reviewModel = Self.model
+            it.acceptedBy = "you"
+            it.branch = "queue/qph\(n)a"
+            if n == 2 { it.worktreeNote = Queue.uncommittedNote }
+            return it
+        }
+    }
+
+    func testPictures() throws {
+        for wide in [false, true] {
+            let at = wide ? "full" : "sidebar"
+            for (name, item) in [("approved", approved()), ("sent-back", sentBack("The time is lost over a restart.\n\nKeep it on the item.")),
+                                 ("failed", failed), ("no-checks", approved(["checks": "none"], without: ["checks_explain", "checks_results", "check_attempts"]))] {
+                let d = Daemon()
+                d.items = [listed(item)]
+                d.shown = whole(item)
+                let vc = panel(d, wide: wide)
+                let c = try card(vc)
+                try shot(c, vc, "card-\(name)-\(at)", height: c.frame.height)
+                vc.openDrawer("qrev1")
+                layOut(vc)
+                try shot(drawer(vc), vc, "drawer-\(name)-\(at)", height: try drawerContent(vc).frame.height + 38)
+                try toggle(vc)
+                try shot(drawer(vc), vc, "drawer-\(name)-open-\(at)", height: try drawerContent(vc).frame.height + 38)
+                for part in ["checks", "review", "evidence", "report"] where link(vc, part) != nil { try press(vc, part) }
+                try shot(drawer(vc), vc, "drawer-\(name)-all-open-\(at)", height: min(1500, try drawerContent(vc).frame.height + 38))
+            }
+            let d = Daemon()
+            d.items = stackItems.map { Self.any(Queue.toJSON($0)) }
+            d.stacks = [["id": "sone1", "title": "Step times", "items": stackItems.map(\.id), "ready": ready()]]
+            let vc = panel(d, wide: wide)
+            let c = try card(vc)
+            try shot(c, vc, "stack-\(at)", height: c.frame.height)
+        }
+    }
+
+    private func ready() -> [String: Any] {
+        var r = QueueStackReady()
+        r.branch = "queue/qph3a"
+        r.base = "main"
+        r.phases = stackItems.map(\.id)
+        return Self.any(Queue.stackReadyJSON(r, items: stackItems))
+    }
+
+    private static func any(_ o: Object) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(o))) as? [String: Any] ?? [:]
+    }
+
+    // MARK: - As cortlandd says it
+
+    private static func object(_ o: [String: Any]) -> Object {
+        (try? JSONDecoder().decode(Object.self, from: JSONSerialization.data(withJSONObject: o))) ?? [:]
+    }
+
+    private static func verified(_ item: [String: Any], whole: Bool) -> [String: Any] {
+        let o = object(item)
+        return any(Queue.verification(o, last: o["check_attempts"]?.arrayValue?.last?.objectValue ?? [:], reviewMode: "suggest", whole: whole))
+    }
+
+    /// As queue_list has it: without what it would have to read.
+    private func listed(_ item: [String: Any]) -> [String: Any] {
+        var o = item
+        o["verification"] = Self.verified(item, whole: false)
+        for k in ["report", "reviews", "evidence", "checks_results", "check_attempts", "spec", "timeline"] { o[k] = nil }
+        return o
+    }
+
+    private func whole(_ item: [String: Any]) -> [String: Any] { item.merging(["verification": Self.verified(item, whole: true)]) { $1 } }
+
+    // MARK: - Looking at it
+
+    private func labels(_ v: NSView) -> [String] { SidebarPanelFixtures.all(v, NSTextField.self).map(\.stringValue).filter { !$0.isEmpty } }
+
+    private func named(_ v: NSView, _ id: String) -> NSView? {
+        SidebarPanelFixtures.all(v, NSView.self).first { $0.identifier?.rawValue == id }
+    }
+
+    private func row(_ vc: QueuePanelViewController) throws -> QueueFoldRow {
+        try XCTUnwrap(named(drawer(vc), "queueDrawerFold-verified") as? QueueFoldRow)
+    }
+
+    private func toggle(_ vc: QueuePanelViewController) throws {
+        XCTAssertEqual(try SidebarPanelFixtures.all(row(vc), QueuePressView.self).first?.accessibilityPerformPress(), true)
+        layOut(vc)
+    }
+
+    private func link(_ vc: QueuePanelViewController, _ part: String) -> NSButton? {
+        named(drawer(vc), "queueVerifiedOpen-\(part)") as? NSButton
+    }
+
+    private func press(_ vc: QueuePanelViewController, _ part: String) throws {
+        try XCTUnwrap(link(vc, part), part).performClick(nil)
+        layOut(vc)
+    }
+
+    private func opened(_ vc: QueuePanelViewController, _ part: String) -> NSView? { named(drawer(vc), "queueVerifiedContent-\(part)") }
+
+    private func open(_ item: [String: Any], wide: Bool, height: CGFloat = 1500, readOnly: Bool = false) -> QueuePanelViewController {
+        let d = Daemon()
+        d.items = [listed(item)]
+        d.shown = whole(item)
+        let vc = panel(d, wide: wide, height: height)
+        vc.openDrawer("qrev1", readOnly: readOnly)
+        layOut(vc)
+        return vc
+    }
+
+    private func color(_ text: String, in v: NSView) -> NSColor? {
+        SidebarPanelFixtures.all(v, NSTextField.self).first { $0.stringValue == text }?.textColor
+    }
+
+    // MARK: - Each case, on the card and in the drawer
+
+    private struct Case {
+        let name: String, item: [String: Any]
+        let meta: String        // the card's line
+        let closed: String      // the row's summary
+        let exceptions: [String]
+        let callout: [String]   // the drawer's, as the card's
+    }
+
+    func test_howItWasVerified() throws {
+        let approvedIt = "\u{2713} Agent approved it"
+        let rest = "+412 \u{2212}38 · opus"
+        let cases = [
+            Case(name: "accepted", item: approved(), meta: "5 checks passed · reviewed by Neon · \(rest)",
+                 closed: "5 checks passed · reviewed by Neon · 2 files", exceptions: [], callout: [approvedIt]),
+            Case(name: "sent back", item: sentBack("Handle <b>none</b>."), meta: "5 checks passed · reviewed by Neon · \(rest)",
+                 closed: "5 checks passed · reviewed by Neon · 2 files", exceptions: [], callout: ["Agent says send it back", "Handle <b>none</b>."]),
+            Case(name: "left to you", item: approved(["verdict": "needs_you", "verdict_label": "needs you", "verdict_text": "Is this the default?"], without: ["reviews"]),
+                 meta: "5 checks passed · \(rest)", closed: "5 checks passed · 2 files", exceptions: [],
+                 callout: ["Agent left the call to you", "Is this the default?"]),
+            Case(name: "failed checks", item: failed, meta: "1 new failure against the base · \(rest)", closed: "2 files",
+                 exceptions: ["1 new failure against the base"], callout: []),
+            Case(name: "no checks", item: approved(["checks": "none"], without: ["checks_explain", "checks_results", "check_attempts"]),
+                 meta: "No checks in this repo · reviewed by Neon · \(rest)", closed: "reviewed by Neon · 2 files",
+                 exceptions: ["No checks in this repo"], callout: [approvedIt]),
+            Case(name: "no reviewer", item: approved(without: Self.noReview), meta: "5 checks passed · \(rest)", closed: "5 checks passed · 2 files",
+                 exceptions: ["Not reviewed by an agent"], callout: []),
+            Case(name: "why no reviewer", item: approved(["reason": "no agent review: review_by changed"], without: Self.noReview),
+                 meta: "5 checks passed · \(rest)", closed: "5 checks passed · 2 files", exceptions: ["No agent review: review_by changed"], callout: []),
+            Case(name: "weakened tests", item: approved(["weakened_text": "Weakened tests: [a](b) skipped"]),
+                 meta: "5 checks passed · reviewed by Neon · \(rest)", closed: "5 checks passed · reviewed by Neon · 2 files",
+                 exceptions: ["Weakened tests: [a](b) skipped"], callout: [approvedIt]),
+            Case(name: "uncommitted", item: approved(["uncommitted": ["a.txt"]]), meta: "5 checks passed · reviewed by Neon · \(rest)",
+                 closed: "5 checks passed · reviewed by Neon · 2 files", exceptions: ["Uncommitted, so not on the branch: a.txt"], callout: [approvedIt]),
+        ]
+        for wide in [false, true] {
+            for c in cases {
+                let at = "\(c.name), wide \(wide)"
+                let vc = open(c.item, wide: wide)
+                let hasMeta = c.meta.hasPrefix(c.exceptions.first ?? "-")
+                let onCard = labels(try card(vc))
+                XCTAssertTrue(onCard.contains(c.meta), "\(at): \(onCard)")
+                for s in c.callout { XCTAssertTrue(onCard.contains(s), "\(at): \(onCard)") }
+                for e in c.exceptions {
+                    XCTAssertEqual(onCard.filter { $0.contains(e) }.count, 1, "\(at), once on the card: \(onCard)")
+                    if !hasMeta { XCTAssertEqual(color(e, in: try card(vc)), AppTheme.warning, at) }
+                }
+                XCTAssertFalse(onCard.contains(Self.signoff), at)
+
+                // Closed: the exceptions and what's to act on in view, the rest behind the row.
+                let shown = labels(drawer(vc))
+                XCTAssertEqual(labels(try row(vc)), ["How this was verified", c.closed], at)
+                XCTAssertEqual((named(drawer(vc), "queueFullWidth-queueDrawerVerdict")).map(labels) ?? [], c.callout, at)
+                for e in c.exceptions {
+                    XCTAssertEqual(shown.filter { $0.contains(e) }.count, 1, "\(at), once in the drawer: \(shown)")
+                    XCTAssertEqual(color(e, in: drawer(vc)), c.name == "failed checks" ? AppTheme.error : AppTheme.warning, at)
+                    let said = try XCTUnwrap(named(drawer(vc), "queueFullWidth-queueDrawerExceptions")), steps = try XCTUnwrap(named(drawer(vc), "queueFullWidth-queueSteps"))
+                    XCTAssertGreaterThan(said.frame.minY, steps.frame.maxY - 1, "above the steps: \(at)")
+                }
+                let why = "app: testTimes fails here and passes on the pinned base 4e5f60718293.\nNext: The automatic round is used: "
+                    + "send it back with what to fix, or retry or drop it."
+                XCTAssertEqual(shown.contains(why), c.name == "failed checks", at)
+                for gone in ["Report", "Evidence", "Agent review", "Checks", "TESTS", "Not reviewed"] { XCTAssertFalse(shown.contains(gone), "\(gone), \(at)") }
+                XCTAssertFalse(shown.contains { $0.hasPrefix("Reviewed by") }, at)
+
+                // Open: who did what, the summary gone, and each exception still said once.
+                try toggle(vc)
+                XCTAssertEqual(labels(try row(vc)).first, "How this was verified")
+                XCTAssertFalse(labels(try row(vc)).contains(c.closed), at)
+                for e in c.exceptions { XCTAssertEqual(labels(drawer(vc)).filter { $0.contains(e) }.count, 1, at) }
+            }
+        }
+        // Open, as the row reads.
+        let vc = open(approved(), wide: true)
+        try toggle(vc)
+        XCTAssertEqual(labels(try row(vc)), ["How this was verified", "Cortland ran", "\u{2713}", "5 checks passed", "Reviewer", "\u{2713}",
+                                             "\(Self.model) approved 5fb73d5", "Worker reported", "\u{2022}", "2 files, and its report"])
+        XCTAssertEqual(SidebarPanelFixtures.all(try row(vc), NSButton.self).map(\.title), ["Output", "Read review", "Files", "Read report"])
+
+        // Being reviewed: not yours yet, so no card, and nothing to know.
+        let reviewing = open(approved(["agent_review": "reviewing"], without: ["verdict", "verdict_label", "verdict_text", "reviews"]), wide: false)
+        XCTAssertEqual(reviewing.model.view["needs"]?.arrayValue?.count, 0)
+        XCTAssertEqual(labels(try row(reviewing)), ["How this was verified", "5 checks passed · Neon reviewing\u{2026} · 2 files"])
+        XCTAssertNil(named(drawer(reviewing), "queueFullWidth-queueDrawerExceptions"))
+        XCTAssertNil(named(drawer(reviewing), "queueFullWidth-queueDrawerVerdict"))
+    }
+
+    // MARK: - The links
+
+    func test_verifiedLinksOpenWhatTheyName() throws {
+        let names = [("checks", "Output", "Hide output"), ("review", "Read review", "Hide review"), ("evidence", "Files", "Hide files"),
+                     ("report", "Read report", "Hide report")]
+        for wide in [false, true] {
+            for (part, title, hide) in names {
+                // Two clicks from the drawer: the row, then its link.
+                let vc = open(sentBack("Whole feedback."), wide: wide, height: 330)
+                try toggle(vc)
+                XCTAssertEqual(link(vc, part)?.title, title)
+                XCTAssertNil(opened(vc, part))
+                try press(vc, part)
+                let content = try XCTUnwrap(opened(vc, part), part)
+                XCTAssertEqual(link(vc, part)?.title, hide)
+                for (other, _, _) in names where other != part { XCTAssertNil(opened(vc, other), "\(other) with \(part)") }
+
+                // Right under its line, and scrolled into view.
+                let line = try XCTUnwrap(sequence(first: try XCTUnwrap(link(vc, part)) as NSView, next: \.superview).first { $0 is QueueVerifiedLine })
+                let siblings = try XCTUnwrap(line.superview as? NSStackView).arrangedSubviews
+                XCTAssertTrue(siblings[try XCTUnwrap(siblings.firstIndex(of: line)) + 1] === content, part)
+                let clip = try XCTUnwrap(content.enclosingScrollView).contentView
+                XCTAssertGreaterThan(clip.bounds.minY, 0, part)
+                let at = content.convert(content.bounds, to: clip)
+                XCTAssertTrue(at.minY >= clip.bounds.minY - 1 && at.minY < clip.bounds.maxY, "\(part): \(at) in \(clip.bounds)")
+                XCTAssertTrue(at.maxY <= clip.bounds.maxY + 1 || at.height > clip.bounds.height - 60, "\(part): \(at) in \(clip.bounds)")
+
+                let said = labels(content), titles = SidebarPanelFixtures.all(content, NSButton.self).map(\.title)
+                switch part {
+                case "checks":
+                    for check in ["build", "app", "queue", "queueui", "panel"] {
+                        XCTAssertTrue(said.contains("\(check) · passed") && said.contains("\(check) ran\nok"), "\(said)")
+                    }
+                case "review":
+                    XCTAssertEqual(said, ["Review 1 (\(Self.model)) · send it back · sent back by itself", "The first round's.",
+                                          "Review 2 (\(Self.model)) · send it back · left for you", "Whole feedback."])
+                case "evidence": XCTAssertEqual(titles, ["before.txt", "after.txt"])
+                default: XCTAssertTrue(said.contains { $0.hasPrefix("Done, and committed.") }, "\(said)")
+                }
+
+                // A refresh keeps it open; the link again hides it.
+                vc.model.refresh()
+                layOut(vc)
+                XCTAssertNotNil(opened(vc, part))
+                try press(vc, part)
+                XCTAssertNil(opened(vc, part))
+                XCTAssertEqual(link(vc, part)?.title, title)
+            }
+        }
+        // Why the checks failed is with them while they're open, not twice.
+        let vc = open(failed, wide: false)
+        func whys() -> Int { labels(drawer(vc)).filter { $0.hasPrefix("app: testTimes fails here") }.count }
+        XCTAssertEqual(whys(), 1)
+        try toggle(vc)
+        XCTAssertEqual(whys(), 1)
+        try press(vc, "checks")
+        XCTAssertEqual(whys(), 1)
+        XCTAssertTrue(labels(try XCTUnwrap(opened(vc, "checks"))).contains("testTimes failed"))
+    }
+
+    // MARK: - Past runs, and items with less to say
+
+    func test_verifiedInPastRuns() throws {
+        let item = approved(["state": "done", "accepted_by": "you", "reviewed_commit": Self.head, "checks_explain": [
+            "status": "pass", "headline": "Checks passed on an earlier commit", "reason": "Moved.", "cleared": false, "current": false,
+            "next": ["action": "recheck", "label": "Recheck"]] as [String: Any]])
+        for wide in [false, true] {
+            let vc = open(item, wide: wide, readOnly: true)
+            XCTAssertEqual(labels(try row(vc)), ["How this was verified", "reviewed by Neon · 2 files"])
+            let exceptions = try XCTUnwrap(named(drawer(vc), "queueFullWidth-queueDrawerExceptions"))
+            XCTAssertEqual(labels(exceptions), ["Checks passed on an earlier commit", "Commits since 5fb73d5 are from a fix, not reviewed"], "and no next step")
+            XCTAssertNil(named(drawer(vc), "queueFullWidth-queueDrawerVerdict"))
+            try toggle(vc)
+            XCTAssertTrue(labels(try row(vc)).contains("5 checks passed on 5fb73d5"))
+            for part in ["checks", "review", "evidence", "report"] {
+                try press(vc, part)
+                XCTAssertNotNil(opened(vc, part), part)
+            }
+            XCTAssertTrue(labels(try XCTUnwrap(opened(vc, "review"))).contains(Self.signoff))
+            let buttons = SidebarPanelFixtures.all(drawer(vc), NSButton.self).map(\.title)
+            XCTAssertFalse(buttons.contains("Recheck") || buttons.contains("Accept"), "\(buttons)")
+        }
+    }
+
+    func test_verifiedWithLessToSay() throws {
+        // From an older cortlandd, which doesn't say how it was verified.
+        func old(_ item: [String: Any], wide: Bool) -> QueuePanelViewController {
+            let d = Daemon()
+            d.items = [item]
+            d.shown = item
+            let vc = panel(d, wide: wide)
+            vc.openDrawer("qrev1")
+            layOut(vc)
+            return vc
+        }
+        for wide in [false, true] {
+            // Everything still opens; only the summary is missing.
+            var vc = old(approved(["weakened_text": "Weakened tests: a skipped"]), wide: wide)
+            XCTAssertTrue(labels(try card(vc)).contains("Checks passed · reviewed by Neon · +412 \u{2212}38 · opus"))
+            XCTAssertEqual(labels(try row(vc)), ["How this was verified"])
+            XCTAssertTrue(labels(drawer(vc)).contains("Weakened tests: a skipped"))
+            try toggle(vc)
+            for part in ["checks", "review", "evidence", "report"] {
+                try press(vc, part)
+                XCTAssertNotNil(opened(vc, part), part)
+            }
+            // No checks, with an empty list of exceptions, and with none at all.
+            for told in [["summary": "", "exceptions": [] as [Any]], [:]] as [[String: Any]] {
+                vc = old(["id": "qrev1", "title": "R", "state": "review", "checks": "none", "verification": told], wide: wide)
+                XCTAssertTrue(labels(try card(vc)).contains { $0.hasPrefix("No checks in this repo") })
+                XCTAssertNil(named(drawer(vc), "queueDrawerFold-verified"))
+            }
+            // Finished long ago: no review, then no report either.
+            vc = old(["id": "qrev1", "title": "R", "state": "done", "checks": "pass", "report": "Did it."], wide: wide)
+            XCTAssertNil(named(drawer(vc), "queueFullWidth-queueDrawerExceptions"))
+            try toggle(vc)
+            XCTAssertEqual(SidebarPanelFixtures.all(try row(vc), NSButton.self).map(\.title), ["Output", "Read report"])
+            vc = open(["id": "qrev1", "title": "R", "state": "done", "checks": "pass", "accepted_by": "you"], wide: wide)
+            XCTAssertEqual(labels(try row(vc)), ["How this was verified", "Checks passed"])
+            try toggle(vc)
+            XCTAssertTrue(labels(try row(vc)).contains("No report"))
+            // Its review's text, from before each was kept.
+            vc = open(approved(without: ["reviews"]), wide: wide)
+            try toggle(vc)
+            try press(vc, "review")
+            XCTAssertEqual(labels(try XCTUnwrap(opened(vc, "review"))), ["\(Self.model): approved", Self.signoff])
+            // Nothing was done yet: no row.
+            vc = open(["id": "qrev1", "title": "R", "state": "draft", "spec": "Do it."], wide: wide)
+            XCTAssertNil(named(drawer(vc), "queueDrawerFold-verified"))
+        }
+    }
+
+    // MARK: - A stack's card
+
+    func test_stackReadySaysItsExceptions() throws {
+        func card(_ ready: [String: Any], wide: Bool) throws -> [String] {
+            let d = Daemon()
+            d.items = stackItems.map { Self.any(Queue.toJSON($0)) }
+            d.stacks = [["id": "sone1", "title": "Step times", "items": stackItems.map(\.id), "ready": ready]]
+            return labels(try self.card(panel(d, wide: wide)))
+        }
+        func ready(_ change: (inout [QueueItem]) -> Void) -> [String: Any] {
+            var items = stackItems
+            change(&items)
+            var r = QueueStackReady()
+            r.phases = items.map(\.id)
+            return Self.any(Queue.stackReadyJSON(r, items: items, reviewMode: "suggest"))
+        }
+        for wide in [false, true] {
+            var said = try card(ready { $0[1].reviewedCommit = Self.head }, wide: wide)
+            XCTAssertEqual(said.suffix(2), ["Phase 2: Commits since 5fb73d5 are from a fix, not reviewed", "Phase 2: Uncommitted changes left in its worktree"])
+            XCTAssertTrue(said.contains("3 phases accepted"), "its line doesn't count them again: \(said)")
+            XCTAssertFalse(said.contains { $0.contains("Agent approved it") || $0.contains("Accepted. Each step") }, "\(said)")
+            // One that every phase has is said once.
+            said = try card(ready { items in for i in items.indices { items[i].checks = "none" } }, wide: wide)
+            XCTAssertEqual(said.suffix(2), ["No checks in this repo", "Phase 2: Uncommitted changes left in its worktree"])
+            // From an older cortlandd, whose phases have none.
+            var old = ready { _ in }
+            old["phases"] = stackItems.map { ["id": $0.id] }
+            said = try card(old, wide: wide)
+            XCTAssertEqual(said.last, "Phase 2 · Say how long each step took: uncommitted changes")
+        }
+    }
+}

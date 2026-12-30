@@ -468,11 +468,13 @@ extension Queue {
     /// queue_list's stacks[].ready (stacks[].held for a held stack, `held`
     /// true): {branch, base, dismissed, open_fixes, held, phases: [{id, title,
     /// label ("1 · title"), branch, verdict, verdict_label, verdict_text,
-    /// accepted_by, finished}], fixes: [{id, title, state, fix_of,
+    /// accepted_by, finished, exceptions}], fixes: [{id, title, state, fix_of,
     /// from_review, open, and on a held stack's pending draft: pending,
-    /// reason}], uncommitted: [{id, label}]}. With a PR opened from the card:
+    /// reason}], uncommitted: [{id, label}], exceptions}. A phase's exceptions
+    /// are its verification's, with `reviewMode` for one that names no review;
+    /// one every phase has is the stack's. With a PR opened from the card:
     /// pr_url, pr_number, pr_current. cortlandd adds what git knows.
-    public static func stackReadyJSON(_ r: QueueStackReady, items: [QueueItem]) -> [String: JSONValue] {
+    public static func stackReadyJSON(_ r: QueueStackReady, items: [QueueItem], reviewMode: String = "") -> [String: JSONValue] {
         let byId = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var fromReview: Set<String> = []
         for it in items { fromReview.formUnion(it.followups) }
@@ -490,6 +492,8 @@ extension Queue {
             put("accepted_by", it.acceptedBy)
             put("accepted_commit", it.acceptedCommit)
             put("finished", it.finished)
+            let how = verification(toJSON(it), last: [:], reviewMode: it.review.isEmpty ? reviewMode : it.review, whole: false)
+            if let but = how["exceptions"]?.arrayValue, !but.isEmpty { o["exceptions"] = .array(but) }
             phases.append(.object(o))
             if it.worktreeNote.hasPrefix(uncommittedNote) {
                 uncommitted.append(.object(["id": .string(id), "label": .string("Phase \(n + 1) · \(withoutPhase(it.title))")]))
@@ -518,11 +522,23 @@ extension Queue {
             if !it.acceptedCommit.isEmpty { f["accepted_commit"] = .string(it.acceptedCommit) }
             fixes.append(.object(f))
         }
+        // What's true of every phase ("No checks in this repo") is said once, of the stack.
+        func exceptions(_ phase: JSONValue) -> [JSONValue] { phase.objectValue?["exceptions"]?.arrayValue ?? [] }
+        let shared = phases.count < 2 ? [] : exceptions(phases[0]).filter { e in phases.allSatisfy { exceptions($0).contains(e) } }
+        if !shared.isEmpty {
+            phases = phases.map { phase in
+                var o = phase.objectValue ?? [:]
+                let own = exceptions(phase).filter { !shared.contains($0) }
+                o["exceptions"] = own.isEmpty ? nil : .array(own)
+                return .object(o)
+            }
+        }
         var out: [String: JSONValue] = [
             "branch": .string(r.branch), "base": .string(r.base), "dismissed": .bool(r.dismissed),
             "open_fixes": .number(Double(r.openFixes.count)), "held": .bool(r.held), "phases": .array(phases),
             "fixes": .array(fixes), "uncommitted": .array(uncommitted),
         ]
+        if !shared.isEmpty { out["exceptions"] = .array(shared) }
         if !r.commit.isEmpty { out["commit"] = .string(r.commit) }
         if !r.prUrl.isEmpty {
             out["pr_url"] = .string(r.prUrl)
