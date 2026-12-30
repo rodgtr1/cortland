@@ -73,7 +73,7 @@ final class QueuePressTests: XCTestCase {
         m.debounce = 0
         m.active = true
         m.follow(directory: "/r/repo", paneId: "")
-        pump()
+        pump { !m.isSwitching }
         return m
     }
 
@@ -95,6 +95,14 @@ final class QueuePressTests: XCTestCase {
     }
 
     private func pump(_ time: TimeInterval = 0.05) { RunLoop.main.run(until: Date() + time) }
+
+    /// As above, then until `done`, for 5 seconds at most: on a busy Mac what's
+    /// queued on the main thread can take longer than a fixed wait.
+    private func pump(until done: () -> Bool) {
+        pump()
+        let end = Date() + 5
+        while !done(), Date() < end { pump(0.01) }
+    }
 
     private func title(_ m: QueuePanelModel) -> String? { m.itemsById["q1"]?["title"]?.stringValue }
 
@@ -123,7 +131,7 @@ final class QueuePressTests: XCTestCase {
         XCTAssertEqual(changes, 0)
         m.setHeld(false)
         XCTAssertEqual(title(m), "One", "the click is still being delivered")
-        pump()
+        pump { title(m) == "Three" }
         XCTAssertEqual(title(m), "Three")
         XCTAssertEqual(changes, 1, "only the newest is shown")
     }
@@ -391,7 +399,7 @@ final class QueuePressTests: XCTestCase {
             d.items[0]["title"] = "Two"
             vc.model.refresh()
         }
-        pump()
+        pump { more.window == nil }
         XCTAssertNil(more.window, "the refresh was shown before the panes came")
         XCTAssertEqual(d.count("queue_lead_panes"), 1)
         XCTAssertEqual(opened.count, 0)
