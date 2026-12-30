@@ -279,6 +279,23 @@ final class DaemonServerTests: XCTestCase {
         XCTAssertLessThanOrEqual(count, 2, text)
     }
 
+    /// A pipe another thread is making isn't close-on-exec yet. Here the daemon
+    /// starts with such a descriptor, its 7.
+    func testTheChildInheritsNoDescriptorThatIsNotCloseOnExec() throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", #"exec 7</dev/null; exec "$0" "$@""#, Self.binary.path, "--socket", socketPath]
+        process.environment = daemonEnvironment()
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        daemon = process
+        try waitUntil("the daemon listens") { (try? DaemonSocket.connect(self.socketPath)).map { Darwin.close($0) } != nil }
+        let client = try client()
+        XCTAssertTrue(try spawn(client, "/bin/sh", ["-c", "[ -e /dev/fd/7 ] && echo has 7 end || echo closed end"]).ok)
+        let text = try client.output(containing: " end")
+        XCTAssertTrue(text.contains("closed end"), text)
+    }
+
     func testResizeReachesTheChild() throws {
         try startDaemon()
         let client = try client()
