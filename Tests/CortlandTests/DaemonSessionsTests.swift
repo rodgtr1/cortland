@@ -402,7 +402,10 @@ extension DaemonReattachTests {
         changes.createUncommittedChangesViewController(repositoryPath: root.path)
         let right = try XCTUnwrap(controller.splitPane(direction: .horizontal, command: ["/bin/cat"]))
         XCTAssertNotNil(controller.splitPane(direction: .vertical, pane: changes))
-        pause(0.1)
+        waitUntil("the panes are evenly split") {
+            guard case .split(_, _, let sizes)? = controller.layout else { return false }
+            return abs(sizes[0] - 0.5) < 0.005
+        }
         window.tabs.saveSession()
         let tree = SessionStore.load(from: sessionFile)?.tabs.first?.tree
         guard case .split(.row, let children, let sizes)? = tree else { return XCTFail("\(String(describing: tree))") }

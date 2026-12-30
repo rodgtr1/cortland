@@ -755,6 +755,8 @@ for line in sys.stdin:
         try waitUntil("the lead got the question") { self.leadTyped(leadPane).contains("Which colour") }
         try waitUntil("it's yours", timeout: 20) { self.item(repo, id).leadNote == "The lead didn't answer within 1s" }
         XCTAssertEqual(item(repo, id).leadAsked, "")
+        // Written after the item.
+        try waitUntil("it's recorded") { !self.answers(repo, id).isEmpty }
         let fallback = try XCTUnwrap(answers(repo, id).last)
         XCTAssertEqual(fallback["kind"] as? String, "fallback")
         XCTAssertEqual(fallback["by"] as? String, "Cortland")
