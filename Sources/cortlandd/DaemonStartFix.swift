@@ -10,6 +10,8 @@ import Foundation
 /// open pane of the fix's agent.
 struct QueueFixWatch {
     var unit = ""
+    /// The unit's.
+    var title = ""
     var item = QueueItem()
     var mark = ""
     var pane = ""
@@ -377,9 +379,13 @@ extension DaemonServer {
     static func queueFixesStarted(_ qdir: String, _ items: [QueueItem]) -> [(fix: QueueFixWatch, gone: Bool)] {
         items.filter { !$0.fixStarted.isEmpty && $0.state == .done && !$0.branch.isEmpty }.map { it in
             let unit = Queue.unitIdOf(it, items)
-            let gone = Queue.isStackId(unit) ? QI.stackOf(qdir, unit)?.dismissed == it.branch
-                : items.contains { $0.id == unit && $0.prDismissed == it.branch && $0.prDismissedCommit == it.acceptedCommit }
-            return (QueueFixWatch(unit: unit, item: it), gone)
+            if Queue.isStackId(unit) {
+                let stack = QI.stackOf(qdir, unit)
+                return (QueueFixWatch(unit: unit, title: stack?.title ?? "", item: it), stack?.dismissed == it.branch)
+            }
+            let own = items.first { $0.id == unit }
+            let gone = own?.prDismissed == it.branch && own?.prDismissedCommit == it.acceptedCommit
+            return (QueueFixWatch(unit: unit, title: own?.title ?? "", item: it), gone)
         }
     }
 
@@ -428,6 +434,8 @@ extension DaemonServer {
         } else {
             queueFixes[root, default: QueueFixes()].branches = branches
         }
+        let ofPanes = { (fixes: [String: QueueFixWatch]) in fixes.mapValues { [$0.pane, $0.unit, $0.title] } }
+        if ofPanes(was) != ofPanes(branches) { agentWorkSoon() }
         // Its next step is another one, in the list of every repository too.
         if committed { queueOverviewLook(root) }
         queueFixWatchNext(root)

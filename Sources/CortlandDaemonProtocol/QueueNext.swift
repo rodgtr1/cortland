@@ -466,6 +466,29 @@ public enum QueueNext {
         return mins < 60 ? "\(mins)m" : "\(mins / 60)h \(mins % 60 < 10 ? "0" : "")\(mins % 60)m"
     }
 
+    /// What an agent is doing, wherever it's said, from {text, since}:
+    /// "Running tests · 6m", the time from a minute on. Empty for nothing.
+    public static func doingText(_ doing: [String: JSONValue], nowMs: Int64) -> String {
+        let text = str(doing, "text")
+        guard !text.isEmpty, let ms = ownTime(doing, nowMs: nowMs), ms >= 60_000 else { return text }
+        return "\(text) · \(stepTime(ms))"
+    }
+
+    /// What a pane's agent is for, from cortlandd's `agent_work` for it:
+    /// "Fixing sswvc · <title>", "Working on …", "Reviewing …" or "Leads …", or
+    /// for a lead whose turn is over while its worker is at it "Leads qczcd ·
+    /// its worker is running tests · 6m". Empty when Cortland doesn't know.
+    public static func workForText(_ work: [String: JSONValue], nowMs: Int64) -> String {
+        let on = obj(work, "for"), id = str(on, "id"), title = str(on, "title")
+        let does = ["fixing": "Fixing", "working": "Working on", "reviewing": "Reviewing", "leads": "Leads"][str(on, "as")]
+        guard let does, !id.isEmpty else { return "" }
+        var out = "\(does) \(id)"
+        if let more = on["more"]?.intValue, more > 0 { out += " and \(more) more" }
+        let doing = doingText(obj(work, "worker"), nowMs: nowMs)
+        if !doing.isEmpty { return "\(out) · its worker is \(doing.prefix(1).lowercased())\(doing.dropFirst())" }
+        return title.isEmpty || title == id ? out : "\(out) · \(title)"
+    }
+
     private static func utc(_ format: String) -> DateFormatter {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")

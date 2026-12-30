@@ -820,6 +820,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     func detachDaemonControlClient() {
         let mirroredIds = daemonTaskIDs
         setQueueLeads(nil)
+        AgentWork.load(nil)
         NotificationCenter.default.post(name: .queueDoingChanged, object: nil)
         if !headless.all.isEmpty {
             headless = HeadlessWorkers()
@@ -953,6 +954,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// Internal for unit tests.
     func hydrateFromDaemonSnapshot(_ snapshot: [String: JSONValue]) {
         setQueueLeads(snapshot["queueLeads"])
+        AgentWork.load(snapshot["agentWork"])
         if let approvals = snapshot["approvals"]?.arrayValue {
             hydrateDaemonApprovals(approvals)
         }
@@ -1179,6 +1181,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case "queue_activity":
             NotificationCenter.default.post(name: .queueDoingChanged, object: event["root"]?.stringValue ?? "",
                                             userInfo: ["id": event["id"]?.stringValue ?? "", "doing": event["doing"]?.objectValue ?? [:]])
+
+        case "agent_work":
+            AgentWork.apply(event["panes"])
 
         case "queue_leads":
             setQueueLeads(event["leads"])

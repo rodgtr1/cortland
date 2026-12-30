@@ -692,6 +692,59 @@ final class QueueAllTests: XCTestCase {
         }
     }
 
+    /// Tests or a build a worker runs itself, as cortlandd has it in the item's
+    /// step: on its row and card in its own queue, and in All, with the run's
+    /// time. Then it's back to what the step was.
+    func test_rowsSayWhenAWorkerRunsTests() throws {
+        func run(_ d: Daemon, _ step: Object) {
+            let i = d.repos[Self.linux]!.items.firstIndex { $0["id"] as? String == "qsig1" }!
+            d.repos[Self.linux]!.items[i]["step"] = step
+            let j = d.entries[Self.linux]!.firstIndex { $0["id"] as? String == "qsig1" }!
+            d.entries[Self.linux]![j]["step"] = step
+        }
+        func step(_ text: String, _ since: String) -> Object {
+            ["text": text, "since": "2026-12-28T\(since):00Z", "began": "2026-12-28T11:48:00Z", "round": 1]
+        }
+        let title = "Sign-in message"
+        for wide in [false, true] {
+            let size = wide ? "wide" : "narrow"
+            QueueScope.shared.set(false)
+            let d = daemon()
+            run(d, step("Working", "11:48"))
+            let (vc, _) = host(d, wide: wide)
+            func here(_ text: String, _ name: String, _ line: UInt = #line) throws {
+                let said = texts(vc.view).filter { $0.contains("Working") || $0.contains("Running tests") || $0.contains("Building") }
+                XCTAssertFalse(said.isEmpty, line: line)
+                // The sidebar's rows have a step's words without its time, whatever it is.
+                let want = wide ? text : text.components(separatedBy: " · ")[0]
+                XCTAssertTrue(said.allSatisfy { $0.contains(" · " + want) }, "\(size): \(said)", line: line)
+                try save(vc.view, "worker-\(name)-here-\(size)")
+            }
+            func all(_ text: String, _ name: String, _ line: UInt = #line) throws {
+                let row = try XCTUnwrap(visible(vc.view, QueueAllRow.self).first { $0.entry.title == title })
+                XCTAssertEqual(row.entry.status, text, line: line)
+                XCTAssertTrue(texts(row).contains(text), "\(size): \(texts(row))", line: line)
+                try save(vc.view, "worker-\(name)-all-\(size)")
+            }
+            let says = [("tests", step("Running tests", "11:54"), "Running tests · 6m"), ("build", step("Building", "11:59"), "Building · 1m"),
+                        ("working", step("Working", "11:48"), "Working · 12m")]
+            try here("Working · 12m", "before")
+            for (name, now, text) in says {
+                run(d, now)
+                vc.here.model.refresh()
+                settle(vc.view)
+                try here(text, name)
+            }
+            vc.pick(all: true)
+            settle(vc.view)
+            for (name, now, text) in says {
+                run(d, now)
+                changed(vc, Self.linux)
+                try all(text, name)
+            }
+        }
+    }
+
     /// Its button, in a repository that isn't the focused one: that queue is
     /// read again first, the action goes there, and only when it's still the one
     /// shown. An update over someone else's push is confirmed in the drawer.

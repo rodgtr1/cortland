@@ -49,16 +49,23 @@ extension DaemonServer {
         checksLater.append { [weak self] in
             guard let self else { return }
             self.queueLeadsStale.remove(root)
-            let new = self.queueEnabled ? self.queueLeadWorkNow(root) : []
+            let items = self.queueEnabled ? Queue.loadItems(Queue.queueDir(root)) : []
+            let titles = Dictionary(items.filter { $0.state != .done && $0.state != .dropped }.map { ($0.id, $0.title) }) { a, _ in a }
+            if titles != self.queueTitles[root] ?? [:] {
+                self.queueTitles[root] = titles
+                self.agentWorkSoon()
+            }
+            let new = self.queueLeadWorkNow(root, items)
             guard new != self.queueLeadWork[root] ?? [] else { return }
             self.queueLeadWork[root] = new
+            self.agentWorkSoon()
             self.pushStateEvent(["kind": .string("queue_leads"), "leads": self.queueLeadsJSON()])
         }
     }
 
-    private func queueLeadWorkNow(_ root: String) -> [QueueLeadWork] {
+    private func queueLeadWorkNow(_ root: String, _ items: [QueueItem]) -> [QueueLeadWork] {
         let qdir = Queue.queueDir(root)
-        return Queue.leadWork(root: root, items: Queue.loadItems(qdir), stackTitle: { id in
+        return Queue.leadWork(root: root, items: items, stackTitle: { id in
             if case .success(let st) = Queue.loadStack(qdir, id) { return st.title }
             return ""
         }, leadPane: { it in

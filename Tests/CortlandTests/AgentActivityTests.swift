@@ -1,5 +1,7 @@
 @testable import Cortland
 @testable import CortlandIPCCore
+import CortlandCore
+import CortlandDaemonProtocol
 import Foundation
 import XCTest
 
@@ -226,5 +228,49 @@ final class AgentActivityTests: XCTestCase {
         XCTAssertEqual(odd.take(Report(.start), nowMs: 1), [])
         XCTAssertEqual(odd.take(Report(.end), nowMs: 1), [])
         XCTAssertNil(odd.doing)
+    }
+
+    /// Its two lines, wherever they're said: each of the table's, with and
+    /// without a title, and the time from a minute on.
+    func test_activity_saysWhatAnAgentIsFor() {
+        let now: Int64 = 1_798_000_000_000
+        func doing(_ text: String, _ seconds: Int64) -> [String: JSONValue] {
+            ["text": .string(text), "since": .string(Queue.now(ms: true, at: Date(timeIntervalSince1970: Double(now / 1000 - seconds))))]
+        }
+        XCTAssertEqual(QueueNext.doingText([:], nowMs: now), "")
+        XCTAssertEqual(QueueNext.doingText(["text": .string("Running tests")], nowMs: now), "Running tests")
+        for (seconds, text) in [(0, "Running tests"), (59, "Running tests"), (60, "Running tests · 1m"), (6 * 60 + 30, "Running tests · 6m"),
+                                (72 * 60, "Running tests · 1h 12m"), (-5, "Running tests")] as [(Int64, String)] {
+            XCTAssertEqual(QueueNext.doingText(doing("Running tests", seconds), nowMs: now), text, "\(seconds) s")
+        }
+
+        func says(_ what: String, _ id: String, _ title: String = "", more: Int = 0, worker: [String: JSONValue] = [:]) -> String {
+            var on: [String: JSONValue] = ["as": .string(what), "id": .string(id)]
+            if !title.isEmpty { on["title"] = .string(title) }
+            if more > 0 { on["more"] = .number(Double(more)) }
+            var work: [String: JSONValue] = ["for": .object(on)]
+            if !worker.isEmpty { work["worker"] = .object(worker) }
+            return QueueNext.workForText(work, nowMs: now)
+        }
+        XCTAssertEqual(says("fixing", "sswvc", "Import from CSV"), "Fixing sswvc · Import from CSV")
+        XCTAssertEqual(says("working", "qczcd", "Stop the timeout"), "Working on qczcd · Stop the timeout")
+        XCTAssertEqual(says("reviewing", "qczcd", "Stop the timeout"), "Reviewing qczcd · Stop the timeout")
+        XCTAssertEqual(says("leads", "qczcd", "Stop the timeout"), "Leads qczcd · Stop the timeout")
+        XCTAssertEqual(says("leads", "qczcd", "Stop the timeout", more: 2), "Leads qczcd and 2 more · Stop the timeout")
+        let tests = doing("Running tests", 6 * 60)
+        XCTAssertEqual(says("leads", "qczcd", "Stop the timeout", worker: tests), "Leads qczcd · its worker is running tests · 6m")
+        XCTAssertEqual(says("leads", "qczcd", "Stop the timeout", more: 2, worker: doing("Building", 5)),
+                       "Leads qczcd and 2 more · its worker is building")
+        // With no title, or one that's its id.
+        XCTAssertEqual(says("fixing", "sswvc"), "Fixing sswvc")
+        XCTAssertEqual(says("working", "qczcd", "qczcd"), "Working on qczcd")
+        XCTAssertEqual(says("leads", "qczcd", more: 1), "Leads qczcd and 1 more")
+        // Nothing known, or something newer than this.
+        XCTAssertEqual(QueueNext.workForText([:], nowMs: now), "")
+        XCTAssertEqual(says("watching", "qczcd", "Stop the timeout"), "")
+        XCTAssertEqual(says("working", "", "Stop the timeout"), "")
+
+        // Only these two are on a queue item's row.
+        XCTAssertEqual(AgentActivity.Kind.allCases.filter(\.onRows), [.tests, .build])
     }
 }

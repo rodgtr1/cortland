@@ -96,6 +96,25 @@ class TabBarView: NSView {
             name: .paneNameChanged,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(agentWorkChanged),
+            name: .agentWorkChanged,
+            object: nil
+        )
+    }
+
+    /// The title, what the active pane's agent is doing and what it's for, and
+    /// how that pane's last command went, a line each.
+    static func tooltip(for tab: TabModel) -> String {
+        [tab.title, AgentWork.lines(tab.activePane?.id), tab.lastCommandTooltip ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    @objc private func agentWorkChanged() {
+        for (tab, button) in zip(tabs, tabButtons) {
+            let tooltip = Self.tooltip(for: tab)
+            if button.toolTip != tooltip { button.toolTip = tooltip }
+        }
     }
 
     /// A renamed pane in one of these tabs: redraw its label.
@@ -188,11 +207,7 @@ class TabBarView: NSView {
         for (index, tab) in tabs.enumerated() {
             let tabButton = tabButtons[index]
             tabButton.attributedTitle = makeAttributedTitle(for: tab)
-            if let commandTooltip = tab.lastCommandTooltip {
-                tabButton.toolTip = "\(tab.title)\n\(commandTooltip)"
-            } else {
-                tabButton.toolTip = tab.title
-            }
+            tabButton.toolTip = Self.tooltip(for: tab)
             tabButton.tag = index
 
             if index == activeTabIndex {
@@ -276,11 +291,7 @@ class TabBarView: NSView {
 
         let theme = Theme.shared.current
         tabButton.attributedTitle = makeAttributedTitle(for: tab)
-        if let commandTooltip = tab.lastCommandTooltip {
-            tabButton.toolTip = "\(tab.title)\n\(commandTooltip)"
-        } else {
-            tabButton.toolTip = tab.title
-        }
+        tabButton.toolTip = Self.tooltip(for: tab)
         tabButton.bezelStyle = .regularSquare
         tabButton.isBordered = false
         tabButton.cell?.lineBreakMode = .byTruncatingMiddle

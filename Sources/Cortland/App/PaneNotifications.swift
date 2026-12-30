@@ -81,6 +81,10 @@ nonisolated extension Notification.Name {
     /// cortlandd started a pane's session. `object` is the `TerminalViewController`.
     static let terminalSessionStarted = Notification.Name("TerminalSessionStarted")
 
+    /// What an agent is doing or is for changed, or a minute of it may have
+    /// gone by (`AgentWork`).
+    static let agentWorkChanged = Notification.Name("CortlandAgentWorkChanged")
+
     /// A task's state changed: a worker's status, a new worker, a task done.
     /// Pane headers and the Agents panel redraw from it.
     static let workerDeskChanged = Notification.Name("WorkerDeskChanged")

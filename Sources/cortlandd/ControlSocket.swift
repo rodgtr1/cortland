@@ -860,6 +860,7 @@ extension DaemonServer {
             "parentOf": taskSnap["parentOf"] ?? .object([:]),
             "proofs": paneProofsJSON(),
             "queueLeads": queueLeadsJSON(),
+            "agentWork": .object(agentWorkNow().mapValues { .object($0) }),
         ]
     }
 

@@ -562,4 +562,21 @@ final class QueueTimelineTests: XCTestCase {
         XCTAssertLessThanOrEqual(Queue.firstSentence(String(repeating: "word ", count: 100)).count, 180)
         XCTAssertEqual(Queue.firstSentence(""), "")
     }
+
+    /// Tests or a build its worker runs directly: the words and the time are
+    /// the run's while it lasts, the step is still its turn's.
+    func test_timeline_aWorkersOwnTestsAreOnItsRow() {
+        var t = Told()
+        t.running(0)
+        t.live.doing = ["text": .string("Running tests"), "since": .string(Told.iso(12))]
+        XCTAssertEqual(t.says(16), "Working · 16m", "not what changes too often")
+        t.live.doingOnRow = true
+        XCTAssertEqual(t.says(16), "Running tests · 4m (16m in all)")
+        XCTAssertEqual(t.lines(16), ["now Worker is working on it", "next Checks", "next Review"])
+        // Its own checks through Cortland beat them.
+        t.live.ownRunMs = Told.ms(14)
+        XCTAssertEqual(t.says(16), "Running the checks · 2m (16m in all)")
+        t.live = QueueTimelineLive()
+        XCTAssertEqual(t.says(20), "Working · 20m")
+    }
 }

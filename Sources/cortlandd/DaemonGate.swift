@@ -326,8 +326,22 @@ extension DaemonServer {
     /// A pane's own checks got in line, began or ended. Only a queue item's
     /// worker's are its queue's news.
     private func ownChecksMoved(_ run: OwnRun) {
-        fixSay(pane: run.pane)
+        ownChecksWatch()
+        agentChanged(pane: run.pane)
         if !run.root.isEmpty { queueChanged(run.root) }
+    }
+
+    /// A verify that's stopped says nothing: looked for while any runs or is in line.
+    private func ownChecksWatch() {
+        guard !ownChecksWatched, !ownRuns.isEmpty || !checkWaits.isEmpty else { return }
+        ownChecksWatched = true
+        queueAfter(2000) { [weak self] in
+            guard let self else { return }
+            self.ownChecksWatched = false
+            if self.handedOff { return }
+            self.gateLookAtWaits()
+            self.ownChecksWatch()
+        }
     }
 
     func ownRunBegin(_ call: inout GateCall, sinceMs: Int64) {
@@ -365,7 +379,9 @@ extension DaemonServer {
             if let wait = checkWaits[pane] { live.ownWaitMs = Int64(wait.since.timeIntervalSince1970 * 1000) }
             live.ownRunMs = ownRuns.values.filter { $0.root == root && $0.workerId == it.workerId && ownRunLive($0) }
                 .map(\.sinceMs).min() ?? 0
-            live.doing = findSession(paneId: pane).map(doingNow) ?? [:]
+            let session = findSession(paneId: pane)
+            live.doing = session.map(doingNow) ?? [:]
+            live.doingOnRow = session?.activity.doing?.kind.onRows ?? false
         } else if it.state == .checking {
             live.waitsForSlot = !queueCheckWait(root, it.id).isEmpty
             live.waitsForWindow = queueRunners[root]?.windowWaiting[it.id] != nil
@@ -409,7 +425,7 @@ extension DaemonServer {
             } else {
                 checkWaits[pane] = nil
                 queueSkipCheckWait(pane, from: wait.since, to: wait.seen)
-                fixSay(pane: pane)
+                agentChanged(pane: pane)
                 if let ref = taskOfWorker(paneId: pane), let root = tasks[ref.id]?.queueRoot, !root.isEmpty { queueChanged(root) }
             }
         }

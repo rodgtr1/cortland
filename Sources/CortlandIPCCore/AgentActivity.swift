@@ -24,6 +24,10 @@ public enum AgentActivity {
             case .thinking: return "Thinking"
             }
         }
+
+        /// A queue item's row says it too, not only its drawer. The rest
+        /// change too often.
+        public var onRows: Bool { self == .tests || self == .build }
     }
 
     /// The `agent_status` keys that carry it. With `activityOnlyKey` the

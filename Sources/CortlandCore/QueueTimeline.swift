@@ -41,6 +41,8 @@ public struct QueueTimelineLive: Sendable {
     /// What its worker is doing, {text, since}, its own checks that run too;
     /// empty when its agent doesn't say.
     public var doing: [String: JSONValue] = [:]
+    /// That's tests or a build it runs itself: `now` says it too.
+    public var doingOnRow = false
 
     public init() {}
 }
@@ -797,6 +799,13 @@ private struct TimelineBuilder {
             put("doing", .object(["text": .string(nowText), "since": .string(Queue.isoOf(since))]))
         } else if !live.doing.isEmpty {
             put("doing", .object(live.doing))
+            let from = Queue.msOf(Queue.str(live.doing, "since"))
+            if live.doingOnRow && from != 0 {
+                // As with its own checks.
+                nowText = Queue.str(live.doing, "text")
+                since = from
+                less = 0
+            }
         }
     }
 
