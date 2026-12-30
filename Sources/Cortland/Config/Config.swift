@@ -300,8 +300,8 @@ font_size = 13
 # `sh -c 'exec claude …'`) — it no longer touches global ~/.claude/settings.json
 # or ~/.codex/config.toml, so agents run outside Cortland are unaffected. Applies
 # to the next agent started in a pane, not running ones.
-#   "ask"    — Claude prompts before edits; Codex runs read-only and asks before
-#              crossing that boundary.
+#   "ask"    — Claude prompts before edits (--permission-mode default); Codex runs
+#              read-only and asks before crossing that boundary.
 #   "auto"   — auto-approval INSIDE THE WORKSPACE, not everywhere. Claude:
 #              --permission-mode acceptEdits; Codex: --sandbox workspace-write
 #              --ask-for-approval on-request. File edits under the project

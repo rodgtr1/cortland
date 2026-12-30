@@ -123,6 +123,73 @@ final class WorkerShimTests: XCTestCase {
         XCTAssertEqual(output, "CLAUDE <--permission-mode> <plan>")
     }
 
+    /// What the stub `claude` gets from each way of starting it, by name. Each is
+    /// alone: typed in a shell there's no shim on PATH to add what the wrapper left
+    /// out, and a pane's command is what PaneLaunch makes of it.
+    private func startsOfClaude(_ arguments: [String], mode: String?, fixture: Fixture) throws -> [String: String] {
+        let quoted = arguments.map { "'\($0)'" }.joined(separator: " ")
+        var starts = ["shim": try runWorker(["sh", "-c", "exec claude \(quoted)"], fixture: fixture)]
+        for (shell, script) in [("zsh", ShellIntegration.zshScript), ("bash", ShellIntegration.bashScript)] {
+            let file = fixture.root.appendingPathComponent(shell).path
+            try script.write(toFile: file, atomically: true, encoding: .utf8)
+            let typed = "PATH='\(fixture.bin.path):/usr/bin:/bin'; TERM_PROGRAM=Cortland; . '\(file)'; claude \(quoted)"
+            starts[shell] = try runWorker(["/bin/\(shell)", "-c", typed], fixture: fixture)
+        }
+        let plan = PaneLaunch.build(PaneLaunch.Request(
+            paneID: UUID().uuidString, shell: "/bin/zsh", startDirectory: fixture.root.path,
+            homeDirectory: fixture.root.path, command: ["claude"] + arguments, baseEnvironment: [],
+            socketPath: fixture.root.path + "/s", approvalMode: ApprovalMode(configValue: mode ?? "ask"),
+            approvalModeFilePath: fixture.modeFile.path
+        ))
+        let injected = try XCTUnwrap(plan.injectedCommand)
+        XCTAssertEqual(injected.first, "claude")
+        starts["pane"] = printed(Array(injected.dropFirst()))
+        starts["pane, run"] = try runWorker(injected, fixture: fixture)
+        return starts
+    }
+
+    /// What the stub `claude` prints for `arguments`.
+    private func printed(_ arguments: [String]) -> String {
+        (["CLAUDE"] + arguments.map { "<\($0)>" }).joined(separator: " ")
+    }
+
+    func testAskStartsClaudeInDefaultMode() throws {
+        for mode in ["ask", nil, "sometimes"] {
+            let fixture = try makeFixture(mode: mode)
+            defer { try? fm.removeItem(at: fixture.root) }
+            for arguments in [["--model", "opus", "fix it"], []] {
+                for (way, output) in try startsOfClaude(arguments, mode: mode, fixture: fixture) {
+                    XCTAssertEqual(output, printed(["--permission-mode", "default"] + arguments), "\(way), mode \(mode ?? "missing")")
+                }
+            }
+        }
+    }
+
+    func testBackgroundCommandsGetNoFlag() throws {
+        for (mode, flag) in [("ask", "default"), ("auto", "acceptEdits"), ("review", "auto"), ("bypass", "bypassPermissions")] {
+            let fixture = try makeFixture(mode: mode)
+            defer { try? fm.removeItem(at: fixture.root) }
+            for command in ["attach", "logs", "stop", "kill", "rm", "respawn"] {
+                for (way, output) in try startsOfClaude([command, "a1b2"], mode: mode, fixture: fixture) {
+                    XCTAssertEqual(output, printed([command, "a1b2"]), "\(way), \(mode)")
+                }
+            }
+            for (way, output) in try startsOfClaude(["-p", "stop"], mode: mode, fixture: fixture) {
+                XCTAssertEqual(output, printed(["--permission-mode", flag, "-p", "stop"]), "\(way), \(mode)")
+            }
+        }
+    }
+
+    func testAnExplicitPermissionModeWins() throws {
+        let fixture = try makeFixture(mode: "ask")
+        defer { try? fm.removeItem(at: fixture.root) }
+        for arguments in [["--permission-mode", "plan"], ["--permission-mode=plan"]] {
+            for (way, output) in try startsOfClaude(arguments, mode: "ask", fixture: fixture) {
+                XCTAssertEqual(output, printed(arguments), way)
+            }
+        }
+    }
+
     /// The shim and the shells' wrappers, as PaneLaunch's own flags.
     func testCodexInASandboxedPaneGoesWithoutItsOwnSandbox() throws {
         for mode in ["ask", "auto", "review", "bypass"] {
@@ -164,7 +231,8 @@ final class WorkerShimTests: XCTestCase {
         let ask = "CODEX " + (PaneLaunch.codexApprovalFlags(forApprovalMode: "ask", sandboxed: true) + ["exec"])
             .map { "<\($0)>" }.joined(separator: " ")
         XCTAssertEqual(try runWorker(["sh", "-c", "exec codex exec"], fixture: sandboxed, sandboxed: true), ask)
-        XCTAssertEqual(try runWorker(["sh", "-c", "exec claude"], fixture: sandboxed, sandboxed: true), "CLAUDE")
+        XCTAssertEqual(try runWorker(["sh", "-c", "exec claude"], fixture: sandboxed, sandboxed: true),
+                       "CLAUDE <--permission-mode> <default>")
         let wrapper = fixture.root.appendingPathComponent("zsh").path
         try ShellIntegration.zshScript.write(toFile: wrapper, atomically: true, encoding: .utf8)
         let typed = try runWorker(["/bin/zsh", "-c", "TERM_PROGRAM=Cortland; . '\(wrapper)'; codex exec"],
@@ -277,13 +345,13 @@ final class WorkerShimTests: XCTestCase {
         XCTAssertEqual(output, "CODEX <-a=never> <exec> <prompt>")
     }
 
-    /// Missing mode file must fail closed to the env fallback (`ask`): no flag
+    /// Missing mode file must fail closed to the env fallback (`ask`): `default`
     /// for claude, read-only sandbox for codex.
     func testMissingModeFileFailsClosed() throws {
         let fixture = try makeFixture(mode: nil)
         defer { try? fm.removeItem(at: fixture.root) }
         let claude = try runWorker(["sh", "-c", "exec claude -r"], fixture: fixture)
-        XCTAssertEqual(claude, "CLAUDE <-r>")
+        XCTAssertEqual(claude, "CLAUDE <--permission-mode> <default> <-r>")
         let codex = try runWorker(["sh", "-c", "exec codex exec prompt"], fixture: fixture)
         XCTAssertEqual(
             codex,

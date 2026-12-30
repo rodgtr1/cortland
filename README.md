@@ -283,7 +283,7 @@ modes, applied to the next agent launched in a pane:
 
 | Mode | What it means |
 |---|---|
-| Ask before changes | Claude prompts before edits; Codex runs read-only and asks before crossing that boundary. |
+| Ask before changes | Claude `default`, which prompts before edits; Codex runs read-only and asks before crossing that boundary. |
 | Auto-approve edits inside the workspace | Auto-approval **inside the project directory only** — Claude `acceptEdits`, Codex `workspace-write` with `on-request` approval. Anything reaching outside the workspace still prompts. |
 | Auto inside the workspace (safety-reviewed) | The same workspace-only autonomy, with boundary requests routed to the agent's own reviewer (Codex `auto_review`) instead of to you. |
 | Full access (no prompts, no sandbox) | Claude `bypassPermissions`, Codex `danger-full-access` with approvals off. No boundary, no prompts. |

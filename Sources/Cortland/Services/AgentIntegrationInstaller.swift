@@ -515,7 +515,7 @@ nonisolated enum AgentIntegrationInstaller {
     static let managedModes: Set<String> = [autoApproveMode, bypassMode]
 
     /// The `--permission-mode` value to apply to `claude` sessions launched from
-    /// within Cortland, or `nil` for normal prompting. This is the *scoped*
+    /// within Cortland (`default`, which asks, for "ask"). This is the *scoped*
     /// replacement for writing `permissions.defaultMode` globally: Cortland passes
     /// it per-session (env var + shell wrapper for interactive panes, argv flag for
     /// Cortland-launched workers) so it never affects `claude` run outside Cortland.
@@ -523,7 +523,7 @@ nonisolated enum AgentIntegrationInstaller {
     /// When `bypassPermissions` is requested but a managed/enterprise policy
     /// disables it, falls back to `acceptEdits` so a locked-down machine still gets
     /// the strongest available silencing instead of a rejected launch.
-    static func claudePermissionMode(forApprovalMode mode: String) -> String? {
+    static func claudePermissionMode(forApprovalMode mode: String) -> String {
         PaneLaunch.claudePermissionMode(forApprovalMode: mode)
     }
 
@@ -603,10 +603,10 @@ nonisolated enum AgentIntegrationInstaller {
     }
 
     /// Maps a Cortland approval level (ask/auto/review/bypass) to
-    /// the Claude Code permission mode, or `nil` for normal prompting.
+    /// the Claude Code permission mode; an unknown level is ask, so `default`.
     /// Centralizes the agent-specific mapping so callers only deal in the
     /// abstract level.
-    static func claudeMode(forApprovalMode mode: String) -> String? {
+    static func claudeMode(forApprovalMode mode: String) -> String {
         PaneLaunch.claudeMode(forApprovalMode: mode)
     }
 

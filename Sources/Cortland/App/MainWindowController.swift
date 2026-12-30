@@ -2178,7 +2178,15 @@ extension MainWindowController: SessionsPanelDelegate {
             alert.runModal()
             return
         }
-        createNewTab(workingDirectory: record.cwd, command: record.resumeArgv)
+        guard record.agent == .claude else {
+            createNewTab(workingDirectory: record.cwd, command: record.resumeArgv)
+            return
+        }
+        let sandbox = config.sandbox
+        Task { [weak self] in
+            let command = await record.claudeLaunchArgv(sandbox: sandbox)
+            self?.createNewTab(workingDirectory: record.cwd, command: command)
+        }
     }
 }
 

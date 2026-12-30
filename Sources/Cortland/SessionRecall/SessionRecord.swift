@@ -115,6 +115,53 @@ nonisolated struct SessionRecord: Codable, Sendable, Equatable {
         case .pi: return ["pi", "--session", resumeID]
         }
     }
+
+    /// The ARGV that attaches to `sessionID` when `claude agents --json` lists it
+    /// as running in the background, else nil. `--resume` opens such a session
+    /// only with no other flag, and Cortland adds one.
+    static func claudeAttachArgv(agentsJSON: String, sessionID: String) -> [String]? {
+        guard !sessionID.isEmpty,
+              let agents = try? JSONSerialization.jsonObject(with: Data(agentsJSON.utf8)) as? [Any] else { return nil }
+        for case let agent as [String: Any] in agents
+        where agent["sessionId"] as? String == sessionID && agent["kind"] as? String == "background" {
+            guard let id = agent["id"] as? String, !id.isEmpty, !id.hasPrefix("-") else { continue }
+            return ["claude", "attach", id]
+        }
+        return nil
+    }
+
+    /// How to open this Claude session in a new tab: attached when it's running in
+    /// the background, else resumed. Resumed too when Claude can't say within 3
+    /// seconds, finding it included, and in a sandboxed tab, where Claude has a
+    /// folder of its own and doesn't know of the sessions outside.
+    /// - Parameter sandbox: `[sandbox]`, as for `whyNotResumable`.
+    /// - Parameter searchPath: where `claude` is looked for, and its own PATH. The
+    ///   default is what Preferences > Agents searches, after the login shell's PATH.
+    func claudeLaunchArgv(sandbox: SandboxConfig?, searchPath: (@Sendable () -> [String])? = nil) async -> [String] {
+        if sandbox?.enabled == true { return resumeArgv }
+        let (answers, answer) = AsyncStream.makeStream(of: [String].self)
+        let resume = resumeArgv, sessionID = sessionID
+        DispatchQueue.global(qos: .userInitiated).async {
+            let path = searchPath?() ?? AgentConnection.defaultSearchPath(
+                home: FileManager.default.homeDirectoryForCurrentUser,
+                environment: ["PATH": DocumentFormatter.shellSearchPath]
+            )
+            guard let claude = AgentConnection.facts(.claude, searchPath: path).executable,
+                  let result = try? ProcessRunner.shared.run(
+                      executableURL: URL(fileURLWithPath: claude), arguments: ["agents", "--json"],
+                      currentDirectoryURL: nil, environment: ["PATH": path.joined(separator: ":")], timeout: 3
+                  ), result.succeeded,
+                  let attach = Self.claudeAttachArgv(agentsJSON: result.stdout, sessionID: sessionID)
+            else {
+                answer.yield(resume)
+                return
+            }
+            answer.yield(attach)
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3) { answer.yield(resume) }
+        for await argv in answers { return argv }
+        return resume
+    }
 }
 
 // MARK: - Codable (custom decode for backward-compatible new fields)
