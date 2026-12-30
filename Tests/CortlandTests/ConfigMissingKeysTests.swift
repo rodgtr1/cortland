@@ -51,6 +51,7 @@ final class ConfigMissingKeysTests: XCTestCase {
         config.alarm = nil
         config.queue = nil
         config.sandbox = nil
+        config.remote = nil
         return config
     }
 
@@ -133,6 +134,29 @@ final class ConfigMissingKeysTests: XCTestCase {
         let config = try load("[telemetry.rates.\"acme-1\"]\ninput = 2.0\n[font]\nsize = 21\n")
         XCTAssertEqual(config.telemetry?.rates.isEmpty, true)
         XCTAssertEqual(config.font.size, 21)
+    }
+
+    func testTheRemoteAPIIsOffUnlessTheFileSaysSo() throws {
+        XCTAssertFalse(Config().remoteEnabled)
+        XCTAssertFalse(try load("").remoteEnabled)
+        XCTAssertEqual(try load("[remote]\n").remote, RemoteConfig())
+        var expected = RemoteConfig()
+        expected.enabled = true
+        XCTAssertEqual(try load("[remote]\nenabled = true\n").remote, expected)
+        expected = RemoteConfig()
+        expected.allowedLogins = ["alice@example.com"]
+        XCTAssertEqual(try load("[remote]\nallowed_logins = [\"alice@example.com\"]\n").remote, expected)
+        expected.allowedOrigins = ["https://pwa.tailnet.ts.net"]
+        expected.enabled = true
+        var config = Config()
+        config.remote = expected
+        XCTAssertEqual(try load(written(config)).remote, expected)
+
+        // The file Cortland writes the first time.
+        try FileManager.default.removeItem(atPath: path)
+        _ = Config.load(from: path)
+        XCTAssertEqual(Config.load(from: path).remote, RemoteConfig())
+        XCTAssertTrue(try String(contentsOfFile: path, encoding: .utf8).contains("[remote]"))
     }
 
     // MARK: - Values the Linux app writes
@@ -232,6 +256,8 @@ final class ConfigMissingKeysTests: XCTestCase {
              { $0.approval = ApprovalConfig(autoAllow: ["a"], worktreeAutoApprove: true) }),
             ("[verify]\ntimeout_seconds = 10.7\nauto_send = \"yes\"\nmax_auto_rounds = 5\n",
              { $0.verify = VerifyConfig(timeoutSeconds: 10, maxAutoRounds: 5) }),
+            ("[remote]\nenabled = \"yes\"\nallowed_logins = [\"a\", 1]\nallowed_origins = \"b\"\n",
+             { $0.remote = RemoteConfig(); $0.remote?.allowedLogins = ["a"] }),
             ("[onboarding]\ndone = \"yes\"\n[font]\nsize = 21\n",
              { $0.onboarding = OnboardingConfig(); $0.font.size = 21 }),
         ]

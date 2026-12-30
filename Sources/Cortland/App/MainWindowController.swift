@@ -353,6 +353,7 @@ class MainWindowController: NSWindowController {
             }
             Theme.shared.loadFromConfig(newConfig)
             self.applyRuntimeConfig(newConfig)
+            RemoteAgent.shared.apply(newConfig.remoteEnabled)
         }
         configWatcher.start()
     }

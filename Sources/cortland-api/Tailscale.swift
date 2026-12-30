@@ -108,11 +108,14 @@ func normalizedLogin(_ login: String?) -> String? {
 struct TailscaleStatus: Equatable {
     /// Its Tailscale IPv4 address, while Tailscale is connected.
     var address: String?
+    /// Its full Tailscale name, `mac.tailnet.ts.net`, if it has one.
+    var name: String?
     /// Who it's signed in as.
     var owner: String?
 
-    init(address: String? = nil, owner: String? = nil) {
+    init(address: String? = nil, name: String? = nil, owner: String? = nil) {
         self.address = address
+        self.name = name
         self.owner = owner
     }
 
@@ -121,6 +124,8 @@ struct TailscaleStatus: Equatable {
         if root["BackendState"] as? String == "Running" {
             address = (me["TailscaleIPs"] as? [Any])?.lazy.compactMap { $0 as? String }.first(where: Self.isTailscaleIPv4)
         }
+        let dnsName = (me["DNSName"] as? String ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        name = dnsName.isEmpty ? nil : dnsName
         let id = (me["UserID"] as? NSNumber)?.stringValue ?? me["UserID"] as? String ?? ""
         let user = (root["User"] as? [String: Any])?[id] as? [String: Any]
         owner = normalizedLogin(user?["LoginName"] as? String) ?? normalizedLogin(me["LoginName"] as? String)

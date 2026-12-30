@@ -744,6 +744,73 @@ To turn it off and run terminals inside the app, start Cortland with
 CORTLAND_DAEMON_PANES 0` sets it until you log out). A build run from `.build`
 leaves it off unless that variable is `1`.
 
+## Remote control
+
+`cortland-api` lets an app on your phone, a homelab service, or a script
+watch and drive Cortland over [Tailscale](https://tailscale.com). It's off by
+default. It speaks the control socket's own protocol over HTTP, so there's no
+second API to learn:
+
+| Route | What it does |
+|---|---|
+| `POST /v1/command` | One control-socket request as JSON (`{"action":"agent_summary"}`); the reply is the socket's, unchanged. |
+| `GET /v1/events` | Server-sent events: agent state changes, commands, edit approvals. Optional `pane_id` and `type` filters. |
+| `GET /v1/health` | Whether Cortland is running. |
+
+`agent_summary` is the call meant for a phone: each agent's state, session
+title, repo and branch, last reply, and, while it's waiting, its question with
+the numbered choices and what it's asking to run. Answer it with
+`pane_send_key` or `pane_send_text`, and answer edit approvals with
+`approval_list` and `approval_resolve`.
+
+To turn it on, connect the Tailscale app, then switch on **Preferences →
+Remote → Enable remote API**. The page shows the address once it's running,
+and the command that prints the token. For Cortland in `/Applications`:
+
+```sh
+/Applications/Cortland.app/Contents/MacOS/cortland-api --print-token
+```
+
+Then, from another device on your tailnet (from the Mac itself it's refused),
+with the token it printed:
+
+```sh
+curl -H "Authorization: Bearer <token>" http://<your-mac>.<tailnet>.ts.net:8443/v1/health
+```
+
+The address is plain `http://`: Tailscale encrypts everything between your
+devices, and the API listens only on the Mac's Tailscale address, never on your
+local network.
+
+**Any device signed in to Tailscale as you that has the token can run
+commands, which includes starting programs on this Mac, so keep those devices
+locked.**
+
+A request has to pass all of these:
+
+- **Where it came from.** Not this Mac: its own addresses, the Tailscale one
+  included, are refused. A sandboxed pane can reach your Mac's Tailscale
+  address, and Tailscale would vouch for it as you; this refuses it.
+- **Login.** Cortland asks Tailscale who is calling (`tailscale whois`). The
+  login must be one of `[remote] allowed_logins`, by default the one this Mac
+  is signed in with. Tagged devices are refused.
+- **Origin.** Browser requests must come from an origin in
+  `[remote] allowed_origins`. CORS preflights (`OPTIONS`) need no token, and
+  allow the `Authorization` header.
+- **Device token.** `Authorization: Bearer <token>`, compared in constant
+  time. The token is kept in `~/Library/Application Support/Cortland/api-token`
+  (mode `0600`), a folder no sandboxed pane can read. The same command with
+  `--rotate-token` in place of `--print-token` replaces it, which unpairs every
+  device at once.
+
+Every command is logged to `~/Library/Logs/Cortland/api.log`.
+
+The switch adds a launchd agent,
+`~/Library/LaunchAgents/app.cortland.terminal.api.plist`, that starts
+`cortland-api` when you log in and keeps it running while Cortland is quit.
+Switching it off stops it and removes that file, so do that before you delete
+Cortland. The Mac has to be awake: nothing can reach it while it's asleep.
+
 ## Upgrading
 
 Two paths, each complete on its own:
@@ -850,6 +917,11 @@ markdown_read_mode = false   # true opens .md rendered; ⇧⌘M toggles either w
 
 [sidebar]
 font_size = 13               # text in the sidebar panels, 10-24
+
+[remote]
+enabled = false              # the remote API, for your other devices on Tailscale
+allowed_logins = []          # Tailscale logins let in; empty = this Mac's own
+allowed_origins = []         # web pages let in, e.g. ["https://homelab.example.ts.net"]
 ```
 
 Drop custom theme palettes (same JSON schema as the built-ins) into

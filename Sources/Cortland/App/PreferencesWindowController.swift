@@ -107,8 +107,11 @@ class PreferencesWindowController: NSWindowController {
     private var longCommandThresholdField: NSTextField!
     private var backgroundGraceField: NSTextField!
 
-    init(config: Config, mainWindowController: MainWindowController? = nil) {
+    private let remoteAgent: RemoteAgent
+
+    init(config: Config, mainWindowController: MainWindowController? = nil, remoteAgent: RemoteAgent = .shared) {
         self.config = config
+        self.remoteAgent = remoteAgent
         self.mainWindowController = mainWindowController
 
         let window = NSWindow(
@@ -208,6 +211,7 @@ class PreferencesWindowController: NSWindowController {
         setupNotificationsTab()
         setupAppearanceTab()
         setupExtensionsTab()
+        setupRemoteTab()
         setupExtrasTab()
         setupAboutTab()
         tabViewController.onSelect = { [weak self] identifier in
@@ -303,7 +307,7 @@ class PreferencesWindowController: NSWindowController {
 
     /// A secondary wrapping help/status label. `preferredWidth` opts into the
     /// low horizontal compression resistance the wide help blurbs need.
-    private static func wrappingLabel(_ text: String, fontSize: CGFloat, maxLines: Int, preferredWidth: CGFloat? = nil) -> NSTextField {
+    static func wrappingLabel(_ text: String, fontSize: CGFloat, maxLines: Int, preferredWidth: CGFloat? = nil) -> NSTextField {
         let label = NSTextField(labelWithString: text)
         label.font = NSFont.systemFont(ofSize: fontSize)
         label.textColor = AppTheme.secondaryText
@@ -915,6 +919,23 @@ class PreferencesWindowController: NSWindowController {
         let (extensionsView, extensionsContent) = makeScrollingPane()
         let pane = ExtensionsPreferencesPane(content: extensionsContent)
         addTab(extensionsView, identifier: "extensions", label: "Extensions", symbol: "puzzlepiece.extension", controller: pane)
+    }
+
+    /// `RemotePreferencesPane` keeps its status current while it's shown.
+    private func setupRemoteTab() {
+        let (remoteView, remoteContent) = makeScrollingPane()
+        let pane = RemotePreferencesPane(content: remoteContent, agent: remoteAgent) { [weak self] change in
+            guard let self else { return RemoteConfig() }
+            guard let change else { return config.remote ?? RemoteConfig() }
+            mutateConfig {
+                var remote = $0.remote ?? RemoteConfig()
+                change(&remote)
+                $0.remote = remote
+            }
+            // From the file: saving can fail.
+            return Config.load(from: configPath).remote ?? RemoteConfig()
+        }
+        addTab(remoteView, identifier: "remote", label: "Remote", symbol: "globe", controller: pane)
     }
 
     private func setupExtrasTab() {
@@ -1648,7 +1669,7 @@ class PreferencesWindowController: NSWindowController {
     }
 
     /// Split a comma-separated glob list into trimmed, non-empty patterns.
-    private static func parseGlobs(_ text: String) -> [String] {
+    static func parseGlobs(_ text: String) -> [String] {
         text.split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }

@@ -1,3 +1,5 @@
+import CortlandCore
+import CortlandDaemonProtocol
 import Darwin
 import Foundation
 
@@ -11,7 +13,7 @@ func fail(_ message: String, status: Int32) -> Never {
 
 let environment = ProcessInfo.processInfo.environment
 let home = environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
-let options = ServerOptions(home: home, environment: environment)
+var options = ServerOptions(home: home, environment: environment)
 
 // Pairing: print this device's token, or replace it, which unpairs every
 // client that has the old one.
@@ -40,8 +42,15 @@ if getrlimit(RLIMIT_NOFILE, &files) == 0, files.rlim_cur < 1024 {
     setrlimit(RLIMIT_NOFILE, &files)
 }
 
+// Only launchd's own reports: one run by hand beside it would replace its report.
+if environment["XPC_SERVICE_NAME"] == RemoteReport.agent {
+    // Read now: an update can put another build's Info.plist in the app.
+    let build = DaemonBuild.id(environment: [:]), path = RemoteReport.path(home: home)
+    options.report = { RemoteReport(pid: getpid(), build: build, state: $0).write(path) }
+}
 let server = ApiServer(options)
 guard server.start() else {
+    options.report(.failed(why: "can't read or create \(options.tokenPath)"))
     fail("cortland-api: failed to read or create the API token \(options.tokenPath)", status: 1)
 }
 let signals = [SIGTERM, SIGINT, SIGHUP].map { number in
