@@ -1,6 +1,7 @@
 import Cocoa
 import CortlandCore
 import CortlandDaemonProtocol
+import UniformTypeIdentifiers
 
 /// What the queue panel asks of the window.
 @MainActor
@@ -69,6 +70,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// Says something went wrong, or what was done. Tests replace it.
     var say: @MainActor (_ text: String, _ isError: Bool) -> Void = { _, _ in }
     var openURL: @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Opens a file in the app given. Tests replace it.
+    var openFileInApp: @MainActor (_ file: URL, _ app: URL) -> Void = { file, app in
+        NSWorkspace.shared.open([file], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    }
     /// Opens the drawer's \u{22EF} menu under its button, until it's closed. Tests replace it.
     var popUp: @MainActor (NSMenu, NSView) -> Void = { menu, anchor in
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 2), in: anchor)
@@ -2541,7 +2546,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let files = (it["evidence"]?.arrayValue ?? []).compactMap(\.objectValue)
         guard let name, let file = files.first(where: { $0["name"]?.stringValue == name }) else { return [] }
         let link = QueueActionButton("Open") { [weak self] in
-            self?.openEvidence(file["path"]?.stringValue ?? "", kind: file["kind"]?.stringValue ?? "file")
+            self?.openEvidence(file["path"]?.stringValue ?? "", name: name)
         }
         link.identifier = NSUserInterfaceItemIdentifier("queueVerifiedOpen-file:\(name)")
         link.toolTip = file["path"]?.stringValue
@@ -2986,10 +2991,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             let kind = f["kind"]?.stringValue ?? "file"
             if kind == "image" {
                 let thumb = QueueEvidenceThumb(path: path, name: name, wide: wide)
-                thumb.onClick = { [weak self] in self?.openEvidence(path, kind: kind) }
+                thumb.onClick = { [weak self] in self?.openEvidence(path, name: name) }
                 thumbs.append(thumb)
             } else {
-                let line = QueueActionButton(name) { [weak self] in self?.openEvidence(path, kind: kind) }
+                let line = QueueActionButton(name) { [weak self] in self?.openEvidence(path, name: name) }
                 line.identifier = NSUserInterfaceItemIdentifier("queueEvidenceFile")
                 line.isBordered = false
                 line.alignment = .left
@@ -3009,12 +3014,18 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return content + lines
     }
 
-    /// Text and images open in Cortland's editor; videos and anything else in the Mac's default app.
-    func openEvidence(_ path: String, kind: String) {
-        if kind == "text" || kind == "image" {
-            delegate?.queuePanel(openFile: path)
+    /// A real video opens in the Mac's app for its type; everything else in Cortland's editor.
+    ///
+    /// A sandboxed worker wrote the file, so the file never picks the app: `open(_:)` and
+    /// `urlForApplication(toOpen: URL)` give an executable to Terminal, outside the sandbox, and obey
+    /// the `com.apple.LaunchServices.OpenWith` attribute, which a worker can set on any file.
+    func openEvidence(_ path: String, name: String) {
+        if case .success(let video) = Queue.evidenceVideo(Queue.queueDir(drawerRoot), drawerId ?? "", name),
+           let type = UTType(filenameExtension: (name as NSString).pathExtension),
+           let app = NSWorkspace.shared.urlForApplication(toOpen: type) {
+            openFileInApp(URL(fileURLWithPath: video), app)
         } else {
-            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            delegate?.queuePanel(openFile: path)
         }
     }
 

@@ -1,6 +1,7 @@
 import AppKit
 import CortlandCore
 import CortlandDaemonProtocol
+import UniformTypeIdentifiers
 import XCTest
 @testable import Cortland
 
@@ -343,8 +344,9 @@ final class QueuePanelTests: XCTestCase {
         }
     }
 
-    private func listReply(items: [[String: Any]], stacks: [[String: Any]] = [], proposals: [[String: Any]] = []) -> [String: Any] {
-        ["ok": true, "result": ["root": "/r/repo", "items": items, "stacks": stacks, "proposals": proposals, "errors": []]]
+    private func listReply(items: [[String: Any]], stacks: [[String: Any]] = [], proposals: [[String: Any]] = [],
+                           root: String = "/r/repo") -> [String: Any] {
+        ["ok": true, "result": ["root": root, "items": items, "stacks": stacks, "proposals": proposals, "errors": []]]
     }
 
     private func model(_ daemon: FakeDaemon) -> QueuePanelModel {
@@ -492,8 +494,9 @@ final class QueuePanelTests: XCTestCase {
     }
 
     private func panel(_ d: FakeDaemon, items: [[String: Any]], stacks: [[String: Any]] = [],
-                       proposals: [[String: Any]] = [], status: [String: Any] = ["sandboxed": false]) -> (QueuePanelViewController, Spy) {
-        d.replies["queue_list"] = listReply(items: items, stacks: stacks, proposals: proposals)
+                       proposals: [[String: Any]] = [], status: [String: Any] = ["sandboxed": false],
+                       root: String = "/r/repo") -> (QueuePanelViewController, Spy) {
+        d.replies["queue_list"] = listReply(items: items, stacks: stacks, proposals: proposals, root: root)
         d.replies["queue_status"] = ["ok": true, "result": status]
         let m = model(d)
         let vc = QueuePanelViewController(model: m)
@@ -509,7 +512,7 @@ final class QueuePanelTests: XCTestCase {
         let spy = Spy()
         vc.delegate = spy
         _ = vc.view
-        m.follow(directory: "/r/repo", paneId: "")
+        m.follow(directory: root, paneId: "")
         m.refresh()
         return (vc, spy)
     }
@@ -1218,6 +1221,57 @@ final class QueuePanelTests: XCTestCase {
         thumbs.first?.mouseUp(with: try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
                                                                          windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)))
         XCTAssertEqual(spy.files, [dir + "/reports/q1/test-output.log", dir + "/reports/q1/after.png"])
+    }
+
+    /// What a sandboxed worker saved never picks the app it opens in: only a
+    /// real video leaves Cortland, for the app of its type.
+    func testEvidenceOpensOnlyAVideoOutsideCortland() throws {
+        let folder = Queue.evidenceDir(Queue.queueDir(dir), "qaaaa"), fm = FileManager.default
+        try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let script = Data("#!/bin/sh\ntrue\n".utf8)
+        let mp4 = Data([0, 0, 0, 0x18]) + Data("ftypmp42".utf8) + Data(count: 4) + Data("mp42isom".utf8) + Data(count: 64)
+        let inEditor = ["a.pdf", "demo", "demo.mp4", "run.command"]
+        for (name, data) in [("a.pdf", Data("%PDF-1.4\n".utf8)), ("demo", script), ("demo.mp4", script), ("run.command", script), ("real.mp4", mp4)] {
+            XCTAssertTrue(fm.createFile(atPath: folder + "/" + name, contents: data, attributes: [.posixPermissions: 0o755]), name)
+        }
+        let d = FakeDaemon()
+        let (vc, spy) = panel(d, items: [["id": "qaaaa", "state": "done", "title": "Show evidence"]], root: dir)
+        var opened: [(file: URL, app: URL)] = []
+        vc.openFileInApp = { opened.append(($0, $1)) }
+        let files = Queue.evidence(Queue.queueDir(dir), "qaaaa").map {
+            ["path": $0.path, "name": $0.name, "kind": $0.kind, "size": $0.size] as [String: Any]
+        }
+        d.replies["queue_show"] = ["ok": true, "result": ["item": ["id": "qaaaa", "state": "done", "title": "Show evidence", "evidence": files]]]
+        vc.openDrawer("qaaaa", readOnly: true)
+        press(vc, "How this was verified")
+        button(vc.view.subviews.last!, "Files")?.performClick(nil)
+        func click(_ name: String) throws {
+            let lines = views(vc.view, NSButton.self).filter { $0.identifier?.rawValue == "queueEvidenceFile" }
+            try XCTUnwrap(lines.first { $0.title == name }, name).performClick(nil)
+        }
+
+        for name in inEditor { try click(name) }
+        XCTAssertEqual(spy.files, inEditor.map { folder + "/" + $0 })
+        XCTAssertTrue(opened.isEmpty, "\(opened)")
+
+        let player = try XCTUnwrap(NSWorkspace.shared.urlForApplication(toOpen: UTType.mpeg4Movie))
+        try click("real.mp4")
+        XCTAssertEqual(opened.map(\.file.path), [folder + "/real.mp4"])
+        XCTAssertEqual(opened.map(\.app), [player])
+
+        // The same file, told by its own attribute to open in Terminal.
+        let terminal = try XCTUnwrap(NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal"))
+        XCTAssertNotEqual(player, terminal)
+        let openWith = try PropertyListSerialization.data(
+            fromPropertyList: ["bundleidentifier": "com.apple.Terminal", "path": terminal.path, "version": 0] as [String: Any],
+            format: .binary, options: 0)
+        let set = openWith.withUnsafeBytes { setxattr(folder + "/real.mp4", "com.apple.LaunchServices.OpenWith", $0.baseAddress, $0.count, 0, 0) }
+        XCTAssertEqual(set, 0, String(cString: strerror(errno)))
+        XCTAssertEqual(NSWorkspace.shared.urlForApplication(toOpen: URL(fileURLWithPath: folder + "/real.mp4"))?.standardizedFileURL,
+                       terminal.standardizedFileURL, "the attribute has no effect here, so the rest shows nothing")
+        try click("real.mp4")
+        XCTAssertEqual(opened.map(\.app), [player, player])
+        XCTAssertEqual(spy.files.count, inEditor.count)
     }
 
     func testTheDrawerHasNoEvidenceSectionWithoutEvidence() {
