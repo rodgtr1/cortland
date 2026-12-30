@@ -427,12 +427,13 @@ extension Queue {
 
     public static let maxEvidenceBytes = 8 * 1024 * 1024
 
-    /// The bytes of the evidence file `name` (relative to the item's folder).
-    /// What's there may change after it was listed, so each step is opened from
-    /// the one before, following no link, and what was opened must be a regular
-    /// file inside the folder.
-    public static func readEvidence(_ dir: String, _ id: String, _ name: String) -> Result<Data, QueueError> {
-        func no(_ why: String) -> Result<Data, QueueError> { .failure(QueueError(why)) }
+    /// Opens the evidence file `name` (relative to the item's folder) for `body`,
+    /// and closes it after. What's there may change after it was listed, so each
+    /// step is opened from the one before, following no link, and what was opened
+    /// must be a regular file inside the folder.
+    private static func withEvidence<T>(_ dir: String, _ id: String, _ name: String,
+                                        _ body: (FileHandle, _ size: Int) -> Result<T, QueueError>) -> Result<T, QueueError> {
+        func no(_ why: String) -> Result<T, QueueError> { .failure(QueueError(why)) }
         guard isItemId(id) else { return no("not an item id") }
         let parts = name.utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false).map { String(Substring($0)) }
         if parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || $0.utf8.contains(0) }) {
@@ -460,15 +461,43 @@ extension Queue {
         }
         let top = place(folder)
         guard !top.isEmpty, place(at).starts(with: top + [CChar(UInt8(ascii: "/"))]) else { return no("outside the evidence folder") }
-        let tooBig = "it's over 8 MiB, the most that can be read here"
-        if info.st_size > maxEvidenceBytes { return no(tooBig) }
-        // It may be growing: never more than the limit.
-        do {
-            let data = try FileHandle(fileDescriptor: at, closeOnDealloc: false).read(upToCount: maxEvidenceBytes + 1) ?? Data()
-            return data.count > maxEvidenceBytes ? no(tooBig) : .success(data)
-        } catch {
-            return no(error.localizedDescription)
+        return body(FileHandle(fileDescriptor: at, closeOnDealloc: false), Int(info.st_size))
+    }
+
+    /// The bytes of the evidence file `name`, as withEvidence opens it.
+    public static func readEvidence(_ dir: String, _ id: String, _ name: String) -> Result<Data, QueueError> {
+        withEvidence(dir, id, name) { file, size in
+            let tooBig = QueueError("it's over 8 MiB, the most that can be read here")
+            if size > maxEvidenceBytes { return .failure(tooBig) }
+            // It may be growing: never more than the limit.
+            do {
+                let data = try file.read(upToCount: maxEvidenceBytes + 1) ?? Data()
+                return data.count > maxEvidenceBytes ? .failure(tooBig) : .success(data)
+            } catch {
+                return .failure(QueueError(error.localizedDescription))
+            }
         }
+    }
+
+    /// The path of the evidence file `name`, if it's a video by its name and by
+    /// its first bytes, and withEvidence opens it: the only kind given to another app.
+    public static func evidenceVideo(_ dir: String, _ id: String, _ name: String) -> Result<String, QueueError> {
+        guard evidenceKind(name) == "video" else { return .failure(QueueError("not a video's name")) }
+        return withEvidence(dir, id, name) { file, _ in
+            do {
+                guard isVideo(try file.read(upToCount: 12) ?? Data()) else { return .failure(QueueError("its content isn't a video")) }
+                return .success((evidenceDir(dir, id) as NSString).appendingPathComponent(name))
+            } catch {
+                return .failure(QueueError(error.localizedDescription))
+            }
+        }
+    }
+
+    /// Whether a file's first 12 bytes are an MP4's or MOV's, a WebM's or MKV's, or an AVI's.
+    private static func isVideo(_ head: Data) -> Bool {
+        if head.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) { return true }
+        if head.starts(with: Data("RIFF".utf8)) { return head.dropFirst(8) == Data("AVI ".utf8) }
+        return ["ftyp", "moov", "mdat", "wide", "free", "skip"].contains { head.dropFirst(4).starts(with: Data($0.utf8)) }
     }
 
     /// "Sort results by updated_at!" → "sort-results-by-updated-at", at most

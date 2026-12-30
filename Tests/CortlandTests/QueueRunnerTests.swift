@@ -109,6 +109,67 @@ final class QueueRunnerTests: XCTestCase {
         XCTAssertEqual(read("b.txt"), "no: no evidence folder")
     }
 
+    /// Only a video, by name and content, is given to be opened in another app.
+    func testEvidenceVideoChecksAtOpen() throws {
+        let q = dir.path, folder = Queue.evidenceDir(q, "qaaaa"), outside = q + "/out", fm = FileManager.default
+        // A WebM (EBML header, doctype webm) and an MP4 (an ftyp box).
+        let webm = Data([0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01]) + Data("webm".utf8) + Data(count: 64)
+        let mp4 = Data([0, 0, 0, 0x18]) + Data("ftypmp42".utf8) + Data(count: 4) + Data("mp42isom".utf8) + Data(count: 64)
+        func write(_ path: String, _ data: Data) throws {
+            try self.write(path)
+            try data.write(to: URL(fileURLWithPath: path))
+        }
+        func video(_ name: String, _ id: String = "qaaaa") -> String {
+            switch Queue.evidenceVideo(q, id, name) {
+            case .success(let path): return path
+            case .failure(let e): return "no: " + e.message
+            }
+        }
+        try write(folder + "/run.webm", webm)
+        try write(folder + "/more/clip.mp4", mp4)
+        XCTAssertEqual(video("run.webm"), folder + "/run.webm")
+        XCTAssertEqual(video("more/clip.mp4"), folder + "/more/clip.mp4")
+
+        // The other headers, under any video's name, and a video past readEvidence's limit.
+        for type in ["moov", "mdat", "wide", "free", "skip"] {
+            try write(folder + "/\(type).mov", Data([0, 0, 0, 8]) + Data(type.utf8))
+            XCTAssertEqual(video("\(type).mov"), folder + "/\(type).mov")
+        }
+        try write(folder + "/avi.mp4", Data("RIFF".utf8) + Data([1, 2, 3, 4]) + Data("AVI LIST".utf8))
+        XCTAssertEqual(video("avi.mp4"), folder + "/avi.mp4")
+        try write(folder + "/long.mp4", mp4 + Data(count: Queue.maxEvidenceBytes))
+        XCTAssertEqual(video("long.mp4"), folder + "/long.mp4")
+
+        // Named a video, not one by its content; and the other way round.
+        try write(folder + "/demo.mp4", Data("#!/bin/sh\necho hi\n".utf8))
+        try write(folder + "/page.mp4", Data("<!DOCTYPE html><html><body>x</body></html>\n".utf8))
+        try write(folder + "/empty.mp4", Data())
+        try write(folder + "/sound.avi", Data("RIFF".utf8) + Data(count: 4) + Data("WAVEfmt ".utf8))
+        for n in ["demo.mp4", "page.mp4", "empty.mp4", "sound.avi"] { XCTAssertEqual(video(n), "no: its content isn't a video", n) }
+        try write(folder + "/run.command", mp4)
+        XCTAssertEqual(video("run.command"), "no: not a video's name")
+
+        // Out of the folder, by a link or by its name.
+        let link = "no: it's gone, a link or behind one, or can't be opened"
+        try write(outside + "/out.webm", webm)
+        try fm.createSymbolicLink(atPath: folder + "/link.webm", withDestinationPath: outside + "/out.webm")
+        try fm.createSymbolicLink(atPath: folder + "/up", withDestinationPath: outside)
+        XCTAssertEqual(video("link.webm"), link)
+        XCTAssertEqual(video("up/out.webm"), link)
+        for bad in ["../../out/out.webm", "more/../run.webm", folder + "/run.webm", outside + "/out.webm"] {
+            XCTAssertEqual(video(bad), "no: not a name in the evidence folder", bad)
+        }
+        // Deleted since it was listed.
+        try fm.removeItem(atPath: folder + "/run.webm")
+        XCTAssertEqual(video("run.webm"), link)
+        // Another item's id, a bad one, and an evidence folder that is itself a link.
+        try write(Queue.evidenceDir(q, "qbbbb") + "/other.txt", Data())
+        XCTAssertEqual(video("more/clip.mp4", "qbbbb"), link)
+        XCTAssertEqual(video("more/clip.mp4", "../reports/qaaaa"), "no: not an item id")
+        try fm.createSymbolicLink(atPath: Queue.evidenceDir(q, "qcccc"), withDestinationPath: folder)
+        XCTAssertEqual(video("more/clip.mp4", "qcccc"), "no: no evidence folder")
+    }
+
     func testEvidenceStopsAt200AndTheCountDoesNot() throws {
         let q = dir.path
         let folder = Queue.evidenceDir(q, "qaaaa")
