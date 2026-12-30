@@ -160,6 +160,118 @@ final class QueueOverviewTests: XCTestCase {
         XCTAssertEqual(repo().unknown, ["qrest"])
     }
 
+    /// Accepted work with no open PR in the list of every repository: what its
+    /// card says and offers, and what it always said while that isn't known.
+    func test_overviewSaysAcceptedWorkAsItsCard() throws {
+        let commit = String(repeating: "a", count: 40), fixed = String(repeating: "b", count: 40)
+        var it = QueueItem(id: "qrest")
+        it.title = "Release notes"
+        it.state = .done
+        it.branch = "queue/one"
+        it.acceptedCommit = commit
+        try Queue.createItem(dir, it).get()
+        var known = QueueOverviewIn()
+        known.items = Queue.loadItems(dir)
+        let unit = try XCTUnwrap(Queue.overviewUnits(dir, known.items).first)
+        func view(_ candidate: Object? = nil, _ more: Object = [:]) -> Object {
+            var v: Object = ["unit": .string("qrest"), "kind": .string("loose"), "status": .string("not_published"),
+                             "next_action": .string("open_pr"), "reason": .string("It isn't on a PR yet"),
+                             "accepted": .object(["branch": .string("queue/one"), "commit": .string(commit)]),
+                             "base": .object(["onto": .string("main")]), "evidence": .object(["age_secs": .number(3)])]
+            if let candidate { v["candidate"] = .object(candidate) }
+            return v.merging(more) { $1 }
+        }
+        var ready: Object = [:], needsYou = 0, text = ""
+        func list(gh: Bool = true) throws -> QueueNext.OverviewEntry {
+            let repo: Object = ["needs_you": .number(Double(needsYou)), "ready": .array([.object(ready)])]
+            let all: Object = ["repos": .array([.object(repo)]), "gh": .bool(gh)]
+            text = QueueNext.overviewText(all, nowMs: 0)
+            return try XCTUnwrap(QueueNext.overviewList(all, nowMs: 0).first?.entries.first)
+        }
+        func entry(_ v: Object, gh: Bool = true, pane: String = "") throws -> QueueNext.OverviewEntry {
+            known.facts = ["qrest": .object(Queue.overviewFact(unit, view: v, merged: false, settled: false))]
+            let repo = Queue.overviewRepo(dir, known).json
+            needsYou = repo["needs_you"]?.intValue ?? 0
+            ready = try XCTUnwrap(repo["ready"]?.arrayValue?.first?.objectValue)
+            if !pane.isEmpty {  // as cortlandd's answer has it
+                ready["integration"] = .object(try XCTUnwrap(ready["integration"]?.objectValue).merging(["fix_pane": .string(pane)]) { $1 })
+            }
+            return try list(gh: gh)
+        }
+        func candidate(_ state: String, _ headline: String, _ action: String = "", _ label: String = "") -> Object {
+            ["state": .string(state), "headline": .string(headline), "action": .string(action), "label": .string(label)]
+        }
+        let clash = candidate("conflict", "Conflict with main · 1 file", "start_fix", "Fix with an agent")
+
+        var e = try entry(view(clash), gh: false)  // needs no gh
+        XCTAssertEqual(e.status, "Conflict with main · 1 file")
+        XCTAssertEqual(e.role, .blocked)
+        XCTAssertEqual(e.next["label"], .string("Fix with an agent"))
+        XCTAssertEqual(e.next["enabled"], .bool(true))
+        XCTAssertNil(e.next["merge"])
+        XCTAssertTrue(text.contains("Needs you: Conflict with main · 1 file\n"), text)
+        XCTAssertEqual(needsYou, 1)
+        XCTAssertNil(ready["integration"]?.objectValue?["evidence"])
+
+        e = try entry(view(clash), pane: "p1")
+        XCTAssertEqual(e.status, "Conflict with main · 1 file")
+        XCTAssertEqual(e.next["label"], .string("Go to agent"))
+        XCTAssertEqual(e.next["pane"], .string("p1"))
+        XCTAssertEqual(needsYou, 1)
+
+        // Nothing in the way, and nobody can tell: the same words.
+        for c in [candidate("unchecked", "Merges cleanly"),
+                  candidate("unknown", "Can't tell whether it merges into main", "refresh", "Refresh"), nil] {
+            e = try entry(view(c))
+            XCTAssertEqual(e.status, "Accepted, ready for a PR")
+            XCTAssertEqual(e.role, .needs)
+            XCTAssertEqual(e.next["label"], .string("Open PR"))
+            XCTAssertEqual(e.next["expect_commit"], .string(commit))
+            XCTAssertTrue(text.contains("Needs you: Accepted, ready for a PR\n"), text)
+        }
+        // The fix's commits, and a card with no button.
+        e = try entry(view(nil, ["status": .string("fix_commits"),
+                                 "fix": .object(["tip": .string(fixed), "text": .string("1 new commit from your fix")])]))
+        XCTAssertEqual(e.status, "1 new commit from your fix")
+        XCTAssertEqual(e.next["label"], .string("Open PR"))
+        XCTAssertEqual(e.next["expect_commit"], .string(fixed))
+        XCTAssertTrue(text.contains("Needs you: 1 new commit from your fix\n"), text)
+        e = try entry(view(nil, ["status": .string("unknown"), "next_action": .string("retry")]))
+        XCTAssertEqual(e.status, "No record of what was accepted")
+        XCTAssertEqual(e.next, [:])
+        XCTAssertEqual(e.action, .review)
+        XCTAssertTrue(text.contains("Needs you: No record of what was accepted\n"), text)
+
+        // An answer without the view, as from an older cortlandd.
+        _ = try entry(view(clash))
+        ready["integration"] = nil
+        e = try list()
+        XCTAssertEqual([e.id, e.title, e.status, e.tip, e.url, e.checked, e.count, e.stack],
+                       ["qrest", "Release notes", "Accepted, ready for a PR", "", "", "", "", ""])
+        XCTAssertEqual(e.role, .needs)
+        XCTAssertEqual(e.action, .review)
+        XCTAssertEqual(e.next, [:])
+        XCTAssertTrue(text.contains("Needs you: \(ready["text"]?.stringValue ?? "?")\n"), text)
+
+        // Its PR closed: as its card. A view from before that isn't used.
+        let url = "https://github.com/a/b/pull/7"
+        known.items[0].prUrl = url
+        let on = try XCTUnwrap(Queue.overviewUnits(dir, known.items).first)
+        func closed(_ status: String, _ state: String) throws -> Object {
+            let pr: Object = ["url": .string(url), "number": .number(7), "state": .string(state)]
+            let v: Object = ["unit": .string("qrest"), "status": .string(status), "next_action": .string("resolve"), "pr": .object(pr)]
+            known.facts = ["qrest": .object(Queue.overviewFact(on, view: v, merged: false, settled: false))]
+            return try XCTUnwrap(Queue.overviewRepo(dir, known).json["ready"]?.arrayValue?.first?.objectValue)
+        }
+        ready = try closed("closed", "CLOSED")
+        e = try list()
+        XCTAssertEqual(e.status, "PR #7 was closed without merging")
+        XCTAssertEqual(e.next, [:])
+        XCTAssertTrue(text.contains("Needs you: PR #7 was closed without merging\n"), text)
+        known.pr = { ["url": .string($0), "number": .number(7), "state": .string("CLOSED")] }
+        XCTAssertNil(try closed("published", "OPEN")["integration"])
+    }
+
     /// An open PR in the list of every repository: what its view says, kept
     /// with its age while nobody can say more, and one entry for its stack.
     func test_overviewHasAnEntryPerOpenPr() throws {

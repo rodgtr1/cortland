@@ -139,11 +139,8 @@ final class QueueRunner {
     var publishes: [String: QueuePublishRun] = [:]
     /// Each unit's integration status as the last queue_list read it.
     var viewStatus: [String: String] = [:]
-    /// Fixes being started, by unit; and the branches with one started, each
-    /// as last looked at (DaemonStartFix.swift).
+    /// Fixes being started, by unit (DaemonStartFix.swift).
     var fixStarting: Set<String> = []
-    var fixBranches: [String: QueueFixWatch] = [:]
-    var fixWatching = false
     /// Merge checks under way, by unit (DaemonCandidate.swift).
     var candidates: [String: QueueCandidateRun] = [:]
 

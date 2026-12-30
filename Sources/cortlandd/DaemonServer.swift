@@ -352,6 +352,9 @@ final class DaemonServer {
     /// The repositories with open work, by the same, as last read; those only
     /// here have no runner (DaemonQueueOverview.swift).
     var queueSeen: [String: QueueSeen] = [:]
+    /// The fixes started in each repository, by the same: also in those with no
+    /// runner (DaemonStartFix.swift).
+    var queueFixes: [String: QueueFixes] = [:]
     var queueOverviewLoaded = false
     /// A read of those that changed is set for soon.
     var queueOverviewDue = false

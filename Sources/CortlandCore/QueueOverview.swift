@@ -76,8 +76,8 @@ extension Queue {
     /// checks?}, view?, at?, known?: {view, at?}, error?}. `view`: its
     /// integration view; `settled`: a loose one with no card.
     ///
-    /// With a PR that's open the view is kept, for its next step. When it only
-    /// says to ask again (origin or GitHub can't be asked, or wasn't yet),
+    /// The view is kept for its next step, unless it's merged. When an open PR's
+    /// only says to ask again (origin or GitHub can't be asked, or wasn't yet),
     /// `known` is the last one that said more, from `was` (the unit's fact
     /// before), and when that was so; what it counts as stays too. `seenMs`:
     /// when origin and GitHub last both answered, 0 for never.
@@ -95,16 +95,22 @@ extension Queue {
             if let ci = text(pr["ci"]?.objectValue, "state") { p["checks"] = .string(ci) }
             f["pr"] = .object(p)
         }
-        if unit.prUrl.isEmpty || settled || merged || view.isEmpty { return f }
+        if settled || merged || view.isEmpty { return f }
+        // Not what changes with each look, nor what a next step doesn't go by.
+        let kept = JSONValue.object(view.filter { !["items", "evidence"].contains($0.key) })
+        if unit.prUrl.isEmpty {
+            f["view"] = kept
+            return f
+        }
         let before = was["key"] == f["key"] ? was : [:]
         if text(f["pr"]?.objectValue, "state") == nil, text(before["pr"]?.objectValue, "url") == unit.prUrl { f["pr"] = before["pr"] }
         let asking = asksAgain(view)
         if asking && before["status"] != nil {
             for k in ["status", "next_action", "waits"] { f[k] = before[k] }
         }
-        if text(view, "status") == "merged" || !isOpenPr(f["pr"]?.objectValue ?? [:]) { return f }
-        // Not what changes with each look, nor what a next step doesn't go by.
-        f["view"] = .object(view.filter { !["items", "evidence"].contains($0.key) })
+        if text(view, "status") == "merged" { return f }
+        f["view"] = kept
+        if !isOpenPr(f["pr"]?.objectValue ?? [:]) { return f }
         // ISO times: the later is the greater.
         let seen = seenMs > 0 ? now(at: Date(timeIntervalSince1970: Double(seenMs) / 1000)) : ""
         func latest(_ o: [String: JSONValue]) -> JSONValue? {
@@ -227,7 +233,13 @@ extension Queue {
                 if text(card["next"]?.objectValue, "status") == "published" { continue }  // its PR is open
                 var r: [String: JSONValue] = ["id": .string(id), "title": .string(text(card, "title") ?? ""),
                                               "loose": .bool(card["loose"]?.boolValue == true), "text": meta]
-                r["pr"] = openPr(unitById[id])
+                if let pr = openPr(unitById[id]) {
+                    r["pr"] = pr
+                } else if let said = known.facts[id]?.objectValue?["view"]?.objectValue,
+                          text(said["pr"]?.objectValue, "state") == unitById[id].flatMap({ text(prOf($0), "state") }) {
+                    // Not a view from before its PR was closed.
+                    r["integration"] = .object(said)
+                }
                 ready.append(.object(r))
             } else if role != "stack_held" && text(card, "kind") != "Unsent" {
                 let kind = role == "blocked" ? text(card, "blocked_kind") ?? role : role

@@ -928,19 +928,24 @@ extension DaemonServer {
         // git can find a card merged before GitHub says so (main pulled here),
         // and a merged card's PR isn't watched: no other event comes, so
         // every open panel is told.
-        var newlyMerged = false
+        var newlyMerged = false, news = refresh
         for v in views {
             guard let unit = v["unit"]?.stringValue, !unit.isEmpty else { continue }
             let status = v["status"]?.stringValue ?? ""
             if status == "merged", let was = run.viewStatus[unit], was != "merged" { newlyMerged = true }
             run.viewStatus[unit] = status
+            // The list of every repository says what the card does, of
+            // accepted work with no PR too: a branch may have moved unseen.
+            guard v["pr"] == nil, let kept = queueSeen[root]?.facts[unit]?.objectValue?["view"]?.objectValue else { continue }
+            let said = QueueNext.nextStep(kept), now = QueueNext.nextStep(v)
+            if ["headline", "action", "expect_commit"].contains(where: { said[$0] != now[$0] }) { news = true }
         }
         if newlyMerged {
             queueOverviewLook(root)
             queueChanged(root)
         }
         // What it found is news to the list of every repository too.
-        if refresh { queueOverviewLook(root) }
+        if news { queueOverviewLook(root) }
         let watch = queuePrWatches[root] ?? QueuePrWatch()
         if refresh || (!watch.working && watch.nextMs == 0 && views.contains { v in
             let pr = v["pr"]?.objectValue ?? [:]

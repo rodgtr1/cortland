@@ -14,7 +14,8 @@ import Foundation
 // looked at only when it may have changed (queueOverviewLook), from this
 // repository and the answers already had. Being on the list starts no runner,
 // review or checks, so nothing here may call queueRunner(), which makes one.
-// While one has a PR open, that's watched as any queue's is (DaemonIntegration.swift).
+// While one has a PR open, that's watched as any queue's is (DaemonIntegration.swift),
+// and so is a fix started there (DaemonStartFix.swift).
 
 /// A repository as it was last read.
 struct QueueSeen {
@@ -172,14 +173,16 @@ extension DaemonServer {
             return (folder, folder == .there ? Queue.loadItems(qdir, errors: &errors) : [], errors)
         }) { [weak self] read in
             guard let self, let seen = self.queueSeen[root] else { return }
-            guard read.folder == .there else { return self.queueOverviewTook(root, folder: read.folder, QueueOverviewRepo(), paused: "") }
+            guard read.folder == .there else {
+                return self.queueOverviewTook(root, folder: read.folder, QueueOverviewRepo(), paused: "", fixes: [])
+            }
             // What only cortlandd knows of its items, as queue_list has it.
             var live: [String: QueueTimelineLive] = [:]
             for it in read.items where !it.task.isEmpty && it.state != .done && it.state != .dropped {
                 live[it.id] = self.queueTimelineLive(root, it)
             }
             let known = self.tasks, cache = self.queueBG()
-            self.inBackground({ [live] () -> (repo: QueueOverviewRepo, paused: String) in
+            self.inBackground({ [live] () -> (repo: QueueOverviewRepo, paused: String, fixes: [(fix: QueueFixWatch, gone: Bool)]) in
                 var q = QueueOverviewIn()
                 q.items = read.items
                 q.errors = read.errors
@@ -198,9 +201,9 @@ extension DaemonServer {
                     if pr.at > 0 { o["checked_at"] = .string(Queue.now(at: Date(timeIntervalSince1970: Double(pr.at) / 1000))) }
                     return o
                 }
-                return (Queue.overviewRepo(qdir, q), Queue.loadRunner(qdir).paused)
+                return (Queue.overviewRepo(qdir, q), Queue.loadRunner(qdir).paused, Self.queueFixesStarted(qdir, read.items))
             }) { [weak self] got in
-                self?.queueOverviewTook(root, folder: .there, got.repo, paused: got.paused)
+                self?.queueOverviewTook(root, folder: .there, got.repo, paused: got.paused, fixes: got.fixes)
             }
         }
         // From before it's read, so nothing between the two is missed.
@@ -216,7 +219,8 @@ extension DaemonServer {
     }
 
     /// A repository was read: kept, and on the list or off it.
-    private func queueOverviewTook(_ root: String, folder: QueueFolder, _ repo: QueueOverviewRepo, paused: String) {
+    private func queueOverviewTook(_ root: String, folder: QueueFolder, _ repo: QueueOverviewRepo, paused: String,
+                                   fixes: [(fix: QueueFixWatch, gone: Bool)]) {
         guard !handedOff, var seen = queueSeen[root] else { return }
         let was = seen
         seen.reading = false
@@ -236,12 +240,16 @@ extension DaemonServer {
         }
         if case .failure(let e) = saved { DaemonLog.write("queue \(root): the list of open queues wasn't saved: \(e.message)") }
         queueSeen[root] = seen
-        if !repo.unknown.isEmpty { queueOverviewLook(root) }
+        // What was kept of accepted work may be from before a branch moved, or
+        // from a cortlandd that kept less of it: looked at once.
+        if !repo.unknown.isEmpty || (seen.lookedMs == 0 && seen.entry["ready"] != nil) { queueOverviewLook(root) }
         // An open PR nobody watches yet.
         let watch = queuePrWatches[root] ?? QueuePrWatch()
         if seen.entry["prs"] != nil && !watch.working && watch.nextMs == 0 { queuePrWatchSoon(root) }
+        // Its fixes' agents and commits, which a queue in use watches itself.
+        let moved = queueRunners[root] == nil && queueKeepFixes(root, seen.listed ? fixes : [])
         if !seen.listed && !seen.dirty && queueSeen[root]?.looking != true { queueSeen[root] = nil }
-        if was.tell && (seen.entry != was.entry || seen.listed != was.listed) {
+        if moved || (was.tell && (seen.entry != was.entry || seen.listed != was.listed)) {
             pushStateEvent(["kind": .string("queue"), "root": .string(root)])
         }
         queueOverviewReadDue()
@@ -312,11 +320,14 @@ extension DaemonServer {
     private func queueOverviewExpire() {
         for (root, seen) in queueSeen where seen.listed && !seen.looking {
             let over = seen.facts.values.contains { v in
-                guard v.objectValue?["view"] != nil else { return false }
+                // Nobody asks about work with no PR, or one that's closed.
+                guard let f = v.objectValue, f["view"] != nil, let pr = f["pr"]?.objectValue,
+                      ["", "OPEN"].contains(pr["state"]?.stringValue ?? "") else { return false }
                 let answered = Self.queuePrSeen(root, Self.factUrl(v), cache: integration)
                 return seen.lookedMs == 0 || (answered.ok && !answered.fresh && seen.lookedMs <= answered.at + Queue.prFreshMs)
             }
             if over { queueOverviewLook(root) }
+            queueFixWatchNext(root)  // it stops while the queue is off
         }
     }
 
@@ -408,8 +419,9 @@ extension DaemonServer {
             if !paused.isEmpty { runner["paused_why"] = .string(paused) }
             o["runner"] = .object(runner)
             // Its push at work, and a fix's open pane, as queue_list has them.
-            if let prs = o["prs"]?.arrayValue {
-                o["prs"] = .array(prs.map { v in
+            for k in ["prs", "ready"] {
+                guard let units = o[k]?.arrayValue else { continue }
+                o[k] = .array(units.map { v in
                     guard var p = v.objectValue, let view = p["integration"]?.objectValue else { return v }
                     p["integration"] = .object(withPublish(root, view))
                     return .object(p)

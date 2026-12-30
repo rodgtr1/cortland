@@ -15,6 +15,13 @@ struct QueueFixWatch {
     var pane = ""
 }
 
+/// A repository's, by branch, until their card is gone.
+struct QueueFixes {
+    var branches: [String: QueueFixWatch] = [:]
+    /// The next look at them is set.
+    var watching = false
+}
+
 extension QI {
     /// A unit's branch's tip and its commits on top of the accepted one, when
     /// you started a fix there. Counted along the branch: a merge is one, but
@@ -365,45 +372,75 @@ extension DaemonServer {
         return ""  // packed: no commit since
     }
 
+    /// Each fix started in a queue, from its files alone: by the item whose
+    /// branch it's on, and whether its card is gone.
+    static func queueFixesStarted(_ qdir: String, _ items: [QueueItem]) -> [(fix: QueueFixWatch, gone: Bool)] {
+        items.filter { !$0.fixStarted.isEmpty && $0.state == .done && !$0.branch.isEmpty }.map { it in
+            let unit = Queue.unitIdOf(it, items)
+            let gone = Queue.isStackId(unit) ? QI.stackOf(qdir, unit)?.dismissed == it.branch
+                : items.contains { $0.id == unit && $0.prDismissed == it.branch && $0.prDismissedCommit == it.acceptedCommit }
+            return (QueueFixWatch(unit: unit, item: it), gone)
+        }
+    }
+
     /// The branches with a fix started, watched for new commits, and for its
     /// agent's pane opening or closing, until their card is gone.
     func queueWatchFixes(_ root: String) {
-        let run = queueRunner(root), qdir = Queue.queueDir(root)
-        let items = Queue.loadItems(qdir)
-        run.fixBranches = [:]
-        for var it in items where !it.fixStarted.isEmpty && it.state == .done && !it.branch.isEmpty {
-            let unit = Queue.unitIdOf(it, items)
-            let pane = queueFixPane(unit, it)
-            // What it commits is the item's work too.
-            if it.ranSandboxed != "true", findSession(paneId: pane)?.sandbox != nil {
-                it.ranSandboxed = "true"
-                _ = Queue.saveItem(qdir, it)
-            }
-            let gone = Queue.isStackId(unit) ? QI.stackOf(qdir, unit)?.dismissed == it.branch
-                : items.contains { $0.id == unit && $0.prDismissed == it.branch && $0.prDismissedCommit == it.acceptedCommit }
-            if !gone {
-                run.fixBranches[it.branch] = QueueFixWatch(unit: unit, item: it, mark: queueBranchMark(root, it.branch),
-                                                           pane: pane)
-            }
-        }
-        queueFixWatchNext(root)
+        let qdir = Queue.queueDir(root)
+        queueKeepFixes(root, Self.queueFixesStarted(qdir, Queue.loadItems(qdir)))
     }
 
-    private func queueFixWatchNext(_ root: String) {
-        let run = queueRunner(root)
-        if run.fixWatching || run.fixBranches.isEmpty { return }
-        run.fixWatching = true
+    /// Watches these, as they are now. Whether one that was watched has a new
+    /// commit, or its agent's pane opened or closed. Makes no runner, as a
+    /// repository that's only on the overview's list has fixes too.
+    @discardableResult
+    func queueKeepFixes(_ root: String, _ started: [(fix: QueueFixWatch, gone: Bool)]) -> Bool {
+        let was = queueFixes[root]?.branches ?? [:]
+        var branches: [String: QueueFixWatch] = [:]
+        var committed = false, moved = false
+        for (fix, gone) in started {
+            var fix = fix
+            let branch = fix.item.branch
+            fix.pane = queueFixPane(fix.unit, fix.item)
+            // What it commits is the item's work too.
+            if fix.item.ranSandboxed != "true", findSession(paneId: fix.pane)?.sandbox != nil {
+                fix.item.ranSandboxed = "true"
+                // As it is on disk now: `started` may have been read a while ago.
+                let qdir = Queue.queueDir(root)
+                if var it = QI.itemOf(qdir, fix.item.id), it.ranSandboxed != "true" {
+                    it.ranSandboxed = "true"
+                    _ = Queue.saveItem(qdir, it)
+                }
+            }
+            if gone { continue }
+            fix.mark = queueBranchMark(root, branch)
+            if let before = was[branch] {
+                committed = committed || before.mark != fix.mark
+                moved = moved || before.mark != fix.mark || before.pane != fix.pane
+            }
+            branches[branch] = fix
+        }
+        if branches.isEmpty {
+            queueFixes[root]?.branches = [:]
+        } else {
+            queueFixes[root, default: QueueFixes()].branches = branches
+        }
+        // Its next step is another one, in the list of every repository too.
+        if committed { queueOverviewLook(root) }
+        queueFixWatchNext(root)
+        return moved
+    }
+
+    func queueFixWatchNext(_ root: String) {
+        guard let fixes = queueFixes[root], !fixes.watching, !fixes.branches.isEmpty else { return }
+        queueFixes[root]?.watching = true
         queueAfter(Self.queueFixWatchMs) { [weak self] in
-            guard let self else { return }
-            run.fixWatching = false
+            guard let self, let fixes = self.queueFixes[root] else { return }
+            self.queueFixes[root]?.watching = false
             guard self.queueEnabled else { return }
-            if run.fixBranches.contains(where: { branch, was in
-                self.queueBranchMark(root, branch) != was.mark || self.queueFixPane(was.unit, was.item) != was.pane
-            }) {
-                self.queueWatchFixes(root)
+            if self.queueKeepFixes(root, fixes.branches.values.map { ($0, false) }) {
+                if self.queueRunners[root] != nil { self.queueWatchFixes(root) }
                 self.queueChanged(root)
-            } else {
-                self.queueFixWatchNext(root)
             }
         }
     }

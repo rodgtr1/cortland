@@ -2917,8 +2917,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// What a unit's button says while a click on it is at work; nil when none is.
-    func prWork(_ unit: String) -> String? {
-        if isWorking("queue_stack_pr", unit) { return "Updating PR\u{2026}" }
+    func prWork(_ unit: String, hasPr: Bool = true) -> String? {
+        if isWorking("queue_stack_pr", unit) { return hasPr ? "Updating PR\u{2026}" : "Opening PR\u{2026}" }
         if isWorking("queue_rerun_ci", unit) { return "Re-running CI\u{2026}" }
         return checkingPr.contains(unit) || previewing.contains(unit) || startingFix.contains(unit) ? "Checking\u{2026}" : nil
     }
@@ -2935,7 +2935,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
     }
 
-    /// An open PR's next step from the All list, `shown` as its entry had it.
+    /// Accepted work's next step from the All list, on a PR or not, `shown` as its entry had it.
     /// This queue is read first, so it's the card's own step that runs, and only
     /// when that's still the one shown. (cortlandd asks origin and GitHub once
     /// more before it changes anything.) `openDrawer` opens its drawer, where an

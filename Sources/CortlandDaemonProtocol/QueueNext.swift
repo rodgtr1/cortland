@@ -497,7 +497,8 @@ public enum QueueNext {
                     + (e.checked.isEmpty ? "" : " · \(e.checked)") + "\n"
             }
             for r in objects(repo, "ready") where needing.contains(str(r, "id")) {
-                out += "  \(str(r, "id"))  \(str(r, "title"))\(prText(r))\n         Needs you: \(str(r, "text"))\n"
+                let status = r["integration"] == nil ? str(r, "text") : readyEntry(r, gh: overview["gh"]?.boolValue ?? true).status
+                out += "  \(str(r, "id"))  \(str(r, "title"))\(prText(r))\n         Needs you: \(status)\n"
             }
             for it in objects(repo, "items") {
                 out += "  \(str(it, "id"))  \(str(it, "title"))"
@@ -532,12 +533,13 @@ public enum QueueNext {
         public var count = ""
         /// Its stack's title.
         public var stack = ""
-        /// An open PR's next step, as its card has it (`nextStep`), and its page.
+        /// Accepted work's next step, on a PR or not, as its card has it
+        /// (`nextStep`); empty with no button there. `url`: its open PR's page.
         public var next: [String: JSONValue] = [:]
         public var url = ""
         /// "Last checked 2h ago": `status` is from then, as the PR can't be asked about now.
         public var checked = ""
-        /// More about an open PR, for a tooltip.
+        /// More about accepted work, for a tooltip.
         public var tip = ""
     }
 
@@ -557,25 +559,50 @@ public enum QueueNext {
         return mins < 48 * 60 ? "\(mins / 60)h ago" : "\(mins / (24 * 60)) days ago"
     }
 
+    private static let roles: [String: OverviewEntry.Role] = ["needs": .needs, "blocked": .blocked, "done": .done, "sub": .sub]
+
+    /// An entry's next step, without what the drawer has.
+    private static func entryStep(_ next: [String: JSONValue]) -> [String: JSONValue] {
+        next.filter { !["merge", "remains", "ci"].contains($0.key) }
+    }
+
+    /// Accepted work that waits for its PR, or needs the person on it
+    /// (queue_overview's `ready`), as its entry: its card's headline and next step.
+    private static func readyEntry(_ r: [String: JSONValue], gh: Bool) -> OverviewEntry {
+        var e = OverviewEntry(id: str(r, "id"), title: str(r, "title"),
+                              status: r["pr"] != nil ? "Accepted, and its PR needs you" : "Accepted, ready for a PR",
+                              role: .needs, action: .review)
+        let integration = obj(r, "integration")
+        if integration.isEmpty { return e }  // not looked at yet, or an older cortlandd
+        let next = nextStep(integration, gh: gh), merge = obj(next, "merge")
+        if str(next, "status") != "not_published" {
+            e.status = str(next, "headline")
+        } else if str(merge, "state") == "conflict" {
+            e.status = str(merge, "headline")
+        }
+        e.role = roles[str(next, "tone")] ?? .running
+        e.tip = [str(next, "reason"), str(next, "note")].filter { !$0.isEmpty }.joined(separator: "\n")
+        // With no button on its card, Review opens it.
+        if !str(next, "label").isEmpty { e.next = entryStep(next) }
+        return e
+    }
+
     /// An open PR (queue_overview's `prs`) as its entry: its card's headline
     /// and next step. While it can't be asked about, the headline it last had.
     private static func prEntry(_ p: [String: JSONValue], gh: Bool, nowMs: Int64) -> OverviewEntry {
         let pr = obj(p, "pr"), known = obj(p, "known")
         let number = pr["number"]?.intValue ?? 0
         let label = number != 0 ? "PR #\(number)" : "PR"
-        var next = nextStep(obj(p, "integration"), gh: gh)
+        let next = nextStep(obj(p, "integration"), gh: gh)
         let said = known.isEmpty ? next : nextStep(obj(known, "integration"), gh: gh)
         // The title has the number, as a card's first line does.
         var status = str(said, "headline")
         if number != 0, status.hasPrefix(label + " ") { status = "PR" + status.dropFirst(label.count) }
         let error = str(p, "error")
         let tip = [error.isEmpty ? str(next, "reason") : "Couldn't be checked: \(error)", str(next, "note")]
-        // The drawer has these.
-        for k in ["merge", "remains", "ci"] { next[k] = nil }
-        let roles: [String: OverviewEntry.Role] = ["needs": .needs, "blocked": .blocked, "done": .done, "sub": .sub]
         var e = OverviewEntry(id: str(p, "id"), title: "\(label) · \(str(p, "title"))", status: status,
                               role: roles[str(said, "tone")] ?? .running, action: .pr)
-        e.next = next
+        e.next = entryStep(next)
         e.url = str(pr, "url")
         e.tip = tip.filter { !$0.isEmpty }.joined(separator: "\n")
         if !known.isEmpty {
@@ -629,7 +656,8 @@ public enum QueueNext {
             var entries = objects(repo, "proposals").map {
                 OverviewEntry(id: str($0, "id"), title: str($0, "title"), status: "A proposed plan", role: .needs, action: .plan)
             }
-            let prs = objects(repo, "prs").map { prEntry($0, gh: overview["gh"]?.boolValue ?? true, nowMs: nowMs) }
+            let gh = overview["gh"]?.boolValue ?? true
+            let prs = objects(repo, "prs").map { prEntry($0, gh: gh, nowMs: nowMs) }
             let items = objects(repo, "items")
             // Each stack's entry: its first item that needs the person, else its first at work.
             var shown: [String: String] = [:]
@@ -640,9 +668,7 @@ public enum QueueNext {
                 }
             }
             for r in objects(repo, "ready") where shown[str(r, "id")] == nil && !prs.contains(where: { $0.id == str(r, "id") }) {
-                entries.append(OverviewEntry(id: str(r, "id"), title: str(r, "title"),
-                                             status: r["pr"] != nil ? "Accepted, and its PR needs you" : "Accepted, ready for a PR",
-                                             role: .needs, action: .review))
+                entries.append(readyEntry(r, gh: gh))
             }
             entries += prs
             var waiting = 0, drafts = 0

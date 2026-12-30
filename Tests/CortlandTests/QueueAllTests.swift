@@ -58,6 +58,14 @@ final class QueueAllTests: XCTestCase {
             }
         }
 
+        /// Accepted work with no PR.
+        private func ready(_ root: String) -> [Object] {
+            (repos[root]?.stacks ?? []).compactMap { s in
+                guard let view = s["integration"] as? Object, view["pr"] == nil else { return nil }
+                return ["id": s["id"]!, "title": s["title"]!, "loose": s["loose"] ?? false, "text": "2 phases accepted", "integration": view]
+            }
+        }
+
         private func answer(_ action: String, _ cwd: String, _ request: Object) -> Object {
             if let error = fails[action] { return ["ok": false, "error": error] }
             func ok(_ result: Object) -> Object { ["ok": true, "result": result] }
@@ -67,8 +75,8 @@ final class QueueAllTests: XCTestCase {
                     .filter { !entries[$0]!.isEmpty || !(proposals[$0] ?? []).isEmpty || !prs($0).isEmpty }
                 if quiet { return ok(overview) }
                 let repos: [Object] = shown.map { root in
-                    let needs = entries[root]!.filter { $0["needs"] != nil }.count + (proposals[root]?.count ?? 0)
-                    return ["root": root, "label": (root as NSString).lastPathComponent, "items": entries[root]!, "needs_you": needs, "prs": prs(root),
+                    let needs = entries[root]!.filter { $0["needs"] != nil }.count + (proposals[root]?.count ?? 0) + ready(root).count
+                    return ["root": root, "label": (root as NSString).lastPathComponent, "items": entries[root]!, "needs_you": needs, "prs": prs(root), "ready": ready(root),
                             "proposals": (proposals[root] ?? []).map { ["id": $0["id"]!, "title": $0["title"]!] }]
                 }
                 overview = ["repos": repos, "needs_you": repos.reduce(0) { $0 + ($1["needs_you"] as! Int) }]
@@ -86,6 +94,7 @@ final class QueueAllTests: XCTestCase {
                 return ok(["item": view.map { item.merging(["integration": $0]) { $1 } } ?? item])
             case "queue_template": return ok(["file": cwd + "/.cortland/queue/new.md"])
             case "queue_stack_pr": return ok(pushed)
+            case "queue_start_fix": return ok(["existing": true, "pane": QueueAllTests.pane])
             default: return ok([:])
             }
         }
@@ -99,6 +108,19 @@ final class QueueAllTests: XCTestCase {
             "ready": ["branch": "queue/" + id, "base": "main", "exists": true, "phases": [["id": id, "label": title, "accepted_by": "you"]]],
             "integration": ["unit": id, "kind": "loose", "title": title, "status": "published", "next_action": "none",
                             "accepted": ["commit": "f00dfeed"], "base": ["onto": "main"], "pr": Self.pr(n)].merging(says) { $1 },
+        ])
+    }
+
+    /// A stack of two phases, both accepted, with no PR, and what its view says.
+    private func addAccepted(_ d: Daemon, _ root: String, _ sid: String, _ title: String, _ says: Object = [:]) {
+        let ids = ["q" + sid.dropFirst().prefix(3) + "2", "q" + sid.dropFirst().prefix(3) + "3"], names = ["Read the file", "Show the rows"]
+        for (id, name) in zip(ids, names) { d.repos[root]!.items.append(["id": id, "title": name, "state": "done", "stack": sid]) }
+        let phases = zip(ids, names).enumerated().map { i, of in ["id": of.0, "label": "\(i + 1) · \(of.1)", "accepted_by": "you"] }
+        d.repos[root]!.stacks.append([
+            "id": sid, "title": title, "items": ids, "ready": ["branch": "queue/x", "base": "main", "exists": true, "phases": phases],
+            "integration": ["unit": sid, "kind": "stack", "title": title, "status": "not_published", "next_action": "open_pr",
+                            "reason": "queue/x isn't on a PR yet", "base": ["onto": "main"],
+                            "accepted": ["commit": "f00dfeed", "branch": "queue/x"]].merging(says) { $1 },
         ])
     }
 
@@ -128,9 +150,10 @@ final class QueueAllTests: XCTestCase {
     private final class Spy: QueuePanelDelegate {
         var files: [String] = []
         var agents: [String] = []
+        var panes: [UUID] = []
         func queuePanel(openFile path: String) { files.append(path) }
         func queuePanel(openDiff worktree: String, base: String) {}
-        func queuePanel(goToPane paneID: UUID) {}
+        func queuePanel(goToPane paneID: UUID) { panes.append(paneID) }
         func queuePanel(openAgentIn directory: String, argv: [String], title: String) { agents.append(directory) }
         func queuePanel(openStackTab title: String, panes: [UUID]) -> Bool { true }
     }
@@ -449,6 +472,77 @@ final class QueueAllTests: XCTestCase {
             d.repos[Self.handbook]!.stacks.removeLast()
             changed(vc, Self.handbook)
             XCTAssertFalse(visible(vc.view, QueueAllRow.self).contains { $0.entry.id == "qidx1" })
+        }
+    }
+
+    /// Accepted work with no PR has its card's status and button: the fix is
+    /// started in its own repository, then its agent is where to go.
+    func test_allSaysAcceptedWorkAsItsCard() throws {
+        for wide in [false, true] {
+            QueueScope.shared.set(true)
+            let d = daemon(), name = wide ? "wide" : "narrow", clash = "Conflict with main · 1 file"
+            addAccepted(d, Self.orchard, "simp2", "Import from CSV", ["candidate": [
+                "state": "conflict", "headline": clash, "action": "start_fix", "label": "Fix with an agent",
+            ]])
+            addAccepted(d, Self.handbook, "sgls2", "Glossary")
+            addAccepted(d, Self.handbook, "sold2", "Old notes", ["status": "unknown", "next_action": "retry"])
+            let (vc, spy) = host(d, wide: wide, height: 760)
+            for (id, status, button) in [("simp2", clash, "Fix with an agent"), ("sgls2", "Accepted, ready for a PR", "Open PR"),
+                                         ("sold2", "No record of what was accepted", "Review")] {
+                let row = try row(vc, id)
+                XCTAssertTrue(texts(row).contains(status), "\(texts(row))")
+                XCTAssertEqual(visible(row, NSButton.self).map(\.title), [button])
+                for part in visible(row, NSControl.self) {
+                    let at = part.convert(part.bounds, to: row)
+                    XCTAssertTrue(row.bounds.insetBy(dx: -1, dy: -1).contains(at), "\(id): \(part) at \(at) in \(row.bounds)")
+                }
+            }
+            XCTAssertEqual(vc.overview.needsText, "5 need you")
+            try save(vc.view, "all-conflict-\(name)")
+
+            d.held = ["queue_start_fix"]
+            try press(vc, button(row(vc, "simp2"), "Fix with an agent"))
+            XCTAssertEqual(d.of("queue_list").last?["cwd"] as? String, Self.orchard, "read again first")
+            XCTAssertEqual(d.of("queue_start_fix").map { $0["cwd"] as? String }, [Self.orchard])
+            XCTAssertEqual(d.of("queue_start_fix").map { $0["id"] as? String }, ["simp2"])
+            XCTAssertFalse(try button(row(vc, "simp2"), "Checking\u{2026}").isEnabled)
+            d.release()
+            settle(vc.view)
+            d.held = []
+            say(d, Self.orchard, "simp2", ["fix_pane": Self.pane])
+            changed(vc, Self.orchard)
+            XCTAssertTrue(texts(try row(vc, "simp2")).contains(clash))
+            spy.panes = []
+            try save(vc.view, "all-conflict-agent-\(name)")
+            try press(vc, button(row(vc, "simp2"), "Go to agent"))
+            XCTAssertEqual(spy.panes.map(\.uuidString), [Self.pane])
+            XCTAssertEqual(d.of("queue_start_fix").count, 1)
+
+            // Open PR, for the commit it's shown with.
+            d.held = ["queue_stack_pr"]
+            try press(vc, button(row(vc, "sgls2"), "Open PR"))
+            let sent = try XCTUnwrap(d.of("queue_stack_pr").first)
+            XCTAssertEqual([sent["cwd"], sent["id"], sent["expect_commit"], sent["expect_base"]].map { $0 as? String },
+                           [Self.handbook, "sgls2", "f00dfeed", "main"])
+            XCTAssertFalse(try button(row(vc, "sgls2"), "Opening PR\u{2026}").isEnabled)
+            d.release()
+            settle(vc.view)
+
+            // It conflicts by now, which the list hasn't heard: nothing is done.
+            d.quiet = true
+            say(d, Self.handbook, "sgls2", ["candidate": ["state": "conflict", "headline": clash, "action": "start_fix",
+                                                          "label": "Fix with an agent"]])
+            try press(vc, button(row(vc, "sgls2"), "Open PR"))
+            XCTAssertTrue(texts(vc.view).contains("Nothing was done, as it changed meanwhile: \(clash)"), "\(texts(vc.view))")
+            XCTAssertEqual(d.of("queue_stack_pr").count, 1)
+            // A click, and Review, open the drawer.
+            click(try row(vc, "simp2"))
+            settle(vc.view)
+            XCTAssertEqual(vc.over, Self.orchard)
+            XCTAssertNotNil(vc.opened[Self.orchard]?.drawerId)
+            vc.cancelOperation(nil)
+            try press(vc, button(row(vc, "sold2"), "Review"))
+            XCTAssertNotNil(vc.opened[Self.handbook]?.drawerId)
         }
     }
 

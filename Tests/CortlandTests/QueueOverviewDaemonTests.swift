@@ -665,6 +665,163 @@ elif args[:2] != ["run", "rerun"]:
         }
     }
 
+    /// The accepted work of `makePr`, on no PR.
+    private func makeAccepted(_ name: String, _ n: Int) throws -> WithPr {
+        let p = try makePr(name, n)
+        try change(p.root, p.unit) {
+            $0.prUrl = ""
+            $0.prBranch = ""
+            $0.publishedCommit = ""
+        }
+        return p
+    }
+
+    /// A pane with the agent its fix was started with, open until the file
+    /// stop-<unit> is there; its id.
+    private func openFix(_ p: WithPr, in dir: String, sandboxed: Bool = false) throws -> String {
+        let pane = UUID().uuidString.lowercased()
+        var meta: [String: JSONValue] = ["paneId": .string(pane), "argv": .array([.string("claude"), .string("Fix \(p.unit) with me: it conflicts")])]
+        if sandboxed { meta.merge(["sandbox": .bool(true), "sandboxRoot": .string(dir)]) { $1 } }
+        try spawn(["/bin/sh", "-c", "while [ ! -e \"$1\" ]; do sleep 0.1; done", "sh", root.path + "/stop-" + p.unit], in: dir, meta: meta)
+        return pane
+    }
+
+    /// The entry's status and its button.
+    private func says(_ p: WithPr) throws -> [String] {
+        let e = try prEntries(p.root).first { $0.id == p.unit }
+        return [e?.status ?? "no entry", e?.next["label"]?.stringValue ?? "no button"]
+    }
+    private func waitFor(_ p: WithPr, _ status: String, _ label: String) throws {
+        var last: [String] = []
+        try waitUntil("it says \(status), \(label), not \(last)") {
+            last = try self.says(p)
+            return last == [status, label]
+        }
+    }
+
+    /// Accepted work with no PR that conflicts with main: All says and offers
+    /// what its card does, also as the fix's agent opens, commits and closes,
+    /// which it hears of by itself. Answering runs no git.
+    func test_queueOverviewSaysAcceptedWorkAsItsCard() throws {
+        try useGitHub()
+        try startDaemon()
+        let p = try makeAccepted("one", 7), clash = "Conflict with main · 1 file"
+        func same(_ line: UInt = #line) throws {
+            let card = try cardStep(p), next = try XCTUnwrap(try prEntries(p.root).first).next
+            XCTAssertFalse(card.isEmpty, line: line)
+            for k in ["action", "label", "enabled", "expect_commit", "pane"] { XCTAssertEqual(next[k], card[k], k, line: line) }
+            XCTAssertEqual(try entry(p.root)["needs_you"] as? Int, 1, line: line)
+        }
+        XCTAssertFalse(try cardStep(p).isEmpty)  // the queue is in use
+        try waitFor(p, "Accepted, ready for a PR", "Open PR")
+        try same()
+
+        // Main moves on origin; the card's Refresh finds it, and All hears of it.
+        let other = root.path + "/elsewhere"
+        try git(root.path, ["clone", "-q", p.root + ".git", other])
+        for (k, v) in [("user.email", "t@example.com"), ("user.name", "T")] { try git(other, ["config", k, v]) }
+        _ = try commit(other, "theirs", "Other work")
+        try git(other, ["push", "-q", "origin", "main"])
+        try git(p.root, ["fetch", "-q", "origin"])
+        _ = try ask("queue_show", ["cwd": p.root, "id": p.unit, "refresh": true])
+        try waitFor(p, clash, "Fix with an agent")
+        try same()
+
+        let dir = try XCTUnwrap(try ask("queue_start_fix", ["cwd": p.root, "id": p.unit])["worktree"] as? String)
+        let heard = Heard(try attachWindow())
+        defer { heard.stop() }
+        /// Longer than the watch's pace with no event, so the next one is the next change's.
+        func quiet() throws {
+            for _ in 0..<8 {
+                heard.clear()
+                usleep(3_000_000)
+                if heard.roots.isEmpty { return }
+            }
+            XCTFail("events go on: \(heard.roots)")
+        }
+        try quiet()
+        let pane = try openFix(p, in: dir)
+        try waitUntil("the window hears its agent opened") { heard.roots.contains(p.root) }
+        XCTAssertEqual(try says(p), [clash, "Go to agent"])
+        XCTAssertEqual(try prEntries(p.root).first?.next["pane"], .string(pane))
+        try same()
+
+        try quiet()
+        func runs() -> Int { FileManager.default.contents(atPath: gitTrace)?.count ?? 0 }
+        let before = runs()
+        XCTAssertGreaterThan(before, 0, "the trace works")
+        for _ in 0..<4 { XCTAssertEqual(try says(p), [clash, "Go to agent"]) }
+        XCTAssertEqual(runs(), before, "it ran git")
+
+        let tip = try commit(dir, "fixed", "Fix it")
+        try waitUntil("the window hears of its commit") { heard.roots.contains(p.root) }
+        try waitFor(p, "1 new commit from your fix", "Open PR")
+        XCTAssertEqual(try prEntries(p.root).first?.next["expect_commit"], .string(tip))
+        try same()
+
+        // Taken back, and its pane closed: a fix can be started again.
+        try git(dir, ["reset", "-q", "--hard", p.head])
+        try waitFor(p, clash, "Go to agent")
+        try quiet()
+        try write("", to: "stop-" + p.unit)
+        try waitUntil("the window hears its agent closed") { heard.roots.contains(p.root) }
+        XCTAssertEqual(try says(p), [clash, "Fix with an agent"])
+        try same()
+    }
+
+    /// The same in repositories nobody has opened since cortlandd started, where
+    /// the fix's agent went on: with an open PR and without one. What was kept
+    /// is from a cortlandd that kept less. No runner is made.
+    func test_queueOverviewHasAFixsAgentWhereOnlyListed() throws {
+        try useGitHub()
+        try startDaemon(prPace: "0")
+        let three = try makeAccepted("three", 9), four = try makePr("four", 4), both = [three, four]
+        try say(four, [("build", "SUCCESS")])
+        for p in both {
+            try change(p.root, p.unit) {
+                $0.fixStarted = "2026-12-28T10:00:00Z"
+                $0.ranSandboxed = "false"
+            }
+        }
+        try waitUntil("both are kept") { try self.kept(self.first)?.count == 2 }
+        settle()
+        stop(first)
+        for p in both {
+            _ = try commit(p.root, "theirs", "Other work")
+            try git(p.root, ["push", "-q", "origin", "main"])
+            // A runner made by the way would know nothing of this.
+            try Queue.saveRunner(Queue.queueDir(p.root), QueueRunnerState(paused: "By hand")).get()
+        }
+        let kept = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: storePath)))
+            as? [String: [String: [String: [String: Any]]]])
+        let all = kept.mapValues { $0.mapValues { $0.mapValues { $0.filter { $0.key != "view" } } } }
+        try write(String(decoding: JSONSerialization.data(withJSONObject: all), as: UTF8.self), to: "config/queue-roots.json")
+        try startDaemon(prPace: "0.005")
+
+        let clash = "Conflict with main · 1 file"
+        for p in both {
+            try waitFor(p, clash, "Fix with an agent")
+            let pane = try openFix(p, in: p.root, sandboxed: p.unit == three.unit)
+            try waitFor(p, clash, "Go to agent")
+            XCTAssertEqual(try prEntries(p.root).first?.next["pane"], .string(pane))
+        }
+        // A sandboxed agent's is kept on its item there too, and only that one's.
+        try waitUntil("it's kept") { try Queue.loadItem(Queue.queueDir(three.root), three.unit).get().ranSandboxed == "true" }
+        XCTAssertEqual(try Queue.loadItem(Queue.queueDir(four.root), four.unit).get().ranSandboxed, "false")
+
+        try git(three.root, ["checkout", "-q", three.branch])
+        let tip = try commit(three.root, "fixed", "Fix it")
+        try waitFor(three, "1 new commit from your fix", "Open PR")
+        XCTAssertEqual(try prEntries(three.root).first?.next["expect_commit"], .string(tip))
+        try write("", to: "stop-" + four.unit)
+        try waitFor(four, clash, "Fix with an agent")
+        for p in both {
+            let runner = try XCTUnwrap(try entry(p.root)["runner"] as? [String: Any])
+            XCTAssertEqual(runner["running"] as? Bool, false)
+            XCTAssertEqual(runner["paused_why"] as? String, "By hand", "a runner was made")
+        }
+    }
+
     /// Merged on GitHub: the entry goes, and its repository with it, as nothing
     /// else is open there. Nobody asks about it again.
     func test_queueOverviewDropsAMergedPr() throws {
