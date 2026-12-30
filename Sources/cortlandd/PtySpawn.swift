@@ -45,9 +45,18 @@ enum PtySpawn {
         var master: Int32 = -1
         // Not posix_spawn: on macOS its file actions can open the slave but not
         // make it the controlling terminal, without which there is no job control
-        // or Ctrl-C. Forking is safe here because the daemon is single-threaded.
+        // or Ctrl-C. Forking is safe here because the child makes only
+        // async-signal-safe calls: background work has threads of its own.
+        let descriptors = getdtablesize()
         let pid = forkpty(&master, nil, nil, &size)
         if pid == 0 {
+            // A pipe another thread is making may not be close-on-exec yet. Held
+            // here, it would never end for whoever reads it.
+            var fd: Int32 = 3
+            while fd < descriptors {
+                close(fd)
+                fd += 1
+            }
             // A directory that is gone falls back to home.
             if cCwd.pointee != 0, chdir(cCwd) != 0 { chdir(cHome) }
             // The signals the daemon ignores, which would otherwise be inherited.
