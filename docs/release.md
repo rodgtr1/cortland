@@ -73,11 +73,25 @@ The one file feeds both places people read it:
 
 - `make-appcast.sh` embeds it in the appcast, so Sparkle shows it in the
   update dialog before anyone installs.
-- `gh release create --notes-file` in step 4 makes it the GitHub release's
+- `gh release create --notes-file` in step 5 makes it the GitHub release's
   body. `gh` refuses to create the release if the file is missing, so a
   release can't go out without notes.
 
-### 3. Build, notarize, generate the appcast
+### 3. Pin the newest cortlandd for remote hosts
+
+A remote window installs one cortland-linux release's `cortlandd` on its host.
+When Linux has a newer release than the one in
+`Sources/CortlandCore/RemotePackage.swift`, copy the values from its
+`manifest.json` into that file, and commit it before you build:
+
+```sh
+curl -fsSL https://github.com/rodgtr1/cortland-linux/releases/latest/download/manifest.json
+```
+
+They are the `version`, the `buildId`, and each architecture's `file`, `sha256`,
+`downloadBytes` and `unpackedBytes`. `RemoteInstallTests` names the version too.
+
+### 4. Build, notarize, generate the appcast
 
 ```sh
 RELEASE=1 ./build-app.sh    # build, embed + sign Sparkle.framework, sign app
@@ -103,7 +117,7 @@ It writes these files:
 | `build/Cortland.dmg.sha256` | SHA-256 of the stapled `Cortland.dmg`, in `shasum` form. |
 | `build/Cortland-<version>.dmg.sha256` | The same for the versioned DMG. |
 
-### 4. Publish
+### 5. Publish
 
 Tag and upload. **These commands are the release; run them by hand when the
 build is good.**
@@ -154,7 +168,7 @@ There is no CI path to a release. GitHub's runners have neither the Developer
 ID key nor the notary credentials, so anything they build is unsigned by
 construction; the commands above, run by hand, are the release.
 
-### 5. Verify what was published
+### 6. Verify what was published
 
 ```sh
 ./scripts/verify-release.sh v0.7.0

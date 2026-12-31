@@ -3,6 +3,31 @@
 import CortlandDaemonProtocol
 import XCTest
 
+/// Runs what ssh would run on the host in this Mac's shells, with a scratch
+/// home and PATH.
+final class FakeSSH: ProcessRunning, @unchecked Sendable {
+    var calls: [[String]] = []
+    var shell = "/bin/sh"
+    var environment: [String: String] = [:]
+    var fails: ProcessResult?
+    /// Arrives at the host in place of what was sent.
+    var arrives: URL?
+
+    func run(executableURL: URL, arguments: [String], currentDirectoryURL: URL?, environment: [String: String]?) throws -> ProcessResult {
+        try run(executableURL: executableURL, arguments: arguments, currentDirectoryURL: nil, environment: nil, timeout: 20, input: nil, stop: nil)
+    }
+
+    func run(executableURL: URL, arguments: [String], currentDirectoryURL: URL?, environment: [String: String]?,
+             timeout: TimeInterval, input: FileHandle?, stop: ProcessStop?) throws -> ProcessResult {
+        calls.append([executableURL.path] + arguments)
+        if let fails { return fails }
+        let input = try input.map { sent in try arrives.map(FileHandle.init(forReadingFrom:)) ?? sent }
+        return try ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: shell), arguments: ["-c", arguments.last ?? ""],
+                                            currentDirectoryURL: nil, environment: self.environment, timeout: timeout,
+                                            input: input, stop: stop)
+    }
+}
+
 /// `[[remote.hosts]]`, ~/.ssh/config, the ssh command, and finding cortlandd.
 @MainActor
 final class RemoteHostTests: XCTestCase {
@@ -185,22 +210,6 @@ final class RemoteHostTests: XCTestCase {
 
     // MARK: - Finding cortlandd
 
-    /// Runs what ssh would run on the host in this Mac's shells, with a scratch
-    /// home and PATH.
-    private final class FakeSSH: ProcessRunning, @unchecked Sendable {
-        var calls: [[String]] = []
-        var shell = "/bin/sh"
-        var environment: [String: String] = [:]
-        var fails: ProcessResult?
-
-        func run(executableURL: URL, arguments: [String], currentDirectoryURL: URL?, environment: [String: String]?) throws -> ProcessResult {
-            calls.append([executableURL.path] + arguments)
-            if let fails { return fails }
-            return try ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: shell), arguments: ["-c", arguments.last ?? ""],
-                                                currentDirectoryURL: nil, environment: self.environment)
-        }
-    }
-
     private func install(_ file: String) throws -> String {
         let path = home + "/" + file
         try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
@@ -213,15 +222,17 @@ final class RemoteHostTests: XCTestCase {
         ssh.environment = ["HOME": home, "PATH": home + "/bin:/usr/bin:/bin"]
         var host = RemoteHost(name: "box", host: "alice@box")
         func find() -> RemoteProbe.Result { RemoteProbe.findCortlandd(on: host, runner: ssh) }
-        func found(_ bin: String) -> RemoteProbe.Result {
+        func found(_ bin: String, managed: RemoteProbe.Managed? = nil) -> RemoteProbe.Result {
             var host = host
             host.remoteBin = bin
-            return .found(host)
+            return .found(host, managed: managed)
         }
+        let system = try ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/uname"), arguments: ["-sm"]).stdout
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let before = try FileManager.default.subpathsOfDirectory(atPath: home)
         for shell in ["/bin/sh", "/bin/zsh", "/bin/csh"] {
             ssh.shell = shell
-            XCTAssertEqual(find(), .notThere, shell)
+            XCTAssertEqual(find(), .notThere(system: system), shell)
         }
         XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: home), before, "it writes nothing")
         XCTAssertEqual(ssh.calls.count, 3, "one command each")
@@ -230,14 +241,22 @@ final class RemoteHostTests: XCTestCase {
         let managed = try install(".local/share/cortland/remote/current/cortlandd")
         for shell in ["/bin/sh", "/bin/zsh", "/bin/csh"] {
             ssh.shell = shell
-            XCTAssertEqual(find(), found(managed), shell)
+            XCTAssertEqual(find(), found(managed, managed: .init()), shell)
         }
+        try "#!/bin/sh\n[ $1 = --version ] && echo cortlandd 1.0.9\n[ $1 = --session-count ] && echo 3\n"
+            .write(toFile: managed, atomically: false, encoding: .utf8)
+        ssh.calls = []
+        for shell in ["/bin/sh", "/bin/zsh", "/bin/csh"] {
+            ssh.shell = shell
+            XCTAssertEqual(find(), found(managed, managed: .init(version: "1.0.9", sessions: 3)), shell)
+        }
+        XCTAssertEqual(ssh.calls.count, 3, "still one command each")
         _ = try install("bin/cortlandd")
         XCTAssertEqual(find(), found("cortlandd"), "PATH comes first")
 
         // One that's set is the only one looked for.
         host.remoteBin = home + "/opt/cortlandd"
-        XCTAssertEqual(find(), .notThere)
+        XCTAssertEqual(find(), .notThere(system: system))
         XCTAssertEqual(try install("opt/cortlandd"), host.remoteBin)
         XCTAssertEqual(find(), found(host.remoteBin))
     }
@@ -252,13 +271,13 @@ final class RemoteHostTests: XCTestCase {
         ssh.fails = ProcessResult(terminationStatus: 0, stdout: "This account is not available.\n", stderr: "")
         XCTAssertEqual(RemoteProbe.findCortlandd(on: host, runner: ssh), .sshFailed("No answer from box over SSH"))
         ssh.fails = ProcessResult(terminationStatus: 0, stdout: "Welcome!\nCORTLANDD=\n", stderr: "banner")
-        XCTAssertEqual(RemoteProbe.findCortlandd(on: host, runner: ssh), .notThere)
+        XCTAssertEqual(RemoteProbe.findCortlandd(on: host, runner: ssh), .notThere(system: ""))
 
         ssh.calls = []
         XCTAssertEqual(RemoteProbe.findCortlandd(on: RemoteHost(name: "x", host: "-oProxyCommand=id"), runner: ssh),
                        .sshFailed("Invalid remote host name: -oProxyCommand=id"))
         let relay = RemoteHost(name: "relay", transport: "command", command: ["relay"])
-        XCTAssertEqual(RemoteProbe.findCortlandd(on: relay, runner: ssh), .found(relay))
+        XCTAssertEqual(RemoteProbe.findCortlandd(on: relay, runner: ssh), .found(relay, managed: nil))
         XCTAssertEqual(ssh.calls, [], "neither runs ssh")
     }
 }

@@ -769,8 +769,15 @@ host = "alice@buildbox.local"
 remote_bin = "/usr/bin/cortlandd"  # when it isn't on the host's PATH
 ```
 
-The host needs `cortlandd`, which comes with Cortland for Linux, and `ssh` must
-connect without asking for anything. Each host has one window, with its own
+`ssh` must connect without asking for anything. The host needs `cortlandd`, which
+comes with Cortland for Linux. If a Linux host (x86_64 or aarch64) has none,
+Cortland offers to install it: it asks first, then downloads it, checks it, and
+puts it in `~/.local/share/cortland/remote/` there, and changes nothing else. It
+needs no admin rights. Each install is logged to
+`~/Library/Logs/Cortland/remote-install.log` on the Mac. It never offers this for
+a host with a `remote_bin`.
+
+Each host has one window, with its own
 icon in the Dock. Closing it leaves everything on the host running, whatever
 `keep_running_on_quit` says, and opening it again brings back the tabs and
 splits. Closing a pane or tab ends what runs in it.

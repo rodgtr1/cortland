@@ -99,6 +99,9 @@ public struct RemoteHost: Codable, Equatable, Sendable {
                 "-o", "ConnectTimeout=10", "--", host, bin + " --bridge" + (managed ? " --remote-managed" : "")]
     }
 
+    /// Whether config.toml says which cortlandd to run, so no other is looked for.
+    public var namesRemoteBin: Bool { !remoteBin.isEmpty && remoteBin != "cortlandd" }
+
     /// Throws unless ssh can be given this host and its `remoteBin`.
     func checkSSH() throws {
         guard transport == "ssh" else { throw RemoteTransportError("Unsupported remote transport: \(transport)") }

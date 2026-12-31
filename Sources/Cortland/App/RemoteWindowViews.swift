@@ -1,4 +1,5 @@
 import AppKit
+import CortlandCore
 import CortlandDaemonProtocol
 
 /// Left of the tabs in a remote window: which host, and whether it's there.
@@ -54,10 +55,11 @@ final class RemoteHostPill: NSView {
         // Not over a first connection, which has its own Try again.
         menu?.items.first?.isEnabled = switch state {
         case .connected, .reconnecting: true
-        case .connecting, .failed, .paused: false
+        case .connecting, .installing, .failed, .paused: false
         }
         let status = switch state {
         case .connecting: "connecting"
+        case .installing: "installing cortlandd"
         case .reconnecting: "reconnecting"
         case .connected: "connected"
         case .failed: "not connected"
@@ -225,7 +227,7 @@ final class RemoteDisconnectedBanner: NSView {
     func show(_ state: RemoteWindow.State, host: RemoteWindow) {
         let problem: String?
         switch state {
-        case .connecting, .connected, .failed:
+        case .connecting, .installing, .connected, .failed:
             return isHidden = true
         case .reconnecting(let text):
             isPaused = false
@@ -268,13 +270,18 @@ final class RemoteFailureView: NSView {
     var onRetry: () -> Void = {}
     var onTakeOver: () -> Void = {}
     var onAlongside: () -> Void = {}
+    var onInstall: () -> Void = {}
     var onClose: () -> Void = {}
 
     let title = RemoteFailureView.label(size: 15, weight: .semibold)
     let detail = RemoteFailureView.label(size: 12)
+    /// Opens `package`: what would be installed, and from where.
+    private(set) var details: NSButton!
+    let package = RemoteFailureView.label(size: 11)
     private(set) var retry: NSButton!
     private(set) var takeOver: NSButton!
     private(set) var alongside: NSButton!
+    private(set) var install: QueueActionButton!
     private(set) var close: NSButton!
     private let card = NSView()
     private let spinner = NSProgressIndicator()
@@ -293,11 +300,22 @@ final class RemoteFailureView: NSView {
         close = NSButton(title: "Close window", target: self, action: #selector(closeClicked))
         alongside = NSButton(title: "Attach alongside", target: self, action: #selector(alongsideClicked))
         alongside.refusesFirstResponder = true
-        buttons = NSStackView(views: [close, retry, alongside, takeOver])
+        // Only a click installs.
+        install = QueueActionButton("Install and connect", primary: true, fontSize: 13, controlSize: .regular,
+                                    target: self, action: #selector(installClicked))
+        install.refusesFirstResponder = true
+        details = NSButton(title: "Details", target: self, action: #selector(detailsClicked))
+        details.isBordered = false
+        details.imagePosition = .imageLeading
+        details.setAccessibilityRole(.disclosureTriangle)
+        buttons = NSStackView(views: [close, retry, alongside, takeOver, install])
         detail.isSelectable = true
+        package.isSelectable = true
+        package.alignment = .left
+        package.lineBreakMode = .byCharWrapping
         spinner.style = .spinning
         spinner.controlSize = .small
-        let stack = NSStackView(views: [spinner, title, detail, buttons])
+        let stack = NSStackView(views: [spinner, title, detail, details, package, buttons])
         stack.orientation = .vertical
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -329,12 +347,13 @@ final class RemoteFailureView: NSView {
         case .connected, .reconnecting, .paused:
             isHidden = true
         case .connecting:
-            isHidden = false
-            title.stringValue = "Connecting to \(host.name)…"
-            detail.isHidden = true
+            showProgress("Connecting to \(host.name)…")
             buttons.isHidden = true
-            spinner.isHidden = false
-            spinner.startAnimation(nil)
+        case .installing(let step):
+            showProgress(host.text(for: step))
+            for button in [retry, takeOver, alongside, install] { button?.isHidden = true }
+            close.title = "Close window"
+            buttons.isHidden = false
         case .failed(let failure):
             isHidden = false
             let text = RemoteWindow.text(for: failure, host: host.host)
@@ -345,7 +364,16 @@ final class RemoteFailureView: NSView {
             case .alreadyAttached(by: let label, alongside: let alongside): (true, label != nil, label != nil && alongside)
             default: (false, false, false)
             }
-            retry.isHidden = isTaken
+            var offer: RemoteInstaller.Offer?
+            if case .notThere(let asked) = failure { offer = asked }
+            install.isHidden = offer == nil
+            details.isHidden = offer == nil
+            package.stringValue = offer.map {
+                "File: \($0.file.name)\nFrom: \($0.url.absoluteString)\nSHA-256: \($0.file.sha256)\nFolder: \($0.folder) on \(host.name)"
+            } ?? ""
+            openDetails(false)
+            applyColors()
+            retry.isHidden = isTaken || offer != nil
             takeOver.isHidden = !canTakeOver
             alongside.isHidden = !canShare
             close.title = canTakeOver ? "Cancel" : "Close window"
@@ -353,6 +381,21 @@ final class RemoteFailureView: NSView {
             spinner.isHidden = true
             spinner.stopAnimation(nil)
         }
+    }
+
+    private func showProgress(_ text: String) {
+        isHidden = false
+        title.stringValue = text
+        for view in [detail, details, package] as [NSView] { view.isHidden = true }
+        spinner.isHidden = false
+        spinner.startAnimation(nil)
+    }
+
+    private func openDetails(_ open: Bool) {
+        package.isHidden = !open
+        details.image = NSImage(systemSymbolName: open ? "chevron.down" : "chevron.right", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
+        details.setAccessibilityExpanded(open)
     }
 
     // What's behind gets no clicks.
@@ -373,12 +416,18 @@ final class RemoteFailureView: NSView {
         card.layer?.backgroundColor = AppTheme.buttonBackground.cgColor
         card.layer?.borderColor = AppTheme.border.cgColor
         title.textColor = AppTheme.primaryText
-        detail.textColor = AppTheme.mutedText
+        // What the person agrees to has to be easy to read.
+        detail.textColor = install.isHidden ? AppTheme.mutedText : AppTheme.primaryText
+        package.textColor = AppTheme.primaryText
+        details.contentTintColor = AppTheme.primaryText
+        install.restyle()
     }
 
     @objc private func retryClicked() { onRetry() }
     @objc private func takeOverClicked() { onTakeOver() }
     @objc private func alongsideClicked() { onAlongside() }
+    @objc private func installClicked() { onInstall() }
+    @objc private func detailsClicked() { openDetails(package.isHidden) }
     @objc private func closeClicked() { onClose() }
 }
 

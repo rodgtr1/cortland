@@ -1,0 +1,494 @@
+import AppKit
+@testable import Cortland
+@testable import CortlandCore
+import CortlandDaemonProtocol
+import CryptoKit
+import XCTest
+
+/// Installing cortlandd on a host that has none, from a remote window. The host
+/// is a scratch home, and this Mac's shells with a few of Linux's tools.
+@MainActor
+final class RemoteInstallTests: XCTestCase {
+    private let root = URL(fileURLWithPath: NSTemporaryDirectory() + "remote-install-\(UUID().uuidString.prefix(8))")
+    private var home: URL { root.appendingPathComponent("home") }
+    private var tools: URL { root.appendingPathComponent("tools") }
+    private var tarball: URL { root.appendingPathComponent("cortlandd.tar.gz") }
+    private var log: URL { root.appendingPathComponent("logs/remote-install.log") }
+    private var cache: URL { root.appendingPathComponent("cache") }
+    private let ssh = FakeSSH()
+    private var installer = RemoteInstaller()
+    private var bridge: RemoteBridgeStandIn!
+    private var window: RemoteWindow!
+    private let base = ".local/share/cortland/remote"
+
+    /// What was downloaded, and what each download puts there.
+    private final class Downloads: @unchecked Sendable {
+        private let lock = NSLock()
+        private var urls: [URL] = []
+        var answer: @Sendable (URL, ProcessStop) throws -> Void = { _, _ in }
+        var asked: [URL] { lock.withLock { urls } }
+
+        func get(_ url: URL, _ file: URL, _ stop: ProcessStop) throws {
+            lock.withLock { urls.append(url) }
+            try answer(file, stop)
+        }
+    }
+    private let downloads = Downloads()
+
+    override func setUp() async throws {
+        let daemon = LinuxDaemonStandIn { message in
+            switch message {
+            case .windowAttach: [.windowAttachAck(WindowAttachAck(ok: true, ownsControlSocket: false, ownsTasks: true, snapshot: [:]))]
+            case .list: [.sessionList(SessionList(sessions: [], tabLayouts: []))]
+            default: LinuxDaemonStandIn.echo(message)
+            }
+        }
+        bridge = try RemoteBridgeStandIn(serve: daemon.serve)
+
+        try write("# mine\n", to: home.appendingPathComponent(".bashrc"))
+        try write("keep", to: home.appendingPathComponent(".local/share/otherapp/keep.txt"))
+        try tool("uname", "echo Linux x86_64")
+        // macOS's mv has no -T; its -h is the same for a link.
+        try tool("mv", #"[ "$1" = -Tf ] || exec /bin/mv "$@"; exec /bin/mv -fh "$3" "$4""#)
+        ssh.environment = ["HOME": home.path, "PATH": tools.path + ":/usr/bin:/bin"]
+
+        let sha256 = try pack(version: "9.8.7", into: tarball)
+        let source = tarball
+        downloads.answer = { file, _ in try FileManager.default.copyItem(at: source, to: file) }
+        installer.package = RemotePackage(version: "9.8.7", buildId: "9.8.7-build", files: [
+            .init(arch: "x86_64", name: "cortlandd-9.8.7-linux-x86_64.tar.gz", sha256: sha256, downloadBytes: 11_017_400, unpackedBytes: 1)
+        ])
+        installer.runner = ssh
+        installer.download = { [downloads] in try downloads.get($0, $1, $2) }
+        (installer.cache, installer.log) = (cache, log)
+    }
+
+    override func tearDown() async throws {
+        window?.close()
+        DaemonPty.launcher = nil
+        bridge.close()
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    // MARK: - Helpers
+
+    private func write(_ text: String, to file: URL, mode: Int = 0o644) throws {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: file, atomically: false, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path)
+    }
+
+    private func tool(_ name: String, _ script: String) throws {
+        try write("#!/bin/sh\n\(script)\n", to: tools.appendingPathComponent(name), mode: 0o755)
+    }
+
+    /// A cortlandd that answers the flags, and whose bridge is the stand-in.
+    private func cortlandd(_ version: String) -> String {
+        """
+        #!/bin/sh
+        case "$1" in
+        --version) echo "cortlandd \(version)" ;;
+        --session-count) echo 0 ;;
+        --bridge) exec \(bridge.command.joined(separator: " ")) ;;
+        esac
+
+        """
+    }
+
+    /// Returns the tarball's SHA-256.
+    private func pack(version: String, into file: URL) throws -> String {
+        let folder = root.appendingPathComponent("pack-\(version)")
+        try write(cortlandd(version), to: folder.appendingPathComponent("cortlandd"))
+        try write("#!/bin/sh\n", to: folder.appendingPathComponent("cortland-ctl"))
+        let tar = try ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/tar"),
+                                               arguments: ["-czf", file.path, "-C", folder.path, "cortlandd", "cortland-ctl"])
+        XCTAssertTrue(tar.succeeded, tar.stderr)
+        return SHA256.hash(data: try Data(contentsOf: file)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// An earlier version, installed and working.
+    private func installEarlier() throws {
+        try write(cortlandd("9.0.0"), to: home.appendingPathComponent(base + "/9.0.0/cortlandd"), mode: 0o755)
+        try FileManager.default.createSymbolicLink(atPath: home.path + "/\(base)/current", withDestinationPath: "9.0.0")
+    }
+
+    /// Each path under `folder`, with its text, or where a link points.
+    private func tree(_ folder: URL) throws -> [String: String] {
+        var tree: [String: String] = [:]
+        for path in (try? FileManager.default.subpathsOfDirectory(atPath: folder.path)) ?? [] {
+            let full = folder.path + "/" + path
+            tree[path] = (try? FileManager.default.destinationOfSymbolicLink(atPath: full)).map { "-> " + $0 }
+                ?? (try? String(contentsOfFile: full, encoding: .utf8)) ?? ""
+        }
+        return tree
+    }
+
+    private func logged() throws -> [[String: Any]] {
+        guard FileManager.default.fileExists(atPath: log.path) else { return [] }
+        return try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+    }
+
+    private func waitUntil(_ what: String, line: UInt = #line, _ condition: () -> Bool) {
+        let deadline = Date() + 15
+        while !condition(), Date() < deadline { RunLoop.main.run(until: Date() + 0.02) }
+        XCTAssertTrue(condition(), "\(what): \(window.state)", line: line)
+    }
+
+    /// Opens a window on the host and waits for what it says.
+    @discardableResult
+    private func open(remoteBin: String = "", line: UInt = #line) -> RemoteWindow {
+        window?.close()
+        window = RemoteWindow(host: RemoteHost(name: "box", host: "alice@box", remoteBin: remoteBin))
+        window.installer = installer
+        // What ssh would run on the host, run here.
+        let environment = ssh.environment.map { "\($0)=\($1)" }
+        window.transportCommand = { host in
+            ["/usr/bin/env"] + environment + ["/bin/sh", "-c", try XCTUnwrap(host.transportCommand().last)]
+        }
+        window.connect()
+        waitUntil("it answers", line: line) { window.isConnected || failure != nil }
+        return window
+    }
+
+    private var failure: RemoteWindow.Failure? { if case .failed(let failure) = window.state { failure } else { nil } }
+    private var isAsking: Bool { if case .notThere = failure { true } else { false } }
+    private var said: (title: String, detail: String) {
+        failure.map { RemoteWindow.text(for: $0, host: window.host) } ?? ("", "")
+    }
+
+    private func installFails(line: UInt = #line) {
+        window.install()
+        waitUntil("it fails", line: line) { if case .installFailed = failure { true } else { false } }
+        XCTAssertEqual(said.title, "Couldn't install cortlandd on box.", line: line)
+    }
+
+    // MARK: - Asking
+
+    func testItAsksFirstAndClosingLeavesTheHostAsItWas() throws {
+        let before = try tree(home)
+        open()
+        let view = RemoteFailureView()
+        view.show(window.state, host: window)
+        XCTAssertEqual(view.title.stringValue, "Keep your sessions running on box?")
+        XCTAssertEqual(view.detail.stringValue, """
+        Cortland needs a small helper there, called cortlandd. It keeps your terminals and agents running when you \
+        close Cortland, lose Wi-Fi or shut your Mac.
+
+        It goes in ~/.local/share/cortland/remote/ on box. It's a 10.5 MB download and needs no admin rights. \
+        Nothing else there changes, and you can remove it any time.
+        """)
+        XCTAssertEqual([view.install, view.close, view.retry, view.takeOver, view.alongside].map(\.isHidden), [false, false, true, true, true])
+        XCTAssertEqual([view.close.title, view.install.title], ["Close window", "Install and connect"])
+        XCTAssertTrue(view.install.isPrimary)
+        XCTAssertEqual(view.install.keyEquivalent, "", "only a click installs")
+
+        XCTAssertTrue(view.package.isHidden)
+        view.details.performClick(nil)
+        XCTAssertFalse(view.package.isHidden)
+        XCTAssertTrue(view.package.isSelectable)
+        XCTAssertEqual(view.package.stringValue, """
+        File: cortlandd-9.8.7-linux-x86_64.tar.gz
+        From: https://github.com/rodgtr1/cortland-linux/releases/download/v9.8.7/cortlandd-9.8.7-linux-x86_64.tar.gz
+        SHA-256: \(installer.package.files[0].sha256)
+        Folder: ~/.local/share/cortland/remote/9.8.7 on box
+        """)
+
+        window.checkConnection()
+        window.close()
+        RunLoop.main.run(until: Date() + 0.3)
+        XCTAssertEqual(ssh.calls.count, 1, "only the probe")
+        XCTAssertEqual(downloads.asked, [])
+        XCTAssertEqual(try tree(home), before)
+        XCTAssertEqual(try logged().count, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+    }
+
+    func testOneThatIsThereIsUsedAndNothingIsOffered() throws {
+        let set = home.appendingPathComponent("opt/cortlandd")
+        open(remoteBin: set.path)
+        XCTAssertEqual(failure, .noRemoteBin, "never an install over a remote_bin")
+        window.install()
+        XCTAssertEqual(failure, .noRemoteBin)
+        try write(cortlandd("1.0.0"), to: set, mode: 0o755)
+        open(remoteBin: set.path)
+        XCTAssertTrue(window.isConnected)
+
+        try tool("cortlandd", cortlandd("1.0.0"))
+        open()
+        XCTAssertTrue(window.isConnected)
+        window.install()
+        XCTAssertTrue(window.isConnected)
+        XCTAssertEqual(downloads.asked, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.path + "/" + base))
+    }
+
+    func testAnotherSystemOrHomeIsRefused() throws {
+        for system in ["Darwin arm64", "Linux riscv64", "FreeBSD x86_64", "Linux"] {
+            try tool("uname", "echo \(system)")
+            open()
+            XCTAssertEqual(failure, .cantInstall(system))
+            window.install()
+            XCTAssertEqual(failure, .cantInstall(system))
+        }
+        try tool("uname", "echo Linux x86_64")
+        for home in ["", "/"] {
+            ssh.environment["HOME"] = home
+            open()
+            XCTAssertEqual(failure, .ssh("Refusing to run with empty or root HOME"))
+            // The install script by itself too.
+            let offer = try XCTUnwrap(installer.offer(for: window.host, system: "Linux x86_64"))
+            XCTAssertThrowsError(try installer.install(offer)) { XCTAssertEqual("\($0)", "Refusing to run with empty or root HOME") }
+        }
+    }
+
+    func testThePinnedPackageCanBeOffered() throws {
+        let host = RemoteHost(name: "box", host: "box")
+        for file in RemotePackage.pinned.files {
+            let offer = try XCTUnwrap(RemoteInstaller().offer(for: host, system: "Linux \(file.arch)"))
+            XCTAssertEqual(offer.url.absoluteString, "https://github.com/rodgtr1/cortland-linux/releases/download/v1.1.1/\(file.name)")
+        }
+        for version in ["", ".1", "-1", "1..2", "1/2", "1'2", "1 2"] { XCTAssertFalse(RemotePackage.isValidVersion(version), version) }
+        for name in ["../../.ssh/authorized_keys", "cortlandd-1-linux-x86_64.tar.gz.sh", "cortlandd-1/2-linux-x86_64.tar.gz"] {
+            XCTAssertFalse(RemotePackage.isValidFileName(name), name)
+        }
+    }
+
+    // MARK: - Installing
+
+    func testInstallsConnectsAndChangesNothingElse() throws {
+        let before = try tree(home)
+        for shell in ["/bin/sh", "/bin/zsh", "/bin/csh"] {
+            ssh.shell = shell
+            open()
+            XCTAssertTrue(isAsking, shell)
+            var states: [RemoteWindow.State] = []
+            window.onStateChange = { [unowned self] in states.append(window.state) }
+            window.install()
+            waitUntil("it connects with \(shell)") { window.isConnected }
+            let steps: [RemoteInstaller.Step] = [.downloading, .checking, .copying, .starting]
+            XCTAssertEqual(states, steps.map { .installing($0) } + [.connected], shell)
+
+            var after = try tree(home)
+            XCTAssertEqual(after.removeValue(forKey: base + "/current"), "-> 9.8.7")
+            XCTAssertEqual(after.removeValue(forKey: base + "/9.8.7/cortlandd"), cortlandd("9.8.7"))
+            XCTAssertNotNil(after.removeValue(forKey: base + "/9.8.7/cortland-ctl"))
+            for folder in [".local/share/cortland", base, base + "/9.8.7"] { XCTAssertNotNil(after.removeValue(forKey: folder)) }
+            XCTAssertEqual(after, before, shell)
+            XCTAssertTrue(FileManager.default.isExecutableFile(atPath: home.path + "/\(base)/current/cortlandd"))
+
+            XCTAssertEqual(RemoteProbe.findCortlandd(on: window.host, runner: ssh), .found(
+                RemoteHost(name: "box", host: "alice@box", remoteBin: home.path + "/\(base)/current/cortlandd"),
+                managed: .init(version: "9.8.7", sessions: 0)))
+            try FileManager.default.removeItem(at: home.appendingPathComponent(".local/share/cortland"))
+        }
+        XCTAssertEqual(downloads.asked.count, 1, "it's kept")
+        XCTAssertEqual(try tree(cache).keys.sorted(), ["cortlandd-9.8.7-linux-x86_64.tar.gz"])
+
+        let entries = try logged()
+        XCTAssertEqual(entries.count, 3, "one line each")
+        XCTAssertNotNil(entries[0]["ts"])
+        XCTAssertEqual(entries[0].filter { $0.key != "ts" } as NSDictionary, [
+            "action": "install", "host": "box", "ok": true, "version": "9.8.7", "buildId": "9.8.7-build",
+            "sha256": installer.package.files[0].sha256, "source": downloads.asked[0].absoluteString,
+            "remotePath": "~/.local/share/cortland/remote/9.8.7",
+        ] as NSDictionary)
+
+        let upload = try XCTUnwrap(ssh.calls.first { !$0.contains("-n") })
+        XCTAssertEqual(upload.dropLast(), ["/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o",
+                                           "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "--", "alice@box"])
+    }
+
+    func testTheCardWhileItWorks() throws {
+        open()
+        let view = RemoteFailureView()
+        view.show(window.state, host: window)
+        let lines: [(RemoteInstaller.Step, String)] = [
+            (.downloading, "Downloading cortlandd…"), (.checking, "Checking the download…"),
+            (.copying, "Copying it to box…"), (.starting, "Starting it…"),
+        ]
+        for (step, line) in lines {
+            view.show(.installing(step), host: window)
+            XCTAssertEqual(view.title.stringValue, line)
+            XCTAssertEqual([view.detail, view.details, view.package, view.install, view.retry, view.takeOver, view.alongside].map(\.isHidden),
+                           Array(repeating: true, count: 7))
+            XCTAssertFalse(view.close.isHiddenOrHasHiddenAncestor)
+        }
+    }
+
+    // MARK: - When it goes wrong
+
+    func testADownloadThatFailsSaysSoAndTryAgainInstalls() throws {
+        let works = downloads.answer
+        downloads.answer = { _, _ in throw URLError(.notConnectedToInternet) }
+        open()
+        installFails()
+        XCTAssertEqual(said.detail, "Couldn't download cortlandd. Check this Mac's internet connection.")
+        let view = RemoteFailureView()
+        view.show(window.state, host: window)
+        XCTAssertEqual([view.retry, view.close, view.install, view.details].map(\.isHidden), [false, false, true, true])
+        XCTAssertEqual(view.retry.title, "Try again")
+
+        downloads.answer = works
+        window.connect()
+        waitUntil("Try again installs") { window.isConnected }
+        XCTAssertEqual(try logged().map { $0["ok"] as? Bool }, [false, true])
+        XCTAssertEqual(ssh.calls.count, 2, "the probe and the install")
+    }
+
+    func testAWrongFileOnThisMacIsNeverSent() throws {
+        let before = try tree(home)
+        downloads.answer = { file, _ in try Data("<html>Sign in to Wi-Fi</html>".utf8).write(to: file) }
+        open()
+        installFails()
+        XCTAssertEqual(said.detail, "The download isn't the file Cortland expected, so it wasn't installed.")
+        XCTAssertEqual(ssh.calls.count, 1, "only the probe")
+        XCTAssertEqual(try tree(home), before)
+        XCTAssertEqual(try tree(cache), [:], "it isn't kept")
+        XCTAssertEqual(try logged().count, 1)
+
+        // One kept from before that has changed since is downloaded again.
+        let source = tarball
+        downloads.answer = { file, _ in try FileManager.default.copyItem(at: source, to: file) }
+        try write("changed", to: cache.appendingPathComponent(installer.package.files[0].name))
+        window.connect()
+        waitUntil("it installs") { window.isConnected }
+        XCTAssertEqual(downloads.asked.count, 2)
+    }
+
+    func testAWrongFileOnTheHostIsNeitherUnpackedNorRun() throws {
+        let other = root.appendingPathComponent("other.tar.gz"), ran = root.appendingPathComponent("ran")
+        _ = try pack(version: "6.6.6", into: other)
+        try tool("tar", "touch '\(ran.path)'; exec /usr/bin/tar \"$@\"")
+        try installEarlier()
+        let earlier = try tree(home)
+        open()
+        XCTAssertTrue(window.isConnected, "with the earlier one")
+        ssh.arrives = other
+        let offer = try XCTUnwrap(installer.offer(for: window.host, system: "Linux x86_64"))
+        XCTAssertThrowsError(try installer.install(offer)) {
+            XCTAssertEqual("\($0)", "The download isn't the file Cortland expected, so it wasn't installed.")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ran.path))
+        XCTAssertEqual(try tree(home), earlier)
+        let error = try XCTUnwrap(logged().first?["error"] as? String)
+        XCTAssertTrue(error.contains("Remote SHA-256 mismatch"), error)
+    }
+
+    func testAHostThatCantCheckIsRefused() throws {
+        for name in ["sh", "base64", "mkdir", "rm", "cat", "awk", "head"] {
+            let path = try XCTUnwrap(["/bin/", "/usr/bin/"].map { $0 + name }.first(where: FileManager.default.isExecutableFile))
+            try tool(name, "exec \(path) \"$@\"")
+        }
+        ssh.environment["PATH"] = tools.path
+        let before = try tree(home)
+        open()
+        installFails()
+        XCTAssertEqual(said.detail, "box has neither sha256sum nor shasum, so the download can't be checked there. "
+            + "Install one of them on box, then try again.")
+        XCTAssertEqual(try tree(home), before)
+    }
+
+    func testAFailureHalfwayKeepsTheEarlierVersionAndNoTemporaryFiles() throws {
+        try installEarlier()
+        let earlier = try tree(home)
+        let offer = try XCTUnwrap(installer.offer(for: RemoteHost(name: "box", host: "box"), system: "Linux x86_64"))
+        let mv = try String(contentsOf: tools.appendingPathComponent("mv"), encoding: .utf8)
+        let failing: [(tool: String, script: String)] = [
+            ("tar", "/usr/bin/tar \"$@\"; echo 'No space left on device' >&2; exit 2"),
+            ("ln", "echo 'No space left on device' >&2; exit 1"),
+            ("mv", "[ \"$1\" = -Tf ] || exec /bin/mv \"$@\"; echo 'No space left on device' >&2; exit 1"),
+        ]
+        for (name, script) in failing {
+            try tool(name, script)
+            XCTAssertThrowsError(try installer.install(offer), name) { XCTAssertEqual("\($0)", "No space left on device", name) }
+            var after = try tree(home)
+            // The new version may be there, but nothing points at it.
+            for path in after.keys where path.hasPrefix(base + "/9.8.7") { after[path] = nil }
+            XCTAssertEqual(after, earlier, name)
+            open()
+            XCTAssertTrue(window.isConnected, name)
+            try FileManager.default.removeItem(at: tools.appendingPathComponent(name))
+        }
+
+        // The last step fails twice more, each over the new version's folder.
+        try tool("mv", "[ \"$1\" = -Tf ] || exec /bin/mv \"$@\"; exit 1")
+        for _ in 1...2 { XCTAssertThrowsError(try installer.install(offer)) }
+        XCTAssertEqual(try tree(home).keys.filter { $0.contains("remote/.") }, [])
+        XCTAssertEqual(try tree(home)[base + "/current"], "-> 9.0.0")
+        open()
+        XCTAssertTrue(window.isConnected)
+
+        try write(mv, to: tools.appendingPathComponent("mv"), mode: 0o755)
+        XCTAssertNoThrow(try installer.install(offer))
+        XCTAssertEqual(try tree(home)[base + "/current"], "-> 9.8.7")
+        XCTAssertEqual(try tree(home).keys.filter { $0.contains("remote/.") }, [])
+    }
+
+    func testTheSameVersionIsPutBackWhenTheNewFolderCantTakeItsPlace() throws {
+        let offer = try XCTUnwrap(installer.offer(for: RemoteHost(name: "box", host: "box"), system: "Linux x86_64"))
+        _ = try installer.install(offer)
+        try write("this one", to: home.appendingPathComponent(base + "/9.8.7/mark"))
+        let installed = try tree(home)
+        try tool("mv", "case \"$2\" in */.extract.*) echo 'mv: no' >&2; exit 1 ;; esac; exec /bin/mv \"$@\"")
+        XCTAssertThrowsError(try installer.install(offer)) { XCTAssertEqual("\($0)", "mv: no") }
+        XCTAssertEqual(try tree(home), installed)
+        open()
+        XCTAssertTrue(window.isConnected)
+    }
+
+    func testTheHostsEnvironmentNamesNothingToDelete() throws {
+        ssh.environment["OLD"] = home.appendingPathComponent(".local/share/otherapp").path
+        ssh.environment["DEST"] = home.path
+        let before = try tree(home)
+        ssh.arrives = root.appendingPathComponent("empty")
+        try write("", to: root.appendingPathComponent("empty"))
+        let offer = try XCTUnwrap(installer.offer(for: RemoteHost(name: "box", host: "box"), system: "Linux x86_64"))
+        XCTAssertThrowsError(try installer.install(offer))
+        var after = try tree(home)
+        for folder in [".local/share/cortland", base] { after[folder] = nil }
+        XCTAssertEqual(after, before)
+    }
+
+    func testSSHsOwnWordsAreShown() throws {
+        open()
+        ssh.fails = ProcessResult(terminationStatus: 255, stdout: "", stderr: "Connection closed by 10.0.0.4 port 22\r\n")
+        installFails()
+        XCTAssertEqual(said.detail, "Connection closed by 10.0.0.4 port 22")
+    }
+
+    func testClosingWhileItWorksStopsIt() throws {
+        let before = try tree(home)
+        downloads.answer = { _, stop in
+            let deadline = Date() + 10
+            while !stop.isStopped, Date() < deadline { usleep(10_000) }
+            throw URLError(.cancelled)
+        }
+        open()
+        window.install()
+        waitUntil("it downloads") { downloads.asked.count == 1 }
+        XCTAssertEqual(window.state, .installing(.downloading))
+        let start = Date()
+        window.stopInstalling()
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+        XCTAssertEqual(try logged().map { $0["ok"] as? Bool }, [false])
+        window.close()
+        RunLoop.main.run(until: Date() + 0.3)
+        XCTAssertEqual(ssh.calls.count, 1)
+        XCTAssertEqual(try tree(home), before)
+        XCTAssertEqual(try tree(cache), [:])
+    }
+
+    func testAProgramIsStoppedFromAnotherThread() throws {
+        let stop = ProcessStop(), start = Date()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { stop.stop() }
+        let sleep = URL(fileURLWithPath: "/bin/sleep")
+        let result = try ProcessRunner.shared.run(executableURL: sleep, arguments: ["30"], currentDirectoryURL: nil,
+                                                  environment: nil, timeout: 30, input: nil, stop: stop)
+        XCTAssertFalse(result.succeeded)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+        XCTAssertThrowsError(try ProcessRunner.shared.run(executableURL: sleep, arguments: ["30"], currentDirectoryURL: nil,
+                                                          environment: nil, timeout: 30, input: nil, stop: stop))
+    }
+}

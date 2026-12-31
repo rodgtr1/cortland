@@ -135,7 +135,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationWillTerminate(_ notification: Notification) {
         // Closing the last connection ends no session (DaemonPty), and the rest is the local window's.
-        guard RemoteWindow.current == nil else { return }
+        if let remote = RemoteWindow.current { return remote.stopInstalling() }
         mainWindowController?.saveSession()
         mainWindowController?.recordSessionCosts()
         mainWindowController?.resetSessionApprovalModeForQuit()

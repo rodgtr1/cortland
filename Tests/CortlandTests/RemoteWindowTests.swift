@@ -463,10 +463,12 @@ final class RemoteWindowTests: XCTestCase {
         XCTAssertEqual(RemoteWindow.text(for: .ssh("Host key verification failed."), host: ssh).detail,
                        "Host key verification failed.\n\nConnect once with `ssh me@box` in a terminal, then try again.")
         XCTAssertEqual(RemoteWindow.text(for: .ssh("Connection refused"), host: ssh).detail, "Connection refused")
-        XCTAssertEqual(RemoteWindow.text(for: .notThere, host: ssh).title,
+        XCTAssertEqual(RemoteWindow.text(for: .cantInstall("Darwin arm64"), host: ssh).title,
                        "box doesn't have cortlandd, the helper that keeps sessions running.")
-        XCTAssertEqual(RemoteWindow.text(for: .notThere, host: ssh).detail,
-                       "Install Cortland there, or set `remote_bin` for this host in config.toml.")
+        XCTAssertEqual(RemoteWindow.text(for: .cantInstall("Darwin arm64"), host: ssh).detail,
+                       "Cortland can only install it on Linux, on x86_64 or aarch64. box is Darwin arm64.")
+        XCTAssertEqual(RemoteWindow.text(for: .noRemoteBin, host: RemoteHost(name: "box", host: "box", remoteBin: "/opt/cortlandd")).detail,
+                       "There's no cortlandd at /opt/cortlandd. Correct `remote_bin` for this host in config.toml, or remove it.")
     }
 
     // MARK: - Reconnecting

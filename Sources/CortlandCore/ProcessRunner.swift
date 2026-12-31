@@ -36,6 +36,35 @@ public struct ProcessResult: Sendable {
     }
 }
 
+/// Ends what's running from another thread: one thing at a time.
+public final class ProcessStop: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    private var action: (@Sendable () -> Void)?
+
+    public init() {}
+
+    public var isStopped: Bool { lock.withLock { stopped } }
+
+    /// How to end what's running now; nil once it has ended. Called at once
+    /// when it's already stopped.
+    func onStop(_ action: (@Sendable () -> Void)?) {
+        let stopped = lock.withLock {
+            self.action = action
+            return self.stopped
+        }
+        if stopped { action?() }
+    }
+
+    public func stop() {
+        let action = lock.withLock {
+            stopped = true
+            return self.action
+        }
+        action?()
+    }
+}
+
 public enum ProcessRunnerError: Error {
     case executableNotFound(String)
 }
@@ -56,9 +85,39 @@ public protocol ProcessRunning: Sendable {
         environment: [String: String]?,
         timeout: TimeInterval
     ) throws -> ProcessResult
+
+    /// The same, with a file as the child's stdin, and a way to end it early.
+    func run(
+        executableURL: URL,
+        arguments: [String],
+        currentDirectoryURL: URL?,
+        environment: [String: String]?,
+        timeout: TimeInterval,
+        input: FileHandle?,
+        stop: ProcessStop?
+    ) throws -> ProcessResult
 }
 
 public extension ProcessRunning {
+    /// Fakes that read no stdin and end at once ignore both.
+    func run(
+        executableURL: URL,
+        arguments: [String],
+        currentDirectoryURL: URL?,
+        environment: [String: String]?,
+        timeout: TimeInterval,
+        input: FileHandle?,
+        stop: ProcessStop?
+    ) throws -> ProcessResult {
+        try run(
+            executableURL: executableURL,
+            arguments: arguments,
+            currentDirectoryURL: currentDirectoryURL,
+            environment: environment,
+            timeout: timeout
+        )
+    }
+
     /// Fakes that don't model time ignore the timeout.
     func run(
         executableURL: URL,
@@ -119,6 +178,27 @@ public final class ProcessRunner: ProcessRunning {
         environment: [String: String]?,
         timeout: TimeInterval
     ) throws -> ProcessResult {
+        try run(
+            executableURL: executableURL,
+            arguments: arguments,
+            currentDirectoryURL: currentDirectoryURL,
+            environment: environment,
+            timeout: timeout,
+            input: nil,
+            stop: nil
+        )
+    }
+
+    public func run(
+        executableURL: URL,
+        arguments: [String],
+        currentDirectoryURL: URL?,
+        environment: [String: String]?,
+        timeout: TimeInterval,
+        input: FileHandle?,
+        stop: ProcessStop?
+    ) throws -> ProcessResult {
+        if stop?.isStopped == true { throw CancellationError() }
         let task = Process()
         var program = (executable: executableURL.path, arguments: arguments)
         if program.executable == SandboxedGit.executable {
@@ -139,6 +219,7 @@ public final class ProcessRunner: ProcessRunning {
         let errorPipe = Pipe()
         task.standardOutput = outputPipe
         task.standardError = errorPipe
+        if let input { task.standardInput = input }
 
         let outputBox = DataBox()
         let errorBox = DataBox()
@@ -148,6 +229,8 @@ public final class ProcessRunner: ProcessRunning {
         task.terminationHandler = { _ in exited.signal() }
 
         try task.run()
+        stop?.onStop { task.terminate() }
+        defer { stop?.onStop(nil) }
 
         readGroup.enter()
         DispatchQueue.global(qos: .utility).async {
