@@ -1096,6 +1096,7 @@ final class RemoteWindowTests: XCTestCase {
         window.tabContentView.setFrameSize(NSSize(width: 800, height: 600))
         window.tabContentView.layoutSubtreeIfNeeded()
         XCTAssertEqual(grid(terminal), [200, 90])
+        waitUntil("the host hears of it") { self.host.resizes.last.map { $0.cols < own[0] && $0.rows < own[1] } ?? false }
         let resized = try XCTUnwrap(host.resizes.last)
         XCTAssertLessThan(resized.cols, own[0])
         XCTAssertLessThan(resized.rows, own[1])
