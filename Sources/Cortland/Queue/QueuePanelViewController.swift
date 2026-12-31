@@ -61,6 +61,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     var repoLabel = "" { didSet { if repoLabel != oldValue { rebuild() } } }
     /// The page has nothing else to show: the empty state, in its section.
     var isAlone = false { didSet { if isAlone != oldValue { rebuild() } } }
+    /// On the page: its name and a short row for each piece of work, in place of its tracks.
+    var isFolded = false { didSet { if isFolded != oldValue { rebuild() } } }
+    /// Its name was clicked: fold it, or open it.
+    var onFold: (() -> Void)?
     /// Pressed or let go: the page holds every repository, not only this one.
     var onPress: ((Bool) -> Void)?
     var onDrawerOpened: (() -> Void)?
@@ -619,7 +623,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         out.cards = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue).map {
             (needsCard($0, wide: wide), $0["next"]?.objectValue?["status"]?.stringValue == "published")
         }
-        out.hasStations = !tracks.isEmpty || !(model.view["loose"]?.arrayValue ?? []).isEmpty
+        out.hasStations = !isFolded && (!tracks.isEmpty || !(model.view["loose"]?.arrayValue ?? []).isEmpty)
         if pastOpen {
             out.past = (model.view["past"]?.arrayValue ?? []).compactMap(\.objectValue).map {
                 ($0["finished"]?.stringValue ?? "", pastRow($0, wide: wide))
@@ -629,23 +633,31 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// The repository's name, runner and + Add, what stops things there, then
-    /// its tracks and loose items.
+    /// its tracks and loose items; folded, its name, what stops its runner, and its rows.
     private func pageSection(wide: Bool) -> NSView {
         let name = QueueUI.label(repoLabel, size: SidebarText.size(16), weight: .semibold, color: AppTheme.primaryText, wraps: false)
         name.identifier = NSUserInterfaceItemIdentifier("queueSectionName")
-        let reads = model.loaded && model.error.isEmpty, acts = reads && !isAlone
-        var head: [NSView] = [name]
+        // With nothing else on the page there's nothing to fold: the empty state stays.
+        let folded = isFolded && !isAlone
+        let fold: NSView = isAlone ? name : foldName(name, folded: folded)
+        let reads = model.loaded && model.error.isEmpty, acts = reads && !isAlone && !folded
+        var head: [NSView] = [fold]
+        let (rows, drafts) = folded && reads ? QueuePanel.foldedRows(model.view) : ([], 0)
+        // The steps' names are over their dots, on the name's line where nothing comes between.
+        let notes = folded ? foldedNotes() : []
+        let namesInHead = wide && !rows.isEmpty && notes.isEmpty && model.errors.isEmpty
+        if folded { head = [foldedHead(fold, names: namesInHead)] }
         if acts {
             if wide {
                 let add = queueButton("+ Add", primary: model.runnerOn, wide: true) { [weak self] in self?.addItem() }
-                head = [QueueUI.headerRow(name, QueueUI.hstack(runnerViews() + [add], spacing: 8))]
+                head = [QueueUI.headerRow(fold, QueueUI.hstack(runnerViews() + [add], spacing: 8))]
             } else {
                 head.append(runnerRow(plans: false))
             }
         }
         head.append(QueueDivider())
         let top = QueueUI.vstack(head, spacing: 8)
-        for v in head where v !== name { v.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true }
+        for v in head where v !== name && v !== fold { v.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true }
         var out: [NSView] = [makeFullWidth(top)]
 
         func say(_ text: String, _ color: NSColor = AppTheme.secondaryText) {
@@ -655,6 +667,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             say(model.error)
         } else if !model.loaded {
             say("Loading the queue\u{2026}")
+        } else if folded {
+            for note in notes { say(note) }
+            for e in model.errors { say(e, AppTheme.error) }
+            if !rows.isEmpty || drafts > 0 { out.append(makeFullWidth(foldedRows(rows, drafts: drafts, names: !namesInHead, wide: wide))) }
         } else {
             if wide || !acts {
                 if !stopsText.isEmpty { say(stopsText) }
@@ -668,6 +684,74 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         for v in out where Self.isFullWidth(v) { v.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true }
         section.identifier = NSUserInterfaceItemIdentifier("queueSection-\(model.directory)")
         return section
+    }
+
+    private func foldName(_ name: NSTextField, folded: Bool) -> NSView {
+        QueueFoldUI.name(name, folded: folded) { [weak self] in self?.onFold?() }
+    }
+
+    /// Its name, how many run there, and `names`: the steps'.
+    private func foldedHead(_ fold: NSView, names: Bool) -> NSView {
+        let busy = model.status["busy"]?.intValue ?? 0
+        let count = QueueUI.label(busy == 0 || !model.error.isEmpty ? "" : "\(busy) running", style: .secondary, wide: true,
+                                  color: AppTheme.secondaryText, wraps: false)
+        count.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let left = QueueUI.hstack(count.stringValue.isEmpty ? [fold] : [fold, count], spacing: 12)
+        left.translatesAutoresizingMaskIntoConstraints = false
+        let row = NSView()
+        row.addSubview(left)
+        NSLayoutConstraint.activate([
+            left.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            left.topAnchor.constraint(equalTo: row.topAnchor),
+            left.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+            left.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor),
+        ])
+        if names {
+            let steps = QueueSteps()
+            steps.place(in: row, beside: true)
+            NSLayoutConstraint.activate([
+                steps.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                left.trailingAnchor.constraint(lessThanOrEqualTo: steps.leadingAnchor, constant: -12),
+            ])
+        }
+        return row
+    }
+
+    /// What stops its runner: said while it's folded too.
+    private func foldedNotes() -> [String] {
+        guard model.loaded, model.error.isEmpty else { return [] }
+        let startable = model.counts["startable"]?.intValue ?? 0
+        return [!model.runnerOn && startable > 0 ? "Runner paused \u{B7} \(startable) ready" : "", stopsText,
+                model.unsandboxed ? Self.sandboxNotice : ""].filter { !$0.isEmpty }
+    }
+
+    private func foldedRows(_ rows: [QueuePanel.FoldedRow], drafts: Int, names: Bool, wide: Bool) -> NSView {
+        var views: [NSView] = rows.map { row in
+            QueueFoldUI.row(row, wide: wide) { [weak self] in
+                guard let self, let item = row.item ?? self.drawerTarget(row.id) else { return }
+                self.openDrawer(item)
+            }
+        }
+        if names, !rows.isEmpty {
+            let line = NSView(), steps = QueueSteps()
+            steps.place(in: line, beside: wide)
+            NSLayoutConstraint.activate([
+                steps.topAnchor.constraint(equalTo: line.topAnchor),
+                steps.bottomAnchor.constraint(equalTo: line.bottomAnchor),
+            ])
+            views.insert(line, at: 0)
+        }
+        if drafts > 0 {
+            let label = QueueUI.label(drafts == 1 ? "1 draft" : "\(drafts) drafts", style: .secondary, wide: wide,
+                                      color: AppTheme.secondaryText, wraps: false)
+            label.identifier = NSUserInterfaceItemIdentifier("queueFoldedDrafts")
+            let line = QueueUI.hstack([label])
+            line.edgeInsets = NSEdgeInsets(top: 0, left: QueueSteps.indent, bottom: 0, right: 0)
+            views.append(line)
+        }
+        let all = QueueUI.vstack(views, spacing: 4)
+        for v in views { v.widthAnchor.constraint(equalTo: all.widthAnchor).isActive = true }
+        return all
     }
 
     /// What starts a card's first line on the page: "orchard-api · ".

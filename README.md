@@ -89,6 +89,7 @@ with an agent, or say "add it to my queue" in a conversation; agents propose,
 and you decide what runs. The panel shows the focused pane's repository, and its
 expand button opens every repository with open work on one page, open pull
 requests included, to answer, review and take each PR's next step from there.
+Click a repository's name there to fold it to a short row for each piece of work.
 `cortland-ctl queue` does the same from a script, and
 `enabled = false` under `[queue]` turns it off. See the
 [work queue docs](https://cortland.app/docs/features/work-queue/).

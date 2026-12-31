@@ -106,6 +106,8 @@ final class QueuePageTests: XCTestCase {
 
     private var windows: [NSWindow] = []
     private var keep: [AnyObject] = []
+    /// What's folded, for this test's pages.
+    private let foldFile = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-folds-\(UUID().uuidString).json")
     private let clock = ISO8601DateFormatter().date(from: "2026-12-28T12:00:00Z")!
 
     override func tearDown() async throws {
@@ -114,6 +116,7 @@ final class QueuePageTests: XCTestCase {
         windows.forEach { $0.orderOut(nil) }
         windows = []
         keep = []
+        try? FileManager.default.removeItem(at: foldFile)
     }
 
     // MARK: - Sample work
@@ -168,7 +171,7 @@ final class QueuePageTests: XCTestCase {
     // MARK: - The page
 
     private func open(_ d: Daemon, _ directory: String = linux, width: CGFloat = 1000, height: CGFloat = 900) -> (QueuePageViewController, Spy) {
-        let page = QueuePageViewController(directory: directory, send: d.send, now: { [clock] in clock }), spy = Spy()
+        let page = QueuePageViewController(directory: directory, send: d.send, now: { [clock] in clock }, foldFile: foldFile), spy = Spy()
         page.overview.debounce = 0
         page.delegate = spy
         keep += [page, spy]
@@ -646,6 +649,321 @@ final class QueuePageTests: XCTestCase {
         XCTAssertNil(its)
     }
 
+    // MARK: - Folded repositories
+
+    /// A click where `view` is, through whatever is over it.
+    private func click(_ page: QueuePageViewController, _ view: NSView) throws {
+        view.scrollToVisible(view.bounds)
+        let window = try XCTUnwrap(view.window), at = view.convert(NSPoint(x: min(30, view.bounds.midX), y: view.bounds.midY), to: nil)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                             context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        let hit = try XCTUnwrap(page.view.hitTest(try XCTUnwrap(page.view.superview).convert(at, from: nil)))
+        hit.mouseDown(with: try event(.leftMouseDown))
+        hit.mouseUp(with: try event(.leftMouseUp))
+        settle(page)
+    }
+    private func fold(_ page: QueuePageViewController, _ root: String) throws {
+        try click(page, XCTUnwrap(visible(section(page, root), QueuePressView.self).first { $0.identifier?.rawValue == "queueFold" }))
+    }
+    private func foldAll(_ page: QueuePageViewController) -> QueueActionButton? {
+        visible(page.view, QueueActionButton.self).first { $0.identifier?.rawValue == "queueFoldAll" }
+    }
+    private func foldedRoots(_ page: QueuePageViewController) -> [String] {
+        page.repos.filter { !visible($0.panel.parts.section!, QueueSteps.self).isEmpty }.map(\.root)
+    }
+    private func rows(_ view: NSView) -> [QueuePressView] {
+        visible(view, QueuePressView.self).filter { $0.identifier?.rawValue.hasPrefix("queueRow-") == true }
+    }
+    private func row(_ page: QueuePageViewController, _ root: String, _ id: String) throws -> QueuePressView {
+        try XCTUnwrap(rows(section(page, root)).first { $0.identifier?.rawValue == "queueRow-\(id)" }, "no row \(id)")
+    }
+    /// Its dots as they show: "d" done, "o" hollow, else the role it's at.
+    private func dots(_ row: NSView) -> [String] {
+        visible(row, QueueDotView.self).sorted { $0.convert($0.bounds, to: row).minX < $1.convert($1.bounds, to: row).minX }
+            .map { $0.role == "done" ? "d" : $0.role == "waiting" && $0.dot == "ring" ? "o" : $0.role }
+    }
+    private func columns(_ view: NSView, _ page: QueuePageViewController) -> [CGFloat] {
+        visible(view, QueueDotView.self).map { $0.convert($0.bounds, to: page.view).midX.rounded() }.sorted()
+    }
+
+    func test_pageFoldsARepository() throws {
+        for width: CGFloat in [1000, 620, 480, 300] {
+            let d = daemon()
+            d.repos[Self.linux]!.items[0]["title"] = "Queue drawer timeline, with a title that is much longer than any row has room for beside its steps, however wide"
+            d.repos[Self.linux]!.items += [item("qfix1", "Shorter", "running", ["fix_of": "qsig1"]), item("qrea1", "Shorter names", "ready")]
+            d.repos[Self.linux]!.status = ["has_checks": false]
+            let (page, _) = open(d, width: width, height: 1300)
+            // Open is the default.
+            XCTAssertEqual(foldedRoots(page), [])
+            let name = try XCTUnwrap(visible(section(page, Self.linux), QueuePressView.self).first)
+            XCTAssertEqual(name.accessibilityLabel(), "Fold cortland-linux")
+            XCTAssertEqual(name.accessibilityRole(), .button)
+            try fold(page, Self.linux)
+
+            XCTAssertEqual(page.view.bounds.width, width, "it pushes nothing wider")
+            // Only that one, its runner, + Add and the no-checks note away with its tracks; the cards stay.
+            XCTAssertEqual(foldedRoots(page), [Self.linux])
+            let s = try section(page, Self.linux)
+            XCTAssertEqual(visible(s, QueueActionButton.self).map(\.title), [])
+            XCTAssertFalse(texts(s).contains("No checks set up"))
+            _ = try button(section(page, Self.orchard), "+ Add")
+            for title in ["Rate limits", "Export as CSV", "Release notes"] { _ = try card(page, title) }
+            XCTAssertTrue(texts(s).contains("3 running"), "\(texts(s))")
+            XCTAssertEqual(named(s, "queueFoldedDrafts"), ["1 draft"])
+            XCTAssertEqual(rows(s).map { $0.identifier!.rawValue }, ["queueRow-qtim1", "queueRow-qsig1", "queueRow-qrea1", "queueRow-qpr01"])
+
+            // Each row's words, dots and what VoiceOver hears.
+            let timeline = try row(page, Self.linux, "qtim1"), sign = try row(page, Self.linux, "qsig1")
+            XCTAssertEqual(dots(timeline), ["running", "o", "o", "o", "o"])
+            XCTAssertEqual(visible(timeline, QueueDotView.self).filter(\.pulses).count, 1)
+            XCTAssertEqual(dots(try row(page, Self.linux, "qrea1")), ["o", "o", "o", "o", "o"])
+            XCTAssertEqual(dots(try row(page, Self.linux, "qpr01")), ["d", "d", "d", "d", "d"])
+            XCTAssertEqual(named(try row(page, Self.linux, "qpr01"), "queueRowStatus"), ["PR #37 open"])
+            let status = try XCTUnwrap(named(sign, "queueRowStatus").first)
+            XCTAssertTrue(status.hasPrefix("Fixing what the reviewer found"), status)
+            XCTAssertTrue(texts(sign).contains("1 fix open"))
+            XCTAssertEqual(sign.accessibilityLabel(), "Sign-in message, \(status), step: Work")
+            XCTAssertEqual(sign.accessibilityRole(), .button)
+            XCTAssertEqual(try row(page, Self.linux, "qrea1").accessibilityLabel(), "Shorter names, Ready, not started")
+
+            // A title that's cut is whole in the tooltip.
+            let title = try XCTUnwrap(visible(timeline, NSTextField.self).first { $0.identifier?.rawValue == "queueRowTitle" })
+            XCTAssertLessThan(title.frame.width, title.intrinsicContentSize.width)
+            XCTAssertTrue(try XCTUnwrap(timeline.toolTip).contains("however wide"))
+
+            // The steps are named once, over their dots, and nothing runs into them.
+            let names = visible(s, QueueSteps.self).filter { $0.identifier?.rawValue == "queueStepNames" }
+            XCTAssertEqual(names.count, 1)
+            let labels = visible(names[0], NSTextField.self)
+            XCTAssertEqual(labels.map(\.stringValue), ["Work", "Checks", "Review", "Accept", "PR"])
+            let at = labels.map { $0.convert($0.bounds, to: page.view).midX.rounded() }
+            for r in rows(s) {
+                for (a, b) in zip(at, columns(r, page)) { XCTAssertEqual(a, b, accuracy: 1, "\(width)") }
+                let steps = try XCTUnwrap(visible(r, QueueSteps.self).first), its = steps.convert(steps.bounds, to: r)
+                XCTAssertLessThanOrEqual(its.maxX, r.bounds.maxX)
+                for t in visible(r, NSTextField.self) { XCTAssertFalse(t.convert(t.bounds, to: r).intersects(its), "\(t.stringValue) at \(width)") }
+                XCTAssertEqual(r.frame.width, r.superview?.frame.width)
+            }
+
+            // A stack with its phase, in the same columns.
+            try fold(page, Self.handbook)
+            let book = try row(page, Self.handbook, "sbook")
+            XCTAssertTrue(texts(book).contains("2 of 3"))
+            XCTAssertEqual(columns(book, page), columns(sign, page))
+            XCTAssertTrue(try XCTUnwrap(book.accessibilityLabel()).hasPrefix("Handbook, 2 of 3, Working"))
+            XCTAssertEqual(named(try section(page, Self.handbook), "queueFoldedDrafts"), [], "a later phase isn't a piece of its own")
+
+            // And open again.
+            try fold(page, Self.linux)
+            XCTAssertEqual(foldedRoots(page), [Self.handbook])
+            _ = try button(section(page, Self.linux), "+ Add")
+            try fold(page, Self.handbook)
+        }
+    }
+
+    /// What stops a repository's runner is said while it's folded.
+    func test_foldedRepositorySaysWhatStopsIt() throws {
+        let d = daemon()
+        d.repos[Self.linux]!.items.append(item("qrea1", "Shorter names", "ready", ["startable": true]))
+        d.repos[Self.linux]!.errors = ["qbad1.md: no title"]
+        d.repos[Self.linux]!.status = ["running": false, "paused_why": "Two failed in a row", "has_checks": false, "sandboxed": false]
+        let (page, _) = open(d)
+        try fold(page, Self.linux)
+        let said = texts(try section(page, Self.linux))
+        for s in ["Runner paused · 1 ready", "Two failed in a row", QueuePanelViewController.sandboxNotice, "qbad1.md: no title", "Work"] {
+            XCTAssertTrue(said.contains(s), "\(s) in \(said)")
+        }
+        XCTAssertFalse(said.contains("No checks set up"))
+        d.fails[Self.linux] = "Couldn't read the queue folder"
+        changed(page, Self.linux)
+        XCTAssertEqual(texts(try section(page, Self.linux)), ["cortland-linux", "Couldn't read the queue folder"])
+    }
+
+    func test_pageFoldsAllAndRemembers() throws {
+        let d = daemon(), all = [Self.linux, Self.handbook, Self.orchard]
+        var (page, _) = open(d)
+        XCTAssertEqual(foldAll(page)?.title, "Fold all")
+        try fold(page, Self.handbook)
+        XCTAssertEqual(foldAll(page)?.title, "Fold all", "not all yet")
+        try press(page, XCTUnwrap(foldAll(page)))
+        XCTAssertEqual(foldedRoots(page), all)
+        XCTAssertEqual(foldAll(page)?.title, "Open all")
+        XCTAssertEqual(cards(page).count, 3)
+        XCTAssertEqual(dots(try row(page, Self.orchard, "qexp1")), ["blocked", "o", "o", "o", "o"])
+        XCTAssertEqual(dots(try row(page, Self.orchard, "qlim1")), ["d", "d", "d", "review", "o"])
+        try fold(page, Self.orchard)
+        XCTAssertEqual(foldedRoots(page), [Self.linux, Self.handbook])
+
+        // A page made anew, as after a restart: as they were, and a new one is open.
+        func restart() {
+            page.setActive(false)
+            page = open(d).0
+        }
+        d.repos["/r/brand-new"] = .init(items: [item("qnew1", "First", "ready")])
+        restart()
+        XCTAssertEqual(foldedRoots(page), [Self.linux, Self.handbook])
+        XCTAssertTrue(sections(page).contains("brand-new"))
+        try press(page, XCTUnwrap(foldAll(page)))
+        XCTAssertEqual(foldAll(page)?.title, "Open all")
+        try press(page, XCTUnwrap(foldAll(page)))
+        XCTAssertEqual(foldedRoots(page), [])
+        restart()
+        XCTAssertEqual(foldedRoots(page), [])
+
+        // A broken file, or none: all open, and it's written again by the next fold.
+        try fold(page, Self.linux)
+        try Data("{".utf8).write(to: foldFile)
+        restart()
+        XCTAssertEqual(foldedRoots(page), [])
+        XCTAssertEqual(named(page.view, "queueNotice"), [])
+        try fold(page, Self.orchard)
+        restart()
+        XCTAssertEqual(foldedRoots(page), [Self.orchard])
+        try FileManager.default.removeItem(at: foldFile)
+        restart()
+        XCTAssertEqual(foldedRoots(page), [])
+
+        // With one repository there's nothing to fold all of.
+        d.repos = [Self.linux: d.repos[Self.linux]!]
+        restart()
+        XCTAssertNil(foldAll(page))
+        try fold(page, Self.linux)
+        XCTAssertEqual(foldedRoots(page), [Self.linux])
+        // Its last work ends: the empty state, with its buttons.
+        d.repos = [:]
+        changed(page, "")
+        _ = try button(page.view, "+ Add item")
+    }
+
+    /// An accepted stack, whose phases only its card has.
+    private func addGlossary(_ d: Daemon) {
+        let phases = ["qgls1", "qgls2", "qgls3"]
+        d.repos[Self.handbook]!.items += phases.map { item($0, "Glossary \($0)", "done", ["stack": "sgls1"]) }
+        d.repos[Self.handbook]!.stacks.append(["id": "sgls1", "title": "Glossary", "items": phases, "ready": [
+            "branch": "queue/qgls3", "base": "main", "exists": true, "phases": phases.map { ["id": $0, "label": $0] },
+        ] as Object])
+    }
+
+    func test_foldedRowsActInTheirOwnRepository() throws {
+        let d = daemon()
+        // The same id in two repositories.
+        d.repos[Self.linux]!.items.append(item("qlim1", "Another repository's", "running"))
+        addGlossary(d)
+        let (page, _) = open(d, height: 1200)
+        try press(page, XCTUnwrap(foldAll(page)))
+        try press(page, button(card(page, "Rate limits"), "Accept"))
+        XCTAssertEqual(d.roots("queue_accept"), [Self.orchard])
+        XCTAssertEqual(d.of("queue_accept").map { $0["id"] as? String }, ["qlim1"])
+        func opens(_ id: String, _ root: String, _ target: String) throws {
+            try click(page, row(page, root, id))
+            XCTAssertEqual(page.repos.filter { $0.panel.drawerId != nil }.map(\.root), [root], id)
+            XCTAssertEqual(try repo(page, root).panel.drawerId, target)
+            XCTAssertEqual(d.of("queue_show").last?["cwd"] as? String, root)
+            XCTAssertEqual(d.of("queue_show").last?["id"] as? String, target)
+            XCTAssertTrue(foldedRoots(page).contains(root))
+            page.cancelOperation(nil)
+            settle(page)
+        }
+        try opens("qlim1", Self.orchard, "qlim1")
+        try opens("qlim1", Self.linux, "qlim1")
+        try opens("sbook", Self.handbook, "qtwo1")  // its current phase
+        try opens("qpr01", Self.linux, "qpr01")
+        // VoiceOver's press.
+        XCTAssertTrue(try row(page, Self.orchard, "qexp1").accessibilityPerformPress())
+        settle(page)
+        XCTAssertEqual(try repo(page, Self.orchard).panel.drawerId, "qexp1")
+    }
+
+    /// An accepted stack's last phase, from its card and from its row.
+    func test_acceptedWorkOpensItsLastPhase() throws {
+        let d = daemon()
+        addGlossary(d)
+        let (page, _) = open(d, height: 1200)
+        let handbook = try repo(page, Self.handbook).panel
+        for folded in [false, true] {
+            if folded { try fold(page, Self.handbook) }
+            let title = try XCTUnwrap(visible(card(page, "Glossary"), QueueActionButton.self).first { $0.title.hasSuffix("Glossary") })
+            press(page, title)
+            XCTAssertEqual(handbook.drawerId, "qgls3")
+            page.cancelOperation(nil)
+            settle(page)
+        }
+        let its = try row(page, Self.handbook, "sgls1")
+        XCTAssertEqual(named(its, "queueRowStatus"), ["Stack ready"])
+        try click(page, its)
+        XCTAssertEqual(handbook.drawerId, "qgls3")
+    }
+
+    func test_foldedRowsFollowTheirItems() throws {
+        let d = daemon()
+        d.repos[Self.linux]!.items.append(item("qrea1", "Shorter names", "ready"))
+        let (page, _) = open(d)
+        try press(page, XCTUnwrap(foldAll(page)))
+        func now(_ says: Object, _ step: String = "") throws -> (dots: [String], status: String) {
+            var it = item("qrea1", "Shorter names", "ready", says)
+            it["state"] = says["state"]
+            if !step.isEmpty { it["step"] = ["text": step, "since": "2026-12-28T11:57:00Z", "began": "2026-12-28T11:57:00Z", "round": 1] as Object }
+            d.repos[Self.linux]!.items[4] = it
+            changed(page, Self.linux)
+            let its = try row(page, Self.linux, "qrea1")
+            return (dots(its), named(its, "queueRowStatus").first ?? "")
+        }
+        XCTAssertEqual(dots(try row(page, Self.linux, "qrea1")), ["o", "o", "o", "o", "o"])
+        var at = try now(["state": "running"], "Working")
+        XCTAssertEqual(at.dots, ["running", "o", "o", "o", "o"])
+        XCTAssertEqual(at.status, "Working · 3m")
+        at = try now(["state": "checking"], "Running the checks")
+        XCTAssertEqual(at.dots, ["d", "running", "o", "o", "o"])
+        XCTAssertEqual(at.status, "Running the checks · 3m")
+        at = try now(["state": "review", "checks": "pass", "agent_review": "reviewing"])
+        XCTAssertEqual(at.dots, ["d", "d", "review", "o", "o"])
+        at = try now(["state": "running", "review_round": 1])
+        XCTAssertEqual(at.dots, ["running", "o", "o", "o", "o"])
+        XCTAssertTrue(at.status.contains("round 2"), at.status)
+        at = try now(["state": "review", "checks": "pass"], "Waiting for your review")
+        XCTAssertEqual(at.dots, ["d", "d", "d", "review", "o"])
+        XCTAssertTrue(at.status.hasSuffix("checks pass"), at.status)
+        _ = try card(page, "Shorter names")
+        // A stack goes on to its next phase.
+        d.repos[Self.handbook]!.items[1]["state"] = "done"
+        changed(page, Self.handbook)
+        let book = try row(page, Self.handbook, "sbook")
+        XCTAssertTrue(texts(book).contains("3 of 3"))
+        XCTAssertEqual(dots(book), ["o", "o", "o", "o", "o"], "the next is a draft")
+    }
+
+    func test_foldingKeepsADraft() throws {
+        let d = daemon()
+        let (page, _) = open(d, width: 1200)
+        try press(page, button(card(page, "Export as CSV"), "Answer\u{2026}"))
+        let orchard = try repo(page, Self.orchard).panel, box = try XCTUnwrap(orchard.answerBox), text = box.textView
+        let window = try XCTUnwrap(page.view.window)
+        text.insertText("semi", replacementRange: text.selectedRange())
+        func same(_ when: String) {
+            XCTAssertEqual(orchard.drawerId, "qexp1", when)
+            XCTAssertTrue(orchard.answerBox === box && text.window === window, when)
+            XCTAssertEqual(text.string, "semi", when)
+            XCTAssertEqual(text.selectedRange(), NSRange(location: 4, length: 0), when)
+            XCTAssertTrue(window.firstResponder === text, when)
+        }
+        same("open")
+        try fold(page, Self.orchard)
+        XCTAssertEqual(foldedRoots(page), [Self.orchard])
+        same("its own")
+        try press(page, XCTUnwrap(foldAll(page)))
+        XCTAssertEqual(foldedRoots(page).count, 3)
+        same("all")
+        try press(page, XCTUnwrap(foldAll(page)))
+        XCTAssertEqual(foldedRoots(page), [])
+        same("open again")
+        text.insertText("colons", replacementRange: text.selectedRange())
+        orchard.sendAnswer()
+        settle(page)
+        XCTAssertEqual(d.of("pane_message").map { $0["text"] as? String }, ["semicolons"])
+    }
+
     // MARK: - The sidebar and the badge
 
     private final class Badge: NSObject, SidebarContainerDelegate {
@@ -759,6 +1077,27 @@ final class QueuePageTests: XCTestCase {
             try save(sidebar, "sidebar-\(theme)")
             try press(page, button(card(page, "Export as CSV"), "Answer\u{2026}"))
             try save(page.view, "page-answer-\(theme)")
+        }
+    }
+
+    func test_picturesOfFoldedRepositories() throws {
+        defer { Theme.shared.setSelection("catppuccin-mocha") }
+        for theme in ["catppuccin-mocha", "catppuccin-latte"] {
+            Theme.shared.setSelection(theme)
+            let d = daemon()
+            d.repos[Self.linux]!.items[0]["state"] = "checking"
+            d.repos[Self.linux]!.items.append(item("qfix1", "Shorter", "running", ["fix_of": "qsig1"]))
+            addGlossary(d)
+            try? FileManager.default.removeItem(at: foldFile)
+            let (page, _) = open(d, Self.orchard, height: 1050)
+            try fold(page, Self.linux)
+            try fold(page, Self.handbook)
+            try save(page.view, "fold-one-open-two-folded-\(theme)")
+            try press(page, XCTUnwrap(foldAll(page)))
+            try save(page.view, "fold-all-\(theme)")
+            let (narrow, _) = open(d, Self.orchard, width: 420, height: 1400)
+            XCTAssertEqual(narrow.view.bounds.width, 420)
+            try save(narrow.view, "fold-narrow-\(theme)")
         }
     }
 }

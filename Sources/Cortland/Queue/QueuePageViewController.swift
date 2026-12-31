@@ -4,7 +4,7 @@ import CortlandDaemonProtocol
 
 /// The full-width queue: what needs you in every repository in one grid, then
 /// a section for each with its runner, + Add, tracks and loose items, then
-/// their past runs (docs/queue.md in the Linux repository, "Every repository
+/// their past runs. A repository folds to a short row for each piece of work (docs/queue.md in the Linux repository, "Every repository
 /// on one page"; src/QueuePage.qml there).
 ///
 /// Each repository has a QueuePanelViewController of its own, whose folder
@@ -44,6 +44,10 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
     /// name; until something else is said, or opened.
     private var lastWord = ""
 
+    /// The folded repositories, by root, and where they're kept.
+    private var folded: Set<String>
+    private let foldFile: URL
+
     private let send: QueuePanelModel.Send
     private let now: () -> Date
     private var isActive = false
@@ -60,8 +64,11 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
     private let cards = QueueFlowView(views: [], hSpacing: 12, vSpacing: 12)
     private let sections = QueueUI.vstack([])
 
-    init(directory: String, send: @escaping QueuePanelModel.Send = QueuePanelModel.liveSend, now: @escaping () -> Date = Date.init) {
+    init(directory: String, send: @escaping QueuePanelModel.Send = QueuePanelModel.liveSend, now: @escaping () -> Date = Date.init,
+         foldFile: URL = QueueFoldStore.defaultFileURL) {
         self.directory = directory
+        self.foldFile = foldFile
+        folded = QueueFoldStore.load(from: foldFile)
         self.send = send
         self.now = now
         overview = QueueOverviewModel(send: send)
@@ -179,6 +186,11 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
         panel.onParts = { [weak self] in self?.arrange() }
         panel.onPress = { [weak self] in self?.queuePress($0) }
         panel.onWork = { [weak self] in self?.syncSoon() }
+        panel.isFolded = isFolded(repo)
+        panel.onFold = { [weak self, weak repo] in
+            guard let self, let repo else { return }
+            self.fold([repo], !repo.panel.isFolded)
+        }
         panel.onDrawerOpened = { [weak self, weak panel] in
             self?.lastWord = ""
             // One drawer at a time.
@@ -195,6 +207,7 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
             if !model.root.isEmpty {
                 repo.root = model.root
                 repo.wasRead = true
+                repo.panel.isFolded = self.isFolded(repo)
             }
             self.syncSoon()
         }
@@ -251,7 +264,21 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
         }
     }
 
+    // MARK: - Folded to compact rows
+
+    private func isFolded(_ repo: Repo) -> Bool { folded.contains(Verify.cleanPath(repo.root)) }
+
+    private func fold(_ some: [Repo], _ on: Bool) {
+        let roots = some.map { Verify.cleanPath($0.root) }
+        if on { folded.formUnion(roots) } else { folded.subtract(roots) }
+        QueueFoldStore.set(roots, folded: on, in: foldFile)
+        gather { some.forEach { $0.panel.isFolded = on } }
+    }
+
     // MARK: - What shows
+
+    /// Those with a section. Opened outside of a repository: said only when there's nothing else.
+    private var listed: [Repo] { repos.count < 2 ? repos : repos.filter { !$0.panel.model.noRepository } }
 
     private var isWide: Bool { view.bounds.width > 0 ? view.bounds.width >= SidebarText.size(620) : true }
 
@@ -283,8 +310,7 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
         let wide = isWide, y = scroll.contentView.bounds.minY
         lastWide = wide
         view.layer?.backgroundColor = AppTheme.windowBackground.cgColor
-        // Opened outside of a repository: said only when there's nothing else.
-        let listed = repos.count < 2 ? repos : repos.filter { !$0.panel.model.noRepository }
+        let listed = listed
 
         var out: [NSView] = [titleRow()]
         func say(_ text: String, _ id: String) {
@@ -341,8 +367,13 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
         let right = QueueUI.label(totals.filter { !$0.isEmpty }.joined(separator: " \u{B7} "), style: .body, wide: true,
                                   color: AppTheme.secondaryText, wraps: false)
         right.identifier = NSUserInterfaceItemIdentifier("queueTotals")
-        return QueueUI.headerRow(
-            QueueUI.label("Queue", size: SidebarText.size(20), weight: .semibold, color: AppTheme.primaryText, wraps: false), right)
+        let title = QueueUI.label("Queue", size: SidebarText.size(20), weight: .semibold, color: AppTheme.primaryText, wraps: false)
+        guard listed.count > 1 else { return QueueUI.headerRow(title, right) }
+        title.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        let all = listed, on = !all.allSatisfy(\.panel.isFolded)
+        let button = QueueActionButton(on ? "Fold all" : "Open all", fontSize: 13, inSidebar: true) { [weak self] in self?.fold(all, on) }
+        button.identifier = NSUserInterfaceItemIdentifier("queueFoldAll")
+        return QueueUI.headerRow(title, QueueUI.hstack([right, button], spacing: 14))
     }
 
     /// Has `stack` show these, in this order: one that's there already stays.
