@@ -120,7 +120,7 @@ extension DaemonServer {
             logToTask(item.task, from: "lead", to: "you", kind: "escalate",
                       text: text + (reply.isEmpty ? "" : "\n\nProposed feedback, not sent: " + reply))
             queueKeepLeadReview(root, id, round: round, action: "lead_escalated", text: text, reply: reply)
-            queueVerdictFallback(root, &item, note: "The lead escalated: \(Queue.shortReason(text, max: 2000))", log: false)
+            queueVerdictFallback(root, &item, note: "The lead escalated: \(Queue.shortReason(text, max: Queue.leadNoteMax))", log: false)
             answer(ipcOk(["id": .string(id), "escalated": .bool(true),
                           "note": .string("It's the person's now, with your note"
                               + (reply.isEmpty ? "" : " and the feedback you propose: they edit it and send it"))]))

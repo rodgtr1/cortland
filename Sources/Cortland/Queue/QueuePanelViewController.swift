@@ -161,6 +161,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var backgroundShownFor: String?
     /// The steps ("step:" and its key) and rows ("evidence") open in the drawer, for the item it shows.
     private var openParts: Set<String> = []
+    /// The long texts open on the cards, by repository, item and review.
+    private var openOnCards: Set<String> = []
     /// The item the drawer was last built for: it stays scrolled as it was for that one.
     private var drawerBuiltFor: String?
     /// Set while the background opens or closes: the drawer stays scrolled as it is.
@@ -1346,8 +1348,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 .foregroundColor: AppTheme.secondaryText,
             ]))
         }
-        let headerLabel = NSTextField(labelWithAttributedString: headerAttr)
-        headerLabel.lineBreakMode = .byTruncatingTail
+        // What you're asked of a review: then nothing on its card is cut off.
+        let ask = role == "review" && kindText != "Unsent" ? Self.ask(c) : [:]
+        let headerLabel = ask.isEmpty ? NSTextField(labelWithAttributedString: headerAttr) : QueueUI.label("", style: .secondary, wide: wide)
+        if ask.isEmpty { headerLabel.lineBreakMode = .byTruncatingTail } else { headerLabel.attributedStringValue = headerAttr }
         headerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         var views: [NSView] = [QueueUI.hstack([dot, headerLabel], spacing: 6)]
@@ -1368,7 +1372,17 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             .foregroundColor: AppTheme.primaryText,
             .paragraphStyle: titlePara,
         ])
-        views.append(makeFullWidth(titleButton))
+        if ask.isEmpty {
+            views.append(makeFullWidth(titleButton))
+        } else {
+            views.append(makeFullWidth(QueueUI.pressable(title, style: .title, wide: wide, weight: .semibold) { [weak self] in
+                self?.openDrawer(targetId)
+            }))
+            let status = QueueUI.label(c["headline"]?.stringValue ?? "", style: .secondary, wide: wide, weight: .medium, color: roleColor)
+            status.identifier = NSUserInterfaceItemIdentifier("queueCardStatus")
+            views.append(status)
+            views.append(askViews(ask, c, inDrawer: false, wide: wide))
+        }
 
         var meta = c["meta"]?.stringValue ?? ""
         let headline = next["headline"]?.stringValue ?? ""
@@ -1413,8 +1427,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
             }
         }
-        let signoff = c["signoff"]?.stringValue ?? ""
-        if role == "review", c["kind"]?.stringValue != "Unsent", let (heading, tone) = Self.verdictHeading(c) {
+        let signoff = ask.isEmpty ? c["signoff"]?.stringValue ?? "" : askInView(ask, c, inDrawer: false)
+        if role == "review", ask.isEmpty, c["kind"]?.stringValue != "Unsent", let (heading, tone) = Self.verdictHeading(c) {
             var parts = [QueueUI.label(heading, style: .heading, wide: wide, color: tone)]
             if !signoff.isEmpty { parts.append(QueueUI.label(signoff, style: .body, wide: wide, color: AppTheme.primaryText)) }
             views.append(makeFullWidth(QueueUI.callout(QueueUI.vstack(parts, spacing: 4), tone: tone)))
@@ -1432,8 +1446,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             body.maximumNumberOfLines = 3
             body.cell?.truncatesLastVisibleLine = true
             views.append(makeFullWidth(QueueUI.callout(QueueUI.vstack([heading, body], spacing: 4), tone: AppTheme.accent)))
-        } else if let n = c["lead_note"]?.stringValue, !n.isEmpty {
-            views.append(QueueUI.label("Lead: \(n)", style: .body, wide: wide))
+        } else if let n = ask["lead"]?.stringValue ?? c["lead_note"]?.stringValue, !n.isEmpty {
+            views.append(ask.isEmpty ? QueueUI.label("Lead: \(n)", style: .body, wide: wide) : leadNoteView(n, c, inDrawer: false, wide: wide))
         }
         if role == "blocked" { views += draftViews(QueueDraft(c["draft"]?.objectValue), wide: wide) }
         if role == "stack_ready" {
@@ -1485,6 +1499,130 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// Red for checks that failed, else the warning color.
     private static func exceptionColor(_ text: String, of it: Object) -> NSColor {
         it["checks"]?.stringValue == "fail" && text == Queue.checksException(it) ? AppTheme.error : AppTheme.warning
+    }
+
+    // MARK: - What you're asked of a review
+
+    private static let leadPart = "lead", askPart = "ask"
+
+    /// What you're asked of a review that's yours to decide, as cortlandd says
+    /// it; from an older one, what the item says of it.
+    private static func ask(_ it: Object) -> Object {
+        if let told = it["ask"]?.objectValue { return told }
+        return Queue.reviewAsk(it, reviews: it["reviews"]?.arrayValue ?? [], pictures: pictures(it).count)
+    }
+
+    private static func pictures(_ it: Object) -> [Object] {
+        (it["evidence"]?.arrayValue ?? []).compactMap(\.objectValue).filter { $0["kind"]?.stringValue == "image" }
+    }
+
+    /// How much of a long text is in view before its link opens it.
+    private static func cut(_ text: String, inDrawer: Bool) -> String { Queue.shortReason(text, max: inDrawer ? 800 : 300) }
+
+    private func textKey(_ part: String, _ it: Object, inDrawer: Bool) -> String {
+        let review = "\(part):\(it["review_round"]?.intValue ?? 0)"
+        return inDrawer ? review : "\(model.root)\n\(it["id"]?.stringValue ?? ""):\(review)"
+    }
+
+    private func isTextOpen(_ part: String, _ it: Object, inDrawer: Bool) -> Bool {
+        (inDrawer ? openParts : openOnCards).contains(textKey(part, it, inDrawer: inDrawer))
+    }
+
+    /// The link that opens a long text in place, and closes it.
+    private func textLink(_ part: String, _ it: Object, _ name: String, inDrawer: Bool, wide: Bool) -> NSView {
+        let key = textKey(part, it, inDrawer: inDrawer)
+        let link = QueueUI.pressable(isTextOpen(part, it, inDrawer: inDrawer) ? "Show less" : name, style: .secondary, wide: wide,
+                                     weight: .medium, color: AppTheme.accent) { [weak self] in
+            guard let self else { return }
+            if inDrawer { return self.toggleDrawerPart(key) }
+            self.openOnCards.formSymmetricDifference([key])
+            self.rebuild()
+        }
+        link.identifier = NSUserInterfaceItemIdentifier("queueText-\(part)")
+        return link
+    }
+
+    /// What `askViews` has in view of the review, so an exception it says isn't
+    /// said again beside it. What "Why you" is about is in the full review.
+    private func askInView(_ ask: Object, _ it: Object, inDrawer: Bool) -> String {
+        let full = ask["full"]?.stringValue ?? "", back = ask["kind"]?.stringValue == "send_back"
+        if isTextOpen(Self.askPart, it, inDrawer: inDrawer) || ask["why"] != nil || back && inDrawer { return full }
+        return Self.cut(back ? full : ask["said"]?.stringValue ?? "", inDrawer: inDrawer)
+    }
+
+    /// What to do about a review that's yours, first on its card and in its
+    /// drawer: a question, what to do, the worker's pictures (the drawer's
+    /// thumbnails; how many, on the card), why it's you, and the whole review
+    /// behind a link. One to send back: that, and its feedback.
+    private func askViews(_ ask: Object, _ it: Object, inDrawer: Bool, wide: Bool) -> NSView {
+        func get(_ k: String) -> String { ask[k]?.stringValue ?? "" }
+        let open = isTextOpen(Self.askPart, it, inDrawer: inDrawer), full = get("full"), more = get("more")
+        let back = get("kind") == "send_back"
+        var parts: [NSView] = []
+        func say(_ text: String, _ name: String) {
+            guard !text.isEmpty else { return }
+            let l = QueueUI.label(text, style: .body, wide: wide)
+            l.identifier = NSUserInterfaceItemIdentifier("queueAsk-\(name)")
+            parts.append(l)
+        }
+        func quote(_ text: String, _ name: String) {
+            guard !text.isEmpty else { return }
+            let l = QueueUI.markdown(text, wide: wide)
+            l.toolTip = nil
+            l.identifier = NSUserInterfaceItemIdentifier("queueAsk-\(name)")
+            parts.append(l)
+        }
+        let tone = back ? AppTheme.error : QueueDotView.color(role: "review")
+        let headline = QueueUI.label(get("headline"), style: .title, wide: wide, weight: .semibold, color: tone)
+        headline.identifier = NSUserInterfaceItemIdentifier("queueAsk-headline")
+        parts.append(headline)
+        if back {
+            // The drawer has room for all of it.
+            let shown = open || inDrawer ? full : Self.cut(full, inDrawer: false)
+            quote(shown, "full")
+            if open || shown != full { parts.append(textLink(Self.askPart, it, more, inDrawer: inDrawer, wide: wide)) }
+        } else {
+            say(get("todo"), "todo")
+            let said = get("said"), shown = open ? full : Self.cut(said, inDrawer: inDrawer)
+            if !said.isEmpty { quote(shown, "said") }
+            if inDrawer {
+                let thumbs = evidenceViews(Self.pictures(it), wide: wide)
+                for t in thumbs { t.identifier = NSUserInterfaceItemIdentifier("queueAsk-pictures") }
+                parts += thumbs
+            } else if let n = ask["pictures"]?.intValue, n > 0 {
+                let count = QueueUI.pressable(n == 1 ? "1 picture to look at" : "\(n) pictures to look at", style: .secondary, wide: wide,
+                                              weight: .medium, color: AppTheme.accent) { [weak self] in
+                    // At its top, where they are, also when it's open already.
+                    self?.drawerBuiltFor = nil
+                    self?.openDrawer(it["id"]?.stringValue ?? "")
+                }
+                count.identifier = NSUserInterfaceItemIdentifier("queueAsk-pictures")
+                parts.append(count)
+            }
+            say(get("why"), "why")
+            if open && said.isEmpty { quote(full, "full") }
+            if !full.isEmpty, open || said.isEmpty || shown != full {
+                parts.append(textLink(Self.askPart, it, more, inDrawer: inDrawer, wide: wide))
+            }
+        }
+        let stack = QueueUI.vstack(parts, spacing: 6)
+        for p in parts { p.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        let all = QueueUI.callout(stack, tone: tone)
+        all.identifier = NSUserInterfaceItemIdentifier(inDrawer ? "queueFullWidth-queueDrawerAsk" : "queueFullWidth-queueCardAsk")
+        return all
+    }
+
+    /// What its lead said of the review, a long one behind a link of its own.
+    private func leadNoteView(_ note: String, _ it: Object, inDrawer: Bool, wide: Bool) -> NSView {
+        let open = isTextOpen(Self.leadPart, it, inDrawer: inDrawer), shown = open ? note : Self.cut(note, inDrawer: inDrawer)
+        let text = QueueUI.label("Lead: \(shown)", style: .body, wide: wide)
+        text.identifier = NSUserInterfaceItemIdentifier("queueLeadNote")
+        text.toolTip = nil
+        var parts: [NSView] = [text]
+        if open || shown != note { parts.append(textLink(Self.leadPart, it, "Read the full note", inDrawer: inDrawer, wide: wide)) }
+        let stack = QueueUI.vstack(parts, spacing: 4)
+        for p in parts { p.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        return makeFullWidth(stack)
     }
 
     /// What the agent's review came to, and its color; nil without a verdict.
@@ -2595,6 +2733,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 QueueUI.label(get("reason"), style: .body, wide: wide),
             ], wide: wide)]
         }
+        let ask = Self.ask(it)
+        if !ask.isEmpty {
+            let note = ask["lead"]?.stringValue ?? ""
+            return [askViews(ask, it, inDrawer: true, wide: wide)] + (note.isEmpty ? [] : [leadNoteView(note, it, inDrawer: true, wide: wide)])
+        }
         var out: [NSView] = []
         if let (heading, tone) = Self.verdictHeading(it) {
             var parts = [QueueUI.label(heading, style: .body, wide: wide, weight: .semibold, color: tone)]
@@ -2606,6 +2749,20 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         if !get("lead_note").isEmpty { out.append(makeFullWidth(QueueUI.label("Lead: \(get("lead_note"))", style: .body, wide: wide))) }
         return out
+    }
+
+    /// Its pictures are up with what you're asked, so they aren't under How this
+    /// was verified too.
+    private func picturesAreUp(_ it: Object) -> Bool {
+        guard it["state"]?.stringValue == "review", isYoursToDecide(it), !Self.pictures(it).isEmpty else { return false }
+        let ask = Self.ask(it)
+        return !ask.isEmpty && ask["kind"]?.stringValue != "send_back"
+    }
+
+    /// The files under How this was verified.
+    private func filesBelow(_ it: Object) -> [Object] {
+        let files = (it["evidence"]?.arrayValue ?? []).compactMap(\.objectValue)
+        return picturesAreUp(it) ? files.filter { $0["kind"]?.stringValue != "image" } : files
     }
 
     private static func stuckHeading(_ it: Object) -> String {
@@ -2657,7 +2814,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// What to know before accepting it, always in view, with why its checks
     /// failed while it's yours to decide and that isn't open below.
     private func exceptionViews(_ it: Object, decides: Bool, wide: Bool) -> [NSView] {
-        let callout = decides && it["state"]?.stringValue == "review" ? Self.verdictToAct(it) : ""
+        let ask = decides ? Self.ask(it) : [:]
+        let callout = !ask.isEmpty ? askInView(ask, it, inDrawer: true)
+            : decides && it["state"]?.stringValue == "review" ? Self.verdictToAct(it) : ""
         var lines = Self.exceptions(verification(it)["exceptions"]?.arrayValue ?? [], beside: callout).map {
             QueueUI.label($0, style: .body, wide: wide, color: Self.exceptionColor($0, of: it))
         }
@@ -2749,9 +2908,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         for line in (group["lines"]?.arrayValue ?? []).compactMap(\.objectValue) {
             let parts = (line["open"]?.arrayValue ?? []).compactMap(\.stringValue)
             views.append(QueueVerifiedLine(mark: line["mark"]?.stringValue ?? "", text: line["text"]?.stringValue ?? "",
-                                           links: parts.map { verifiedLink($0, wide: wide) }
+                                           links: parts.map { verifiedLink($0, it, wide: wide) }
                                                + claimedFile(line["file"]?.stringValue, it, wide: wide), wide: wide))
-            for part in parts where openParts.contains(part) {
+            for part in parts where openParts.contains(part) && (part != Self.evidencePart || !filesBelow(it).isEmpty) {
                 let content = QueueUI.vstack(verifiedContent(part, it, wide: wide), spacing: 8)
                 content.identifier = NSUserInterfaceItemIdentifier("queueVerifiedContent-\(part)")
                 for v in content.arrangedSubviews { v.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
@@ -2764,11 +2923,14 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return all
     }
 
-    private func verifiedLink(_ part: String, wide: Bool) -> NSView {
+    private func verifiedLink(_ part: String, _ it: Object, wide: Bool) -> NSView {
         let names = ["checks": ("Output", "Hide output"), "review": ("Read review", "Hide review"),
                      "evidence": ("Files", "Hide files"), "report": ("Read report", "Hide report")]
-        let open = openParts.contains(part), name = names[part] ?? (part, part)
+        // Only pictures, and they're up with what you're asked: it goes to them.
+        let goesUp = part == Self.evidencePart && picturesAreUp(it) && filesBelow(it).isEmpty
+        let open = openParts.contains(part) && !goesUp, name = names[part] ?? (part, part)
         let link = QueueActionButton(open ? name.1 : name.0) { [weak self] in
+            if goesUp { self?.scrollDrawer(to: 0); return }
             self?.drawerReveals = open ? nil : part
             self?.toggleDrawerPart(part)
         }
@@ -2801,7 +2963,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         func quiet(_ text: String) -> NSView { QueueUI.label(text, style: .secondary, wide: wide, color: AppTheme.secondaryText) }
         switch part {
         case "report": return [QueueUI.markdown(it["report"]?.stringValue ?? "", wide: wide)]
-        case Self.evidencePart: return evidenceViews((it["evidence"]?.arrayValue ?? []).compactMap(\.objectValue), wide: wide)
+        case Self.evidencePart: return evidenceViews(filesBelow(it), wide: wide)
         case "review":
             let reviews = (it["reviews"]?.arrayValue ?? []).compactMap(\.objectValue)
             var out = reviews.flatMap { r -> [NSView] in

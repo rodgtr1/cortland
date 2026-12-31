@@ -233,7 +233,7 @@ final class QueuePageTests: XCTestCase {
         return (all.first?.superview?.subviews ?? []).filter { v in all.contains { $0 === v } }
     }
     private func card(_ page: QueuePageViewController, _ title: String) throws -> NSView {
-        try XCTUnwrap(cards(page).first { visible($0, NSButton.self).contains { $0.title.hasSuffix(title) } }, "no card \(title)")
+        try XCTUnwrap(cards(page).first { visible($0, NSButton.self).contains { $0.title.hasSuffix(title) } || texts($0).contains(title) }, "no card \(title)")
     }
     private func button(_ view: NSView, _ title: String) throws -> QueueActionButton {
         try XCTUnwrap(visible(view, QueueActionButton.self).first { $0.title == title }, "no button \(title) in \(visible(view, QueueActionButton.self).map(\.title))")
@@ -618,8 +618,9 @@ final class QueuePageTests: XCTestCase {
     func test_pageTakesClicksBesideTheDrawer() throws {
         let d = daemon()
         let (page, _) = open(d)
-        let title = try XCTUnwrap(visible(card(page, "Rate limits"), QueueActionButton.self).first { $0.title.hasSuffix("Rate limits") })
-        press(page, title)
+        let title = try XCTUnwrap(visible(card(page, "Rate limits"), QueuePressView.self).first { texts($0) == ["Rate limits"] })
+        XCTAssertTrue(title.accessibilityPerformPress())
+        settle(page)
         let panel = try repo(page, Self.orchard).panel, parent = try XCTUnwrap(page.view.superview)
         let back = try button(section(page, Self.linux), "Pause runner"), name = try XCTUnwrap(cards(page).first)
         _ = back

@@ -18,16 +18,20 @@ final class QueueVerifiedTests: XCTestCase {
         var items: [[String: Any]] = []
         var stacks: [[String: Any]] = []
         var shown: [String: Any] = [:]
+        /// queue_show's of other items, by id.
+        var others: [String: [String: Any]] = [:]
+        private(set) var asked: [[String: Any]] = []
 
         var send: QueuePanelModel.Send {
             { [unowned self] request, reply in
                 MainActor.assumeIsolated {
+                    self.asked.append(request)
                     switch request["action"] as? String ?? "" {
                     case "queue_list":
                         reply(["ok": true, "result": ["root": "/r/repo", "items": self.items, "stacks": self.stacks,
                                                       "proposals": [] as [Any], "errors": [] as [Any]] as [String: Any]])
                     case "queue_status": reply(["ok": true, "result": ["running": true, "sandboxed": true, "gh": true]])
-                    case "queue_show": reply(["ok": true, "result": ["item": self.shown]])
+                    case "queue_show": reply(["ok": true, "result": ["item": self.others[request["id"] as? String ?? ""] ?? self.shown]])
                     default: reply(["ok": true, "result": [:] as [String: Any]])
                     }
                 }
@@ -166,7 +170,28 @@ final class QueueVerifiedTests: XCTestCase {
         let scale = CGFloat(rep.pixelsWide) / vc.view.bounds.width
         // The panel isn't flipped; a picture is.
         at = NSRect(x: at.minX * scale, y: (vc.view.bounds.height - at.maxY) * scale, width: at.width * scale, height: height * scale)
-        let image = try XCTUnwrap(rep.cgImage?.cropping(to: at))
+        let whole = try XCTUnwrap(rep.cgImage), all = CGRect(x: 0, y: 0, width: whole.width, height: whole.height)
+        let context = try XCTUnwrap(CGContext(data: nil, width: whole.width, height: whole.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(whole, in: all)
+        context.scaleBy(x: scale, y: scale)
+        // cacheDisplay leaves out a layer's image: a plain layer like each thumbnail's draws it.
+        for thumb in SidebarPanelFixtures.all(view, QueueEvidenceThumb.self) {
+            guard let box = thumb.subviews.first, let from = box.layer else { continue }
+            let at = box.convert(box.bounds, to: vc.view), layer = CALayer()
+            layer.frame = CGRect(origin: .zero, size: at.size)
+            layer.contents = thumb.thumbnail
+            layer.contentsGravity = from.contentsGravity
+            layer.masksToBounds = from.masksToBounds
+            layer.cornerRadius = from.cornerRadius
+            layer.borderWidth = from.borderWidth
+            layer.borderColor = from.borderColor
+            context.saveGState()
+            context.translateBy(x: at.minX, y: at.minY)
+            layer.render(in: context)
+            context.restoreGState()
+        }
+        let image = try XCTUnwrap(context.makeImage()?.cropping(to: at))
         let png = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
         try png.write(to: Self.folder.appendingPathComponent("\(name).png"))
         let file = Self.folder.appendingPathComponent("heights.tsv")
@@ -248,11 +273,24 @@ final class QueueVerifiedTests: XCTestCase {
     private func listed(_ item: [String: Any]) -> [String: Any] {
         var o = item
         o["verification"] = Self.verified(item, whole: false)
+        o["ask"] = Self.asked(item)
         for k in ["report", "reviews", "evidence", "checks_results", "check_attempts", "spec", "timeline", "report_claims"] { o[k] = nil }
         return o
     }
 
-    private func whole(_ item: [String: Any]) -> [String: Any] { item.merging(["verification": Self.verified(item, whole: true)]) { $1 } }
+    private func whole(_ item: [String: Any]) -> [String: Any] {
+        var o = item
+        o["verification"] = Self.verified(item, whole: true)
+        o["ask"] = Self.asked(item)
+        return o
+    }
+
+    private static func asked(_ item: [String: Any]) -> [String: Any]? {
+        let o = object(item), files = o["evidence"]?.arrayValue ?? []
+        let ask = Queue.reviewAsk(o, reviews: o["reviews"]?.arrayValue ?? [],
+                                  pictures: files.filter { $0.objectValue?["kind"]?.stringValue == "image" }.count)
+        return ask.isEmpty ? nil : any(ask)
+    }
 
     // MARK: - Looking at it
 
@@ -307,30 +345,32 @@ final class QueueVerifiedTests: XCTestCase {
     }
 
     func test_howItWasVerified() throws {
-        let approvedIt = "\u{2713} Agent approved it"
+        let ok = "Is this OK to accept?", more = "Read the full review"
+        let approvedIt = [ok, "The work is finished and the reviewer approved it. Look over the changes, then accept it or say what to change.", more]
+        let unreviewed = [ok, "The work is finished. Look it over, then accept it or say what to change."]
         let rest = "+412 \u{2212}38 · opus"
         let cases = [
             Case(name: "accepted", item: approved(), meta: "5 checks passed · reviewed by Neon · \(rest)",
-                 closed: "5 checks passed · reviewed by Neon · 2 files", exceptions: [], callout: [approvedIt]),
+                 closed: "5 checks passed · reviewed by Neon · 2 files", exceptions: [], callout: approvedIt),
             Case(name: "sent back", item: sentBack("Handle <b>none</b>."), meta: "5 checks passed · reviewed by Neon · \(rest)",
                  closed: "5 checks passed · reviewed by Neon · 2 files", exceptions: [], callout: ["Agent says send it back", "Handle <b>none</b>."]),
-            Case(name: "left to you", item: approved(["verdict": "needs_you", "verdict_label": "needs you", "verdict_text": "Is this the default?"], without: ["reviews"]),
+            Case(name: "left to you", item: approved(["verdict": "needs_you", "verdict_label": "needs you", "verdict_text": "Is this the default?", "verdict_given": "needs_you"], without: ["reviews"]),
                  meta: "5 checks passed · \(rest)", closed: "5 checks passed · 2 files", exceptions: [],
-                 callout: ["Agent left the call to you", "Is this the default?"]),
+                 callout: [ok, "The work is finished, but the reviewer wants you to decide:", "Is this the default?"]),
             Case(name: "failed checks", item: failed, meta: "1 new failure against the base · \(rest)", closed: "2 files",
                  exceptions: ["1 new failure against the base"], callout: []),
             Case(name: "no checks", item: approved(["checks": "none"], without: ["checks_explain", "checks_results", "check_attempts"]),
                  meta: "No checks in this repo · reviewed by Neon · \(rest)", closed: "reviewed by Neon · 2 files",
-                 exceptions: ["No checks in this repo"], callout: [approvedIt]),
+                 exceptions: ["No checks in this repo"], callout: approvedIt),
             Case(name: "no reviewer", item: approved(without: Self.noReview), meta: "5 checks passed · \(rest)", closed: "5 checks passed · 2 files",
-                 exceptions: ["Not reviewed by an agent"], callout: []),
+                 exceptions: ["Not reviewed by an agent"], callout: unreviewed),
             Case(name: "why no reviewer", item: approved(["reason": "no agent review: review_by changed"], without: Self.noReview),
-                 meta: "5 checks passed · \(rest)", closed: "5 checks passed · 2 files", exceptions: ["No agent review: review_by changed"], callout: []),
+                 meta: "5 checks passed · \(rest)", closed: "5 checks passed · 2 files", exceptions: ["No agent review: review_by changed"], callout: unreviewed),
             Case(name: "weakened tests", item: approved(["weakened_text": "Weakened tests: [a](b) skipped"]),
                  meta: "5 checks passed · reviewed by Neon · \(rest)", closed: "5 checks passed · reviewed by Neon · 2 files",
-                 exceptions: ["Weakened tests: [a](b) skipped"], callout: [approvedIt]),
+                 exceptions: ["Weakened tests: [a](b) skipped"], callout: approvedIt),
             Case(name: "uncommitted", item: approved(["uncommitted": ["a.txt"]]), meta: "5 checks passed · reviewed by Neon · \(rest)",
-                 closed: "5 checks passed · reviewed by Neon · 2 files", exceptions: ["Uncommitted, so not on the branch: a.txt"], callout: [approvedIt]),
+                 closed: "5 checks passed · reviewed by Neon · 2 files", exceptions: ["Uncommitted, so not on the branch: a.txt"], callout: approvedIt),
         ]
         for wide in [false, true] {
             for c in cases {
@@ -349,7 +389,7 @@ final class QueueVerifiedTests: XCTestCase {
                 // Closed: the exceptions and what's to act on in view, the rest behind the row.
                 let shown = labels(drawer(vc))
                 XCTAssertEqual(labels(try row(vc)), ["How this was verified", c.closed], at)
-                XCTAssertEqual((named(drawer(vc), "queueFullWidth-queueDrawerVerdict")).map(labels) ?? [], c.callout, at)
+                XCTAssertEqual((named(drawer(vc), "queueFullWidth-queueDrawerAsk")).map(labels) ?? [], c.callout, at)
                 for e in c.exceptions {
                     XCTAssertEqual(shown.filter { $0.contains(e) }.count, 1, "\(at), once in the drawer: \(shown)")
                     XCTAssertEqual(color(e, in: drawer(vc)), c.name == "failed checks" ? AppTheme.error : AppTheme.warning, at)
@@ -397,7 +437,233 @@ final class QueueVerifiedTests: XCTestCase {
         XCTAssertEqual(reviewing.model.view["needs"]?.arrayValue?.count, 0)
         XCTAssertEqual(labels(try row(reviewing)), ["How this was verified", "5 checks passed · Neon reviewing\u{2026} · 2 files"])
         XCTAssertNil(named(drawer(reviewing), "queueFullWidth-queueDrawerExceptions"))
-        XCTAssertNil(named(drawer(reviewing), "queueFullWidth-queueDrawerVerdict"))
+        XCTAssertNil(named(drawer(reviewing), "queueFullWidth-queueDrawerAsk"))
+    }
+
+    // MARK: - What you're asked
+
+    /// `n` pictures the worker left, as queue_show lists them.
+    private func pictures(_ n: Int) throws -> [[String: Any]] {
+        let folder = Self.folder.appendingPathComponent("left-by-the-worker")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let colors: [NSColor] = [.systemTeal, .systemOrange, .systemPurple, .systemGreen]
+        return try (0..<n).map { i in
+            let image = NSImage(size: NSSize(width: 240, height: 160), flipped: false) { rect in
+                colors[i % 4].setFill()
+                rect.fill()
+                NSColor.white.withAlphaComponent(0.8).setFill()
+                for row in 0...i { NSBezierPath(roundedRect: NSRect(x: 20, y: 120 - row * 30, width: 200 - row * 30, height: 18), xRadius: 4, yRadius: 4).fill() }
+                return true
+            }
+            let file = folder.appendingPathComponent("shot-\(i + 1).png")
+            let rep = try XCTUnwrap(image.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) })
+            try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: file)
+            return ["name": file.lastPathComponent, "path": file.path, "kind": "image"]
+        }
+    }
+
+    /// Approved, but Cortland held it: its change removes tests.
+    private func testsRemoved(_ more: [String: Any] = [:]) -> [String: Any] {
+        let found = "Weakened tests: file deleted: test_sort.py"
+        let text = "It weakens tests, so its verdict (approved) isn't acted on.\n\n\(Self.signoff)\n\n\(found)"
+        let steps: [[String: Any]] = [["key": "1", "state": "done", "text": "Worker finished its work", "ms": 1_080_000],
+                                      ["key": "3", "state": "done", "text": "Reviewer approved it", "ms": 190_000],
+                                      ["key": "4", "state": "wait", "text": "Waiting for you", "ms": 725_000]]
+        return approved(["verdict": "needs_you", "verdict_label": "needs you", "verdict_given": "accept", "verdict_held": "tests_removed",
+                         "timeline": ["headline": "Ready for you", "steps": steps] as [String: Any],
+                         "verdict_text": text, "weakened_text": found,
+                         "step": ["text": "Waiting for you to decide", "round": 1, "since": ISO8601DateFormatter().string(from: Date() - 725),
+                                  "began": ISO8601DateFormatter().string(from: Date() - 7200)] as [String: Any],
+                         "reviews": [["round": 1, "verdict": "needs_you", "label": "needs you", "text": text, "said": Self.signoff,
+                                      "action": "for_you", "not_acted_on": true, "review_model": Self.model] as [String: Any]]]).merging(more) { $1 }
+    }
+
+    private func thumbs(_ v: NSView) -> [NSView] { SidebarPanelFixtures.all(v, QueueEvidenceThumb.self) }
+
+    /// Presses the text that says `text`.
+    private func pressText(_ text: String, in v: NSView, _ vc: QueuePanelViewController) throws {
+        let press = SidebarPanelFixtures.all(v, QueuePressView.self).first { labels($0) == [text] }
+        XCTAssertTrue(try XCTUnwrap(press, "\(text) in \(labels(v))").accessibilityPerformPress())
+        layOut(vc)
+    }
+
+    /// The texts in `v` that don't show whole.
+    private func cutOff(_ v: NSView) -> [String] {
+        SidebarPanelFixtures.all(v, NSTextField.self).filter { l in
+            guard !l.stringValue.isEmpty, !l.isHiddenOrHasHiddenAncestor, let cell = l.cell else { return false }
+            let box = l.frame
+            return cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: box.width, height: 10_000)).height > box.height + 1
+                || cell.lineBreakMode == .byTruncatingTail && cell.cellSize.width > box.width + 1
+        }.map(\.stringValue)
+    }
+
+    private static let lookAt = "The work is finished and the reviewer approved it. Look at the pictures, then accept it or say what to change."
+    private static let removed = "Why you: it removes some of the project's automatic tests, so an agent can't accept it alone."
+
+    func test_aReviewAsksYou() throws {
+        let item = testsRemoved(["evidence": try pictures(4)])
+        for wide in [false, true] {
+            let at = "wide \(wide)", d = Daemon()
+            d.items = [listed(item)]
+            d.shown = whole(item)
+            let vc = panel(d, wide: wide)
+
+            // The card: what to do, how many pictures, and why it's you.
+            let c = try card(vc), said = labels(c)
+            XCTAssertEqual(try labels(XCTUnwrap(named(c, "queueFullWidth-queueCardAsk"))),
+                           ["Does this look right to you?", Self.lookAt, "4 pictures to look at", Self.removed, "Read the full review"], at)
+            XCTAssertEqual((named(c, "queueCardStatus") as? NSTextField)?.stringValue, "Waiting for you · 12m", at)
+            XCTAssertEqual(thumbs(c).count, 0, at)
+            XCTAssertFalse(said.contains { $0.contains("test_sort.py") || $0.contains("Agent approved") || $0.contains("left the call") }, "\(said)")
+            XCTAssertEqual(cutOff(c), [], at)
+            let name = at == "wide true" ? "full" : "sidebar"
+            try shot(c, vc, "ask-card-\(name)", height: c.frame.height)
+
+            // Its count opens the drawer, with the pictures there, once.
+            try pressText("4 pictures to look at", in: c, vc)
+            XCTAssertEqual(vc.drawerId, "qrev1")
+            let ask = try XCTUnwrap(named(drawer(vc), "queueFullWidth-queueDrawerAsk"))
+            XCTAssertEqual(thumbs(ask).count, 4, at)
+            XCTAssertEqual(thumbs(drawer(vc)).count, 4, at)
+            XCTAssertEqual(labels(ask).filter { !$0.hasPrefix("shot-") },
+                           ["Does this look right to you?", Self.lookAt, Self.removed, "Read the full review"], at)
+            func top(_ v: NSView) -> CGFloat { -v.convert(v.bounds, to: drawer(vc)).maxY }
+            let order = try ["queueAsk-headline", "queueAsk-todo", "queueAsk-pictures", "queueAsk-why", "queueText-ask"]
+                .map { top(try XCTUnwrap(named(ask, $0), $0)) }
+            XCTAssertEqual(order, order.sorted(), at)
+            XCTAssertEqual((named(drawer(vc), "queueDrawerHeadline") as? NSTextField)?.stringValue, "Waiting for you · 12m", at)
+            XCTAssertEqual(cutOff(ask).filter { !$0.hasPrefix("shot-") }, [], at)
+            // A refresh builds the drawer anew: the ones it has now.
+            func loading() -> Bool { thumbs(drawer(vc)).contains { ($0 as? QueueEvidenceThumb)?.thumbnail == nil } }
+            let deadline = Date() + 10
+            while loading() && Date() < deadline { RunLoop.main.run(until: Date() + 0.05) }
+            XCTAssertFalse(loading(), "each picture shows, \(at)")
+            layOut(vc)
+            try shot(drawer(vc), vc, "ask-drawer-\(name)", height: min(1500, try drawerContent(vc).frame.height + 38))
+
+            // The files' link goes to them: they aren't in the drawer twice.
+            try toggle(vc)
+            try press(vc, "evidence")
+            XCTAssertEqual(thumbs(drawer(vc)).count, 4, at)
+            XCTAssertNil(opened(vc, "evidence"), at)
+        }
+
+        // A text beside the pictures is still under How this was verified.
+        let mixed = open(testsRemoved(["evidence": try pictures(1) + [["name": "log.txt", "path": "/tmp/none/log.txt", "kind": "text"]]]), wide: false)
+        XCTAssertTrue(labels(try card(mixed)).contains("1 picture to look at"))
+        try toggle(mixed)
+        try press(mixed, "evidence")
+        XCTAssertEqual(thumbs(drawer(mixed)).count, 1)
+        XCTAssertEqual(SidebarPanelFixtures.all(try XCTUnwrap(opened(mixed, "evidence")), NSButton.self).map(\.title), ["log.txt"])
+    }
+
+    func test_aReviewThatSaysSendItBack() throws {
+        for wide in [false, true] {
+            let at = "wide \(wide)", item = sentBack("Keep it on the item.").merging(["evidence": try pictures(2)]) { $1 }
+            let vc = open(item, wide: wide)
+            for (where_, box) in [("card", try named(card(vc), "queueFullWidth-queueCardAsk")), ("drawer", named(drawer(vc), "queueFullWidth-queueDrawerAsk"))] {
+                XCTAssertEqual(labels(try XCTUnwrap(box, where_)), ["Agent says send it back", "Keep it on the item."], "\(where_), \(at)")
+            }
+            // Its pictures stay where they were.
+            XCTAssertEqual(thumbs(drawer(vc)).count, 0, at)
+            try toggle(vc)
+            try press(vc, "evidence")
+            XCTAssertEqual(try thumbs(XCTUnwrap(opened(vc, "evidence"))).count, 2, at)
+        }
+    }
+
+    func test_aLongReviewOpensWholeBesideADraft() throws {
+        let words = (1...160).map { "Point \($0) of it." }.joined(separator: " "), end = "Point 160 of it."
+        let note = "The lead escalated: " + words
+        let long: [String: Any] = ["verdict": "needs_you", "verdict_label": "needs you", "verdict_given": "needs_you", "verdict_text": words,
+                                   "lead_note": note,
+                                   "reviews": [["round": 1, "verdict": "needs_you", "label": "needs you", "text": words, "action": "for_you"] as [String: Any]]]
+        let question: [String: Any] = ["id": "qask1", "title": "Pick a color", "state": "blocked", "blocked_kind": "question", "reason": "Which?",
+                                       "question_at": "t1", "pane": "3F2504E0-4F89-41D3-9A0C-0305E82C3301"]
+        for wide in [false, true] {
+            let at = "wide \(wide)", d = Daemon(), item = approved(long)
+            d.items = [listed(item), question]
+            d.shown = whole(item)
+            d.others = ["qask1": question]
+            let vc = panel(d, wide: wide)
+            func reviewCard() throws -> NSView {
+                try XCTUnwrap(SidebarPanelFixtures.all(vc.content, NSView.self)
+                    .first { $0.layer?.cornerRadius == 12 && labels($0).contains("Say how long each step took") })
+            }
+            func ends(_ v: NSView) -> Int { labels(v).filter { $0.hasSuffix(end) }.count }
+            func draft() -> String? { vc.answerBox?.textView.string }
+
+            // Beside a draft in the drawer, on the card.
+            vc.openDrawer("qask1")
+            layOut(vc)
+            try XCTUnwrap(vc.answerBox).textView.insertText("Green, I th", replacementRange: NSRange(location: NSNotFound, length: 0))
+            XCTAssertEqual(ends(try reviewCard()), 0, at)
+            XCTAssertEqual(cutOff(try reviewCard()), [], at)
+            try pressText("Read the full review", in: reviewCard(), vc)
+            XCTAssertEqual(ends(try reviewCard()), 1, at)
+            XCTAssertEqual(cutOff(try reviewCard()), [], at)
+            try pressText("Read the full note", in: reviewCard(), vc)
+            XCTAssertEqual(ends(try reviewCard()), 2, at)
+            XCTAssertEqual(draft(), "Green, I th", at)
+            vc.model.refresh()
+            layOut(vc)
+            XCTAssertEqual(ends(try reviewCard()), 2, "a refresh keeps them open, \(at)")
+            for _ in 0..<2 { try pressText("Show less", in: reviewCard(), vc) }
+            XCTAssertEqual(ends(try reviewCard()), 0, at)
+            XCTAssertEqual(draft(), "Green, I th", at)
+
+            // In its own drawer.
+            vc.openDrawer("qrev1")
+            layOut(vc)
+            XCTAssertEqual(ends(drawer(vc)), 0, at)
+            try pressText("Read the full review", in: drawer(vc), vc)
+            try pressText("Read the full note", in: drawer(vc), vc)
+            XCTAssertEqual(ends(drawer(vc)), 2, at)
+            vc.model.refresh()
+            layOut(vc)
+            XCTAssertEqual(ends(drawer(vc)), 2, at)
+            for _ in 0..<2 { try pressText("Show less", in: drawer(vc), vc) }
+            XCTAssertEqual(ends(drawer(vc)), 0, at)
+
+            vc.openDrawer("qask1")
+            layOut(vc)
+            XCTAssertEqual(draft(), "Green, I th", at)
+        }
+        // Feedback to send back is cut on the card alone, and opens there.
+        let vc = open(sentBack(words), wide: false)
+        XCTAssertFalse(labels(try card(vc)).contains { $0.hasSuffix(end) })
+        try pressText("Read the full review", in: card(vc), vc)
+        XCTAssertTrue(labels(try card(vc)).contains { $0.hasSuffix(end) })
+        XCTAssertTrue(labels(drawer(vc)).contains { $0.hasSuffix(end) })
+    }
+
+    /// Nothing on a narrow card is cut off, a long title and request's name too.
+    func test_aNarrowReviewIsWhole() throws {
+        let title = "Say how long each step of a run took, also after Cortland was restarted in the middle of it"
+        for held in ["tests_removed", "tests_unchecked", "files_changed", "other_checkout"] {
+            let vc = open(testsRemoved(["title": title, "verdict_held": held, "evidence": try pictures(4)]), wide: false)
+            XCTAssertTrue(labels(try card(vc)).contains(title))
+            XCTAssertTrue(labels(try card(vc)).contains { $0.hasPrefix("Why you: ") }, held)
+            XCTAssertEqual(cutOff(try card(vc)), [], held)
+            XCTAssertEqual(cutOff(try XCTUnwrap(named(drawer(vc), "queueFullWidth-queueDrawerAsk"))).filter { !$0.hasPrefix("shot-") }, [], held)
+        }
+    }
+
+    func test_aReviewIsAcceptedAndSentBackAsBefore() throws {
+        let item = testsRemoved(), d = Daemon()
+        d.items = [listed(item)]
+        d.shown = whole(item)
+        let vc = panel(d, wide: false)
+        vc.askFeedback = { _, _, _, reply in reply("Keep the test.") }
+        func click(_ title: String) throws {
+            try XCTUnwrap(SidebarPanelFixtures.all(card(vc), NSButton.self).first { $0.title == title }, title).performClick(nil)
+            layOut(vc)
+        }
+        try click("Send back\u{2026}")
+        let back = try XCTUnwrap(d.asked.first { $0["action"] as? String == "queue_send_back" })
+        XCTAssertEqual([back["id"] as? String, back["text"] as? String], ["qrev1", "Keep the test."])
+        try click("Accept")
+        XCTAssertEqual(d.asked.filter { $0["action"] as? String == "queue_accept" }.map { $0["id"] as? String }, ["qrev1"])
     }
 
     // MARK: - The links

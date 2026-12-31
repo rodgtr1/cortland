@@ -1224,6 +1224,22 @@ enum QueueUI {
         return l
     }
 
+    /// Text that's a click target and wraps, where a button's title would be cut off.
+    static func pressable(_ text: String, style: QueueTextStyle, wide: Bool, weight: NSFont.Weight? = nil,
+                          color: NSColor = AppTheme.primaryText, onClick: @escaping () -> Void) -> QueuePressView {
+        let press = QueuePressView(onClick: onClick), l = label(text, style: style, wide: wide, weight: weight, color: color)
+        l.isSelectable = false
+        l.toolTip = nil
+        l.translatesAutoresizingMaskIntoConstraints = false
+        press.addSubview(l)
+        NSLayoutConstraint.activate([
+            l.topAnchor.constraint(equalTo: press.topAnchor), l.bottomAnchor.constraint(equalTo: press.bottomAnchor),
+            l.leadingAnchor.constraint(equalTo: press.leadingAnchor), l.trailingAnchor.constraint(equalTo: press.trailingAnchor),
+        ])
+        press.setAccessibilityLabel(text)
+        return press
+    }
+
     /// An agent's Markdown, as the editor's read mode renders it, with every
     /// line break kept: agents write them to be seen.
     static func markdown(_ text: String, wide: Bool, color: NSColor = AppTheme.primaryText) -> NSTextField {

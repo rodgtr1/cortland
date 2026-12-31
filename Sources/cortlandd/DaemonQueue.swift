@@ -703,6 +703,13 @@ extension DaemonServer {
             .object(Queue.verification(o, last: last, reviewMode: Queue.reviewModeOf(it, configured: queueSettings.review).rawValue,
                                        whole: whole))
         }
+        /// What you're asked of one in review that's yours to decide.
+        func asked(_ o: [String: JSONValue], _ it: QueueItem) -> JSONValue? {
+            guard it.state == .review, !Queue.reviewing(it), it.leadAsked.isEmpty else { return nil }
+            let pictures = Queue.evidence(qdir, it.id).filter { $0.kind == "image" }.count
+            let ask = Queue.reviewAsk(o, reviews: Queue.readReviews(qdir, it.id), pictures: pictures)
+            return ask.isEmpty ? nil : .object(ask)
+        }
         if show {
             guard let it = byId[id] else {
                 replyControl(client, ipcFail("No queue item \(id) in \(root)"))
@@ -813,6 +820,7 @@ extension DaemonServer {
                     guard let self, !client.closed else { return }
                     var o = explained(o, f, last, n)
                     o["verification"] = verified(o, it, last, whole: true)
+                    o["ask"] = asked(o, it)
                     self.replyControl(client, ipcOk(["item": .object(o)]))
                 }
             }
@@ -836,6 +844,7 @@ extension DaemonServer {
                                   "updating": .bool(queueRunners[root]?.updating.contains(it.id) ?? false)], last, n)
             }
             o["verification"] = verified(o, it, last, whole: false)
+            o["ask"] = asked(o, it)
             out.append(.object(o))
             if !it.stack.isEmpty && !stackIds.contains(it.stack) { stackIds.append(it.stack) }
         }

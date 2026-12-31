@@ -129,7 +129,11 @@ if me == "reviewer":
     rid = open(os.path.join(root, "rid")).read().strip()
     if mode == "touch":
         open("reviewer-was-here.txt", "w").write("x\n")
-    if mode in ("accept", "touch"):
+    if mode == "detach":
+        subprocess.run(["/usr/bin/git", "checkout", "-q", "--detach", "HEAD~1"])
+    if mode == "leave":
+        sys.exit()
+    if mode in ("accept", "touch", "detach"):
         reply(ipc({"action": "queue_verdict", "id": rid, "verdict": "accept", "text": "Checked the diff: it does it."}))
     elif mode == "send_back":
         reply(ipc({"action": "queue_verdict", "id": rid, "verdict": "send_back", "text": "Rename the flag to --fast."}))
@@ -1276,6 +1280,77 @@ while True:
         let rpane = try XCTUnwrap(reviewerPane(repo, it))
         XCTAssertEqual((try waitForReplies(rpane).first?["result"] as? [String: Any])?["changed"] as? String,
                        "the reviewer changed the worktree (modified: reviewer-was-here.txt)")
+    }
+
+    /// What the reviewer said and why it didn't count, kept as fields through
+    /// cortlandd, and what you're asked for each.
+    func test_heldReviewIsKeptInFields() throws {
+        try startDaemon(queue: "review = \"accept\"\nmax_running = 9\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo(files: Self.pyTest)
+        func ask(_ id: String) throws -> [String: Any] {
+            let shown = try XCTUnwrap(try ctlJSON(["queue", "show", id], in: repo)["ask"] as? [String: Any], id)
+            let list = try control(["action": "queue_list", "cwd": repo.path])
+            let items = (list["result"] as? [String: Any])?["items"] as? [[String: Any]] ?? []
+            let listed = try XCTUnwrap(items.first { $0["id"] as? String == id }?["ask"] as? [String: Any], id)
+            XCTAssertEqual(listed as NSDictionary, shown as NSDictionary)
+            return shown
+        }
+        let own = "Checked the diff: it does it."
+        let cases: [(name: String, mode: String, given: String, held: String, kind: String, why: String)] = [
+            ("tests removed", "accept", "accept", "tests_removed", "approved", "it removes some of the project's automatic tests"),
+            ("unchecked", "accept", "accept", "tests_unchecked", "approved", "Cortland couldn't check whether it removes tests"),
+            ("files changed", "touch", "accept", "files_changed", "approved", "its files changed while it was being reviewed"),
+            ("another checkout", "detach", "accept", "other_checkout", "approved",
+             "its folder was switched to another version of the code during the review"),
+            ("left to you", "needs_you", "needs_you", "", "asks", ""),
+            ("no verdict", "leave", "none", "", "unreviewed", ""),
+        ]
+        for c in cases {
+            setReviewerMode(c.mode)
+            let (id, pane) = try startItem(repo, c.name)
+            if c.name == "tests removed" {
+                // A picture, for the drawer to show.
+                let evidence = Queue.evidenceDir(Queue.queueDir(repo.path), id)
+                try FileManager.default.createDirectory(atPath: evidence, withIntermediateDirectories: true)
+                try Data([0x89, 0x50, 0x4E, 0x47]).write(to: URL(fileURLWithPath: evidence + "/shot.png"))
+                try deleteTestAndReport(repo, id, pane)
+            } else {
+                if c.name == "unchecked" {
+                    var it = item(repo, id)
+                    it.baseCommit = String(repeating: "1", count: 40)
+                    try Queue.saveItem(Queue.queueDir(repo.path), it).get()
+                    try command(pane, ["do": "report"])
+                } else {
+                    try commitAndReport(repo, id, pane)
+                }
+            }
+            try waitForVerdict(repo, id)
+            let it = item(repo, id), entry = try XCTUnwrap(reviews(repo, id).last), asked = try ask(id)
+            XCTAssertEqual([it.state.rawValue, it.acceptedBy, it.verdict], ["review", "", "needs_you"], c.name)
+            XCTAssertEqual([it.verdictGiven, it.verdictHeld], [c.given, c.held], c.name)
+            XCTAssertEqual(asked["kind"] as? String, c.kind, c.name)
+            XCTAssertEqual(asked["why"] as? String, c.why.isEmpty ? nil : "Why you: \(c.why), so an agent can't accept it alone.", c.name)
+            XCTAssertEqual(asked["full"] as? String, entry["text"] as? String, c.name)
+            XCTAssertEqual(entry["said"] as? String, c.held.isEmpty ? nil : own, c.name)
+            XCTAssertEqual(asked["said"] as? String, c.kind == "asks" ? "Is this in scope?" : nil, c.name)
+            let first = c.name == "tests removed"
+            XCTAssertEqual(asked["pictures"] as? Int, first ? 1 : nil, c.name)
+            XCTAssertEqual(asked["headline"] as? String, first ? "Does this look right to you?" : "Is this OK to accept?", c.name)
+            XCTAssertEqual(asked["more"] as? String, c.kind == "unreviewed" ? "Read why no agent reviewed it" : "Read the full review", c.name)
+            guard first else { continue }
+            let shown = try ctlJSON(["queue", "show", id], in: repo)
+            XCTAssertEqual([shown["verdict_given"] as? String, shown["verdict_held"] as? String], ["accept", "tests_removed"])
+
+            // Both go once the next round starts, and nothing is asked while it's reviewed.
+            setReviewerMode("sleep")
+            _ = try ctlJSON(["queue", "send-back", id, "Keep", "it."], in: repo)
+            XCTAssertEqual(item(repo, id).verdictGiven + item(repo, id).verdictHeld, "")
+            try command(pane, ["do": "report"])
+            try waitUntil("its next review starts") { Queue.reviewerStarted(self.item(repo, id)) }
+            XCTAssertEqual(item(repo, id).verdictGiven + item(repo, id).verdictHeld, "")
+            XCTAssertNil(try ctlJSON(["queue", "show", id], in: repo)["ask"])
+        }
     }
 
     func testAReviewersCostDoesntCountAgainstTheBudget() throws {
