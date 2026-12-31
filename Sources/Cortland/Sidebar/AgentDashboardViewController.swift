@@ -853,8 +853,9 @@ final class AgentDashboardViewController: NSViewController {
             card.widthAnchor.constraint(equalTo: approvalsStack.widthAnchor).isActive = true
         }
 
-        for card in approvalCards.values {
-            card.refreshElapsed()
+        for entry in pending {
+            approvalCards[entry.id]?.canResolve = ApprovalQueue.shared.canResolve(entry)
+            approvalCards[entry.id]?.refreshElapsed()
         }
     }
 
@@ -1473,6 +1474,12 @@ final class ApprovalCardView: NSView {
     private let diffButton = NSButton(title: "Show diff", target: nil, action: nil)
     private let stack = NSStackView()
     private var diffScroll: NSScrollView?
+    /// Those that answer it.
+    private var answerButtons: [NSButton] = []
+    /// Off while nobody can take the answer.
+    var canResolve = true {
+        didSet { answerButtons.forEach { $0.isEnabled = canResolve } }
+    }
 
     /// The "Approve and remember…" menu.
     private static let rememberScopes: [(title: String, scope: RememberScope)] = [
@@ -1531,6 +1538,8 @@ final class ApprovalCardView: NSView {
 
         let approveButton = QueueActionButton("Approve", primary: true, inSidebar: true, target: self, action: #selector(approveClicked))
 
+        answerButtons = [rejectButton, approveButton]
+
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let buttonRow = NSStackView(views: [diffButton, spacer, rejectButton, approveButton])
@@ -1559,6 +1568,7 @@ final class ApprovalCardView: NSView {
             rememberButton.font = SidebarText.font(11)
             rememberButton.contentTintColor = AppTheme.secondaryText
             rememberButton.refusesFirstResponder = true
+            answerButtons.append(rememberButton)
             stack.addArrangedSubview(rememberButton)
         }
         addSubview(stack)

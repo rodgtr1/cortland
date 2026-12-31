@@ -28,6 +28,8 @@ public final class RemoteTransport: @unchecked Sendable {
         /// A channel that keeps the link paused is closed after this long in
         /// which no channel took a byte.
         public var stalledReader = 60.0
+        /// `check`: the link is dead after this long without a byte.
+        public var checkTimeout = 5.0
         public init() {}
     }
 
@@ -52,6 +54,10 @@ public final class RemoteTransport: @unchecked Sendable {
     /// Why the last connection ended.
     private var lastError: String?
     private var stopping = false
+    /// `retire`d: no child is started again.
+    private var retired = false
+    /// `check` was asked for, and the link hasn't sent its ping yet.
+    private var checkAsked = false
     /// The bridge answered this child's first ping.
     private var answered = false
     private var newOpens: [PendingOpen] = []
@@ -88,6 +94,7 @@ public final class RemoteTransport: @unchecked Sendable {
         condition.lock()
         defer { condition.unlock() }
         while state == .ending { condition.wait() }
+        guard !retired else { throw RemoteTransportError("Stopped the connection to \(name)") }
         if state == .stopped { try launch(timeout: timeout) }
         while state == .connecting || (state == .ending && !answered) { condition.wait() }
         // If it's lost already, `onEnd` says so.
@@ -102,6 +109,22 @@ public final class RemoteTransport: @unchecked Sendable {
         stopping = true
         wake()
         while state != .stopped { condition.wait() }
+    }
+
+    /// `stop`, for good: a `start` that comes later, or is on its way, fails.
+    public func retire() {
+        condition.withLock { retired = true }
+        stop()
+    }
+
+    /// Asks the bridge now whether it's there, as after a sleep. If nothing
+    /// comes for `checkTimeout`, the connection is lost.
+    public func check() {
+        condition.withLock {
+            guard state == .connected else { return }
+            checkAsked = true
+            wake()
+        }
     }
 
     /// A new connection to the host's cortlandd: blocking, close-on-exec, and a
@@ -167,6 +190,7 @@ public final class RemoteTransport: @unchecked Sendable {
         childPid = child.pid
         stopping = false
         answered = false
+        checkAsked = false
         lastError = nil
         state = .connecting
         let wakeRead = ends[0]
@@ -208,6 +232,13 @@ public final class RemoteTransport: @unchecked Sendable {
     // MARK: - For the link's thread
 
     fileprivate var isStopping: Bool { condition.withLock { stopping } }
+
+    fileprivate func takeCheck() -> Bool {
+        condition.withLock {
+            defer { checkAsked = false }
+            return checkAsked
+        }
+    }
 
     fileprivate func takeNewOpens() -> [PendingOpen] {
         condition.withLock {
@@ -313,6 +344,8 @@ private final class Link {
     private var lastPing = 0.0
     private var lastByte = 0.0
     private var lastTaken = 0.0
+    /// The ping a `check` waits for, and when it was sent.
+    private var checking: (ping: UInt64, since: TimeInterval)?
 
     init(_ transport: RemoteTransport, _ child: RemoteChild, wakeRead: Int32,
          timing: RemoteTransport.Timing, connectTimeout: TimeInterval) {
@@ -365,8 +398,13 @@ private final class Link {
             // The next moment something is due.
             var due: TimeInterval
             if isConnected {
+                if transport.takeCheck(), checking == nil {
+                    try ping()
+                    checking = (pings, now)
+                }
                 if now - lastPing >= timing.pingInterval { try ping() }
-                let dead = lastByte + timing.pingInterval + timing.pingTimeout
+                var dead = lastByte + timing.pingInterval + timing.pingTimeout
+                if let checking { dead = min(dead, max(checking.since, lastByte) + timing.checkTimeout) }
                 if now >= dead { throw RemoteTransportError("Connection to \(transport.name) timed out") }
                 due = min(lastPing + timing.pingInterval, dead)
                 if isPaused { due = min(due, lastTaken + timing.stalledReader) }
@@ -507,6 +545,8 @@ private final class Link {
     private func handle(_ frame: MuxFrame) throws {
         switch frame.op {
         case .pong:
+            // Not an older one, which can have waited here through the sleep.
+            if let checking, frame.payload.reduce(0, { $0 << 8 | UInt64($1) }) >= checking.ping { self.checking = nil }
             guard !isConnected else { return }
             isConnected = true
             // A login banner isn't why a connection that works ends later.

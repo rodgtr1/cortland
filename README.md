@@ -776,6 +776,11 @@ icon in the Dock. Closing it leaves everything on the host running, whatever
 `keep_running_on_quit` says, and opening it again brings back the tabs and
 splits. Closing a pane or tab ends what runs in it.
 
+If the connection drops, or the Mac sleeps, the window keeps its last screens
+and reconnects by itself, then shows what was printed meanwhile. Until then it
+ignores what you type, and approvals can't be answered. **Reconnect Now** in the
+banner, or in the menu of the host's name beside the tabs, tries at once.
+
 Panes, the Agents panel, notifications and edit approvals work as they do
 locally. The Files, Search, Changes and Queue panels, the editor, Quick Open,
 session recall, checks, and pasting or dropping images aren't available in a

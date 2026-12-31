@@ -41,7 +41,14 @@ final class ApprovalQueue {
 
     /// When set, `cortlandd` owns parked approvals; resolving a daemon-backed
     /// entry forwards the decision via `WindowUpdate(kind: "approval_resolve")`.
-    var daemonResolver: ((_ daemonID: Int, _ outcome: ApprovalOutcome) -> Void)?
+    var daemonResolver: ((_ daemonID: Int, _ outcome: ApprovalOutcome) -> Void)? {
+        didSet {
+            if (oldValue == nil) != (daemonResolver == nil), pending.contains(where: { $0.daemonID != nil }) { notifyChanged() }
+        }
+    }
+
+    /// False while the cortlandd that asked can't be reached.
+    func canResolve(_ entry: PendingApproval) -> Bool { entry.daemonID == nil || daemonResolver != nil }
 
     /// Held hook responses, keyed by entry id. Kept out of `PendingApproval`
     /// so the UI can copy entries around freely without owning a closure that

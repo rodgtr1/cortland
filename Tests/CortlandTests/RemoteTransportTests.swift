@@ -393,4 +393,36 @@ final class RemoteTransportTests: XCTestCase {
         XCTAssertTrue(writeAll(pair[0], try MuxFrame(.ping, payload: Data(count: 8)).encoded()))
         XCTAssertEqual(receive(pair[0], 17), try MuxFrame(.pong, payload: Data(count: 8)).encoded())
     }
+
+    // MARK: - After a sleep
+
+    func testACheckFindsASilentLinkWithinItsTimeout() throws {
+        XCTAssertEqual(RemoteTransport.Timing().checkTimeout, 5)
+        let bridge = try bridge(serve: LinuxDaemonStandIn().serve)
+        var timing = RemoteTransport.Timing()
+        timing.checkTimeout = 0.6
+        let transport = transport(bridge.command, timing: timing)
+        try transport.start()
+        transport.check()
+        usleep(900_000)
+        XCTAssertTrue(transport.isConnected, "it answered")
+        XCTAssertEqual(bridge.received.filter { $0.op == .ping }.count, 2, "at once, not at the next interval")
+
+        bridge.silence()
+        let start = Date()
+        transport.check()
+        usleep(300_000)
+        transport.check()
+        wait("it is lost") { !self.ends.all.isEmpty }
+        XCTAssertEqual(Date().timeIntervalSince(start), 0.6, accuracy: 0.3, "a second check doesn't put it off")
+        XCTAssertFalse(transport.isConnected)
+    }
+
+    func testARetiredTransportNeverStartsAgain() throws {
+        let bridge = try bridge(serve: LinuxDaemonStandIn().serve)
+        let transport = transport(bridge.command)
+        transport.retire()
+        XCTAssertThrowsError(try transport.start())
+        XCTAssertTrue(bridge.connects.isEmpty)
+    }
 }

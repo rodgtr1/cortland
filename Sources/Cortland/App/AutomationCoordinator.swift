@@ -81,7 +81,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     private(set) var daemonControlClient: DaemonControlClient?
     /// True when attached to a Step-2b cortlandd that owns tasks, mail, and worktrees.
     var daemonOwnsTasks: Bool {
-        daemonControlClient?.isAttached == true && daemonControlClient?.ownsTasks == true
+        // A host's tasks stay its own while it's away.
+        RemoteWindow.current != nil || daemonControlClient?.isAttached == true && daemonControlClient?.ownsTasks == true
     }
     /// IDs of tasks and child panes currently owned by `cortlandd` (as opposed to
     /// local in-process LocalPty tasks owned by the window).
@@ -824,12 +825,25 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             self?.handleDaemonForwardRequest(request)
         }
         client.onDisconnect = { [weak self] in
-            self?.detachDaemonControlClient()
+            if RemoteWindow.current == nil { self?.detachDaemonControlClient() } else { self?.hostWentAway() }
             onDisconnectFallback()
         }
         hydrateFromDaemonSnapshot(client.snapshot)
         syncWindowStateToDaemon()
+        if let enabled = unsentAutoApprove { notifyDaemonSessionAutoApprove(enabled) }
     }
+
+    /// A remote window lost its host, for now. The states, tasks and approvals
+    /// it showed stay, and no approval can be answered, until the host's next
+    /// snapshot replaces them.
+    func hostWentAway() {
+        daemonControlClient?.detach()
+        daemonControlClient = nil
+        ApprovalQueue.shared.daemonResolver = nil
+    }
+
+    /// Toggled while a remote window's host was away.
+    private var unsentAutoApprove: Bool?
 
     func detachDaemonControlClient() {
         let mirroredIds = daemonTaskIDs
@@ -955,7 +969,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     }
 
     func notifyDaemonSessionAutoApprove(_ enabled: Bool) {
-        guard let client = daemonControlClient, client.isAttached else { return }
+        guard let client = daemonControlClient, client.isAttached else {
+            if RemoteWindow.current != nil { unsentAutoApprove = enabled }
+            return
+        }
+        unsentAutoApprove = nil
         client.sendWindowUpdate([
             "kind": .string("session_auto_approve"),
             "enabled": .bool(enabled),
@@ -981,6 +999,15 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     /// Internal for unit tests.
     func hydrateFromDaemonSnapshot(_ snapshot: [String: JSONValue]) {
+        // All there is on a host is in it: what isn't went while it was away.
+        let isHosts = RemoteWindow.current != nil
+        if isHosts {
+            if snapshot["approvals"] == nil { ApprovalQueue.shared.clearDaemonEntries() }
+            paneTelemetry = [:]
+            paneProofs = [:]
+            desk.tasks = [:]
+            desk.parentOf = [:]
+        }
         setQueueLeads(snapshot["queueLeads"])
         AgentWork.load(snapshot["agentWork"])
         if let approvals = snapshot["approvals"]?.arrayValue {
@@ -988,7 +1015,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         }
         if daemonOwnsTasks {
             let daemonTasks = snapshot["tasks"]?.arrayValue ?? []
-            if daemonTasks.isEmpty && (!desk.tasks.isEmpty || !desk.parentOf.isEmpty) {
+            if !isHosts && daemonTasks.isEmpty && (!desk.tasks.isEmpty || !desk.parentOf.isEmpty) {
                 let encodedTasks: [JSONValue] = desk.tasks.values.compactMap { task in
                     guard let data = TaskBoard.encodeJSON(task),
                           let val = try? JSONDecoder().decode(JSONValue.self, from: data) else { return nil }

@@ -23,6 +23,9 @@ final class RemoteBridgeStandIn: @unchecked Sendable {
 
     private let lock = NSLock()
     private var links: [Int32] = []
+    private var silent: Set<Int32> = []
+    private var refuses = false
+    private var tries: [Date] = []
     private var isClosed = false
     private var frames: [MuxFrame] = []
 
@@ -42,7 +45,11 @@ final class RemoteBridgeStandIn: @unchecked Sendable {
             while true {
                 let fd = accept(listener, nil, nil)
                 guard fd >= 0 else { return }
-                attach(fd)
+                let refused = lock.withLock {
+                    tries.append(Date())
+                    return refuses
+                }
+                if refused { Darwin.close(fd) } else { attach(fd) }
             }
         }
     }
@@ -59,6 +66,18 @@ final class RemoteBridgeStandIn: @unchecked Sendable {
 
     /// What the window has sent, without the bytes of its Data frames.
     var received: [MuxFrame] { lock.withLock { frames } }
+
+    /// While true, whoever connects is turned away.
+    var isDown: Bool {
+        get { lock.withLock { refuses } }
+        set { lock.withLock { refuses = newValue } }
+    }
+
+    /// When each child connected, those turned away too.
+    var connects: [Date] { lock.withLock { tries } }
+
+    /// The links there are stay open, and nothing passes, as after a sleep.
+    func silence() { lock.withLock { silent.formUnion(links) } }
 
     /// Ends the links there are, as a dropped network does.
     func drop() { lock.withLock { links.forEach { shutdown($0, SHUT_RDWR) } } }
@@ -79,6 +98,7 @@ final class RemoteBridgeStandIn: @unchecked Sendable {
     private func run(_ fd: Int32) {
         let writing = NSLock(), threads = DispatchGroup()
         @Sendable func send(_ frame: MuxFrame) {
+            if lock.withLock({ silent.contains(fd) }) { return }
             guard let bytes = try? frame.encoded() else { return }
             _ = writing.withLock { writeAll(fd, bytes) }
         }
@@ -89,6 +109,7 @@ final class RemoteBridgeStandIn: @unchecked Sendable {
         var pinged = false
         if let notice { send(MuxFrame(.notice, payload: Data(notice.utf8))) }
         while let bytes = readSome(fd) {
+            if lock.withLock({ silent.contains(fd) }) { continue }
             decoder.append(bytes)
             while let frame = try? decoder.next() {
                 lock.withLock { frames.append(frame.op == .data ? MuxFrame(.data, channel: frame.channel) : frame) }
@@ -133,6 +154,7 @@ final class RemoteBridgeStandIn: @unchecked Sendable {
         channels.values.forEach { Darwin.close($0.fd) }
         lock.withLock {
             links.removeAll { $0 == fd }
+            silent.remove(fd)
             Darwin.close(fd)
         }
     }

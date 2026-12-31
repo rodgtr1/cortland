@@ -206,6 +206,7 @@ class MainWindowController: NSWindowController {
     /// A remote window's.
     private var remotePill: RemoteHostPill?
     private var remoteFailureView: RemoteFailureView?
+    private var remoteBanner: RemoteDisconnectedBanner?
     /// What the host has to say, until there's a pane to show it in.
     private var hostNotices: [String] = []
     /// Per-session "auto-approve agent edits" toggle (menu-driven). Layered on
@@ -2176,15 +2177,20 @@ extension MainWindowController: SidebarContainerDelegate {
         return true
     }
 
-    /// The host's name at the left of the tabs, and what covers the panes while it's away.
+    /// The host's name at the left of the tabs, what covers the panes until it
+    /// has answered, and the banner for when it's away.
     private func setupRemoteViews(_ remote: RemoteWindow) {
         guard let contentView = window?.contentView else { return }
         let pill = RemoteHostPill(name: remote.name)
         let failure = RemoteFailureView()
+        let banner = RemoteDisconnectedBanner(text: remote.disconnectedText)
+        pill.onReconnect = { [weak remote] in remote?.reconnectNow() }
+        banner.onReconnect = { [weak remote] in remote?.reconnectNow() }
         failure.onRetry = { [weak remote] in remote?.connect() }
         failure.onClose = { [weak self] in self?.window?.performClose(nil) }
         contentView.addSubview(pill)
         contentView.addSubview(failure)
+        contentView.addSubview(banner)
         NSLayoutConstraint.activate([
             pill.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
             pill.centerYAnchor.constraint(equalTo: tabBarView.centerYAnchor),
@@ -2192,9 +2198,12 @@ extension MainWindowController: SidebarContainerDelegate {
             failure.topAnchor.constraint(equalTo: mainContentView.topAnchor),
             failure.leadingAnchor.constraint(equalTo: mainContentView.leadingAnchor),
             failure.trailingAnchor.constraint(equalTo: mainContentView.trailingAnchor),
-            failure.bottomAnchor.constraint(equalTo: mainContentView.bottomAnchor)
+            failure.bottomAnchor.constraint(equalTo: mainContentView.bottomAnchor),
+            banner.topAnchor.constraint(equalTo: tabBarView.bottomAnchor),
+            banner.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            banner.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
         ])
-        (remotePill, remoteFailureView) = (pill, failure)
+        (remotePill, remoteFailureView, remoteBanner) = (pill, failure, banner)
         activityBarView.selectPanel(.agents)
         showRemoteState(remote)
     }
@@ -2202,10 +2211,8 @@ extension MainWindowController: SidebarContainerDelegate {
     private func showRemoteState(_ remote: RemoteWindow) {
         remotePill?.show(remote.state)
         remoteFailureView?.show(remote.state, host: remote)
+        remoteBanner?.show(remote.state)
         guard case .failed = remote.state else { return }
-        // Not a tab closed: the host keeps its layouts.
-        tabController.sendToHost = nil
-        automationCoordinator?.detachDaemonControlClient()
         window?.makeFirstResponder(remoteFailureView?.retry)
     }
 
@@ -2219,32 +2226,12 @@ extension MainWindowController: SidebarContainerDelegate {
         remote.onStateChange = { [weak self, weak remote] in
             if let remote { self?.showRemoteState(remote) }
         }
-        remote.onConnected = { [weak self, weak remote] client, list in
-            guard let self, let remote else { return }
-            // From before the connection was lost: the host has them all.
-            tabController.dropHostTabs()
-            takeControl(client, of: remote)
-            tabController.openHostTabs(list)
-            automationCoordinator.syncWindowStateToDaemon()
-            showHostNotices()
-        }
-        remote.onReattached = { [weak self, weak remote] client in
-            guard let self, let remote else { return }
-            takeControl(client, of: remote)
-            tabController.hostLayoutsChanged()
-        }
+        remote.drive(tabController, automationCoordinator) { [weak self] in self?.showHostNotices() }
         remote.onNotice = { [weak self, weak remote] text in
             self?.hostNotices.append(text)
             if remote?.isConnected == true { self?.showHostNotices() }
         }
         remote.connect()
-    }
-
-    private func takeControl(_ client: DaemonControlClient, of remote: RemoteWindow) {
-        automationCoordinator.attachDaemonControlClient(client) { [weak remote, weak client] in
-            remote?.controlLost(upgrading: client?.daemonUpgrading == true)
-        }
-        tabController.sendToHost = { [weak client] in client?.sendWindowUpdate($0) }
     }
 
     private func showHostNotices() {

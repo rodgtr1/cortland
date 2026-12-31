@@ -5,6 +5,7 @@ final class RemoteHostPill: NSView {
     private let dot = NSView()
     private let label: NSTextField
     private(set) var isConnected = false
+    var onReconnect: () -> Void = {}
     private var themeObserver: ThemeObserver?
 
     init(name: String) {
@@ -35,7 +36,11 @@ final class RemoteHostPill: NSView {
             label.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
         setAccessibilityElement(true)
-        setAccessibilityRole(.staticText)
+        setAccessibilityRole(.menuButton)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(withTitle: "Reconnect Now", action: #selector(reconnectClicked), keyEquivalent: "").target = self
+        self.menu = menu
         applyColors()
         themeObserver = ThemeObserver { [weak self] in self?.applyColors() }
     }
@@ -45,8 +50,14 @@ final class RemoteHostPill: NSView {
 
     func show(_ state: RemoteWindow.State) {
         isConnected = state == .connected
+        // Not over a first connection, which has its own Try again.
+        menu?.items.first?.isEnabled = switch state {
+        case .connected, .reconnecting: true
+        case .connecting, .failed: false
+        }
         let status = switch state {
         case .connecting: "connecting"
+        case .reconnecting: "reconnecting"
         case .connected: "connected"
         case .failed: "not connected"
         }
@@ -55,6 +66,17 @@ final class RemoteHostPill: NSView {
         applyColors()
     }
 
+    @objc private func reconnectClicked() { onReconnect() }
+
+    override func mouseDown(with event: NSEvent) { openMenu() }
+
+    override func accessibilityPerformPress() -> Bool {
+        openMenu()
+        return true
+    }
+
+    private func openMenu() { menu?.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self) }
+
     private func applyColors() {
         layer?.backgroundColor = AppTheme.buttonBackground.cgColor
         label.textColor = AppTheme.primaryText
@@ -62,7 +84,81 @@ final class RemoteHostPill: NSView {
     }
 }
 
-/// Over a remote window's panes while it has no host.
+/// Across the top of a remote window that has lost its host.
+final class RemoteDisconnectedBanner: NSView {
+    var onReconnect: () -> Void = {}
+
+    let label: NSTextField
+    /// What ssh says the person has to see to.
+    let note = NSTextField(wrappingLabelWithString: "")
+    private(set) var reconnect: NSButton!
+    private let line = NSView()
+    private var themeObserver: ThemeObserver?
+
+    init(text: String) {
+        label = NSTextField(wrappingLabelWithString: text)
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        isHidden = true
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.isSelectable = false
+        note.font = .systemFont(ofSize: 11)
+        note.maximumNumberOfLines = 6
+        for text in [label, note] { text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
+        reconnect = NSButton(title: "Reconnect Now", target: self, action: #selector(reconnectClicked))
+        reconnect.controlSize = .small
+        reconnect.refusesFirstResponder = true
+        reconnect.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let texts = NSStackView(views: [label, note])
+        texts.orientation = .vertical
+        texts.alignment = .leading
+        texts.spacing = 3
+        line.wantsLayer = true
+        for view in [texts, reconnect!, line] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            texts.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            texts.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
+            texts.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            texts.trailingAnchor.constraint(lessThanOrEqualTo: reconnect.leadingAnchor, constant: -12),
+            reconnect.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            reconnect.centerYAnchor.constraint(equalTo: centerYAnchor),
+            line.leadingAnchor.constraint(equalTo: leadingAnchor),
+            line.trailingAnchor.constraint(equalTo: trailingAnchor),
+            line.bottomAnchor.constraint(equalTo: bottomAnchor),
+            line.heightAnchor.constraint(equalToConstant: 1)
+        ])
+        applyColors()
+        themeObserver = ThemeObserver { [weak self] in self?.applyColors() }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func show(_ state: RemoteWindow.State) {
+        guard case .reconnecting(let text) = state else { return isHidden = true }
+        note.stringValue = text ?? ""
+        note.isHidden = text == nil
+        isHidden = false
+    }
+
+    // What's under it gets no clicks.
+    override func mouseDown(with event: NSEvent) {}
+
+    private func applyColors() {
+        layer?.backgroundColor = AppTheme.buttonBackground.cgColor
+        line.layer?.backgroundColor = AppTheme.error.cgColor
+        label.textColor = AppTheme.primaryText
+        note.textColor = AppTheme.primaryText
+    }
+
+    @objc private func reconnectClicked() { onReconnect() }
+}
+
+/// Over a remote window's panes until it has first connected.
 final class RemoteFailureView: NSView {
     var onRetry: () -> Void = {}
     var onClose: () -> Void = {}
@@ -116,7 +212,7 @@ final class RemoteFailureView: NSView {
 
     func show(_ state: RemoteWindow.State, host: RemoteWindow) {
         switch state {
-        case .connected:
+        case .connected, .reconnecting:
             isHidden = true
         case .connecting:
             isHidden = false
@@ -137,7 +233,7 @@ final class RemoteFailureView: NSView {
         }
     }
 
-    // The panes behind keep their last screen, and get no clicks.
+    // What's behind gets no clicks.
     override func hitTest(_ point: NSPoint) -> NSView? { isHidden ? nil : super.hitTest(point) ?? self }
     override func mouseDown(with event: NSEvent) {}
 

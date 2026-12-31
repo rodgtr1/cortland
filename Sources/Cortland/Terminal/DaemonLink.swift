@@ -36,6 +36,8 @@ nonisolated final class RemoteLink: @unchecked Sendable {
     private let lock = NSLock()
     private var transport: RemoteTransport?
     private var token: String?
+    private var count = 0
+    private var isClosed = false
 
     /// What the host calls this window (`WindowAttachAck`): every Spawn and
     /// Attach carries it.
@@ -46,23 +48,47 @@ nonisolated final class RemoteLink: @unchecked Sendable {
 
     var isConnected: Bool { lock.withLock { transport }?.isConnected == true }
 
+    /// Which connection this is. It changes as soon as one is let go.
+    var generation: Int { lock.withLock { count } }
+
     func openChannel(timeout: TimeInterval = 5) throws -> Int32 {
         guard let transport = lock.withLock({ transport }) else { throw RemoteTransportError("Not connected") }
         return try transport.openChannel(timeout: timeout)
     }
 
-    /// Connects through `new`, in place of the last one. Blocks.
-    func start(_ new: RemoteTransport) throws {
-        stop()
-        lock.withLock { transport = new }
+    /// Lets go of the connection there is, whose child ends in the background.
+    /// Returns the generation of the next, for `start`.
+    @discardableResult
+    func drop() -> Int {
+        let (old, next) = take()
+        if let old { DispatchQueue.global(qos: .userInitiated).async { old.retire() } }
+        return next
+    }
+
+    /// Connects through `new`. Blocks. Fails if `drop` or `close` came since the
+    /// `drop` that returned `generation`.
+    func start(_ new: RemoteTransport, as generation: Int) throws {
+        try lock.withLock {
+            guard !isClosed, generation == count else { throw RemoteTransportError("Stopped the connection") }
+            transport = new
+        }
         try new.start()
     }
 
-    /// Blocks until the child is gone.
-    func stop() {
+    /// Whether the host still answers: if not, the connection is soon lost.
+    func check() { lock.withLock { transport }?.check() }
+
+    /// Ends the connection for good. Blocks until the child is gone.
+    func close() {
+        lock.withLock { isClosed = true }
+        take().old?.retire()
+    }
+
+    private func take() -> (old: RemoteTransport?, next: Int) {
         lock.withLock {
             defer { transport = nil }
-            return transport
-        }?.stop()
+            count += 1
+            return (transport, count)
+        }
     }
 }

@@ -18,13 +18,13 @@ final class RemoteWindowTests: XCTestCase {
         clipboard = NSPasteboard(name: NSPasteboard.Name("cortland-test-\(UUID().uuidString)"))
         TerminalViewController.clipboard = clipboard
         host = HostStandIn()
-        bridge = try RemoteBridgeStandIn(serve: host.daemon.serve)
+        bridge = try RemoteBridgeStandIn(serve: host.serve)
     }
 
     override func tearDown() async throws {
         windows.forEach { $0.close() }
         windows = []
-        RemoteWindow.current?.link.stop()
+        RemoteWindow.current?.close()
         RemoteWindow.current = nil
         DaemonPty.launcher = nil
         DaemonPty.quitPlan = { DaemonPty.QuitPlan() }
@@ -43,13 +43,44 @@ final class RemoteWindowTests: XCTestCase {
         private let lock = NSLock()
         private var sessions: [SessionInfo] = []
         private var layouts: [JSONValue] = []
+        /// All that each session has printed.
+        private var outputs: [String: Data] = [:]
+        private var connections: [String: Int32] = [:]
+        private var approvals: [JSONValue] = []
         var refusal: WindowAttachAck?
         var version = DaemonProtocol.protocolVersion
         var pid = 4242
 
         init() { daemon = LinuxDaemonStandIn { [unowned self] message in lock.withLock { answer(message) } } }
 
-        func add(_ info: SessionInfo) { lock.withLock { sessions.append(info) } }
+        func add(_ info: SessionInfo) {
+            lock.withLock {
+                sessions.append(info)
+                outputs[info.sessionId] = Data("past output\r\n".utf8)
+            }
+        }
+        /// Printed while nobody is there to be sent it.
+        func print(_ text: String, in id: String) { lock.withLock { outputs[id, default: Data()] += Data(text.utf8) } }
+        func exit(_ id: String) {
+            lock.withLock { sessions.firstIndex { $0.sessionId == id }.map { sessions[$0].exited = true } }
+        }
+        func forget(_ id: String) { lock.withLock { sessions.removeAll { $0.sessionId == id } } }
+        func ask(_ list: [JSONValue]) { lock.withLock { approvals = list } }
+        /// Closes one pane's connection.
+        func hangUp(_ id: String) { lock.withLock { _ = connections[id].map { shutdown($0, SHUT_RDWR) } } }
+        var ids: [String] { lock.withLock { sessions.map(\.sessionId) } }
+
+        /// Each connection has a thread of its own, which knows its session.
+        @Sendable func serve(_ fd: Int32) {
+            Thread.current.threadDictionary["fd"] = fd
+            daemon.serve(fd)
+            lock.withLock { connections = connections.filter { $0.value != fd } }
+        }
+
+        private func connect(to id: String) {
+            Thread.current.threadDictionary["session"] = id
+            connections[id] = Thread.current.threadDictionary["fd"] as? Int32
+        }
         func keep(_ layout: JSONValue) { lock.withLock { layouts.append(layout) } }
 
         private func answer(_ message: DaemonMessage) -> [DaemonMessage] {
@@ -59,7 +90,7 @@ final class RemoteWindowTests: XCTestCase {
             case .windowAttach:
                 if let refusal { return [.windowAttachAck(refusal)] }
                 var ack = WindowAttachAck(ok: true, ownsControlSocket: false, ownsTasks: true, snapshot: [
-                    "approvals": .array([]), "approvalMode": .string("ask"), "sandboxApprovalMode": .string("ask")
+                    "approvals": .array(approvals), "approvalMode": .string("ask"), "sandboxApprovalMode": .string("ask")
                 ], capabilities: ["headless_checks"])
                 ack.windowToken = "token-1"
                 return [.windowAttachAck(ack)]
@@ -69,12 +100,23 @@ final class RemoteWindowTests: XCTestCase {
                 let id = UUID().uuidString.lowercased()
                 sessions.append(SessionInfo(sessionId: id, pid: pid, attached: true, exited: false, exitCode: 0, replayBytes: 0,
                                             cwd: "/home/me", meta: request.meta))
+                connect(to: id)
                 return [.spawned(SpawnedReply(ok: true, sessionId: id, pid: pid, cwd: "/home/me"))]
             case .attach(let request):
-                let past = Data("past output\r\n".utf8)
-                return [.attached(AttachedReply(ok: true, sessionId: request.sessionId, pid: pid, replayBytes: past.count)),
-                        .output(past), .replayDone]
-            case .input(let bytes): return [.output(bytes)]
+                guard let session = sessions.first(where: { $0.sessionId == request.sessionId }) else {
+                    return [.attached(AttachedReply(ok: false, error: "session not found"))]
+                }
+                connect(to: request.sessionId)
+                let past = outputs[request.sessionId] ?? Data()
+                let replay: [DaemonMessage] = [
+                    .attached(AttachedReply(ok: true, sessionId: request.sessionId, pid: pid,
+                                            exited: session.exited ? true : nil, replayBytes: past.count)),
+                    .output(past), .replayDone
+                ]
+                return replay + (session.exited ? [.exited(code: 3)] : [])
+            case .input(let bytes):
+                (Thread.current.threadDictionary["session"] as? String).map { outputs[$0, default: Data()] += bytes }
+                return [.output(bytes)]
             case .kill: return [.ack(AckReply(ok: true, killed: 1))]
             case .killAll: return [.ack(AckReply(ok: true, killed: sessions.count))]
             default: return []
@@ -86,6 +128,9 @@ final class RemoteWindowTests: XCTestCase {
         var windowAttaches: [WindowAttachRequest] { daemon.received.compactMap { if case .windowAttach(let r) = $0 { r } else { nil } } }
         var kills: Int {
             daemon.received.filter { if case .kill = $0 { true } else if case .killAll = $0 { true } else { false } }.count
+        }
+        var typed: String {
+            daemon.received.compactMap { if case .input(let bytes) = $0 { String(decoding: bytes, as: UTF8.self) } else { nil } }.joined()
         }
         func updates(_ kind: String) -> [[String: JSONValue]] {
             daemon.received.compactMap {
@@ -108,22 +153,12 @@ final class RemoteWindowTests: XCTestCase {
             tabs = TabController(host: self, sessionFile: Self.sessionFile)
             automation = AutomationCoordinator(host: self)
             tabs.restoreOrCreateInitialTab()
-            remote.onStateChange = { [weak self] in
-                if case .failed = remote.state { self?.tabs.sendToHost = nil }
-            }
-            remote.onConnected = { [weak self] client, list in
-                guard let self else { return }
-                tabs.dropHostTabs()
-                automation.attachDaemonControlClient(client) { remote.controlLost(upgrading: false) }
-                tabs.sendToHost = { [weak client] in client?.sendWindowUpdate($0) }
-                tabs.openHostTabs(list)
-                tabContentView.layoutSubtreeIfNeeded()
-            }
+            remote.drive(tabs, automation) { [weak self] in self?.tabContentView.layoutSubtreeIfNeeded() }
         }
 
         func close() {
             automation.detachDaemonControlClient()
-            tabs.dropHostTabs()
+            panes.forEach { $0.detach() }
         }
 
         var panes: [PaneModel] { tabs.tabs.flatMap(\.panes) }
@@ -355,29 +390,305 @@ final class RemoteWindowTests: XCTestCase {
                        "Install Cortland there, or set `remote_bin` for this host in config.toml.")
     }
 
-    func testADroppedConnectionKeepsTheScreenAndTryAgainComesBack() throws {
-        let window = connect()
-        waitUntil("a shell starts") { window.panes.first?.terminalViewController?.isProcessRunning == true }
-        window.panes[0].terminalViewController?.send(text: "before")
-        waitUntil("the output appears") { window.text().contains("before") }
-        let pane = window.panes[0].id
+    // MARK: - Reconnecting
 
+    /// Two panes, "one" and "two", with their session ids, each having printed its name.
+    private func connectTwo() throws -> (Window, [String]) {
+        let window = connect(until: nil)
+        window.remote.retryDelays = [0.2]
+        waitUntil("a shell starts") { window.panes.first?.terminalViewController?.savedSession != nil }
+        XCTAssertTrue(window.tabs.createNewTab())
+        waitUntil("a second starts") { window.panes.count == 2 && window.panes[1].terminalViewController?.savedSession != nil }
+        window.tabContentView.layoutSubtreeIfNeeded()
+        for (pane, text) in zip(window.panes, ["one", "two"]) { pane.terminalViewController?.send(text: text + "\r\n") }
+        waitUntil("both print") { window.text(0).contains("one") && window.text(1).contains("two") }
+        return (window, window.panes.compactMap { $0.terminalViewController?.savedSession?.id })
+    }
+
+    private func goDown(_ window: Window, line: UInt = #line) {
+        bridge.isDown = true
         bridge.drop()
-        waitUntil("it says so") { if case .failed(.lost) = window.remote.state { true } else { false } }
-        pause(0.2)
-        XCTAssertTrue(window.text().contains("before"), "the last screen stays")
-        let inputs = host.daemon.received.count
-        window.panes[0].terminalViewController?.send(text: "typed while away")
-        pause(0.2)
-        XCTAssertEqual(host.daemon.received.count, inputs)
-        XCTAssertFalse(window.text().contains("typed while away"))
+        waitUntil("it is away", line: line) { self.isAway(window) }
+    }
 
-        window.remote.connect()
-        waitUntil("it is back") { window.remote.isConnected && window.text().contains("past output") }
-        XCTAssertEqual(window.panes.map(\.id), [pane])
-        XCTAssertEqual(host.windowAttaches.last?.windowToken, "token-1", "the same window again")
-        XCTAssertEqual(host.spawns.count, 1)
+    private func isAway(_ window: Window) -> Bool {
+        if case .reconnecting = window.remote.state { true } else { false }
+    }
+
+    private func comeBack(_ window: Window, line: UInt = #line) {
+        bridge.isDown = false
+        waitUntil("it is back", line: line) {
+            window.remote.isConnected && window.panes.allSatisfy { $0.terminalViewController?.isReplaying == false }
+        }
+        pause()
+    }
+
+    private func lines(_ window: Window, _ index: Int) -> [String] {
+        window.text(index).split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
+    }
+
+    func testItComesBackByItselfWithWhatWasPrintedMeanwhileOnce() throws {
+        let (window, ids) = try connectTwo()
+        let panes = window.panes.map(\.id)
+        goDown(window)
+        pause(0.2)
+        XCTAssertEqual(lines(window, 0), ["one"], "the last screen stays")
+        XCTAssertEqual(window.panes.map { $0.terminalViewController?.isProcessRunning }, [true, true], "nothing ended")
+        XCTAssertFalse(window.tabs.createNewTab())
+        host.print("meanwhile\r\n", in: ids[0])
+        let attached = host.attaches.count
+        comeBack(window)
+
+        XCTAssertEqual(lines(window, 0), ["one", "meanwhile"])
+        XCTAssertEqual(lines(window, 1), ["two"])
+        XCTAssertEqual(window.panes.map(\.id), panes)
+        XCTAssertEqual(host.windowAttaches.map(\.windowToken), [nil, "token-1"], "the same window again")
+        let again = host.attaches[attached...]
+        XCTAssertEqual(Set(again.map(\.sessionId)), Set(ids))
+        XCTAssertEqual(again.count, 2, "each once")
+        XCTAssertTrue(again.allSatisfy { $0.windowToken == "token-1" })
+        XCTAssertEqual([host.spawns.count, host.kills], [2, 0])
+        window.panes[0].terminalViewController?.send(text: "after")
+        waitUntil("it can be typed in") { self.lines(window, 0) == ["one", "meanwhile", "after"] }
+
+        // And once more: the first return left everything as it was.
+        goDown(window)
+        host.print("\r\nagain\r\n", in: ids[1])
+        comeBack(window)
+        XCTAssertEqual(lines(window, 0), ["one", "meanwhile", "after"])
+        XCTAssertEqual(lines(window, 1), ["two", "again"])
+    }
+
+    func testWhatIsTypedWhileItIsDownNeverArrives() throws {
+        let (window, _) = try connectTwo()
+        let typed = host.typed
+        goDown(window)
+        let terminal = try XCTUnwrap(window.panes[0].terminalViewController)
+        terminal.send(text: "sent")
+        terminal.send(key: "enter")
+        terminal.submit(pasting: "pasted")
+        let keys = try XCTUnwrap(terminal.view.subviews.lazy.compactMap { $0 as? any NSTextInputClient }.first)
+        keys.insertText("keyed", replacementRange: NSRange(location: NSNotFound, length: 0))
+        terminal.sendOnShellReady("started")
+        XCTAssertFalse(terminal.hasUnsentInput)
+        pause()
+        XCTAssertEqual(lines(window, 0), ["one"])
+        comeBack(window)
+        pause(1)
+        XCTAssertEqual(host.typed, typed)
+        terminal.send(text: "x")
+        waitUntil("typing works again") { self.host.typed == typed + "x" }
+    }
+
+    func testASilentLinkIsFoundAfterAWake() throws {
+        let (window, _) = try connectTwo()
+        window.close()
+        window.remote.close()
+        // Again, with a shorter wait than 5 s.
+        let remote = RemoteWindow(host: window.remote.host)
+        remote.timing.checkTimeout = 0.5
+        remote.retryDelays = [0.1]
+        RemoteWindow.current = remote
+        let again = Window(remote)
+        windows.append(again)
+        remote.connect()
+        waitUntil("it connects") { again.panes.count == 2 && remote.isConnected }
+        pause()
+        bridge.silence()
+        pause(0.8)
+        XCTAssertTrue(remote.isConnected, "nothing has told it")
+        let start = Date()
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        waitUntil("it is noticed") { self.isAway(again) }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.5)
+        comeBack(again)
+        XCTAssertEqual(lines(again, 0), ["one"])
+
+        // Down when it wakes: at once.
+        remote.retryDelays = [60]
+        goDown(again)
+        bridge.isDown = false
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        waitUntil("it doesn't wait", timeout: 5) { remote.isConnected }
+    }
+
+    func testSessionsThatEndedAndStartedMeanwhile() throws {
+        let (window, ids) = try connectTwo()
+        goDown(window)
+        host.print("last words\r\n", in: ids[0])
+        host.exit(ids[0])
+        host.forget(ids[1])
+        let new = UUID()
+        host.add(session("s-new", pane: new))
+        host.add(session("s-worker", pane: UUID(), headless: true))
+        comeBack(window)
+        let ended = "[This session ended while the window was disconnected]"
+        XCTAssertEqual(lines(window, 0), ["one", "last words", ended])
+        XCTAssertEqual(lines(window, 1), ["two", ended])
+        XCTAssertEqual(window.panes.prefix(2).map { $0.terminalViewController?.isProcessRunning }, [false, false])
+        XCTAssertEqual(window.panes.count, 3)
+        XCTAssertEqual(window.panes.last?.id, new)
+        XCTAssertEqual(window.tabs.activeTabIndex, 1, "the tab in front stays")
+        window.tabs.switchToTab(index: 2)
+        window.tabContentView.layoutSubtreeIfNeeded()
+        waitUntil("the new one opens") { window.text(2).contains("past output") }
+        XCTAssertEqual([host.spawns.count, host.kills], [2, 0])
+    }
+
+    func testRetryTimesReconnectNowAndClosing() throws {
+        let delays = RemoteWindow(host: RemoteHost(name: "b", host: "b")).retryDelays
+        XCTAssertEqual((0..<8).map { RemoteWindow.delay(before: $0, in: delays) }, [1, 2, 4, 8, 16, 30, 30, 30])
+
+        let (window, _) = try connectTwo()
+        window.remote.retryDelays = [0.3, 0.6]
+        let before = bridge.connects.count
+        goDown(window)
+        waitUntil("it goes on trying") { self.bridge.connects.count >= before + 3 }
+        let times = bridge.connects[before...].map { $0.timeIntervalSinceReferenceDate }
+        XCTAssertGreaterThan(times[1] - times[0], 0.55)
+        XCTAssertGreaterThan(times[2] - times[1], 0.55, "the last one repeats")
+        comeBack(window)
+
+        window.remote.retryDelays = [60]
+        goDown(window)
+        bridge.isDown = false
+        pause()
+        XCTAssertTrue(isAway(window), "waiting")
+        window.remote.reconnectNow()
+        waitUntil("it skips the wait", timeout: 5) { window.remote.isConnected }
+        pause()
+        // For a link that seems stuck: another child.
+        let connects = bridge.connects.count
+        window.remote.reconnectNow()
+        waitUntil("it connects anew") { window.remote.isConnected && self.bridge.connects.count == connects + 1 }
+
+        window.remote.retryDelays = [0.2]
+        goDown(window)
+        window.remote.close()
+        bridge.isDown = false
+        pause(0.3)
+        let last = bridge.connects.count
+        pause(1)
+        XCTAssertEqual(bridge.connects.count, last, "no more tries")
+        XCTAssertFalse(window.remote.link.isConnected)
+        XCTAssertEqual(children(named: "nc"), 0)
+    }
+
+    private func children(named name: String) -> Int {
+        var pids = [pid_t](repeating: 0, count: 256)
+        let count = Int(proc_listchildpids(getpid(), &pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
+        return pids.prefix(max(0, count)).filter { pid in
+            var buffer = [CChar](repeating: 0, count: 256)
+            proc_name(pid, &buffer, 256)
+            return String(cString: buffer) == name
+        }.count
+    }
+
+    func testAnApprovalWaitsAndTheHostsListReplacesIt() throws {
+        let (window, _) = try connectTwo()
+        func approval(_ id: Double) -> JSONValue {
+            .object(["id": .number(id), "path": .string("/home/me/\(Int(id)).go"), "old": .string("a"), "new": .string("b")])
+        }
+        window.automation.handleDaemonStateEvent(["kind": .string("approvals"), "approvals": .array([approval(7)])])
+        let entry = try XCTUnwrap(ApprovalQueue.shared.pending.first)
+        XCTAssertTrue(ApprovalQueue.shared.canResolve(entry))
+        goDown(window)
+        XCTAssertEqual(ApprovalQueue.shared.pending.map(\.id), [entry.id])
+        XCTAssertFalse(ApprovalQueue.shared.canResolve(entry))
+        host.ask([approval(8)])
+        comeBack(window)
+        XCTAssertEqual(ApprovalQueue.shared.pending.map(\.path), ["/home/me/8.go"])
+        XCTAssertTrue(ApprovalQueue.shared.pending.allSatisfy(ApprovalQueue.shared.canResolve))
+        XCTAssertTrue(host.updates("approval_resolve").isEmpty)
+        XCTAssertTrue(host.updates("adopt_tasks").isEmpty)
+    }
+
+    func testAModeChangedWhileItIsDownIsSentOnce() throws {
+        let (window, _) = try connectTwo()
+        goDown(window)
+        comeBack(window)
+        XCTAssertNotNil(host.windowAttaches[0].approvalMode)
+        XCTAssertNil(host.windowAttaches[1].approvalMode)
+        XCTAssertNil(host.windowAttaches[1].sandboxApprovalMode)
+        XCTAssertTrue(host.updates("approval_mode").isEmpty, "coming back sends none")
+        goDown(window)
+        window.remote.setApprovalMode("auto", sandboxMode: "auto")
+        pause()
+        XCTAssertTrue(host.updates("approval_mode").isEmpty)
+        comeBack(window)
+        goDown(window)
+        comeBack(window)
+        XCTAssertEqual(host.updates("approval_mode").map { $0["mode"]?.stringValue }, ["auto"])
+    }
+
+    func testClosingAPaneWhileItIsDownEndsItsSessionOnceBack() throws {
+        let (window, ids) = try connectTwo()
+        goDown(window)
+        window.tabs.closeTab(index: 1)
+        XCTAssertEqual(window.panes.count, 1)
+        comeBack(window)
+        waitUntil("it ends") { self.host.kills == 1 }
+        XCTAssertEqual(window.panes.compactMap { $0.terminalViewController?.savedSession?.id }, [ids[0]], "and isn't reopened")
+    }
+
+    func testOnePaneThatLosesItsConnectionComesBackAlone() throws {
+        let (window, ids) = try connectTwo()
+        let attached = host.attaches.count
+        host.hangUp(ids[0])
+        waitUntil("it is taken up again") { self.host.attaches.count == attached + 1 }
+        pause()
+        XCTAssertTrue(window.remote.isConnected)
+        XCTAssertEqual(host.attaches.last?.sessionId, ids[0])
+        XCTAssertEqual(lines(window, 0), ["one"])
+        XCTAssertEqual(host.windowAttaches.count, 1)
+    }
+
+    func testQuittingWhileItIsDownIsImmediateAndEndsNothing() throws {
+        let (window, _) = try connectTwo()
+        goDown(window)
+        let start = Date()
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+        bridge.isDown = false
+        pause(1)
+        XCTAssertFalse(window.remote.link.isConnected)
         XCTAssertEqual(host.kills, 0)
+        XCTAssertEqual(host.ids.count, 2)
+    }
+
+    func testTheBannerSaysWhatSshRefusedAndItGoesOnTrying() throws {
+        let refused = NSTemporaryDirectory() + "cortland-refused-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: refused) }
+        let window = connect(["/bin/sh", "-c", "[ -e '\(refused)' ] && { echo 'me@box: Permission denied (publickey).' >&2; exit 255; }; exec \"$@\"",
+                              "sh"] + bridge.command)
+        window.remote.retryDelays = [0.2]
+        let banner = RemoteDisconnectedBanner(text: window.remote.disconnectedText)
+        let failure = RemoteFailureView()
+        banner.show(window.remote.state)
+        XCTAssertTrue(banner.isHidden)
+        FileManager.default.createFile(atPath: refused, contents: nil)
+        bridge.drop()
+        waitUntil("ssh refuses") { window.remote.state == .reconnecting("me@box: Permission denied (publickey).") }
+        banner.show(window.remote.state)
+        failure.show(window.remote.state, host: window.remote)
+        XCTAssertFalse(banner.isHidden)
+        XCTAssertTrue(failure.isHidden, "the last screen stays in sight")
+        XCTAssertEqual(banner.label.stringValue, "Disconnected from box, reconnecting. Keystrokes are ignored until reconnected.")
+        XCTAssertEqual(banner.note.stringValue, "me@box: Permission denied (publickey).")
+        XCTAssertFalse(banner.note.isHidden)
+        try FileManager.default.removeItem(atPath: refused)
+        waitUntil("it was still trying") { window.remote.isConnected }
+        banner.show(window.remote.state)
+        XCTAssertTrue(banner.isHidden)
+
+        XCTAssertNil(RemoteWindow.note(on: .ssh("Connection refused"), host: window.remote.host))
+        let pill = RemoteHostPill(name: "box")
+        var clicks = 0
+        pill.onReconnect = { clicks += 1 }
+        pill.show(.connected)
+        XCTAssertEqual(pill.menu?.items.map(\.title), ["Reconnect Now"])
+        pill.menu?.performActionForItem(at: 0)
+        XCTAssertEqual(clicks, 1)
     }
 
     // MARK: - 8. Sandbox

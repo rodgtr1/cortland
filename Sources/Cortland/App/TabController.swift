@@ -101,33 +101,42 @@ final class TabController: NSObject {
 
     /// Opens a tab for each of the host's sessions, or a first one when it has none.
     func openHostTabs(_ list: SessionList) {
-        let groups = HostTabs.reopened(list)
-        if groups.count > Limits.maxTabs {
-            Log.error("\(groups.count - Limits.maxTabs) of the host's tabs not reopened: too many tabs", category: "app")
-        }
-        for group in groups.prefix(Limits.maxTabs) {
-            reopen(group, saved: [], activate: tabs.isEmpty)
-            // Each goes right after the active one, so step along.
-            if let last = tabs.indices.last, last > activeTabIndex { moveTab(from: activeTabIndex + 1, to: last) }
-        }
+        openTabs(HostTabs.reopened(list))
         if tabs.isEmpty { createNewTab() }
         host?.syncSidebarToActiveTab()
     }
 
-    /// Lets go of every tab, ending nothing on the host.
-    func dropHostTabs() {
-        sendToHost = nil
-        agentViewWorker = nil
-        agentViewReturnTab = nil
-        agentViewBar?.removeFromSuperview()
-        agentViewBar = nil
-        tabs.flatMap(\.panes).forEach { $0.detach() }
-        tabSplitControllers.values.forEach { $0.view.removeFromSuperview() }
-        tabSplitControllers = [:]
-        currentSplitController = nil
-        tabs = []
-        activeTabIndex = 0
-        host?.reloadTabBar()
+    /// The window has its host again: each pane takes up its session, and one
+    /// started meanwhile gets a tab, behind the one in front.
+    func hostReturned(_ list: SessionList) {
+        let panes = tabs.flatMap(\.panes)
+        let sessions = Set(panes.compactMap { $0.terminalViewController?.savedSession?.id })
+        let ids = Set(panes.map { $0.id.uuidString.lowercased() })
+        panes.forEach { $0.terminalViewController?.hostReturned(list) }
+
+        var new = list
+        new.sessions.removeAll {
+            sessions.contains($0.sessionId) || $0.meta?["paneId"]?.stringValue.map { ids.contains($0.lowercased()) } == true
+        }
+        openTabs(HostTabs.reopened(new).map { group in
+            var group = group
+            if tabs.contains(where: { $0.id == group.id }) { group.id = nil }
+            return group
+        })
+        if tabs.isEmpty { createNewTab() }
+        hostLayoutsChanged()
+    }
+
+    private func openTabs(_ groups: [ReopenedTab]) {
+        let room = max(0, Limits.maxTabs - tabs.count)
+        if groups.count > room {
+            Log.error("\(groups.count - room) of the host's tabs not reopened: too many tabs", category: "app")
+        }
+        for group in groups.prefix(room) {
+            reopen(group, saved: [], activate: tabs.isEmpty)
+            // Each goes right after the active one, so step along.
+            if let last = tabs.indices.last, last > activeTabIndex { moveTab(from: activeTabIndex + 1, to: last) }
+        }
     }
 
     /// Tells the host how its tabs are laid out, once the changes settle.

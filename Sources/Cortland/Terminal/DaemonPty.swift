@@ -50,7 +50,9 @@ final class DaemonPty: PtyBackend {
     static var quitPlan: () -> QuitPlan = { QuitPlan() }
 
     /// `replaying` is running too, with the session's past output still coming.
-    private enum State { case idle, connecting, replaying, running, ended }
+    /// `away`: a remote window's host can't be reached, or closed the
+    /// connection. The session may well run on, and another DaemonPty takes it up.
+    private enum State { case idle, connecting, replaying, running, away, ended }
 
     /// The session started, under this id.
     var onStart: (String) -> Void = { _ in }
@@ -69,12 +71,17 @@ final class DaemonPty: PtyBackend {
     var onReplayDone: () -> Void = {}
     /// The session to attach to is gone, or another client has it.
     var onUnavailable: (String) -> Void = { _ in }
+    /// It's `isAway` from now on.
+    var onAway: () -> Void = {}
     /// Attaching leaves a headless worker headless (the Agents inbox's agent
     /// view), where an attach otherwise makes it a pane's.
     var keepHeadless = false
     /// Attaching takes the session from the client that has it, rather than
     /// leaving it alone: the agent view's, as its worker is kept in a tab.
     var takesOver = false
+    /// It takes up a session whose connection was lost: an attach that fails
+    /// leaves it away, to be tried again.
+    var returns = false
 
     private let link: DaemonLink
     private let onOutput: (ArraySlice<UInt8>) -> Void
@@ -86,6 +93,8 @@ final class DaemonPty: PtyBackend {
     private var isLost = false
     /// What was typed before the program started.
     private var earlyInput: [UInt8] = []
+    /// The connection to the host that this started on (`RemoteLink`).
+    private var generation = 0
     private var spawnSize = TerminalSize(cols: 80, rows: 24)
     private var size = TerminalSize(cols: 80, rows: 24)
 
@@ -116,7 +125,15 @@ final class DaemonPty: PtyBackend {
         if link.remote == nil { connection.kill() } else { connection.detach() }
     }
 
-    var isRunning: Bool { state == .connecting || state == .replaying || state == .running }
+    var isRunning: Bool { isConnectedOrConnecting || state == .away || (returns && state == .idle) }
+
+    private var isConnectedOrConnecting: Bool { state == .connecting || state == .replaying || state == .running }
+
+    var isAway: Bool { state == .away }
+
+    /// What's typed goes nowhere, and isn't kept: the window has lost its host,
+    /// or this pane has.
+    var ignoresInput: Bool { state == .away || hasLostHost || (link.remote != nil && RemoteWindow.current?.isConnected == false) }
 
     /// 0 for a program on another machine, whose pid means nothing here.
     var pid: pid_t { link.remote == nil ? connection.pid : 0 }
@@ -151,7 +168,12 @@ final class DaemonPty: PtyBackend {
             pixelWidth: spawnSize.pixelWidth, pixelHeight: spawnSize.pixelHeight,
             meta: meta, argv0: program.execName
         )
-        connection.open(link, .spawn(request)) { [weak self] in self?.handle($0) }
+        open(.spawn(request))
+    }
+
+    private func open(_ request: DaemonConnection.Request) {
+        generation = link.remote?.generation ?? 0
+        connection.open(link, request) { [weak self] in self?.handle($0) }
     }
 
     /// Starts a pane's program on the window's host, which chooses the shell,
@@ -175,7 +197,7 @@ final class DaemonPty: PtyBackend {
             pixelWidth: spawnSize.pixelWidth, pixelHeight: spawnSize.pixelHeight, sandbox: program.sandbox.sandboxed,
             sandboxAllowNetwork: allowNetwork, sandboxConfine: confine, meta: meta, windowToken: link.remote?.windowToken
         )
-        connection.open(link, .spawn(request)) { [weak self] in self?.handle($0) }
+        open(.spawn(request))
     }
 
     /// Takes up a session that is already there. A failure never ends it.
@@ -187,9 +209,7 @@ final class DaemonPty: PtyBackend {
         state = .connecting
         let size = size.map(TerminalSize.init)
         if let size { self.size = size }
-        connection.open(link, .attach(session, keepHeadless: keepHeadless, takeOver: takesOver, size: size)) { [weak self] in
-            self?.handle($0)
-        }
+        open(.attach(session, keepHeadless: keepHeadless, takeOver: takesOver, size: size))
     }
 
     /// Lets go of the session and leaves it running. Nothing follows.
@@ -199,10 +219,11 @@ final class DaemonPty: PtyBackend {
     }
 
     func send(_ data: ArraySlice<UInt8>) {
+        if ignoresInput { return }
         switch state {
         case .connecting: earlyInput += data
         case .replaying, .running: connection.sendInput(Data(data))
-        case .idle, .ended: break
+        case .idle, .away, .ended: break
         }
     }
 
@@ -213,6 +234,12 @@ final class DaemonPty: PtyBackend {
     }
 
     func terminate() {
+        if state == .away || (isRunning && hasLostHost) {
+            state = .ended
+            connection.detach()
+            if let session = connection.session { RemoteWindow.current?.end(session) }
+            return
+        }
         state = .ended
         if isLost {
             isLost = false
@@ -223,8 +250,10 @@ final class DaemonPty: PtyBackend {
     }
 
     private func handle(_ event: DaemonConnection.Event) {
-        guard isRunning else { return }
+        guard isConnectedOrConnecting else { return }
         switch event {
+        case .lost where link.remote != nil: goAway()
+        case .failed where hasLostHost || returns, .unavailable where hasLostHost: goAway()
         case .spawned(let id, let directory, let sandboxed):
             state = .running
             startedIn = directory
@@ -254,16 +283,24 @@ final class DaemonPty: PtyBackend {
             onOutput(bytes)
         case .exited(let code):
             end(code)
-        case .lost where link.remote?.isConnected == false:
-            // The whole window lost its host, and says so itself. The pane
-            // keeps its last screen.
-            isLost = true
-            state = .ended
         case .lost:
             isLost = true
             onOutput(ArraySlice("\r\n[Lost the connection to cortlandd]\r\n".utf8))
             end(nil)
         }
+    }
+
+    /// The connection to the host that this started on is over.
+    private var hasLostHost: Bool {
+        guard let remote = link.remote else { return false }
+        return !remote.isConnected || remote.generation != generation
+    }
+
+    /// The window says so itself, or the pane is soon back. It keeps its last screen.
+    private func goAway() {
+        state = .away
+        earlyInput = []
+        onAway()
     }
 
     private func end(_ code: Int32?) {
@@ -279,8 +316,9 @@ final class DaemonPty: PtyBackend {
         MainActor.assumeIsolated {
             if let remote = link?.remote {
                 // A host's sessions all run on, idle shells too.
-                DaemonConnection.closeAll(ending: [], timeout: 2)
-                remote.stop()
+                // With no host there is nothing to wait for.
+                if remote.isConnected { DaemonConnection.closeAll(ending: [], timeout: 2) }
+                RemoteWindow.current?.close()
             } else {
                 closeSessions(quitPlan(), timeout: 2)
             }
@@ -423,6 +461,9 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     /// The session's pid, 0 until it has started.
     var pid: pid_t { lock.withLock { sessionPid } }
 
+    /// The session's id, once it's known.
+    var session: String? { lock.withLock { sessionID } }
+
     // MARK: - Starting
 
     func open(_ launcher: DaemonLauncher, _ request: Request, onEvent: @escaping @MainActor @Sendable (Event) -> Void) {
@@ -495,7 +536,12 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                                                 windowToken: link.remote?.windowToken)), to: fd)
                 didSendRequest(on: fd)
                 guard case .attached(let reply) = try receive(fd) else { throw Failure("unexpected answer to Attach") }
-                guard reply.ok else { throw Unavailable(reason: reply.error ?? "Attach refused") }
+                guard reply.ok else {
+                    let reason = reply.error ?? "Attach refused"
+                    // A host can refuse a session that runs on.
+                    if link.remote != nil, reason != "session not found" { throw Failure(reason) }
+                    throw Unavailable(reason: reason)
+                }
                 lock.withLock { sessionPid = pid_t(reply.pid ?? 0) }
                 started = .attached(size ?? TerminalSize(cols: reply.cols ?? 80, rows: reply.rows ?? 24),
                                     exited: reply.exited == true,
@@ -563,8 +609,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             do {
                 try hello(fd, timeout: Self.replyTimeout)
                 try write(.attach(AttachRequest(sessionId: id, cols: nil, rows: nil, pixelWidth: nil, pixelHeight: nil,
-                                                replay: false, keepHeadless: keepsHeadless ? true : nil,
-                                                windowToken: link.remote?.windowToken)), to: fd)
+                                                replay: false, keepHeadless: keepsHeadless ? true : nil)), to: fd)
                 guard case .attached(let reply) = try receive(fd) else { throw Failure("unexpected answer to Attach") }
                 guard reply.ok else {
                     Darwin.close(fd)
@@ -678,6 +723,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             } else if !reattaching {
                 return
             }
+            // For a host, what can't be sent now is never sent.
+            if link?.remote != nil { return }
             // The connection may be about to come back (a takeover): keep it, up to a point.
             if case .input(let bytes) = message { heldBytes += bytes.count }
             if heldBytes <= 1024 * 1024 { held.append(message) }
@@ -843,7 +890,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
 
     private func lose() {
         guard !finished else { return }
-        if !garbled, upgrading, reattach() { return }
+        // A remote window's panes are taken up again with their past output.
+        if !garbled, upgrading, link?.remote == nil, reattach() { return }
         if !garbled { post([.lost]) }
         finish()
     }
