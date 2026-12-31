@@ -203,6 +203,11 @@ class MainWindowController: NSWindowController {
     private lazy var sessionHandoffCoordinator = SessionHandoffCoordinator(host: self)
     /// Mirrors pane attention events to native macOS notifications (opt-in).
     private var notificationCoordinator: NotificationCoordinator!
+    /// A remote window's.
+    private var remotePill: RemoteHostPill?
+    private var remoteFailureView: RemoteFailureView?
+    /// What the host has to say, until there's a pane to show it in.
+    private var hostNotices: [String] = []
     /// Per-session "auto-approve agent edits" toggle (menu-driven). Layered on
     /// top of the `[approval]` config mode; resets on relaunch.
     private var sessionAutoApproveEdits = false
@@ -223,8 +228,10 @@ class MainWindowController: NSWindowController {
         )
         Log.debug("✅ NSWindow created", category: "app")
 
-        window.title = "Cortland"
-        window.setFrameAutosaveName("MainWindow")
+        window.title = RemoteWindow.current.map { "Cortland: \($0.name)" } ?? "Cortland"
+        // A remote window's frame is its own, never the local window's.
+        let frameName = RemoteWindow.current == nil ? "MainWindow" : "RemoteWindow"
+        window.setFrameAutosaveName(frameName)
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isOpaque = false
@@ -238,7 +245,7 @@ class MainWindowController: NSWindowController {
         // Restore the frame saved under the autosave name; only center on the
         // very first launch, when there's nothing to restore. (setFrameUsingName
         // returns false when no saved frame exists.)
-        if !window.setFrameUsingName("MainWindow") {
+        if !window.setFrameUsingName(frameName) {
             window.center()
         }
         window.makeKeyAndOrderFront(nil)
@@ -265,8 +272,11 @@ class MainWindowController: NSWindowController {
         setupIPC()
         Log.debug("✅ IPC server started", category: "app")
 
-        setupVerify()
-        RiskCenter.shared.setEnabled(config.alarmEnabled)
+        // Checks and the alarm read files, which are on the host in a remote window.
+        if RemoteWindow.current == nil {
+            setupVerify()
+            RiskCenter.shared.setEnabled(config.alarmEnabled)
+        }
 
         notificationCoordinator = NotificationCoordinator(
             host: self,
@@ -283,6 +293,8 @@ class MainWindowController: NSWindowController {
     /// surfaced. Called at launch (which also reverts a stale value left by last
     /// session's menu toggle) and whenever the state changes.
     private func syncAgentAutoApprove() {
+        // Its host's agents run under the host's mode, and this Mac's files are the local window's.
+        guard RemoteWindow.current == nil else { return }
         var resolvedMode = ApprovalMode(configValue: effectiveApprovalMode)
         AgentApprovalState.mode = resolvedMode
         AgentApprovalState.sandboxAutoApprove = config.sandbox?.autoApprove ?? true
@@ -336,6 +348,7 @@ class MainWindowController: NSWindowController {
     /// app quit so a per-session auto-approve toggle does not leak to windowless
     /// workers or shells after the app exits.
     func resetSessionApprovalModeForQuit(modeFileURL: URL = AgentApprovalState.modeFileURL) {
+        guard RemoteWindow.current == nil else { return }
         sessionAutoApproveEdits = false
         AgentApprovalState.restoreConfigMode(config.approval?.mode ?? "ask", to: modeFileURL)
     }
@@ -409,6 +422,8 @@ class MainWindowController: NSWindowController {
     /// buffers with unsaved edits alike, in one alert. Sessions that can run on
     /// get an alert of their own, to keep or end them.
     func confirmCloseWithUnsavedWork() -> Bool {
+        // A remote window only detaches: everything on the host runs on.
+        if RemoteWindow.current != nil { return true }
         tabController.keepsSessionsOnQuit = nil
         let editors = modifiedEditors(in: tabs.flatMap(\.panes))
         if let keepOrEnd = keepOrEndConfirmation() {
@@ -479,6 +494,7 @@ class MainWindowController: NSWindowController {
     }
 
     private func confirmClose(target: String, panes: [PaneModel], confirmSessionClose: Bool) -> Bool {
+        if target == "window", RemoteWindow.current != nil { return true }
         // Closing the window quits, so it asks what quitting does.
         if target == "window", keepOrEndConfirmation() != nil { return confirmCloseWithUnsavedWork() }
         let editors = modifiedEditors(in: panes)
@@ -582,6 +598,7 @@ class MainWindowController: NSWindowController {
         setupMainContent()
 
         layoutViews()
+        if let remote = RemoteWindow.current { setupRemoteViews(remote) }
 
         // Create initial tab(s) after all views are set up
         tabController.restoreOrCreateInitialTab()
@@ -678,6 +695,9 @@ class MainWindowController: NSWindowController {
         guard let contentView = window?.contentView else { return }
 
         sidebarWidthConstraint = sidebarContainerView.widthAnchor.constraint(equalToConstant: 0)
+        // A remote window's pill pushes the tabs along.
+        let tabBarLeading = tabBarView.leadingAnchor.constraint(equalTo: mainContentView.leadingAnchor)
+        tabBarLeading.priority = .defaultHigh - 50  // under the pill's own width
 
         NSLayoutConstraint.activate([
             // Fill the transparent native titlebar area with the app theme.
@@ -694,7 +714,7 @@ class MainWindowController: NSWindowController {
 
             // Keep tabs below the native titlebar/traffic-light safe area.
             tabBarView.topAnchor.constraint(equalTo: contentView.safeAreaLayoutGuide.topAnchor),
-            tabBarView.leadingAnchor.constraint(equalTo: mainContentView.leadingAnchor),
+            tabBarLeading,
             tabBarView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             tabBarView.heightAnchor.constraint(equalToConstant: 36),
 
@@ -760,6 +780,7 @@ class MainWindowController: NSWindowController {
 
         notificationCoordinator?.updateConfig(newConfig.notifications ?? NotificationsConfig())
         syncAgentAutoApprove()
+        guard RemoteWindow.current == nil else { return }
         automationCoordinator?.notifyDaemonConfigReload()
         verifyModel.reloadAll()
         RiskCenter.shared.setEnabled(newConfig.alarmEnabled)
@@ -1128,6 +1149,7 @@ class MainWindowController: NSWindowController {
     private func updateTabBar() {
         tabBarView.updateTabs(tabs, activeIndex: activeTabIndex)
         automationCoordinator?.notifyDaemonTabTitles()
+        tabController.hostLayoutsChanged()
     }
 
     func syncSidebarToActiveTab() {
@@ -1273,6 +1295,7 @@ extension MainWindowController: TabBarDelegate {
     }
 
     func tabBar(_ tabBar: TabBarView, didRequestFreshSessionForTab index: Int) {
+        if refusedRemotely(RemoteWindow.notAvailableText) { return }
         guard let tab = tabs[safe: index] else { return }
         sessionHandoffCoordinator.continueInFreshSession(tab: tab)
     }
@@ -1355,6 +1378,7 @@ extension MainWindowController: SidebarContainerDelegate {
         case .pane(let id):
             automationRaiseAttention(paneID: id, approvals: false)
         case .queueItem(let id, let root):
+            if refusedRemotely(RemoteWindow.notAvailableText) { return }
             sidebarContainerView.openQueueItem(id, root: root, showPanel: { showPanel(.queue) }, openTab: {
                 openQueueInNewTab(repositoryPath: root)
                 return tabs[safe: activeTabIndex]?.activePane?.queuePanelViewController
@@ -1363,6 +1387,7 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     private func openQueueInNewTab(repositoryPath: String) {
+        if refusedRemotely(RemoteWindow.notAvailableText) { return }
         let clean = Verify.cleanPath(repositoryPath)
         for (tabIndex, tab) in tabs.enumerated() {
             for pane in tab.panes where pane.paneType == .queue {
@@ -1505,6 +1530,7 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     private func openEditorPane(for url: URL, line: Int? = nil, searchTerm: String? = nil, byUser: Bool = true) {
+        if refusedRemotely() { return }
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
 
@@ -1551,6 +1577,7 @@ extension MainWindowController: SidebarContainerDelegate {
         focusedFilePath: String?,
         showingTurnOf agentPaneID: UUID? = nil
     ) {
+        if refusedRemotely() { return }
         if let location = changesPaneLocation(repositoryPath: repositoryPath, source: source) {
             let tab = tabs[location.tab]
             let pane = tab.panes[location.pane]
@@ -1623,7 +1650,7 @@ extension MainWindowController: SidebarContainerDelegate {
     /// only keeps the pane from opening). The lookup and diff run on the
     /// snapshot queue, after the turn's own snapshot.
     private func showChangesIfTurnChangedFiles(pane: PaneModel, from previous: AgentState, to next: AgentState) {
-        guard next == .done, let cwd = pane.resolvedWorkingDirectory() else { return }
+        guard RemoteWindow.current == nil, next == .done, let cwd = pane.resolvedWorkingDirectory() else { return }
         let paneID = pane.id
         let turnStartedAt = pane.terminalViewController?.turnSnapshotRequestedAt
         TurnSnapshotService.queue.async { [weak self] in
@@ -1903,6 +1930,7 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     func showQuickOpen() {
+        if refusedRemotely() { return }
         guard let window = window else { return }
 
         // Get current working directory from active terminal
@@ -1925,6 +1953,7 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     func showSessions() {
+        if refusedRemotely(RemoteWindow.notAvailableText) { return }
         guard let window = window else { return }
 
         // Create or reuse the Session Recall panel.
@@ -1950,6 +1979,7 @@ extension MainWindowController: SidebarContainerDelegate {
     /// First-run setup, opened again on request or shown on first launch.
     /// One window at a time; `[onboarding] done` is set when it closes.
     func showOnboarding() {
+        if refusedRemotely(RemoteWindow.notAvailableText) { return }
         if let existing = onboardingWindowController, existing.window?.isVisible == true {
             existing.window?.makeKeyAndOrderFront(nil)
             return
@@ -1981,6 +2011,7 @@ extension MainWindowController: SidebarContainerDelegate {
     /// that's how files open, else in a new tab running $EDITOR. Never typed
     /// into the active pane, which may be an agent's prompt.
     func openConfigFile() {
+        if refusedRemotely(RemoteWindow.notAvailableText) { return }
         window?.makeKeyAndOrderFront(nil)
         let url = URL(fileURLWithPath: ("~/.config/cortland/config.toml" as NSString).expandingTildeInPath)
         if config.editor?.fileOpenMode == "builtin" {
@@ -2081,6 +2112,7 @@ extension MainWindowController: SidebarContainerDelegate {
         ProofCenter.shared.environment.sendToAgent = { [weak self] paneID, text in
             self?.sendReviewComments(text, toPane: paneID) ?? false
         }
+        if let remote = RemoteWindow.current { return follow(remote) }
         automationCoordinator.setSessionTitles(config.sessionTitles ?? SessionTitlesConfig())
 
         if let launcher = DaemonPty.launcher {
@@ -2131,6 +2163,103 @@ extension MainWindowController: SidebarContainerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             self?.reattachDaemonControl(launcher, until: deadline, delay: min(delay * 2, 0.5))
         }
+    }
+
+    // MARK: - A remote window
+
+    /// Says that this isn't there in a remote window. False in a local one.
+    private func refusedRemotely(_ text: String? = nil) -> Bool {
+        guard let remote = RemoteWindow.current else { return false }
+        let tab = tabs[safe: activeTabIndex]
+        (tab?.activePane?.terminalViewController ?? tab?.panes.lazy.compactMap(\.terminalViewController).first)?
+            .setNotice(text ?? remote.filesText)
+        return true
+    }
+
+    /// The host's name at the left of the tabs, and what covers the panes while it's away.
+    private func setupRemoteViews(_ remote: RemoteWindow) {
+        guard let contentView = window?.contentView else { return }
+        let pill = RemoteHostPill(name: remote.name)
+        let failure = RemoteFailureView()
+        failure.onRetry = { [weak remote] in remote?.connect() }
+        failure.onClose = { [weak self] in self?.window?.performClose(nil) }
+        contentView.addSubview(pill)
+        contentView.addSubview(failure)
+        NSLayoutConstraint.activate([
+            pill.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
+            pill.centerYAnchor.constraint(equalTo: tabBarView.centerYAnchor),
+            tabBarView.leadingAnchor.constraint(greaterThanOrEqualTo: pill.trailingAnchor, constant: 8),
+            failure.topAnchor.constraint(equalTo: mainContentView.topAnchor),
+            failure.leadingAnchor.constraint(equalTo: mainContentView.leadingAnchor),
+            failure.trailingAnchor.constraint(equalTo: mainContentView.trailingAnchor),
+            failure.bottomAnchor.constraint(equalTo: mainContentView.bottomAnchor)
+        ])
+        (remotePill, remoteFailureView) = (pill, failure)
+        activityBarView.selectPanel(.agents)
+        showRemoteState(remote)
+    }
+
+    private func showRemoteState(_ remote: RemoteWindow) {
+        remotePill?.show(remote.state)
+        remoteFailureView?.show(remote.state, host: remote)
+        guard case .failed = remote.state else { return }
+        // Not a tab closed: the host keeps its layouts.
+        tabController.sendToHost = nil
+        automationCoordinator?.detachDaemonControlClient()
+        window?.makeFirstResponder(remoteFailureView?.retry)
+    }
+
+    private func follow(_ remote: RemoteWindow) {
+        remote.attachRequest = { [weak self] in
+            let mode = ApprovalMode(configValue: self?.config.approval?.mode ?? "ask")
+            let sandboxed = PaneLaunch.sandboxApprovalMode(mode, autoApprove: self?.config.sandbox?.autoApprove ?? true)
+            return RemoteWindow.attachRequest(sessionAutoApprove: self?.sessionAutoApproveEdits ?? false,
+                                              mode: mode.rawValue, sandboxMode: sandboxed.rawValue)
+        }
+        remote.onStateChange = { [weak self, weak remote] in
+            if let remote { self?.showRemoteState(remote) }
+        }
+        remote.onConnected = { [weak self, weak remote] client, list in
+            guard let self, let remote else { return }
+            // From before the connection was lost: the host has them all.
+            tabController.dropHostTabs()
+            takeControl(client, of: remote)
+            tabController.openHostTabs(list)
+            automationCoordinator.syncWindowStateToDaemon()
+            showHostNotices()
+        }
+        remote.onReattached = { [weak self, weak remote] client in
+            guard let self, let remote else { return }
+            takeControl(client, of: remote)
+            tabController.hostLayoutsChanged()
+        }
+        remote.onNotice = { [weak self, weak remote] text in
+            self?.hostNotices.append(text)
+            if remote?.isConnected == true { self?.showHostNotices() }
+        }
+        remote.connect()
+    }
+
+    private func takeControl(_ client: DaemonControlClient, of remote: RemoteWindow) {
+        automationCoordinator.attachDaemonControlClient(client) { [weak remote, weak client] in
+            remote?.controlLost(upgrading: client?.daemonUpgrading == true)
+        }
+        tabController.sendToHost = { [weak client] in client?.sendWindowUpdate($0) }
+    }
+
+    private func showHostNotices() {
+        guard !hostNotices.isEmpty,
+              let terminal = tabs[safe: activeTabIndex]?.panes.lazy.compactMap(\.terminalViewController).first else { return }
+        terminal.setNotice(hostNotices.joined(separator: "\n"))
+        hostNotices = []
+    }
+
+    /// Another launch for this host: come forward, with a new tab.
+    func raiseRemoteWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        window?.deminiaturize(nil)
+        window?.makeKeyAndOrderFront(nil)
+        createNewTab()
     }
 
     func detachDaemonControlClient() {
@@ -2264,6 +2393,7 @@ extension MainWindowController {
     /// applies to this window but save() refuses, so the user's file isn't
     /// clobbered with defaults.
     func toggleHiddenFiles() {
+        if refusedRemotely() { return }
         var fresh = Config.load()
         if fresh.loadDidFail {
             fresh = config
@@ -2287,13 +2417,18 @@ extension MainWindowController {
         // otherwise Cmd+V belongs to the editor/find bar/sidebar field.
         guard let terminal = tabs[safe: activeTabIndex]?.activePane?.terminalViewController,
               terminal.isTerminalFocused,
-              !terminal.isCommandRunning else {
+              !terminal.isCommandRunning || RemoteWindow.current != nil else {
             return false
         }
 
         let pasteboard = NSPasteboard.general
         if let text = pasteboard.string(forType: .string), !text.isEmpty {
             return false
+        }
+        if RemoteWindow.current != nil {
+            guard NSImage.canInit(with: pasteboard) else { return false }
+            terminal.setNotice(RemoteWindow.noImagesText)
+            return true
         }
         guard let image = NSImage(pasteboard: pasteboard),
               let tiff = image.tiffRepresentation,
@@ -2525,7 +2660,10 @@ extension MainWindowController: AutomationHost {
 
     /// Effective auto-approve: the session toggle OR the config mode.
     var shouldAutoApproveEdits: Bool {
-        sessionAutoApproveEdits || (config.approval?.autoApprove ?? false)
+        if let remote = RemoteWindow.current {
+            return sessionAutoApproveEdits || ApprovalMode(configValue: remote.approvalMode ?? "ask") != .ask
+        }
+        return sessionAutoApproveEdits || (config.approval?.autoApprove ?? false)
     }
 
     /// The active approval config (defaults when the section is absent), used
@@ -2591,6 +2729,7 @@ extension MainWindowController: AutomationHost {
     }
 
     func automationRunChecks(paneID: UUID, wait: Bool, done: @escaping (VerifyModel.ControlReply) -> Void) {
+        guard RemoteWindow.current == nil else { return done(.failed("Checks aren't available in a remote window")) }
         guard let cwd = tabs.lazy.flatMap(\.panes).first(where: { $0.id == paneID }).flatMap(verifyDirectory), !cwd.isEmpty else {
             done(.failed("That pane isn't in a git repository"))
             return
@@ -2610,6 +2749,7 @@ extension MainWindowController: AutomationHost {
         // Called back on the main thread only.
         nonisolated(unsafe) let answer = reply
         let fail: @Sendable (String) -> Void = { why in answer(["ok": .bool(false), "error": .string(why)]) }
+        guard RemoteWindow.current == nil else { return fail("checks aren't available in a remote window") }
         let ok: @Sendable (any Encodable) -> Void = { value in
             guard let data = try? JSONEncoder().encode(value),
                   let json = try? JSONDecoder().decode(JSONValue.self, from: data) else { return fail("couldn't encode the result") }
@@ -2656,7 +2796,7 @@ extension MainWindowController: AutomationHost {
 
     func automationChecksReleased(paneID: UUID, checks: [String: JSONValue]) {
         // Kept as a tab: the pane is in a tab here already, attaching.
-        guard tabs.contains(where: { !$0.isAgentView && $0.panes.contains { $0.id == paneID } }) else { return }
+        guard RemoteWindow.current == nil, tabs.contains(where: { !$0.isAgentView && $0.panes.contains { $0.id == paneID } }) else { return }
         verifyModel.restorePane(
             paneID,
             root: checks["root"]?.stringValue ?? "",
@@ -2715,6 +2855,7 @@ extension MainWindowController: NotificationCoordinatorHost {
             return
         }
         automationRaiseAttention(paneID: nil, approvals: false)
+        if RemoteWindow.current != nil { return showPanel(.queue) }
         if QueueScope.shared.all {
             showPanel(.queue)
             sidebarContainerView.queueHost?.showRepo(root)
@@ -2797,6 +2938,8 @@ extension MainWindowController: PaletteCommandHost {
     }
 
     var paletteSkillRoots: [URL] {
+        // The host's skills aren't this Mac's.
+        if RemoteWindow.current != nil { return [] }
         let fileManager = FileManager.default
         var roots = [
             fileManager.homeDirectoryForCurrentUser
@@ -2837,19 +2980,33 @@ extension MainWindowController: PaletteCommandHost {
     }
 
     func continueActiveTabInFreshSession() {
+        if refusedRemotely(RemoteWindow.notAvailableText) { return }
         guard let tab = tabs[safe: activeTabIndex] else { return }
         sessionHandoffCoordinator.continueInFreshSession(tab: tab)
     }
 
     func stopAllSessions() {
         tabController.stopAllSessions(
-            confirm: { [weak self] in self?.runConfirmation(.stopAllSessions(count: $0), dirtyEditors: []) ?? false },
+            confirm: { [weak self] in self?.runConfirmation(.stopAllSessions(count: $0, host: RemoteWindow.current?.name), dirtyEditors: []) ?? false },
             report: { message in
                 let alert = NSAlert()
                 alert.messageText = message
                 alert.runModal()
             }
         )
+    }
+
+    var remoteHosts: [String] { RemoteWindow.palette(configured: config.remote?.hosts ?? []) }
+
+    func connectToRemoteHost(_ name: String) {
+        do {
+            try RemoteWindow.launch(name)
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Couldn't open a window on \(name)"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
     }
 
     func renameActivePane() {

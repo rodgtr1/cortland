@@ -249,10 +249,11 @@ struct CloseConfirmation: Equatable {
     }
 
     /// Confirmation for End All Sessions.
-    static func stopAllSessions(count: Int) -> CloseConfirmation {
+    static func stopAllSessions(count: Int, host: String? = nil) -> CloseConfirmation {
         CloseConfirmation(
-            messageText: count == 1 ? "End 1 session?" : "End all \(count) sessions?",
-            informativeText: "This ends every agent and command running in cortlandd, including any that no pane shows.",
+            messageText: (count == 1 ? "End 1 session" : "End all \(count) sessions") + (host.map { " on \($0)?" } ?? "?"),
+            informativeText: "This ends every agent and command running in cortlandd"
+                + (host.map { " on \($0)" } ?? "") + ", including any that no pane shows.",
             proceedButtonTitle: count == 1 ? "End Session" : "End All Sessions",
             offersSave: false
         )

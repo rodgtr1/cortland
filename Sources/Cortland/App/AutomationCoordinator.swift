@@ -92,6 +92,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         daemonOwnsTasks && daemonTaskIDs.contains(taskID)
     }
     private var applyingDaemonState = false
+    /// The pane whose request cortlandd forwarded, while it's carried out.
+    private(set) var forwardedCaller: UUID?
 
     /// Owns the hook diff-approval queue, review presentation, and per-pane
     /// "approve & remember" grants. Reports the diff lifecycle back through
@@ -848,6 +850,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         // request/log/summary from the task file's hidden block so the compact
         // window mirror can never overwrite the disk file with trimmed data.
         for id in mirroredIds {
+            // A host's tasks aren't in files here.
+            if RemoteWindow.current != nil {
+                desk.tasks[id] = nil
+                continue
+            }
             guard let mirrored = desk.tasks[id],
                   let full = TaskBoard.loadFullTask(fromFile: mirrored.file, expectedID: id) else { continue }
             desk.tasks[id] = full
@@ -1097,7 +1104,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// The window runs git in a sandboxed session's workspace with care, even
     /// if cortlandd couldn't note it where both read it.
     private func noteSandboxedCheckout(_ meta: JSONValue?) {
-        guard let sandbox = PaneLaunch.SandboxState(meta: meta?.objectValue ?? [:]), let workspace = sandbox.workspace else { return }
+        guard RemoteWindow.current == nil, let sandbox = PaneLaunch.SandboxState(meta: meta?.objectValue ?? [:]), let workspace = sandbox.workspace else { return }
         SandboxedCheckouts.note(workspace, rules: sandbox.rules)
     }
 
@@ -1167,6 +1174,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             if let approvals = event["approvals"]?.arrayValue {
                 hydrateDaemonApprovals(approvals)
             }
+
+        case "approval_mode":
+            RemoteWindow.current?.noteModes(event)
 
         case "pane_renamed":
             guard let paneStr = event["paneId"]?.stringValue,
@@ -1318,6 +1328,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             sendForwardReply(reqId: reqId, response: openTab(title: title, for: msg.request))
             return
         }
+        if let remote = RemoteWindow.current, let refusal = Self.remoteRefusal(msg.request, on: remote.name) {
+            sendForwardReply(reqId: reqId, response: IPCResponse(ok: false, error: refusal))
+            return
+        }
+        forwardedCaller = msg.callerPane.flatMap(UUID.init(uuidString:))
+        defer { forwardedCaller = nil }
         let caller: SandboxedCaller?
         switch sandboxedCaller(forwarded: msg) {
         case .success(let found): caller = found
@@ -1351,6 +1367,15 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case .unknownAction:
             sendForwardReply(reqId: reqId, response: IPCResponse(ok: false, error: "Unknown command: \(command.action)"))
         }
+    }
+
+    /// Why a remote window can't do what its host's cortlandd asks: it would
+    /// use this Mac's files. Nil when it can.
+    static func remoteRefusal(_ request: [String: JSONValue], on host: String) -> String? {
+        let action = request["action"]?.stringValue ?? ""
+        let usesFiles = action.hasPrefix("worktree_") || action.hasPrefix("extension_") || action == "verify_run"
+            || action == "show_diff" || (action == "pane_split" && request["worktree"]?.stringValue?.isEmpty == false)
+        return usesFiles ? "Not available in remote windows: files live on \(host)." : nil
     }
 
     private func openTab(title: String, for request: [String: JSONValue]) -> IPCResponse {
@@ -1600,6 +1625,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             }
             return Pending(item: item, logPath: paneSessionLog[pane.id])
         }
+        // A host's repositories and logs can't be read from here.
+        if RemoteWindow.current != nil {
+            completion(IPCResponse(result: IPCResult(agents: pending.map(\.item))))
+            return
+        }
         // The repository and the last reply mean git and reading the log.
         DispatchQueue.global(qos: .userInitiated).async {
             let maxLastMessage = 8000
@@ -1688,8 +1718,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 completion(IPCResponse(ok: false, error: SandboxCaller.paneRefusal))
                 return
             }
-            switch SandboxCaller.directory(for: sandboxedCaller.sandbox, requested: cwd,
-                                           fallback: context.pane.resolvedWorkingDirectory() ?? "", home: NSHomeDirectory()) {
+            switch directory(for: sandboxedCaller, requested: cwd, fallback: context.pane.resolvedWorkingDirectory() ?? "") {
             case .success(let folder): cwd = folder
             case .failure(let refusal):
                 completion(IPCResponse(ok: false, error: refusal.message))
@@ -2084,6 +2113,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// anything else is ignored, except that a reset (SessionStart) without one
     /// still ends the old session.
     private func noteSession(paneID: UUID, logPath: String?, agent: String?, isReset: Bool) {
+        guard RemoteWindow.current == nil else { return }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let live = Set(host?.automationTabs.flatMap { $0.panes.map(\.id) } ?? []).union(headless.paneIDs)
         paneSessionLog = paneSessionLog.filter { $0.key == paneID || live.contains($0.key) }

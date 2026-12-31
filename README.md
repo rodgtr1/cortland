@@ -751,6 +751,36 @@ To turn it off and run terminals inside the app, start Cortland with
 CORTLAND_DAEMON_PANES 0` sets it until you log out). A build run from `.build`
 leaves it off unless that variable is `1`.
 
+### Remote hosts
+
+Cortland can open a window whose terminals and agents run on a Linux machine
+you reach with `ssh`:
+
+```sh
+/Applications/Cortland.app/Contents/MacOS/Cortland --remote buildbox
+```
+
+Or choose **Connect to Remote Host** in the command palette, which lists the
+hosts in `~/.ssh/config` and those in `config.toml`:
+
+```toml
+[[remote.hosts]]
+name = "buildbox"
+host = "alice@buildbox.local"
+remote_bin = "/usr/bin/cortlandd"  # when it isn't on the host's PATH
+```
+
+The host needs `cortlandd`, which comes with Cortland for Linux, and `ssh` must
+connect without asking for anything. Each host has one window, with its own
+icon in the Dock. Closing it leaves everything on the host running, whatever
+`keep_running_on_quit` says, and opening it again brings back the tabs and
+splits. Closing a pane or tab ends what runs in it.
+
+Panes, the Agents panel, notifications and edit approvals work as they do
+locally. The Files, Search, Changes and Queue panels, the editor, Quick Open,
+session recall, checks, and pasting or dropping images aren't available in a
+remote window.
+
 ## Remote control
 
 `cortland-api` lets an app on your phone, a homelab service, or a script

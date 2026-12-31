@@ -24,6 +24,8 @@ final class DaemonControlClient {
     var onDisconnect: (() -> Void)?
 
     private var connection: DaemonControlConnection?
+    /// Counts `detach`es: an `attach(to:)` that answers after one is let go.
+    private var attempt = 0
 
     /// Connects to `cortlandd`, performs `Hello`/`HelloAck` and
     /// `WindowAttach`/`WindowAttachAck` within `timeout` seconds.
@@ -47,8 +49,7 @@ final class DaemonControlClient {
         lastError = nil
         snapshot = [:]
 
-        let result = DaemonControlConnection.performAttach(
-            launcher: launcher,
+        let request = WindowAttachRequest(
             controlSocketPath: controlSocketPath,
             configPath: configPath,
             sessionAutoApprove: sessionAutoApprove,
@@ -58,37 +59,76 @@ final class DaemonControlClient {
             shimDirectoryPath: shimDirectoryPath,
             initialTasks: initialTasks,
             initialParentOf: initialParentOf,
-            timeout: timeout
+            // Leaves a headless session's checks to cortlandd, even while showing it.
+            headlessChecks: true
         )
-        switch result {
+        switch DaemonControlConnection.performAttach(.local(launcher), request, timeout: timeout) {
         case .failure(let error):
             lastError = error.description
             return false
         case .success(let attached):
-            isAttached = true
-            ownsControlSocket = true
-            ownsTasks = attached.ownsTasks
-            snapshot = attached.snapshot
-            runsHeadlessChecks = attached.capabilities.contains("headless_checks")
-            let conn = attached.connection
-            connection = conn
-            conn.startAsyncIO(
-                onFrame: { [weak self] message in
-                    MainActor.assumeIsolated {
-                        self?.handleIncoming(message)
-                    }
-                },
-                onDisconnect: { [weak self] in
-                    MainActor.assumeIsolated {
-                        self?.handleDisconnected()
-                    }
-                }
-            )
+            take(attached)
             return true
         }
     }
 
+    /// Attaches a remote window to its host, off the main thread. On success
+    /// `link` has the token its panes need.
+    func attach(to link: RemoteLink, _ request: WindowAttachRequest, timeout: TimeInterval = 5,
+                then: @escaping @MainActor @Sendable (WindowAttachError?) -> Void) {
+        detach()
+        lastError = nil
+        snapshot = [:]
+        daemonUpgrading = false
+        let attempt = attempt
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = DaemonControlConnection.performAttach(.remote(link), request, timeout: timeout)
+            DispatchQueue.main.async {
+                guard let self, self.attempt == attempt else {
+                    if case .success(let attached) = result { attached.connection.close() }
+                    return
+                }
+                switch result {
+                case .failure(let error):
+                    self.lastError = error.description
+                    then(error)
+                case .success(let attached):
+                    link.windowToken = attached.ack.windowToken
+                    self.take(attached)
+                    // Its host's tasks, never this Mac's.
+                    self.ownsTasks = true
+                    then(nil)
+                }
+            }
+        }
+    }
+
+    private func take(_ attached: DaemonControlConnection.Attached) {
+        isAttached = true
+        ownsControlSocket = attached.ack.ownsControlSocket
+        ownsTasks = attached.ownsTasks
+        snapshot = attached.ack.snapshot ?? [:]
+        runsHeadlessChecks = attached.ack.capabilities?.contains("headless_checks") == true
+        let conn = attached.connection
+        connection = conn
+        conn.startAsyncIO(
+            onFrame: { [weak self, weak conn] message in
+                MainActor.assumeIsolated {
+                    guard let self, let conn, self.connection === conn else { return }
+                    self.handleIncoming(message)
+                }
+            },
+            onDisconnect: { [weak self, weak conn] in
+                MainActor.assumeIsolated {
+                    guard let self, let conn, self.connection === conn else { return }
+                    self.handleDisconnected()
+                }
+            }
+        )
+    }
+
     func detach() {
+        attempt += 1
         let old = connection
         connection = nil
         isAttached = false
@@ -133,18 +173,22 @@ final class DaemonControlClient {
     }
 }
 
+/// Why a window couldn't attach.
+nonisolated struct WindowAttachError: Error, CustomStringConvertible {
+    let description: String
+    /// Another window has it.
+    var alreadyAttached = false
+    /// The protocol a cortlandd speaks that this Cortland doesn't.
+    var otherProtocol: Int?
+}
+
 // MARK: - Non-isolated socket transport
 
 private nonisolated final class DaemonControlConnection: @unchecked Sendable {
-    struct AttachError: Error, CustomStringConvertible {
-        let description: String
-    }
-
     struct Attached {
         let connection: DaemonControlConnection
-        let snapshot: [String: JSONValue]
+        let ack: WindowAttachAck
         let ownsTasks: Bool
-        let capabilities: [String]
     }
 
     private let readQueue = DispatchQueue(label: "app.cortland.daemon.control.read", qos: .userInitiated)
@@ -165,27 +209,16 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
         close()
     }
 
-    static func performAttach(
-        launcher: DaemonLauncher,
-        controlSocketPath: String?,
-        configPath: String?,
-        sessionAutoApprove: Bool,
-        windowEnv: [String]?,
-        termProgramVersion: String?,
-        approvalModeFilePath: String?,
-        shimDirectoryPath: String?,
-        initialTasks: [JSONValue]?,
-        initialParentOf: [String: String]?,
-        timeout: TimeInterval
-    ) -> Result<Attached, AttachError> {
+    static func performAttach(_ link: DaemonLink, _ request: WindowAttachRequest,
+                              timeout: TimeInterval) -> Result<Attached, WindowAttachError> {
         let deadline = Date().addingTimeInterval(max(0.1, timeout))
         func remaining() -> TimeInterval { max(0.001, deadline.timeIntervalSinceNow) }
 
         let fd: Int32
         do {
-            fd = try launcher.connect(timeout: remaining()).fd
+            fd = try link.connect(timeout: remaining())
         } catch {
-            return .failure(AttachError(description: "cannot connect to cortlandd: \(error)"))
+            return .failure(WindowAttachError(description: "cannot connect to cortlandd: \(error)"))
         }
 
         // Non-blocking for all bounded poll-based startup I/O so a silent daemon
@@ -193,9 +226,9 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         var decoder = DaemonFrameDecoder()
 
-        func fail(_ reason: String) -> Result<Attached, AttachError> {
+        func fail(_ reason: String, alreadyAttached: Bool = false, otherProtocol: Int? = nil) -> Result<Attached, WindowAttachError> {
             Darwin.close(fd)
-            return .failure(AttachError(description: reason))
+            return .failure(WindowAttachError(description: reason, alreadyAttached: alreadyAttached, otherProtocol: otherProtocol))
         }
 
         guard writeMessage(.hello(version: DaemonProtocol.protocolVersion), to: fd, deadline: deadline) else {
@@ -206,23 +239,16 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
             return fail("did not receive HelloAck")
         }
         guard helloAck.ok, helloAck.serverVersion >= 2 else {
-            return fail(helloAck.error ?? "incompatible cortlandd version")
+            let version = Int(helloAck.serverVersion)
+            return fail(helloAck.error ?? "incompatible cortlandd version",
+                        otherProtocol: version == Int(DaemonProtocol.protocolVersion) ? nil : version)
         }
 
-        let attachReq = WindowAttachRequest(
-            controlSocketPath: controlSocketPath,
-            configPath: configPath,
-            sessionAutoApprove: sessionAutoApprove,
-            windowEnv: windowEnv,
-            termProgramVersion: termProgramVersion,
-            approvalModeFilePath: approvalModeFilePath,
-            shimDirectoryPath: shimDirectoryPath,
-            initialTasks: initialTasks,
-            initialParentOf: initialParentOf,
-            // Leaves a headless session's checks to cortlandd, even while showing it.
-            headlessChecks: true
-        )
-        guard writeMessage(.windowAttach(attachReq), to: fd, deadline: deadline) else {
+        if link.remote != nil, let theirs = helloAck.buildId, theirs != DaemonBuild.id() {
+            Log.info("The host's cortlandd is build \(theirs); this Cortland is \(DaemonBuild.id())", category: "daemon")
+        }
+
+        guard writeMessage(.windowAttach(request), to: fd, deadline: deadline) else {
             return fail("failed to send WindowAttach")
         }
         guard let ackFrame = readFrame(from: fd, decoder: &decoder, deadline: deadline) else {
@@ -236,17 +262,16 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
             return fail("unexpected frame in response to WindowAttach")
         }
         guard ack.ok else {
-            return fail(ack.error ?? "WindowAttach rejected")
+            return fail(ack.error ?? "WindowAttach rejected", alreadyAttached: ack.alreadyAttached == true)
         }
-        guard ack.ownsControlSocket else {
+        guard ack.ownsControlSocket || link.remote != nil else {
             return fail("cortlandd does not own control socket")
         }
 
         let snap = ack.snapshot ?? [:]
         let daemonOwnsTasks = ack.ownsTasks == true || (snap["tasks"] != nil && snap["parentOf"] != nil)
         let conn = DaemonControlConnection(fd: fd, decoder: decoder)
-        return .success(Attached(connection: conn, snapshot: snap, ownsTasks: daemonOwnsTasks,
-                                 capabilities: ack.capabilities ?? []))
+        return .success(Attached(connection: conn, ack: ack, ownsTasks: daemonOwnsTasks))
     }
 
     func startAsyncIO(

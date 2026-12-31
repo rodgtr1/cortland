@@ -10,7 +10,7 @@ struct PaneTelemetry: Equatable {
 }
 
 class TabModel: Identifiable {
-    let id = UUID()
+    let id: UUID
     var title: String = "Terminal"
     var isActive: Bool = false
     var isDirty: Bool = false
@@ -69,7 +69,8 @@ class TabModel: Identifiable {
 
     /// A new tab starts with one pane. A restored tab passes false and adds
     /// its saved panes itself, so no pane is made only to be thrown away.
-    init(createInitialPane: Bool = true) {
+    init(id: UUID = UUID(), createInitialPane: Bool = true) {
+        self.id = id
         if createInitialPane {
             panes.append(PaneModel())
         }

@@ -480,7 +480,7 @@ final class AgentDashboardViewController: NSViewController {
     /// Computes `pane`'s files on the snapshot queue, after any snapshot its
     /// turn queued, then stores them and reloads.
     private func recomputeTurnFiles(for pane: PaneModel) {
-        guard let cwd = pane.resolvedWorkingDirectory() else { return }
+        guard RemoteWindow.current == nil, let cwd = pane.resolvedWorkingDirectory() else { return }
         let paneID = pane.id
         let turnStartedAt = pane.terminalViewController?.turnSnapshotRequestedAt
         let finishedAt = pane.agentStateChangedAt

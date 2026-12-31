@@ -141,7 +141,8 @@ public struct Config: Codable {
         // Create default config if doesn't exist
         let fileURL = URL(fileURLWithPath: expandedPath)
         if !FileManager.default.fileExists(atPath: expandedPath) {
-            createDefaultConfig(at: fileURL)
+            // A file made by a remote window would pass for a first run that's over.
+            if RemoteWindow.current == nil { createDefaultConfig(at: fileURL) }
             return Config()
         }
 

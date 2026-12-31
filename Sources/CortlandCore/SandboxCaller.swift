@@ -96,14 +96,16 @@ public enum SandboxCaller {
 
     /// Where a pane a sandboxed caller opens starts: the folder it asked for,
     /// which must be in its workspace, else `fallback` if that is, else the
-    /// workspace (the home folder without one).
+    /// workspace (the home folder without one). `realPath` finds where a path
+    /// leads, unless the folders are on another machine.
     public static func directory(
-        for caller: PaneLaunch.SandboxState, requested: String?, fallback: String, home: String
+        for caller: PaneLaunch.SandboxState, requested: String?, fallback: String, home: String,
+        realPath: (String) -> String = { Sandbox.realPath($0) }
     ) -> Result<String, Refusal> {
         func inside(_ path: String) -> String? {
             guard let workspace = caller.workspace, path.hasPrefix("/") else { return nil }
-            let real = Sandbox.realPath(path)
-            return Sandbox.isWithin(real, Sandbox.realPath(workspace)) ? real : nil
+            let real = realPath(path)
+            return Sandbox.isWithin(real, realPath(workspace)) ? real : nil
         }
         if let requested, !requested.isEmpty {
             if let folder = inside(requested) { return .success(folder) }

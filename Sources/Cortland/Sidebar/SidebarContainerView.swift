@@ -56,7 +56,7 @@ extension SidebarContainerDelegate {
 class SidebarContainerView: NSView {
     weak var delegate: SidebarContainerDelegate?
 
-    private(set) var currentPanel: SidebarPanel = .files
+    private(set) var currentPanel: SidebarPanel = RemoteWindow.current == nil ? .files : .agents
     private var isVisible: Bool = true
 
     /// Panels are created lazily: each controller — and its FSEvents watcher
@@ -104,6 +104,8 @@ class SidebarContainerView: NSView {
     nonisolated(unsafe) private var scopeObserver: NSObjectProtocol?
     /// `[queue] enabled`: the Queue panel and its badge only while on.
     private(set) var queueEnabled = false
+    /// Set in a remote window, whose files and queue aren't on this Mac.
+    private let remote = RemoteWindow.current
 
     private var headerHeightConstraint: NSLayoutConstraint!
     private var headerView: NSView!
@@ -310,8 +312,8 @@ class SidebarContainerView: NSView {
     }
 
     private func updateHeaderChrome() {
-        let showingChanges = currentExtensionPanelID == nil && currentPanel == .changes
-        let showingQueue = currentExtensionPanelID == nil && currentPanel == .queue
+        let showingChanges = remote == nil && currentExtensionPanelID == nil && currentPanel == .changes
+        let showingQueue = remote == nil && currentExtensionPanelID == nil && currentPanel == .queue
         changesHeaderButtons?.isHidden = !showingChanges
         expandQueueButton?.isHidden = !showingQueue
         queueSwitch.isHidden = !showingQueue
@@ -374,6 +376,9 @@ class SidebarContainerView: NSView {
     /// Builds a panel controller and seeds it with the current cross-panel
     /// state (directory, hidden-files) that was pushed before it existed.
     private func makeController(for panel: SidebarPanel) -> NSViewController {
+        if let remote, panel != .agents {
+            return RemoteUnavailableViewController(text: panel == .queue ? RemoteWindow.notAvailableText : remote.filesText)
+        }
         switch panel {
         case .files:
             let fileTreeVC = FileTreeViewController()
@@ -452,6 +457,7 @@ class SidebarContainerView: NSView {
     /// `[queue] enabled`: on, the badge counts; off, the Queue panel gives way to Agents.
     func setQueueEnabled(_ on: Bool) {
         queueEnabled = on
+        guard remote == nil else { return }
         queueModel.counting = on
         queueOverview.counting = on && QueueScope.shared.all
         if on, let currentPath { queueModel.follow(directory: currentPath, paneId: currentPaneID) }
@@ -464,6 +470,7 @@ class SidebarContainerView: NSView {
     var _queueController: QueuePanelViewController? { queueHost?.here }
 
     private func queueScopeChanged() {
+        guard remote == nil else { return }
         queueOverview.counting = queueEnabled && QueueScope.shared.all
         queueAttentionChanged()
         updateHeaderChrome()
@@ -647,7 +654,7 @@ class SidebarContainerView: NSView {
             searchPanelVC.updateWorkingDirectory(path)
         }
 
-        if queueEnabled { queueModel.follow(directory: path, paneId: currentPaneID) }
+        if queueEnabled, remote == nil { queueModel.follow(directory: path, paneId: currentPaneID) }
     }
 
     func promptReturned(paneID: String, directory: String) {

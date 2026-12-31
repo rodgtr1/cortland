@@ -314,7 +314,7 @@ class PaneModel: Identifiable, Hashable {
         // Only re-resolve on an actual directory change; the shell reports a
         // title on every prompt, and most of those stay in the same directory.
         if directory != currentDirectory {
-            isInWorktree = WorkspaceResolver.linkedWorktreeRoot(from: directory) != nil
+            isInWorktree = RemoteWindow.current == nil && WorkspaceResolver.linkedWorktreeRoot(from: directory) != nil
         }
         currentDirectory = directory
         gitBranch = branch
