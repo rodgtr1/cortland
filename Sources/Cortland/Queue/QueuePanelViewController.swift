@@ -63,6 +63,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     var isAlone = false { didSet { if isAlone != oldValue { rebuild() } } }
     /// On the page: its name and a short row for each piece of work, in place of its tracks.
     var isFolded = false { didSet { if isFolded != oldValue { rebuild() } } }
+    /// On the page among others: its section is a raised panel of its own.
+    var isPanel = false { didSet { if isPanel != oldValue { rebuild() } } }
     /// Its name was clicked: fold it, or open it.
     var onFold: (() -> Void)?
     /// Pressed or let go: the page holds every repository, not only this one.
@@ -379,6 +381,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The space between the things in a section, and before each section.
     static func itemGap(wide: Bool) -> CGFloat { wide ? 14 : 12 }
     static func sectionGap(wide: Bool) -> CGFloat { wide ? 30 : 24 }
+    /// Around what's in a repository's panel, and between two panels.
+    static func panelPadding(wide: Bool) -> CGFloat { wide ? 18 : 12 }
+    static func panelGap(wide: Bool) -> CGFloat { wide ? 36 : 28 }
 
     /// A section's start: its heading, the tracks' key, or Past runs.
     static func startsSection(_ v: NSView) -> Bool {
@@ -569,20 +574,24 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     private var tracks: [Object] { (model.view["tracks"]?.arrayValue ?? []).compactMap(\.objectValue) }
 
+    /// The lines of its tracks, and the rules between them: a step up on a panel.
+    private var lineColor: NSColor { isPanel ? AppTheme.raisedBorder : AppTheme.border }
+    private func sectionRule() -> QueueDivider { isPanel ? QueueDivider(color: AppTheme.border) : QueueDivider() }
+
     /// The tracks, then the loose items.
     private func stationViews(wide: Bool) -> [NSView] {
         var out: [NSView] = []
         for (idx, t) in tracks.enumerated() {
-            if wide && idx > 0 { out.append(QueueDivider()) }
+            if wide && idx > 0 { out.append(sectionRule()) }
             out.append(makeFullWidth(wide ? wideTrackView(t) : trackView(t)))
         }
         let loose = (model.view["loose"]?.arrayValue ?? []).compactMap(\.objectValue)
         guard !loose.isEmpty else { return out }
         if wide {
-            if !out.isEmpty { out.append(QueueDivider()) }
+            if !out.isEmpty { out.append(sectionRule()) }
             out.append(makeFullWidth(wideLooseView(loose)))
         } else {
-            out.append(sectionHead("Loose items", wide: false, tip: "Items in no stack."))
+            out.append(sectionHead("Loose items", wide: false, tip: "Items in no stack.", rule: sectionRule()))
             for s in loose { out.append(stationWithFixes(s)) }
         }
         return out
@@ -637,8 +646,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The repository's name, runner and + Add, what stops things there, then
     /// its tracks and loose items; folded, its name, what stops its runner, and its rows.
     private func pageSection(wide: Bool) -> NSView {
-        let name = QueueUI.label(repoLabel, size: SidebarText.size(16), weight: .semibold, color: AppTheme.primaryText, wraps: false)
+        let name = QueueUI.label(repoLabel, size: SidebarText.size(isPanel ? 20 : 16), weight: isPanel ? .bold : .semibold,
+                                 color: AppTheme.primaryText, wraps: false)
         name.identifier = NSUserInterfaceItemIdentifier("queueSectionName")
+        name.toolTip = model.root.isEmpty ? model.directory : model.root
         // With nothing else on the page there's nothing to fold: the empty state stays.
         let folded = isFolded && !isAlone
         let fold: NSView = isAlone ? name : foldName(name, folded: folded)
@@ -646,18 +657,24 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         var head: [NSView] = [fold]
         let (rows, drafts) = folded && reads ? QueuePanel.foldedRows(model.view) : ([], 0)
         // The steps' names are over their dots, on the name's line where nothing comes between.
+        // A panel's larger name has its line to itself.
         let notes = folded ? foldedNotes() : []
-        let namesInHead = wide && !rows.isEmpty && notes.isEmpty && model.errors.isEmpty
+        let namesInHead = !isPanel && wide && !rows.isEmpty && notes.isEmpty && model.errors.isEmpty
         if folded { head = [foldedHead(fold, names: namesInHead)] }
         if acts {
             if wide {
                 let add = queueButton("+ Add", primary: model.runnerOn, wide: true) { [weak self] in self?.addItem() }
-                head = [QueueUI.headerRow(fold, QueueUI.hstack(runnerViews() + [add], spacing: 8))]
+                let right = runnerViews() + [add]
+                // A long name gives way to these, and these to the window's width.
+                if isPanel {
+                    for v in right { v.setContentCompressionResistancePriority(.init(v is NSButton ? 490 : 480), for: .horizontal) }
+                }
+                head = [QueueUI.headerRow(fold, QueueUI.hstack(right, spacing: 8))]
             } else {
                 head.append(runnerRow(plans: false))
             }
         }
-        head.append(QueueDivider())
+        head.append(sectionRule())
         let top = QueueUI.vstack(head, spacing: 8)
         for v in head where v !== name && v !== fold { v.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true }
         var out: [NSView] = [makeFullWidth(top)]
@@ -683,13 +700,20 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             out += isAlone ? [emptyState(wide: wide)] : stationViews(wide: wide)
         }
         let section = QueueUI.vstack(out, spacing: Self.itemGap(wide: wide))
-        for v in out where Self.isFullWidth(v) { v.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true }
+        let pad: CGFloat = isPanel ? Self.panelPadding(wide: wide) : 0
+        if isPanel {
+            section.wantsLayer = true
+            section.layer?.cornerRadius = 14
+            section.layer?.backgroundColor = AppTheme.raisedBackground.cgColor
+            section.edgeInsets = NSEdgeInsets(top: pad, left: pad, bottom: pad, right: pad)
+        }
+        for v in out where Self.isFullWidth(v) { v.widthAnchor.constraint(equalTo: section.widthAnchor, constant: -2 * pad).isActive = true }
         section.identifier = NSUserInterfaceItemIdentifier("queueSection-\(model.directory)")
         return section
     }
 
     private func foldName(_ name: NSTextField, folded: Bool) -> NSView {
-        QueueFoldUI.name(name, folded: folded) { [weak self] in self?.onFold?() }
+        QueueFoldUI.name(name, path: name.toolTip ?? "", folded: folded, onPanel: isPanel) { [weak self] in self?.onFold?() }
     }
 
     /// Its name, how many run there, and `names`: the steps'.
@@ -729,7 +753,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     private func foldedRows(_ rows: [QueuePanel.FoldedRow], drafts: Int, names: Bool, wide: Bool) -> NSView {
         var views: [NSView] = rows.map { row in
-            QueueFoldUI.row(row, wide: wide) { [weak self] in
+            QueueFoldUI.row(row, wide: wide, lineColor: lineColor) { [weak self] in
                 guard let self, let item = row.item ?? self.drawerTarget(row.id) else { return }
                 self.openDrawer(item)
             }
@@ -770,8 +794,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// A section's heading with a rule under it.
-    func sectionHead(_ text: String, wide: Bool, tip: String = "") -> NSView {
-        let rule = QueueDivider()
+    func sectionHead(_ text: String, wide: Bool, tip: String = "", rule: QueueDivider = QueueDivider()) -> NSView {
         let head = QueueUI.vstack([QueueUI.heading(text, wide: wide, tip: tip), rule], spacing: wide ? 8 : 6)
         rule.widthAnchor.constraint(equalTo: head.widthAnchor).isActive = true
         head.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-section-\(text)")
@@ -1901,7 +1924,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let worker = t["worker"]?.stringValue ?? ""
         if !worker.isEmpty { subParts.append(shortCommand(worker)) }
 
-        let progress = QueueProgressBar(progress: t["progress"]?.doubleValue ?? 0)
+        let progress = QueueProgressBar(progress: t["progress"]?.doubleValue ?? 0,
+                                        trackColor: isPanel ? AppTheme.border : AppTheme.border.withAlphaComponent(0.6))
         var leftItems: [NSView] = [
             QueueUI.label(title, style: .title, wide: true, weight: .semibold, wraps: true),
             QueueUI.label(subParts.joined(separator: " · "), style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true),
@@ -1971,6 +1995,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             fixes: fixTuples,
             actionButton: stationButton(s, wide: true),
             wide: true,
+            lineColor: lineColor,
             onClick: { [weak self] in self?.openDrawer(id) }
         )
         station.onDoubleClick = { [weak self] in self?.openItem(id) }
@@ -2007,10 +2032,12 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         row.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(leftCol)
         row.addSubview(rightFlow)
+        let leftWidth = leftCol.widthAnchor.constraint(equalToConstant: SidebarText.size(210))
+        leftWidth.priority = .init(490)  // gives way to the window's width
         NSLayoutConstraint.activate([
             leftCol.topAnchor.constraint(equalTo: row.topAnchor, constant: 4),
             leftCol.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-            leftCol.widthAnchor.constraint(equalToConstant: SidebarText.size(210)),
+            leftWidth,
             leftCol.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor, constant: -4),
 
             rightFlow.topAnchor.constraint(equalTo: row.topAnchor, constant: 4),
@@ -2063,7 +2090,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             if idx < stations.count - 1 {
                 let seg = NSView()
                 seg.wantsLayer = true
-                seg.layer?.backgroundColor = (s["role"]?.stringValue == "done" ? AppTheme.success.withAlphaComponent(0.65) : AppTheme.border).cgColor
+                seg.layer?.backgroundColor = (s["role"]?.stringValue == "done" ? AppTheme.success.withAlphaComponent(0.65) : lineColor).cgColor
                 seg.translatesAutoresizingMaskIntoConstraints = false
                 NSLayoutConstraint.activate([
                     seg.widthAnchor.constraint(equalToConstant: 8),

@@ -965,6 +965,209 @@ final class QueuePageTests: XCTestCase {
         XCTAssertEqual(d.of("pane_message").map { $0["text"] as? String }, ["semicolons"])
     }
 
+    // MARK: - A panel for each repository
+
+    /// Where `view` is on the page, as Auto Layout sees it: a label's frame reaches past its text.
+    private func place(_ view: NSView, _ page: QueuePageViewController) -> NSRect {
+        view.convert(view.alignmentRect(forFrame: view.bounds), to: page.view)
+    }
+    private func element(_ view: NSView, _ id: String) -> NSView? { visible(view, NSView.self).first { $0.identifier?.rawValue == id } }
+    /// The space between two places, the one above first; less than none when they overlap.
+    private func gap(_ page: QueuePageViewController, _ above: NSRect, _ below: NSRect) -> CGFloat {
+        page.view.isFlipped ? below.minY - above.maxY : above.minY - below.maxY
+    }
+    private func isCut(_ label: NSTextField) -> Bool {
+        label.alignmentRect(forFrame: label.frame).width < label.intrinsicContentSize.width - 1
+    }
+    private func fill(_ view: NSView) -> NSColor? { view.layer?.backgroundColor.flatMap(NSColor.init(cgColor:)) }
+    private func assertColor(_ a: NSColor?, _ b: NSColor, _ said: String, line: UInt = #line) {
+        guard let a = a?.usingColorSpace(.sRGB), let b = b.usingColorSpace(.sRGB) else { return XCTFail("no color: \(said)", line: line) }
+        for (x, y) in [(a.redComponent, b.redComponent), (a.greenComponent, b.greenComponent), (a.blueComponent, b.blueComponent),
+                       (a.alphaComponent, b.alphaComponent)] { XCTAssertEqual(x, y, accuracy: 0.01, said, line: line) }
+    }
+
+    /// Three repositories, one folded, in each width and theme. The theme changes while the page shows.
+    func test_pagePanelsForEachRepository() throws {
+        defer { Theme.shared.setSelection("catppuccin-mocha") }
+        for width: CGFloat in [1100, 640, 480, 300] {
+            Theme.shared.setSelection("catppuccin-mocha")
+            try? FileManager.default.removeItem(at: foldFile)
+            let d = daemon()
+            d.repos[Self.linux]!.items.append(item("qfix1", "Shorter", "running", ["fix_of": "qsig1"]))
+            let (page, _) = open(d, width: width, height: width < 620 ? 2400 : 1500)
+            try fold(page, Self.handbook)
+            for theme in ["catppuccin-mocha", "catppuccin-latte", "catppuccin-mocha"] {
+                Theme.shared.setSelection(theme)
+                settle(page)
+                let at = "\(theme) at \(width)"
+                XCTAssertEqual(page.view.bounds.width, width, "it pushes nothing wider")
+                XCTAssertEqual(sections(page), ["cortland-linux", "handbook", "orchard-api"])
+                XCTAssertEqual(foldedRoots(page), [Self.handbook])
+                let panels = try [Self.linux, Self.handbook, Self.orchard].map { try section(page, $0) }
+                let pad: CGFloat = width >= 620 ? 18 : 12
+                assertColor(fill(page.view), AppTheme.windowBackground, at)
+                for p in panels {
+                    let all = place(p, page)
+                    XCTAssertEqual(p.layer?.cornerRadius, 14)
+                    assertColor(fill(p), AppTheme.raisedBackground, at)
+                    XCTAssertNotEqual(fill(p), fill(page.view))
+                    XCTAssertTrue(all.minX > 0 && all.maxX < width, at)
+                    // Its heading: the folder, then the name, larger and heavier than a track's title.
+                    let name = try XCTUnwrap(element(p, "queueSectionName") as? NSTextField), font = try XCTUnwrap(name.font)
+                    let folder = try XCTUnwrap(element(p, "queueSectionFolder") as? NSImageView)
+                    XCTAssertNotNil(folder.image)
+                    XCTAssertEqual(font.pointSize, SidebarText.size(20))
+                    XCTAssertGreaterThan(font.pointSize, QueueTextStyle.title.size(wide: true))
+                    XCTAssertEqual(font, NSFont.systemFont(ofSize: SidebarText.size(20), weight: .bold))
+                    XCTAssertLessThanOrEqual(place(folder, page).maxX, place(name, page).minX)
+                    XCTAssertFalse(isCut(name), "\(name.stringValue) \(at)")
+                    assertColor(name.textColor, AppTheme.primaryText, at)
+                    // All of it is inside the padding, whole, and nothing runs into anything else.
+                    let inside = all.insetBy(dx: pad - 1, dy: pad - 1)
+                    let labels = visible(p, NSTextField.self).filter { !$0.stringValue.isEmpty }
+                    let shown: [NSView] = labels + visible(p, QueueActionButton.self) + [folder]
+                    XCTAssertGreaterThan(shown.count, 4)
+                    func says(_ v: NSView) -> String { (v as? NSTextField)?.stringValue ?? (v as? NSButton)?.title ?? "folder" }
+                    for (i, a) in shown.enumerated() {
+                        let box = place(a, page)
+                        XCTAssertTrue(inside.contains(box), "\(says(a)) \(at): \(box) in \(inside)")
+                        for b in shown[(i + 1)...] {
+                            XCTAssertFalse(box.insetBy(dx: 1, dy: 1).intersects(place(b, page).insetBy(dx: 1, dy: 1)), "\(says(a)) / \(says(b)) \(at)")
+                        }
+                    }
+                    for l in labels where l.lineBreakMode == .byWordWrapping {
+                        let needs = try XCTUnwrap(l.cell).cellSize(forBounds: NSRect(x: 0, y: 0, width: l.frame.width, height: 10_000))
+                        XCTAssertGreaterThanOrEqual(l.frame.height, needs.height - 1, "\(l.stringValue) \(at)")
+                    }
+                    XCTAssertEqual(all.width, place(panels[0], page).width)
+                }
+                for (a, b) in zip(panels, panels.dropFirst()) {
+                    XCTAssertGreaterThanOrEqual(gap(page, place(a, page), place(b, page)), 1.5 * pad, at)
+                }
+                // The runner and + Add, on the heading's right where there's room.
+                if width >= 620 {
+                    let name = place(try XCTUnwrap(element(panels[0], "queueSectionName")), page), add = place(try button(panels[0], "+ Add"), page)
+                    XCTAssertTrue(add.minY < name.maxY && add.maxY > name.minY)
+                    XCTAssertEqual(place(panels[0], page).maxX - add.maxX, pad, accuracy: 1)
+                }
+                // The folded one is shorter.
+                XCTAssertLessThan(panels[1].frame.height, panels[0].frame.height)
+                XCTAssertEqual(visible(panels[1], QueueActionButton.self).count, 0)
+                // Its rules step up; status colors are the theme's own, as they were.
+                for p in panels {
+                    let rules = visible(p, QueueDivider.self)
+                    XCTAssertFalse(rules.isEmpty)
+                    for rule in rules { assertColor(fill(rule), AppTheme.border, at) }
+                }
+                let status = try XCTUnwrap(visible(panels[1], NSTextField.self).first { $0.identifier?.rawValue == "queueRowStatus" })
+                assertColor(status.textColor, AppTheme.accent, at)
+                // The cards and the legend are on the page itself.
+                let key = element(page.view, "queueFullWidth-key")
+                XCTAssertEqual(key != nil, width >= 620)
+                for out in cards(page) + [key].compactMap({ $0 }) {
+                    for p in panels {
+                        XCTAssertFalse(out.isDescendant(of: p))
+                        XCTAssertFalse(place(out, page).intersects(place(p, page)), at)
+                    }
+                }
+            }
+        }
+    }
+
+    func test_pagePanelsLeavePastRunsOut() throws {
+        let (page, _) = open(daemon(), height: 1500)
+        let last = try section(page, Self.orchard)
+        let closed = try button(page.view, "▸ Past runs (4)")
+        XCTAssertGreaterThan(gap(page, place(last, page), place(closed, page)), 0)
+        press(page, closed)
+        let panel = try section(page, Self.orchard)  // made anew
+        let runs = visible(page.view, NSTextField.self).filter { $0.stringValue.contains(" · 2026-12-") }
+        XCTAssertEqual(runs.count, 3)
+        for run in try runs + [button(page.view, "▾ Past runs (4)")] {
+            XCTAssertGreaterThan(gap(page, place(panel, page), place(run, page)), 0)
+            for repo in page.repos { XCTAssertFalse(run.isDescendant(of: repo.panel.parts.section!)) }
+        }
+    }
+
+    /// One repository's section is as it was. With a second both have a panel, until that one goes.
+    func test_pageWithOneRepositoryHasNoPanel() throws {
+        let d = daemon(), handbook = d.repos[Self.handbook]!
+        d.repos = [Self.linux: d.repos[Self.linux]!]
+        for width: CGFloat in [1000, 420] {
+            let (page, _) = open(d, width: width)
+            func isPlain() throws -> Bool {
+                let s = try section(page, Self.linux), name = try XCTUnwrap(element(s, "queueSectionName") as? NSTextField)
+                let fold = try XCTUnwrap(element(s, "queueFold"))
+                return fill(s) == nil && element(s, "queueSectionFolder") == nil && place(fold, page).minX == place(s, page).minX
+                    && name.font == NSFont.systemFont(ofSize: SidebarText.size(16), weight: .semibold)
+            }
+            XCTAssertTrue(try isPlain())
+            try fold(page, Self.linux)
+            XCTAssertTrue(try isPlain(), "folded")
+            try fold(page, Self.linux)
+            d.repos[Self.handbook] = handbook
+            changed(page, Self.handbook)
+            XCTAssertEqual(sections(page).count, 2)
+            XCTAssertFalse(try isPlain())
+            XCTAssertNotNil(element(try section(page, Self.handbook), "queueSectionFolder"))
+            settle(page)  // the new one's reads no longer wait either
+            d.repos[Self.handbook] = nil
+            changed(page, Self.handbook)
+            XCTAssertEqual(sections(page).count, 1)
+            XCTAssertTrue(try isPlain())
+        }
+    }
+
+    func test_pageElidesALongName() throws {
+        let long = "a-repository-whose-Name-goes-on-for-much-longer-than-any-heading-on-this-page-could-ever-have-room-to-show-whole-beside-its-runner"
+        let root = "/r/" + long
+        for width: CGFloat in [1100, 640, 480, 300] {
+            for folded in [false, true] {
+                try? FileManager.default.removeItem(at: foldFile)
+                let d = daemon(), at = "\(width), folded: \(folded)"
+                d.repos = [root: d.repos[Self.linux]!, Self.handbook: d.repos[Self.handbook]!]
+                let (page, _) = open(d, root, width: width, height: 1500)
+                if folded { try fold(page, root) }
+                XCTAssertEqual(page.view.bounds.width, width, "it pushes nothing wider: \(at)")
+                let s = try section(page, root), name = try XCTUnwrap(element(s, "queueSectionName") as? NSTextField)
+                XCTAssertEqual(name.stringValue, long, "as its folder is written")
+                XCTAssertTrue(isCut(name), at)
+                XCTAssertEqual(name.lineBreakMode, .byTruncatingTail)
+                XCTAssertGreaterThan(name.frame.width, 100, at)
+                XCTAssertTrue(place(s, page).contains(place(name, page)), at)
+                let others: [NSView] = visible(s, QueueActionButton.self) + visible(s, NSTextField.self).filter { $0 !== name && !$0.stringValue.isEmpty }
+                for other in others { XCTAssertFalse(place(other, page).insetBy(dx: 1, dy: 1).intersects(place(name, page)), at) }
+                if width >= 620, !folded {
+                    let add = place(try button(s, "+ Add"), page), its = place(name, page)
+                    XCTAssertTrue(add.minX > its.maxX && add.minY < its.maxY && add.maxY > its.minY, at)
+                    let runs = try XCTUnwrap(visible(s, NSTextField.self).first { $0.stringValue.hasPrefix("2 running") })
+                    XCTAssertFalse(isCut(runs), "the name gives way, not the runner")
+                }
+                // The part that folds is over the name, and both say the whole path.
+                let fold = try XCTUnwrap(element(s, "queueFold"))
+                XCTAssertTrue(name.isDescendant(of: fold))
+                XCTAssertEqual(fold.toolTip, root)
+                XCTAssertEqual(name.toolTip, root)
+            }
+        }
+    }
+
+    /// A page is laid out for a wide window before it has its size: that mustn't hold a narrow one open.
+    func test_aWidePanelPushesNothingWider() throws {
+        let (page, _) = open(daemon())
+        let panel = try section(page, Self.linux), box = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 1000))
+        _ = try button(panel, "Pause runner")
+        panel.removeFromSuperview()
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(panel)
+        // As firm as a window's size.
+        let width = panel.widthAnchor.constraint(equalToConstant: 200)
+        width.priority = .windowSizeStayPut
+        width.isActive = true
+        box.layoutSubtreeIfNeeded()
+        XCTAssertEqual(panel.frame.width, 200)
+    }
+
     // MARK: - The sidebar and the badge
 
     private final class Badge: NSObject, SidebarContainerDelegate {
@@ -1099,6 +1302,25 @@ final class QueuePageTests: XCTestCase {
             let (narrow, _) = open(d, Self.orchard, width: 420, height: 1400)
             XCTAssertEqual(narrow.view.bounds.width, 420)
             try save(narrow.view, "fold-narrow-\(theme)")
+        }
+    }
+
+    /// Three repositories, one folded: the same page as its theme changes.
+    func test_picturesOfThePanels() throws {
+        defer { Theme.shared.setSelection("catppuccin-mocha") }
+        Theme.shared.setSelection("catppuccin-mocha")
+        let d = daemon()
+        d.repos[Self.linux]!.items.append(item("qfix1", "Shorter", "running", ["fix_of": "qsig1"]))
+        for (name, width, height) in [("panels", 1100, 1250), ("panels-narrow", 420, 1650)] as [(String, CGFloat, CGFloat)] {
+            try? FileManager.default.removeItem(at: foldFile)
+            let (page, _) = open(d, width: width, height: height)
+            try fold(page, Self.orchard)
+            for theme in ["catppuccin-mocha", "catppuccin-latte"] {
+                Theme.shared.setSelection(theme)
+                page.view.window?.appearance = NSAppearance(named: Theme.shared.palette.isLight ? .aqua : .darkAqua)
+                settle(page)
+                try save(page.view, "\(name)-\(theme)")
+            }
         }
     }
 }
