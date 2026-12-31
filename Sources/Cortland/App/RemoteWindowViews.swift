@@ -53,13 +53,14 @@ final class RemoteHostPill: NSView {
         // Not over a first connection, which has its own Try again.
         menu?.items.first?.isEnabled = switch state {
         case .connected, .reconnecting: true
-        case .connecting, .failed: false
+        case .connecting, .failed, .paused: false
         }
         let status = switch state {
         case .connecting: "connecting"
         case .reconnecting: "reconnecting"
         case .connected: "connected"
         case .failed: "not connected"
+        case .paused: "paused"
         }
         toolTip = "\(label.stringValue): \(status)"
         setAccessibilityLabel("Remote host \(label.stringValue), \(status)")
@@ -84,19 +85,24 @@ final class RemoteHostPill: NSView {
     }
 }
 
-/// Across the top of a remote window that has lost its host.
+/// Across the top of a remote window that has lost its host, or whose sessions
+/// another window has.
 final class RemoteDisconnectedBanner: NSView {
     var onReconnect: () -> Void = {}
+    var onTakeBack: () -> Void = {}
+    var onClose: () -> Void = {}
 
-    let label: NSTextField
-    /// What ssh says the person has to see to.
+    let label = NSTextField(wrappingLabelWithString: "")
+    /// What ssh says the person has to see to, or why taking back failed.
     let note = NSTextField(wrappingLabelWithString: "")
     private(set) var reconnect: NSButton!
+    private(set) var takeBack: NSButton!
+    private(set) var close: NSButton!
+    private var isPaused = false
     private let line = NSView()
     private var themeObserver: ThemeObserver?
 
-    init(text: String) {
-        label = NSTextField(wrappingLabelWithString: text)
+    init() {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
@@ -107,15 +113,20 @@ final class RemoteDisconnectedBanner: NSView {
         note.maximumNumberOfLines = 6
         for text in [label, note] { text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         reconnect = NSButton(title: "Reconnect Now", target: self, action: #selector(reconnectClicked))
-        reconnect.controlSize = .small
-        reconnect.refusesFirstResponder = true
-        reconnect.setContentCompressionResistancePriority(.required, for: .horizontal)
+        takeBack = NSButton(title: "Take back here", target: self, action: #selector(takeBackClicked))
+        close = NSButton(title: "Close window", target: self, action: #selector(closeClicked))
+        let buttons = NSStackView(views: [reconnect, takeBack, close])
+        for button in [reconnect!, takeBack!, close!] {
+            button.controlSize = .small
+            button.refusesFirstResponder = true
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
         let texts = NSStackView(views: [label, note])
         texts.orientation = .vertical
         texts.alignment = .leading
         texts.spacing = 3
         line.wantsLayer = true
-        for view in [texts, reconnect!, line] {
+        for view in [texts, buttons, line] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -123,9 +134,9 @@ final class RemoteDisconnectedBanner: NSView {
             texts.topAnchor.constraint(equalTo: topAnchor, constant: 8),
             texts.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
             texts.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            texts.trailingAnchor.constraint(lessThanOrEqualTo: reconnect.leadingAnchor, constant: -12),
-            reconnect.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            reconnect.centerYAnchor.constraint(equalTo: centerYAnchor),
+            texts.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -12),
+            buttons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            buttons.centerYAnchor.constraint(equalTo: centerYAnchor),
             line.leadingAnchor.constraint(equalTo: leadingAnchor),
             line.trailingAnchor.constraint(equalTo: trailingAnchor),
             line.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -138,10 +149,29 @@ final class RemoteDisconnectedBanner: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func show(_ state: RemoteWindow.State) {
-        guard case .reconnecting(let text) = state else { return isHidden = true }
-        note.stringValue = text ?? ""
-        note.isHidden = text == nil
+    func show(_ state: RemoteWindow.State, host: RemoteWindow) {
+        let problem: String?
+        switch state {
+        case .connecting, .connected, .failed:
+            return isHidden = true
+        case .reconnecting(let text):
+            isPaused = false
+            label.stringValue = host.disconnectedText
+            problem = text
+        case .paused(let pause):
+            isPaused = true
+            label.stringValue = host.text(for: pause)
+            problem = pause.problem
+            takeBack.isHidden = pause.by == nil
+            takeBack.isEnabled = !pause.isTakingBack
+            takeBack.title = pause.isTakingBack ? "Taking back…" : "Take back here"
+        }
+        reconnect.isHidden = isPaused
+        if !isPaused { takeBack.isHidden = true }
+        close.isHidden = !isPaused
+        note.stringValue = problem ?? ""
+        note.isHidden = problem == nil
+        applyColors()
         isHidden = false
     }
 
@@ -150,22 +180,26 @@ final class RemoteDisconnectedBanner: NSView {
 
     private func applyColors() {
         layer?.backgroundColor = AppTheme.buttonBackground.cgColor
-        line.layer?.backgroundColor = AppTheme.error.cgColor
+        line.layer?.backgroundColor = (isPaused ? AppTheme.warning : AppTheme.error).cgColor
         label.textColor = AppTheme.primaryText
         note.textColor = AppTheme.primaryText
     }
 
     @objc private func reconnectClicked() { onReconnect() }
+    @objc private func takeBackClicked() { onTakeBack() }
+    @objc private func closeClicked() { onClose() }
 }
 
 /// Over a remote window's panes until it has first connected.
 final class RemoteFailureView: NSView {
     var onRetry: () -> Void = {}
+    var onTakeOver: () -> Void = {}
     var onClose: () -> Void = {}
 
     let title = RemoteFailureView.label(size: 15, weight: .semibold)
     let detail = RemoteFailureView.label(size: 12)
     private(set) var retry: NSButton!
+    private(set) var takeOver: NSButton!
     private(set) var close: NSButton!
     private let card = NSView()
     private let spinner = NSProgressIndicator()
@@ -178,8 +212,11 @@ final class RemoteFailureView: NSView {
         wantsLayer = true
         retry = NSButton(title: "Try again", target: self, action: #selector(retryClicked))
         retry.keyEquivalent = "\r"
+        // No key: only a click takes over.
+        takeOver = NSButton(title: "Take over here", target: self, action: #selector(takeOverClicked))
+        takeOver.refusesFirstResponder = true
         close = NSButton(title: "Close window", target: self, action: #selector(closeClicked))
-        buttons = NSStackView(views: [close, retry])
+        buttons = NSStackView(views: [close, retry, takeOver])
         detail.isSelectable = true
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -212,7 +249,7 @@ final class RemoteFailureView: NSView {
 
     func show(_ state: RemoteWindow.State, host: RemoteWindow) {
         switch state {
-        case .connected, .reconnecting:
+        case .connected, .reconnecting, .paused:
             isHidden = true
         case .connecting:
             isHidden = false
@@ -227,6 +264,13 @@ final class RemoteFailureView: NSView {
             title.stringValue = text.title
             detail.stringValue = text.detail
             detail.isHidden = text.detail.isEmpty
+            let (isTaken, canTakeOver) = switch failure {
+            case .alreadyAttached(let label): (true, label != nil)
+            default: (false, false)
+            }
+            retry.isHidden = isTaken
+            takeOver.isHidden = !canTakeOver
+            close.title = canTakeOver ? "Cancel" : "Close window"
             buttons.isHidden = false
             spinner.isHidden = true
             spinner.stopAnimation(nil)
@@ -255,6 +299,7 @@ final class RemoteFailureView: NSView {
     }
 
     @objc private func retryClicked() { onRetry() }
+    @objc private func takeOverClicked() { onTakeOver() }
     @objc private func closeClicked() { onClose() }
 }
 

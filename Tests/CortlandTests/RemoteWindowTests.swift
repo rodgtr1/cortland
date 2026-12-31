@@ -48,6 +48,10 @@ final class RemoteWindowTests: XCTestCase {
         private var connections: [String: Int32] = [:]
         private var approvals: [JSONValue] = []
         var refusal: WindowAttachAck?
+        /// Another window that has the sessions, and the token of the one here.
+        private var owner: String?
+        private var tokens = 1
+        private var control: Int32?
         var version = DaemonProtocol.protocolVersion
         var pid = 4242
 
@@ -68,13 +72,34 @@ final class RemoteWindowTests: XCTestCase {
         func ask(_ list: [JSONValue]) { lock.withLock { approvals = list } }
         /// Closes one pane's connection.
         func hangUp(_ id: String) { lock.withLock { _ = connections[id].map { shutdown($0, SHUT_RDWR) } } }
+        /// Another window is attached, which this one was never told.
+        func give(to label: String?) {
+            lock.withLock {
+                owner = label
+                tokens += 1
+            }
+        }
+        /// Another window takes over: this one is told, then its connections close.
+        func takeAway(by label: String) {
+            give(to: label)
+            lock.withLock {
+                let event = DaemonMessage.stateEvent([
+                    "kind": .string("window_displaced"), "by": .object(["label": .string(label), "remote": .bool(true)]), "atMs": .number(1)
+                ])
+                if let control, let bytes = try? event.encoded() { _ = writeAll(control, bytes) }
+                for fd in connections.values + [control].compactMap({ $0 }) { shutdown(fd, SHUT_RDWR) }
+            }
+        }
         var ids: [String] { lock.withLock { sessions.map(\.sessionId) } }
 
         /// Each connection has a thread of its own, which knows its session.
         @Sendable func serve(_ fd: Int32) {
             Thread.current.threadDictionary["fd"] = fd
             daemon.serve(fd)
-            lock.withLock { connections = connections.filter { $0.value != fd } }
+            lock.withLock {
+                connections = connections.filter { $0.value != fd }
+                if control == fd { control = nil }
+            }
         }
 
         private func connect(to id: String) {
@@ -87,12 +112,24 @@ final class RemoteWindowTests: XCTestCase {
             switch message {
             case .hello:
                 return [.helloAck(HelloAck(serverVersion: version, ok: true, text: LinuxDaemonStandIn.build))]
-            case .windowAttach:
+            case .windowAttach(let request):
                 if let refusal { return [.windowAttachAck(refusal)] }
+                if let owner, request.takeover != true {
+                    var ack = WindowAttachAck(ok: false, ownsControlSocket: false, error: "Another window is already attached")
+                    (ack.alreadyAttached, ack.supportsTakeover) = (true, true)
+                    ack.attachedWindow = AttachedWindow(label: owner, remote: true, attachedAtMs: 1)
+                    return [.windowAttachAck(ack)]
+                }
+                control = Thread.current.threadDictionary["fd"] as? Int32
                 var ack = WindowAttachAck(ok: true, ownsControlSocket: false, ownsTasks: true, snapshot: [
                     "approvals": .array(approvals), "approvalMode": .string("ask"), "sandboxApprovalMode": .string("ask")
                 ], capabilities: ["headless_checks"])
-                ack.windowToken = "token-1"
+                ack.windowToken = "token-\(tokens)"
+                if let owner {
+                    ack.displacedPrevious = true
+                    ack.previousWindow = AttachedWindow(label: owner, remote: true)
+                }
+                owner = nil
                 return [.windowAttachAck(ack)]
             case .list:
                 return [.sessionList(SessionList(sessions: sessions, tabLayouts: layouts))]
@@ -103,6 +140,11 @@ final class RemoteWindowTests: XCTestCase {
                 connect(to: id)
                 return [.spawned(SpawnedReply(ok: true, sessionId: id, pid: pid, cwd: "/home/me"))]
             case .attach(let request):
+                if request.windowToken != "token-\(tokens)" {
+                    var reply = AttachedReply(ok: false, error: "Window displaced by takeover")
+                    reply.displaced = true
+                    return [.attached(reply)]
+                }
                 guard let session = sessions.first(where: { $0.sessionId == request.sessionId }) else {
                     return [.attached(AttachedReply(ok: false, error: "session not found"))]
                 }
@@ -225,7 +267,7 @@ final class RemoteWindowTests: XCTestCase {
 
         let attach = try json(XCTUnwrap(host.daemon.received.first { if case .windowAttach = $0 { true } else { false } }))
         XCTAssertEqual(Set(attach.keys).subtracting(["termProgramVersion"]), [
-            "remote", "sessionAutoApprove", "approvalMode", "sandboxApprovalMode", "headlessChecks", "queueChecks"
+            "remote", "sessionAutoApprove", "approvalMode", "sandboxApprovalMode", "headlessChecks", "queueChecks", "windowLabel"
         ])
         XCTAssertEqual(attach["remote"] as? Bool, true)
 
@@ -376,6 +418,16 @@ final class RemoteWindowTests: XCTestCase {
         host.refusal = refusal
         let window = fails()
         XCTAssertEqual(text(window).title, "Another window is already attached on box.")
+        XCTAssertEqual(text(window).detail, "Update cortlandd on box to take over from here.")
+        let view = RemoteFailureView()
+        view.show(window.remote.state, host: window.remote)
+        XCTAssertEqual([view.retry.isHidden, view.takeOver.isHidden, view.close.isHidden], [true, true, false])
+        XCTAssertEqual(view.close.title, "Close window")
+        let asked = host.windowAttaches.count
+        window.remote.takeOver()
+        window.remote.checkConnection()
+        pause(1.5)
+        XCTAssertEqual(host.windowAttaches.count, asked, "an older cortlandd isn't asked again")
         host.refusal = nil
         window.remote.connect()
         waitUntil("Try again connects") { window.remote.isConnected && !window.panes.isEmpty }
@@ -662,14 +714,14 @@ final class RemoteWindowTests: XCTestCase {
         let window = connect(["/bin/sh", "-c", "[ -e '\(refused)' ] && { echo 'me@box: Permission denied (publickey).' >&2; exit 255; }; exec \"$@\"",
                               "sh"] + bridge.command)
         window.remote.retryDelays = [0.2]
-        let banner = RemoteDisconnectedBanner(text: window.remote.disconnectedText)
+        let banner = RemoteDisconnectedBanner()
         let failure = RemoteFailureView()
-        banner.show(window.remote.state)
+        banner.show(window.remote.state, host: window.remote)
         XCTAssertTrue(banner.isHidden)
         FileManager.default.createFile(atPath: refused, contents: nil)
         bridge.drop()
         waitUntil("ssh refuses") { window.remote.state == .reconnecting("me@box: Permission denied (publickey).") }
-        banner.show(window.remote.state)
+        banner.show(window.remote.state, host: window.remote)
         failure.show(window.remote.state, host: window.remote)
         XCTAssertFalse(banner.isHidden)
         XCTAssertTrue(failure.isHidden, "the last screen stays in sight")
@@ -678,7 +730,7 @@ final class RemoteWindowTests: XCTestCase {
         XCTAssertFalse(banner.note.isHidden)
         try FileManager.default.removeItem(atPath: refused)
         waitUntil("it was still trying") { window.remote.isConnected }
-        banner.show(window.remote.state)
+        banner.show(window.remote.state, host: window.remote)
         XCTAssertTrue(banner.isHidden)
 
         XCTAssertNil(RemoteWindow.note(on: .ssh("Connection refused"), host: window.remote.host))
@@ -689,6 +741,204 @@ final class RemoteWindowTests: XCTestCase {
         XCTAssertEqual(pill.menu?.items.map(\.title), ["Reconnect Now"])
         pill.menu?.performActionForItem(at: 0)
         XCTAssertEqual(clicks, 1)
+    }
+
+    // MARK: - Taking over
+
+    func testARefusedWindowAsksAndCancelChangesNothing() throws {
+        host.add(session("s-1", pane: UUID()))
+        host.give(to: "desk (remote)")
+        let window = connect(until: .failed(.alreadyAttached(by: "desk (remote)")))
+        let view = RemoteFailureView()
+        view.show(window.remote.state, host: window.remote)
+        XCTAssertFalse(view.isHidden)
+        XCTAssertEqual(view.title.stringValue, "Sessions on box are open in another window (desk (remote)).")
+        XCTAssertEqual(view.detail.stringValue, "Taking over moves control of running terminals and agents to this window. "
+            + "The other window will be paused and told you took over. Nothing is stopped.")
+        XCTAssertEqual([view.retry.isHidden, view.takeOver.isHidden, view.close.isHidden], [true, false, false])
+        XCTAssertEqual([view.takeOver.title, view.close.title], ["Take over here", "Cancel"])
+        XCTAssertEqual(view.takeOver.keyEquivalent, "", "only a click takes over")
+
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        window.remote.checkConnection()
+        pause()
+        var closes = 0
+        view.onClose = { closes += 1 }
+        view.close.performClick(nil)
+        XCTAssertEqual(closes, 1)
+        window.remote.close()
+        pause()
+        XCTAssertTrue(host.windowAttaches.allSatisfy { $0.takeover == nil })
+        XCTAssertTrue(host.attaches.isEmpty)
+        XCTAssertEqual([host.spawns.count, host.kills], [0, 0])
+        XCTAssertTrue(window.tabs.tabs.isEmpty)
+    }
+
+    func testTakingOverIsAskedOnceAndOpensEverySession() throws {
+        host.add(session("s-1", pane: UUID()))
+        host.add(session("s-2", pane: UUID()))
+        host.give(to: "desk (remote)")
+        let window = connect(until: .failed(.alreadyAttached(by: "desk (remote)")))
+        var notices: [String] = []
+        window.remote.onNotice = { notices.append($0) }
+        window.remote.takeOver()
+        window.remote.takeOver()
+        waitUntil("it takes over") { window.remote.isConnected && window.panes.count == 2 }
+        window.tabs.switchToTab(index: 1)
+        window.tabContentView.layoutSubtreeIfNeeded()
+        waitUntil("what they printed is back") { window.text(0).contains("past output") && window.text(1).contains("past output") }
+        XCTAssertEqual(host.windowAttaches.map(\.takeover), [nil, true])
+        XCTAssertEqual(notices, ["Took over sessions from desk (remote)."])
+        XCTAssertEqual([host.spawns.count, host.kills], [0, 0])
+
+        // Reconnecting later is never a takeover.
+        window.remote.retryDelays = [0.2]
+        goDown(window)
+        comeBack(window)
+        XCTAssertEqual(host.windowAttaches.last?.takeover, nil)
+        XCTAssertEqual(host.windowAttaches.last?.windowToken, "token-2")
+        XCTAssertEqual(notices.count, 1)
+    }
+
+    private func isPaused(_ window: Window) -> Bool {
+        if case .paused = window.remote.state { true } else { false }
+    }
+
+    func testADisplacedWindowSendsNothingAndStaysPaused() throws {
+        let (window, ids) = try connectTwo()
+        pause(1)  // for the tabs' layouts
+        let (sent, connects) = (host.daemon.received.count, bridge.connects.count)
+        host.takeAway(by: "laptop (remote)")
+        waitUntil("it is paused") { window.remote.state == .paused(.init(by: "laptop (remote)")) }
+        XCTAssertFalse(window.remote.link.isConnected)
+
+        let banner = RemoteDisconnectedBanner(), failure = RemoteFailureView(), pill = RemoteHostPill(name: "box")
+        banner.show(window.remote.state, host: window.remote)
+        failure.show(window.remote.state, host: window.remote)
+        pill.show(window.remote.state)
+        XCTAssertEqual(banner.label.stringValue, "Sessions moved to laptop (remote). This window is paused; keystrokes are ignored.")
+        XCTAssertEqual([banner.isHidden, banner.reconnect.isHidden, banner.takeBack.isHidden, banner.close.isHidden, failure.isHidden],
+                       [false, true, false, false, true])
+        XCTAssertEqual(pill.menu?.items.first?.isEnabled, false)
+
+        let terminal = try XCTUnwrap(window.panes[0].terminalViewController)
+        terminal.send(text: "typed")
+        terminal.submit(pasting: "pasted")
+        XCTAssertFalse(window.tabs.createNewTab())
+        window.automation.syncWindowStateToDaemon()
+        window.tabs.hostLayoutsChanged()
+        bridge.drop()
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        window.remote.reconnectNow()
+        window.remote.connect()
+        window.remote.checkConnection()
+        pause(2.5)
+        XCTAssertTrue(isPaused(window))
+        XCTAssertEqual(host.daemon.received.count, sent)
+        XCTAssertEqual(bridge.connects.count, connects)
+        XCTAssertEqual([lines(window, 0), lines(window, 1)], [["one"], ["two"]], "the last screens stay")
+        XCTAssertEqual(window.panes.map { $0.terminalViewController?.isProcessRunning }, [true, true])
+        XCTAssertEqual(host.ids, ids)
+    }
+
+    func testTakingBackRestoresEveryPane() throws {
+        let (window, ids) = try connectTwo()
+        host.takeAway(by: "laptop (remote)")
+        waitUntil("it is paused") { self.isPaused(window) }
+        window.panes[0].terminalViewController?.send(text: "lost")
+        host.print("meanwhile\r\n", in: ids[0])
+        host.print("more\r\n", in: ids[1])
+        let new = UUID()
+        host.add(session("s-new", pane: new))
+        let attached = host.attaches.count
+
+        // A host that can't be reached leaves it paused, and isn't tried again.
+        bridge.isDown = true
+        let connects = bridge.connects.count
+        window.remote.takeOver()
+        XCTAssertEqual(window.remote.state, .paused(.init(by: "laptop (remote)", isTakingBack: true)))
+        waitUntil("it can't") {
+            if case .paused(let pause) = window.remote.state { !pause.isTakingBack && pause.problem != nil } else { false }
+        }
+        pause(1)
+        XCTAssertEqual(bridge.connects.count, connects + 1)
+        XCTAssertTrue(isPaused(window))
+        bridge.isDown = false
+
+        var notices: [String] = []
+        window.remote.onNotice = { notices.append($0) }
+        window.remote.takeOver()
+        window.remote.takeOver()
+        comeBack(window)
+        XCTAssertEqual(host.windowAttaches.map(\.takeover), [nil, true])
+        XCTAssertNil(host.windowAttaches[1].approvalMode)
+        XCTAssertEqual(notices, ["Took over sessions from laptop (remote)."])
+        XCTAssertEqual(lines(window, 0), ["one", "meanwhile"])
+        XCTAssertEqual(lines(window, 1), ["two", "more"])
+        XCTAssertEqual(window.panes.map(\.id).last, new)
+        XCTAssertEqual(window.panes.count, 3)
+        XCTAssertEqual(Set(host.attaches[attached...].map(\.sessionId)).intersection(ids), Set(ids))
+        XCTAssertTrue(host.attaches[attached...].allSatisfy { $0.windowToken == "token-2" })
+        XCTAssertEqual([host.spawns.count, host.kills], [2, 0])
+        window.panes[0].terminalViewController?.send(text: "after")
+        waitUntil("it can be typed in") { self.lines(window, 0) == ["one", "meanwhile", "after"] }
+    }
+
+    func testClosingAPausedPaneOrWindowEndsNothing() throws {
+        let (window, ids) = try connectTwo()
+        host.takeAway(by: "laptop (remote)")
+        waitUntil("it is paused") { self.isPaused(window) }
+        window.tabs.closeTab(index: 1)
+        XCTAssertEqual(window.panes.count, 1)
+        window.remote.takeOver()
+        waitUntil("its session opens again") { window.remote.isConnected && window.panes.count == 2 }
+        pause()
+        XCTAssertEqual(host.kills, 0, "nor once it's back")
+        XCTAssertEqual(host.ids, ids)
+
+        host.takeAway(by: "laptop (remote)")
+        waitUntil("it is paused again") { self.isPaused(window) }
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp)
+        pause()
+        XCTAssertEqual(host.kills, 0)
+        XCTAssertEqual(host.ids, ids)
+    }
+
+    func testAWindowDisplacedWhileItWasAwayPausesOnceItHears() throws {
+        // Refused as it reconnects: it slept through being told.
+        let (window, _) = try connectTwo()
+        goDown(window)
+        window.tabs.closeTab(index: 1)
+        host.give(to: "laptop (remote)")
+        bridge.isDown = false
+        waitUntil("it is paused") { window.remote.state == .paused(.init(by: "laptop (remote)")) }
+        let attaches = host.windowAttaches.count
+        pause(1)
+        XCTAssertEqual(host.windowAttaches.count, attaches)
+        window.remote.takeOver()
+        waitUntil("it is back") { window.remote.isConnected && window.panes.count == 2 }
+        pause()
+        XCTAssertEqual(host.kills, 0, "what was closed before is the other window's by now")
+
+        // Or told by a pane's own attach.
+        let id = try XCTUnwrap(window.panes[0].terminalViewController?.savedSession?.id)
+        host.give(to: nil)
+        host.hangUp(id)
+        waitUntil("a pane hears it") { window.remote.state == .paused(.init(by: "another window")) }
+
+        // An older cortlandd: no way to take back, and no retrying.
+        let banner = RemoteDisconnectedBanner()
+        banner.show(.paused(.init(by: nil)), host: window.remote)
+        XCTAssertEqual(banner.label.stringValue, "Another window is already attached on box. Update cortlandd on box to take over from here.")
+        XCTAssertEqual([banner.reconnect.isHidden, banner.takeBack.isHidden, banner.close.isHidden], [true, true, false])
+    }
+
+    func testTheWindowsLabelIsAtMost64Characters() {
+        XCTAssertEqual(RemoteWindow.label(for: "Desk Mac"), "Desk Mac (remote)")
+        XCTAssertEqual(RemoteWindow.label(for: nil), "Mac (remote)")
+        let long = RemoteWindow.label(for: String(repeating: "🖥", count: 60))
+        XCTAssertLessThanOrEqual(long.utf16.count, 64)
+        XCTAssertTrue(long.hasSuffix("🖥 (remote)"))
     }
 
     // MARK: - 8. Sandbox

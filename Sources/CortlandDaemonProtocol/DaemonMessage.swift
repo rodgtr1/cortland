@@ -312,8 +312,9 @@ public struct SpawnRequest: Codable, Equatable, Sendable {
     }
 }
 
-/// Spawned (0x04): `{ok, sessionId?, pid?, error?, cwd?, sandbox?}`. Linux says
-/// `cwd`, where the program started, and `sandbox` for a sandboxed one.
+/// Spawned (0x04): `{ok, sessionId?, pid?, error?, cwd?, sandbox?, displaced?}`.
+/// Linux says `cwd`, where the program started, `sandbox` for a sandboxed one,
+/// and `displaced` when it refuses because another window took over.
 public struct SpawnedReply: Codable, Equatable, Sendable {
     public var ok: Bool
     public var sessionId: String?
@@ -321,6 +322,7 @@ public struct SpawnedReply: Codable, Equatable, Sendable {
     public var error: String?
     public var cwd: String?
     public var sandbox: Bool?
+    public var displaced: Bool?
 
     public init(ok: Bool, sessionId: String? = nil, pid: Int? = nil, error: String? = nil, cwd: String? = nil,
                 sandbox: Bool? = nil) {
@@ -373,7 +375,8 @@ public struct AttachRequest: Codable, Equatable, Sendable {
 }
 
 /// Attached (0x06): `{ok, sessionId?, pid?, exited?, exitCode?, replayBytes?, cols?,
-/// rows?, agentState?, error?}`. `replayBytes` counts exactly the replay bytes (Output frames)
+/// rows?, agentState?, error?, displaced?}`. `displaced`: refused, as another
+/// window took over from the one whose token this has. `replayBytes` counts exactly the replay bytes (Output frames)
 /// before ReplayDone. `cols` and `rows` are additive Mac fields: the size the
 /// session had before this Attach, which its replay was written for.
 public struct AttachedReply: Codable, Equatable, Sendable {
@@ -387,6 +390,7 @@ public struct AttachedReply: Codable, Equatable, Sendable {
     public var rows: Int?
     public var agentState: AgentStateSnapshot?
     public var error: String?
+    public var displaced: Bool?
 
     public init(ok: Bool, sessionId: String? = nil, pid: Int? = nil, exited: Bool? = nil, exitCode: Int? = nil,
                 replayBytes: Int? = nil, cols: Int? = nil, rows: Int? = nil,
@@ -521,8 +525,9 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
 /// initialTasks?, initialParentOf?, headlessChecks?}`. `headlessChecks`: the
 /// window leaves headless sessions' checks to cortlandd, even one it shows in
 /// the agent view. A remote window's also has `remote`, `approvalMode`,
-/// `sandboxApprovalMode`, `queueChecks` and `windowToken?` (the one it had, on
-/// attaching again), and nothing of this Mac's.
+/// `sandboxApprovalMode`, `queueChecks`, `windowToken?` (the one it had, on
+/// attaching again), `windowLabel` (what other windows call it) and `takeover?`
+/// (displace the window that's attached), and nothing else of this Mac's.
 public struct WindowAttachRequest: Codable, Equatable, Sendable {
     public var controlSocketPath: String?
     public var configPath: String?
@@ -539,6 +544,8 @@ public struct WindowAttachRequest: Codable, Equatable, Sendable {
     public var sandboxApprovalMode: String?
     public var queueChecks: Bool?
     public var windowToken: String?
+    public var windowLabel: String?
+    public var takeover: Bool?
 
     public init(
         controlSocketPath: String? = nil,
@@ -566,7 +573,8 @@ public struct WindowAttachRequest: Codable, Equatable, Sendable {
 }
 
 /// WindowAttachAck (0x21): `{ok, ownsControlSocket, ownsTasks?, controlSocketPath?, snapshot?, error?,
-/// capabilities?, windowToken?, windowId?, already_attached?}`. `capabilities` has `headless_checks` when cortlandd runs
+/// capabilities?, windowToken?, windowId?, already_attached?, supportsTakeover?, attachedWindow?,
+/// displacedPrevious?, previousWindow?}`. `capabilities` has `headless_checks` when cortlandd runs
 /// headless sessions' checks.
 public struct WindowAttachAck: Codable, Equatable, Sendable {
     public var ok: Bool
@@ -581,9 +589,16 @@ public struct WindowAttachAck: Codable, Equatable, Sendable {
     public var windowId: String?
     /// Refused: another window is attached.
     public var alreadyAttached: Bool?
+    /// Refused, and `takeover` would displace `attachedWindow`.
+    public var supportsTakeover: Bool?
+    public var attachedWindow: AttachedWindow?
+    /// Took over, from `previousWindow`.
+    public var displacedPrevious: Bool?
+    public var previousWindow: AttachedWindow?
 
     enum CodingKeys: String, CodingKey {
         case ok, ownsControlSocket, ownsTasks, controlSocketPath, snapshot, error, capabilities, windowToken, windowId
+        case supportsTakeover, attachedWindow, displacedPrevious, previousWindow
         case alreadyAttached = "already_attached"
     }
 
@@ -617,6 +632,23 @@ public struct WindowAttachAck: Codable, Equatable, Sendable {
         windowToken = try c.decodeIfPresent(String.self, forKey: .windowToken)
         windowId = try c.decodeIfPresent(String.self, forKey: .windowId)
         alreadyAttached = try c.decodeIfPresent(Bool.self, forKey: .alreadyAttached)
+        supportsTakeover = try c.decodeIfPresent(Bool.self, forKey: .supportsTakeover)
+        attachedWindow = try c.decodeIfPresent(AttachedWindow.self, forKey: .attachedWindow)
+        displacedPrevious = try c.decodeIfPresent(Bool.self, forKey: .displacedPrevious)
+        previousWindow = try c.decodeIfPresent(AttachedWindow.self, forKey: .previousWindow)
+    }
+}
+
+/// Another window, in a `WindowAttachAck`: `{label?, remote?, attachedAtMs?}`.
+public struct AttachedWindow: Codable, Equatable, Sendable {
+    public var label: String?
+    public var remote: Bool?
+    public var attachedAtMs: Int64?
+
+    public init(label: String? = nil, remote: Bool? = nil, attachedAtMs: Int64? = nil) {
+        self.label = label
+        self.remote = remote
+        self.attachedAtMs = attachedAtMs
     }
 }
 

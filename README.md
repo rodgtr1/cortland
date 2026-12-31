@@ -781,6 +781,12 @@ and reconnects by itself, then shows what was printed meanwhile. Until then it
 ignores what you type, and approvals can't be answered. **Reconnect Now** in the
 banner, or in the menu of the host's name beside the tabs, tries at once.
 
+If a window on another computer has the host's sessions, the new window asks
+before it takes them over. The other one is then paused: it keeps its last
+screens and ignores what you type, until you choose **Take back here** there.
+Nothing is stopped, and closing a paused window or its panes ends nothing on
+the host.
+
 Panes, the Agents panel, notifications and edit approvals work as they do
 locally. The Files, Search, Changes and Queue panels, the editor, Quick Open,
 session recall, checks, and pasting or dropping images aren't available in a

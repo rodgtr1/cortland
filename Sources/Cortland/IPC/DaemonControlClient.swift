@@ -18,10 +18,14 @@ final class DaemonControlClient {
     /// cortlandd said it is handing over to a newer build (`--takeover`): when
     /// the channel closes, the new one is about to answer.
     private(set) var daemonUpgrading = false
+    /// The window this one displaced by attaching, as the host calls it.
+    private(set) var tookOverFrom: String?
 
     var onStateEvent: (([String: JSONValue]) -> Void)?
     var onForwardRequest: ((ForwardRequestMessage) -> Void)?
     var onDisconnect: (() -> Void)?
+    /// Another window took over, by this name. The channel is about to close.
+    var onDisplaced: ((String) -> Void)?
 
     private var connection: DaemonControlConnection?
     /// Counts `detach`es: an `attach(to:)` that answers after one is let go.
@@ -108,6 +112,7 @@ final class DaemonControlClient {
         ownsControlSocket = attached.ack.ownsControlSocket
         ownsTasks = attached.ownsTasks
         snapshot = attached.ack.snapshot ?? [:]
+        tookOverFrom = attached.ack.displacedPrevious == true ? Self.name(of: attached.ack.previousWindow?.label) : nil
         runsHeadlessChecks = attached.ack.capabilities?.contains("headless_checks") == true
         let conn = attached.connection
         connection = conn
@@ -155,12 +160,22 @@ final class DaemonControlClient {
                 daemonUpgrading = true
                 return
             }
+            if event["kind"]?.stringValue == "window_displaced" {
+                onDisplaced?(Self.name(of: event["by"]?.objectValue?["label"]?.stringValue))
+                return
+            }
             onStateEvent?(event)
         case .forwardRequest(let req):
             onForwardRequest?(req)
         default:
             break
         }
+    }
+
+    /// What to call another window that gave `label`.
+    nonisolated static func name(of label: String?) -> String {
+        let label = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return label.isEmpty ? "another window" : label
     }
 
     private func handleDisconnected() {
@@ -178,6 +193,8 @@ nonisolated struct WindowAttachError: Error, CustomStringConvertible {
     let description: String
     /// Another window has it.
     var alreadyAttached = false
+    /// That window's name, if this one can take over from it.
+    var canTakeOverFrom: String?
     /// The protocol a cortlandd speaks that this Cortland doesn't.
     var otherProtocol: Int?
 }
@@ -226,9 +243,9 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         var decoder = DaemonFrameDecoder()
 
-        func fail(_ reason: String, alreadyAttached: Bool = false, otherProtocol: Int? = nil) -> Result<Attached, WindowAttachError> {
+        func fail(_ reason: String, otherProtocol: Int? = nil) -> Result<Attached, WindowAttachError> {
             Darwin.close(fd)
-            return .failure(WindowAttachError(description: reason, alreadyAttached: alreadyAttached, otherProtocol: otherProtocol))
+            return .failure(WindowAttachError(description: reason, otherProtocol: otherProtocol))
         }
 
         guard writeMessage(.hello(version: DaemonProtocol.protocolVersion), to: fd, deadline: deadline) else {
@@ -262,7 +279,10 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
             return fail("unexpected frame in response to WindowAttach")
         }
         guard ack.ok else {
-            return fail(ack.error ?? "WindowAttach rejected", alreadyAttached: ack.alreadyAttached == true)
+            Darwin.close(fd)
+            return .failure(WindowAttachError(
+                description: ack.error ?? "WindowAttach rejected", alreadyAttached: ack.alreadyAttached == true,
+                canTakeOverFrom: ack.supportsTakeover == true ? DaemonControlClient.name(of: ack.attachedWindow?.label) : nil))
         }
         guard ack.ownsControlSocket || link.remote != nil else {
             return fail("cortlandd does not own control socket")

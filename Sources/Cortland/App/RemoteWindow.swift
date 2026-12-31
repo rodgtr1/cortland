@@ -2,6 +2,7 @@ import AppKit
 import CortlandCore
 import CortlandDaemonProtocol
 import Network
+import SystemConfiguration
 
 /// `Cortland --remote <host>`: this whole process is one window on another
 /// machine. Its panes run in the cortlandd there, and closing it ends none.
@@ -26,7 +27,9 @@ final class RemoteWindow {
         case ssh(String)
         case notThere
         case otherProtocol(Int)
-        case alreadyAttached
+        /// Another window has it: its name, or nil when the host's cortlandd is
+        /// too old to take over from it.
+        case alreadyAttached(by: String?)
         case other(String)
     }
 
@@ -36,8 +39,19 @@ final class RemoteWindow {
         /// It was connected, and goes on trying until it is again. With what the
         /// person may have to do about it.
         case reconnecting(String?)
+        /// It was connected, and another window has the sessions now. Only the
+        /// person takes them back.
+        case paused(Pause)
         /// It never was.
         case failed(Failure)
+    }
+
+    struct Pause: Equatable {
+        /// As in `alreadyAttached`.
+        var by: String?
+        var isTakingBack = false
+        /// Why taking them back failed.
+        var problem: String?
     }
 
     let host: RemoteHost
@@ -98,10 +112,14 @@ final class RemoteWindow {
     /// Finds cortlandd on the host, connects and attaches. Also for Try again.
     func connect() {
         guard attached == nil else { return reconnectNow() }
+        connect(takingOver: false)
+    }
+
+    private func connect(takingOver: Bool) {
         watchForChanges()
         state = .connecting
         let host = host
-        open { () -> Result<RemoteHost, Failure> in
+        open(takingOver: takingOver) { () -> Result<RemoteHost, Failure> in
             switch RemoteProbe.findCortlandd(on: host) {
             case .found(let host): .success(host)
             case .notThere: .failure(.notThere)
@@ -110,9 +128,29 @@ final class RemoteWindow {
         }
     }
 
+    /// The person chose to take the sessions from the window that has them.
+    func takeOver() {
+        switch state {
+        case .failed(.alreadyAttached(by: .some)):
+            connect(takingOver: true)
+        case .paused(let pause):
+            guard let attached, pause.by != nil, !pause.isTakingBack else { return }
+            state = .paused(Pause(by: pause.by, isTakingBack: true))
+            open(takingOver: true) { .success(attached) }
+        default:
+            break
+        }
+    }
+
+    /// Another window took over: nothing more is sent, and nothing tried again,
+    /// until the person takes the sessions back.
+    func displaced(by label: String?) {
+        fail(.alreadyAttached(by: DaemonControlClient.name(of: label)))
+    }
+
     /// Connects to the host that `find` returns, in place of what's there or on
     /// its way, and attaches. `find` can block.
-    private func open(_ find: @escaping @Sendable () -> Result<RemoteHost, Failure>) {
+    private func open(takingOver: Bool = false, _ find: @escaping @Sendable () -> Result<RemoteHost, Failure>) {
         letGo()
         let attempt = attempt
         let (link, timing, generation) = (link, timing, link.generation)
@@ -135,7 +173,7 @@ final class RemoteWindow {
                 switch found {
                 case .failure(let failure): self.fail(failure)
                 case .success(let host):
-                    self.attach { [weak self] failure in
+                    self.attach(takingOver: takingOver) { [weak self] failure in
                         if let failure { self?.fail(failure) } else { self?.attached = host }
                     }
                 }
@@ -155,13 +193,17 @@ final class RemoteWindow {
 
     /// Attaches the window over the connection there is, and takes up what the
     /// host has. `then` hears why it couldn't, or nil just before `state` changes.
-    private func attach(timeout: TimeInterval = 5, then: @escaping (Failure?) -> Void) {
+    private func attach(takingOver: Bool = false, timeout: TimeInterval = 5, then: @escaping (Failure?) -> Void) {
         let attempt = attempt
         let client = DaemonControlClient()
         self.client = client
         var request = attachRequest()
-        // The same window again, in place of the connection it lost.
-        request.windowToken = link.windowToken
+        if takingOver {
+            request.takeover = true
+        } else {
+            // The same window again, in place of the connection it lost.
+            request.windowToken = link.windowToken
+        }
         if attached != nil {
             // Only the person changes the host's mode.
             request.approvalMode = nil
@@ -170,12 +212,16 @@ final class RemoteWindow {
         // What comes before the window has taken up the snapshot goes after it.
         var early: [() -> Void] = []
         client.onStateEvent = { [weak client] event in early.append { client?.onStateEvent?(event) } }
+        client.onDisplaced = { [weak self] label in
+            guard let self, self.attempt == attempt else { return }
+            displaced(by: label)
+        }
         client.onForwardRequest = { [weak client] request in early.append { client?.onForwardRequest?(request) } }
         client.attach(to: link, request, timeout: timeout) { [weak self] error in
             guard let self, self.attempt == attempt else { return client.detach() }
             if let error {
                 if let version = error.otherProtocol { return then(.otherProtocol(version)) }
-                return then(error.alreadyAttached ? .alreadyAttached : .other(error.description))
+                return then(error.alreadyAttached ? .alreadyAttached(by: error.canTakeOverFrom) : .other(error.description))
             }
             DaemonConnection.ask(.list, through: .remote(link)) { [weak self] answer in
                 guard let self, self.attempt == attempt else { return }
@@ -189,6 +235,7 @@ final class RemoteWindow {
                 state = .connected
                 if isBack { comeBack(client, list) } else { onConnected(client, list) }
                 early.forEach { $0() }
+                if let label = client.tookOverFrom { onNotice("Took over sessions from \(label).") }
             }
         }
     }
@@ -203,12 +250,23 @@ final class RemoteWindow {
         onReturned(client, list)
     }
 
-    /// Couldn't connect. A window that was connected before tries again.
+    /// Couldn't connect. A window that was connected before tries again, unless
+    /// another one has the sessions.
     private func fail(_ failure: Failure) {
         letGo()
         Log.error("Remote window on \(name): \(failure)", category: "app")
         guard attached != nil else { return state = .failed(failure) }
         if isConnected { onLost() }
+        if case .alreadyAttached(let label) = failure {
+            // Those sessions are the other window's to end now.
+            unsentEnds = []
+            return state = .paused(Pause(by: label))
+        }
+        if case .paused(let pause) = state {
+            let text = Self.text(for: failure, host: host)
+            let problem = [text.title, text.detail].filter { !$0.isEmpty }.joined(separator: " ")
+            return state = .paused(Pause(by: pause.by, problem: problem))
+        }
         state = .reconnecting(Self.note(on: failure, host: host))
         let wait = DispatchWorkItem { [weak self] in self?.retry() }
         nextTry = wait
@@ -231,8 +289,12 @@ final class RemoteWindow {
         fail(.other(reason))
     }
 
-    /// Connects again without waiting, also when the link seems to be up.
+    private var isPaused: Bool { if case .paused = state { true } else { false } }
+
+    /// Connects again without waiting, also when the link seems to be up. Not
+    /// while paused.
     func reconnectNow() {
+        if isPaused { return }
         guard attached != nil else {
             if case .failed = state { connect() }
             return
@@ -251,7 +313,7 @@ final class RemoteWindow {
         switch state {
         case .connected: link.check()
         case .reconnecting: reconnectNow()
-        case .connecting, .failed: break
+        case .connecting, .failed, .paused: break
         }
     }
 
@@ -297,20 +359,22 @@ final class RemoteWindow {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self, self.attempt == attempt else { return }
             attach(timeout: max(0.5, deadline.timeIntervalSinceNow)) { [weak self] failure in
-                if failure != nil { self?.controlLost(upgrading: true, until: deadline) }
+                guard let self, let failure else { return }
+                if case .alreadyAttached = failure { fail(failure) } else { controlLost(upgrading: true, until: deadline) }
             }
         }
     }
 
     /// Ends a session whose pane was closed after its connection was lost: now,
-    /// or once the host is back.
+    /// or once the host is back. Never while another window has the sessions.
     func end(_ session: String) {
+        if isPaused { return }
         guard isConnected else {
             unsentEnds.insert(session)
             return
         }
         DaemonConnection.ask(.kill(sessionId: session), through: .remote(link)) { [weak self] answer in
-            if answer == nil { self?.unsentEnds.insert(session) }
+            if answer == nil, let self, !isPaused { unsentEnds.insert(session) }
         }
     }
 
@@ -324,7 +388,18 @@ final class RemoteWindow {
         request.approvalMode = mode
         request.sandboxApprovalMode = sandboxMode
         request.queueChecks = true
+        request.windowLabel = label(for: SCDynamicStoreCopyComputerName(nil, nil) as String?)
         return request
+    }
+
+    /// What other windows on the host call this one: at most 64 characters, as
+    /// the host counts them.
+    static func label(for computer: String?) -> String {
+        var name = computer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if name.isEmpty { name = "Mac" }
+        let suffix = " (remote)"
+        while name.utf16.count + suffix.utf16.count > 64 { name.removeLast() }
+        return name + suffix
     }
 
     /// Shows the host in the window's tabs and tasks, and goes on doing so
@@ -370,6 +445,12 @@ final class RemoteWindow {
 
     var disconnectedText: String { "Disconnected from \(name), reconnecting. Keystrokes are ignored until reconnected." }
 
+    func text(for pause: Pause) -> String {
+        if let label = pause.by { return "Sessions moved to \(label). This window is paused; keystrokes are ignored." }
+        let text = Self.text(for: .alreadyAttached(by: nil), host: host)
+        return text.title + " " + text.detail
+    }
+
     /// ssh was refused, or wants something it can't ask for here.
     private static func isRefusal(_ text: String) -> Bool {
         ["host key verification failed", "permission denied", "password", "passphrase", "authentication fail"]
@@ -380,8 +461,8 @@ final class RemoteWindow {
     static func note(on failure: Failure, host: RemoteHost) -> String? {
         switch failure {
         case .ssh(let text): isRefusal(text) ? text : nil
-        case .alreadyAttached, .otherProtocol, .notThere: text(for: failure, host: host).title
-        case .other: nil
+        case .otherProtocol, .notThere: text(for: failure, host: host).title
+        case .alreadyAttached, .other: nil
         }
     }
 
@@ -398,8 +479,13 @@ final class RemoteWindow {
         case .otherProtocol(let version):
             return ("\(name) runs cortlandd protocol \(version); this Cortland needs \(DaemonProtocol.protocolVersion).",
                     "Update Cortland on \(name).")
-        case .alreadyAttached:
-            return ("Another window is already attached on \(name).", "")
+        case .alreadyAttached(by: let label?):
+            return ("Sessions on \(name) are open in another window (\(label)).",
+                    "Taking over moves control of running terminals and agents to this window. "
+                        + "The other window will be paused and told you took over. Nothing is stopped.")
+        case .alreadyAttached(by: nil):
+            return ("Another window is already attached on \(name).",
+                    "Update cortlandd on \(name) to take over from here.")
         case .other(let reason):
             return ("Couldn't connect to \(name).", reason)
         }

@@ -253,6 +253,10 @@ final class DaemonPty: PtyBackend {
         guard isConnectedOrConnecting else { return }
         switch event {
         case .lost where link.remote != nil: goAway()
+        case .displaced:
+            // Not an answer to a connection from before the window took over again.
+            if !hasLostHost { RemoteWindow.current?.displaced(by: nil) }
+            goAway()
         case .failed where hasLostHost || returns, .unavailable where hasLostHost: goAway()
         case .spawned(let id, let directory, let sandboxed):
             state = .running
@@ -382,6 +386,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
         case failed(String)
         /// The session to attach to is gone, or another client has it. Nothing follows.
         case unavailable(String)
+        /// Another window took over the host's sessions. Nothing follows.
+        case displaced
         case output(ArraySlice<UInt8>)
         case exited(Int32)
         /// The connection dropped with the program still running.
@@ -401,6 +407,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     private struct Unavailable: Error {
         let reason: String
     }
+
+    private struct Displaced: Error {}
 
     /// How this side closed the connection.
     private enum Ending { case killed, detached }
@@ -507,6 +515,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                 didSendRequest(on: fd)
                 guard case .spawned(let reply) = try receive(fd) else { throw Failure("unexpected answer to Spawn") }
                 answered = true
+                if reply.displaced == true { throw Displaced() }
                 guard reply.ok, let pid = reply.pid, let id = reply.sessionId else {
                     throw Failure(reply.error ?? "Spawn refused")
                 }
@@ -536,6 +545,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                                                 windowToken: link.remote?.windowToken)), to: fd)
                 didSendRequest(on: fd)
                 guard case .attached(let reply) = try receive(fd) else { throw Failure("unexpected answer to Attach") }
+                if reply.displaced == true { throw Displaced() }
                 guard reply.ok else {
                     let reason = reply.error ?? "Attach refused"
                     // A host can refuse a session that runs on.
@@ -556,7 +566,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                 self.fd = -1
                 if failed >= 0 { Darwin.close(failed) }
             }
-            post([(error as? Unavailable).map { .unavailable($0.reason) } ?? .failed("\(error)")])
+            post([error is Displaced ? .displaced : (error as? Unavailable).map { .unavailable($0.reason) } ?? .failed("\(error)")])
             finished = true
             Self.unregister(self)
             return

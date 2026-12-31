@@ -2183,9 +2183,12 @@ extension MainWindowController: SidebarContainerDelegate {
         guard let contentView = window?.contentView else { return }
         let pill = RemoteHostPill(name: remote.name)
         let failure = RemoteFailureView()
-        let banner = RemoteDisconnectedBanner(text: remote.disconnectedText)
+        let banner = RemoteDisconnectedBanner()
         pill.onReconnect = { [weak remote] in remote?.reconnectNow() }
         banner.onReconnect = { [weak remote] in remote?.reconnectNow() }
+        banner.onTakeBack = { [weak remote] in remote?.takeOver() }
+        banner.onClose = { [weak self] in self?.window?.performClose(nil) }
+        failure.onTakeOver = { [weak remote] in remote?.takeOver() }
         failure.onRetry = { [weak remote] in remote?.connect() }
         failure.onClose = { [weak self] in self?.window?.performClose(nil) }
         contentView.addSubview(pill)
@@ -2211,9 +2214,9 @@ extension MainWindowController: SidebarContainerDelegate {
     private func showRemoteState(_ remote: RemoteWindow) {
         remotePill?.show(remote.state)
         remoteFailureView?.show(remote.state, host: remote)
-        remoteBanner?.show(remote.state)
+        remoteBanner?.show(remote.state, host: remote)
         guard case .failed = remote.state else { return }
-        window?.makeFirstResponder(remoteFailureView?.retry)
+        window?.makeFirstResponder(remoteFailureView?.retry.isHidden == false ? remoteFailureView?.retry : nil)
     }
 
     private func follow(_ remote: RemoteWindow) {
