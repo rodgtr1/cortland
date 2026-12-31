@@ -419,14 +419,14 @@ final class TurnSnapshotRewindTests: XCTestCase {
             self.failsCheckoutIndex = failsCheckoutIndex
         }
 
-        /// The arguments after `-C <root>` of each `checkout-index` call.
+        /// The arguments after `-c <setting> -C <root>` of each `checkout-index` call.
         var checkoutIndexCalls: [[String]] {
             lock.lock(); defer { lock.unlock() }
             return recorded.filter { $0.first == "checkout-index" }
         }
 
         func run(executableURL: URL, arguments: [String], currentDirectoryURL: URL?, environment: [String: String]?) throws -> ProcessResult {
-            let gitArguments = Array(arguments.dropFirst(2))
+            let gitArguments = Array(arguments.dropFirst(4))
             lock.lock()
             recorded.append(gitArguments)
             lock.unlock()

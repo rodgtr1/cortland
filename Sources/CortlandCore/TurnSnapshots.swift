@@ -373,7 +373,8 @@ public struct TurnSnapshots: Sendable {
     }
 
     /// GIT_OPTIONAL_LOCKS=0 so nothing here refreshes or locks the real index
-    /// the agent is about to `git add` into.
+    /// the agent is about to `git add` into. core.fsmonitor names a program git
+    /// runs: never one a repository's config chose, as in GitService.
     public func runGit(
         _ arguments: [String],
         repositoryRoot: String,
@@ -383,7 +384,7 @@ public struct TurnSnapshots: Sendable {
         env["GIT_OPTIONAL_LOCKS"] = "0"
         return try runner.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/git"),
-            arguments: ["-C", repositoryRoot] + arguments,
+            arguments: ["-c", "core.fsmonitor=false", "-C", repositoryRoot] + arguments,
             currentDirectoryURL: URL(fileURLWithPath: repositoryRoot),
             environment: env
         )
