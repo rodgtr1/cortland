@@ -228,7 +228,8 @@ final class RemoteAgent {
     /// Turns it on or off, if it isn't already. `failed` hears if that fails,
     /// once `state` says what's true.
     func apply(_ enabled: Bool, launching: Bool = false, failed: @escaping @MainActor @Sendable () -> Void = {}) {
-        guard service.unavailable == nil else { return }
+        // The local window looks after it.
+        guard service.unavailable == nil, RemoteWindow.current == nil else { return }
         guard !isChanging else {
             next = enabled
             return

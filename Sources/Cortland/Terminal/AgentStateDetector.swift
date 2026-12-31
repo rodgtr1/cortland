@@ -250,6 +250,15 @@ final class AgentStateDetector {
         }
     }
 
+    /// The agent can't be heard for now, which says nothing about its state:
+    /// it stays until `recover` or a report.
+    func pause() {
+        agentDoneTimer?.invalidate()
+        agentDoneTimer = nil
+        blockedPollingTimer?.invalidate()
+        blockedPollingTimer = nil
+    }
+
     private func scheduleDoneAfterQuietPeriod() {
         agentDoneTimer?.invalidate()
         agentDoneTimer = Timer.scheduledTimer(withTimeInterval: doneQuietPeriod, repeats: false) { [weak self] _ in

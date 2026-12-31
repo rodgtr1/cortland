@@ -7,6 +7,10 @@ final class DaemonPty: PtyBackend {
     /// How to reach cortlandd, or nil to run panes in this process.
     static var launcher = initialLauncher(environment: ProcessInfo.processInfo.environment)
 
+    /// The cortlandd that runs this process's panes: a remote window's host's,
+    /// else this Mac's. Nil to run them in this process.
+    static var link: DaemonLink? { RemoteWindow.current.map { .remote($0.link) } ?? launcher.map(DaemonLink.local) }
+
     /// Nil in tests, which would otherwise use the person's own sessions.
     static func initialLauncher(environment: [String: String]) -> DaemonLauncher? {
         TestProcess.isRunning ? nil : launcher(environment: environment)
@@ -46,27 +50,40 @@ final class DaemonPty: PtyBackend {
     static var quitPlan: () -> QuitPlan = { QuitPlan() }
 
     /// `replaying` is running too, with the session's past output still coming.
-    private enum State { case idle, connecting, replaying, running, ended }
+    /// `away`: a remote window's host can't be reached, or closed the
+    /// connection. The session may well run on, and another DaemonPty takes it up.
+    private enum State { case idle, connecting, replaying, running, away, ended }
 
     /// The session started, under this id.
     var onStart: (String) -> Void = { _ in }
+    /// Where a remote host started it, before `onStart`.
+    private(set) var startedIn: String?
+    /// The host started it in a sandbox.
+    private(set) var startedSandboxed = false
     /// Attached to the session: the size its past output, which follows, was
     /// written for, and whether its program has ended.
     var onAttach: (TerminalSize, Bool) -> Void = { _, _ in }
     /// The daemon-owned agent state carried on `Attached` (0x06), if any.
     private(set) var attachedAgentState: AgentStateSnapshot?
+    /// Whether the host said a program was running as this attached.
+    private(set) var attachedBusy = false
     /// All the past output has gone to `onOutput`.
     var onReplayDone: () -> Void = {}
     /// The session to attach to is gone, or another client has it.
     var onUnavailable: (String) -> Void = { _ in }
+    /// It's `isAway` from now on.
+    var onAway: () -> Void = {}
     /// Attaching leaves a headless worker headless (the Agents inbox's agent
     /// view), where an attach otherwise makes it a pane's.
     var keepHeadless = false
     /// Attaching takes the session from the client that has it, rather than
     /// leaving it alone: the agent view's, as its worker is kept in a tab.
     var takesOver = false
+    /// It takes up a session whose connection was lost: an attach that fails
+    /// leaves it away, to be tried again.
+    var returns = false
 
-    private let launcher: DaemonLauncher
+    private let link: DaemonLink
     private let onOutput: (ArraySlice<UInt8>) -> Void
     private let onExit: (Int32?) -> Void
     private let onFailure: (String, [UInt8]) -> Void
@@ -76,6 +93,8 @@ final class DaemonPty: PtyBackend {
     private var isLost = false
     /// What was typed before the program started.
     private var earlyInput: [UInt8] = []
+    /// The connection to the host that this started on (`RemoteLink`).
+    private var generation = 0
     private var spawnSize = TerminalSize(cols: 80, rows: 24)
     private var size = TerminalSize(cols: 80, rows: 24)
 
@@ -83,22 +102,41 @@ final class DaemonPty: PtyBackend {
     ///   or nil when the connection was lost.
     /// - Parameter onFailure: the program could not be started: why, and what has
     ///   been typed meanwhile.
-    init(launcher: DaemonLauncher,
+    init(link: DaemonLink,
          onOutput: @escaping (ArraySlice<UInt8>) -> Void,
          onExit: @escaping (Int32?) -> Void,
          onFailure: @escaping (String, [UInt8]) -> Void) {
-        self.launcher = launcher
+        self.link = link
         self.onOutput = onOutput
         self.onExit = onExit
         self.onFailure = onFailure
     }
 
-    /// A session nobody shows could never be reached again.
-    deinit { connection.kill() }
+    convenience init(launcher: DaemonLauncher,
+                     onOutput: @escaping (ArraySlice<UInt8>) -> Void,
+                     onExit: @escaping (Int32?) -> Void,
+                     onFailure: @escaping (String, [UInt8]) -> Void) {
+        self.init(link: .local(launcher), onOutput: onOutput, onExit: onExit, onFailure: onFailure)
+    }
 
-    var isRunning: Bool { state == .connecting || state == .replaying || state == .running }
+    /// A session nobody shows could never be reached again. A host's can: its
+    /// next window opens a tab for it.
+    deinit {
+        if link.remote == nil { connection.kill() } else { connection.detach() }
+    }
 
-    var pid: pid_t { connection.pid }
+    var isRunning: Bool { isConnectedOrConnecting || state == .away || (returns && state == .idle) }
+
+    private var isConnectedOrConnecting: Bool { state == .connecting || state == .replaying || state == .running }
+
+    var isAway: Bool { state == .away }
+
+    /// What's typed goes nowhere, and isn't kept: the window has lost its host,
+    /// or this pane has.
+    var ignoresInput: Bool { state == .away || hasLostHost || (link.remote != nil && RemoteWindow.current?.isConnected == false) }
+
+    /// 0 for a program on another machine, whose pid means nothing here.
+    var pid: pid_t { link.remote == nil ? connection.pid : 0 }
 
     /// From the kernel: the daemon holds the PTY, and asking it would mean waiting.
     var foregroundGroup: pid_t {
@@ -130,17 +168,48 @@ final class DaemonPty: PtyBackend {
             pixelWidth: spawnSize.pixelWidth, pixelHeight: spawnSize.pixelHeight,
             meta: meta, argv0: program.execName
         )
-        connection.open(launcher, .spawn(request)) { [weak self] in self?.handle($0) }
+        open(.spawn(request))
     }
 
-    /// Takes up a session that is already there. A failure never ends it.
-    func attach(to session: String) {
+    private func open(_ request: DaemonConnection.Request) {
+        generation = link.remote?.generation ?? 0
+        connection.open(link, request) { [weak self] in self?.handle($0) }
+    }
+
+    /// Starts a pane's program on the window's host, which chooses the shell,
+    /// environment and sandbox rules.
+    func start(onHost program: HostProgram, size: winsize) {
         guard state == .idle else { return }
         _ = Self.closeSessionsOnQuit
         state = .connecting
-        connection.open(launcher, .attach(session, keepHeadless: keepHeadless, takeOver: takesOver)) { [weak self] in
-            self?.handle($0)
+        if size.ws_row > 1 { spawnSize = TerminalSize(size) }
+        self.size = spawnSize
+        var meta: [String: JSONValue] = ["paneId": .string(program.paneID)]
+        if let name = program.name { meta["name"] = .string(name) }
+        var confine: [String: JSONValue]?
+        if let within = program.sandbox.within {
+            confine = ["root": .string(within.root)]
+            if let hosts = within.hosts { confine?["hostsAtMost"] = .array(hosts.map(JSONValue.string)) }
         }
+        let allowNetwork = program.sandbox.within?.allowNetwork == false ? false : program.sandbox.allowNetwork
+        let request = SpawnRequest(
+            preparedByHost: program.command, cwd: program.directory, cols: spawnSize.cols, rows: spawnSize.rows,
+            pixelWidth: spawnSize.pixelWidth, pixelHeight: spawnSize.pixelHeight, sandbox: program.sandbox.sandboxed,
+            sandboxAllowNetwork: allowNetwork, sandboxConfine: confine, meta: meta, windowToken: link.remote?.windowToken
+        )
+        open(.spawn(request))
+    }
+
+    /// Takes up a session that is already there. A failure never ends it.
+    /// - Parameter size: the pane's, for a host whose answer doesn't say the
+    ///   session's own: it is resized first, and its past output is written for this.
+    func attach(to session: String, size: winsize? = nil) {
+        guard state == .idle else { return }
+        _ = Self.closeSessionsOnQuit
+        state = .connecting
+        let size = size.map(TerminalSize.init)
+        if let size { self.size = size }
+        open(.attach(session, keepHeadless: keepHeadless, takeOver: takesOver, size: size))
     }
 
     /// Lets go of the session and leaves it running. Nothing follows.
@@ -150,10 +219,11 @@ final class DaemonPty: PtyBackend {
     }
 
     func send(_ data: ArraySlice<UInt8>) {
+        if ignoresInput { return }
         switch state {
         case .connecting: earlyInput += data
         case .replaying, .running: connection.sendInput(Data(data))
-        case .idle, .ended: break
+        case .idle, .away, .ended: break
         }
     }
 
@@ -164,27 +234,42 @@ final class DaemonPty: PtyBackend {
     }
 
     func terminate() {
+        if state == .away || (isRunning && hasLostHost) {
+            state = .ended
+            connection.detach()
+            if let session = connection.session { RemoteWindow.current?.end(session) }
+            return
+        }
         state = .ended
         if isLost {
             isLost = false
-            connection.killLost(at: launcher.socketPath)
+            connection.killLost(through: link)
         } else {
             connection.kill()
         }
     }
 
     private func handle(_ event: DaemonConnection.Event) {
-        guard isRunning else { return }
+        guard isConnectedOrConnecting else { return }
         switch event {
-        case .spawned(let id):
+        case .lost where link.remote != nil: goAway()
+        case .displaced:
+            // Not an answer to a connection from before the window took over again.
+            if !hasLostHost { RemoteWindow.current?.paneDisplaced() }
+            goAway()
+        case .failed where hasLostHost || returns, .unavailable where hasLostHost: goAway()
+        case .spawned(let id, let directory, let sandboxed):
             state = .running
+            startedIn = directory
+            startedSandboxed = sandboxed
             onStart(id)
             if size != spawnSize { connection.send(.resize(size)) }
             connection.sendInput(Data(earlyInput))
             earlyInput = []
-        case .attached(let size, let exited, let agentState):
+        case .attached(let size, let exited, let agentState, let busy):
             state = .replaying
             attachedAgentState = agentState
+            attachedBusy = busy
             onAttach(size, exited)
             connection.sendInput(Data(earlyInput))
             earlyInput = []
@@ -209,6 +294,19 @@ final class DaemonPty: PtyBackend {
         }
     }
 
+    /// The connection to the host that this started on is over.
+    private var hasLostHost: Bool {
+        guard let remote = link.remote else { return false }
+        return !remote.isConnected || remote.generation != generation
+    }
+
+    /// The window says so itself, or the pane is soon back. It keeps its last screen.
+    private func goAway() {
+        state = .away
+        earlyInput = []
+        onAway()
+    }
+
     private func end(_ code: Int32?) {
         state = .ended
         // The view's reader takes each piece of output one turn of the main queue
@@ -216,17 +314,26 @@ final class DaemonPty: PtyBackend {
         DispatchQueue.main.async { [onExit] in onExit(code) }
     }
 
-    private static let closeSessionsOnQuit: any NSObjectProtocol = NotificationCenter.default.addObserver(
+    static let closeSessionsOnQuit: any NSObjectProtocol = NotificationCenter.default.addObserver(
         forName: NSApplication.willTerminateNotification, object: nil, queue: nil
     ) { _ in
-        MainActor.assumeIsolated { closeSessions(quitPlan(), timeout: 2) }
+        MainActor.assumeIsolated {
+            if let remote = link?.remote {
+                // A host's sessions all run on, idle shells too.
+                // With no host there is nothing to wait for.
+                if remote.isConnected { DaemonConnection.closeAll(ending: [], timeout: 2) }
+                RemoteWindow.current?.close()
+            } else {
+                closeSessions(quitPlan(), timeout: 2)
+            }
+        }
     }
 
     private static func closeSessions(_ plan: QuitPlan, timeout: TimeInterval) {
         let deadline = Date() + timeout
         // One answer to wait for, in at most half the time.
         func ask(_ message: DaemonMessage) -> DaemonMessage? {
-            launcher.flatMap { try? DaemonConnection.ask(message, at: $0.socketPath, timeout: timeout / 4) }
+            link.flatMap { try? DaemonConnection.ask(message, through: $0, timeout: timeout / 4) }
         }
         if plan.keepRunning {
             var sessions: [SessionInfo] = []
@@ -251,22 +358,36 @@ private extension TerminalSize {
     }
 }
 
+/// A program for a remote window's host to start.
+struct HostProgram {
+    let paneID: String
+    var name: String?
+    /// Nil: a shell.
+    var command: [String]?
+    /// Nil: the host's home folder.
+    var directory: String?
+    var sandbox = PaneSandboxChoice()
+}
+
 /// A pane's connection to cortlandd. Everything that can block runs on its two
 /// queues; events come back on the main queue, in order.
 nonisolated final class DaemonConnection: @unchecked Sendable {
     enum Request: Sendable {
         case spawn(SpawnRequest)
-        case attach(String, keepHeadless: Bool = false, takeOver: Bool = false)
+        /// Without a size, the session keeps its own.
+        case attach(String, keepHeadless: Bool = false, takeOver: Bool = false, size: TerminalSize? = nil)
     }
 
     enum Event: Sendable {
-        case spawned(String)
-        case attached(TerminalSize, exited: Bool, agentState: AgentStateSnapshot?)
+        case spawned(String, directory: String?, sandboxed: Bool)
+        case attached(TerminalSize, exited: Bool, agentState: AgentStateSnapshot?, busy: Bool)
         case replayDone
         /// The session could not be started, or attached to. Nothing follows.
         case failed(String)
         /// The session to attach to is gone, or another client has it. Nothing follows.
         case unavailable(String)
+        /// Another window took over the host's sessions. Nothing follows.
+        case displaced
         case output(ArraySlice<UInt8>)
         case exited(Int32)
         /// The connection dropped with the program still running.
@@ -286,6 +407,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     private struct Unavailable: Error {
         let reason: String
     }
+
+    private struct Displaced: Error {}
 
     /// How this side closed the connection.
     private enum Ending { case killed, detached }
@@ -317,7 +440,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     private var readBuffer = [UInt8](repeating: 0, count: 16 * 1024)
     private var isAttach = false
     /// Where to attach again after losing the connection (`reattach`).
-    private var launcher: DaemonLauncher?
+    private var link: DaemonLink?
     private var keepsHeadless = false
     /// cortlandd said it is handing its sessions to a newer build, so losing
     /// the connection next is no reason to end the pane.
@@ -346,23 +469,30 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     /// The session's pid, 0 until it has started.
     var pid: pid_t { lock.withLock { sessionPid } }
 
+    /// The session's id, once it's known.
+    var session: String? { lock.withLock { sessionID } }
+
     // MARK: - Starting
 
     func open(_ launcher: DaemonLauncher, _ request: Request, onEvent: @escaping @MainActor @Sendable (Event) -> Void) {
-        lock.withLock {
-            self.onEvent = onEvent
-            if case .attach(let id, _, _) = request { sessionID = id }
-        }
-        Self.register(self)
-        readQueue.async { self.connect(launcher, request) }
+        open(.local(launcher), request, onEvent: onEvent)
     }
 
-    private func connect(_ launcher: DaemonLauncher, _ request: Request) {
+    func open(_ link: DaemonLink, _ request: Request, onEvent: @escaping @MainActor @Sendable (Event) -> Void) {
+        lock.withLock {
+            self.onEvent = onEvent
+            if case .attach(let id, _, _, _) = request { sessionID = id }
+        }
+        Self.register(self)
+        readQueue.async { self.connect(link, request) }
+    }
+
+    private func connect(_ link: DaemonLink, _ request: Request) {
         var fd: Int32 = -1
         var answered = false
         let started: Event
-        self.launcher = launcher
-        if case .attach(_, let keepHeadless, _) = request {
+        self.link = link
+        if case .attach(_, let keepHeadless, _, _) = request {
             isAttach = true
             keepsHeadless = keepHeadless
         }
@@ -372,11 +502,11 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                 throw Failure("the pane was closed")
             }
             do {
-                fd = try greet(launcher)
+                fd = try greet(link)
             } catch let failure as Failure where failure.closed {
                 // It was just exiting, idle. The next one won't be.
                 decoder = DaemonFrameDecoder()
-                fd = try greet(launcher)
+                fd = try greet(link)
             }
             switch request {
             case .spawn(let spawn):
@@ -385,6 +515,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                 didSendRequest(on: fd)
                 guard case .spawned(let reply) = try receive(fd) else { throw Failure("unexpected answer to Spawn") }
                 answered = true
+                if reply.displaced == true { throw Displaced() }
                 guard reply.ok, let pid = reply.pid, let id = reply.sessionId else {
                     throw Failure(reply.error ?? "Spawn refused")
                 }
@@ -392,8 +523,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                     sessionPid = pid_t(pid)
                     sessionID = id
                 }
-                started = .spawned(id)
-            case .attach(let id, let keepHeadless, let takeOver):
+                started = .spawned(id, directory: reply.cwd, sandboxed: reply.sandbox == true)
+            case .attach(let id, let keepHeadless, let takeOver, let size):
                 try write(.list, to: fd)
                 guard case .sessionList(let list) = try receive(fd) else { throw Failure("unexpected answer to List") }
                 guard let session = list.sessions.first(where: { $0.sessionId == id }) else {
@@ -407,16 +538,25 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                     }
                     throw Failure("the pane was closed")
                 }
-                // No size: the pane may not have one yet, and the session keeps its own.
-                try write(.attach(AttachRequest(sessionId: id, cols: nil, rows: nil, pixelWidth: nil, pixelHeight: nil,
-                                                keepHeadless: keepHeadless ? true : nil)), to: fd)
+                // Locally no size: the pane may not have one yet, and the session keeps its own.
+                try write(.attach(AttachRequest(sessionId: id, cols: size?.cols, rows: size?.rows,
+                                                pixelWidth: size?.pixelWidth, pixelHeight: size?.pixelHeight,
+                                                keepHeadless: keepHeadless ? true : nil,
+                                                windowToken: link.remote?.windowToken)), to: fd)
                 didSendRequest(on: fd)
                 guard case .attached(let reply) = try receive(fd) else { throw Failure("unexpected answer to Attach") }
-                guard reply.ok else { throw Unavailable(reason: reply.error ?? "Attach refused") }
+                if reply.displaced == true { throw Displaced() }
+                guard reply.ok else {
+                    let reason = reply.error ?? "Attach refused"
+                    // A host can refuse a session that runs on.
+                    if link.remote != nil, reason != "session not found" { throw Failure(reason) }
+                    throw Unavailable(reason: reason)
+                }
                 lock.withLock { sessionPid = pid_t(reply.pid ?? 0) }
-                started = .attached(TerminalSize(cols: reply.cols ?? 80, rows: reply.rows ?? 24),
+                started = .attached(size ?? TerminalSize(cols: reply.cols ?? 80, rows: reply.rows ?? 24),
                                     exited: reply.exited == true,
-                                    agentState: reply.agentState)
+                                    agentState: reply.agentState,
+                                    busy: session.busy == true)
             }
         } catch {
             // It may yet start the session.
@@ -426,7 +566,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
                 self.fd = -1
                 if failed >= 0 { Darwin.close(failed) }
             }
-            post([(error as? Unavailable).map { .unavailable($0.reason) } ?? .failed("\(error)")])
+            post([error is Displaced ? .displaced : (error as? Unavailable).map { .unavailable($0.reason) } ?? .failed("\(error)")])
             finished = true
             Self.unregister(self)
             return
@@ -460,7 +600,7 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     /// answers now, for at most 5 s. Never starts one: the new one is about to
     /// answer. False when the session is gone for good.
     private func reattach() -> Bool {
-        guard let launcher, let id = lock.withLock({ ending == nil && requestSent ? sessionID : nil }) else { return false }
+        guard let link, let id = lock.withLock({ ending == nil && requestSent ? sessionID : nil }) else { return false }
         resumeReading()  // a suspended source can't be cancelled
         let lost = source
         source = nil
@@ -474,12 +614,13 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
         while DispatchTime.now() < deadline, lock.withLock({ ending == nil }) {
             usleep(delay)
             delay = min(delay * 2, 400_000)
-            guard let fd = try? DaemonSocket.connect(launcher.socketPath) else { continue }
+            guard let fd = try? link.connectToRunning() else { continue }
             decoder = DaemonFrameDecoder()
             do {
                 try hello(fd, timeout: Self.replyTimeout)
                 try write(.attach(AttachRequest(sessionId: id, cols: nil, rows: nil, pixelWidth: nil, pixelHeight: nil,
-                                                replay: false, keepHeadless: keepsHeadless ? true : nil)), to: fd)
+                                                replay: false, keepHeadless: keepsHeadless ? true : nil,
+                                                windowToken: link.remote?.windowToken)), to: fd)
                 guard case .attached(let reply) = try receive(fd) else { throw Failure("unexpected answer to Attach") }
                 guard reply.ok else {
                     Darwin.close(fd)
@@ -512,10 +653,10 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     }
 
     /// Connects and says Hello.
-    private func greet(_ launcher: DaemonLauncher) throws -> Int32 {
+    private func greet(_ link: DaemonLink) throws -> Int32 {
         let fd: Int32
         do {
-            fd = try launcher.connect().fd
+            fd = try link.connect()
         } catch {
             throw Failure("cannot connect (\(error))")
         }
@@ -593,6 +734,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             } else if !reattaching {
                 return
             }
+            // For a host, what can't be sent now is never sent.
+            if link?.remote != nil { return }
             // The connection may be about to come back (a takeover): keep it, up to a point.
             if case .input(let bytes) = message { heldBytes += bytes.count }
             if heldBytes <= 1024 * 1024 { held.append(message) }
@@ -614,12 +757,12 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     }
 
     /// Ends the session of a connection that was lost, unless another client has it.
-    func killLost(at socketPath: String) {
+    func killLost(through link: DaemonLink) {
         guard let id = lock.withLock({ sessionID }) else { return }
         DispatchQueue.global(qos: .userInitiated).async {
-            guard case .sessionList(let list)? = try? Self.ask(.list, at: socketPath),
+            guard case .sessionList(let list)? = try? Self.ask(.list, through: link),
                   list.sessions.contains(where: { $0.sessionId == id && !$0.attached }) else { return }
-            _ = try? Self.ask(.kill(sessionId: id), at: socketPath)
+            _ = try? Self.ask(.kill(sessionId: id), through: link)
         }
     }
 
@@ -692,9 +835,9 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
 
     /// Sends a message on a connection of its own, to a cortlandd that is already
     /// running, and returns the answer. Blocks, for at most `timeout` twice.
-    static func ask(_ message: DaemonMessage, at socketPath: String, timeout: TimeInterval = replyTimeout) throws -> DaemonMessage {
+    static func ask(_ message: DaemonMessage, through link: DaemonLink, timeout: TimeInterval = replyTimeout) throws -> DaemonMessage {
         let connection = DaemonConnection()
-        let fd = try DaemonSocket.connect(socketPath)
+        let fd = try link.connectToRunning()
         defer { Darwin.close(fd) }
         try connection.hello(fd, timeout: timeout)
         try connection.write(message, to: fd)
@@ -702,10 +845,10 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
     }
 
     /// The same without blocking. Nil: no answer.
-    static func ask(_ message: DaemonMessage, at socketPath: String,
+    static func ask(_ message: DaemonMessage, through link: DaemonLink,
                     then: @escaping @MainActor @Sendable (DaemonMessage?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let answer = try? ask(message, at: socketPath)
+            let answer = try? ask(message, through: link)
             DispatchQueue.main.async { then(answer) }
         }
     }
@@ -758,7 +901,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
 
     private func lose() {
         guard !finished else { return }
-        if !garbled, upgrading, reattach() { return }
+        // A remote window's panes are taken up again with their past output.
+        if !garbled, upgrading, link?.remote == nil, reattach() { return }
         if !garbled { post([.lost]) }
         finish()
     }

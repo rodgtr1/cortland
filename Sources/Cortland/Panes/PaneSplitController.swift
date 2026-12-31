@@ -315,6 +315,8 @@ class PaneSplitController: NSViewController {
         pane prebuiltPane: PaneModel? = nil
     ) -> PaneModel? {
         guard !takesNoSplits, panes.count < Limits.maxPanesPerTab else { return nil }
+        // Nothing starts while the host is away.
+        if let remote = RemoteWindow.current, !remote.isConnected { return nil }
         let targetIndex: Int
         if let targetPaneID {
             guard let index = panes.firstIndex(where: { $0.id == targetPaneID }) else { return nil }

@@ -128,6 +128,7 @@ class PreferencesWindowController: NSWindowController {
         loadCurrentSettings()
 
         themeObserver = ThemeObserver { [weak self] in self?.applyThemeColors() }
+        NotificationCenter.default.addObserver(self, selector: #selector(hostApprovalModeChanged), name: .hostApprovalModeChanged, object: nil)
     }
 
     /// Re-theme the Preferences window itself when the theme changes (e.g. the
@@ -1193,7 +1194,7 @@ class PreferencesWindowController: NSWindowController {
 
         // Load approval settings (defaults when the section is absent).
         let approval = config.approval ?? ApprovalConfig()
-        approvalModePopup.selectItem(at: Self.approvalModeIndex(approval.mode))
+        approvalModePopup.selectItem(at: Self.approvalModeIndex(RemoteWindow.current?.approvalMode ?? approval.mode))
         autoAllowField.stringValue = approval.autoAllow.joined(separator: ", ")
         alwaysAskField.stringValue = approval.alwaysAsk.joined(separator: ", ")
         worktreeAutoApproveCheckbox.state = approval.worktreeAutoApprove ? .on : .off
@@ -1529,8 +1530,20 @@ class PreferencesWindowController: NSWindowController {
         approvalModes.firstIndex(of: ApprovalMode(configValue: mode).rawValue) ?? 0
     }
 
+    /// Perhaps from another window on the host.
+    @objc private func hostApprovalModeChanged() {
+        guard let mode = RemoteWindow.current?.approvalMode else { return }
+        approvalModePopup.selectItem(at: Self.approvalModeIndex(mode))
+    }
+
     @objc private func approvalModeChanged(_ sender: NSPopUpButton) {
         let mode = Self.approvalModes[safe: sender.indexOfSelectedItem] ?? "ask"
+        // The host's agents run under the host's mode, not this Mac's.
+        if let remote = RemoteWindow.current {
+            let sandboxed = PaneLaunch.sandboxApprovalMode(ApprovalMode(configValue: mode),
+                                                           autoApprove: config.sandbox?.autoApprove ?? true)
+            return remote.setApprovalMode(mode, sandboxMode: sandboxed.rawValue)
+        }
         mutateConfig { Self.ensuringApproval(&$0); $0.approval?.mode = mode }
         mainWindowController?.applyRuntimeConfig(config)
     }

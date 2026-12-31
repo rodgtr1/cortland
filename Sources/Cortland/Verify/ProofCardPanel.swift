@@ -343,7 +343,8 @@ final class ProofCardPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 shots.spacing = 8
                 for shot in item.shots {
                     let button = NSButton(title: "", target: self, action: #selector(openShot(_:)))
-                    button.image = NSImage(contentsOfFile: shot.path)
+                    // A remote window's are on its host.
+                    if RemoteWindow.current == nil { button.image = NSImage(contentsOfFile: shot.path) }
                     button.imageScaling = .scaleProportionallyDown
                     button.bezelStyle = .shadowlessSquare
                     button.isBordered = false
@@ -444,12 +445,14 @@ final class ProofCardPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     @objc private func openShot(_ sender: NSButton) {
         guard let path = sender.identifier?.rawValue else { return }
+        if let remote = RemoteWindow.current { return say(remote.filesText, error: true) }
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 
     /// They're removed after two weeks (ProofSite.pruneShots), so one may be gone.
     @objc private func openRawFile(_ sender: NSButton) {
         guard let path = sender.identifier?.rawValue else { return }
+        if let remote = RemoteWindow.current { return say(remote.filesText, error: true) }
         guard FileManager.default.fileExists(atPath: path) else {
             return say("That file is gone: Cortland keeps a proof's files for two weeks.", error: true)
         }

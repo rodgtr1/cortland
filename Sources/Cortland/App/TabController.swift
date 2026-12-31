@@ -89,6 +89,97 @@ final class TabController: NSObject {
         super.init()
     }
 
+    // MARK: - A remote window's tabs
+
+    /// Sends a `WindowUpdate` to a remote window's host. Set while attached.
+    var sendToHost: (([String: JSONValue]) -> Void)? {
+        didSet { sentLayouts = [:] }
+    }
+    /// What the host has of each tab, so that only a change is sent.
+    private var sentLayouts: [UUID: [String: JSONValue]] = [:]
+    private var layoutsPending = false
+
+    /// Opens a tab for each of the host's sessions, or a first one when it has none.
+    func openHostTabs(_ list: SessionList) {
+        openTabs(HostTabs.reopened(list))
+        if tabs.isEmpty { createNewTab() }
+        host?.syncSidebarToActiveTab()
+    }
+
+    /// The window has its host again: each pane takes up its session, and one
+    /// started meanwhile gets a tab, behind the one in front.
+    func hostReturned(_ list: SessionList) {
+        let panes = tabs.flatMap(\.panes)
+        let sessions = Set(panes.compactMap { $0.terminalViewController?.savedSession?.id })
+        let ids = Set(panes.map { $0.id.uuidString.lowercased() })
+        panes.forEach { $0.terminalViewController?.hostReturned(list) }
+
+        var new = list
+        new.sessions.removeAll {
+            sessions.contains($0.sessionId) || $0.meta?["paneId"]?.stringValue.map { ids.contains($0.lowercased()) } == true
+        }
+        // Another window's are only listed.
+        if let remote = RemoteWindow.current, !remote.others.windows.isEmpty {
+            remote.list(new.sessions.filter { $0.attached && $0.meta?["headless"]?.boolValue != true })
+            new.sessions.removeAll(where: \.attached)
+        }
+        openTabs(HostTabs.reopened(new).map { group in
+            var group = group
+            if tabs.contains(where: { $0.id == group.id }) { group.id = nil }
+            return group
+        })
+        if tabs.isEmpty { createNewTab() }
+        hostLayoutsChanged()
+    }
+
+    /// Opens a session that another window started, in a tab of its own.
+    func openHere(_ session: SessionInfo) {
+        if let index = tabs.firstIndex(where: { $0.panes.contains { $0.terminalViewController?.savedSession?.id == session.sessionId } }) {
+            switchToTab(index: index, byUser: true)
+            return
+        }
+        reopen(ReopenedTab(sessions: [session]), saved: [], activate: true)
+        activeTab.map(restoreFocus)
+        host?.syncSidebarToActiveTab()
+    }
+
+    private func openTabs(_ groups: [ReopenedTab]) {
+        for group in groups {
+            reopen(group, saved: [], activate: tabs.isEmpty)
+            // Each goes right after the active one, so step along.
+            if let last = tabs.indices.last, last > activeTabIndex { moveTab(from: activeTabIndex + 1, to: last) }
+        }
+    }
+
+    /// Tells the host how its tabs are laid out, once the changes settle.
+    @objc func hostLayoutsChanged() {
+        guard sendToHost != nil, !layoutsPending else { return }
+        layoutsPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.layoutsPending = false
+            self?.sendHostLayouts()
+        }
+    }
+
+    private func sendHostLayouts() {
+        guard let sendToHost else { return }
+        func send(_ id: UUID, _ layout: [String: JSONValue]) {
+            sendToHost(["kind": .string("tab_layout"), "tabId": .string(id.uuidString.lowercased()), "layout": .object(layout)])
+        }
+        // The agent view's session isn't a tab's: it stays headless.
+        let shown = tabs.filter { !$0.isAgentView }
+        for id in sentLayouts.keys where !shown.contains(where: { $0.id == id }) {
+            sentLayouts[id] = nil
+            send(id, [:])
+        }
+        for tab in shown {
+            let layout = HostTabs.layout(of: tab, split: tabSplitControllers[tab.id]?.layout)
+            guard layout != sentLayouts[tab.id] ?? [:] else { continue }
+            sentLayouts[tab.id] = layout.isEmpty ? nil : layout
+            send(tab.id, layout)
+        }
+    }
+
     /// The active tab, or nil if there are none.
     var activeTab: TabModel? { tabs[safe: activeTabIndex] }
 
@@ -108,6 +199,13 @@ final class TabController: NSObject {
             self, selector: #selector(terminalSessionStarted), name: .terminalSessionStarted, object: nil
         )
         DaemonPty.quitPlan = { [weak self] in self?.prepareToQuit() ?? DaemonPty.QuitPlan(keepRunning: true) }
+        // A remote window's tabs come from its host, once it's connected.
+        if RemoteWindow.current != nil {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(hostLayoutsChanged), name: NSSplitView.didResizeSubviewsNotification, object: nil
+            )
+            return
+        }
 
         let restores = config.behavior.restoreSession
         // Read now, as the first tab's session writes a new one.
@@ -156,11 +254,18 @@ final class TabController: NSObject {
         }
     }
 
+    /// Returns false when a remote window's host is away.
+    @discardableResult
     func createNewTab(workingDirectory: String? = nil, command: [String]? = nil,
-                      sandbox: PaneSandboxChoice = PaneSandboxChoice(), byUser: Bool = false) {
-        let startDirectory = workingDirectory ?? currentWorkingDirectoryForNewTerminal()
-            ?? PaneLaunch.configuredDirectory(
+                      sandbox: PaneSandboxChoice = PaneSandboxChoice(), byUser: Bool = false) -> Bool {
+        // Nothing starts while the host is away.
+        if let remote = RemoteWindow.current, !remote.isConnected { return false }
+        var startDirectory = workingDirectory ?? currentWorkingDirectoryForNewTerminal()
+        // A host's first tab starts in its home.
+        if startDirectory == nil, RemoteWindow.current == nil {
+            startDirectory = PaneLaunch.configuredDirectory(
                 config.shell.defaultCwd, home: FileManager.default.homeDirectoryForCurrentUser.path)
+        }
 
         let tab = TabModel()
         if let firstPane = tab.panes.first {
@@ -169,6 +274,7 @@ final class TabController: NSObject {
         }
 
         installTab(tab, byUser: byUser)
+        return true
     }
 
     /// A tab running `command`, added behind the one in front.
@@ -204,9 +310,15 @@ final class TabController: NSObject {
             paneSplitController.delegate = self
             tabSplitControllers[tab.id] = paneSplitController
             _ = paneSplitController.view  // load it
+            // A host's pane starts at the size it will have.
+            if RemoteWindow.current != nil, let content = host?.tabContentView {
+                content.superview?.layoutSubtreeIfNeeded()
+                paneSplitController.view.frame = content.bounds
+            }
             // Detached, so the pane focus at the end of the rebuild has no
             // window to take.
             paneSplitController.rebuildSplitView(for: tab)
+            if RemoteWindow.current != nil { paneSplitController.view.layoutSubtreeIfNeeded() }
             host?.reloadTabBar()
             return
         }
@@ -305,7 +417,7 @@ final class TabController: NSObject {
         // Capture this tab's spend before it's dropped: the termination roll-up
         // only sees tabs still open, so a closed agent's cost would be lost.
         let costs = Self.tabCosts(for: tabToClose)
-        if !costs.isEmpty {
+        if !costs.isEmpty, RemoteWindow.current == nil {
             SessionCostStore.append(SessionCostRecord(timestamp: Date(), tabs: costs))
         }
 
@@ -429,6 +541,7 @@ final class TabController: NSObject {
 
     @objc private func terminalSessionStarted() {
         saveSession()
+        hostLayoutsChanged()
     }
 
     /// Saves the session. Writes even an unchanged session: another copy of the app
@@ -461,7 +574,7 @@ final class TabController: NSObject {
     func reopenLostSessions(saved: [SessionTabState] = []) {
         guard let launcher = DaemonPty.launcher else { return }
         let claimedBefore = claimedSessions
-        DaemonConnection.ask(.list, at: launcher.socketPath) { [weak self] answer in
+        DaemonConnection.ask(.list, through: .local(launcher)) { [weak self] answer in
             guard let self, case .sessionList(let list)? = answer else { return }
             let claimed = claimedBefore.union(claimedSessions)
             // A worker started with no pane stays without one until asked for.
@@ -496,6 +609,8 @@ final class TabController: NSObject {
         var activeIndex = 0
         var customTitle: String?
         var tree: PaneLayout?
+        /// The id its host knows it by, in a remote window.
+        var id: UUID?
     }
 
     /// `lost` grouped into tabs: those with the same tab id in cortlandd
@@ -544,8 +659,8 @@ final class TabController: NSObject {
         }
     }
 
-    private func reopen(_ group: ReopenedTab, saved: [SessionPaneState]) {
-        let tab = TabModel(createInitialPane: false)
+    private func reopen(_ group: ReopenedTab, saved: [SessionPaneState], activate: Bool = false) {
+        let tab = TabModel(id: group.id ?? UUID(), createInitialPane: false)
         for session in group.sessions {
             tab.panes.append(reopenedPane(session, saved: saved.first { $0.session?.id == session.sessionId }, in: tab))
         }
@@ -553,7 +668,7 @@ final class TabController: NSObject {
         tab.customTitle = group.customTitle
         tab.restoredLayout = group.tree
         tab.updateTitleFromActivePane()
-        installTab(tab, activate: false)
+        installTab(tab, activate: activate)
     }
 
     private func reopenedPane(_ session: SessionInfo, saved: SessionPaneState?, in tab: TabModel) -> PaneModel {
@@ -755,14 +870,14 @@ final class TabController: NSObject {
     /// `confirm` is asked first, with how many there are; `report` is told why
     /// nothing was stopped.
     func stopAllSessions(confirm: @escaping (Int) -> Bool, report: @escaping (String) -> Void) {
-        guard let launcher = DaemonPty.launcher else { return }
-        DaemonConnection.ask(.list, at: launcher.socketPath) { [weak self] answer in
+        guard let link = DaemonPty.link else { return }
+        DaemonConnection.ask(.list, through: link) { [weak self] answer in
             guard case .sessionList(let list)? = answer else {
                 return report("Cortland couldn't reach cortlandd, so nothing was stopped.")
             }
             guard !list.sessions.isEmpty else { return report("No sessions are running in cortlandd.") }
             guard confirm(list.sessions.count), self != nil else { return }
-            DaemonConnection.ask(.killAll, at: launcher.socketPath) { [weak self] answer in
+            DaemonConnection.ask(.killAll, through: link) { [weak self] answer in
                 guard case .ack(let ack)? = answer, ack.ok else {
                     return report("cortlandd didn't answer, so sessions may still be running.")
                 }
@@ -793,6 +908,7 @@ final class TabController: NSObject {
     }
 
     func saveSession() {
+        guard RemoteWindow.current == nil else { return }
         // The agent view's session isn't a tab's: it stays headless.
         let saved = tabs.filter { !$0.isAgentView }
         guard !saved.isEmpty else { return }
@@ -874,7 +990,7 @@ final class TabController: NSObject {
     /// billed.
     func recordSessionCosts() {
         let entries = tabs.filter { !$0.isAgentView }.flatMap(Self.tabCosts(for:))
-        guard !entries.isEmpty else { return }
+        guard !entries.isEmpty, RemoteWindow.current == nil else { return }
         SessionCostStore.append(SessionCostRecord(timestamp: Date(), tabs: entries))
     }
 
@@ -966,6 +1082,8 @@ final class TabController: NSObject {
     /// at an arbitrary path.
     static func validatedRestoredDirectory(_ path: String?) -> String? {
         guard let path, path.hasPrefix("/") else { return nil }
+        // A folder on the host, which checks it.
+        if RemoteWindow.current != nil { return path }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
               isDirectory.boolValue else { return nil }
@@ -990,6 +1108,7 @@ extension TabController: PaneSplitControllerDelegate {
         let tab = tabs[tabIndex]
 
         tab.activePaneIndex = index
+        hostLayoutsChanged()
         // The user just brought this pane forward: acknowledge any failed-command
         // attention on it. (switchToTab clears too, but only fires on a tab
         // change, not on selecting a sibling pane within the current tab.)

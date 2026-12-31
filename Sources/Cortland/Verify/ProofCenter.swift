@@ -80,7 +80,7 @@ final class ProofCenter {
     private var configs: [String: (stamp: Date?, config: Proof.Config)] = [:]
 
     func config(_ root: String) -> Proof.Config {
-        guard !root.isEmpty else { return Proof.Config() }
+        guard !root.isEmpty, RemoteWindow.current == nil else { return Proof.Config() }
         let file = (root as NSString).appendingPathComponent(".cortland/verify.toml")
         let stamp = (try? FileManager.default.attributesOfItem(atPath: file))?[.modificationDate] as? Date
         if let cached = configs[root], cached.stamp == stamp { return cached.config }

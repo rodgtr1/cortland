@@ -105,6 +105,8 @@ extension AutomationCoordinator {
     /// The pane the requesting process runs in: its pid, followed up the
     /// process tree to a pane's own process. Nil outside every pane.
     func callerPane(_ pid: pid_t) -> UUID? {
+        // A host's pid is nothing on this Mac: cortlandd says which pane it is.
+        if RemoteWindow.current != nil { return forwardedCaller }
         guard pid > 0, let host else { return nil }
         let panes = host.automationTabs.flatMap(\.panes).compactMap { pane -> WorkerDesk.PanePID? in
             guard let terminal = pane.terminalViewController else { return nil }
@@ -444,7 +446,7 @@ extension AutomationCoordinator {
     // MARK: - Tasks
 
     private func saveTask(_ taskID: String) {
-        guard !isDaemonOwnedTask(taskID) else { return }
+        guard !isDaemonOwnedTask(taskID), RemoteWindow.current == nil else { return }
         guard let task = desk.tasks[taskID] else { return }
         if case .failure(let error) = TaskBoard.save(TaskBoard.render(task), to: URL(fileURLWithPath: task.file)) {
             Log.error(error.message, category: "tasks")

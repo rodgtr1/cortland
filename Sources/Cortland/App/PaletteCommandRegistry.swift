@@ -57,6 +57,9 @@ protocol PaletteCommandHost: AnyObject {
     func continueActiveTabInFreshSession()
     /// Asks first, then ends every session in cortlandd.
     func stopAllSessions()
+    /// Hosts a remote window can be opened on, without this window's own.
+    var remoteHosts: [String] { get }
+    func connectToRemoteHost(_ name: String)
     /// Asks for a name for the active tab's focused terminal pane.
     func renameActivePane()
 
@@ -119,7 +122,8 @@ final class PaletteCommandRegistry {
     /// *toggles* the panel whereas the palette should always *show* it.
     func paletteActions() -> [PaletteAction] {
         // (title, SF Symbol, command driving both the action and the shortcut label)
-        let routed: [(String, String, KeyboardCommand)] = [
+        let remote = RemoteWindow.current != nil
+        let all: [(String, String, KeyboardCommand)] = [
             ("New Tab", "plus.rectangle", .newTab),
             ("Close Tab", "xmark.rectangle", .closeTab),
             ("Split Pane Horizontally", "rectangle.split.2x1", .splitPane(.horizontal)),
@@ -137,6 +141,10 @@ final class PaletteCommandRegistry {
             ("Preferences", "gearshape", .preferences)
         ]
 
+        // What needs the host's files isn't there in a remote window.
+        let routed = remote
+            ? all.filter { ![.quickOpen, .showSessions, .toggleHiddenFiles].contains($0.2) } : all
+
         var actions = routed.map { title, symbol, command in
             PaletteAction(title: title, subtitle: command.displayShortcut, symbolName: symbol) { [weak self] in
                 self?.perform(command)
@@ -144,7 +152,7 @@ final class PaletteCommandRegistry {
         }
 
         // Panel-show entries: always show (not toggle), so keep explicit actions.
-        let panels: [(String, String, SidebarPanel)] = [
+        let panels: [(String, String, SidebarPanel)] = remote ? [] : [
             ("Show Files Panel", "folder", .files),
             ("Show Changes Panel", "arrow.branch", .changes),
             ("Show Search Panel", "magnifyingglass.circle", .search)
@@ -155,29 +163,31 @@ final class PaletteCommandRegistry {
             }
         })
 
-        actions.append(
-            PaletteAction(title: "Refresh File Tree", subtitle: "Re-read the files panel from disk", symbolName: "arrow.clockwise") { [weak self] in
-                self?.host?.refreshFileTree()
-            }
-        )
+        if !remote {
+            actions.append(
+                PaletteAction(title: "Refresh File Tree", subtitle: "Re-read the files panel from disk", symbolName: "arrow.clockwise") { [weak self] in
+                    self?.host?.refreshFileTree()
+                }
+            )
 
-        actions.append(
-            PaletteAction(title: "Show First-Run Setup", subtitle: "Connect agents and find your way in", symbolName: "sparkles.rectangle.stack") { [weak self] in
-                self?.host?.showOnboarding()
-            }
-        )
+            actions.append(
+                PaletteAction(title: "Show First-Run Setup", subtitle: "Connect agents and find your way in", symbolName: "sparkles.rectangle.stack") { [weak self] in
+                    self?.host?.showOnboarding()
+                }
+            )
 
-        actions.append(
-            PaletteAction(title: "Edit Config File", subtitle: "config.toml", symbolName: "doc.badge.gearshape") { [weak self] in
-                self?.host?.openConfigFile()
-            }
-        )
+            actions.append(
+                PaletteAction(title: "Edit Config File", subtitle: "config.toml", symbolName: "doc.badge.gearshape") { [weak self] in
+                    self?.host?.openConfigFile()
+                }
+            )
 
-        actions.append(
-            PaletteAction(title: "Continue in Fresh Session", subtitle: "Hand off to a new agent session", symbolName: "arrow.uturn.forward.circle") { [weak self] in
-                self?.host?.continueActiveTabInFreshSession()
-            }
-        )
+            actions.append(
+                PaletteAction(title: "Continue in Fresh Session", subtitle: "Hand off to a new agent session", symbolName: "arrow.uturn.forward.circle") { [weak self] in
+                    self?.host?.continueActiveTabInFreshSession()
+                }
+            )
+        }
 
         actions.append(
             PaletteAction(title: "Rename Pane", subtitle: "Name the focused pane for cortland-ctl and agents", symbolName: "character.cursor.ibeam") { [weak self] in
@@ -185,36 +195,45 @@ final class PaletteCommandRegistry {
             }
         )
 
-        actions.append(
-            PaletteAction(title: "Format Document", subtitle: KeyboardCommand.formatDocument.displayShortcut, symbolName: "text.alignleft") { [weak self] in
-                self?.host?.formatCurrentDocument()
-            }
-        )
-
-        if host?.canSendEditorSelection == true {
+        if !remote {
             actions.append(
-                PaletteAction(title: "Send Selection to Agent", subtitle: KeyboardCommand.sendSelectionToAgent.displayShortcut, symbolName: "paperplane") { [weak self] in
-                    self?.host?.sendEditorSelectionToAgent()
+                PaletteAction(title: "Format Document", subtitle: KeyboardCommand.formatDocument.displayShortcut, symbolName: "text.alignleft") { [weak self] in
+                    self?.host?.formatCurrentDocument()
+                }
+            )
+
+            if host?.canSendEditorSelection == true {
+                actions.append(
+                    PaletteAction(title: "Send Selection to Agent", subtitle: KeyboardCommand.sendSelectionToAgent.displayShortcut, symbolName: "paperplane") { [weak self] in
+                        self?.host?.sendEditorSelectionToAgent()
+                    }
+                )
+            }
+
+            actions.append(
+                PaletteAction(title: "Toggle Markdown Read Mode", subtitle: KeyboardCommand.toggleMarkdownReadMode.displayShortcut, symbolName: "doc.richtext") { [weak self] in
+                    self?.host?.toggleMarkdownReadMode()
                 }
             )
         }
 
-        actions.append(
-            PaletteAction(title: "Toggle Markdown Read Mode", subtitle: KeyboardCommand.toggleMarkdownReadMode.displayShortcut, symbolName: "doc.richtext") { [weak self] in
-                self?.host?.toggleMarkdownReadMode()
-            }
-        )
-
-        if DaemonPty.launcher != nil {
+        if DaemonPty.link != nil {
             actions.append(
-                PaletteAction(title: "End All Sessions", subtitle: "End every agent and command in cortlandd", symbolName: "stop.circle") { [weak self] in
+                PaletteAction(title: "End All Sessions", subtitle: "End every agent and command " + (RemoteWindow.current.map { "on \($0.name)" } ?? "in cortlandd"), symbolName: "stop.circle") { [weak self] in
                     self?.host?.stopAllSessions()
                 }
             )
         }
 
+        // A window on another machine, each in a process of its own.
+        actions.append(contentsOf: (host?.remoteHosts ?? []).map { name in
+            PaletteAction(title: "Connect to Remote Host: \(name)", subtitle: "Open a window on \(name)", symbolName: "network") { [weak self] in
+                self?.host?.connectToRemoteHost(name)
+            }
+        })
+
         // The work queue, while it's on.
-        if host?.isQueueEnabled == true {
+        if host?.isQueueEnabled == true, !remote {
             actions.append(
                 PaletteAction(title: "Queue: Show Panel", subtitle: KeyboardCommand.showPanel(.queue).displayShortcut,
                               symbolName: "checklist") { [weak self] in
@@ -329,4 +348,6 @@ final class PaletteCommandRegistry {
 
 extension PaletteCommandHost {
     func showOnboarding() {}
+    var remoteHosts: [String] { [] }
+    func connectToRemoteHost(_ name: String) {}
 }

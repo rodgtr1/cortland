@@ -44,6 +44,16 @@ extension AutomationCoordinator {
         return .success(SandboxedCaller(paneID: pane, sandbox: sandbox))
     }
 
+    /// Where a pane it opens starts. A host's folders aren't on this Mac, so
+    /// they're compared as written; the host holds the pane to its workspace.
+    func directory(for caller: SandboxedCaller, requested: String?, fallback: String) -> Result<String, SandboxCaller.Refusal> {
+        if RemoteWindow.current != nil {
+            return SandboxCaller.directory(for: caller.sandbox, requested: requested, fallback: fallback, home: "",
+                                           realPath: Queue.cleanPath)
+        }
+        return SandboxCaller.directory(for: caller.sandbox, requested: requested, fallback: fallback, home: NSHomeDirectory())
+    }
+
     func mayDrive(_ caller: SandboxedCaller?, _ target: UUID) -> Bool {
         guard let caller else { return true }
         return target == caller.paneID || SandboxCaller.mayDrive(caller.sandbox, sandbox(of: target))
@@ -103,7 +113,7 @@ extension AutomationCoordinator {
 
         case .newTab(let cwd):
             let fallback = automationPane(id: caller.paneID)?.pane.resolvedWorkingDirectory() ?? ""
-            return SandboxCaller.directory(for: caller.sandbox, requested: cwd, fallback: fallback, home: NSHomeDirectory())
+            return directory(for: caller, requested: cwd, fallback: fallback)
                 .map { .newTab(cwd: $0) }
         case .showDiff(let paneID, let path, _, _):
             guard let paneID, mayDrive(caller, paneID) else { return .failure(.init(SandboxCaller.paneRefusal)) }

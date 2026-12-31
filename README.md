@@ -751,6 +751,57 @@ To turn it off and run terminals inside the app, start Cortland with
 CORTLAND_DAEMON_PANES 0` sets it until you log out). A build run from `.build`
 leaves it off unless that variable is `1`.
 
+### Remote hosts
+
+Cortland can open a window whose terminals and agents run on a Linux machine
+you reach with `ssh`:
+
+```sh
+/Applications/Cortland.app/Contents/MacOS/Cortland --remote buildbox
+```
+
+Or choose **Connect to Remote Host** in the command palette, which lists the
+hosts in `~/.ssh/config` and those in `config.toml`:
+
+```toml
+[[remote.hosts]]
+name = "buildbox"
+host = "alice@buildbox.local"
+remote_bin = "/usr/bin/cortlandd"  # when it isn't on the host's PATH
+```
+
+The host needs `cortlandd`, which comes with Cortland for Linux, and `ssh` must
+connect without asking for anything. Each host has one window, with its own
+icon in the Dock. Closing it leaves everything on the host running, whatever
+`keep_running_on_quit` says, and opening it again brings back the tabs and
+splits. Closing a pane or tab ends what runs in it.
+
+If the connection drops, or the Mac sleeps, the window keeps its last screens
+and reconnects by itself, then shows what was printed meanwhile. Until then it
+ignores what you type, and approvals can't be answered. **Reconnect Now** in the
+banner, or in the menu of the host's name beside the tabs, tries at once.
+
+If a window on another computer has the host's sessions, the new window asks
+before it takes them over. The other one is then paused: it keeps its last
+screens and ignores what you type, until you choose **Take back here** there.
+Nothing is stopped, and closing a paused window or its panes ends nothing on
+the host.
+
+Or choose **Attach alongside**, and both windows stay live on the same terminals
+and agents. The window that last typed in or focused a pane sets its size. In
+the other one the terminal keeps that size, and a badge under it says whose it
+is. Beside the host's name you see how many windows are attached. A session that
+another window starts is listed at the top of the Agents panel, with **Open
+here**. Approvals show in every window, and the first answer counts. Closing a
+tab ends its session for every window; closing a window leaves it to the others.
+The host keeps the approval mode: a window shows it, and changes it only when
+you do.
+
+Panes, the Agents panel, notifications and edit approvals work as they do
+locally. The Files, Search, Changes and Queue panels, the editor, Quick Open,
+session recall, checks, and pasting or dropping images aren't available in a
+remote window.
+
 ## Remote control
 
 `cortland-api` lets an app on your phone, a homelab service, or a script

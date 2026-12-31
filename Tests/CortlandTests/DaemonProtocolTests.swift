@@ -445,8 +445,7 @@ final class DaemonProtocolDecodingTests: XCTestCase {
     func testUnknownJSONFieldsAreIgnored() throws {
         // What a current daemon actually sends: Attached with agentState
         // (protocol v2, docs "Optional Fields on Existing Frames"), SessionList
-        // with attachedCount/agentState entries and a top-level tabLayouts,
-        // Spawned with displaced.
+        // with attachedCount/agentState entries, Spawned with displaced.
         let attached = #"{"agentState":{"state":"working","changedAtMs":1796234400000},"exitCode":0,"exited":false,"ok":true,"pid":7,"replayBytes":0,"sessionId":"s"}"#
         XCTAssertEqual(try DaemonMessage(frame: DaemonFrame(.attached, payload: Data(attached.utf8))),
                        .attached(AttachedReply(ok: true, sessionId: "s", pid: 7, exited: false, exitCode: 0, replayBytes: 0,
@@ -455,11 +454,39 @@ final class DaemonProtocolDecodingTests: XCTestCase {
         let list = #"{"sessions":[{"agentState":{},"attached":true,"attachedCount":2,"exitCode":0,"exited":false,"pid":9,"replayBytes":3,"sessionId":"a"}],"tabLayouts":[]}"#
         XCTAssertEqual(try DaemonMessage(frame: DaemonFrame(.sessionList, payload: Data(list.utf8))),
                        .sessionList(SessionList(sessions: [SessionInfo(sessionId: "a", pid: 9, attached: true, exited: false, exitCode: 0, replayBytes: 3,
-                                                                       agentState: AgentStateSnapshot(state: "idle", changedAtMs: 0, hookAuthoritative: false))])))
+                                                                       agentState: AgentStateSnapshot(state: "idle", changedAtMs: 0, hookAuthoritative: false))],
+                                                tabLayouts: [])))
 
         let spawned = #"{"displaced":true,"error":"Window displaced by takeover","ok":false}"#
-        XCTAssertEqual(try DaemonMessage(frame: DaemonFrame(.spawned, payload: Data(spawned.utf8))),
-                       .spawned(SpawnedReply(ok: false, error: "Window displaced by takeover")))
+        var refused = SpawnedReply(ok: false, error: "Window displaced by takeover")
+        refused.displaced = true
+        XCTAssertEqual(try DaemonMessage(frame: DaemonFrame(.spawned, payload: Data(spawned.utf8))), .spawned(refused))
+    }
+
+    func testWindowTakeoverFieldsDecode() throws {
+        // daemoncontrol.cpp handleWindowAttach: refused, then taken over.
+        let json = #"{"already_attached":true,"attachedWindow":{"attachedAtMs":1796326000000,"label":"thinkpad (remote)","remote":true},"error":"Another window is already attached","ok":false,"supportsMultiAttach":true,"supportsTakeover":true}"#
+        guard case .windowAttachAck(let refused) = try decode(.windowAttachAck, json) else { return XCTFail() }
+        XCTAssertEqual([refused.alreadyAttached, refused.supportsTakeover, refused.supportsMultiAttach], [true, true, true])
+        XCTAssertEqual(refused.attachedWindow, AttachedWindow(label: "thinkpad (remote)", remote: true, attachedAtMs: 1_796_326_000_000))
+
+        let taken = #"{"displacedPrevious":true,"ok":true,"ownsControlSocket":true,"previousWindow":{"label":"thinkpad (remote)","remote":true},"windowToken":"w2"}"#
+        guard case .windowAttachAck(let ack) = try decode(.windowAttachAck, taken) else { return XCTFail() }
+        XCTAssertEqual(ack.displacedPrevious, true)
+        XCTAssertEqual(ack.previousWindow, AttachedWindow(label: "thinkpad (remote)", remote: true))
+
+        // daemonserver.cpp handleAttach.
+        let attached = #"{"displaced":true,"error":"Window displaced by takeover","ok":false}"#
+        guard case .attached(let reply) = try decode(.attached, attached) else { return XCTFail() }
+        XCTAssertEqual(reply.displaced, true)
+
+        var request = WindowAttachRequest()
+        (request.takeover, request.windowLabel) = (true, "Mac (remote)")
+        XCTAssertEqual(String(decoding: try DaemonMessage.windowAttach(request).frame.payload, as: UTF8.self),
+                       #"{"takeover":true,"windowLabel":"Mac (remote)"}"#)
+        (request.takeover, request.multiAttach) = (nil, true)
+        XCTAssertEqual(String(decoding: try DaemonMessage.windowAttach(request).frame.payload, as: UTF8.self),
+                       #"{"multiAttach":true,"windowLabel":"Mac (remote)"}"#)
     }
 
     // MARK: - Requests decode with the daemon's defaults
@@ -484,9 +511,11 @@ final class DaemonProtocolDecodingTests: XCTestCase {
     func testRemoteModeSpawnWithoutProgramDecodes() throws {
         // daemonpty.cpp:1010-1031 serverPrepare branch: argv instead of program/args, no replaceEnv or scopedToSelf.
         let json = #"{"argv":["/bin/zsh","-l"],"cols":80,"cwd":"/home/u","env":["A=1"],"pixelHeight":384,"pixelWidth":640,"rows":24,"serverPrepare":true}"#
-        XCTAssertEqual(try decode(.spawn, json),
-                       .spawn(SpawnRequest(program: "", args: [], cwd: "/home/u", env: ["A=1"], cols: 80, rows: 24,
-                                           pixelWidth: 640, pixelHeight: 384)))
+        var expected = SpawnRequest(program: "", args: [], cwd: "/home/u", env: ["A=1"], cols: 80, rows: 24,
+                                    pixelWidth: 640, pixelHeight: 384)
+        expected.serverPrepare = true
+        expected.argv = ["/bin/zsh", "-l"]
+        XCTAssertEqual(try decode(.spawn, json), .spawn(expected))
     }
 
     func testLocalDaemonPtySpawnDecodes() throws {
@@ -495,11 +524,12 @@ final class DaemonProtocolDecodingTests: XCTestCase {
         // as QJsonDocument::Compact writes it.
         let json = #"{"args":["-l"],"cols":80,"cwd":"/Users/me","env":["TERM=xterm-256color","HOME=/Users/me"],"meta":{"paneId":"p1"},"pixelHeight":384,"pixelWidth":640,"program":"/bin/zsh","replaceEnv":true,"rows":24,"scopedToSelf":false,"windowToken":"w1"}"#
         XCTAssertEqual(json.utf8.count, 237)
-        XCTAssertEqual(try decode(.spawn, json),
-                       .spawn(SpawnRequest(program: "/bin/zsh", args: ["-l"], cwd: "/Users/me",
-                                           env: ["TERM=xterm-256color", "HOME=/Users/me"], replaceEnv: true,
-                                           cols: 80, rows: 24, pixelWidth: 640, pixelHeight: 384, scopedToSelf: false,
-                                           meta: ["paneId": .string("p1")])))
+        var expected = SpawnRequest(program: "/bin/zsh", args: ["-l"], cwd: "/Users/me",
+                                    env: ["TERM=xterm-256color", "HOME=/Users/me"], replaceEnv: true,
+                                    cols: 80, rows: 24, pixelWidth: 640, pixelHeight: 384, scopedToSelf: false,
+                                    meta: ["paneId": .string("p1")])
+        expected.windowToken = "w1"
+        XCTAssertEqual(try decode(.spawn, json), .spawn(expected))
     }
 
     func testMinimalAttachLeavesSizesToTheSession() throws {
@@ -512,7 +542,8 @@ final class DaemonProtocolDecodingTests: XCTestCase {
         // daemonpty.cpp:1078-1087: sessionId, sizes, windowToken, keepHeadless when set.
         let json = #"{"cols":120,"keepHeadless":true,"pixelHeight":800,"pixelWidth":960,"rows":40,"sessionId":"abc123","windowToken":"w1"}"#
         XCTAssertEqual(try decode(.attach, json),
-                       .attach(AttachRequest(sessionId: "abc123", cols: 120, rows: 40, pixelWidth: 960, pixelHeight: 800, keepHeadless: true)))
+                       .attach(AttachRequest(sessionId: "abc123", cols: 120, rows: 40, pixelWidth: 960, pixelHeight: 800, keepHeadless: true,
+                                             windowToken: "w1")))
     }
 
     func testKillPayloadIsTrimmedLikeHandleKill() throws {

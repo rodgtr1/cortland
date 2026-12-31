@@ -1,4 +1,5 @@
 import Cocoa
+import CortlandDaemonProtocol
 import CortlandIPCCore
 import SwiftTerm
 
@@ -531,6 +532,7 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
         // where a view that is scrolled up shows it.
         if place != nil { getTerminal().updateFullScreen() }
         noteRow()
+        if sharedSize != nil { fitShared() }
 
         guard onOutput != nil else { return }
         utf8Carry.append(contentsOf: slice)
@@ -569,12 +571,18 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
     override func send(source: Terminal, data: ArraySlice<UInt8>) {
         // The program asked long ago, and has had its answer.
         if isReplaying { return }
+        // The window that sizes the program answers it. An answer from here
+        // too would come twice, and take the size over.
+        if sharedSize != nil, MouseReportClassifier.buttonTransition(data) == .none { return }
         isEmulatorSending = true
         defer { isEmulatorSending = false }
         super.send(source: source, data: data)
     }
 
     override func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        // Not typed either, for an agent's state or unsent input.
+        if (pty as? DaemonPty)?.ignoresInput == true { return }
+
         // Track button state from the press/release reports we forward, so we
         // can tell a hover from a drag below.
         let transition = MouseReportClassifier.buttonTransition(data)
@@ -676,8 +684,24 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
         ignoresEmptySize = true
     }
 
+    /// Empties the terminal for a program whose output is about to come again
+    /// from the start. Call during a replay.
+    func clearForReplay() {
+        selectNone()
+        utf8Carry = []
+        // Out of any sequence the lost connection cut short, then a full reset.
+        dataReceived(slice: ArraySlice("\u{18}\u{1B}c\u{1B}[?25h".utf8))
+        place = nil
+        scrollback = ScrollbackRows()
+        noteRow()
+    }
+
+    /// It has been laid out: a size the program can be given.
+    var hasRealSize: Bool { getTerminal().rows > 1 && frame.width >= 40 && frame.height >= 20 }
+
     /// Takes on the size the past output was written for.
     func prepareForReplay(cols: Int, rows: Int) {
+        if getTerminal().cols == cols, getTerminal().rows == rows { return }
         getTerminal().resize(cols: cols, rows: rows)
         // The frame must agree, as SwiftTerm goes back to it. A point more, so
         // that rounding doesn't lose a cell.
@@ -698,9 +722,89 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
         if ignoresEmptySize, newSize.width < 40 || newSize.height < 20 { return }
         if isReplaying {
             sizeAfterReplay = newSize
+        } else if sharedSize != nil {
+            paneFrame.size = newSize
+            fitShared()
+            pty.resize(getWindowSize())
         } else {
             super.setFrameSize(newSize)
         }
+    }
+
+    // MARK: - A size another window set
+
+    /// The terminal keeps this size, whatever the pane's: what the program
+    /// draws is for it. The pane shows its top left, or down to the cursor.
+    private(set) var sharedSize: (cols: Int, rows: Int)?
+    /// What layout gave the view, which is larger or smaller meanwhile.
+    private var paneFrame = NSRect.zero
+    /// The bottom of the rows in sight and the pane's right edge changed.
+    var onFit: ((_ bottom: CGFloat) -> Void)?
+
+    /// Nil: the pane's own size again. Not during a replay.
+    func share(_ size: (cols: Int, rows: Int)?) {
+        if let size {
+            if sharedSize == nil { paneFrame = frame }
+            sharedSize = size
+            fitShared()
+        } else if sharedSize != nil {
+            sharedSize = nil
+            layer?.mask = nil
+            super.setFrameOrigin(paneFrame.origin)
+            setFrameSize(paneFrame.size)
+        }
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        guard sharedSize != nil else { return super.setFrameOrigin(newOrigin) }
+        paneFrame.origin = newOrigin
+        fitShared()
+    }
+
+    /// The pane's own size, for the program once this window sizes it.
+    override func getWindowSize() -> winsize {
+        guard sharedSize != nil else { return super.getWindowSize() }
+        let cell = cellSize
+        return winsize(ws_row: UInt16(max(1, paneFrame.height / cell.height)),
+                       ws_col: UInt16(max(2, (paneFrame.width - Self.scrollerWidth) / cell.width)),
+                       ws_xpixel: UInt16(max(0, paneFrame.width)), ws_ypixel: UInt16(max(0, paneFrame.height)))
+    }
+
+    /// As SwiftTerm's own.
+    private static var scrollerWidth: CGFloat { NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) }
+
+    private var cellSize: NSSize {
+        let (terminal, best) = (getTerminal(), getOptimalFrameSize())
+        return NSSize(width: (best.width - Self.scrollerWidth) / CGFloat(terminal.cols), height: best.height / CGFloat(terminal.rows))
+    }
+
+    /// Call when the font has changed too.
+    func fitShared() {
+        guard let (cols, rows) = sharedSize else { return }
+        let (cell, own, terminal) = (cellSize, getWindowSize(), getTerminal())
+        // A point more, so that rounding doesn't lose a cell.
+        let size = NSSize(width: cell.width * CGFloat(cols) + Self.scrollerWidth + 1, height: cell.height * CGFloat(rows) + 1)
+        if frame.size != size || terminal.cols != cols || terminal.rows != rows { super.setFrameSize(size) }
+
+        // A row is left free under them, for whose size it is.
+        let shownRows = min(rows, max(1, Int(own.ws_row) - 1)), shownCols = min(cols, Int(own.ws_col))
+        let above = min(max(0, terminal.getCursorLocation().y - shownRows + 1), rows - shownRows)
+        let origin = NSPoint(x: paneFrame.minX, y: paneFrame.maxY - size.height + CGFloat(above) * cell.height)
+        if frame.origin != origin { super.setFrameOrigin(origin) }
+
+        let isCut = shownRows < rows || shownCols < cols
+        let height = CGFloat(shownRows) * cell.height
+        let shown = NSRect(x: 0, y: size.height - CGFloat(above) * cell.height - height,
+                           width: shownCols < cols ? CGFloat(shownCols) * cell.width : size.width, height: height)
+        if !isCut {
+            layer?.mask = nil
+        } else if layer?.mask?.frame != shown {
+            let mask = CALayer()
+            mask.backgroundColor = .black
+            mask.frame = shown
+            layer?.mask = mask
+        }
+        onFit?(paneFrame.maxY - height)
     }
 
     override func bell(source: Terminal) {
@@ -708,6 +812,9 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
     }
 
     // MARK: - Dropped files and images
+
+    /// A remote window's pane can't take what was dropped.
+    var onRefusedDrop: (() -> Void)?
 
     /// Neither SwiftTerm nor NSView registers for dragged types, so without
     /// this a file dragged onto a pane only gets the not-allowed cursor.
@@ -747,6 +854,11 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
     /// same temp store the Cmd+V image paste uses, and its path typed instead.
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         let pasteboard = sender.draggingPasteboard
+        if RemoteWindow.current != nil {
+            // Neither the file nor a copy of it is on the host.
+            onRefusedDrop?()
+            return false
+        }
 
         let urls = Self.fileURLs(on: pasteboard)
         if !urls.isEmpty {
@@ -949,7 +1061,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         sandboxChoice = sandbox
         self.keepHeadless = keepHeadless
         self.takeOver = takeOver
-        sessionToReopen = DaemonPty.launcher == nil ? nil : session
+        sessionToReopen = DaemonPty.link == nil ? nil : session
         self.config = config
         self.initialDirectory = initialDirectory
         self.paneID = paneID
@@ -959,7 +1071,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         // launches an agent (claude/codex): we know the cwd + branch first-hand
         // here, so the session list can later backfill logs that never recorded
         // a cwd. Fire-and-forget, background, and a no-op for non-agent commands.
-        if let argv = self.initialCommand {
+        if let argv = self.initialCommand, RemoteWindow.current == nil {
             let cwd = initialDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
             SessionLaunchLedger.record(command: argv, cwd: cwd)
         }
@@ -1009,6 +1121,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         setupTerminal()
         startConfiguredProcess()
         startCWDTracking()
+        if RemoteWindow.current != nil {
+            NotificationCenter.default.addObserver(self, selector: #selector(applySharedSize), name: .otherWindowsChanged, object: nil)
+        }
         TerminalEventCoordinator.shared.register(self)
 
         NotificationCenter.default.addObserver(
@@ -1023,6 +1138,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// the main thread. Failures are logged by the service and never reach
     /// agent state handling.
     private func snapshotTurn(isSessionStart: Bool) {
+        guard RemoteWindow.current == nil else { return }
         let paneID = self.paneID
         let cwd = currentCWD
         TurnSnapshotService.queue.async {
@@ -1035,6 +1151,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     @objc private func fontZoomChanged() {
         terminalView.font = terminalFont(for: config)
+        (terminalView as? AgentAwareTerminalView)?.fitShared()
     }
 
     /// The configured font with the app-wide zoom scale applied.
@@ -1187,7 +1304,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         TerminalLinkNormalizer.target(
             for: raw,
             relativeTo: currentCWD,
-            fileExists: Self.isOpenableFile
+            fileExists: { RemoteWindow.current == nil && Self.isOpenableFile($0) }
         )
     }
 
@@ -1335,6 +1452,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                 }
             }
         }
+        agentAwareTerminalView.onRefusedDrop = { [weak self] in self?.setNotice(RemoteWindow.noImagesText) }
         terminalView = agentAwareTerminalView
         terminalView.translatesAutoresizingMaskIntoConstraints = false
         terminalView.font = font
@@ -1369,11 +1487,13 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         let linkProxy = TerminalLinkDelegateProxy(view: terminalView) { [weak self] link in
             self?.activateLink(link)
         }
-        linkProxy.onSizeChanged = { [weak agentAwareTerminalView] in
+        linkProxy.onSizeChanged = { [weak self, weak agentAwareTerminalView] in
             guard let view = agentAwareTerminalView else { return }
             view.noteRow()
             view.pty.resize(view.getWindowSize())
+            self?.reopenOnHostIfSized()
         }
+        agentAwareTerminalView.onFit = { [weak self] in self?.showSizeBadge(under: $0) }
         linkProxy.onBell = { [weak self] in
             if self?.config.behavior.audibleBell == true { AudibleBell.ring() }
         }
@@ -1408,6 +1528,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     }
 
     private func startConfiguredProcess() {
+        if let link = DaemonPty.link, link.remote != nil { return startOnHost(through: link) }
         let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.path
         let baseEnv = Terminal.getEnvironmentVariables()
         let extraEnv = TestProcess.isRunning ? TestProcess.shellEnvironment : []
@@ -1515,7 +1636,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             pty.takesOver = takeOver
             view.pty = pty
             if let session = sessionToReopen {
-                reopen(session, in: pty, view: view, otherwise: program)
+                reopen(session, in: pty, view: view) { [weak self] reason in
+                    Log.info("cortlandd: \(reason); starting a shell", category: "terminal")
+                    self?.abandonReopening()
+                    if let onReopenFailed = self?.onReopenFailed { return onReopenFailed() }
+                    self?.startProgram(program)
+                }
                 return
             }
         } else if program.sandbox != nil {
@@ -1523,6 +1649,202 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         }
         view.pty.start(program, size: view.getWindowSize())
     }
+
+    // MARK: - On a remote window's host
+
+    /// Reattaches once the pane has a size to send.
+    private var hostReopening: (() -> Void)?
+
+    /// Starts the pane's program on the window's host, or takes up the one
+    /// there. A failure leaves the pane empty: nothing runs on this Mac.
+    private func startOnHost(through link: DaemonLink) {
+        guard let view = terminalView as? AgentAwareTerminalView else { return }
+        currentCWD = initialDirectory ?? "~"
+        let pty = hostPty(through: link, in: view)
+        guard let session = sessionToReopen else {
+            pty.start(onHost: HostProgram(paneID: paneID.uuidString.lowercased(), name: initialName, command: initialCommand,
+                                          directory: initialDirectory, sandbox: sandboxChoice),
+                      size: view.getWindowSize())
+            return
+        }
+        sandbox = sandboxChoice.running
+        updateTitle()
+        takeUp(session, in: pty, view: view, through: link)
+    }
+
+    /// Attaches to the host's `session` once the pane has a size to send.
+    private func takeUp(_ session: SavedSession, in pty: DaemonPty, view: AgentAwareTerminalView, through link: DaemonLink) {
+        // At the pane's own size, until the host says that another window sizes it.
+        view.share(nil)
+        sizeBadge.isHidden = true
+        hostReopening = { [weak self, weak pty, weak view] in
+            guard let self, let pty, let view else { return }
+            reopen(session, in: pty, view: view, size: view.getWindowSize()) { [weak self] in
+                self?.hostRefused($0, through: link)
+            }
+        }
+        reopenOnHostIfSized()
+    }
+
+    /// A new connection to the host for the pane, in place of any it had.
+    private func hostPty(through link: DaemonLink, in view: AgentAwareTerminalView) -> DaemonPty {
+        let pty = DaemonPty(
+            link: link,
+            onOutput: { [weak view] in view?.dataReceived(slice: $0) },
+            onExit: { [weak self] code in
+                if code != nil { self?.daemonSessionID = nil }
+                self?.programDidExit(code: code)
+            },
+            onFailure: { [weak self] reason, _ in self?.hostRefused(reason, through: link) }
+        )
+        pty.onAway = { [weak self] in self?.hostWentAway() }
+        pty.onStart = { [weak self, weak pty] id in
+            guard let self else { return }
+            daemonSessionID = id
+            if !hasShellIntegration, let directory = pty?.startedIn { currentCWD = directory }
+            updateTitle()
+            if pty?.startedSandboxed == true { readSandbox(of: id, through: link) }
+            NotificationCenter.default.post(name: .terminalSessionStarted, object: self)
+        }
+        pty.keepHeadless = keepHeadless
+        // One left by a connection that dropped counts as attached.
+        pty.takesOver = true
+        (view.pty as? DaemonPty)?.detach()
+        view.pty = pty
+        return pty
+    }
+
+    // MARK: - Another window's size
+
+    /// Whose size the terminal has, when it's another window's.
+    let sizeBadge = TerminalSizeBadge()
+
+    private var sharedSize: OtherWindows.Size? {
+        savedSession.flatMap { RemoteWindow.current?.others.sizes[$0.id] }
+    }
+
+    /// Takes on the size that another window gave the session, or goes back to
+    /// the pane's own. While the host is away, the last screen stays as it is.
+    @objc private func applySharedSize() {
+        guard let view = terminalView as? AgentAwareTerminalView, !view.isReplaying, hostReopening == nil, !isAway else { return }
+        let size = sharedSize
+        if size == nil { sizeBadge.isHidden = true }
+        view.share(size.map { ($0.cols, $0.rows) })
+    }
+
+    private func showSizeBadge(under bottom: CGFloat) {
+        guard let sharedSize else { return }
+        if sizeBadge.superview == nil { view.addSubview(sizeBadge, positioned: .above, relativeTo: terminalView) }
+        sizeBadge.show(sharedSize.badge, under: bottom, width: view.bounds.width)
+    }
+
+    // MARK: - While the host is away
+
+    /// The pane was here when its host went away: it's taken up again, not reopened.
+    private var isReturning = false
+    /// The session ended while the host was away.
+    private var endedWhileAway = false
+
+    /// The pane keeps its last screen, and its agent's state, until the window
+    /// has its host again (`hostReturned`).
+    private func hostWentAway() {
+        (terminalView as? AgentAwareTerminalView)?.endReplay(attached: true)
+        sizeBadge.isHidden = true
+        agentStateDetector.pause()
+        pendingDetectionOutput = ""
+        pendingStartupCommand = nil
+        askHostAgain()
+    }
+
+    /// Only this pane may have lost its connection. When the window has too,
+    /// it brings the pane back itself.
+    private func askHostAgain() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, isAway, RemoteWindow.current?.isConnected == true, let link = DaemonPty.link else { return }
+            DaemonConnection.ask(.list, through: link) { [weak self] answer in
+                guard let self, isAway, RemoteWindow.current?.isConnected == true else { return }
+                if case .sessionList(let list)? = answer { hostReturned(list) } else { askHostAgain() }
+            }
+        }
+    }
+
+    /// The host can't be reached for what runs here, or may run here.
+    private var isAway: Bool { (pty as? DaemonPty)?.isAway == true }
+
+    /// The host is back, with these sessions: takes up the pane's again.
+    func hostReturned(_ list: SessionList) {
+        guard isAway, let link = DaemonPty.link, let view = terminalView as? AgentAwareTerminalView else { return }
+        let known = savedSession
+        // Without one, the host never said whether it started the program.
+        guard let found = list.sessions.first(where: {
+            known.map(\.id) == $0.sessionId
+                || (known == nil && $0.meta?["paneId"]?.stringValue?.lowercased() == paneID.uuidString.lowercased())
+        }) else { return endedMeanwhile(started: known != nil) }
+        if known == nil { sandbox = PaneLaunch.SandboxState(meta: found.meta ?? [:]) }
+        isReturning = true
+        let pty = hostPty(through: link, in: view)
+        pty.returns = true
+        takeUp(known ?? SavedSession(id: found.sessionId, command: startedWithCommand ? true : nil),
+               in: pty, view: view, through: link)
+    }
+
+    /// The host no longer has the session, so the last screen is all there is.
+    private func endedMeanwhile(started: Bool) {
+        isReturning = false
+        abandonReopening()
+        daemonSessionID = nil
+        (pty as? DaemonPty)?.detach()
+        (terminalView as? AgentAwareTerminalView)?.dataReceived(slice: ArraySlice(
+            (started ? Self.endedAwayText : "This pane didn't start: the connection was lost.\r\n").utf8))
+        programDidExit(code: nil)
+    }
+
+    static let endedAwayText = "\r\n[This session ended while the window was disconnected]\r\n"
+
+    /// Before the past output comes again: none of what it says is there twice.
+    private func forgetOutput() {
+        (terminalView as? AgentAwareTerminalView)?.clearForReplay()
+        automationOutput = ""
+        automationOutputTotalBytes = 0
+        automationOutputDroppedBytes = 0
+        hostGeneration = Self.newGeneration()
+        promptMarkRows = []
+        commandRecorder = CommandRecorder()
+        shellIntegrationParser = ShellIntegrationParser()
+    }
+
+    /// The next turn of the main queue, as layout may go on to size it again.
+    private func reopenOnHostIfSized() {
+        guard hostReopening != nil, (terminalView as? AgentAwareTerminalView)?.hasRealSize == true else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let reopen = hostReopening else { return }
+            hostReopening = nil
+            reopen()
+        }
+    }
+
+    private func hostRefused(_ reason: String, through link: DaemonLink) {
+        Log.error("cortlandd on the host: \(reason)", category: "terminal")
+        if isReturning { return endedMeanwhile(started: true) }
+        let wasReopening = sessionToReopen != nil
+        abandonReopening()
+        if wasReopening, let onReopenFailed { return onReopenFailed() }
+        (terminalView as? AgentAwareTerminalView)?.dataReceived(slice: ArraySlice("This pane didn't start: \(reason)\r\n".utf8))
+        programDidExit(code: 127)
+    }
+
+    /// How the host sandboxed a program it started.
+    private func readSandbox(of session: String, through link: DaemonLink) {
+        DaemonConnection.ask(.list, through: link) { [weak self] answer in
+            guard case .sessionList(let list)? = answer,
+                  let info = list.sessions.first(where: { $0.sessionId == session }) else { return }
+            self?.sandbox = PaneLaunch.SandboxState(meta: info.meta ?? [:])
+        }
+    }
+
+    /// A program was running in the shell as the pane was reopened, until its
+    /// next prompt.
+    private var hostWasBusy = false
 
     /// The pane stays, saying why nothing runs in it: run in this process, its
     /// program would have no cortlandd to say that it's sandboxed.
@@ -1545,18 +1867,28 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         (terminalView as? AgentAwareTerminalView)?.isReplaying == true
     }
 
-    private func reopen(_ session: SavedSession, in pty: DaemonPty, view: AgentAwareTerminalView, otherwise program: PtyProgram) {
+    private func reopen(_ session: SavedSession, in pty: DaemonPty, view: AgentAwareTerminalView, size: winsize? = nil,
+                        unavailable: @escaping (String) -> Void) {
         view.beginReplay()
         // Read where the cursor is at that moment; the parser only gets to read
         // them once a whole piece of output is on the screen.
         view.getTerminal().registerOscHandler(code: 133) { [weak self] in self?.handleReplayedCommandMark($0) }
         reopenedCommand = session.command == true
-        recovering = session
+        // A pane that was here has its agent's state, from the host.
+        if !isReturning || daemonSessionID == nil { recovering = session }
 
         pty.onAttach = { [weak self, weak view, weak pty] size, exited in
             self?.sessionToReopen = nil
             self?.daemonSessionID = session.id
-            self?.sessionHadExited = exited
+            self?.isNewHere = self?.isReturning == false
+            if self?.isReturning == true {
+                self?.isReturning = false
+                self?.endedWhileAway = exited
+                self?.forgetOutput()
+            } else {
+                self?.sessionHadExited = exited
+            }
+            self?.hostWasBusy = pty?.attachedBusy == true
             view?.prepareForReplay(cols: size.cols, rows: size.rows)
             if let daemonState = pty?.attachedAgentState {
                 if daemonState.hasUnsentInput == true {
@@ -1574,14 +1906,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             }
         }
         pty.onReplayDone = { [weak self] in self?.replayDidFinish() }
-        pty.onUnavailable = { [weak self] reason in
-            Log.info("cortlandd: \(reason); starting a shell", category: "terminal")
-            self?.abandonReopening()
-            if let onReopenFailed = self?.onReopenFailed { return onReopenFailed() }
-            self?.startProgram(program)
-        }
-        pty.attach(to: session.id)
+        pty.onUnavailable = unavailable
+        pty.attach(to: session.id, size: size)
     }
+
+    /// The session it took up wasn't in this pane before.
+    private var isNewHere = false
 
     private func abandonReopening() {
         sessionToReopen = nil
@@ -1620,6 +1950,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     private func replayDidFinish() {
         (terminalView as? AgentAwareTerminalView)?.endReplay(attached: true)
+        applySharedSize()
+        if isNewHere { NotificationCenter.default.post(name: .terminalSessionReopened, object: self) }
         updateTitle()
         if !automationOutput.isEmpty { flushStartupCommand() }
         lastOutputAt = Date()
@@ -1723,6 +2055,14 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         // Read the main-actor cwd once here and pass it into the background
         // git lookup, rather than touching `currentCWD` from the off-main closure.
         let cwd = currentCWD
+        if RemoteWindow.current != nil {
+            // The folder is on the host, so no git here. The window keeps its title.
+            if cwd != "~", lastNotifiedTitle?.directory != cwd {
+                lastNotifiedTitle = (cwd, nil)
+                delegate?.terminalDidUpdateTitle(self, directory: cwd, branch: nil)
+            }
+            return
+        }
         let cwdURL = URL(fileURLWithPath: cwd)
         let basename = cwdURL.lastPathComponent.isEmpty ? "~" : cwdURL.lastPathComponent
 
@@ -1871,6 +2211,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     private func programDidExit(code exitCode: Int32?) {
         (terminalView as? AgentAwareTerminalView)?.endReplay(attached: true)
+        if endedWhileAway {
+            endedWhileAway = false
+            (terminalView as? AgentAwareTerminalView)?.dataReceived(slice: ArraySlice(Self.endedAwayText.utf8))
+        }
         if sessionHadExited, exitCode != nil {
             // Nothing happened just now.
             cwdTimer?.invalidate()
@@ -1893,6 +2237,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     }
 
     private func queueAgentDetection(_ output: String) {
+        if isAway { return }
         // Coalesce high-throughput output into ~10Hz detection passes so the
         // regex scanning doesn't run once per output chunk.
         pendingDetectionOutput += output
@@ -2037,6 +2382,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     }
 
     private func resolveFilePath(_ candidate: String) -> String? {
+        guard RemoteWindow.current == nil else { return nil }
         let expanded: String
         if candidate.hasPrefix("~") {
             expanded = NSString(string: candidate).expandingTildeInPath
@@ -2055,6 +2401,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     // MARK: - Dev-server detection
 
     private func detectDevServer(in output: String) {
+        // The host's localhost isn't this Mac's.
+        guard RemoteWindow.current == nil else { return }
         guard let serverURL = serverBannerDetector.detectServerURL(in: output) else { return }
         showServerBanner(for: serverURL)
     }
@@ -2191,6 +2539,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
         switch kind {
         case "A":
+            hostWasBusy = false
             notePromptMark()
         case "C":
             // Command started — clear the previous command's status and begin
@@ -2345,6 +2694,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// as an agent CLI started from the prompt.
     var hasForegroundProgram: Bool {
         guard let pty else { return false }
+        if RemoteWindow.current != nil { return hostWasBusy || isCommandRunning || agentStateDetector.state != .idle }
         let group = pty.foregroundGroup
         return group > 0 && group != pty.pid
     }
@@ -2371,7 +2721,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// The name of the program holding the terminal's foreground, or nil when
     /// that is the shell. Continue in Fresh Session reads it to pick the agent.
     var foregroundProgramName: String? {
-        guard hasForegroundProgram, let pty else { return nil }
+        guard hasForegroundProgram, let pty, pty.foregroundGroup > 0 else { return nil }
         var name = [CChar](repeating: 0, count: 256)
         guard proc_name(pty.foregroundGroup, &name, UInt32(name.count)) > 0 else { return nil }
         return String(decoding: name.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
@@ -2445,6 +2795,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         if let text = pasteboard.string(forType: .string), !text.isEmpty {
             return false
         }
+        if RemoteWindow.current != nil {
+            // Neither the path nor this Mac's clipboard is on the host.
+            guard NSImage.canInit(with: pasteboard) else { return false }
+            setNotice(RemoteWindow.noImagesText)
+            return true
+        }
         guard let image = NSImage(pasteboard: pasteboard),
               let tiff = image.tiffRepresentation,
               let bitmap = NSBitmapImageRep(data: tiff),
@@ -2480,6 +2836,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// bytes for a paste and turn an Enter close behind it into a newline, so
     /// the text is marked as a paste and Enter follows on its own, later.
     func submit(pasting text: String) {
+        // Not an Enter alone, should the host be back by then.
+        if (pty as? DaemonPty)?.ignoresInput == true { return }
         send(pasting: text)
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
             _ = self.send(key: "enter")
@@ -2565,9 +2923,14 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             buffer: automationOutput,
             total: automationOutputTotalBytes,
             dropped: automationOutputDroppedBytes,
-            generation: Int(shellPID),
+            generation: RemoteWindow.current == nil ? Int(shellPID) : hostGeneration,
             since: since)
     }
+
+    /// In place of the shell's pid, which a remote pane doesn't have.
+    private var hostGeneration = newGeneration()
+
+    private static func newGeneration() -> Int { Int.random(in: 1...Int(Int32.max)) }
 
     /// The recent-output buffer with just the CSI escapes stripped — the shape the
     /// `wait output` matchers are fed chunk by chunk. Pane reads normalize much
@@ -2686,6 +3049,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
         // Update font (respecting the current app-wide zoom)
         terminalView.font = terminalFont(for: newConfig)
+        (terminalView as? AgentAwareTerminalView)?.fitShared()
         terminalView.useBrightColors = newConfig.font.boldIsBright
         if let view = terminalView as? AgentAwareTerminalView {
             view.configuredCursorStyle = newConfig.cursor.style

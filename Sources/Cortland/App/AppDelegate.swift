@@ -23,15 +23,67 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let buildNum = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         Log.info("App launching (version \(version) build \(buildNum))", category: "app")
 
+        // What's installed on this Mac is the local window's to look after.
+        let isLocal = RemoteWindow.current == nil
+
         // Before anything reads or writes under ~/.config/cortland: carry over a
         // pre-rename ~/.config/sidekick directory, once. ShellIntegration below
         // would otherwise create the new directory and make the copy look done.
-        ConfigMigration.migrateIfNeeded()
+        if isLocal { ConfigMigration.migrateIfNeeded() }
 
         // Set activation policy to regular app
         NSApp.setActivationPolicy(.regular)
         Log.debug("✅ Activation policy set", category: "app")
 
+        if isLocal { prepareThisMac() }
+
+        setupMenuBar()
+        Log.debug("✅ Menu bar setup completed", category: "app")
+
+        // In-app updates. Starts Sparkle's own scheduling, which asks for
+        // consent before its first automatic check; nothing installs silently.
+        if isLocal { SoftwareUpdater.shared.start() }
+
+        // Find installed extensions once at launch; observers of
+        // .extensionsDidChange follow later changes.
+        ExtensionRegistry.shared.reload()
+
+        mainWindowController = MainWindowController()
+        Log.debug("✅ MainWindowController created", category: "app")
+
+        mainWindowController?.showWindow(nil)
+        Log.debug("✅ showWindow called", category: "app")
+
+        // Ensure window is visible and in front
+        if let window = mainWindowController?.window {
+            Log.debug("✅ Window exists: \(window)", category: "app")
+            // Don't re-center here: MainWindowController already restored the
+            // saved frame (or centered on first launch), and center() would
+            // discard it, recentering the window on every relaunch.
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+            Log.debug("✅ Window visibility calls completed", category: "app")
+        } else {
+            Log.error("❌ Window is nil!", category: "app")
+        }
+
+        guard isLocal else { return }
+
+        // First-run setup, while `[onboarding] done` is false. An existing
+        // integration means Cortland was set up here before: mark it done.
+        let anyHooks = AgentIntegrationInstaller.AgentID.allCases.contains {
+            AgentIntegrationInstaller.integrationInstalled($0)
+        }
+        switch OnboardingState.decide(done: OnboardingState.done(), anyHooksInstalled: anyHooks) {
+        case .show: mainWindowController?.showOnboarding()
+        case .markDone: OnboardingState.setDone(true)
+        case .nothing: break
+        }
+    }
+
+    /// Brings what Cortland keeps on this Mac in step with this build.
+    private func prepareThisMac() {
         // Keep the on-disk shell integration scripts in sync with this build
         ShellIntegration.installScripts()
 
@@ -69,48 +121,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         DispatchQueue.global(qos: .utility).async {
             ImagePasteStore.pruneOldFiles()
         }
-
-        setupMenuBar()
-        Log.debug("✅ Menu bar setup completed", category: "app")
-
-        // In-app updates. Starts Sparkle's own scheduling, which asks for
-        // consent before its first automatic check; nothing installs silently.
-        SoftwareUpdater.shared.start()
-
-        // Find installed extensions once at launch; observers of
-        // .extensionsDidChange follow later changes.
-        ExtensionRegistry.shared.reload()
-
-        mainWindowController = MainWindowController()
-        Log.debug("✅ MainWindowController created", category: "app")
-
-        mainWindowController?.showWindow(nil)
-        Log.debug("✅ showWindow called", category: "app")
-
-        // Ensure window is visible and in front
-        if let window = mainWindowController?.window {
-            Log.debug("✅ Window exists: \(window)", category: "app")
-            // Don't re-center here: MainWindowController already restored the
-            // saved frame (or centered on first launch), and center() would
-            // discard it, recentering the window on every relaunch.
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
-            NSApp.activate(ignoringOtherApps: true)
-            Log.debug("✅ Window visibility calls completed", category: "app")
-        } else {
-            Log.error("❌ Window is nil!", category: "app")
-        }
-
-        // First-run setup, while `[onboarding] done` is false. An existing
-        // integration means Cortland was set up here before: mark it done.
-        let anyHooks = AgentIntegrationInstaller.AgentID.allCases.contains {
-            AgentIntegrationInstaller.integrationInstalled($0)
-        }
-        switch OnboardingState.decide(done: OnboardingState.done(), anyHooksInstalled: anyHooks) {
-        case .show: mainWindowController?.showOnboarding()
-        case .markDone: OnboardingState.setDone(true)
-        case .nothing: break
-        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -129,6 +139,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Closing the last connection ends no session (DaemonPty), and the rest is the local window's.
+        guard RemoteWindow.current == nil else { return }
         mainWindowController?.saveSession()
         mainWindowController?.recordSessionCosts()
         mainWindowController?.resetSessionApprovalModeForQuit()
@@ -366,6 +378,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         if menuItem.action == #selector(checkForUpdates) {
             return SoftwareUpdater.shared.canCheckForUpdates
+        }
+        if RemoteWindow.current != nil,
+           [#selector(editConfigFile), #selector(quickOpen), #selector(save)].contains(menuItem.action) {
+            return false
         }
         return true
     }
