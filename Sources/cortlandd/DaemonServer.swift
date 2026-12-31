@@ -386,6 +386,8 @@ final class DaemonServer {
     /// (DaemonQueueNewLead.swift).
     var newLeads: [String: QueueNewLead] = [:]
     var newLeadsWatched = false
+    /// The briefs of new leads whose start failed: a pane that opens for one is closed.
+    var failedNewLeads: Set<String> = []
     /// Queue work due at a time (ms): a reviewer's pane closing after its verdict.
     var queueLater: [(at: Int, work: () -> Void)] = []
     var sessionAutoApprove = false
@@ -1008,6 +1010,7 @@ final class DaemonServer {
             "meta": .object(session.meta),
         ])
         reloadOpenTasksFromSessions()
+        queueNewLeadOpened(session)
     }
 
     private func handleAttach(_ request: AttachRequest, from client: Client) {
