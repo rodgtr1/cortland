@@ -18,6 +18,8 @@ final class DaemonControlClient {
     /// cortlandd said it is handing over to a newer build (`--takeover`): when
     /// the channel closes, the new one is about to answer.
     private(set) var daemonUpgrading = false
+    /// What the host calls this window, to tell it from the others.
+    private(set) var windowID: String?
     /// The window this one displaced by attaching, as the host calls it.
     private(set) var tookOverFrom: String?
 
@@ -112,6 +114,7 @@ final class DaemonControlClient {
         ownsControlSocket = attached.ack.ownsControlSocket
         ownsTasks = attached.ownsTasks
         snapshot = attached.ack.snapshot ?? [:]
+        windowID = attached.ack.windowId
         tookOverFrom = attached.ack.displacedPrevious == true ? Self.name(of: attached.ack.previousWindow?.label) : nil
         runsHeadlessChecks = attached.ack.capabilities?.contains("headless_checks") == true
         let conn = attached.connection
@@ -195,6 +198,8 @@ nonisolated struct WindowAttachError: Error, CustomStringConvertible {
     var alreadyAttached = false
     /// That window's name, if this one can take over from it.
     var canTakeOverFrom: String?
+    /// Or attach beside it.
+    var canAttachAlongside = false
     /// The protocol a cortlandd speaks that this Cortland doesn't.
     var otherProtocol: Int?
 }
@@ -282,7 +287,8 @@ private nonisolated final class DaemonControlConnection: @unchecked Sendable {
             Darwin.close(fd)
             return .failure(WindowAttachError(
                 description: ack.error ?? "WindowAttach rejected", alreadyAttached: ack.alreadyAttached == true,
-                canTakeOverFrom: ack.supportsTakeover == true ? DaemonControlClient.name(of: ack.attachedWindow?.label) : nil))
+                canTakeOverFrom: ack.supportsTakeover == true ? DaemonControlClient.name(of: ack.attachedWindow?.label) : nil,
+                canAttachAlongside: ack.supportsMultiAttach == true))
         }
         guard ack.ownsControlSocket || link.remote != nil else {
             return fail("cortlandd does not own control socket")

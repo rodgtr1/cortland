@@ -255,7 +255,7 @@ final class DaemonPty: PtyBackend {
         case .lost where link.remote != nil: goAway()
         case .displaced:
             // Not an answer to a connection from before the window took over again.
-            if !hasLostHost { RemoteWindow.current?.displaced(by: nil) }
+            if !hasLostHost { RemoteWindow.current?.paneDisplaced() }
             goAway()
         case .failed where hasLostHost || returns, .unavailable where hasLostHost: goAway()
         case .spawned(let id, let directory, let sandboxed):
@@ -619,7 +619,8 @@ nonisolated final class DaemonConnection: @unchecked Sendable {
             do {
                 try hello(fd, timeout: Self.replyTimeout)
                 try write(.attach(AttachRequest(sessionId: id, cols: nil, rows: nil, pixelWidth: nil, pixelHeight: nil,
-                                                replay: false, keepHeadless: keepsHeadless ? true : nil)), to: fd)
+                                                replay: false, keepHeadless: keepsHeadless ? true : nil,
+                                                windowToken: link.remote?.windowToken)), to: fd)
                 guard case .attached(let reply) = try receive(fd) else { throw Failure("unexpected answer to Attach") }
                 guard reply.ok else {
                     Darwin.close(fd)

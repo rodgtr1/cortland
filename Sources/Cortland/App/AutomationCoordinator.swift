@@ -206,6 +206,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             name: NSApplication.didBecomeActiveNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(terminalSessionReopened(_:)),
+            name: .terminalSessionReopened,
+            object: nil
+        )
     }
 
     deinit {
@@ -942,6 +948,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// `activated`: Cortland itself came to the front, not just another pane in it.
     func notifyDaemonFocus(paneID: UUID?, activated: Bool = false) {
         guard let client = daemonControlClient, client.isAttached else { return }
+        // With others attached it takes the pane's size from them, so only when
+        // the person moves to another pane here.
+        if RemoteWindow.current?.others.windows.isEmpty == false, !activated, !isInFront() || paneID == focusedPane { return }
+        focusedPane = paneID
         var update: [String: JSONValue] = [
             "kind": .string("focus"),
             "paneId": .string(paneID?.uuidString.lowercased() ?? ""),
@@ -950,10 +960,26 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         client.sendWindowUpdate(update)
     }
 
+    /// The pane the host was last told has focus.
+    private var focusedPane: UUID?
+    var isInFront: () -> Bool = { NSApplication.shared.isActive }
+
+    private var activePane: PaneModel? {
+        host?.automationTabs.first { $0.id == host?.activeAutomationTabID }?.activePane
+    }
+
     @objc private func appDidBecomeActive() {
-        guard let host else { return }
-        let tab = host.automationTabs.first { $0.id == host.activeAutomationTabID }
-        notifyDaemonFocus(paneID: tab?.activePane?.id, activated: true)
+        guard host != nil else { return }
+        notifyDaemonFocus(paneID: activePane?.id, activated: true)
+    }
+
+    /// The pane had focus before it was attached, when the host had nothing
+    /// to size.
+    @objc private func terminalSessionReopened(_ notification: Notification) {
+        guard RemoteWindow.current?.others.windows.isEmpty == false, isInFront(), let pane = activePane,
+              pane.terminalViewController === notification.object as? TerminalViewController else { return }
+        focusedPane = nil
+        notifyDaemonFocus(paneID: pane.id)
     }
 
     func notifyDaemonTabTitles() {
@@ -1140,6 +1166,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         guard let kind = event["kind"]?.stringValue else { return }
         if kind == "session_opened" { noteSandboxedCheckout(event["meta"]) }
         if headless.apply(event, here: panesHere) { headlessWorkersChanged() }
+        RemoteWindow.current?.noteOthers(event, here: panesHere)
         switch kind {
         case "agent_state":
             // OSC 666 sequences in PTY output are already parsed locally

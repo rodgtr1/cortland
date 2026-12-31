@@ -118,6 +118,11 @@ final class TabController: NSObject {
         new.sessions.removeAll {
             sessions.contains($0.sessionId) || $0.meta?["paneId"]?.stringValue.map { ids.contains($0.lowercased()) } == true
         }
+        // Another window's are only listed.
+        if let remote = RemoteWindow.current, !remote.others.windows.isEmpty {
+            remote.list(new.sessions.filter { $0.attached && $0.meta?["headless"]?.boolValue != true })
+            new.sessions.removeAll(where: \.attached)
+        }
         openTabs(HostTabs.reopened(new).map { group in
             var group = group
             if tabs.contains(where: { $0.id == group.id }) { group.id = nil }
@@ -125,6 +130,23 @@ final class TabController: NSObject {
         })
         if tabs.isEmpty { createNewTab() }
         hostLayoutsChanged()
+    }
+
+    /// Opens a session that another window started, in a tab of its own. False
+    /// when there's no room for one.
+    func openHere(_ session: SessionInfo) -> Bool {
+        if let index = tabs.firstIndex(where: { $0.panes.contains { $0.terminalViewController?.savedSession?.id == session.sessionId } }) {
+            switchToTab(index: index, byUser: true)
+            return true
+        }
+        guard tabs.count < Limits.maxTabs else {
+            NSSound.beep()
+            return false
+        }
+        reopen(ReopenedTab(sessions: [session]), saved: [], activate: true)
+        activeTab.map(restoreFocus)
+        host?.syncSidebarToActiveTab()
+        return true
     }
 
     private func openTabs(_ groups: [ReopenedTab]) {

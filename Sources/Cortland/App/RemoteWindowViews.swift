@@ -1,4 +1,5 @@
 import AppKit
+import CortlandDaemonProtocol
 
 /// Left of the tabs in a remote window: which host, and whether it's there.
 final class RemoteHostPill: NSView {
@@ -82,6 +83,78 @@ final class RemoteHostPill: NSView {
         layer?.backgroundColor = AppTheme.buttonBackground.cgColor
         label.textColor = AppTheme.primaryText
         dot.layer?.backgroundColor = (isConnected ? AppTheme.success : AppTheme.error).cgColor
+    }
+}
+
+/// Beside the host's name: how many windows are attached. Hidden with one.
+final class RemoteWindowsPill: NSView {
+    let label = NSTextField(labelWithString: "")
+    private var themeObserver: ThemeObserver?
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        isHidden = true
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 20),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        applyColors()
+        themeObserver = ThemeObserver { [weak self] in self?.applyColors() }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func show(_ others: OtherWindows) {
+        isHidden = others.summary == nil
+        label.stringValue = others.summary ?? ""
+        toolTip = others.summary == nil ? nil : others.tooltip
+        setAccessibilityLabel(others.summary.map { "\($0). \(others.tooltip)" })
+    }
+
+    private func applyColors() {
+        layer?.backgroundColor = AppTheme.buttonBackground.cgColor
+        label.textColor = AppTheme.primaryText
+    }
+}
+
+/// Under a terminal that another window sizes: which size, and whose.
+final class TerminalSizeBadge: NSView {
+    static let tip = "Another window set this terminal's size. Type here or focus this window to size it to this window."
+    private let label = NSTextField(labelWithString: "")
+    var text: String { label.stringValue }
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        label.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        addSubview(label)
+        toolTip = Self.tip
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// At the right of `width`, just under `bottom`, both the superview's.
+    func show(_ text: String, under bottom: CGFloat, width: CGFloat) {
+        label.stringValue = text
+        label.textColor = AppTheme.mutedText
+        layer?.backgroundColor = AppTheme.buttonBackground.cgColor
+        label.sizeToFit()
+        let size = NSSize(width: min(label.frame.width + 10, max(0, width - 12)), height: label.frame.height + 2)
+        label.frame.origin = NSPoint(x: 5, y: 1)
+        frame = NSRect(x: width - 6 - size.width, y: max(0, bottom - 1 - size.height), width: size.width, height: size.height)
+        isHidden = false
     }
 }
 
@@ -194,12 +267,14 @@ final class RemoteDisconnectedBanner: NSView {
 final class RemoteFailureView: NSView {
     var onRetry: () -> Void = {}
     var onTakeOver: () -> Void = {}
+    var onAlongside: () -> Void = {}
     var onClose: () -> Void = {}
 
     let title = RemoteFailureView.label(size: 15, weight: .semibold)
     let detail = RemoteFailureView.label(size: 12)
     private(set) var retry: NSButton!
     private(set) var takeOver: NSButton!
+    private(set) var alongside: NSButton!
     private(set) var close: NSButton!
     private let card = NSView()
     private let spinner = NSProgressIndicator()
@@ -216,7 +291,9 @@ final class RemoteFailureView: NSView {
         takeOver = NSButton(title: "Take over here", target: self, action: #selector(takeOverClicked))
         takeOver.refusesFirstResponder = true
         close = NSButton(title: "Close window", target: self, action: #selector(closeClicked))
-        buttons = NSStackView(views: [close, retry, takeOver])
+        alongside = NSButton(title: "Attach alongside", target: self, action: #selector(alongsideClicked))
+        alongside.refusesFirstResponder = true
+        buttons = NSStackView(views: [close, retry, alongside, takeOver])
         detail.isSelectable = true
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -264,12 +341,13 @@ final class RemoteFailureView: NSView {
             title.stringValue = text.title
             detail.stringValue = text.detail
             detail.isHidden = text.detail.isEmpty
-            let (isTaken, canTakeOver) = switch failure {
-            case .alreadyAttached(let label): (true, label != nil)
-            default: (false, false)
+            let (isTaken, canTakeOver, canShare) = switch failure {
+            case .alreadyAttached(by: let label, alongside: let alongside): (true, label != nil, label != nil && alongside)
+            default: (false, false, false)
             }
             retry.isHidden = isTaken
             takeOver.isHidden = !canTakeOver
+            alongside.isHidden = !canShare
             close.title = canTakeOver ? "Cancel" : "Close window"
             buttons.isHidden = false
             spinner.isHidden = true
@@ -300,7 +378,63 @@ final class RemoteFailureView: NSView {
 
     @objc private func retryClicked() { onRetry() }
     @objc private func takeOverClicked() { onTakeOver() }
+    @objc private func alongsideClicked() { onAlongside() }
     @objc private func closeClicked() { onClose() }
+}
+
+/// In the Agents panel: what other windows opened, each with Open here. No
+/// height with none.
+final class OpenedElsewhereView: NSStackView {
+    private(set) var sessions: [SessionInfo] = []
+
+    init() {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 4
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func show(_ sessions: [SessionInfo]) {
+        guard sessions != self.sessions else { return }
+        self.sessions = sessions
+        rebuild()
+    }
+
+    func rebuild() {
+        arrangedSubviews.forEach { $0.removeFromSuperview() }
+        edgeInsets = sessions.isEmpty ? NSEdgeInsets() : NSEdgeInsets(top: 10, left: 0, bottom: 6, right: 0)
+        guard !sessions.isEmpty else { return }
+        let header = NSTextField(labelWithString: "OPEN IN ANOTHER WINDOW")
+        header.font = SidebarText.font(10, weight: .semibold)
+        header.textColor = AppTheme.secondaryText
+        addArrangedSubview(header)
+        for session in sessions {
+            let name = NSTextField(labelWithString: OtherWindows.title(of: session))
+            name.font = SidebarText.font(12)
+            name.textColor = AppTheme.primaryText
+            name.lineBreakMode = .byTruncatingTail
+            name.toolTip = session.cwd
+            name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            name.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let open = NSButton(title: "Open here", target: self, action: #selector(openClicked(_:)))
+            open.identifier = NSUserInterfaceItemIdentifier(session.sessionId)
+            open.controlSize = .small
+            open.font = SidebarText.font(11)
+            open.setAccessibilityLabel("Open \(name.stringValue) here")
+            let row = NSStackView(views: [name, open])
+            row.distribution = .fill
+            addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+        }
+    }
+
+    @objc private func openClicked(_ sender: NSButton) {
+        if let id = sender.identifier?.rawValue { RemoteWindow.current?.openHere(id) }
+    }
 }
 
 /// In place of a panel that can't show a host's files or sessions.

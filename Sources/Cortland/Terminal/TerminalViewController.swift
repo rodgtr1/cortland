@@ -532,6 +532,7 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
         // where a view that is scrolled up shows it.
         if place != nil { getTerminal().updateFullScreen() }
         noteRow()
+        if sharedSize != nil { fitShared() }
 
         guard onOutput != nil else { return }
         utf8Carry.append(contentsOf: slice)
@@ -570,6 +571,9 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
     override func send(source: Terminal, data: ArraySlice<UInt8>) {
         // The program asked long ago, and has had its answer.
         if isReplaying { return }
+        // The window that sizes the program answers it. An answer from here
+        // too would come twice, and take the size over.
+        if sharedSize != nil, MouseReportClassifier.buttonTransition(data) == .none { return }
         isEmulatorSending = true
         defer { isEmulatorSending = false }
         super.send(source: source, data: data)
@@ -718,9 +722,89 @@ private final class AgentAwareTerminalView: LocalProcessTerminalView {
         if ignoresEmptySize, newSize.width < 40 || newSize.height < 20 { return }
         if isReplaying {
             sizeAfterReplay = newSize
+        } else if sharedSize != nil {
+            paneFrame.size = newSize
+            fitShared()
+            pty.resize(getWindowSize())
         } else {
             super.setFrameSize(newSize)
         }
+    }
+
+    // MARK: - A size another window set
+
+    /// The terminal keeps this size, whatever the pane's: what the program
+    /// draws is for it. The pane shows its top left, or down to the cursor.
+    private(set) var sharedSize: (cols: Int, rows: Int)?
+    /// What layout gave the view, which is larger or smaller meanwhile.
+    private var paneFrame = NSRect.zero
+    /// The bottom of the rows in sight and the pane's right edge changed.
+    var onFit: ((_ bottom: CGFloat) -> Void)?
+
+    /// Nil: the pane's own size again. Not during a replay.
+    func share(_ size: (cols: Int, rows: Int)?) {
+        if let size {
+            if sharedSize == nil { paneFrame = frame }
+            sharedSize = size
+            fitShared()
+        } else if sharedSize != nil {
+            sharedSize = nil
+            layer?.mask = nil
+            super.setFrameOrigin(paneFrame.origin)
+            setFrameSize(paneFrame.size)
+        }
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        guard sharedSize != nil else { return super.setFrameOrigin(newOrigin) }
+        paneFrame.origin = newOrigin
+        fitShared()
+    }
+
+    /// The pane's own size, for the program once this window sizes it.
+    override func getWindowSize() -> winsize {
+        guard sharedSize != nil else { return super.getWindowSize() }
+        let cell = cellSize
+        return winsize(ws_row: UInt16(max(1, paneFrame.height / cell.height)),
+                       ws_col: UInt16(max(2, (paneFrame.width - Self.scrollerWidth) / cell.width)),
+                       ws_xpixel: UInt16(max(0, paneFrame.width)), ws_ypixel: UInt16(max(0, paneFrame.height)))
+    }
+
+    /// As SwiftTerm's own.
+    private static var scrollerWidth: CGFloat { NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) }
+
+    private var cellSize: NSSize {
+        let (terminal, best) = (getTerminal(), getOptimalFrameSize())
+        return NSSize(width: (best.width - Self.scrollerWidth) / CGFloat(terminal.cols), height: best.height / CGFloat(terminal.rows))
+    }
+
+    /// Call when the font has changed too.
+    func fitShared() {
+        guard let (cols, rows) = sharedSize else { return }
+        let (cell, own, terminal) = (cellSize, getWindowSize(), getTerminal())
+        // A point more, so that rounding doesn't lose a cell.
+        let size = NSSize(width: cell.width * CGFloat(cols) + Self.scrollerWidth + 1, height: cell.height * CGFloat(rows) + 1)
+        if frame.size != size || terminal.cols != cols || terminal.rows != rows { super.setFrameSize(size) }
+
+        // A row is left free under them, for whose size it is.
+        let shownRows = min(rows, max(1, Int(own.ws_row) - 1)), shownCols = min(cols, Int(own.ws_col))
+        let above = min(max(0, terminal.getCursorLocation().y - shownRows + 1), rows - shownRows)
+        let origin = NSPoint(x: paneFrame.minX, y: paneFrame.maxY - size.height + CGFloat(above) * cell.height)
+        if frame.origin != origin { super.setFrameOrigin(origin) }
+
+        let isCut = shownRows < rows || shownCols < cols
+        let height = CGFloat(shownRows) * cell.height
+        let shown = NSRect(x: 0, y: size.height - CGFloat(above) * cell.height - height,
+                           width: shownCols < cols ? CGFloat(shownCols) * cell.width : size.width, height: height)
+        if !isCut {
+            layer?.mask = nil
+        } else if layer?.mask?.frame != shown {
+            let mask = CALayer()
+            mask.backgroundColor = .black
+            mask.frame = shown
+            layer?.mask = mask
+        }
+        onFit?(paneFrame.maxY - height)
     }
 
     override func bell(source: Terminal) {
@@ -1037,6 +1121,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         setupTerminal()
         startConfiguredProcess()
         startCWDTracking()
+        if RemoteWindow.current != nil {
+            NotificationCenter.default.addObserver(self, selector: #selector(applySharedSize), name: .otherWindowsChanged, object: nil)
+        }
         TerminalEventCoordinator.shared.register(self)
 
         NotificationCenter.default.addObserver(
@@ -1064,6 +1151,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     @objc private func fontZoomChanged() {
         terminalView.font = terminalFont(for: config)
+        (terminalView as? AgentAwareTerminalView)?.fitShared()
     }
 
     /// The configured font with the app-wide zoom scale applied.
@@ -1405,6 +1493,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             view.pty.resize(view.getWindowSize())
             self?.reopenOnHostIfSized()
         }
+        agentAwareTerminalView.onFit = { [weak self] in self?.showSizeBadge(under: $0) }
         linkProxy.onBell = { [weak self] in
             if self?.config.behavior.audibleBell == true { AudibleBell.ring() }
         }
@@ -1585,6 +1674,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     /// Attaches to the host's `session` once the pane has a size to send.
     private func takeUp(_ session: SavedSession, in pty: DaemonPty, view: AgentAwareTerminalView, through link: DaemonLink) {
+        // At the pane's own size, until the host says that another window sizes it.
+        view.share(nil)
+        sizeBadge.isHidden = true
         hostReopening = { [weak self, weak pty, weak view] in
             guard let self, let pty, let view else { return }
             reopen(session, in: pty, view: view, size: view.getWindowSize()) { [weak self] in
@@ -1622,6 +1714,30 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         return pty
     }
 
+    // MARK: - Another window's size
+
+    /// Whose size the terminal has, when it's another window's.
+    let sizeBadge = TerminalSizeBadge()
+
+    private var sharedSize: OtherWindows.Size? {
+        savedSession.flatMap { RemoteWindow.current?.others.sizes[$0.id] }
+    }
+
+    /// Takes on the size that another window gave the session, or goes back to
+    /// the pane's own. While the host is away, the last screen stays as it is.
+    @objc private func applySharedSize() {
+        guard let view = terminalView as? AgentAwareTerminalView, !view.isReplaying, hostReopening == nil, !isAway else { return }
+        let size = sharedSize
+        if size == nil { sizeBadge.isHidden = true }
+        view.share(size.map { ($0.cols, $0.rows) })
+    }
+
+    private func showSizeBadge(under bottom: CGFloat) {
+        guard let sharedSize else { return }
+        if sizeBadge.superview == nil { view.addSubview(sizeBadge, positioned: .above, relativeTo: terminalView) }
+        sizeBadge.show(sharedSize.badge, under: bottom, width: view.bounds.width)
+    }
+
     // MARK: - While the host is away
 
     /// The pane was here when its host went away: it's taken up again, not reopened.
@@ -1633,6 +1749,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// has its host again (`hostReturned`).
     private func hostWentAway() {
         (terminalView as? AgentAwareTerminalView)?.endReplay(attached: true)
+        sizeBadge.isHidden = true
         agentStateDetector.pause()
         pendingDetectionOutput = ""
         pendingStartupCommand = nil
@@ -1763,6 +1880,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         pty.onAttach = { [weak self, weak view, weak pty] size, exited in
             self?.sessionToReopen = nil
             self?.daemonSessionID = session.id
+            self?.isNewHere = self?.isReturning == false
             if self?.isReturning == true {
                 self?.isReturning = false
                 self?.endedWhileAway = exited
@@ -1791,6 +1909,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         pty.onUnavailable = unavailable
         pty.attach(to: session.id, size: size)
     }
+
+    /// The session it took up wasn't in this pane before.
+    private var isNewHere = false
 
     private func abandonReopening() {
         sessionToReopen = nil
@@ -1829,6 +1950,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     private func replayDidFinish() {
         (terminalView as? AgentAwareTerminalView)?.endReplay(attached: true)
+        applySharedSize()
+        if isNewHere { NotificationCenter.default.post(name: .terminalSessionReopened, object: self) }
         updateTitle()
         if !automationOutput.isEmpty { flushStartupCommand() }
         lastOutputAt = Date()
@@ -2888,6 +3011,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
         // Update font (respecting the current app-wide zoom)
         terminalView.font = terminalFont(for: newConfig)
+        (terminalView as? AgentAwareTerminalView)?.fitShared()
         terminalView.useBrightColors = newConfig.font.boldIsBright
         if let view = terminalView as? AgentAwareTerminalView {
             view.configuredCursorStyle = newConfig.cursor.style

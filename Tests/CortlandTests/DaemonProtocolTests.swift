@@ -467,7 +467,7 @@ final class DaemonProtocolDecodingTests: XCTestCase {
         // daemoncontrol.cpp handleWindowAttach: refused, then taken over.
         let json = #"{"already_attached":true,"attachedWindow":{"attachedAtMs":1796326000000,"label":"thinkpad (remote)","remote":true},"error":"Another window is already attached","ok":false,"supportsMultiAttach":true,"supportsTakeover":true}"#
         guard case .windowAttachAck(let refused) = try decode(.windowAttachAck, json) else { return XCTFail() }
-        XCTAssertEqual([refused.alreadyAttached, refused.supportsTakeover], [true, true])
+        XCTAssertEqual([refused.alreadyAttached, refused.supportsTakeover, refused.supportsMultiAttach], [true, true, true])
         XCTAssertEqual(refused.attachedWindow, AttachedWindow(label: "thinkpad (remote)", remote: true, attachedAtMs: 1_796_326_000_000))
 
         let taken = #"{"displacedPrevious":true,"ok":true,"ownsControlSocket":true,"previousWindow":{"label":"thinkpad (remote)","remote":true},"windowToken":"w2"}"#
@@ -484,6 +484,9 @@ final class DaemonProtocolDecodingTests: XCTestCase {
         (request.takeover, request.windowLabel) = (true, "Mac (remote)")
         XCTAssertEqual(String(decoding: try DaemonMessage.windowAttach(request).frame.payload, as: UTF8.self),
                        #"{"takeover":true,"windowLabel":"Mac (remote)"}"#)
+        (request.takeover, request.multiAttach) = (nil, true)
+        XCTAssertEqual(String(decoding: try DaemonMessage.windowAttach(request).frame.payload, as: UTF8.self),
+                       #"{"multiAttach":true,"windowLabel":"Mac (remote)"}"#)
     }
 
     // MARK: - Requests decode with the daemon's defaults

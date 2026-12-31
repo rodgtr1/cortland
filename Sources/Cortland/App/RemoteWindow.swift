@@ -28,8 +28,8 @@ final class RemoteWindow {
         case notThere
         case otherProtocol(Int)
         /// Another window has it: its name, or nil when the host's cortlandd is
-        /// too old to take over from it.
-        case alreadyAttached(by: String?)
+        /// too old to take over from it. And whether this one can attach beside it.
+        case alreadyAttached(by: String?, alongside: Bool = false)
         case other(String)
     }
 
@@ -60,8 +60,20 @@ final class RemoteWindow {
         didSet { if state != oldValue { onStateChange() } }
     }
     /// The modes the host's agents run under, as it says.
-    private(set) var approvalMode: String?
+    private(set) var approvalMode: String? {
+        didSet { if approvalMode != oldValue { NotificationCenter.default.post(name: .hostApprovalModeChanged, object: self) } }
+    }
     private(set) var sandboxApprovalMode: String?
+    /// The other windows attached to the host.
+    private(set) var others = OtherWindows() {
+        didSet {
+            // From then on this one shares the host, also when it reconnects.
+            if !others.windows.isEmpty { isAlongside = true }
+            if others != oldValue { NotificationCenter.default.post(name: .otherWindowsChanged, object: self) }
+        }
+    }
+    /// It attaches beside other windows, each time it connects.
+    private(set) var isAlongside = false
 
     var onStateChange: () -> Void = {}
     /// Attached for the first time, with the sessions on the host.
@@ -73,6 +85,9 @@ final class RemoteWindow {
 
     /// Attached again, with the sessions there are now.
     var onReturned: (DaemonControlClient, SessionList) -> Void = { _, _ in }
+
+    /// Opens a session that another window started. False when it can't.
+    var onOpenHere: (SessionInfo) -> Bool = { _ in false }
 
     /// Its host can't be reached for now, after it could.
     var onLost: () -> Void = {}
@@ -131,15 +146,34 @@ final class RemoteWindow {
     /// The person chose to take the sessions from the window that has them.
     func takeOver() {
         switch state {
-        case .failed(.alreadyAttached(by: .some)):
+        case .failed(.alreadyAttached(by: .some, alongside: _)):
+            isAlongside = false
             connect(takingOver: true)
         case .paused(let pause):
             guard let attached, pause.by != nil, !pause.isTakingBack else { return }
+            isAlongside = false
             state = .paused(Pause(by: pause.by, isTakingBack: true))
             open(takingOver: true) { .success(attached) }
         default:
             break
         }
+    }
+
+    /// The person chose to share the sessions with the window that has them.
+    func attachAlongside() {
+        guard case .failed(.alreadyAttached(by: let label?, alongside: true)) = state else { return }
+        isAlongside = true
+        attachingBeside = label
+        connect(takingOver: false)
+    }
+
+    /// The window the person chose to attach beside, until it's said.
+    private var attachingBeside: String?
+
+    /// A pane was refused because another window took over. Not while the
+    /// window itself is attaching again: the host doesn't know it yet.
+    func paneDisplaced() {
+        if client?.isAttached == true { displaced(by: nil) }
     }
 
     /// Another window took over: nothing more is sent, and nothing tried again,
@@ -203,11 +237,7 @@ final class RemoteWindow {
         } else {
             // The same window again, in place of the connection it lost.
             request.windowToken = link.windowToken
-        }
-        if attached != nil {
-            // Only the person changes the host's mode.
-            request.approvalMode = nil
-            request.sandboxApprovalMode = nil
+            if isAlongside { request.multiAttach = true }
         }
         // What comes before the window has taken up the snapshot goes after it.
         var early: [() -> Void] = []
@@ -221,7 +251,8 @@ final class RemoteWindow {
             guard let self, self.attempt == attempt else { return client.detach() }
             if let error {
                 if let version = error.otherProtocol { return then(.otherProtocol(version)) }
-                return then(error.alreadyAttached ? .alreadyAttached(by: error.canTakeOverFrom) : .other(error.description))
+                return then(error.alreadyAttached ? .alreadyAttached(by: error.canTakeOverFrom, alongside: error.canAttachAlongside)
+                    : .other(error.description))
             }
             DaemonConnection.ask(.list, through: .remote(link)) { [weak self] answer in
                 guard let self, self.attempt == attempt else { return }
@@ -229,6 +260,7 @@ final class RemoteWindow {
                     return then(.other("cortlandd didn't list its sessions"))
                 }
                 noteModes(client.snapshot)
+                others = OtherWindows(id: client.windowID, label: request.windowLabel, windows: client.snapshot["windows"])
                 let isBack = attached != nil
                 then(nil)
                 tries = 0
@@ -236,6 +268,9 @@ final class RemoteWindow {
                 if isBack { comeBack(client, list) } else { onConnected(client, list) }
                 early.forEach { $0() }
                 if let label = client.tookOverFrom { onNotice("Took over sessions from \(label).") }
+                // Unless it has just closed.
+                if let label = attachingBeside, !others.windows.isEmpty { onNotice("Attached alongside \(label).") }
+                attachingBeside = nil
             }
         }
     }
@@ -254,10 +289,11 @@ final class RemoteWindow {
     /// another one has the sessions.
     private func fail(_ failure: Failure) {
         letGo()
+        others.hostWentAway()
         Log.error("Remote window on \(name): \(failure)", category: "app")
         guard attached != nil else { return state = .failed(failure) }
         if isConnected { onLost() }
-        if case .alreadyAttached(let label) = failure {
+        if case .alreadyAttached(by: let label, alongside: _) = failure {
             // Those sessions are the other window's to end now.
             unsentEnds = []
             return state = .paused(Pause(by: label))
@@ -378,15 +414,13 @@ final class RemoteWindow {
         }
     }
 
-    static func attachRequest(sessionAutoApprove: Bool, mode: String = "ask", sandboxMode: String = "ask") -> WindowAttachRequest {
+    static func attachRequest(sessionAutoApprove: Bool) -> WindowAttachRequest {
         var request = WindowAttachRequest(
             sessionAutoApprove: sessionAutoApprove,
             termProgramVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
             headlessChecks: true
         )
         request.remote = true
-        request.approvalMode = mode
-        request.sandboxApprovalMode = sandboxMode
         request.queueChecks = true
         request.windowLabel = label(for: SCDynamicStoreCopyComputerName(nil, nil) as String?)
         return request
@@ -417,11 +451,27 @@ final class RemoteWindow {
         }
         onConnected = { client, list in take(client) { $0.openHostTabs(list) } }
         onReturned = { client, list in take(client) { $0.hostReturned(list) } }
+        onOpenHere = { [weak tabs] in tabs?.openHere($0) ?? false }
         onLost = { [weak tabs, weak automation] in
             // Not a tab closed: the host keeps its layouts.
             tabs?.sendToHost = nil
             automation?.hostWentAway()
         }
+    }
+
+    // MARK: - Other windows
+
+    /// An event from the host. `here`: the panes in this window's tabs.
+    func noteOthers(_ event: [String: JSONValue], here: Set<UUID>) { others.apply(event, here: here) }
+
+    /// Sessions that other windows have open and this one doesn't.
+    func list(_ sessions: [SessionInfo]) { others.add(sessions) }
+
+    /// The person asked for a session another window started. It leaves the
+    /// list, unless it can't open now.
+    func openHere(_ session: String) {
+        guard isConnected, let taken = others.take(session) else { return }
+        if !onOpenHere(taken) { others.add([taken]) }
     }
 
     // MARK: - Approval mode
@@ -479,11 +529,14 @@ final class RemoteWindow {
         case .otherProtocol(let version):
             return ("\(name) runs cortlandd protocol \(version); this Cortland needs \(DaemonProtocol.protocolVersion).",
                     "Update Cortland on \(name).")
-        case .alreadyAttached(by: let label?):
+        case .alreadyAttached(by: let label?, alongside: let alongside):
             return ("Sessions on \(name) are open in another window (\(label)).",
-                    "Taking over moves control of running terminals and agents to this window. "
+                    alongside
+                        ? "Attaching alongside shares running terminals and agents with the other window; both stay open. "
+                        + "Taking over moves them to this window and pauses the other one. Nothing is stopped either way."
+                        : "Taking over moves control of running terminals and agents to this window. "
                         + "The other window will be paused and told you took over. Nothing is stopped.")
-        case .alreadyAttached(by: nil):
+        case .alreadyAttached(by: nil, alongside: _):
             return ("Another window is already attached on \(name).",
                     "Update cortlandd on \(name) to take over from here.")
         case .other(let reason):

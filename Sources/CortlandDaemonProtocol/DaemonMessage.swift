@@ -527,7 +527,8 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
 /// the agent view. A remote window's also has `remote`, `approvalMode`,
 /// `sandboxApprovalMode`, `queueChecks`, `windowToken?` (the one it had, on
 /// attaching again), `windowLabel` (what other windows call it) and `takeover?`
-/// (displace the window that's attached), and nothing else of this Mac's.
+/// (displace the window that's attached) or `multiAttach?` (attach beside it),
+/// and nothing else of this Mac's.
 public struct WindowAttachRequest: Codable, Equatable, Sendable {
     public var controlSocketPath: String?
     public var configPath: String?
@@ -546,6 +547,7 @@ public struct WindowAttachRequest: Codable, Equatable, Sendable {
     public var windowToken: String?
     public var windowLabel: String?
     public var takeover: Bool?
+    public var multiAttach: Bool?
 
     public init(
         controlSocketPath: String? = nil,
@@ -573,7 +575,7 @@ public struct WindowAttachRequest: Codable, Equatable, Sendable {
 }
 
 /// WindowAttachAck (0x21): `{ok, ownsControlSocket, ownsTasks?, controlSocketPath?, snapshot?, error?,
-/// capabilities?, windowToken?, windowId?, already_attached?, supportsTakeover?, attachedWindow?,
+/// capabilities?, windowToken?, windowId?, already_attached?, supportsTakeover?, supportsMultiAttach?, attachedWindow?,
 /// displacedPrevious?, previousWindow?}`. `capabilities` has `headless_checks` when cortlandd runs
 /// headless sessions' checks.
 public struct WindowAttachAck: Codable, Equatable, Sendable {
@@ -591,6 +593,8 @@ public struct WindowAttachAck: Codable, Equatable, Sendable {
     public var alreadyAttached: Bool?
     /// Refused, and `takeover` would displace `attachedWindow`.
     public var supportsTakeover: Bool?
+    /// Refused, and `multiAttach` would attach beside `attachedWindow`.
+    public var supportsMultiAttach: Bool?
     public var attachedWindow: AttachedWindow?
     /// Took over, from `previousWindow`.
     public var displacedPrevious: Bool?
@@ -598,7 +602,7 @@ public struct WindowAttachAck: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case ok, ownsControlSocket, ownsTasks, controlSocketPath, snapshot, error, capabilities, windowToken, windowId
-        case supportsTakeover, attachedWindow, displacedPrevious, previousWindow
+        case supportsTakeover, supportsMultiAttach, attachedWindow, displacedPrevious, previousWindow
         case alreadyAttached = "already_attached"
     }
 
@@ -633,6 +637,7 @@ public struct WindowAttachAck: Codable, Equatable, Sendable {
         windowId = try c.decodeIfPresent(String.self, forKey: .windowId)
         alreadyAttached = try c.decodeIfPresent(Bool.self, forKey: .alreadyAttached)
         supportsTakeover = try c.decodeIfPresent(Bool.self, forKey: .supportsTakeover)
+        supportsMultiAttach = try c.decodeIfPresent(Bool.self, forKey: .supportsMultiAttach)
         attachedWindow = try c.decodeIfPresent(AttachedWindow.self, forKey: .attachedWindow)
         displacedPrevious = try c.decodeIfPresent(Bool.self, forKey: .displacedPrevious)
         previousWindow = try c.decodeIfPresent(AttachedWindow.self, forKey: .previousWindow)

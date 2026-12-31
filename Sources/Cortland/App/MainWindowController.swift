@@ -205,6 +205,7 @@ class MainWindowController: NSWindowController {
     private var notificationCoordinator: NotificationCoordinator!
     /// A remote window's.
     private var remotePill: RemoteHostPill?
+    private var remoteWindowsPill: RemoteWindowsPill?
     private var remoteFailureView: RemoteFailureView?
     private var remoteBanner: RemoteDisconnectedBanner?
     /// What the host has to say, until there's a pane to show it in.
@@ -2182,6 +2183,10 @@ extension MainWindowController: SidebarContainerDelegate {
     private func setupRemoteViews(_ remote: RemoteWindow) {
         guard let contentView = window?.contentView else { return }
         let pill = RemoteHostPill(name: remote.name)
+        let windowsPill = RemoteWindowsPill()
+        let pills = NSStackView(views: [pill, windowsPill])
+        pills.spacing = 6
+        pills.translatesAutoresizingMaskIntoConstraints = false
         let failure = RemoteFailureView()
         let banner = RemoteDisconnectedBanner()
         pill.onReconnect = { [weak remote] in remote?.reconnectNow() }
@@ -2189,15 +2194,16 @@ extension MainWindowController: SidebarContainerDelegate {
         banner.onTakeBack = { [weak remote] in remote?.takeOver() }
         banner.onClose = { [weak self] in self?.window?.performClose(nil) }
         failure.onTakeOver = { [weak remote] in remote?.takeOver() }
+        failure.onAlongside = { [weak remote] in remote?.attachAlongside() }
         failure.onRetry = { [weak remote] in remote?.connect() }
         failure.onClose = { [weak self] in self?.window?.performClose(nil) }
-        contentView.addSubview(pill)
+        contentView.addSubview(pills)
         contentView.addSubview(failure)
         contentView.addSubview(banner)
         NSLayoutConstraint.activate([
-            pill.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
-            pill.centerYAnchor.constraint(equalTo: tabBarView.centerYAnchor),
-            tabBarView.leadingAnchor.constraint(greaterThanOrEqualTo: pill.trailingAnchor, constant: 8),
+            pills.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
+            pills.centerYAnchor.constraint(equalTo: tabBarView.centerYAnchor),
+            tabBarView.leadingAnchor.constraint(greaterThanOrEqualTo: pills.trailingAnchor, constant: 8),
             failure.topAnchor.constraint(equalTo: mainContentView.topAnchor),
             failure.leadingAnchor.constraint(equalTo: mainContentView.leadingAnchor),
             failure.trailingAnchor.constraint(equalTo: mainContentView.trailingAnchor),
@@ -2206,9 +2212,14 @@ extension MainWindowController: SidebarContainerDelegate {
             banner.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             banner.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
         ])
-        (remotePill, remoteFailureView, remoteBanner) = (pill, failure, banner)
+        (remotePill, remoteWindowsPill, remoteFailureView, remoteBanner) = (pill, windowsPill, failure, banner)
+        NotificationCenter.default.addObserver(self, selector: #selector(otherWindowsChanged), name: .otherWindowsChanged, object: nil)
         activityBarView.selectPanel(.agents)
         showRemoteState(remote)
+    }
+
+    @objc private func otherWindowsChanged() {
+        if let remote = RemoteWindow.current { remoteWindowsPill?.show(remote.others) }
     }
 
     private func showRemoteState(_ remote: RemoteWindow) {
@@ -2221,10 +2232,7 @@ extension MainWindowController: SidebarContainerDelegate {
 
     private func follow(_ remote: RemoteWindow) {
         remote.attachRequest = { [weak self] in
-            let mode = ApprovalMode(configValue: self?.config.approval?.mode ?? "ask")
-            let sandboxed = PaneLaunch.sandboxApprovalMode(mode, autoApprove: self?.config.sandbox?.autoApprove ?? true)
-            return RemoteWindow.attachRequest(sessionAutoApprove: self?.sessionAutoApproveEdits ?? false,
-                                              mode: mode.rawValue, sandboxMode: sandboxed.rawValue)
+            RemoteWindow.attachRequest(sessionAutoApprove: self?.sessionAutoApproveEdits ?? false)
         }
         remote.onStateChange = { [weak self, weak remote] in
             if let remote { self?.showRemoteState(remote) }

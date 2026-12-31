@@ -128,6 +128,7 @@ class PreferencesWindowController: NSWindowController {
         loadCurrentSettings()
 
         themeObserver = ThemeObserver { [weak self] in self?.applyThemeColors() }
+        NotificationCenter.default.addObserver(self, selector: #selector(hostApprovalModeChanged), name: .hostApprovalModeChanged, object: nil)
     }
 
     /// Re-theme the Preferences window itself when the theme changes (e.g. the
@@ -1527,6 +1528,12 @@ class PreferencesWindowController: NSWindowController {
 
     private static func approvalModeIndex(_ mode: String) -> Int {
         approvalModes.firstIndex(of: ApprovalMode(configValue: mode).rawValue) ?? 0
+    }
+
+    /// Perhaps from another window on the host.
+    @objc private func hostApprovalModeChanged() {
+        guard let mode = RemoteWindow.current?.approvalMode else { return }
+        approvalModePopup.selectItem(at: Self.approvalModeIndex(mode))
     }
 
     @objc private func approvalModeChanged(_ sender: NSPopUpButton) {

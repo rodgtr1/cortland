@@ -787,6 +787,16 @@ screens and ignores what you type, until you choose **Take back here** there.
 Nothing is stopped, and closing a paused window or its panes ends nothing on
 the host.
 
+Or choose **Attach alongside**, and both windows stay live on the same terminals
+and agents. The window that last typed in or focused a pane sets its size. In
+the other one the terminal keeps that size, and a badge under it says whose it
+is. Beside the host's name you see how many windows are attached. A session that
+another window starts is listed at the top of the Agents panel, with **Open
+here**. Approvals show in every window, and the first answer counts. Closing a
+tab ends its session for every window; closing a window leaves it to the others.
+The host keeps the approval mode: a window shows it, and changes it only when
+you do.
+
 Panes, the Agents panel, notifications and edit approvals work as they do
 locally. The Files, Search, Changes and Queue panels, the editor, Quick Open,
 session recall, checks, and pasting or dropping images aren't available in a

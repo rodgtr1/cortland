@@ -77,6 +77,8 @@ final class AgentDashboardViewController: NSViewController {
     private var approvalsStack: NSStackView!
     private var approvalsHeader: NSTextField!
     private var approvalCards: [UUID: ApprovalCardView] = [:]
+    /// Under it, sessions that another window on a remote window's host opened.
+    let elsewhere = OpenedElsewhereView()
 
     /// One agent pane's row. Internal (not private) for unit tests.
     struct Row: Equatable, AgentInbox.Sortable {
@@ -279,6 +281,12 @@ final class AgentDashboardViewController: NSViewController {
             name: .agentWorkChanged,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(agentStateChanged),
+            name: .otherWindowsChanged,
+            object: nil
+        )
     }
 
     private func applyThemeColors() {
@@ -301,6 +309,7 @@ final class AgentDashboardViewController: NSViewController {
         for card in approvalCards.values { card.removeFromSuperview() }
         approvalCards.removeAll()
         reloadApprovals()
+        elsewhere.rebuild()
     }
 
     private func applyTextSizes() {
@@ -406,6 +415,7 @@ final class AgentDashboardViewController: NSViewController {
         footerContainer.addSubview(footerLabel)
 
         view.addSubview(approvalsStack)
+        view.addSubview(elsewhere)
         view.addSubview(scrollView)
         view.addSubview(emptyLabel)
         view.addSubview(footerContainer)
@@ -415,7 +425,11 @@ final class AgentDashboardViewController: NSViewController {
             approvalsStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
             approvalsStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
 
-            scrollView.topAnchor.constraint(equalTo: approvalsStack.bottomAnchor),
+            elsewhere.topAnchor.constraint(equalTo: approvalsStack.bottomAnchor),
+            elsewhere.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            elsewhere.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+
+            scrollView.topAnchor.constraint(equalTo: elsewhere.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: footerContainer.topAnchor),
@@ -435,7 +449,7 @@ final class AgentDashboardViewController: NSViewController {
             footerLabel.bottomAnchor.constraint(equalTo: footerContainer.bottomAnchor, constant: -8),
 
             emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            emptyLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: 40),
+            emptyLabel.topAnchor.constraint(equalTo: scrollView.topAnchor, constant: 40),
             emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 12),
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -12)
         ])
@@ -509,6 +523,7 @@ final class AgentDashboardViewController: NSViewController {
     func reload() {
         guard isViewLoaded else { return }
         reloadApprovals()
+        elsewhere.show(RemoteWindow.current?.others.opened ?? [])
         let tabs = delegate?.agentDashboardTabs(self) ?? []
         updateFooter(tabs)
         var rows = Self.rows(

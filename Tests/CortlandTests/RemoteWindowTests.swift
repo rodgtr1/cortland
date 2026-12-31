@@ -3,6 +3,7 @@ import CortlandCore
 import CortlandDaemonProtocol
 import CortlandIPCCore
 import CortlandTelemetryCore
+import SwiftTerm
 import XCTest
 @testable import Cortland
 
@@ -51,9 +52,12 @@ final class RemoteWindowTests: XCTestCase {
         /// Another window that has the sessions, and the token of the one here.
         private var owner: String?
         private var tokens = 1
+        /// The windows beside this one, when it lets windows share.
+        private var beside: [(id: String, label: String)]?
         private var control: Int32?
         var version = DaemonProtocol.protocolVersion
         var pid = 4242
+        var mode = "ask"
 
         init() { daemon = LinuxDaemonStandIn { [unowned self] message in lock.withLock { answer(message) } } }
 
@@ -90,6 +94,17 @@ final class RemoteWindowTests: XCTestCase {
                 for fd in connections.values + [control].compactMap({ $0 }) { shutdown(fd, SHUT_RDWR) }
             }
         }
+        /// `label` has the sessions, and another window can attach beside it.
+        func share(with label: String) {
+            give(to: label)
+            lock.withLock { beside = [("w-other", label)] }
+        }
+        /// Sends the window an event.
+        func push(_ event: [String: JSONValue]) {
+            lock.withLock {
+                if let control, let bytes = try? DaemonMessage.stateEvent(event).encoded() { _ = writeAll(control, bytes) }
+            }
+        }
         var ids: [String] { lock.withLock { sessions.map(\.sessionId) } }
 
         /// Each connection has a thread of its own, which knows its session.
@@ -114,17 +129,26 @@ final class RemoteWindowTests: XCTestCase {
                 return [.helloAck(HelloAck(serverVersion: version, ok: true, text: LinuxDaemonStandIn.build))]
             case .windowAttach(let request):
                 if let refusal { return [.windowAttachAck(refusal)] }
-                if let owner, request.takeover != true {
+                if let owner, request.takeover != true, beside == nil || request.multiAttach != true {
                     var ack = WindowAttachAck(ok: false, ownsControlSocket: false, error: "Another window is already attached")
                     (ack.alreadyAttached, ack.supportsTakeover) = (true, true)
+                    if beside != nil { ack.supportsMultiAttach = true }
                     ack.attachedWindow = AttachedWindow(label: owner, remote: true, attachedAtMs: 1)
                     return [.windowAttachAck(ack)]
                 }
                 control = Thread.current.threadDictionary["fd"] as? Int32
-                var ack = WindowAttachAck(ok: true, ownsControlSocket: false, ownsTasks: true, snapshot: [
-                    "approvals": .array(approvals), "approvalMode": .string("ask"), "sandboxApprovalMode": .string("ask")
-                ], capabilities: ["headless_checks"])
+                if request.takeover == true { beside = nil }
+                var snapshot: [String: JSONValue] = [
+                    "approvals": .array(approvals), "approvalMode": .string(mode), "sandboxApprovalMode": .string(mode)
+                ]
+                if let beside {
+                    snapshot["windows"] = RemoteWindowTests.windows([("w-me", request.windowLabel ?? "")] + beside)
+                }
+                var ack = WindowAttachAck(ok: true, ownsControlSocket: false, ownsTasks: true, snapshot: snapshot,
+                                          capabilities: ["headless_checks"])
                 ack.windowToken = "token-\(tokens)"
+                ack.windowId = "w-me"
+                if beside != nil { return [.windowAttachAck(ack)] }
                 if let owner {
                     ack.displacedPrevious = true
                     ack.previousWindow = AttachedWindow(label: owner, remote: true)
@@ -173,6 +197,9 @@ final class RemoteWindowTests: XCTestCase {
         }
         var typed: String {
             daemon.received.compactMap { if case .input(let bytes) = $0 { String(decoding: bytes, as: UTF8.self) } else { nil } }.joined()
+        }
+        var resizes: [(cols: Int, rows: Int)] {
+            daemon.received.compactMap { if case .resize(let r) = $0 { (Int(r.cols), Int(r.rows)) } else { nil } }
         }
         func updates(_ kind: String) -> [[String: JSONValue]] {
             daemon.received.compactMap {
@@ -267,7 +294,7 @@ final class RemoteWindowTests: XCTestCase {
 
         let attach = try json(XCTUnwrap(host.daemon.received.first { if case .windowAttach = $0 { true } else { false } }))
         XCTAssertEqual(Set(attach.keys).subtracting(["termProgramVersion"]), [
-            "remote", "sessionAutoApprove", "approvalMode", "sandboxApprovalMode", "headlessChecks", "queueChecks", "windowLabel"
+            "remote", "sessionAutoApprove", "headlessChecks", "queueChecks", "windowLabel"
         ])
         XCTAssertEqual(attach["remote"] as? Bool, true)
 
@@ -659,9 +686,7 @@ final class RemoteWindowTests: XCTestCase {
         let (window, _) = try connectTwo()
         goDown(window)
         comeBack(window)
-        XCTAssertNotNil(host.windowAttaches[0].approvalMode)
-        XCTAssertNil(host.windowAttaches[1].approvalMode)
-        XCTAssertNil(host.windowAttaches[1].sandboxApprovalMode)
+        XCTAssertTrue(host.windowAttaches.allSatisfy { $0.approvalMode == nil && $0.sandboxApprovalMode == nil })
         XCTAssertTrue(host.updates("approval_mode").isEmpty, "coming back sends none")
         goDown(window)
         window.remote.setApprovalMode("auto", sandboxMode: "auto")
@@ -939,6 +964,298 @@ final class RemoteWindowTests: XCTestCase {
         let long = RemoteWindow.label(for: String(repeating: "🖥", count: 60))
         XCTAssertLessThanOrEqual(long.utf16.count, 64)
         XCTAssertTrue(long.hasSuffix("🖥 (remote)"))
+    }
+
+    // MARK: - Alongside another window
+
+    nonisolated static func windows(_ list: [(id: String, label: String)], active: String? = nil) -> JSONValue {
+        .array(list.map {
+            .object(["windowId": .string($0.id), "label": .string($0.label), "remote": .bool(true), "active": .bool($0.id == active)])
+        })
+    }
+
+    private func size(_ session: String, _ cols: Double, _ rows: Double, by id: String, _ label: String) -> [String: JSONValue] {
+        ["kind": .string("session_size"), "sessionId": .string(session), "cols": .number(cols), "rows": .number(rows),
+         "ownerWindowId": .string(id), "ownerLabel": .string(label)]
+    }
+
+    private func opened(_ session: String, pane: UUID, _ meta: [String: JSONValue] = [:]) -> [String: JSONValue] {
+        ["kind": .string("session_opened"), "sessionId": .string(session), "paneId": .string(pane.uuidString.lowercased()), "meta": .object(meta)]
+    }
+
+    /// Attached beside "desk (remote)", with one session open, in front.
+    private func attachBeside(_ pane: UUID = UUID()) throws -> (Window, TerminalViewController) {
+        host.add(session("s-1", pane: pane))
+        host.share(with: "desk (remote)")
+        let window = connect(until: .failed(.alreadyAttached(by: "desk (remote)", alongside: true)))
+        window.remote.retryDelays = [0.2]
+        window.automation.isInFront = { true }
+        window.remote.attachAlongside()
+        waitUntil("it attaches") { window.remote.isConnected && window.panes.count == 1 }
+        window.tabContentView.layoutSubtreeIfNeeded()
+        waitUntil("the pane opens") { window.text().contains("past output") }
+        pause()
+        return (window, try XCTUnwrap(window.panes[0].terminalViewController))
+    }
+
+    private func screen(_ terminal: TerminalViewController) -> TerminalView {
+        terminal.view.subviews.lazy.compactMap { $0 as? TerminalView }.first!
+    }
+
+    private func grid(_ terminal: TerminalViewController) -> [Int] {
+        [screen(terminal).getTerminal().cols, screen(terminal).getTerminal().rows]
+    }
+
+    func testAttachingAlongsideTakesNothingAndReconnectsAlongside() throws {
+        host.add(session("s-1", pane: UUID()))
+        host.share(with: "desk (remote)")
+        let window = connect(until: .failed(.alreadyAttached(by: "desk (remote)", alongside: true)))
+        window.remote.retryDelays = [0.2]
+        var notices: [String] = []
+        window.remote.onNotice = { notices.append($0) }
+
+        let view = RemoteFailureView()
+        view.show(window.remote.state, host: window.remote)
+        XCTAssertEqual(view.detail.stringValue, "Attaching alongside shares running terminals and agents with the other window; "
+            + "both stay open. Taking over moves them to this window and pauses the other one. Nothing is stopped either way.")
+        let row = try XCTUnwrap(view.alongside.superview as? NSStackView)
+        XCTAssertEqual(row.arrangedSubviews.filter { !$0.isHidden }.compactMap { ($0 as? NSButton)?.title },
+                       ["Cancel", "Attach alongside", "Take over here"])
+        view.onAlongside = { window.remote.attachAlongside() }
+        view.alongside.performClick(nil)
+        view.alongside.performClick(nil)
+        waitUntil("it attaches") { window.remote.isConnected && window.panes.count == 1 }
+        window.tabContentView.layoutSubtreeIfNeeded()
+        waitUntil("the pane opens") { window.text().contains("past output") }
+        XCTAssertEqual(notices, ["Attached alongside desk (remote)."])
+        XCTAssertEqual(host.windowAttaches.map(\.multiAttach), [nil, true])
+
+        goDown(window)
+        comeBack(window)
+        XCTAssertEqual(host.windowAttaches.map(\.multiAttach), [nil, true, true])
+        XCTAssertEqual(host.windowAttaches.last?.windowToken, "token-2")
+        XCTAssertTrue(host.windowAttaches.allSatisfy { $0.takeover == nil })
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertEqual([host.spawns.count, host.kills], [0, 0])
+
+        // Closing the window leaves everything to the other one, closing a tab ends its session.
+        XCTAssertTrue(window.tabs.createNewTab())
+        waitUntil("a second starts") { window.panes.last?.terminalViewController?.savedSession != nil && window.panes.count == 2 }
+        window.tabs.closeTab(index: 0)
+        waitUntil("its session ends") { self.host.kills == 1 }
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp)
+        pause()
+        XCTAssertEqual(host.kills, 1)
+
+        view.show(.failed(.alreadyAttached(by: "desk (remote)")), host: window.remote)
+        XCTAssertTrue(view.alongside.isHidden, "an older cortlandd")
+    }
+
+    func testAWindowThatAnotherJoinedReconnectsAlongsideIt() throws {
+        let (window, _) = try connectTwo()
+        host.share(with: "laptop (remote)")
+        host.push(["kind": .string("window_list"), "windows": Self.windows([("w-me", "me"), ("w-other", "laptop (remote)")])])
+        waitUntil("it hears of the other") { window.remote.others.summary == "2 windows" }
+        goDown(window)
+        XCTAssertNil(window.remote.others.summary)
+        // Started meanwhile, there: only listed.
+        var other = session("s-new", pane: UUID())
+        other.attached = true
+        host.add(other)
+        comeBack(window)
+        XCTAssertEqual(host.windowAttaches.map(\.multiAttach), [nil, true])
+        XCTAssertEqual(window.panes.count, 2)
+        XCTAssertEqual(window.remote.others.opened.map(\.sessionId), ["s-new"])
+        XCTAssertEqual(window.remote.others.summary, "2 windows")
+    }
+
+    func testAnotherWindowsSizeIsKeptUntilThisOneTypesOrFocuses() throws {
+        let (window, terminal) = try attachBeside()
+        waitUntil("its focused pane is said") { !self.host.updates("focus").isEmpty }
+        let own = grid(terminal), pane = terminal.view.bounds
+
+        // Larger: cut off, with the badge in sight.
+        host.push(size("s-1", 200, 90, by: "w-other", "desk (remote)"))
+        waitUntil("it takes the size") { self.grid(terminal) == [200, 90] }
+        XCTAssertFalse(terminal.sizeBadge.isHidden)
+        XCTAssertEqual(terminal.sizeBadge.text, "200x90, sized by desk (remote)")
+        XCTAssertEqual(terminal.sizeBadge.toolTip,
+                       "Another window set this terminal's size. Type here or focus this window to size it to this window.")
+        XCTAssertTrue(pane.contains(terminal.sizeBadge.frame), "\(terminal.sizeBadge.frame) in \(pane)")
+        XCTAssertEqual(terminal.sizeBadge.frame.maxX, pane.maxX - 6, accuracy: 1)
+        XCTAssertNotNil(screen(terminal).layer?.mask)
+
+        // Printed far down: the rows move up to the cursor.
+        let bottom = screen(terminal).frame.minY
+        terminal.send(text: "\u{1B}[90;1Hlast row")
+        waitUntil("it is printed") { window.text().contains("last row") }
+        XCTAssertGreaterThan(screen(terminal).frame.minY, bottom)
+        XCTAssertGreaterThanOrEqual(screen(terminal).frame.minY, 0)
+
+        // The pane changes, the terminal doesn't, and the host hears of it.
+        window.tabContentView.setFrameSize(NSSize(width: 800, height: 600))
+        window.tabContentView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(grid(terminal), [200, 90])
+        let resized = try XCTUnwrap(host.resizes.last)
+        XCTAssertLessThan(resized.cols, own[0])
+        XCTAssertLessThan(resized.rows, own[1])
+        XCTAssertGreaterThan(resized.cols, 40)
+
+        // Smaller: space around it.
+        host.push(size("s-1", 40, 10, by: "w-other", "desk (remote)"))
+        waitUntil("it takes that one") { self.grid(terminal) == [40, 10] }
+        XCTAssertNil(screen(terminal).layer?.mask)
+        XCTAssertGreaterThan(terminal.sizeBadge.frame.minY, 100, "just under the text")
+
+        // An answer to a program isn't sent: it would count as typing.
+        let typed = host.typed
+        screen(terminal).feed(text: "\u{1B}[6n")
+        pause()
+        XCTAssertEqual(host.typed, typed)
+        terminal.send(text: "k")
+        waitUntil("typing is") { self.host.typed == typed + "k" }
+
+        // Focusing the window says so.
+        let focused = host.updates("focus").count
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        waitUntil("focus is sent") { self.host.updates("focus").count == focused + 1 }
+        XCTAssertEqual(host.updates("focus").last?["paneId"]?.stringValue, window.panes[0].id.uuidString.lowercased())
+
+        // The host then gives it the size.
+        host.push(size("s-1", Double(resized.cols), Double(resized.rows), by: "w-me", "me"))
+        waitUntil("it is its own again") { self.grid(terminal) == [resized.cols, resized.rows] }
+        XCTAssertTrue(terminal.sizeBadge.isHidden)
+        XCTAssertNil(screen(terminal).layer?.mask)
+    }
+
+    func testFocusIsOnlySentWhenThePersonMoves() throws {
+        let (window, _) = try attachBeside()
+        waitUntil("the first is sent") { !self.host.updates("focus").isEmpty }
+        pause()
+        let sent = host.updates("focus").count
+        let pane = window.panes[0].id
+        window.automation.notifyDaemonFocus(paneID: pane)
+        goDown(window)
+        comeBack(window)
+        XCTAssertEqual(host.updates("focus").count, sent, "nobody focused it")
+        window.automation.isInFront = { false }
+        window.automation.notifyDaemonFocus(paneID: UUID())
+        pause()
+        XCTAssertEqual(host.updates("focus").count, sent, "the window is behind")
+        window.automation.isInFront = { true }
+        window.automation.notifyDaemonFocus(paneID: UUID())
+        waitUntil("another pane is") { self.host.updates("focus").count == sent + 1 }
+    }
+
+    func testTheWindowListLeavesThisOneOut() {
+        var others = OtherWindows(id: "w-me", label: "Mac (remote)")
+        XCTAssertNil(others.summary)
+        func hear(_ list: [(id: String, label: String)], active: String? = nil) {
+            others.apply(["kind": .string("window_list"), "windows": Self.windows(list, active: active)])
+        }
+        let pill = RemoteWindowsPill()
+        pill.show(others)
+        XCTAssertTrue(pill.isHidden)
+
+        hear([("w-me", "Mac (remote)"), ("w-1", "desk")], active: "w-1")
+        pill.show(others)
+        XCTAssertFalse(pill.isHidden)
+        XCTAssertEqual(pill.label.stringValue, "2 windows")
+        XCTAssertEqual(pill.toolTip, "Also attached:\ndesk (last active)")
+
+        hear([("w-1", "Mac (remote)"), ("w-me", "Mac (remote)")], active: "w-me")
+        XCTAssertEqual(others.windows, [.init(label: "Mac (remote)")], "another one with the same label")
+        XCTAssertEqual(others.tooltip, "Also attached:\nMac (remote)")
+
+        hear([("w-me", "Mac (remote)")], active: "w-me")
+        pill.show(others)
+        XCTAssertTrue(pill.isHidden)
+
+        // Without ids, the label tells, once.
+        others = OtherWindows(label: "Mac (remote)", windows: Self.windows([("", "Mac (remote)"), ("", "Mac (remote)")]))
+        XCTAssertEqual(others.windows.count, 1)
+    }
+
+    func testSessionsOpenedElsewhereAreListedAndOpenHereOnce() throws {
+        let (window, _) = try attachBeside()
+        let (pane, second) = (UUID(), UUID())
+        let list = OpenedElsewhereView()
+        func texts() -> [String] {
+            list.show(window.remote.others.opened)
+            return list.arrangedSubviews.flatMap { ($0 as? NSStackView)?.arrangedSubviews ?? [$0] }
+                .compactMap { ($0 as? NSButton)?.title ?? ($0 as? NSTextField)?.stringValue }
+        }
+        XCTAssertEqual(texts(), [])
+        host.add(session("s-2", pane: pane))
+        host.push(opened("s-2", pane: pane, ["cwd": .string("/home/me/api")]))
+        host.push(opened("s-2", pane: pane))
+        host.push(opened("s-3", pane: second, ["name": .string("logs")]))
+        host.push(opened("s-4", pane: UUID(), ["headless": .bool(true)]))
+        host.push(opened("s-1", pane: window.panes[0].id))
+        waitUntil("they are listed") { window.remote.others.opened.count == 2 }
+        pause()
+        XCTAssertEqual(texts(), ["OPEN IN ANOTHER WINDOW", "api", "Open here", "logs", "Open here"])
+        XCTAssertEqual(window.panes.count, 1, "nothing opens by itself")
+
+        host.push(["kind": .string("pane_renamed"), "paneId": .string(pane.uuidString.lowercased()), "name": .string("server")])
+        host.push(["kind": .string("session_closed"), "sessionId": .string("s-3")])
+        waitUntil("the list follows") { texts() == ["OPEN IN ANOTHER WINDOW", "server", "Open here"] }
+
+        let open = try XCTUnwrap(list.arrangedSubviews.last?.subviews.lazy.compactMap { $0 as? NSButton }.first)
+        open.performClick(nil)
+        open.performClick(nil)
+        XCTAssertEqual(texts(), [])
+        XCTAssertEqual(window.panes.map(\.id).last, pane)
+        window.tabContentView.layoutSubtreeIfNeeded()
+        waitUntil("it opens") { window.text(1).contains("past output") }
+        pause()
+        XCTAssertEqual(window.panes.count, 2)
+        XCTAssertEqual(host.attaches.filter { $0.sessionId == "s-2" }.count, 1)
+        XCTAssertEqual([host.spawns.count, host.kills], [0, 0])
+    }
+
+    func testAnApprovalAnsweredElsewhereGoesFromHere() throws {
+        let (window, _) = try attachBeside()
+        func approval(_ id: Double) -> JSONValue {
+            .object(["id": .number(id), "path": .string("/home/me/\(Int(id)).go"), "old": .string("a"), "new": .string("b")])
+        }
+        func hear(_ list: [JSONValue]) { host.push(["kind": .string("approvals"), "approvals": .array(list)]) }
+        hear([approval(7), approval(8)])
+        waitUntil("both show") { ApprovalQueue.shared.pending.count == 2 }
+        var notices: [String] = []
+        window.remote.onNotice = { notices.append($0) }
+        let (seven, eight) = (ApprovalQueue.shared.pending[0], ApprovalQueue.shared.pending[1])
+
+        hear([approval(8)])
+        waitUntil("the answered one goes") { ApprovalQueue.shared.pending.map(\.id) == [eight.id] }
+        ApprovalQueue.shared.resolve(id: seven.id, outcome: ApprovalOutcome(accepted: true, remember: .none))
+        // Answered here as the other window's answer is on its way.
+        ApprovalQueue.shared.resolve(id: eight.id, outcome: ApprovalOutcome(accepted: false, remember: .none))
+        hear([])
+        waitUntil("it goes") { ApprovalQueue.shared.pending.isEmpty }
+        pause()
+        XCTAssertEqual(host.updates("approval_resolve").map { $0["id"]?.intValue }, [8], "one that's gone isn't answered")
+        XCTAssertEqual(notices, [])
+        XCTAssertTrue(window.remote.isConnected)
+    }
+
+    func testTheHostsApprovalModeIsShownAndAttachingSendsNone() throws {
+        host.mode = "review"
+        let (window, _) = try attachBeside()
+        XCTAssertEqual([window.remote.approvalMode, window.remote.sandboxApprovalMode], ["review", "review"])
+        var changes = 0
+        let observer = NotificationCenter.default.addObserver(forName: .hostApprovalModeChanged, object: nil, queue: nil) { _ in
+            MainActor.assumeIsolated { changes += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        host.push(["kind": .string("approval_mode"), "mode": .string("auto"), "sandboxMode": .string("auto"), "changedBy": .string("desk (remote)")])
+        waitUntil("the other window's change shows") { window.remote.approvalMode == "auto" }
+        XCTAssertEqual(changes, 1)
+        goDown(window)
+        comeBack(window)
+        XCTAssertEqual(window.remote.approvalMode, "review", "as the host says")
+        XCTAssertTrue(host.windowAttaches.allSatisfy { $0.approvalMode == nil && $0.sandboxApprovalMode == nil })
+        XCTAssertTrue(host.updates("approval_mode").isEmpty)
     }
 
     // MARK: - 8. Sandbox
