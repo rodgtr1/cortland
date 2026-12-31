@@ -377,7 +377,7 @@ final class QueuePressTests: XCTestCase {
         XCTAssertTrue(inWindow, "the button being pressed stays")
         XCTAssertEqual(d.count("queue_accept"), 1, "the click is taken")
         XCTAssertFalse(vc.model.held)
-        pump()
+        pump { labels(vc.view.subviews.last!).contains("Two") }
         XCTAssertNil(accept.window)
         XCTAssertEqual(title(vc.model), "Two")
         XCTAssertTrue(labels(vc.view.subviews.last!).contains("Two"), "the drawer's read is shown too")

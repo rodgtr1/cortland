@@ -191,9 +191,10 @@ final class QueuePageTests: XCTestCase {
         settle(page.view)
     }
     private func settle(_ view: NSView) {
-        for _ in 0..<5 {
+        // Turns of the run loop rather than time: one can be slow on a busy Mac.
+        for _ in 0..<10 {
             view.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date() + 0.02)
+            RunLoop.main.run(until: Date() + 0.01)
         }
     }
 
