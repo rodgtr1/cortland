@@ -149,7 +149,7 @@ extension Sandbox {
     private static func makeAgentFolder(home: String, workspace: String?, directory: String, sessions: SandboxSessions.Workspace,
                                 in sandbox: inout Sandbox) -> String? {
         let files = FileManager.default
-        let home = realPath(home), real = home + "/.claude", state = home + "/.claude.json"
+        let home = realPath(home), state = home + "/.claude.json"
         let folder = claudeFolders(home: home) + "/" + UUID().uuidString.lowercased()
         let own = folder + "/.claude"
         do {

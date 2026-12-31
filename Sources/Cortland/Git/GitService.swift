@@ -194,6 +194,11 @@ nonisolated final class GitService: Sendable {
     }
 
     func status(repositoryRoot: String) throws -> [GitStatusEntry] {
+        try statusAndFilterNote(repositoryRoot: repositoryRoot).entries
+    }
+
+    /// The status, and why a file in it may not be changed (`SandboxedGit.filterNote`).
+    func statusAndFilterNote(repositoryRoot: String) throws -> (entries: [GitStatusEntry], filterNote: String) {
         // --untracked-files=all lists each untracked file individually instead
         // of collapsing a fully-untracked directory into a single "?? dir/"
         // entry, so files like .claude/skills/.../SKILL.md show up the way they
@@ -209,7 +214,17 @@ nonisolated final class GitService: Sendable {
         guard result.succeeded else {
             throw WorktreeService.WorktreeError.gitFailed(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        return Self.parseStatusOutput(result.stdout)
+        return (Self.parseStatusOutput(result.stdout), SandboxedGit.filterNote(result.stderr))
+    }
+
+    /// Whether Commit or Push skips a hook here: a sandboxed agent works in
+    /// the checkout (`SandboxedGit`), and there's one git would otherwise run.
+    func skipsHooks(repositoryRoot: String) -> Bool {
+        guard SandboxedGit.guards(repositoryRoot) else { return false }
+        return RiskScan.hasHook(on: ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-push"],
+                                root: repositoryRoot) { root, arguments in
+            try? self.runGit(arguments, repositoryRoot: root, allowOptionalLocks: false)
+        }
     }
 
     /// Dirty/clean/conflicted summary for a worktree, derived from the same

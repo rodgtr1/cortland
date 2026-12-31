@@ -145,6 +145,12 @@ class GitStatusModel {
     var commitMessage: String = ""
     var isLoading: Bool = false
     var error: String?
+    /// What git leaves out where a sandboxed agent works; "" when nothing.
+    private(set) var hooksNote = ""
+    private(set) var filterNote = ""
+
+    nonisolated static let hooksSkipped =
+        "A sandboxed agent works here, so Commit and Push run no git hooks. To run them, commit in a terminal."
 
     private var _directory: String = ""
     private var _repositoryPath: String = ""
@@ -333,6 +339,8 @@ class GitStatusModel {
         branchDiffBaseBranch = ""
         isClean = true
         error = nil
+        hooksNote = ""
+        filterNote = ""
         isStale = false
         stopAutoRefresh()
         unsuppressWork?.cancel()
@@ -409,7 +417,8 @@ class GitStatusModel {
             guard let self = self else { return }
 
             let branch = self.getCurrentBranch(repositoryRoot: repositoryPath)
-            let statusItems = self.getGitStatus(repositoryRoot: repositoryPath)
+            let status = self.getGitStatus(repositoryRoot: repositoryPath)
+            let skipsHooks = self.gitService.skipsHooks(repositoryRoot: repositoryPath)
             let counts = self.getAheadBehindCounts(repositoryRoot: repositoryPath)
             let upstreamName = self.getUpstream(repositoryRoot: repositoryPath)
             let branchDiff = self.getBranchDiff(repositoryRoot: repositoryPath, currentBranch: branch)
@@ -433,9 +442,11 @@ class GitStatusModel {
                     self.behindCount = counts.behind
                     self.branchDiffBaseBranch = branchDiff.baseBranch
                     self.branchDiffFiles = branchDiff.files
-                    if let statusItems {
-                        self.files = statusItems
-                        self.isClean = statusItems.isEmpty
+                    self.hooksNote = skipsHooks ? Self.hooksSkipped : ""
+                    if let status {
+                        self.files = status.files
+                        self.isClean = status.files.isEmpty
+                        self.filterNote = status.filterNote.isEmpty ? "" : status.filterNote + "."
                     }
                     self.isLoading = false
                     self.notifyChanged()
@@ -502,13 +513,14 @@ class GitStatusModel {
         items.sorted { $0[keyPath: path] < $1[keyPath: path] }
     }
 
-    /// Returns nil on a git failure (distinct from an empty array, which means a
+    /// Returns nil on a git failure (distinct from an empty list, which means a
     /// genuinely clean tree) so the caller can keep the last-known file list
     /// instead of flashing the panel to "Working tree clean" on a transient error.
-    private nonisolated func getGitStatus(repositoryRoot: String) -> [GitFileItem]? {
+    private nonisolated func getGitStatus(repositoryRoot: String) -> (files: [GitFileItem], filterNote: String)? {
         do {
-            return Self.sortedByPath(
-                try gitService.status(repositoryRoot: repositoryRoot)
+            let (entries, filterNote) = try gitService.statusAndFilterNote(repositoryRoot: repositoryRoot)
+            let files = Self.sortedByPath(
+                entries
                     .map {
                         GitFileItem(
                             path: $0.path, stagedChar: $0.stagedStatus, unstagedChar: $0.unstagedStatus,
@@ -517,10 +529,11 @@ class GitStatusModel {
                     },
                 path: \.path
             )
+            return (files, filterNote)
         } catch WorktreeService.WorktreeError.gitFailed(_) {
             // git ran and exited non-zero (no repository at this path, or its
             // root was just deleted): the panel has always shown that as clean.
-            return []
+            return ([], "")
         } catch {
             let message = error.localizedDescription
             DispatchQueue.main.async { [weak self] in

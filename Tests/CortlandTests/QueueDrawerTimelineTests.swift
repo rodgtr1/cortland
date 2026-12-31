@@ -495,7 +495,7 @@ final class QueueDrawerTimelineTests: XCTestCase {
             other.show[key] = value
             let (vc, _) = open(other, wide: true)
             XCTAssertNil(named(drawer(vc), "queueFullWidth-queueDrawerVerdict"), key)
-            XCTAssertGreaterThan(try top(buttons(vc, "Accept")[0], vc), try top(folds(vc)[0], vc), key)
+            XCTAssertGreaterThan(try top(buttons(vc, "Drop")[0], vc), try top(folds(vc)[0], vc), key)
         }
         // Stuck on something else: why, and its buttons, above the steps too.
         var stuck = item

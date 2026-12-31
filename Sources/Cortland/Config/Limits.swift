@@ -2,7 +2,6 @@ import Foundation
 
 public enum Limits {
     public static let maxFileSize: Int = 2 * 1024 * 1024 // 2MB
-    public static let maxTabs: Int = 20
     /// `nonisolated` because a session's `PaneLayout` is checked as it's decoded.
     nonisolated public static let maxPanesPerTab: Int = 16
     /// A split is refused when either resulting pane would be narrower or

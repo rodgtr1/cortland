@@ -2607,7 +2607,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// Called synchronously on the main thread when the person types or clears
     /// unsent input, before bytes are sent to the PTY, so `cortlandd` can mirror
     /// today's exact typing rules (excluding programmatic sends, focus, and mouse).
-    var onTypingStateChanged: ((_ hasUnsentInput: Bool, _ typed: Bool) -> Void)?
+    /// `mayAddText`: the keys may have brought text in.
+    var onTypingStateChanged: ((_ hasUnsentInput: Bool, _ typed: Bool, _ mayAddText: Bool) -> Void)?
 
     func handleTerminalInput(_ bytes: ArraySlice<UInt8>, programmatic: Bool) {
         agentStateDetector.handleUserInput(bytes: bytes)
@@ -2618,13 +2619,13 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             if bytes.count == 1, let key = bytes.first, key == 0x0D || key == 0x03 {
                 let wasUnsent = hasUnsentInput
                 typedInput.clear()
-                if wasUnsent { onTypingStateChanged?(false, false) }
+                if wasUnsent { onTypingStateChanged?(false, false, false) }
             }
             return
         }
         lastKeyAt = Date()
         typedInput.handle(bytes)
-        onTypingStateChanged?(hasUnsentInput, true)
+        onTypingStateChanged?(hasUnsentInput, true, TypedInput.mayAddText(bytes))
     }
 
     // MARK: - Messages from other panes
@@ -2784,6 +2785,43 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         // Send text to the terminal
         guard !text.isEmpty else { return }
         sendProgrammatically(text)
+    }
+
+    /// Pastes a picture on `pasteboard` that has no text beside it: a running
+    /// program gets Ctrl+V, which tells Claude Code and Codex to read the
+    /// clipboard themselves; at a prompt, or without shell integration, the
+    /// quoted path of a temp PNG is typed. False when there's nothing to paste.
+    func pastePicture(from pasteboard: NSPasteboard) -> Bool {
+        if let text = pasteboard.string(forType: .string), !text.isEmpty {
+            return false
+        }
+        if RemoteWindow.current != nil {
+            // Neither the path nor this Mac's clipboard is on the host.
+            guard NSImage.canInit(with: pasteboard) else { return false }
+            setNotice(RemoteWindow.noImagesText)
+            return true
+        }
+        guard let image = NSImage(pasteboard: pasteboard),
+              let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else {
+            return false
+        }
+        if isCommandRunning {
+            // As the person's own key: the agent's input box may hold the picture now.
+            (terminalView as? AgentAwareTerminalView)?.sendingText { terminalView.send(txt: "\u{16}") }
+            return true
+        }
+
+        let url: URL
+        do {
+            url = try ImagePasteStore.store(png: png)
+        } catch {
+            Log.debug("📋 Failed to write pasted image: \(error)", category: "terminal")
+            return false
+        }
+        send(text: "'\(url.path)'")
+        return true
     }
 
     /// Types `text` as a paste, bracketed when the program asked for it. Not
@@ -2970,7 +3008,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     }
 
     /// True when shell integration is active and a command (e.g. nvim) is
-    /// running in the foreground — image paste should not fire in this state.
+    /// running in the foreground. A pasted picture reaches it as Ctrl+V.
     var isCommandRunning: Bool {
         hasShellIntegration && commandRecorder.isCommandInFlight
     }

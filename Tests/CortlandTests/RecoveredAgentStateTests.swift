@@ -8,6 +8,7 @@ final class RecoveredAgentStateTests: XCTestCase {
     private final class Host: NotificationCoordinatorHost {
         func notificationTabTitle(forPane paneID: UUID) -> String? { "tab" }
         func focusPaneFromNotification(paneID: UUID) {}
+        func showApprovalsFromNotification() {}
         func showQueueItemFromNotification(paneID: UUID?, root: String) {}
     }
 

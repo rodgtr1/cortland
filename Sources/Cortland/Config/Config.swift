@@ -325,7 +325,7 @@ font_size = 13
 #   A managed/enterprise policy that pins defaultMode wins regardless, so on a
 #   fully locked-down machine prompts may remain. Unrecognized values fall back
 #   to "ask". Also toggle per session from the menu — View ▸ Auto-approve Agent
-#   Edits (⇧⌘A); that turns on "auto" for the session and resets on relaunch.
+#   Edits; that turns on "auto" for the session and resets on relaunch.
 mode = "ask"
 # Claude/Pi approval-desk glob rules layered on top of `mode`, matched against
 # each edited file path. Codex auto-applied edits do not enter Cortland's desk.

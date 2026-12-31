@@ -86,8 +86,8 @@ final class RemoteWindow {
     /// Attached again, with the sessions there are now.
     var onReturned: (DaemonControlClient, SessionList) -> Void = { _, _ in }
 
-    /// Opens a session that another window started. False when it can't.
-    var onOpenHere: (SessionInfo) -> Bool = { _ in false }
+    /// Opens a session that another window started.
+    var onOpenHere: (SessionInfo) -> Void = { _ in }
 
     /// Its host can't be reached for now, after it could.
     var onLost: () -> Void = {}
@@ -451,7 +451,7 @@ final class RemoteWindow {
         }
         onConnected = { client, list in take(client) { $0.openHostTabs(list) } }
         onReturned = { client, list in take(client) { $0.hostReturned(list) } }
-        onOpenHere = { [weak tabs] in tabs?.openHere($0) ?? false }
+        onOpenHere = { [weak tabs] in tabs?.openHere($0) }
         onLost = { [weak tabs, weak automation] in
             // Not a tab closed: the host keeps its layouts.
             tabs?.sendToHost = nil
@@ -468,10 +468,10 @@ final class RemoteWindow {
     func list(_ sessions: [SessionInfo]) { others.add(sessions) }
 
     /// The person asked for a session another window started. It leaves the
-    /// list, unless it can't open now.
+    /// list.
     func openHere(_ session: String) {
         guard isConnected, let taken = others.take(session) else { return }
-        if !onOpenHere(taken) { others.add([taken]) }
+        onOpenHere(taken)
     }
 
     // MARK: - Approval mode

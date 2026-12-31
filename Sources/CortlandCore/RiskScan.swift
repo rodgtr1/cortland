@@ -848,25 +848,73 @@ extension RiskScan {
         }
     }
 
-    /// Reads only. Blocks on git: call it off the main thread.
-    public static func captureHooks(root: String, git: RiskGit = RiskGitRunner.live) -> RiskHooksState {
-        var s = RiskHooksState()
+    /// What git's config files say of hooks: `core.hookspath` and `hook.*`
+    /// entries, in the order git reads them. `shared`: the common git folder's hooks.
+    private static func hookConfig(root: String, git: RiskGit) -> (top: String, shared: String, entries: [Substring])? {
         guard let dirs = git(root, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]),
-              dirs.succeeded else { return s }
+              dirs.succeeded else { return nil }
         let paths = dirs.stdout.split(separator: "\n").map(String.init)
-        guard paths.count == 2 else { return s }
-        let top = Verify.cleanPath(paths[0])
-        let shared = Verify.cleanPath(paths[1]) + "/hooks"
+        guard paths.count == 2 else { return nil }
 
         guard let config = git(root, ["config", "--show-scope", "--null", "--get-regexp", "^(core\\.hookspath$|hook\\.)"]),
-              !config.timedOut, config.terminationStatus == 0 || config.terminationStatus == 1 else { return s }
+              !config.timedOut, config.terminationStatus == 0 || config.terminationStatus == 1 else { return nil }
         // Each is its scope, then the entry. Only files count: the "command"
         // scope is what Cortland itself sets in a sandboxed checkout.
         let fields = config.stdout.split(separator: "\0", omittingEmptySubsequences: false).dropLast()
+        let entries = stride(from: fields.startIndex, to: fields.endIndex - 1, by: 2)
+            .filter { fields[$0] != "command" }.map { fields[$0 + 1] }
+        return (Verify.cleanPath(paths[0]), Verify.cleanPath(paths[1]) + "/hooks", entries)
+    }
+
+    /// The folder a `core.hookspath` entry names. Passed with -c, which wins
+    /// over what a sandboxed checkout's git is given.
+    private static func hooksFolder(_ entry: Substring, root: String, git: RiskGit) -> String? {
+        let setting = entry.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).joined(separator: "=")
+        guard let hooks = git(root, ["-c", setting, "rev-parse", "--path-format=absolute", "--git-path", "hooks"]),
+              hooks.succeeded else { return nil }
+        return Verify.cleanPath(String(hooks.stdout.prefix { $0 != "\n" }))
+    }
+
+    /// Whether git, run in a terminal, would run a hook on any of `events`: an
+    /// executable one in its hooks folder, or one its config defines and
+    /// doesn't turn off. Reads only. Blocks on git: call it off the main thread.
+    public static func hasHook(on events: Set<String>, root: String, git: RiskGit = RiskGitRunner.live) -> Bool {
+        guard let config = hookConfig(root: root, git: git) else { return false }
+        let named = config.entries.last { $0.hasPrefix("core.") }
+        if let folder = named.map({ hooksFolder($0, root: root, git: git) }) ?? config.shared {
+            for event in events {
+                var isDirectory: ObjCBool = false
+                let file = folder + "/" + event
+                if FileManager.default.fileExists(atPath: file, isDirectory: &isDirectory), !isDirectory.boolValue,
+                   FileManager.default.isExecutableFile(atPath: file) { return true }
+            }
+        }
+
+        var hooks: [Substring: (command: Bool, on: Set<String>, enabled: Bool)] = [:]
+        for entry in config.entries where entry.hasPrefix("hook.") {
+            let parts = entry.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let dot = parts[0].lastIndex(of: "."), dot > parts[0].index(parts[0].startIndex, offsetBy: 4) else { continue }
+            let name = parts[0][..<dot], value = parts.count > 1 ? String(parts[1]) : nil
+            var hook = hooks[name] ?? (false, [], true)
+            switch parts[0][dot...] {
+            case ".command": hook.command = true
+            case ".enabled": hook.enabled = !["false", "no", "off", "0", ""].contains(value?.lowercased())
+            // An empty one starts the list again.
+            case ".event": if let value, !value.isEmpty { hook.on.insert(value) } else { hook.on = [] }
+            default: break
+            }
+            hooks[name] = hook
+        }
+        return hooks.values.contains { $0.command && $0.enabled && !$0.on.isDisjoint(with: events) }
+    }
+
+    /// Reads only. Blocks on git: call it off the main thread.
+    public static func captureHooks(root: String, git: RiskGit = RiskGitRunner.live) -> RiskHooksState {
+        var s = RiskHooksState()
+        guard let (top, shared, entries) = hookConfig(root: root, git: git) else { return s }
         var hooksPath = SHA256(), configHooks = SHA256()
         var named: Substring?
-        for i in stride(from: fields.startIndex, to: fields.endIndex - 1, by: 2) where fields[i] != "command" {
-            let entry = fields[i + 1]
+        for entry in entries {
             let bytes = Data(entry.utf8) + Data([0])
             if entry.hasPrefix("core.") {
                 hooksPath.update(data: bytes)
@@ -878,14 +926,11 @@ extension RiskScan {
         // Kept so a state saved by an earlier version still compares equal.
         configHooks.update(data: Data([0]))
 
-        // Where git looks: core.hooksPath when a file sets it. Passed with -c,
-        // which wins over what a sandboxed checkout's git is given.
+        // Where git looks: core.hooksPath when a file sets it.
         var used = shared
         if let named {
-            let setting = named.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).joined(separator: "=")
-            guard let hooks = git(root, ["-c", setting, "rev-parse", "--path-format=absolute", "--git-path", "hooks"]),
-                  hooks.succeeded else { return s }
-            used = Verify.cleanPath(String(hooks.stdout.prefix { $0 != "\n" }))
+            guard let folder = hooksFolder(named, root: root, git: git) else { return s }
+            used = folder
         }
         captureFolder(shared, shownAs: ".git/hooks", recursive: true, into: &s.files)
         if used != shared {
