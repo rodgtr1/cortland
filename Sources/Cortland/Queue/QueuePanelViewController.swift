@@ -63,6 +63,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     var isAlone = false { didSet { if isAlone != oldValue { rebuild() } } }
     /// On the page: its name and a short row for each piece of work, in place of its tracks.
     var isFolded = false { didSet { if isFolded != oldValue { rebuild() } } }
+    /// On the page among others: its section is a raised panel of its own.
+    var isPanel = false { didSet { if isPanel != oldValue { rebuild() } } }
     /// Its name was clicked: fold it, or open it.
     var onFold: (() -> Void)?
     /// Pressed or let go: the page holds every repository, not only this one.
@@ -165,6 +167,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var backgroundShownFor: String?
     /// The steps ("step:" and its key) and rows ("evidence") open in the drawer, for the item it shows.
     private var openParts: Set<String> = []
+    /// The long texts open on the cards, by repository, item and review.
+    private var openOnCards: Set<String> = []
     /// The item the drawer was last built for: it stays scrolled as it was for that one.
     private var drawerBuiltFor: String?
     /// Set while the background opens or closes: the drawer stays scrolled as it is.
@@ -381,6 +385,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The space between the things in a section, and before each section.
     static func itemGap(wide: Bool) -> CGFloat { wide ? 14 : 12 }
     static func sectionGap(wide: Bool) -> CGFloat { wide ? 30 : 24 }
+    /// Around what's in a repository's panel, and between two panels.
+    static func panelPadding(wide: Bool) -> CGFloat { wide ? 18 : 12 }
+    static func panelGap(wide: Bool) -> CGFloat { wide ? 36 : 28 }
 
     /// A section's start: its heading, the tracks' key, or Past runs.
     static func startsSection(_ v: NSView) -> Bool {
@@ -571,20 +578,24 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     private var tracks: [Object] { (model.view["tracks"]?.arrayValue ?? []).compactMap(\.objectValue) }
 
+    /// The lines of its tracks, and the rules between them: a step up on a panel.
+    private var lineColor: NSColor { isPanel ? AppTheme.raisedBorder : AppTheme.border }
+    private func sectionRule() -> QueueDivider { isPanel ? QueueDivider(color: AppTheme.border) : QueueDivider() }
+
     /// The tracks, then the loose items.
     private func stationViews(wide: Bool) -> [NSView] {
         var out: [NSView] = []
         for (idx, t) in tracks.enumerated() {
-            if wide && idx > 0 { out.append(QueueDivider()) }
+            if wide && idx > 0 { out.append(sectionRule()) }
             out.append(makeFullWidth(wide ? wideTrackView(t) : trackView(t)))
         }
         let loose = (model.view["loose"]?.arrayValue ?? []).compactMap(\.objectValue)
         guard !loose.isEmpty else { return out }
         if wide {
-            if !out.isEmpty { out.append(QueueDivider()) }
+            if !out.isEmpty { out.append(sectionRule()) }
             out.append(makeFullWidth(wideLooseView(loose)))
         } else {
-            out.append(sectionHead("Loose items", wide: false, tip: "Items in no stack."))
+            out.append(sectionHead("Loose items", wide: false, tip: "Items in no stack.", rule: sectionRule()))
             for s in loose { out.append(stationWithFixes(s)) }
         }
         return out
@@ -639,8 +650,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The repository's name, runner and + Add, what stops things there, then
     /// its tracks and loose items; folded, its name, what stops its runner, and its rows.
     private func pageSection(wide: Bool) -> NSView {
-        let name = QueueUI.label(repoLabel, size: SidebarText.size(16), weight: .semibold, color: AppTheme.primaryText, wraps: false)
+        let name = QueueUI.label(repoLabel, size: SidebarText.size(isPanel ? 20 : 16), weight: isPanel ? .bold : .semibold,
+                                 color: AppTheme.primaryText, wraps: false)
         name.identifier = NSUserInterfaceItemIdentifier("queueSectionName")
+        name.toolTip = model.root.isEmpty ? model.directory : model.root
         // With nothing else on the page there's nothing to fold: the empty state stays.
         let folded = isFolded && !isAlone
         let fold: NSView = isAlone ? name : foldName(name, folded: folded)
@@ -648,18 +661,24 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         var head: [NSView] = [fold]
         let (rows, drafts) = folded && reads ? QueuePanel.foldedRows(model.view) : ([], 0)
         // The steps' names are over their dots, on the name's line where nothing comes between.
+        // A panel's larger name has its line to itself.
         let notes = folded ? foldedNotes() : []
-        let namesInHead = wide && !rows.isEmpty && notes.isEmpty && model.errors.isEmpty
+        let namesInHead = !isPanel && wide && !rows.isEmpty && notes.isEmpty && model.errors.isEmpty
         if folded { head = [foldedHead(fold, names: namesInHead)] }
         if acts {
             if wide {
                 let add = queueButton("+ Add", primary: model.runnerOn, wide: true) { [weak self] in self?.addItem() }
-                head = [QueueUI.headerRow(fold, QueueUI.hstack(runnerViews() + [add], spacing: 8))]
+                let right = runnerViews() + [add]
+                // A long name gives way to these, and these to the window's width.
+                if isPanel {
+                    for v in right { v.setContentCompressionResistancePriority(.init(v is NSButton ? 490 : 480), for: .horizontal) }
+                }
+                head = [QueueUI.headerRow(fold, QueueUI.hstack(right, spacing: 8))]
             } else {
                 head.append(runnerRow(plans: false))
             }
         }
-        head.append(QueueDivider())
+        head.append(sectionRule())
         let top = QueueUI.vstack(head, spacing: 8)
         for v in head where v !== name && v !== fold { v.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true }
         var out: [NSView] = [makeFullWidth(top)]
@@ -685,13 +704,20 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             out += isAlone ? [emptyState(wide: wide)] : stationViews(wide: wide)
         }
         let section = QueueUI.vstack(out, spacing: Self.itemGap(wide: wide))
-        for v in out where Self.isFullWidth(v) { v.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true }
+        let pad: CGFloat = isPanel ? Self.panelPadding(wide: wide) : 0
+        if isPanel {
+            section.wantsLayer = true
+            section.layer?.cornerRadius = 14
+            section.layer?.backgroundColor = AppTheme.raisedBackground.cgColor
+            section.edgeInsets = NSEdgeInsets(top: pad, left: pad, bottom: pad, right: pad)
+        }
+        for v in out where Self.isFullWidth(v) { v.widthAnchor.constraint(equalTo: section.widthAnchor, constant: -2 * pad).isActive = true }
         section.identifier = NSUserInterfaceItemIdentifier("queueSection-\(model.directory)")
         return section
     }
 
     private func foldName(_ name: NSTextField, folded: Bool) -> NSView {
-        QueueFoldUI.name(name, folded: folded) { [weak self] in self?.onFold?() }
+        QueueFoldUI.name(name, path: name.toolTip ?? "", folded: folded, onPanel: isPanel) { [weak self] in self?.onFold?() }
     }
 
     /// Its name, how many run there, and `names`: the steps'.
@@ -731,7 +757,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     private func foldedRows(_ rows: [QueuePanel.FoldedRow], drafts: Int, names: Bool, wide: Bool) -> NSView {
         var views: [NSView] = rows.map { row in
-            QueueFoldUI.row(row, wide: wide) { [weak self] in
+            QueueFoldUI.row(row, wide: wide, lineColor: lineColor) { [weak self] in
                 guard let self, let item = row.item ?? self.drawerTarget(row.id) else { return }
                 self.openDrawer(item)
             }
@@ -772,8 +798,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// A section's heading with a rule under it.
-    func sectionHead(_ text: String, wide: Bool, tip: String = "") -> NSView {
-        let rule = QueueDivider()
+    func sectionHead(_ text: String, wide: Bool, tip: String = "", rule: QueueDivider = QueueDivider()) -> NSView {
         let head = QueueUI.vstack([QueueUI.heading(text, wide: wide, tip: tip), rule], spacing: wide ? 8 : 6)
         rule.widthAnchor.constraint(equalTo: head.widthAnchor).isActive = true
         head.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-section-\(text)")
@@ -1350,8 +1375,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 .foregroundColor: AppTheme.secondaryText,
             ]))
         }
-        let headerLabel = NSTextField(labelWithAttributedString: headerAttr)
-        headerLabel.lineBreakMode = .byTruncatingTail
+        // What you're asked of a review: then nothing on its card is cut off.
+        let ask = role == "review" && kindText != "Unsent" ? Self.ask(c) : [:]
+        let headerLabel = ask.isEmpty ? NSTextField(labelWithAttributedString: headerAttr) : QueueUI.label("", style: .secondary, wide: wide)
+        if ask.isEmpty { headerLabel.lineBreakMode = .byTruncatingTail } else { headerLabel.attributedStringValue = headerAttr }
         headerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         var views: [NSView] = [QueueUI.hstack([dot, headerLabel], spacing: 6)]
@@ -1372,7 +1399,17 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             .foregroundColor: AppTheme.primaryText,
             .paragraphStyle: titlePara,
         ])
-        views.append(makeFullWidth(titleButton))
+        if ask.isEmpty {
+            views.append(makeFullWidth(titleButton))
+        } else {
+            views.append(makeFullWidth(QueueUI.pressable(title, style: .title, wide: wide, weight: .semibold) { [weak self] in
+                self?.openDrawer(targetId)
+            }))
+            let status = QueueUI.label(c["headline"]?.stringValue ?? "", style: .secondary, wide: wide, weight: .medium, color: roleColor)
+            status.identifier = NSUserInterfaceItemIdentifier("queueCardStatus")
+            views.append(status)
+            views.append(askViews(ask, c, inDrawer: false, wide: wide))
+        }
 
         var meta = c["meta"]?.stringValue ?? ""
         let headline = next["headline"]?.stringValue ?? ""
@@ -1417,8 +1454,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
             }
         }
-        let signoff = c["signoff"]?.stringValue ?? ""
-        if role == "review", c["kind"]?.stringValue != "Unsent", let (heading, tone) = Self.verdictHeading(c) {
+        let signoff = ask.isEmpty ? c["signoff"]?.stringValue ?? "" : askInView(ask, c, inDrawer: false)
+        if role == "review", ask.isEmpty, c["kind"]?.stringValue != "Unsent", let (heading, tone) = Self.verdictHeading(c) {
             var parts = [QueueUI.label(heading, style: .heading, wide: wide, color: tone)]
             if !signoff.isEmpty { parts.append(QueueUI.label(signoff, style: .body, wide: wide, color: AppTheme.primaryText)) }
             views.append(makeFullWidth(QueueUI.callout(QueueUI.vstack(parts, spacing: 4), tone: tone)))
@@ -1436,8 +1473,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             body.maximumNumberOfLines = 3
             body.cell?.truncatesLastVisibleLine = true
             views.append(makeFullWidth(QueueUI.callout(QueueUI.vstack([heading, body], spacing: 4), tone: AppTheme.accent)))
-        } else if let n = c["lead_note"]?.stringValue, !n.isEmpty {
-            views.append(QueueUI.label("Lead: \(n)", style: .body, wide: wide))
+        } else if let n = ask["lead"]?.stringValue ?? c["lead_note"]?.stringValue, !n.isEmpty {
+            views.append(ask.isEmpty ? QueueUI.label("Lead: \(n)", style: .body, wide: wide) : leadNoteView(n, c, inDrawer: false, wide: wide))
         }
         if role == "blocked" { views += draftViews(QueueDraft(c["draft"]?.objectValue), wide: wide) }
         if role == "stack_ready" {
@@ -1489,6 +1526,130 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// Red for checks that failed, else the warning color.
     private static func exceptionColor(_ text: String, of it: Object) -> NSColor {
         it["checks"]?.stringValue == "fail" && text == Queue.checksException(it) ? AppTheme.error : AppTheme.warning
+    }
+
+    // MARK: - What you're asked of a review
+
+    private static let leadPart = "lead", askPart = "ask"
+
+    /// What you're asked of a review that's yours to decide, as cortlandd says
+    /// it; from an older one, what the item says of it.
+    private static func ask(_ it: Object) -> Object {
+        if let told = it["ask"]?.objectValue { return told }
+        return Queue.reviewAsk(it, reviews: it["reviews"]?.arrayValue ?? [], pictures: pictures(it).count)
+    }
+
+    private static func pictures(_ it: Object) -> [Object] {
+        (it["evidence"]?.arrayValue ?? []).compactMap(\.objectValue).filter { $0["kind"]?.stringValue == "image" }
+    }
+
+    /// How much of a long text is in view before its link opens it.
+    private static func cut(_ text: String, inDrawer: Bool) -> String { Queue.shortReason(text, max: inDrawer ? 800 : 300) }
+
+    private func textKey(_ part: String, _ it: Object, inDrawer: Bool) -> String {
+        let review = "\(part):\(it["review_round"]?.intValue ?? 0)"
+        return inDrawer ? review : "\(model.root)\n\(it["id"]?.stringValue ?? ""):\(review)"
+    }
+
+    private func isTextOpen(_ part: String, _ it: Object, inDrawer: Bool) -> Bool {
+        (inDrawer ? openParts : openOnCards).contains(textKey(part, it, inDrawer: inDrawer))
+    }
+
+    /// The link that opens a long text in place, and closes it.
+    private func textLink(_ part: String, _ it: Object, _ name: String, inDrawer: Bool, wide: Bool) -> NSView {
+        let key = textKey(part, it, inDrawer: inDrawer)
+        let link = QueueUI.pressable(isTextOpen(part, it, inDrawer: inDrawer) ? "Show less" : name, style: .secondary, wide: wide,
+                                     weight: .medium, color: AppTheme.accent) { [weak self] in
+            guard let self else { return }
+            if inDrawer { return self.toggleDrawerPart(key) }
+            self.openOnCards.formSymmetricDifference([key])
+            self.rebuild()
+        }
+        link.identifier = NSUserInterfaceItemIdentifier("queueText-\(part)")
+        return link
+    }
+
+    /// What `askViews` has in view of the review, so an exception it says isn't
+    /// said again beside it. What "Why you" is about is in the full review.
+    private func askInView(_ ask: Object, _ it: Object, inDrawer: Bool) -> String {
+        let full = ask["full"]?.stringValue ?? "", back = ask["kind"]?.stringValue == "send_back"
+        if isTextOpen(Self.askPart, it, inDrawer: inDrawer) || ask["why"] != nil || back && inDrawer { return full }
+        return Self.cut(back ? full : ask["said"]?.stringValue ?? "", inDrawer: inDrawer)
+    }
+
+    /// What to do about a review that's yours, first on its card and in its
+    /// drawer: a question, what to do, the worker's pictures (the drawer's
+    /// thumbnails; how many, on the card), why it's you, and the whole review
+    /// behind a link. One to send back: that, and its feedback.
+    private func askViews(_ ask: Object, _ it: Object, inDrawer: Bool, wide: Bool) -> NSView {
+        func get(_ k: String) -> String { ask[k]?.stringValue ?? "" }
+        let open = isTextOpen(Self.askPart, it, inDrawer: inDrawer), full = get("full"), more = get("more")
+        let back = get("kind") == "send_back"
+        var parts: [NSView] = []
+        func say(_ text: String, _ name: String) {
+            guard !text.isEmpty else { return }
+            let l = QueueUI.label(text, style: .body, wide: wide)
+            l.identifier = NSUserInterfaceItemIdentifier("queueAsk-\(name)")
+            parts.append(l)
+        }
+        func quote(_ text: String, _ name: String) {
+            guard !text.isEmpty else { return }
+            let l = QueueUI.markdown(text, wide: wide)
+            l.toolTip = nil
+            l.identifier = NSUserInterfaceItemIdentifier("queueAsk-\(name)")
+            parts.append(l)
+        }
+        let tone = back ? AppTheme.error : QueueDotView.color(role: "review")
+        let headline = QueueUI.label(get("headline"), style: .title, wide: wide, weight: .semibold, color: tone)
+        headline.identifier = NSUserInterfaceItemIdentifier("queueAsk-headline")
+        parts.append(headline)
+        if back {
+            // The drawer has room for all of it.
+            let shown = open || inDrawer ? full : Self.cut(full, inDrawer: false)
+            quote(shown, "full")
+            if open || shown != full { parts.append(textLink(Self.askPart, it, more, inDrawer: inDrawer, wide: wide)) }
+        } else {
+            say(get("todo"), "todo")
+            let said = get("said"), shown = open ? full : Self.cut(said, inDrawer: inDrawer)
+            if !said.isEmpty { quote(shown, "said") }
+            if inDrawer {
+                let thumbs = evidenceViews(Self.pictures(it), wide: wide)
+                for t in thumbs { t.identifier = NSUserInterfaceItemIdentifier("queueAsk-pictures") }
+                parts += thumbs
+            } else if let n = ask["pictures"]?.intValue, n > 0 {
+                let count = QueueUI.pressable(n == 1 ? "1 picture to look at" : "\(n) pictures to look at", style: .secondary, wide: wide,
+                                              weight: .medium, color: AppTheme.accent) { [weak self] in
+                    // At its top, where they are, also when it's open already.
+                    self?.drawerBuiltFor = nil
+                    self?.openDrawer(it["id"]?.stringValue ?? "")
+                }
+                count.identifier = NSUserInterfaceItemIdentifier("queueAsk-pictures")
+                parts.append(count)
+            }
+            say(get("why"), "why")
+            if open && said.isEmpty { quote(full, "full") }
+            if !full.isEmpty, open || said.isEmpty || shown != full {
+                parts.append(textLink(Self.askPart, it, more, inDrawer: inDrawer, wide: wide))
+            }
+        }
+        let stack = QueueUI.vstack(parts, spacing: 6)
+        for p in parts { p.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        let all = QueueUI.callout(stack, tone: tone)
+        all.identifier = NSUserInterfaceItemIdentifier(inDrawer ? "queueFullWidth-queueDrawerAsk" : "queueFullWidth-queueCardAsk")
+        return all
+    }
+
+    /// What its lead said of the review, a long one behind a link of its own.
+    private func leadNoteView(_ note: String, _ it: Object, inDrawer: Bool, wide: Bool) -> NSView {
+        let open = isTextOpen(Self.leadPart, it, inDrawer: inDrawer), shown = open ? note : Self.cut(note, inDrawer: inDrawer)
+        let text = QueueUI.label("Lead: \(shown)", style: .body, wide: wide)
+        text.identifier = NSUserInterfaceItemIdentifier("queueLeadNote")
+        text.toolTip = nil
+        var parts: [NSView] = [text]
+        if open || shown != note { parts.append(textLink(Self.leadPart, it, "Read the full note", inDrawer: inDrawer, wide: wide)) }
+        let stack = QueueUI.vstack(parts, spacing: 4)
+        for p in parts { p.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        return makeFullWidth(stack)
     }
 
     /// What the agent's review came to, and its color; nil without a verdict.
@@ -1765,7 +1926,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let worker = t["worker"]?.stringValue ?? ""
         if !worker.isEmpty { subParts.append(shortCommand(worker)) }
 
-        let progress = QueueProgressBar(progress: t["progress"]?.doubleValue ?? 0)
+        let progress = QueueProgressBar(progress: t["progress"]?.doubleValue ?? 0,
+                                        trackColor: isPanel ? AppTheme.border : AppTheme.border.withAlphaComponent(0.6))
         var leftItems: [NSView] = [
             QueueUI.label(title, style: .title, wide: true, weight: .semibold, wraps: true),
             QueueUI.label(subParts.joined(separator: " · "), style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true),
@@ -1835,6 +1997,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             fixes: fixTuples,
             actionButton: stationButton(s, wide: true),
             wide: true,
+            lineColor: lineColor,
             onClick: { [weak self] in self?.openDrawer(id) }
         )
         station.onDoubleClick = { [weak self] in self?.openItem(id) }
@@ -1871,10 +2034,12 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         row.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(leftCol)
         row.addSubview(rightFlow)
+        let leftWidth = leftCol.widthAnchor.constraint(equalToConstant: SidebarText.size(210))
+        leftWidth.priority = .init(490)  // gives way to the window's width
         NSLayoutConstraint.activate([
             leftCol.topAnchor.constraint(equalTo: row.topAnchor, constant: 4),
             leftCol.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-            leftCol.widthAnchor.constraint(equalToConstant: SidebarText.size(210)),
+            leftWidth,
             leftCol.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor, constant: -4),
 
             rightFlow.topAnchor.constraint(equalTo: row.topAnchor, constant: 4),
@@ -1927,7 +2092,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             if idx < stations.count - 1 {
                 let seg = NSView()
                 seg.wantsLayer = true
-                seg.layer?.backgroundColor = (s["role"]?.stringValue == "done" ? AppTheme.success.withAlphaComponent(0.65) : AppTheme.border).cgColor
+                seg.layer?.backgroundColor = (s["role"]?.stringValue == "done" ? AppTheme.success.withAlphaComponent(0.65) : lineColor).cgColor
                 seg.translatesAutoresizingMaskIntoConstraints = false
                 NSLayoutConstraint.activate([
                     seg.widthAnchor.constraint(equalToConstant: 8),
@@ -2612,6 +2777,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 QueueUI.label(get("reason"), style: .body, wide: wide),
             ], wide: wide)]
         }
+        let ask = Self.ask(it)
+        if !ask.isEmpty {
+            let note = ask["lead"]?.stringValue ?? ""
+            return [askViews(ask, it, inDrawer: true, wide: wide)] + (note.isEmpty ? [] : [leadNoteView(note, it, inDrawer: true, wide: wide)])
+        }
         var out: [NSView] = []
         if let (heading, tone) = Self.verdictHeading(it) {
             var parts = [QueueUI.label(heading, style: .body, wide: wide, weight: .semibold, color: tone)]
@@ -2623,6 +2793,20 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         if !get("lead_note").isEmpty { out.append(makeFullWidth(QueueUI.label("Lead: \(get("lead_note"))", style: .body, wide: wide))) }
         return out
+    }
+
+    /// Its pictures are up with what you're asked, so they aren't under How this
+    /// was verified too.
+    private func picturesAreUp(_ it: Object) -> Bool {
+        guard it["state"]?.stringValue == "review", isYoursToDecide(it), !Self.pictures(it).isEmpty else { return false }
+        let ask = Self.ask(it)
+        return !ask.isEmpty && ask["kind"]?.stringValue != "send_back"
+    }
+
+    /// The files under How this was verified.
+    private func filesBelow(_ it: Object) -> [Object] {
+        let files = (it["evidence"]?.arrayValue ?? []).compactMap(\.objectValue)
+        return picturesAreUp(it) ? files.filter { $0["kind"]?.stringValue != "image" } : files
     }
 
     private static func stuckHeading(_ it: Object) -> String {
@@ -2674,7 +2858,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// What to know before accepting it, always in view, with why its checks
     /// failed while it's yours to decide and that isn't open below.
     private func exceptionViews(_ it: Object, decides: Bool, wide: Bool) -> [NSView] {
-        let callout = decides && it["state"]?.stringValue == "review" ? Self.verdictToAct(it) : ""
+        let ask = decides ? Self.ask(it) : [:]
+        let callout = !ask.isEmpty ? askInView(ask, it, inDrawer: true)
+            : decides && it["state"]?.stringValue == "review" ? Self.verdictToAct(it) : ""
         var lines = Self.exceptions(verification(it)["exceptions"]?.arrayValue ?? [], beside: callout).map {
             QueueUI.label($0, style: .body, wide: wide, color: Self.exceptionColor($0, of: it))
         }
@@ -2766,9 +2952,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         for line in (group["lines"]?.arrayValue ?? []).compactMap(\.objectValue) {
             let parts = (line["open"]?.arrayValue ?? []).compactMap(\.stringValue)
             views.append(QueueVerifiedLine(mark: line["mark"]?.stringValue ?? "", text: line["text"]?.stringValue ?? "",
-                                           links: parts.map { verifiedLink($0, wide: wide) }
+                                           links: parts.map { verifiedLink($0, it, wide: wide) }
                                                + claimedFile(line["file"]?.stringValue, it, wide: wide), wide: wide))
-            for part in parts where openParts.contains(part) {
+            for part in parts where openParts.contains(part) && (part != Self.evidencePart || !filesBelow(it).isEmpty) {
                 let content = QueueUI.vstack(verifiedContent(part, it, wide: wide), spacing: 8)
                 content.identifier = NSUserInterfaceItemIdentifier("queueVerifiedContent-\(part)")
                 for v in content.arrangedSubviews { v.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
@@ -2781,11 +2967,14 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return all
     }
 
-    private func verifiedLink(_ part: String, wide: Bool) -> NSView {
+    private func verifiedLink(_ part: String, _ it: Object, wide: Bool) -> NSView {
         let names = ["checks": ("Output", "Hide output"), "review": ("Read review", "Hide review"),
                      "evidence": ("Files", "Hide files"), "report": ("Read report", "Hide report")]
-        let open = openParts.contains(part), name = names[part] ?? (part, part)
+        // Only pictures, and they're up with what you're asked: it goes to them.
+        let goesUp = part == Self.evidencePart && picturesAreUp(it) && filesBelow(it).isEmpty
+        let open = openParts.contains(part) && !goesUp, name = names[part] ?? (part, part)
         let link = QueueActionButton(open ? name.1 : name.0) { [weak self] in
+            if goesUp { self?.scrollDrawer(to: 0); return }
             self?.drawerReveals = open ? nil : part
             self?.toggleDrawerPart(part)
         }
@@ -2818,7 +3007,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         func quiet(_ text: String) -> NSView { QueueUI.label(text, style: .secondary, wide: wide, color: AppTheme.secondaryText) }
         switch part {
         case "report": return [QueueUI.markdown(it["report"]?.stringValue ?? "", wide: wide)]
-        case Self.evidencePart: return evidenceViews((it["evidence"]?.arrayValue ?? []).compactMap(\.objectValue), wide: wide)
+        case Self.evidencePart: return evidenceViews(filesBelow(it), wide: wide)
         case "review":
             let reviews = (it["reviews"]?.arrayValue ?? []).compactMap(\.objectValue)
             var out = reviews.flatMap { r -> [NSView] in

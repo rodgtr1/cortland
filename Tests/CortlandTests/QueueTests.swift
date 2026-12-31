@@ -632,7 +632,7 @@ final class QueueTests: XCTestCase {
             + "sandbox: false\nsandbox_allow: [/, /home]\ntask: tabcd\nworker_id: tabcd.1\nbranch: queue/x\n"
             + "worktree: /tmp/wt\nstarted: 2026-01-01\nreported: 2026-01-01\nchecks: pass\nreview_started: x\n"
             + "review_pending: x\nreview_model: opus\n"
-            + "review_round: 3\nverdict: accept\nverdict_text: fine\nreviewer: tabcd.2\naccepted_by: agent\n"
+            + "review_round: 3\nverdict: accept\nverdict_text: fine\nverdict_given: accept\nverdict_held: tests_removed\nreviewer: tabcd.2\naccepted_by: agent\n"
             + "fixes: [q2222]\nfix_of: q3333\nlead_asked: x\nlead_note: y\nauto_rounds: 1\npr_url: https://x\n"
             + "timeout: 30m\ndone_when: It works.\nlead: none\n---\nDo it.\n"
         var it = try XCTUnwrap(parse(text, "q7k2m"))
@@ -645,7 +645,7 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(it.started.isEmpty && it.reported.isEmpty && it.checks.isEmpty && it.reviewStarted.isEmpty)
         XCTAssertTrue(it.reviewModel.isEmpty && it.reviewPending.isEmpty)
         XCTAssertEqual(it.reviewRound, 0)
-        XCTAssertTrue(it.verdict.isEmpty && it.verdictText.isEmpty && it.reviewer.isEmpty && it.acceptedBy.isEmpty)
+        XCTAssertTrue(it.verdict.isEmpty && it.verdictText.isEmpty && it.verdictGiven.isEmpty && it.verdictHeld.isEmpty && it.reviewer.isEmpty && it.acceptedBy.isEmpty)
         XCTAssertTrue(it.fixes.isEmpty && it.fixOf.isEmpty && it.leadAsked.isEmpty && it.leadNote.isEmpty && it.prUrl.isEmpty)
         XCTAssertEqual(it.autoRounds, 0)
         XCTAssertEqual(it.title, "Sneaky")

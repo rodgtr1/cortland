@@ -480,8 +480,9 @@ final class QueueDrawerTimelineTests: XCTestCase {
         }
         for wide in [false, true] {
             let (vc, _) = open(item, wide: wide)
-            let verdict = try XCTUnwrap(named(drawer(vc), "queueFullWidth-queueDrawerVerdict"))
-            XCTAssertEqual(labels(verdict), ["\u{2713} Agent approved it"])
+            let verdict = try XCTUnwrap(named(drawer(vc), "queueFullWidth-queueDrawerAsk"))
+            XCTAssertEqual(labels(verdict), ["Is this OK to accept?", "The work is finished and the reviewer approved it. "
+                + "Look over the changes, then accept it or say what to change.", "Read the full review"])
             let warning = try XCTUnwrap(SidebarPanelFixtures.all(drawer(vc), NSTextField.self).first { $0.stringValue.contains("a.py:12") })
             for title in ["Accept", "Send back\u{2026}", "Drop", "\u{22EF}"] { XCTAssertEqual(buttons(vc, title).count, 1, title) }
             let order = try [verdict, warning, buttons(vc, "Accept")[0], rows(vc)[0], folds(vc)[0]].map { try top($0, vc) }
@@ -494,7 +495,7 @@ final class QueueDrawerTimelineTests: XCTestCase {
             other.list[key] = value
             other.show[key] = value
             let (vc, _) = open(other, wide: true)
-            XCTAssertNil(named(drawer(vc), "queueFullWidth-queueDrawerVerdict"), key)
+            XCTAssertNil(named(drawer(vc), "queueFullWidth-queueDrawerAsk"), key)
             XCTAssertGreaterThan(try top(buttons(vc, "Drop")[0], vc), try top(folds(vc)[0], vc), key)
         }
         // Stuck on something else: why, and its buttons, above the steps too.
@@ -619,7 +620,10 @@ final class QueueDrawerTimelineTests: XCTestCase {
             let s = station(item), text = (item["step"] as? [String: Any])?["text"] as? String ?? ""
             XCTAssertEqual(s["status"]?.stringValue, words)
             XCTAssertEqual(s["brief"]?.stringValue, text)
-            XCTAssertEqual(s["headline"]?.stringValue, words.replacingOccurrences(of: times, with: "1h 16m so far"))
+            // Yours to decide: how long it has waited for you.
+            let yours = s["ask"] != nil
+            XCTAssertEqual(yours, ["agent: approved", "checks pass", "no checks"].contains { words.hasSuffix($0) }, words)
+            XCTAssertEqual(s["headline"]?.stringValue, yours ? "Waiting for you · 2m" : words.replacingOccurrences(of: times, with: "1h 16m so far"))
         }
         // A step says nothing of an item that isn't under way.
         for state in ["draft", "ready"] {

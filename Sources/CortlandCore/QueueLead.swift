@@ -261,7 +261,20 @@ extension Queue {
     public static func leadSendBacksUsed(_ sent: [String]) -> String {
         guard let last = sent.last else { return "" }
         return "The lead has sent it back \(sent.count == 1 ? "once" : "\(sent.count) times") already. Its last note: "
-            + shortReason(last, max: 2000)
+            + shortReason(last, max: leadNoteMax)
+    }
+
+    /// How much of the lead's text on a verdict its item keeps in lead_note.
+    public static let leadNoteMax = 2000
+
+    /// `note` (lead_note) with the lead's whole text from the item's reviews in
+    /// place of the cut one it ends with.
+    static func wholeLeadNote(_ note: String, _ reviews: [JSONValue]) -> String {
+        guard let last = reviews.compactMap(\.objectValue).last(where: { $0["by"]?.stringValue == "lead" }) else { return note }
+        let text = trimmed(last["text"]?.stringValue ?? ""), kept = shortReason(text, max: leadNoteMax)
+        // The item keeps it on one line.
+        for end in [kept, simplified(kept)] where kept != text && note.hasSuffix(end) { return note.dropLast(end.count) + text }
+        return note
     }
 
     /// One thing the lead did with a verdict, as the drawer's Agent review row

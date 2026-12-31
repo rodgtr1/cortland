@@ -35,7 +35,7 @@ extension DaemonServer {
                     guard let self else { return finish() }
                     let sym = sr.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                     if sym != "refs/heads/" + branch || wtHead != snap.head {
-                        snap.files["(HEAD)"] = (sym.isEmpty ? "detached" : sym) + " " + wtHead
+                        snap.files[QueueTreeSnap.otherCheckout] = (sym.isEmpty ? "detached" : sym) + " " + wtHead
                     }
                     self.runGitAsync(arguments: ["status", "--porcelain=v1", "-z", "--untracked-files=all",
                                                  "--ignore-submodules=dirty"],
@@ -247,6 +247,8 @@ extension DaemonServer {
         it.reviewModel = Queue.reviewerModel(argv)
         it.verdict = ""
         it.verdictText = ""
+        it.verdictGiven = ""
+        it.verdictHeld = ""
         it.followups = []
         _ = Queue.saveItem(qdir, it)
         let mode = Queue.reviewModeOf(it, configured: queueSettings.review).rawValue
@@ -275,6 +277,7 @@ extension DaemonServer {
             guard case .success(var fresh) = Queue.loadItem(qdir, id) else { return }
             fresh.verdict = QueueVerdict.needs_you.rawValue
             fresh.verdictText = "The reviewer couldn't start: \(e.description)"
+            fresh.verdictGiven = "none"
             fresh.reviewModel = ""  // no agent reviewed it
             _ = Queue.saveItem(qdir, fresh)
             logToTask(t.id, from: "Cortland", to: "", kind: "review", text: fresh.verdictText)
@@ -380,14 +383,16 @@ extension DaemonServer {
                 let changed = Queue.reviewerChange(headBefore: headBefore, headNow: snap.head, treeBefore: treeBefore,
                                                    treeNow: snap.tree, newCommits: newCommits, files: files)
                 var out: [String: JSONValue]
+                fresh.verdictGiven = verdict.rawValue
                 if changed.isEmpty {
                     out = self.queueApplyVerdict(root, &fresh, verdict, text: text, by: by, forYou: "", head: snap.head,
                                                  claims: claims?.kept ?? [:])
                 } else {
+                    fresh.verdictHeld = Queue.heldBecause(fresh, changed: true, files: files)
                     let reason = changed.prefix(1).uppercased() + changed.dropFirst()
                     let whole = "\(reason), so its verdict (\(verdict.label)) isn't acted on.\n\n\(text)"
                     out = self.queueApplyVerdict(root, &fresh, .needs_you, text: whole, by: by, forYou: changed, head: "",
-                                                 claims: claims?.kept ?? [:])
+                                                 claims: claims?.kept ?? [:], said: text)
                     out["changed"] = .string(changed)
                 }
                 if let claims { Queue.noteClaims(&out, claims) }
@@ -414,19 +419,23 @@ extension DaemonServer {
     }
 
     /// `claims`: the reviewer's list with it (Queue.parseClaims), kept in its entry.
+    /// `said`: the reviewer's own text, when `text` has Cortland's before it.
     @discardableResult
     func queueApplyVerdict(_ root: String, _ item: inout QueueItem, _ verdict: QueueVerdict, text: String, by: String,
-                           forYou: String = "", head: String = "", claims: [String: JSONValue] = [:]) -> [String: JSONValue] {
+                           forYou: String = "", head: String = "", claims: [String: JSONValue] = [:],
+                           said: String = "") -> [String: JSONValue] {
         let qdir = Queue.queueDir(root)
         let mode = Queue.reviewModeOf(item, configured: queueSettings.review)
         let round = max(1, item.reviewRound)
-        var (verdict, text, forYou) = (verdict, text, forYou)
+        var (verdict, text, forYou, said) = (verdict, text, forYou, said)
         // An agent doesn't accept weakened tests, unless the spec allows them
         // as the person approved it.
         if forYou.isEmpty {
             let held = queueWeakenedHold(root, item, commit: head.isEmpty ? item.reviewHead : head)
             if !held.isEmpty, Queue.decideReview(verdict, mode: mode, round: round, maxRounds: queueSettings.maxReviewRounds,
                                                  held: held) == QueueReviewDecision(.forYou, held) {
+                said = text
+                item.verdictHeld = Queue.heldBecause(item, changed: false, files: [])
                 text = (item.weakenedFound.isEmpty ? "It couldn't be checked for weakened tests" : "It weakens tests")
                     + ", so its verdict (\(verdict.label)) isn't acted on.\n\n\(text)\n\n\(held)"
                 verdict = .needs_you
@@ -436,6 +445,7 @@ extension DaemonServer {
         let items = Queue.loadItems(qdir)
         item.verdict = verdict.rawValue
         item.verdictText = Queue.shortReason(text, max: 2000)
+        if item.verdictGiven.isEmpty { item.verdictGiven = "none" }  // Cortland's own, not a reviewer's
         item.followups = Queue.followupsOf(item) { fid in items.first { $0.id == fid } }
         _ = Queue.saveItem(qdir, item)
 
@@ -519,6 +529,7 @@ extension DaemonServer {
         if !item.reviewModel.isEmpty { entry["review_model"] = .string(item.reviewModel) }
         if acted == "for_you" { entry["why"] = .string(d.why) }
         if !forYou.isEmpty { entry["not_acted_on"] = .bool(true) }
+        if !said.isEmpty { entry["said"] = .string(said) }
         if !item.followups.isEmpty { entry["followups"] = .array(item.followups.map { .string($0) }) }
         if !readied.isEmpty { entry["readied"] = .array(readied.map { .string($0) }) }
         reviews.append(.object(entry))
@@ -604,6 +615,7 @@ extension DaemonServer {
         case "question":
             let question = t.log.last { $0.kind == "question" && $0.from == label }?.text
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            item.verdictGiven = QueueVerdict.needs_you.rawValue
             queueApplyVerdict(root, &item, .needs_you,
                               text: "The reviewer asks: \(question.isEmpty ? "(no text)" : question)", by: label)
         case "exit":

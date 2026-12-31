@@ -104,6 +104,9 @@ public struct QueueChecksOutcome: Equatable, Sendable {
 
 /// What a reviewer must leave as it was (Linux's TreeSnap).
 public struct QueueTreeSnap: Equatable, Sendable {
+    /// The file a worktree on another checkout than its branch counts as.
+    public static let otherCheckout = "(HEAD)"
+
     public var head = ""
     public var tree = ""
     /// path → "XY <sha1 of its content>" (and "(HEAD)" → where it points).
@@ -530,6 +533,13 @@ extension Queue {
             return "Couldn't check it for weakened tests: the commit reviewed wasn't scanned"
         }
         return ""
+    }
+
+    /// Why a verdict is held, as verdict_held keeps it: the `files` the reviewer
+    /// changed (`changed`), else what the scan for weakened tests came to.
+    public static func heldBecause(_ it: QueueItem, changed: Bool, files: [String]) -> String {
+        if changed { return files.contains(QueueTreeSnap.otherCheckout) ? "other_checkout" : "files_changed" }
+        return it.weakenedFound.isEmpty ? "tests_unchecked" : "tests_removed"
     }
 
     /// Its reviewer is at work: reviewing, and spawned, so a verdict can come.

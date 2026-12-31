@@ -5,7 +5,7 @@ import CortlandDaemonProtocol
 /// The full-width queue: what needs you in every repository in one grid, then
 /// a section for each with its runner, + Add, tracks and loose items, then
 /// their past runs. A repository folds to a short row for each piece of work (docs/queue.md in the Linux repository, "Every repository
-/// on one page"; src/QueuePage.qml there).
+/// on one page"; src/QueuePage.qml there). With two or more, each section is a panel.
 ///
 /// Each repository has a QueuePanelViewController of its own, whose folder
 /// never changes. It makes the cards, section and past runs that show here
@@ -261,6 +261,8 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
             first.panel.isAlone = repos.count == 1 && home.loaded && home.error.isEmpty && !home.hasOpenWork
                 && (overview.loaded || !overview.error.isEmpty)
             others.forEach { $0.panel.isAlone = false }
+            let several = listed.count > 1
+            repos.forEach { $0.panel.isPanel = several }
         }
     }
 
@@ -352,7 +354,7 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
         lay(listed.compactMap(\.panel.parts.section), in: sections)
         lay(out, in: content)
         let gap = QueuePanelViewController.itemGap(wide: wide), before = QueuePanelViewController.sectionGap(wide: wide)
-        (content.spacing, plans.spacing, sections.spacing) = (gap, gap, before)
+        (content.spacing, plans.spacing, sections.spacing) = (gap, gap, home.isPanel ? QueuePanelViewController.panelGap(wide: wide) : before)
         for (i, v) in out.enumerated() where i > 0 {
             content.setCustomSpacing(QueuePanelViewController.startsSection(v) ? before : gap, after: out[i - 1])
         }

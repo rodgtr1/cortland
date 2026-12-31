@@ -12,6 +12,8 @@ enum AppTheme {
     static var windowBackground: NSColor { p.base }
     static var sidebarBackground: NSColor { p.mantle }
     static var headerBackground: NSColor { p.crust }
+    /// A panel slightly raised from the window.
+    static var raisedBackground: NSColor { p.surface0 }
 
     // Text colors
     static var primaryText: NSColor { p.text }
@@ -38,6 +40,8 @@ enum AppTheme {
     // Borders and dividers
     static var border: NSColor { p.surface2 }
     static var divider: NSColor { p.surface1 }
+    /// A line on `raisedBackground` that would be `border` on the window: a step up.
+    static var raisedBorder: NSColor { p.overlay0 }
 
     /// Black or white, whichever has the higher WCAG contrast ratio on `background`.
     static func readableText(on background: NSColor) -> NSColor {

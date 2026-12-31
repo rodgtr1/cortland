@@ -150,6 +150,13 @@ public struct QueueItem: Equatable, Sendable {
     public var reviewRound = 0
     public var verdict = ""
     public var verdictText = ""
+    /// What the reviewer itself said, which `verdict` isn't once Cortland left
+    /// the item to you instead; "none": no reviewer gave one. Empty with a
+    /// verdict: from before this was kept.
+    public var verdictGiven = ""
+    /// Why its verdict didn't count: tests_removed, tests_unchecked,
+    /// files_changed or other_checkout (Queue.heldBecause).
+    public var verdictHeld = ""
     public var followups: [String] = []
     public var reviewHead = ""
     public var reviewTree = ""
@@ -351,6 +358,8 @@ public enum Queue {
             it.reviewStarted = ""
             it.verdict = ""
             it.verdictText = ""
+            it.verdictGiven = ""
+            it.verdictHeld = ""
             it.followups = []
             it.reviewHead = ""
             it.reviewTree = ""
@@ -493,7 +502,7 @@ public enum Queue {
         "reason", "auto_rounds", "fixes", "fix_of", "checked", "checks_detail", "finished", "worktree_note",
         "sandbox_allow", "review_by", "review", "weakened_tests", "reviewer", "weakened_scanned", "weakened_found",
         "weakened_note", "report_claims", "review_model", "review_pending", "review_started",
-        "review_round", "verdict", "verdict_text", "followups", "review_head", "review_tree", "accepted_by",
+        "review_round", "verdict", "verdict_text", "verdict_given", "verdict_held", "followups", "review_head", "review_tree", "accepted_by",
         "accepted_commit", "pr_dismissed", "pr_dismissed_commit", "pr_url", "pr_branch", "pr_pushed",
         "published_commit", "published_at", "lead", "lead_conversation", "lead_workspace", "lead_discussion", "lead_asked", "lead_note",
         "lead_delivered", "unsent", "unsent_pane", "unsent_note", "worker_conversation", "worker_workspace",
@@ -524,7 +533,7 @@ public enum Queue {
             "weakened_found": \.weakenedFound, "weakened_note": \.weakenedNote,
             "report_claims": \.reportClaims,
             "review_pending": \.reviewPending, "review_started": \.reviewStarted, "verdict": \.verdict,
-            "verdict_text": \.verdictText, "review_head": \.reviewHead, "review_tree": \.reviewTree,
+            "verdict_text": \.verdictText, "verdict_given": \.verdictGiven, "verdict_held": \.verdictHeld, "review_head": \.reviewHead, "review_tree": \.reviewTree,
             "accepted_by": \.acceptedBy, "pr_dismissed": \.prDismissed, "pr_dismissed_commit": \.prDismissedCommit,
             "pr_url": \.prUrl, "pr_branch": \.prBranch, "pr_pushed": \.prPushed, "accepted_commit": \.acceptedCommit,
             "published_commit": \.publishedCommit, "published_at": \.publishedAt, "lead": \.lead,
@@ -1106,7 +1115,7 @@ public enum Queue {
             || !it.weakenedScanned.isEmpty || !it.weakenedFound.isEmpty || !it.weakenedNote.isEmpty
             || !it.reportClaims.isEmpty
             || !it.reviewPending.isEmpty || !it.reviewStarted.isEmpty || it.reviewRound != 0 || !it.verdict.isEmpty
-            || !it.verdictText.isEmpty || !it.followups.isEmpty || !it.reviewHead.isEmpty || !it.reviewTree.isEmpty
+            || !it.verdictText.isEmpty || !it.verdictGiven.isEmpty || !it.verdictHeld.isEmpty || !it.followups.isEmpty || !it.reviewHead.isEmpty || !it.reviewTree.isEmpty
             || !it.acceptedBy.isEmpty || !it.acceptedCommit.isEmpty || !it.leadAsked.isEmpty || !it.leadNote.isEmpty
             || !it.leadDelivered.isEmpty || !it.unsent.isEmpty || !it.fixes.isEmpty || !it.fixOf.isEmpty
             || !it.mergeTarget.isEmpty || !it.prRepair.isEmpty || !it.fixStarted.isEmpty || !it.reviewedCommit.isEmpty
@@ -1498,6 +1507,8 @@ public enum Queue {
         put("verdict", it.verdict)
         put("verdict_label", verdictLabel(it.verdict))
         put("verdict_text", it.verdictText)
+        put("verdict_given", it.verdictGiven)
+        put("verdict_held", it.verdictHeld)
         list("followups", it.followups)
         put("accepted_by", it.acceptedBy)
         put("accepted_commit", it.acceptedCommit)

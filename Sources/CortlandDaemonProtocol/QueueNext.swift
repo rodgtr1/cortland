@@ -536,6 +536,12 @@ public enum QueueNext {
         return stepName(now) + (began == 0 ? "" : " · \(stepTime(nowMs - began)) so far")
     }
 
+    /// An item that's yours to decide: "Waiting for you · 12m", the time it has
+    /// waited for you and not the whole item's.
+    public static func waitingForYou(_ now: [String: JSONValue], nowMs: Int64) -> String {
+        "Waiting for you" + (ownTime(now, nowMs: nowMs).map { " · \(stepTime($0))" } ?? "")
+    }
+
     // MARK: - Every repository
 
     /// queue_overview's answer as text for a terminal: each repository, then

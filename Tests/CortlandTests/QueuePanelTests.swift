@@ -1093,7 +1093,7 @@ final class QueuePanelTests: XCTestCase {
         for link in ["Output", "Read review"] { button(vc.view.subviews.last!, link)?.performClick(nil) }
         let shown = texts(vc.view)
         for s in ["\u{2190} Back", "Do the thing.", "Checks failed: tests", "claude: Changes requested", "Missing a test.",
-                  "Which?", "lead (answer): The first.", "Agent: Changes requested", "Review"].map({ $0 }) {
+                  "Which?", "lead (answer): The first.", "The work is finished. Look it over, then accept it or say what to change.", "Read the full review", "Review"].map({ $0 }) {
             XCTAssertTrue(shown.contains { $0 == s || $0.hasPrefix(s) }, "\(s) in \(shown)")
         }
         let actions = vc.drawerActions(vc.drawerItem ?? [:]).map(\.title)
@@ -1531,7 +1531,7 @@ final class QueuePanelTests: XCTestCase {
             XCTAssertNil(card["signoff"], verdict)
             XCTAssertNil(card["verdict"], verdict)
             XCTAssertNil(find(vc.content) { (($0 as? NSTextField)?.stringValue ?? "").hasPrefix("One.\nTwo.") }, verdict)
-            XCTAssertEqual(all(vc.content) { ($0 as? NSTextField)?.stringValue == "\u{2713} Agent approved it" }.count, 1,
+            XCTAssertEqual(all(vc.content) { ($0 as? NSTextField)?.stringValue == "Is this OK to accept?" }.count, 1,
                            "only the review card's: \(verdict)")
         }
     }

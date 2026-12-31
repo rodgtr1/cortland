@@ -82,6 +82,76 @@ extension Queue {
         return out
     }
 
+    /// What the person is asked of an item in review that's theirs to decide, in
+    /// words for someone who has never seen the queue; empty while it isn't
+    /// theirs (an agent or its lead has it), or its work isn't finished
+    /// (stopped, or its checks failed with no review). `reviews`: its review
+    /// history, for the reviewer's whole text; `pictures`: how many its worker left.
+    ///
+    /// {kind, headline, todo?, said?, why?, pictures?, full?, more?, lead?}:
+    ///   kind  approved, asks (the reviewer left it to the person), send_back,
+    ///         unreviewed, or before (from before verdict_given was kept)
+    ///   todo  what to do; send_back has none, its feedback is `full`
+    ///   said  asks: the reviewer's own words, after `todo`
+    ///   why   "Why you: …", only when an approval was kept from counting
+    ///   full  the review's whole text, and `more`, what opens it
+    ///   lead  what its lead said of the review, whole
+    public static func reviewAsk(_ item: [String: JSONValue], reviews: [JSONValue], pictures: Int) -> [String: JSONValue] {
+        guard str(item, "state") == "review", str(item, "agent_review") != "reviewing", str(item, "lead_asked").isEmpty,
+              str(item, "timed_out").isEmpty else { return [:] }
+        let verdict = str(item, "verdict"), checks = str(item, "checks")
+        if verdict.isEmpty && checks != "none" && (checks != "pass" || !checksException(item).isEmpty) { return [:] }
+
+        // The reviewer's words: this round's entry, else the line the item keeps.
+        var full = str(item, "verdict_text"), own = full
+        if let last = reviews.compactMap(\.objectValue).last(where: { !str($0, "verdict").isEmpty && str($0, "by") != "lead" }),
+           str(last, "verdict") == verdict, last["round"]?.intValue ?? 1 == max(1, item["review_round"]?.intValue ?? 0) {
+            full = trimmed(str(last, "text"))
+            own = last["said"]?.stringValue.map(trimmed) ?? full
+        }
+
+        let left = verdict == "needs_you", given = left ? str(item, "verdict_given") : verdict
+        let kind: String
+        switch given {
+        case "send_back": kind = "send_back"
+        case "needs_you": kind = "asks"
+        case "accept", "follow_ups": kind = "approved"
+        default: kind = verdict.isEmpty || given == "none" ? "unreviewed" : "before"
+        }
+        var out: Object = ["kind": .string(kind)]
+        func put(_ key: String, _ text: String) { if !text.isEmpty { out[key] = .string(text) } }
+        put("full", full)
+        put("lead", wholeLeadNote(str(item, "lead_note"), reviews))
+        if !full.isEmpty { put("more", kind == "unreviewed" ? "Read why no agent reviewed it" : "Read the full review") }
+        if kind == "send_back" {
+            put("headline", "Agent says send it back")
+            return out
+        }
+        if pictures > 0 { out["pictures"] = .number(Double(pictures)) }
+        put("headline", pictures > 0 ? "Does this look right to you?" : "Is this OK to accept?")
+        switch kind {
+        case "approved":
+            put("todo", "The work is finished and the reviewer approved it. "
+                + "\(pictures > 0 ? "Look at the pictures" : "Look over the changes"), then accept it or say what to change.")
+            if left { put("why", whyYours(str(item, "verdict_held"))) }
+        case "asks":
+            put("todo", "The work is finished, but the reviewer wants you to decide:")
+            put("said", own)
+        default:
+            put("todo", "The work is finished. Look it over, then accept it or say what to change.")
+        }
+        return out
+    }
+
+    /// Why an approval didn't count, by verdict_held.
+    private static func whyYours(_ held: String) -> String {
+        let why = ["tests_removed": "it removes some of the project's automatic tests",
+                   "tests_unchecked": "Cortland couldn't check whether it removes tests",
+                   "files_changed": "its files changed while it was being reviewed",
+                   "other_checkout": "its folder was switched to another version of the code during the review"][held]
+        return why.map { "Why you: \($0), so an agent can't accept it alone." } ?? ""
+    }
+
     /// The exception about its checks (failed, not cleared, none in the
     /// repository); empty without one. It's the first of `exceptions`.
     public static func checksException(_ item: [String: JSONValue]) -> String {

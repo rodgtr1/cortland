@@ -33,11 +33,12 @@ enum QueueFoldStore {
 }
 
 enum QueueFoldUI {
-    /// A repository's name on the full-width page, with the chevron that folds it.
-    static func name(_ name: NSTextField, folded: Bool, onClick: @escaping () -> Void) -> QueuePressView {
+    /// A repository's name on the full-width page, with the chevron that folds it,
+    /// and a folder on its panel. `path`: the whole of it, in the tooltip.
+    static func name(_ name: NSTextField, path: String, folded: Bool, onPanel: Bool, onClick: @escaping () -> Void) -> QueuePressView {
         let head = QueuePressView(onClick: onClick)
         head.identifier = NSUserInterfaceItemIdentifier("queueFold")
-        head.toolTip = name.stringValue
+        head.toolTip = path
         head.setAccessibilityLabel("\(folded ? "Open" : "Fold") \(name.stringValue)")
         head.setAccessibilityChildren([])
         let chevron = QueueStepMark(.fold(open: !folded), size: 16)
@@ -48,16 +49,29 @@ enum QueueFoldUI {
         NSLayoutConstraint.activate([
             chevron.leadingAnchor.constraint(equalTo: head.leadingAnchor),
             chevron.centerYAnchor.constraint(equalTo: name.centerYAnchor),
-            name.leadingAnchor.constraint(equalTo: head.leadingAnchor, constant: QueueSteps.indent),
+            name.leadingAnchor.constraint(equalTo: head.leadingAnchor, constant: QueueSteps.indent + (onPanel ? SidebarText.size(27) : 0)),
             name.trailingAnchor.constraint(equalTo: head.trailingAnchor),
             name.topAnchor.constraint(equalTo: head.topAnchor),
             name.bottomAnchor.constraint(equalTo: head.bottomAnchor),
         ])
+        if onPanel {
+            let folder = NSImageView()
+            folder.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: SidebarText.size(15), weight: .medium))
+            folder.contentTintColor = AppTheme.secondaryText
+            folder.identifier = NSUserInterfaceItemIdentifier("queueSectionFolder")
+            folder.translatesAutoresizingMaskIntoConstraints = false
+            head.addSubview(folder)
+            NSLayoutConstraint.activate([
+                folder.leadingAnchor.constraint(equalTo: head.leadingAnchor, constant: QueueSteps.indent),
+                folder.centerYAnchor.constraint(equalTo: name.centerYAnchor),
+            ])
+        }
         return head
     }
 
     /// A piece of work in a folded repository: its title and status, and its steps.
-    static func row(_ row: QueuePanel.FoldedRow, wide: Bool, onClick: @escaping () -> Void) -> QueuePressView {
+    static func row(_ row: QueuePanel.FoldedRow, wide: Bool, lineColor: NSColor, onClick: @escaping () -> Void) -> QueuePressView {
         let view = QueuePressView(onClick: onClick)
         view.setAccessibilityLabel([row.title, row.place, row.status, row.step.map { "step: \($0.name)" } ?? "not started"]
             .filter { !$0.isEmpty }.joined(separator: ", "))
@@ -83,7 +97,7 @@ enum QueueFoldUI {
         if !row.fixes.isEmpty { text.addArrangedSubview(line(row.fixes, .secondary, AppTheme.secondaryText)) }
         text.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(text)
-        let steps = QueueSteps(at: row.step, role: row.role, dot: row.dot)
+        let steps = QueueSteps(at: row.step, role: row.role, dot: row.dot, lineColor: lineColor)
         steps.place(in: view, beside: wide)
         NSLayoutConstraint.activate([
             text.topAnchor.constraint(equalTo: view.topAnchor, constant: 3),
@@ -118,7 +132,7 @@ final class QueueSteps: NSView {
     }
 
     /// Those done, the one it's at with the item's own dot, and the rest hollow.
-    convenience init(at step: QueuePanel.WorkStep?, role: String, dot: String) {
+    convenience init(at step: QueuePanel.WorkStep?, role: String, dot: String, lineColor: NSColor) {
         let at = step?.rawValue ?? -1
         let dots = QueuePanel.WorkStep.allCases.map { s in
             s.rawValue < at ? QueueDotView(dot: "filled", role: "done", size: 10)
@@ -129,7 +143,7 @@ final class QueueSteps: NSView {
         for (i, (a, b)) in zip(dots, dots.dropFirst()).enumerated() {
             let line = NSView()
             line.wantsLayer = true
-            line.layer?.backgroundColor = (i < at ? AppTheme.success.withAlphaComponent(0.7) : AppTheme.border).cgColor
+            line.layer?.backgroundColor = (i < at ? AppTheme.success.withAlphaComponent(0.7) : lineColor).cgColor
             line.translatesAutoresizingMaskIntoConstraints = false
             addSubview(line)
             NSLayoutConstraint.activate([

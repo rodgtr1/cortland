@@ -19,7 +19,8 @@ import Foundation
 // A station is its item plus label, status, brief (its step alone, for a
 // narrow row) and headline (the drawer's: its step with the whole item's
 // time), both only when queue_list gave its `step`, pr_label ("PR #7", when its stack or
-// it has a PR), role (done | review | blocked |
+// it has a PR), ask (Queue.reviewAsk, for a review that's yours to decide: its
+// headline is how long it has waited for you), role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed).
 public enum QueuePanel {
     public typealias Object = [String: JSONValue]
@@ -380,6 +381,11 @@ public enum QueuePanel {
             if s["verification"] == nil {
                 s["verification"] = .object(Queue.verification(s, last: [:], reviewMode: str(s, "review"), whole: false))
             }
+            if s["ask"] == nil {
+                let ask = Queue.reviewAsk(s, reviews: s["reviews"]?.arrayValue ?? [], pictures: 0)
+                if !ask.isEmpty { s["ask"] = .object(ask) }
+            }
+            if s["ask"] != nil { s["headline"] = .string(QueueNext.waitingForYou(s["step"]?.objectValue ?? [:], nowMs: nowMs)) }
             return s
         }
         // An item's own card: its id and PR before where it is, as a long stack title can be cut.

@@ -402,10 +402,13 @@ final class QueueProgressBar: NSView {
         didSet { needsDisplay = true }
     }
     var fillColor: NSColor
+    private let trackColor: NSColor
 
-    init(progress: Double, fillColor: NSColor = AppTheme.success, height: CGFloat = 3) {
+    init(progress: Double, fillColor: NSColor = AppTheme.success, trackColor: NSColor = AppTheme.border.withAlphaComponent(0.6),
+         height: CGFloat = 3) {
         self.progress = min(max(progress, 0), 1)
         self.fillColor = fillColor
+        self.trackColor = trackColor
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: height).isActive = true
@@ -415,7 +418,7 @@ final class QueueProgressBar: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let track = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
-        AppTheme.border.withAlphaComponent(0.6).setFill()
+        trackColor.setFill()
         track.fill()
 
         guard progress > 0 else { return }
@@ -429,10 +432,10 @@ final class QueueProgressBar: NSView {
 
 /// 1px hairline divider.
 final class QueueDivider: NSView {
-    init() {
+    init(color: NSColor = AppTheme.border.withAlphaComponent(0.55)) {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = AppTheme.border.withAlphaComponent(0.55).cgColor
+        layer?.backgroundColor = color.cgColor
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: 1).isActive = true
     }
@@ -1039,6 +1042,7 @@ final class QueueMetroStationView: NSView {
         fixes: [(id: String, dot: String, role: String, label: String, status: String, depth: Int, onClick: (() -> Void)?)],
         actionButton: NSView? = nil,
         wide: Bool = true,
+        lineColor: NSColor = AppTheme.border,
         onClick: (() -> Void)? = nil
     ) {
         self.onClick = onClick
@@ -1050,7 +1054,7 @@ final class QueueMetroStationView: NSView {
 
         let lineView = NSView()
         lineView.wantsLayer = true
-        lineView.layer?.backgroundColor = (connectorDone ? AppTheme.success.withAlphaComponent(0.7) : AppTheme.border).cgColor
+        lineView.layer?.backgroundColor = (connectorDone ? AppTheme.success.withAlphaComponent(0.7) : lineColor).cgColor
         lineView.translatesAutoresizingMaskIntoConstraints = false
         lineView.isHidden = !showConnector
 
@@ -1222,6 +1226,22 @@ enum QueueUI {
         l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         l.toolTip = text.count > 40 ? text : nil
         return l
+    }
+
+    /// Text that's a click target and wraps, where a button's title would be cut off.
+    static func pressable(_ text: String, style: QueueTextStyle, wide: Bool, weight: NSFont.Weight? = nil,
+                          color: NSColor = AppTheme.primaryText, onClick: @escaping () -> Void) -> QueuePressView {
+        let press = QueuePressView(onClick: onClick), l = label(text, style: style, wide: wide, weight: weight, color: color)
+        l.isSelectable = false
+        l.toolTip = nil
+        l.translatesAutoresizingMaskIntoConstraints = false
+        press.addSubview(l)
+        NSLayoutConstraint.activate([
+            l.topAnchor.constraint(equalTo: press.topAnchor), l.bottomAnchor.constraint(equalTo: press.bottomAnchor),
+            l.leadingAnchor.constraint(equalTo: press.leadingAnchor), l.trailingAnchor.constraint(equalTo: press.trailingAnchor),
+        ])
+        press.setAccessibilityLabel(text)
+        return press
     }
 
     /// An agent's Markdown, as the editor's read mode renders it, with every
