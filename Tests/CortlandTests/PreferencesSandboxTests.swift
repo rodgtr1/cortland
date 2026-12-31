@@ -151,7 +151,6 @@ final class PreferencesSandboxTests: XCTestCase {
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        window.orderFront(nil)
         func click(_ sandbox: PaneLaunch.SandboxState) throws -> String {
             let header = PaneHeaderView()
             header.frame = NSRect(x: 0, y: 200, width: 600, height: PaneHeaderView.height)
@@ -160,7 +159,7 @@ final class PreferencesSandboxTests: XCTestCase {
             header.update(shortID: "1", name: nil, fullID: "x", sandbox: sandbox)
             header.layoutSubtreeIfNeeded()
             try XCTUnwrap(SidebarPanelFixtures.all(header, NSButton.self).first).performClick(nil)
-            let view = try XCTUnwrap(header.sandboxPopover?.contentViewController?.view)
+            let view = try XCTUnwrap(header.sandboxPopover?.unseenContent)
             let text = try XCTUnwrap(SidebarPanelFixtures.all(view, NSTextField.self).first)
             XCTAssertGreaterThanOrEqual(text.frame.width, 380)
             XCTAssertGreaterThanOrEqual(view.frame.height, text.intrinsicContentSize.height, "all of it shows")
