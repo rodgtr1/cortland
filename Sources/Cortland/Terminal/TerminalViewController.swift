@@ -2258,7 +2258,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// Called synchronously on the main thread when the person types or clears
     /// unsent input, before bytes are sent to the PTY, so `cortlandd` can mirror
     /// today's exact typing rules (excluding programmatic sends, focus, and mouse).
-    var onTypingStateChanged: ((_ hasUnsentInput: Bool, _ typed: Bool) -> Void)?
+    /// `mayAddText`: the keys may have brought text in.
+    var onTypingStateChanged: ((_ hasUnsentInput: Bool, _ typed: Bool, _ mayAddText: Bool) -> Void)?
 
     func handleTerminalInput(_ bytes: ArraySlice<UInt8>, programmatic: Bool) {
         agentStateDetector.handleUserInput(bytes: bytes)
@@ -2269,13 +2270,13 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             if bytes.count == 1, let key = bytes.first, key == 0x0D || key == 0x03 {
                 let wasUnsent = hasUnsentInput
                 typedInput.clear()
-                if wasUnsent { onTypingStateChanged?(false, false) }
+                if wasUnsent { onTypingStateChanged?(false, false, false) }
             }
             return
         }
         lastKeyAt = Date()
         typedInput.handle(bytes)
-        onTypingStateChanged?(hasUnsentInput, true)
+        onTypingStateChanged?(hasUnsentInput, true, TypedInput.mayAddText(bytes))
     }
 
     // MARK: - Messages from other panes

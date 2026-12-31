@@ -785,7 +785,7 @@ final class QueuePanelTests: XCTestCase {
         func titles(_ role: String) -> [String] {
             vc.needsActions(needs.first { $0["role"]?.stringValue == role } ?? [:]).compactMap { ($0 as? NSButton)?.title }
         }
-        XCTAssertEqual(titles("review"), ["Accept", "Send back\u{2026}", "Open diff", "Decide"])
+        XCTAssertEqual(titles("review"), ["Accept", "Send back\u{2026}", "Open diff"])
         XCTAssertEqual(titles("blocked"), ["Answer\u{2026}", "Ask an agent", "Open", "Retry"])
         XCTAssertEqual(titles("stale"), ["Retry", "Drop"])
 

@@ -893,13 +893,14 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         }
         if let terminal = pane.terminalViewController {
             let pid = pane.id.uuidString.lowercased()
-            terminal.onTypingStateChanged = { [weak self] hasUnsent, typed in
+            terminal.onTypingStateChanged = { [weak self] hasUnsent, typed, mayAddText in
                 guard let self, let c = self.daemonControlClient, c.isAttached else { return }
                 c.sendWindowUpdate([
                     "kind": .string("typing_state"),
                     "paneId": .string(pid),
                     "hasUnsentInput": .bool(hasUnsent),
                     "typed": .bool(typed),
+                    "mayAddText": .bool(mayAddText),
                 ])
             }
         }

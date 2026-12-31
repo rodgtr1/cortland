@@ -1515,6 +1515,7 @@ public enum Queue {
         if !it.unsent.isEmpty {
             put("unsent_pane", it.unsentPane)
             put("unsent_note", it.unsentNote)
+            put("unsent_stage", unsentStage(it.unsentNote))
         }
         put("worker_conversation", it.workerConversation)
         put("worker_workspace", it.workerWorkspace)

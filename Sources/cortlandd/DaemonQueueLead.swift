@@ -622,14 +622,24 @@ extension DaemonServer {
     // MARK: - Unsent messages
 
     /// queue_unsent_clear: you looked at the pane and its input box is empty:
-    /// the note goes, and so does what kept later mail out of that box.
-    func queueUnsentClear(_ root: String, _ item: QueueItem, look: Bool) -> [String: JSONValue] {
+    /// the note goes, and so does what kept later mail out of that box. `look`
+    /// comes first and changes nothing: what Cortland knows of the box as you
+    /// look (`seen`). The confirm carries it (`looked`), so text that came in
+    /// since, yours or Cortland's own message, isn't taken for empty too.
+    func queueUnsentClear(_ root: String, _ item: QueueItem, look: Bool, looked: String?) -> [String: JSONValue] {
         var it = item
         var s = findSession(paneId: it.unsentPane)
         if s?.exit != nil { s = nil }
-        if look { return ipcOk(["id": .string(it.id), "draft": .bool(s?.hasUnsentInput ?? false)]) }
+        let seen = s.map { "\(getpid()):\($0.id):\($0.boxChanges)" } ?? ""
+        if look {
+            return ipcOk(["id": .string(it.id), "seen": .string(seen), "draft": .bool(s?.hasUnsentInput ?? false)])
+        }
         if it.unsent.isEmpty { return ipcOk(["id": .string(it.id), "cleared": .bool(false)]) }
         let pane = it.unsentPane
+        if let s, s.hasUnsentInput, looked.map({ $0 != seen }) ?? s.personHasUnsentInput {
+            return ipcFail("Text may have come into pane \(shortIdOf(paneId: pane))'s input box since you looked at it. "
+                + "Look again, then say it's empty.")
+        }
         it.unsent = ""
         it.unsentPane = ""
         it.unsentNote = ""

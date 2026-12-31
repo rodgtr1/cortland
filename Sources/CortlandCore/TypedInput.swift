@@ -71,6 +71,40 @@ public struct TypedInput: Sendable, Equatable {
         return false
     }
 
+    /// Whether these keys may bring text into the box. When in doubt, yes: no
+    /// only for keys known to move, delete, send or clear, and for releases.
+    public static func mayAddText(_ bytes: ArraySlice<UInt8>) -> Bool {
+        guard let first = bytes.first, !isTerminalGeneratedReport(bytes) else { return false }
+        if first == 0x1B, bytes.count > 1 {
+            if let key = kittyKey(bytes) { return mayAddText(key) }
+            let rest = String(decoding: bytes.dropFirst(), as: UTF8.self)
+            // Alt+B, F, D and Backspace: by the word.
+            if ["b", "f", "d", "\u{7F}", "\u{08}"].contains(rest) { return false }
+            // Left, Right, Home, End, Shift+Tab, Delete and Page Up/Down, with
+            // any modifiers. Up and Down may bring back an earlier prompt.
+            return rest.range(of: #"^(O[CDFH]|\[(1;[0-9:]+)?[CDFH]|\[Z|\[[1345678](;[0-9:]+)?~)$"#,
+                              options: .regularExpression) == nil
+        }
+        return !bytes.allSatisfy(removesOrMoves)
+    }
+
+    /// Ctrl+A to Ctrl+F, Backspace, Ctrl+K, Ctrl+L, Enter, Ctrl+U, Ctrl+W, Esc.
+    private static func removesOrMoves(_ byte: UInt8) -> Bool {
+        [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x0B, 0x0C, 0x0D, 0x15, 0x17, 0x1B, 0x7F].contains(byte)
+    }
+
+    private static func mayAddText(_ key: KittyKey) -> Bool {
+        if key.isRelease { return false }
+        switch key.code {
+        case 13, 57414: return key.modifiers != 0  // Enter sends; with a modifier it may add a line
+        case 27, 127: return false
+        case 0x61...0x7A where key.modifiers == 4: return !removesOrMoves(UInt8(key.code) & 0x1F)
+        // Functional keys: the keypad's may type, but for its Left and Right.
+        case 0xE000...0xF8FF: return (57399...57427).contains(key.code) && ![57417, 57418].contains(key.code)
+        default: return true
+        }
+    }
+
     private mutating func type() { characters = characters.map { $0 + 1 } }
 
     private mutating func backspace() { characters = characters.map { max(0, $0 - 1) } }

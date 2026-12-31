@@ -137,6 +137,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var answerEdges: [NSLayoutConstraint] = []
     /// Set by a card's Answer…: the box takes the focus and comes into view.
     private var drawerGoesToAnswer = false
+    /// The drawer's box about an unsent message: which item and pane it's for
+    /// (nil: no box), and what cortlandd knew of that pane's input box when you
+    /// last looked, as the box appeared or Go to pane was pressed.
+    private var unsentLook: (of: String, seen: String)?
     /// The question whose advice shows its background (`question_at`); nil for none.
     private var backgroundShownFor: String?
     /// The steps ("step:" and its key) and rows ("evidence") open in the drawer, for the item it shows.
@@ -1435,6 +1439,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The card's buttons, by its role (docs/queue.md's list by state).
     func needsActions(_ c: Object, wide: Bool = false) -> [NSView] {
         let id = c["id"]?.stringValue ?? ""
+        if c["kind"]?.stringValue == "Unsent" {
+            guard let pane = c["unsent_pane"]?.stringValue.flatMap(UUID.init(uuidString:)) else { return [] }
+            return [queueButton("Go to pane", wide: wide) { [weak self] in self?.delegate?.queuePanel(goToPane: pane) }]
+        }
         switch c["role"]?.stringValue ?? "" {
         case "stack_ready":
             var out = stepButtons(c, wide: wide)
@@ -1487,9 +1495,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 let base = c["base"]?.stringValue ?? ""
                 out.append(queueButton("Open diff", wide: wide) { [weak self] in self?.delegate?.queuePanel(openDiff: wt, base: base) })
             }
-            if !(c["reviewer"]?.stringValue ?? "").isEmpty && (c["verdict"]?.stringValue ?? "").isEmpty {
-                out.append(queueButton("Decide", wide: wide) { [weak self] in self?.act("queue_decide", id) })
-            }
             return out
         case "blocked":
             var out: [NSView] = []
@@ -1521,9 +1526,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 queueButton("Drop", wide: wide) { [weak self] in self?.act("queue_drop", id) },
             ]
         default:
-            if c["kind"]?.stringValue == "Unsent" {
-                return [queueButton("Clear", wide: wide) { [weak self] in self?.act("queue_unsent_clear", id) }]
-            }
             return []
         }
     }
@@ -1792,7 +1794,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let change = queueButton(starts ? "New lead" : "Change lead\u{2026}", wide: wide) { [weak self] in
             if starts { self?.newLead(id, for: pane, in: root); return }
             self?.withLeadMenu(id, in: root, isStack: isStack, lead: pane, while: { true }) { menu in
-                guard let self else { return }
+                guard let self, let menu else { return }
                 self.view.layoutSubtreeIfNeeded()
                 if let button = Self.find(anchor, in: self.view) { self.popUp(menu, button) }
             }
@@ -2007,6 +2009,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerBuiltFor = nil
         drawerItem = nil
         drawerLoaded = false
+        unsentLook = nil
         rebuild()
         onDrawerClosed?()
     }
@@ -2054,6 +2057,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private func rebuildDrawer(wide: Bool) {
         let it = drawerItem ?? [:]
         let id = drawerId ?? ""
+        let unsentIn = hasUnsentBox(it) ? "\(drawerRoot)\n\(id)\n\(it["unsent_pane"]?.stringValue ?? "")" : nil
+        if unsentIn != unsentLook?.of {
+            unsentLook = unsentIn.map { ($0, "") }
+            lookAtUnsent(id)
+        }
         let box = waitsOnAnswer(it) ? claimAnswerBox(id) : nil
         let showing = "\(drawerRoot)\n\(id)"
         var scrolled = drawerBuiltFor == showing ? drawerScrolled() : (y: 0, boxAt: nil)
@@ -2159,10 +2167,13 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             break
         case "review":
             if timedOut(it) { add("Resume", "queue_resume") }
-            add("Accept", "queue_accept")
-            out.append(("Send back\u{2026}", { [weak self] in self?.sendBack(id, in: root) }))
-            add("Recheck", "queue_recheck")
-            add("Update", "queue_update_base")
+            // cortlandd refuses these while the agent reviews.
+            if !agentReviews(it) {
+                add("Accept", "queue_accept")
+                out.append(("Send back\u{2026}", { [weak self] in self?.sendBack(id, in: root) }))
+                add("Recheck", "queue_recheck")
+                add("Update", "queue_update_base")
+            }
             add("Retry", "queue_retry")
             add("Drop", "queue_drop")
         case "blocked", "stale":
@@ -2234,6 +2245,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                                inDrawer: true, finished: finished || drawerReadOnly, wide: wide) {
             views.append(makeFullWidth(lead))
         }
+        if hasUnsentBox(it) { views.append(unsentSection(it, id: id, wide: wide)) }
 
         let unit = drawerUnit
         if let fix = drawerFix() {
@@ -2367,10 +2379,15 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private func isYoursToDecide(_ it: Object) -> Bool {
         guard !drawerReadOnly, !leadHasQuestion(it) else { return false }
         switch it["state"]?.stringValue ?? "" {
-        case "review": return it["agent_review"]?.stringValue != "reviewing"
+        case "review": return !agentReviews(it)
         case "blocked", "stale": return true
         default: return false
         }
+    }
+
+    /// The agent is reviewing it: not yours until its verdict, or until you stop it.
+    private func agentReviews(_ it: Object) -> Bool {
+        it["state"]?.stringValue == "review" && it["agent_review"]?.stringValue == "reviewing"
     }
 
     /// The verdict to decide on, or why it's stuck.
@@ -2489,7 +2506,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if canChangeLead {
             let more = queueButton("\u{22EF}", wide: wide) { [weak self] in self?.showDrawerMoreMenu(for: it, id: id) }
             more.identifier = Self.drawerMoreId
-            more.toolTip = "More actions (Change lead\u{2026})"
+            more.toolTip = agentReviews(it) ? "The agent is reviewing it: its verdict comes first" : "More actions (Change lead\u{2026})"
             btns.append(more)
         }
         return makeFullWidth(QueueUI.buttons(btns))
@@ -2693,6 +2710,63 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
               let path = askText("Allow a folder for \(id)", "Its sandbox can write this folder, and it runs again from the start.",
                                  suggested)?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return }
         request(["action": "queue_allow", "id": id, "path": path], in: root)
+    }
+
+    // MARK: - An unsent message
+
+    private func hasUnsentBox(_ it: Object) -> Bool { !drawerReadOnly && !(it["unsent"]?.stringValue ?? "").isEmpty }
+
+    /// A message of Cortland's that waits on what's in a pane's input box, or
+    /// may sit there: only you can see that box.
+    private func unsentSection(_ it: Object, id: String, wide: Bool) -> NSView {
+        let root = drawerRoot
+        let note = it["unsent_note"]?.stringValue ?? ""
+        let held = it["unsent_stage"]?.stringValue.map { $0 == "held" } ?? note.hasPrefix("Waiting")
+        var buttons: [NSView] = []
+        if let pane = it["unsent_pane"]?.stringValue.flatMap(UUID.init(uuidString:)) {
+            buttons.append(queueButton("Go to pane", primary: true, wide: wide) { [weak self] in
+                self?.lookAtUnsent(id)
+                self?.delegate?.queuePanel(goToPane: pane)
+            })
+        }
+        buttons.append(queueButton("Its input box is empty", wide: wide) { [weak self] in
+            guard let self else { return }
+            self.requestOnce(["action": "queue_unsent_clear", "id": id, "seen": self.unsentLook?.seen ?? ""], in: root) { [weak self] ok, _, error in
+                guard let self, !ok else { return }
+                self.say(error, true)
+                if self.drawerId == id { self.lookAtUnsent(id) }
+            }
+        })
+        let row = QueueUI.buttons(buttons)
+        let views = [
+            QueueUI.label(held ? "Cortland hasn't typed its message yet" : "Cortland's message may be unsent",
+                          style: .heading, wide: wide, color: AppTheme.warning),
+            QueueUI.label(note, style: .body, wide: wide),
+            QueueUI.label(held ? Self.heldHelp : Self.unconfirmedHelp, style: .secondary, wide: wide, color: AppTheme.secondaryText),
+            row,
+        ]
+        let stack = QueueUI.vstack(views, spacing: 8)
+        for v in views { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        let section = makeFullWidth(QueueUI.callout(stack, tone: AppTheme.warning))
+        section.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-queueUnsent")
+        return section
+    }
+
+    private static let heldHelp = "The message isn't in the pane. Cortland goes by the keys pressed there, not by what the box shows, "
+        + "so the box can look empty while Cortland still counts text in it. If there's text, send or clear it. If it's empty, say so: "
+        + "Cortland then types the message, once, when the agent is at its prompt."
+    private static let unconfirmedHelp = "The box may look empty: the agent may have taken the message late, or someone cleared it. "
+        + "Check the agent's conversation for it. Cortland never types it again, so if it didn't arrive, send it yourself. "
+        + "Saying the box is empty only clears this note and lets later messages through."
+
+    /// Asks what cortlandd knows of the pane's input box now. It refuses "empty"
+    /// for text that came in after this, and until this is answered.
+    private func lookAtUnsent(_ id: String) {
+        guard let of = unsentLook?.of else { return }
+        unsentLook?.seen = ""
+        model.request(["action": "queue_unsent_clear", "id": id, "look": true, "cwd": drawerRoot]) { [weak self] _, res, _ in
+            if self?.unsentLook?.of == of { self?.unsentLook?.seen = res["seen"]?.stringValue ?? "" }
+        }
     }
 
     // MARK: - The answer box
@@ -3314,16 +3388,29 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
     }
 
-    /// Shows the drawer's `⋯` overflow menu, with "Change lead" in it.
+    /// Shows the drawer's `⋯` overflow menu, with "Change lead" in it, and
+    /// "Decide without the reviewer" first while the agent reviews: that one
+    /// even when the leads can't be read.
     /// The drawer can be rebuilt before the panes are back, so the menu opens
     /// under the button it has then, if it still shows the item.
     private func showDrawerMoreMenu(for it: Object, id: String) {
         withLeadMenu(id, in: drawerRoot, isStack: !(it["stack"]?.stringValue ?? "").isEmpty, lead: it["lead"]?.stringValue ?? "",
                      while: { [weak self] in self?.drawerId == id }) { [weak self] leadMenu in
             guard let self else { return }
+            let reviewing = self.agentReviews(self.drawerItem ?? it)
+            guard reviewing || leadMenu != nil else { return }
             let menu = NSMenu(title: "More")
+            if reviewing {
+                let decide = NSMenuItem(title: "Decide without the reviewer", action: #selector(self.decideItemPicked(_:)), keyEquivalent: "")
+                decide.target = self
+                decide.representedObject = [id, self.drawerRoot]
+                decide.toolTip = "Stops the reviewer (its pane closes), then Accept and Send back are yours"
+                menu.addItem(decide)
+            }
+            // With no leads to pick from, it's there but can't be opened.
             let changeLead = NSMenuItem(title: "Change lead", action: nil, keyEquivalent: "")
             changeLead.submenu = leadMenu
+            changeLead.isEnabled = leadMenu != nil
             menu.addItem(changeLead)
 
             self.layOutDrawer()
@@ -3332,12 +3419,16 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// The Change lead menu of an item or stack whose lead is `lead`, from
-    /// `queue_lead_panes`, matching Linux; `show` gets it if `stillWanted` once they're back.
+    /// `queue_lead_panes`, matching Linux; `show` gets it if `stillWanted` once
+    /// they're back, or nil when they can't be read, which is said.
     private func withLeadMenu(_ id: String, in root: String, isStack: Bool, lead currentLead: String, while stillWanted: @escaping () -> Bool,
-                              show: @escaping (NSMenu) -> Void) {
+                              show: @escaping (NSMenu?) -> Void) {
         requestOnce(["action": "queue_lead_panes", "id": id], in: root) { [weak self] ok, res, error in
             guard let self, stillWanted(), self.view.window != nil else { return }
-            guard ok else { return self.say(error, true) }
+            guard ok else {
+                self.say(error, true)
+                return show(nil)
+            }
             let panes = (res["panes"]?.arrayValue ?? []).compactMap(\.objectValue)
             let leadMenu = NSMenu(title: "Change lead")
             let hint = NSMenuItem(
@@ -3390,6 +3481,13 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if v.identifier == id { return v }
         for sub in v.subviews { if let found = find(id, in: sub) { return found } }
         return nil
+    }
+
+    @objc private func decideItemPicked(_ sender: NSMenuItem) {
+        guard let parts = sender.representedObject as? [String], parts.count == 2 else { return }
+        requestOnce(["action": "queue_decide", "id": parts[0]], in: parts[1]) { [weak self] ok, _, error in
+            self?.say(ok ? "Stopped the reviewer: \(parts[0]) is yours to decide." : error, !ok)
+        }
     }
 
     @objc private func leadMenuItemPicked(_ sender: NSMenuItem) {
