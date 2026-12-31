@@ -39,6 +39,20 @@ public struct RemotePackage: Equatable, Sendable {
         ]
     )
 
+    /// By number, part by part: 1.9.0 is older than 1.10.0. False when either
+    /// has anything but numbers.
+    static func isOlder(_ version: String, than other: String) -> Bool {
+        func numbers(_ text: String) -> [Int]? {
+            let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+            let numbers = parts.compactMap { $0.utf8.allSatisfy((48...57).contains) ? Int($0) : nil }
+            return numbers.count == parts.count ? numbers : nil
+        }
+        guard var a = numbers(version), var b = numbers(other) else { return false }
+        while a.count < b.count { a.append(0) }
+        while b.count < a.count { b.append(0) }
+        return a.lexicographicallyPrecedes(b)
+    }
+
     // MARK: - What can go in a path, a URL or a script (Linux's checks)
 
     static func isValidVersion(_ text: String) -> Bool {

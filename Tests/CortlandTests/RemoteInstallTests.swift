@@ -5,8 +5,8 @@ import CortlandDaemonProtocol
 import CryptoKit
 import XCTest
 
-/// Installing cortlandd on a host that has none, from a remote window. The host
-/// is a scratch home, and this Mac's shells with a few of Linux's tools.
+/// Installing cortlandd on a host that has none, and updating an older one, from
+/// a remote window. The host is a scratch home, and this Mac's shells with a few of Linux's tools.
 @MainActor
 final class RemoteInstallTests: XCTestCase {
     private let root = URL(fileURLWithPath: NSTemporaryDirectory() + "remote-install-\(UUID().uuidString.prefix(8))")
@@ -35,9 +35,19 @@ final class RemoteInstallTests: XCTestCase {
     }
     private let downloads = Downloads()
 
+    /// The protocol that the host's cortlandd speaks.
+    private final class HostProtocol: @unchecked Sendable { var version = DaemonProtocol.protocolVersion }
+    private let hostProtocol = HostProtocol()
+    private var config: URL { root.appendingPathComponent("config.toml") }
+    /// What the host's folder held when a cortlandd was told to take over.
+    private var takeovers: URL { root.appendingPathComponent("takeovers") }
+
     override func setUp() async throws {
-        let daemon = LinuxDaemonStandIn { message in
+        let daemon = LinuxDaemonStandIn { [hostProtocol] message in
             switch message {
+            case .hello:
+                [.helloAck(HelloAck(serverVersion: hostProtocol.version, ok: hostProtocol.version == DaemonProtocol.protocolVersion,
+                                    text: LinuxDaemonStandIn.build))]
             case .windowAttach: [.windowAttachAck(WindowAttachAck(ok: true, ownsControlSocket: false, ownsTasks: true, snapshot: [:]))]
             case .list: [.sessionList(SessionList(sessions: [], tabLayouts: []))]
             default: LinuxDaemonStandIn.echo(message)
@@ -83,12 +93,18 @@ final class RemoteInstallTests: XCTestCase {
     }
 
     /// A cortlandd that answers the flags, and whose bridge is the stand-in.
+    /// With TAKEOVER in the environment, that build answers after a takeover, or
+    /// none for "fails".
     private func cortlandd(_ version: String) -> String {
         """
         #!/bin/sh
         case "$1" in
         --version) echo "cortlandd \(version)" ;;
         --session-count) echo 0 ;;
+        --takeover-detached)
+          echo \(version) $2 $(ls "$HOME/\(base)") >> '\(takeovers.path)'
+          if [ "${TAKEOVER:-}" = fails ]; then echo 'cortlandd: timed out waiting for takeover' >&2; exit 1; fi
+          echo "BUILD_ID=${TAKEOVER:-\(version)-build}" ;;
         --bridge) exec \(bridge.command.joined(separator: " ")) ;;
         esac
 
@@ -107,9 +123,11 @@ final class RemoteInstallTests: XCTestCase {
     }
 
     /// An earlier version, installed and working.
-    private func installEarlier() throws {
-        try write(cortlandd("9.0.0"), to: home.appendingPathComponent(base + "/9.0.0/cortlandd"), mode: 0o755)
-        try FileManager.default.createSymbolicLink(atPath: home.path + "/\(base)/current", withDestinationPath: "9.0.0")
+    private func installEarlier(_ version: String = "9.0.0") throws {
+        try write(cortlandd(version), to: home.appendingPathComponent(base + "/\(version)/cortlandd"), mode: 0o755)
+        let current = home.path + "/\(base)/current"
+        try? FileManager.default.removeItem(atPath: current)
+        try FileManager.default.createSymbolicLink(atPath: current, withDestinationPath: version)
     }
 
     /// Each path under `folder`, with its text, or where a link points.
@@ -138,10 +156,12 @@ final class RemoteInstallTests: XCTestCase {
 
     /// Opens a window on the host and waits for what it says.
     @discardableResult
-    private func open(remoteBin: String = "", line: UInt = #line) -> RemoteWindow {
+    private func open(remoteBin: String = "", alwaysUpdate: Bool = false, line: UInt = #line) -> RemoteWindow {
         window?.close()
-        window = RemoteWindow(host: RemoteHost(name: "box", host: "alice@box", remoteBin: remoteBin))
+        window = RemoteWindow(host: RemoteHost(name: "box", host: "alice@box", remoteBin: remoteBin, alwaysUpdate: alwaysUpdate))
         window.installer = installer
+        window.configPath = config.path
+        window.onNotice = { [unowned self] in notices.append($0) }
         // What ssh would run on the host, run here.
         let environment = ssh.environment.map { "\($0)=\($1)" }
         window.transportCommand = { host in
@@ -152,6 +172,17 @@ final class RemoteInstallTests: XCTestCase {
         return window
     }
 
+    private var notices: [String] = []
+
+    /// Opens a window that goes on with the older version there.
+    private func openWithTheEarlierOne(line: UInt = #line) {
+        open(line: line)
+        XCTAssertTrue(isAskingToUpdate, line: line)
+        window.connectWithoutUpdate()
+        waitUntil("it connects with the older one", line: line) { window.isConnected }
+    }
+
+    private var isAskingToUpdate: Bool { if case .older = failure { true } else { false } }
     private var failure: RemoteWindow.Failure? { if case .failed(let failure) = window.state { failure } else { nil } }
     private var isAsking: Bool { if case .notThere = failure { true } else { false } }
     private var said: (title: String, detail: String) {
@@ -280,7 +311,7 @@ final class RemoteInstallTests: XCTestCase {
 
             XCTAssertEqual(RemoteProbe.findCortlandd(on: window.host, runner: ssh), .found(
                 RemoteHost(name: "box", host: "alice@box", remoteBin: home.path + "/\(base)/current/cortlandd"),
-                managed: .init(version: "9.8.7", sessions: 0)))
+                managed: .init(version: "9.8.7", sessions: 0, system: "Linux x86_64")))
             try FileManager.default.removeItem(at: home.appendingPathComponent(".local/share/cortland"))
         }
         XCTAssertEqual(downloads.asked.count, 1, "it's kept")
@@ -363,8 +394,7 @@ final class RemoteInstallTests: XCTestCase {
         try tool("tar", "touch '\(ran.path)'; exec /usr/bin/tar \"$@\"")
         try installEarlier()
         let earlier = try tree(home)
-        open()
-        XCTAssertTrue(window.isConnected, "with the earlier one")
+        openWithTheEarlierOne()
         ssh.arrives = other
         let offer = try XCTUnwrap(installer.offer(for: window.host, system: "Linux x86_64"))
         XCTAssertThrowsError(try installer.install(offer)) {
@@ -407,8 +437,7 @@ final class RemoteInstallTests: XCTestCase {
             // The new version may be there, but nothing points at it.
             for path in after.keys where path.hasPrefix(base + "/9.8.7") { after[path] = nil }
             XCTAssertEqual(after, earlier, name)
-            open()
-            XCTAssertTrue(window.isConnected, name)
+            openWithTheEarlierOne()
             try FileManager.default.removeItem(at: tools.appendingPathComponent(name))
         }
 
@@ -417,8 +446,7 @@ final class RemoteInstallTests: XCTestCase {
         for _ in 1...2 { XCTAssertThrowsError(try installer.install(offer)) }
         XCTAssertEqual(try tree(home).keys.filter { $0.contains("remote/.") }, [])
         XCTAssertEqual(try tree(home)[base + "/current"], "-> 9.0.0")
-        open()
-        XCTAssertTrue(window.isConnected)
+        openWithTheEarlierOne()
 
         try write(mv, to: tools.appendingPathComponent("mv"), mode: 0o755)
         XCTAssertNoThrow(try installer.install(offer))
@@ -478,6 +506,289 @@ final class RemoteInstallTests: XCTestCase {
         XCTAssertEqual(ssh.calls.count, 1)
         XCTAssertEqual(try tree(home), before)
         XCTAssertEqual(try tree(cache), [:])
+    }
+
+    // MARK: - Updating
+
+    func testVersionsCompareByNumber() {
+        for (older, newer) in [("1.9.0", "1.10.0"), ("1.1.0", "1.1.1"), ("1.1.1", "2"), ("1.1", "1.1.1")] {
+            XCTAssertTrue(RemotePackage.isOlder(older, than: newer), older)
+            XCTAssertFalse(RemotePackage.isOlder(newer, than: older), newer)
+        }
+        for (a, b) in [("1.1.1", "1.1.1"), ("1.1", "1.1.0"), ("", "1.1.1"), ("1.0.0-rc1", "1.1.1"), ("1..0", "1.1.1"), ("dev", "1.1.1"),
+                       ("+1.0", "1.1.1"), ("99999999999999999999", "1.1.1")] {
+            XCTAssertFalse(RemotePackage.isOlder(a, than: b), a)
+            XCTAssertFalse(RemotePackage.isOlder(b, than: a), a)
+        }
+    }
+
+    func testAnOlderOneAsksAndNotNowChangesNothing() throws {
+        try installEarlier()
+        let before = try tree(home)
+        open()
+        let view = RemoteFailureView()
+        view.show(window.state, host: window)
+        XCTAssertEqual(view.title.stringValue, "Update cortlandd on box?")
+        XCTAssertEqual(view.detail.stringValue, "box has 9.0.0, and this Cortland comes with 9.8.7. "
+            + "Your sessions and agents there keep running during the update.")
+        XCTAssertEqual(view.always.title, "Always update on this host")
+        XCTAssertEqual(view.always.state, .off)
+        XCTAssertEqual([view.skipUpdate.title, view.install.title], ["Not now", "Update"])
+        XCTAssertEqual([view.always, view.skipUpdate, view.install, view.close, view.retry, view.takeOver, view.alongside, view.details, view.package]
+            .map(\.isHidden), [false, false, false, true, true, true, true, true, true])
+        XCTAssertTrue(view.install.isPrimary)
+        XCTAssertEqual([view.install.keyEquivalent, view.skipUpdate.keyEquivalent], ["", ""], "only a click updates")
+
+        view.onSkipUpdate = { [unowned self] in window.connectWithoutUpdate() }
+        view.skipUpdate.performClick(nil)
+        waitUntil("it connects") { window.isConnected }
+        window.reconnectNow()
+        waitUntil("it's back") { window.isConnected }
+        XCTAssertEqual(try tree(home), before)
+        XCTAssertEqual(downloads.asked, [])
+        XCTAssertEqual(try logged().count, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: config.path))
+
+        open()
+        XCTAssertTrue(isAskingToUpdate, "the next window asks again")
+    }
+
+    func testTheSameANewerOrAnUnreadableVersionConnects() throws {
+        for version in ["9.8.7", "9.10.0", "10.0.0", "dev", "9.0.0-rc1"] {
+            try installEarlier(version)
+            let before = try tree(home)
+            open(alwaysUpdate: true)
+            XCTAssertTrue(window.isConnected, version)
+            window.connectWithoutUpdate()
+            window.install()
+            XCTAssertTrue(window.isConnected, version)
+            XCTAssertEqual(try tree(home), before, version)
+        }
+        XCTAssertEqual(downloads.asked, [])
+        XCTAssertEqual(notices, [])
+    }
+
+    func testAnUpdateHandsOverBeforeItDeletesTheOlderVersions() throws {
+        for shell in ["/bin/sh", "/bin/zsh", "/bin/csh", "/bin/dash"] {
+            ssh.shell = shell == "/bin/dash" ? "/bin/sh" : shell
+            // What runs the script on Debian and Ubuntu.
+            if shell == "/bin/dash" { try tool("sh", "exec /bin/dash \"$@\"") }
+            try? FileManager.default.removeItem(at: home.appendingPathComponent(base))
+            try? FileManager.default.removeItem(at: takeovers)
+            for version in ["8.10.0", "9.10.0", "9.0.0"] { try installEarlier(version) }
+            for kept in ["shell/cortland.bash", "notes/keep.txt", "9.0.0-mine/keep.txt"] {
+                try write("keep", to: home.appendingPathComponent(base + "/" + kept))
+            }
+            open()
+            var states: [RemoteWindow.State] = []
+            window.onStateChange = { [unowned self] in states.append(window.state) }
+            window.install()
+            waitUntil("it connects with \(shell)") { window.isConnected }
+            XCTAssertEqual(states.last, .connected)
+            XCTAssertTrue(states.contains(.installing(.copying)) && states.contains(.installing(.starting)))
+
+            XCTAssertEqual(try String(contentsOf: takeovers, encoding: .utf8),
+                           "9.8.7 --remote-managed 8.10.0 9.0.0 9.0.0-mine 9.10.0 9.8.7 current notes shell\n", "once, with all still there")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: home.path + "/" + base).sorted(),
+                           ["9.0.0-mine", "9.10.0", "9.8.7", "current", "notes", "shell"], "a newer version stays too")
+            XCTAssertEqual(try tree(home)[base + "/current"], "-> 9.8.7")
+            XCTAssertEqual(try tree(home)[base + "/shell/cortland.bash"], "keep")
+        }
+        let entry = try XCTUnwrap(logged().first)
+        XCTAssertEqual([entry["action"], entry["fromVersion"], entry["version"]] as? [String], ["update", "9.0.0", "9.8.7"])
+        XCTAssertEqual(entry["ok"] as? Bool, true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: config.path), "the box wasn't checked")
+    }
+
+    func testAnUpdateThatFailsLeavesTheOlderOneAndCanGoOnWithIt() throws {
+        try installEarlier()
+        let earlier = try tree(home)
+        let failing = [
+            ("fails", "cortlandd: timed out waiting for takeover\nThe new cortlandd couldn't take over the sessions, so the older one goes on."),
+            ("other-build", "cortlandd answered with build other-build after the update, not 9.8.7-build."),
+        ]
+        for (takeover, reason) in failing {
+            open()
+            ssh.environment["TAKEOVER"] = takeover
+            window.install()
+            waitUntil("it fails") { if case .installFailed = failure { true } else { false } }
+            XCTAssertEqual(said.title, "Couldn't update cortlandd on box.")
+            XCTAssertEqual(said.detail, reason)
+            var after = try tree(home)
+            for path in after.keys where path.hasPrefix(base + "/9.8.7") { after[path] = nil }
+            XCTAssertEqual(after, earlier, "the older version, `current` and no temporary files")
+
+            let view = RemoteFailureView()
+            view.show(window.state, host: window)
+            XCTAssertEqual([view.retry.title, view.skipUpdate.title], ["Try again", "Connect anyway"])
+            XCTAssertEqual([view.retry, view.skipUpdate, view.install, view.always, view.close].map(\.isHidden), [false, false, true, true, true])
+            window.connectWithoutUpdate()
+            waitUntil("it connects anyway") { window.isConnected }
+            ssh.environment["TAKEOVER"] = nil
+        }
+        XCTAssertEqual(try logged().map { $0["ok"] as? Bool }, [false, false])
+
+        open()
+        ssh.environment["TAKEOVER"] = "fails"
+        window.install()
+        waitUntil("it fails") { if case .installFailed = failure { true } else { false } }
+        ssh.environment["TAKEOVER"] = nil
+        window.connect()
+        waitUntil("Try again updates") { window.isConnected }
+        XCTAssertEqual(try tree(home)[base + "/current"], "-> 9.8.7")
+        XCTAssertNil(try tree(home)[base + "/9.0.0"])
+    }
+
+    func testAlwaysUpdateIsSavedAndUpdatesWithoutAsking() throws {
+        try installEarlier()
+        open()
+        let view = RemoteFailureView()
+        view.onInstall = { [unowned self] in window.install(always: $0) }
+        view.show(window.state, host: window)
+        view.always.performClick(nil)
+        view.install.performClick(nil)
+        waitUntil("it updates") { window.isConnected }
+        XCTAssertEqual(try String(contentsOf: config, encoding: .utf8), """
+        [[remote.hosts]]
+        name = "box"
+        host = "alice@box"
+        always_update = true
+
+        """)
+
+        try installEarlier()
+        window.close()
+        window = nil
+        var asked = false
+        let host = RemoteHost.resolve("box", configured: try XCTUnwrap(RemoteConfig.load(config.path)).hosts)
+        XCTAssertTrue(host.alwaysUpdate)
+        open(alwaysUpdate: host.alwaysUpdate)
+        window.onStateChange = { [unowned self] in asked = asked || failure != nil }
+        waitUntil("it connects") { window.isConnected }
+        XCTAssertFalse(asked)
+        XCTAssertEqual(try tree(home)[base + "/current"], "-> 9.8.7")
+        XCTAssertEqual(notices, [])
+    }
+
+    func testAFileThatCantBeSavedSaysSoAndTheUpdateGoesOn() throws {
+        try installEarlier()
+        try write("[remote\n", to: config)
+        open()
+        window.install(always: true)
+        waitUntil("it updates") { window.isConnected }
+        XCTAssertEqual(notices, ["Couldn't save \u{201C}Always update on this host\u{201D} in config.toml."])
+        XCTAssertEqual(try String(contentsOf: config, encoding: .utf8), "[remote\n")
+    }
+
+    func testAlwaysUpdateLeavesTheRestOfTheFile() throws {
+        let box = RemoteHost(name: "box", host: "alice@box")
+        let cases = [
+            // In its own entry, after its last key.
+            ("# top\n[[remote.hosts]] # one\nhost = \"other\"\n\n[[remote.hosts]]\nname = 'box' # mine\nhost = \"alice@box\" # ssh\n# end\n\n[font]\nsize = 13 # big\n",
+             "# top\n[[remote.hosts]] # one\nhost = \"other\"\n\n[[remote.hosts]]\nname = 'box' # mine\nhost = \"alice@box\" # ssh\nalways_update = true\n# end\n\n[font]\nsize = 13 # big\n"),
+            ("[[remote.hosts]]\nalways_update = false # for now\nname = \"box\"\nhost = \"alice@box\"\n",
+             "[[remote.hosts]]\nalways_update = true # for now\nname = \"box\"\nhost = \"alice@box\"\n"),
+            ("[remote]\nhosts = [{ host = \"other\" }, { name = \"box\", host = \"alice@box\" }] # all\n",
+             "[remote]\nhosts = [{ host = \"other\" }, { name = \"box\", host = \"alice@box\", always_update = true }] # all\n"),
+            // One that the file doesn't have.
+            ("# mine\n[remote]\nenabled = false\n\n[[remote.hosts]]\nhost = \"other\"\n",
+             "# mine\n[remote]\nenabled = false\n\n[[remote.hosts]]\nhost = \"other\"\n\n[[remote.hosts]]\nname = \"box\"\nhost = \"alice@box\"\nalways_update = true\n"),
+            ("[remote]\nhosts = [{ host = \"other\" }]\n",
+             "[remote]\nhosts = [{ host = \"other\" }, { name = \"box\", host = \"alice@box\", always_update = true }]\n"),
+            ("[remote]\nhosts = []\n", "[remote]\nhosts = [{ name = \"box\", host = \"alice@box\", always_update = true }]\n"),
+        ]
+        for (before, after) in cases {
+            try write(before, to: config)
+            for _ in 1...2 {
+                XCTAssertTrue(Config.setAlwaysUpdate(on: box, in: config.path), before)
+                XCTAssertEqual(try String(contentsOf: config, encoding: .utf8), after)
+            }
+            let hosts = try XCTUnwrap(RemoteConfig.load(config.path)).hosts
+            XCTAssertEqual(RemoteHost.resolve("box", configured: hosts).alwaysUpdate, true)
+            XCTAssertEqual(hosts.filter(\.alwaysUpdate).count, 1)
+        }
+
+        // A dotfiles link stays a link.
+        let real = root.appendingPathComponent("dotfiles.toml")
+        try write("# real\n", to: real)
+        try FileManager.default.removeItem(at: config)
+        try FileManager.default.createSymbolicLink(atPath: config.path, withDestinationPath: real.path)
+        XCTAssertTrue(Config.setAlwaysUpdate(on: box, in: config.path))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: config.path), real.path)
+        XCTAssertTrue(try String(contentsOf: real, encoding: .utf8).hasPrefix("# real\n\n[[remote.hosts]]\n"))
+    }
+
+    func testAReconnectNeverUpdates() throws {
+        try installEarlier("9.8.7")
+        open(alwaysUpdate: true)
+        XCTAssertTrue(window.isConnected)
+        try installEarlier()
+        let before = try tree(home), calls = ssh.calls.count
+        var states: [RemoteWindow.State] = []
+        window.onStateChange = { [unowned self] in states.append(window.state) }
+        for again in [window.reconnectNow, window.connect] {
+            again()
+            waitUntil("it's back") { window.isConnected }
+        }
+        window.install()
+        XCTAssertEqual(states, [.reconnecting(nil), .connected, .reconnecting(nil), .connected])
+        XCTAssertEqual(ssh.calls.count, calls, "it isn't even asked")
+        XCTAssertEqual(try tree(home), before)
+    }
+
+    func testAPackagesIsNeverTouched() throws {
+        let notice = "box's cortlandd is 9.0.0 and comes from a package. Update it with that machine's package manager."
+        try installEarlier()
+        try tool("cortlandd", cortlandd("9.0.0"))
+        let before = try tree(home)
+        open(alwaysUpdate: true)
+        XCTAssertTrue(window.isConnected)
+        XCTAssertEqual(notices, [notice])
+        window.reconnectNow()
+        waitUntil("it's back") { window.isConnected }
+        XCTAssertEqual(notices, [notice], "once")
+
+        // One that `remote_bin` names, too.
+        open(remoteBin: tools.path + "/cortlandd", alwaysUpdate: true)
+        XCTAssertTrue(window.isConnected)
+        XCTAssertEqual(notices, [notice, notice])
+        for version in ["9.8.7", "9.10.0", "dev"] {
+            try tool("cortlandd", cortlandd(version))
+            open(alwaysUpdate: true)
+            XCTAssertTrue(window.isConnected)
+        }
+        XCTAssertEqual(notices.count, 2)
+        // Cortland's own isn't a package's.
+        open(remoteBin: home.path + "/\(base)/current/cortlandd", alwaysUpdate: true)
+        XCTAssertTrue(window.isConnected)
+        XCTAssertEqual(notices.count, 2)
+        XCTAssertEqual(try tree(home), before)
+        XCTAssertEqual(downloads.asked, [])
+    }
+
+    func testAnotherProtocolOffersTheUpdate() throws {
+        try installEarlier()
+        hostProtocol.version = 1
+        open()
+        XCTAssertTrue(isAskingToUpdate)
+        window.connectWithoutUpdate()
+        waitUntil("it can't") { if case .otherProtocol = failure { true } else { false } }
+        let view = RemoteFailureView()
+        view.show(window.state, host: window)
+        XCTAssertEqual(view.title.stringValue, "box runs cortlandd protocol 1; this Cortland needs 2.")
+        XCTAssertEqual(view.detail.stringValue, "box has 9.0.0, and this Cortland comes with 9.8.7. "
+            + "Your sessions and agents there keep running during the update.")
+        XCTAssertEqual([view.install, view.close, view.always, view.skipUpdate, view.details].map(\.isHidden), [false, false, false, true, true])
+        XCTAssertEqual(view.install.title, "Update")
+        hostProtocol.version = DaemonProtocol.protocolVersion
+        window.install()
+        waitUntil("it updates") { window.isConnected }
+        XCTAssertEqual(try tree(home)[base + "/current"], "-> 9.8.7")
+
+        hostProtocol.version = 1
+        open()
+        XCTAssertEqual(failure, .otherProtocol(1), "nothing newer to offer")
+        XCTAssertEqual(said.detail, "Update Cortland on box.")
     }
 
     func testAProgramIsStoppedFromAnotherThread() throws {

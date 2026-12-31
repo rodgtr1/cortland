@@ -624,6 +624,43 @@ keep_running_on_quit = true
         }
     }
 
+    /// Sets `always_update = true` for `host` in `[[remote.hosts]]`, and adds it
+    /// there when the file doesn't name it. The rest of the file stays as it
+    /// is. False if it couldn't be saved.
+    static func setAlwaysUpdate(on host: RemoteHost, in path: String) -> Bool {
+        let fileURL = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
+        func hosts(_ text: String) throws -> [RemoteHost?] {
+            let items = try TOMLTable(string: text)["remote"]?.table?["hosts"]?.array.map(Array.init) ?? []
+            return items.map { $0.table.flatMap { try? TOMLDecoder().decode(RemoteHost.self, from: $0) } }
+        }
+        do {
+            let isThere = FileManager.default.fileExists(atPath: fileURL.path)
+            let text = isThere ? try String(contentsOf: fileURL, encoding: .utf8) : ""
+            var expected = try hosts(text)
+            var edit = ConfigFileEdit(text)
+            if let index = expected.firstIndex(where: { $0?.name == host.name && $0?.host == host.host }) {
+                if expected[index]?.alwaysUpdate == true { return true }
+                expected[index]?.alwaysUpdate = true
+                edit.set(["remote", "hosts", String(index), "always_update"], to: "true")
+            } else {
+                expected.append(RemoteHost(name: host.name, host: host.host, alwaysUpdate: true))
+                edit.append([("name", "\"\(host.name)\""), ("host", "\"\(host.host)\""), ("always_update", "true")], to: ["remote", "hosts"])
+            }
+            // Never write a file that wouldn't load as it should.
+            guard try hosts(edit.text) == expected else {
+                Log.error("Refusing to save config: couldn't change remote.hosts in place", category: "config")
+                return false
+            }
+            let writeURL = resolvingSymlinkForWrite(fileURL)
+            try FileManager.default.createDirectory(at: writeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try edit.text.write(to: writeURL, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            Log.error("Failed to save config: \(error)", category: "config")
+            return false
+        }
+    }
+
     /// The values that differ from what `text` loads as, written as TOML; nil
     /// for one that's no longer set. A default the file doesn't mention isn't
     /// a difference, nor is a key of the wrong type that still has the default

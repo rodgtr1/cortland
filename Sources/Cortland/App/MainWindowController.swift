@@ -2181,7 +2181,8 @@ extension MainWindowController: SidebarContainerDelegate {
         banner.onClose = { [weak self] in self?.window?.performClose(nil) }
         failure.onTakeOver = { [weak remote] in remote?.takeOver() }
         failure.onAlongside = { [weak remote] in remote?.attachAlongside() }
-        failure.onInstall = { [weak remote] in remote?.install() }
+        failure.onInstall = { [weak remote] in remote?.install(always: $0) }
+        failure.onSkipUpdate = { [weak remote] in remote?.connectWithoutUpdate() }
         failure.onRetry = { [weak remote] in remote?.connect() }
         failure.onClose = { [weak self] in self?.window?.performClose(nil) }
         contentView.addSubview(pills)

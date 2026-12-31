@@ -31,8 +31,21 @@ final class RemoteWindow {
         case cantInstall(String)
         /// Nothing is at the `remote_bin` in config.toml.
         case noRemoteBin
+        /// It has an older one that Cortland installed, and the person is asked
+        /// whether to update it.
+        case older(RemoteInstaller.Offer)
+        /// An install or an update.
         case installFailed(String, RemoteInstaller.Offer)
-        case otherProtocol(Int)
+        /// With the update that may help.
+        case otherProtocol(Int, RemoteInstaller.Offer? = nil)
+
+        /// What the person is asked to install.
+        var offer: RemoteInstaller.Offer? {
+            switch self {
+            case .notThere(let offer), .older(let offer), .otherProtocol(_, let offer?): offer
+            default: nil
+            }
+        }
         /// Another window has it: its name, or nil when the host's cortlandd is
         /// too old to take over from it. And whether this one can attach beside it.
         case alreadyAttached(by: String?, alongside: Bool = false)
@@ -41,7 +54,7 @@ final class RemoteWindow {
 
     enum State: Equatable {
         case connecting
-        /// The person said to install cortlandd on the host.
+        /// The person said to install or update cortlandd on the host.
         case installing(RemoteInstaller.Step)
         case connected
         /// It was connected, and goes on trying until it is again. With what the
@@ -104,6 +117,8 @@ final class RemoteWindow {
     var retryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30]
     var timing = RemoteTransport.Timing()
     var installer = RemoteInstaller()
+    /// Where "Always update on this host" is kept.
+    var configPath = "~/.config/cortland/config.toml"
     /// The child that the window connects through.
     var transportCommand: @Sendable (RemoteHost) throws -> [String] = { try $0.transportCommand() }
 
@@ -112,6 +127,9 @@ final class RemoteWindow {
     /// Ends the probe or the install under way.
     private var stop = ProcessStop()
     private var installs = DispatchGroup()
+    /// The update that the person went on without. It isn't asked about again.
+    private var skippedUpdate: RemoteInstaller.Offer?
+    private var saidPackageIsOld = false
     /// The host with its cortlandd found, once the window has been attached.
     private var attached: RemoteHost?
     /// Tries since the connection was lost.
@@ -141,33 +159,60 @@ final class RemoteWindow {
     /// Finds cortlandd on the host, connects and attaches. Also for Try again.
     func connect() {
         guard attached == nil else { return reconnectNow() }
-        if case .failed(.installFailed) = state { return install() }
+        if case .failed(.installFailed(_, let offer)) = state { return install(offer) }
         connect(takingOver: false)
     }
 
     private func connect(takingOver: Bool) {
         watchForChanges()
         state = .connecting
-        let (host, installer) = (host, installer)
-        open(takingOver: takingOver) { stop -> Result<RemoteHost, Failure> in
+        let (host, installer, skipsUpdate) = (host, installer, skippedUpdate != nil)
+        open(takingOver: takingOver) { [weak self] stop -> Result<RemoteHost, Failure> in
             switch RemoteProbe.findCortlandd(on: host, runner: installer.runner, stop: stop) {
-            case .found(let host, managed: _): .success(host)
-            case .notThere where host.namesRemoteBin: .failure(.noRemoteBin)
+            case .found(let found, managed: let managed?, package: _):
+                if !skipsUpdate, let update = installer.update(of: managed, on: host) { return .failure(.older(update)) }
+                return .success(found)
+            case .found(let found, managed: nil, package: let version):
+                if let notice = installer.notice(ofPackage: version, on: found) {
+                    DispatchQueue.main.async { self?.sayPackageIsOld(notice) }
+                }
+                return .success(found)
+            case .notThere where host.namesRemoteBin: return .failure(.noRemoteBin)
             case .notThere(let system):
-                .failure(installer.offer(for: host, system: system).map(Failure.notThere) ?? .cantInstall(system))
-            case .sshFailed(let text): .failure(.ssh(text))
+                return .failure(installer.offer(for: host, system: system).map(Failure.notThere) ?? .cantInstall(system))
+            case .sshFailed(let text): return .failure(.ssh(text))
             }
         }
     }
 
-    /// The person chose to install cortlandd on the host, or to try that again.
-    /// Then the window connects.
-    func install() {
-        let offer: RemoteInstaller.Offer
-        switch state {
-        case .failed(.notThere(let asked)), .failed(.installFailed(_, let asked)): offer = asked
-        default: return
+    private func sayPackageIsOld(_ notice: String) {
+        if !saidPackageIsOld { onNotice(notice) }
+        saidPackageIsOld = true
+    }
+
+    /// The person chose to install or update cortlandd on the host. `always`:
+    /// and to update it there without asking from now on.
+    func install(always: Bool = false) {
+        guard case .failed(let failure) = state, let offer = failure.offer else { return }
+        if always, !Config.setAlwaysUpdate(on: host, in: configPath) {
+            onNotice("Couldn't save \u{201C}Always update on this host\u{201D} in config.toml.")
         }
+        install(offer)
+    }
+
+    /// The person chose to connect with the older cortlandd that's there.
+    func connectWithoutUpdate() {
+        switch state {
+        case .failed(.older(let offer)), .failed(.installFailed(_, let offer)):
+            guard offer.from != nil else { return }
+            skippedUpdate = offer
+            connect(takingOver: false)
+        default: break
+        }
+    }
+
+    /// Then the window connects.
+    private func install(_ offer: RemoteInstaller.Offer) {
         letGo()
         state = .installing(.downloading)
         let (attempt, installer, stop) = (attempt, installer, stop)
@@ -259,6 +304,7 @@ final class RemoteWindow {
             DispatchQueue.main.async {
                 guard let self, self.attempt == attempt else { return }
                 switch found {
+                case .failure(.older(let offer)) where self.host.alwaysUpdate: self.install(offer)
                 case .failure(let failure): self.fail(failure)
                 case .success(let host):
                     self.attach(takingOver: takingOver) { [weak self] failure in
@@ -306,7 +352,7 @@ final class RemoteWindow {
         client.attach(to: link, request, timeout: timeout) { [weak self] error in
             guard let self, self.attempt == attempt else { return client.detach() }
             if let error {
-                if let version = error.otherProtocol { return then(.otherProtocol(version)) }
+                if let version = error.otherProtocol { return then(.otherProtocol(version, skippedUpdate)) }
                 return then(error.alreadyAttached ? .alreadyAttached(by: error.canTakeOverFrom, alongside: error.canAttachAlongside)
                     : .other(error.description))
             }
@@ -568,7 +614,7 @@ final class RemoteWindow {
         switch failure {
         case .ssh(let text): isRefusal(text) ? text : nil
         case .otherProtocol: text(for: failure, host: host).title
-        case .notThere, .cantInstall, .noRemoteBin, .installFailed, .alreadyAttached, .other: nil
+        case .notThere, .cantInstall, .noRemoteBin, .older, .installFailed, .alreadyAttached, .other: nil
         }
     }
 
@@ -584,6 +630,10 @@ final class RemoteWindow {
 
     static func text(for failure: Failure, host: RemoteHost) -> (title: String, detail: String) {
         let name = host.name.isEmpty ? host.host : host.name
+        func versions(_ offer: RemoteInstaller.Offer) -> String {
+            "\(name) has \(offer.from ?? "an older one"), and this Cortland comes with \(offer.version). "
+                + "Your sessions and agents there keep running during the update."
+        }
         switch failure {
         case .ssh(let text):
             let hint = isRefusal(text) && host.transport == "ssh"
@@ -602,11 +652,13 @@ final class RemoteWindow {
         case .noRemoteBin:
             return ("\(name) doesn't have cortlandd, the helper that keeps sessions running.",
                     "There's no cortlandd at \(host.remoteBin). Correct `remote_bin` for this host in config.toml, or remove it.")
-        case .installFailed(let reason, _):
-            return ("Couldn't install cortlandd on \(name).", reason)
-        case .otherProtocol(let version):
+        case .older(let offer):
+            return ("Update cortlandd on \(name)?", versions(offer))
+        case .installFailed(let reason, let offer):
+            return ("Couldn't \(offer.from == nil ? "install" : "update") cortlandd on \(name).", reason)
+        case .otherProtocol(let version, let update):
             return ("\(name) runs cortlandd protocol \(version); this Cortland needs \(DaemonProtocol.protocolVersion).",
-                    "Update Cortland on \(name).")
+                    update.map(versions) ?? "Update Cortland on \(name).")
         case .alreadyAttached(by: let label?, alongside: let alongside):
             return ("Sessions on \(name) are open in another window (\(label)).",
                     alongside

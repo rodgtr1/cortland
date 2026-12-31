@@ -777,6 +777,13 @@ needs no admin rights. Each install is logged to
 `~/Library/Logs/Cortland/remote-install.log` on the Mac. It never offers this for
 a host with a `remote_bin`.
 
+When the `cortlandd` that Cortland installed is older than the one it comes with,
+a new window offers to update it. What runs on the host keeps running, and
+**Not now** connects with the older one. **Always update on this host** sets
+`always_update = true` for the host in `config.toml`, and later windows update it
+without asking. Cortland never updates a `cortlandd` from a package, or one that
+`remote_bin` names: it only says when that one is older.
+
 Each host has one window, with its own
 icon in the Dock. Closing it leaves everything on the host running, whatever
 `keep_running_on_quit` says, and opening it again brings back the tabs and

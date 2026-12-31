@@ -12,6 +12,8 @@ public struct RemoteInstaller: Sendable {
         public let buildId: String
         public let file: RemotePackage.File
         public let url: URL
+        /// The older version there, when this is an update.
+        public let from: String?
 
         /// The folder it goes in, on the host.
         public var folder: String { "~/.local/share/cortland/remote/\(version)" }
@@ -47,18 +49,36 @@ public struct RemoteInstaller: Sendable {
     /// What can be installed on `host`, which has no cortlandd and whose
     /// `uname -sm` is `system`. Nil when there's nothing for it, and for a host
     /// with a `remote_bin`.
-    public func offer(for host: RemoteHost, system: String) -> Offer? {
+    public func offer(for host: RemoteHost, system: String) -> Offer? { offer(for: host, system: system, from: nil) }
+
+    /// An update of the cortlandd that Cortland installed on `host`. Nil when
+    /// it isn't older, or its version can't be read.
+    public func update(of managed: RemoteProbe.Managed, on host: RemoteHost) -> Offer? {
+        guard let version = managed.version, RemotePackage.isOlder(version, than: package.version) else { return nil }
+        return offer(for: host, system: managed.system, from: version)
+    }
+
+    /// What to say of a cortlandd that Cortland didn't install there, when it's
+    /// older. `host` has the `remoteBin` found.
+    public func notice(ofPackage version: String?, on host: RemoteHost) -> String? {
+        guard let version, !host.runsManaged, RemotePackage.isOlder(version, than: package.version) else { return nil }
+        return "\(host.name)'s cortlandd is \(version) and comes from a package. Update it with that machine's package manager."
+    }
+
+    private func offer(for host: RemoteHost, system: String, from: String?) -> Offer? {
         let parts = system.split(separator: " ").map(String.init)
         guard host.transport == "ssh", !host.namesRemoteBin, parts.count == 2, parts[0] == "Linux",
               let file = package.files.first(where: { $0.arch == parts[1] }),
-              RemotePackage.isValidVersion(package.version), RemotePackage.isValidFileName(file.name),
+              RemotePackage.isValidVersion(package.version), RemotePackage.isValidVersion(package.buildId),
+              RemotePackage.isValidFileName(file.name),
               RemotePackage.isValidSHA256(file.sha256),
               let url = URL(string: "https://github.com/rodgtr1/cortland-linux/releases/download/v\(package.version)/\(file.name)")
         else { return nil }
-        return Offer(host: host, version: package.version, buildId: package.buildId, file: file, url: url)
+        return Offer(host: host, version: package.version, buildId: package.buildId, file: file, url: url, from: from)
     }
 
-    /// Installs it, and returns the host with the `remoteBin` to run. Blocks.
+    /// Installs it, and returns the host with the `remoteBin` to run. An update
+    /// hands over the sessions too, or leaves the older version in use. Blocks.
     /// Throws a `Failure`.
     public func install(_ offer: Offer, stop: ProcessStop = ProcessStop(),
                         onStep: @Sendable (Step) -> Void = { _ in }) throws -> RemoteHost {
@@ -67,12 +87,12 @@ public struct RemoteInstaller: Sendable {
             onStep(.copying)
             var host = offer.host
             host.remoteBin = try upload(tarball, offer, stop)
-            record("install", offer, failure: nil)
+            record(offer, failure: nil)
             return host
         } catch {
             var failure = error as? Failure ?? Failure(error.localizedDescription)
             if stop.isStopped { failure = Failure("The window was closed before it was done.") }
-            record("install", offer, failure: failure)
+            record(offer, failure: failure)
             throw failure
         }
     }
@@ -154,7 +174,7 @@ public struct RemoteInstaller: Sendable {
             executableURL: URL(fileURLWithPath: RemoteHost.ssh),
             arguments: ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
                         "-o", "ServerAliveCountMax=3", "--", offer.host.host,
-                        RemoteProbe.forAnyShell(Self.script(version: offer.version, sha256: offer.file.sha256))],
+                        RemoteProbe.forAnyShell(Self.script(for: offer))],
             currentDirectoryURL: nil, environment: nil, timeout: 600, input: input, stop: stop
         )
         let said = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -178,8 +198,12 @@ public struct RemoteInstaller: Sendable {
     /// which here also sees to `OLD`: back in its place when nothing took it,
     /// else deleted. It's empty from before the trap, so that one in the host's
     /// environment is never used. The tarball is the script's stdin.
-    static func script(version: String, sha256: String) -> String {
-        #"""
+    ///
+    /// An update goes on in the same command, so that `current` is put back even
+    /// when the connection is lost before the sessions are handed over.
+    static func script(for offer: Offer) -> String {
+        let (version, sha256, isUpdate) = (offer.version, offer.file.sha256, offer.from != nil)
+        return #"""
         set -eu
         [ -n "${HOME:-}" ] && [ "$HOME" != "/" ] || { echo 'Refusing to run with empty or root HOME' >&2; exit 11; }
         if command -v sha256sum >/dev/null 2>&1; then
@@ -196,7 +220,9 @@ public struct RemoteInstaller: Sendable {
         TMP_DIR="$BASE/.extract.$$"
         TMP_LINK="$BASE/.current.$$"
         OLD=""
+        \#(isUpdate ? beforeUpdate(to: version) : "")
         cleanup() {
+          \#(isUpdate ? "put_back" : "")
           rm -rf -- "$TMP_TAR" "$TMP_DIR" "$TMP_LINK"
           if [ -n "$OLD" ] && [ -e "$OLD" ]; then
             if [ -e "$DEST" ]; then rm -rf -- "$OLD"; else mv -- "$OLD" "$DEST"; fi
@@ -228,20 +254,71 @@ public struct RemoteInstaller: Sendable {
         ln -s -- '\#(version)' "$TMP_LINK"
         mv -Tf -- "$TMP_LINK" "$BASE/current"
         if [ -n "$OLD" ]; then rm -rf -- "$OLD"; fi
+        \#(isUpdate ? handOver(to: version, buildId: offer.buildId) : "")
         printf 'INSTALLED_BIN=%s\n' "$BASE/current/cortlandd"
 
+        """#
+    }
+
+    /// Defines `put_back`, for when the sessions aren't handed over: `current`
+    /// is the older version again, unless something else has moved it since.
+    private static func beforeUpdate(to version: String) -> String {
+        #"""
+        HANDED_OVER=""
+        PREVIOUS="$(readlink "$BASE/current" || true)"
+        put_back() {
+          if [ -z "$HANDED_OVER" ] && [ -n "$PREVIOUS" ] && [ "$(readlink "$BASE/current")" = '\#(version)' ]; then
+            rm -rf -- "$TMP_LINK"
+            ln -s -- "$PREVIOUS" "$TMP_LINK" && mv -Tf -- "$TMP_LINK" "$BASE/current" || true
+          fi
+        }
+        """#
+    }
+
+    /// Linux's takeover, but it deletes nothing until the pinned build has
+    /// answered, and then only versions older than it. Each failure cleans up
+    /// before it writes: a write to a lost connection can end the script.
+    private static func handOver(to version: String, buildId: String) -> String {
+        #"""
+        SAID="$("$BASE/current/cortlandd" --takeover-detached --remote-managed </dev/null)" || {
+          cleanup
+          echo "The new cortlandd couldn't take over the sessions, so the older one goes on." >&2
+          exit 15
+        }
+        BUILD="$(printf '%s\n' "$SAID" | sed -n 's/^BUILD_ID=//p' | tail -n 1)"
+        if [ "$BUILD" != '\#(buildId)' ]; then
+          cleanup
+          echo "cortlandd answered with build ${BUILD:-unknown} after the update, not \#(buildId)." >&2
+          exit 16
+        fi
+        HANDED_OVER=1
+        is_older() {
+          awk -v a="$1" -v b="$2" 'BEGIN {
+            n = split(a, x, "."); m = split(b, y, ".")
+            for (i = 1; i <= n || i <= m; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 < y[i] + 0)
+            exit 1
+          }'
+        }
+        for entry in "$BASE"/[0-9]*; do
+          name="${entry##*/}"
+          case "$name" in *[!0-9.]*) continue ;; esac
+          if [ "$name" != "$(readlink "$BASE/current")" ] && is_older "$name" '\#(version)'; then
+            rm -rf -- "$entry" || true
+          fi
+        done
         """#
     }
 
     // MARK: - The log
 
     /// With Linux's fields.
-    private func record(_ action: String, _ offer: Offer, failure: Failure?) {
+    private func record(_ offer: Offer, failure: Failure?) {
         var entry: [String: Any] = [
             "ts": Date().formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)),
-            "action": action, "host": offer.host.name, "ok": failure == nil, "version": offer.version,
+            "action": offer.from == nil ? "install" : "update", "host": offer.host.name, "ok": failure == nil, "version": offer.version,
             "buildId": offer.buildId, "sha256": offer.file.sha256, "source": offer.url.absoluteString, "remotePath": offer.folder,
         ]
+        if let from = offer.from { entry["fromVersion"] = from }
         if let failure { entry["error"] = [failure.description, failure.cause].compactMap(\.self).joined(separator: " ") }
         guard var line = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
         line.append(0x0A)

@@ -6,8 +6,8 @@ import Foundation
 public enum RemoteProbe {
     public enum Result: Equatable, Sendable {
         /// The host, with the `remoteBin` to run; and what that is, when it's
-        /// the one that Cortland installed.
-        case found(RemoteHost, managed: Managed?)
+        /// the one that Cortland installed. For another, `package` is its version.
+        case found(RemoteHost, managed: Managed?, package: String? = nil)
         /// ssh worked, and the host has no cortlandd where it should be. With
         /// its `uname -sm`.
         case notThere(system: String)
@@ -20,8 +20,12 @@ public enum RemoteProbe {
         public var version: String?
         /// How many sessions run in it.
         public var sessions: Int?
+        /// The host's `uname -sm`.
+        public var system: String
 
-        public init(version: String? = nil, sessions: Int? = nil) { (self.version, self.sessions) = (version, sessions) }
+        public init(version: String? = nil, sessions: Int? = nil, system: String = "") {
+            (self.version, self.sessions, self.system) = (version, sessions, system)
+        }
     }
 
     /// The host's `remote_bin` if it's set, else cortlandd on its PATH, else
@@ -55,11 +59,12 @@ public enum RemoteProbe {
         if bin.isEmpty { return .notThere(system: answer("CORTLANDD_SYSTEM") ?? "") }
         var found = host
         found.remoteBin = bin
-        guard answer("CORTLANDD_MANAGED") == "1" else { return .found(found, managed: nil) }
         // "cortlandd 1.1.1"
         let version = answer("CORTLANDD_VERSION")?.split(separator: " ").last.map(String.init)
-        return .found(found, managed: Managed(version: version.flatMap { RemotePackage.isValidVersion($0) ? $0 : nil },
-                                              sessions: answer("CORTLANDD_SESSIONS").flatMap(Int.init)))
+            .flatMap { RemotePackage.isValidVersion($0) ? $0 : nil }
+        guard answer("CORTLANDD_MANAGED") == "1" else { return .found(found, managed: nil, package: version) }
+        return .found(found, managed: Managed(version: version, sessions: answer("CORTLANDD_SESSIONS").flatMap(Int.init),
+                                              system: answer("CORTLANDD_SYSTEM") ?? ""))
     }
 
     /// The last line is the cortlandd to run, or nothing after the `=`.
@@ -71,13 +76,18 @@ public enum RemoteProbe {
         """
         if let remoteBin {
             return start + """
-            if command -v '\(remoteBin)' >/dev/null 2>&1; then bin='\(remoteBin)'; else bin=; fi
+            if command -v '\(remoteBin)' >/dev/null 2>&1; then
+              bin='\(remoteBin)'
+              printf 'CORTLANDD_VERSION=%s\\n' "$("$bin" --version 2>/dev/null | head -n1 || true)"
+            else bin=; fi
             printf 'CORTLANDD=%s\\n' "$bin"
             """
         }
         return start + """
         managed="$HOME/.local/share/cortland/remote/current/cortlandd"
-        if command -v cortlandd >/dev/null 2>&1; then bin=cortlandd
+        if command -v cortlandd >/dev/null 2>&1; then
+          bin=cortlandd
+          printf 'CORTLANDD_VERSION=%s\\n' "$("$bin" --version 2>/dev/null | head -n1 || true)"
         elif [ -x "$managed" ]; then
           bin=$managed
           printf 'CORTLANDD_MANAGED=1\\n'

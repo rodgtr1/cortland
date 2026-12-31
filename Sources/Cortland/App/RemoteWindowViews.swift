@@ -270,7 +270,9 @@ final class RemoteFailureView: NSView {
     var onRetry: () -> Void = {}
     var onTakeOver: () -> Void = {}
     var onAlongside: () -> Void = {}
-    var onInstall: () -> Void = {}
+    /// Whether the box to always update is checked.
+    var onInstall: (Bool) -> Void = { _ in }
+    var onSkipUpdate: () -> Void = {}
     var onClose: () -> Void = {}
 
     let title = RemoteFailureView.label(size: 15, weight: .semibold)
@@ -278,10 +280,13 @@ final class RemoteFailureView: NSView {
     /// Opens `package`: what would be installed, and from where.
     private(set) var details: NSButton!
     let package = RemoteFailureView.label(size: 11)
+    let always = NSButton(checkboxWithTitle: "Always update on this host", target: nil, action: nil)
     private(set) var retry: NSButton!
     private(set) var takeOver: NSButton!
     private(set) var alongside: NSButton!
     private(set) var install: QueueActionButton!
+    /// Connects with the older cortlandd.
+    private(set) var skipUpdate: NSButton!
     private(set) var close: NSButton!
     private let card = NSView()
     private let spinner = NSProgressIndicator()
@@ -304,18 +309,21 @@ final class RemoteFailureView: NSView {
         install = QueueActionButton("Install and connect", primary: true, fontSize: 13, controlSize: .regular,
                                     target: self, action: #selector(installClicked))
         install.refusesFirstResponder = true
+        skipUpdate = NSButton(title: "Not now", target: self, action: #selector(skipUpdateClicked))
+        skipUpdate.refusesFirstResponder = true
+        always.refusesFirstResponder = true
         details = NSButton(title: "Details", target: self, action: #selector(detailsClicked))
         details.isBordered = false
         details.imagePosition = .imageLeading
         details.setAccessibilityRole(.disclosureTriangle)
-        buttons = NSStackView(views: [close, retry, alongside, takeOver, install])
+        buttons = NSStackView(views: [close, skipUpdate, retry, alongside, takeOver, install])
         detail.isSelectable = true
         package.isSelectable = true
         package.alignment = .left
         package.lineBreakMode = .byCharWrapping
         spinner.style = .spinning
         spinner.controlSize = .small
-        let stack = NSStackView(views: [spinner, title, detail, details, package, buttons])
+        let stack = NSStackView(views: [spinner, title, detail, details, package, always, buttons])
         stack.orientation = .vertical
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -351,7 +359,8 @@ final class RemoteFailureView: NSView {
             buttons.isHidden = true
         case .installing(let step):
             showProgress(host.text(for: step))
-            for button in [retry, takeOver, alongside, install] { button?.isHidden = true }
+            for button in [skipUpdate, retry, takeOver, alongside, install] { button?.isHidden = true }
+            close.isHidden = false
             close.title = "Close window"
             buttons.isHidden = false
         case .failed(let failure):
@@ -364,10 +373,21 @@ final class RemoteFailureView: NSView {
             case .alreadyAttached(by: let label, alongside: let alongside): (true, label != nil, label != nil && alongside)
             default: (false, false, false)
             }
-            var offer: RemoteInstaller.Offer?
-            if case .notThere(let asked) = failure { offer = asked }
+            let offer = failure.offer, isUpdate = offer?.from != nil
             install.isHidden = offer == nil
-            details.isHidden = offer == nil
+            install.title = isUpdate ? "Update" : "Install and connect"
+            always.isHidden = !isUpdate
+            always.state = .off
+            let isOlder: Bool, updateFailed: Bool
+            switch failure {
+            case .older: (isOlder, updateFailed) = (true, false)
+            case .installFailed(_, let failed): (isOlder, updateFailed) = (false, failed.from != nil)
+            default: (isOlder, updateFailed) = (false, false)
+            }
+            skipUpdate.isHidden = !isOlder && !updateFailed
+            skipUpdate.title = updateFailed ? "Connect anyway" : "Not now"
+            close.isHidden = !skipUpdate.isHidden
+            details.isHidden = offer == nil || isUpdate
             package.stringValue = offer.map {
                 "File: \($0.file.name)\nFrom: \($0.url.absoluteString)\nSHA-256: \($0.file.sha256)\nFolder: \($0.folder) on \(host.name)"
             } ?? ""
@@ -386,7 +406,7 @@ final class RemoteFailureView: NSView {
     private func showProgress(_ text: String) {
         isHidden = false
         title.stringValue = text
-        for view in [detail, details, package] as [NSView] { view.isHidden = true }
+        for view in [detail, details, package, always] as [NSView] { view.isHidden = true }
         spinner.isHidden = false
         spinner.startAnimation(nil)
     }
@@ -420,13 +440,17 @@ final class RemoteFailureView: NSView {
         detail.textColor = install.isHidden ? AppTheme.mutedText : AppTheme.primaryText
         package.textColor = AppTheme.primaryText
         details.contentTintColor = AppTheme.primaryText
+        always.attributedTitle = NSAttributedString(string: always.title, attributes: [
+            .foregroundColor: AppTheme.primaryText, .font: NSFont.systemFont(ofSize: 12)
+        ])
         install.restyle()
     }
 
     @objc private func retryClicked() { onRetry() }
     @objc private func takeOverClicked() { onTakeOver() }
     @objc private func alongsideClicked() { onAlongside() }
-    @objc private func installClicked() { onInstall() }
+    @objc private func installClicked() { onInstall(always.state == .on) }
+    @objc private func skipUpdateClicked() { onSkipUpdate() }
     @objc private func detailsClicked() { openDetails(package.isHidden) }
     @objc private func closeClicked() { onClose() }
 }

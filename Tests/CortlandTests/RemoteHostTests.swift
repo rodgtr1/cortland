@@ -241,14 +241,14 @@ final class RemoteHostTests: XCTestCase {
         let managed = try install(".local/share/cortland/remote/current/cortlandd")
         for shell in ["/bin/sh", "/bin/zsh", "/bin/csh"] {
             ssh.shell = shell
-            XCTAssertEqual(find(), found(managed, managed: .init()), shell)
+            XCTAssertEqual(find(), found(managed, managed: .init(system: system)), shell)
         }
         try "#!/bin/sh\n[ $1 = --version ] && echo cortlandd 1.0.9\n[ $1 = --session-count ] && echo 3\n"
             .write(toFile: managed, atomically: false, encoding: .utf8)
         ssh.calls = []
         for shell in ["/bin/sh", "/bin/zsh", "/bin/csh"] {
             ssh.shell = shell
-            XCTAssertEqual(find(), found(managed, managed: .init(version: "1.0.9", sessions: 3)), shell)
+            XCTAssertEqual(find(), found(managed, managed: .init(version: "1.0.9", sessions: 3, system: system)), shell)
         }
         XCTAssertEqual(ssh.calls.count, 3, "still one command each")
         _ = try install("bin/cortlandd")
