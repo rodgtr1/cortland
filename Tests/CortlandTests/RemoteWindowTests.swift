@@ -145,7 +145,7 @@ final class RemoteWindowTests: XCTestCase {
                     snapshot["windows"] = RemoteWindowTests.windows([("w-me", request.windowLabel ?? "")] + beside)
                 }
                 var ack = WindowAttachAck(ok: true, ownsControlSocket: false, ownsTasks: true, snapshot: snapshot,
-                                          capabilities: ["headless_checks"])
+                                          capabilities: ["headless_checks", "risk_alarm"])
                 ack.windowToken = "token-\(tokens)"
                 ack.windowId = "w-me"
                 if beside != nil { return [.windowAttachAck(ack)] }
@@ -282,6 +282,34 @@ final class RemoteWindowTests: XCTestCase {
         var meta: [String: JSONValue] = ["paneId": .string(pane.uuidString.lowercased())]
         if headless { meta["headless"] = .bool(true) }
         return SessionInfo(sessionId: id, pid: pid, attached: false, exited: false, exitCode: 0, replayBytes: 13, cwd: "/home/me", meta: meta)
+    }
+
+    /// The host's cortlandd has the risky change alarm: its warnings are left
+    /// alone, and it's asked nothing about them.
+    func testTheHostsRiskAlarmIsIgnored() throws {
+        let window = connect()
+        XCTAssertTrue(window.automation.daemonRunsHeadlessChecks)
+        XCTAssertFalse(window.automation.daemonScansRisk)
+        let worker = UUID(), paneID = JSONValue.string(worker.uuidString.lowercased())
+        window.automation.handleDaemonStateEvent([
+            "kind": .string("session_opened"), "sessionId": .string("s1"), "paneId": paneID,
+            "meta": .object(["paneId": paneID, "headless": .bool(true)]),
+        ])
+        XCTAssertNotNil(window.automation.headless[worker])
+        window.automation.handleDaemonStateEvent([
+            "kind": .string("risk_warnings"), "sessionId": .string("s1"), "paneId": paneID,
+            "risk": .object(["turn": .string("c1"), "warnings": .array([.object([
+                "rule": .string("ci-config"), "path": .string("Jenkinsfile"), "line": .number(0),
+                "message": .string("CI file added: Jenkinsfile"), "fingerprint": .string("f"), "root": .string("/home/me"),
+                "repository": .string("/home/me"), "commit": .string("c1"), "head": .string(""), "headMoves": .number(0),
+            ])])]),
+        ])
+        XCTAssertNil(RiskCenter.shared.summary(paneID: worker))
+        RiskCenter.shared.recheck(paneID: worker)
+        pause()
+        for case .windowUpdate(let update) in host.daemon.received {
+            XCTAssertFalse(update["kind"]?.stringValue?.hasPrefix("risk") == true, "\(update)")
+        }
     }
 
     // MARK: - 1. Attach, spawn, type and read

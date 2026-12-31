@@ -832,6 +832,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             if RemoteWindow.current == nil { self?.detachDaemonControlClient() } else { self?.hostWentAway() }
             onDisconnectFallback()
         }
+        if client.scansRisk { RiskCenter.shared.connect { [weak client] in client?.sendWindowUpdate($0) } }
         hydrateFromDaemonSnapshot(client.snapshot)
         syncWindowStateToDaemon()
         if let enabled = unsentAutoApprove { notifyDaemonSessionAutoApprove(enabled) }
@@ -851,6 +852,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     func detachDaemonControlClient() {
         let mirroredIds = daemonTaskIDs
+        RiskCenter.shared.disconnect()
         setQueueLeads(nil)
         AgentWork.load(nil)
         NotificationCenter.default.post(name: .queueDoingChanged, object: nil)
@@ -1010,6 +1012,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         daemonControlClient?.isAttached == true && daemonControlClient?.runsHeadlessChecks == true
     }
 
+    /// cortlandd scans headless sessions' turns, the agent view's included.
+    var daemonScansRisk: Bool {
+        daemonControlClient?.isAttached == true && daemonControlClient?.scansRisk == true
+    }
+
     /// An answer about a fetched verify.toml was saved: cortlandd may have
     /// checks waiting for it. It reads the trust file itself.
     func notifyDaemonVerifyAnswered() {
@@ -1071,6 +1078,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         if let sessions = snapshot["sessions"]?.objectValue {
             for session in sessions.values { noteSandboxedCheckout(session.objectValue?["meta"]) }
             headless.load(sessions: sessions, here: panesHere)
+            RiskCenter.shared.load(sessions: sessions, headless: headless)
             headlessWorkersChanged()
             for (_, val) in sessions {
                 guard let entry = val.objectValue,
@@ -1115,6 +1123,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// A headless worker was kept in a tab: it has a pane now.
     func headlessWorkerKept(_ paneID: UUID) {
         headless.remove(paneID: paneID)
+        RiskCenter.shared.keptHere(paneID)
         headlessWorkersChanged()
         syncWindowStateToDaemon()
     }
@@ -1165,6 +1174,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         guard let kind = event["kind"]?.stringValue else { return }
         if kind == "session_opened" { noteSandboxedCheckout(event["meta"]) }
         if headless.apply(event, here: panesHere) { headlessWorkersChanged() }
+        RiskCenter.shared.apply(event, headless: headless, here: panesHere)
         RemoteWindow.current?.noteOthers(event, here: panesHere)
         switch kind {
         case "agent_state":
@@ -2183,7 +2193,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// Where the session logged at `logPath` is still running, if in exactly one place.
     func runningSession(forLog logPath: String) -> RunningSession? {
         let panes = Set(host?.automationTabs.flatMap { $0.panes.map(\.id) } ?? [])
-        return RunningSession.find(log: logPath, sessionLogs: paneSessionLog, panes: panes, headless: headless.paneIDs)
+        return RunningSession.find(log: logPath, sessionLogs: paneSessionLog, panes: panes, headless: Set(headless.running.map(\.paneID)))
     }
 
     func endSession(paneID: UUID) {

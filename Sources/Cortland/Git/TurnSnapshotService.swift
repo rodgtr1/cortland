@@ -1,24 +1,6 @@
+import CortlandCore
 import Foundation
 import os
-
-/// One saved working tree: the state a pane's repository was in when an agent
-/// in that pane started a turn. Stored as a commit under
-/// `refs/worktree/cortland/turns/<pane-uuid>/<sequence>`; the refs are the
-/// only record. Refs under `refs/worktree/` are private to each worktree (the
-/// main checkout included), so one checkout never sees another's snapshots.
-nonisolated struct TurnSnapshot: Equatable, Sendable {
-    let paneID: UUID
-    let sequence: Int
-    let refName: String
-    let commit: String
-    /// The repository's HEAD commit when the snapshot was taken; nil for a repo
-    /// with no commits yet.
-    let head: String?
-    let createdAt: Date
-    /// The turn began from idle (a session's first prompt), not from done.
-    /// Snapshots written before the trailer existed read as false.
-    var isSessionStart = false
-}
 
 /// One file that differs between a snapshot and the working tree now.
 nonisolated struct TurnSnapshotChange: Equatable, Sendable {
@@ -26,10 +8,24 @@ nonisolated struct TurnSnapshotChange: Equatable, Sendable {
     /// `.modified`, `.deleted`, or `.added` (created since the snapshot).
     let status: GitFileStatus
     let diff: String
+
+    init(path: String, status: GitFileStatus, diff: String) {
+        self.path = path
+        self.status = status
+        self.diff = diff
+    }
+
+    init(_ change: RiskChange) {
+        let status: GitFileStatus = switch change.status {
+        case .added: .added
+        case .modified: .modified
+        case .deleted: .deleted
+        }
+        self.init(path: change.path, status: status, diff: change.diff)
+    }
 }
 
 nonisolated enum TurnSnapshotError: LocalizedError {
-    case gitFailed(command: String, stderr: String)
     /// `undoRewind` found no undo snapshot.
     case noRewindUndo
     /// Something the restore cannot clear stands where a file goes back:
@@ -40,9 +36,6 @@ nonisolated enum TurnSnapshotError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .gitFailed(let command, let stderr):
-            let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            return detail.isEmpty ? "git \(command) failed." : "git \(command) failed: \(detail)"
         case .noRewindUndo:
             return "There is no rewind to undo."
         case .restoreBlocked(let path, true):
@@ -68,13 +61,14 @@ nonisolated final class TurnSnapshotService: Sendable {
     /// Serial, so per-pane sequence numbers and retention never race each other.
     static let queue = DispatchQueue(label: "app.cortland.terminal.turn-snapshots", qos: .utility)
 
-    static let refPrefix = "refs/worktree/cortland/turns/"
-    static let retainedCount = 50
+    static let refPrefix = TurnSnapshots.windowRefPrefix
+    static let retainedCount = TurnSnapshots.retainedCount
     /// The working tree as it was before the last rewind. Outside `refPrefix`,
     /// so `list` and retention never see it; per worktree like the snapshots.
     static let rewindUndoRef = "refs/worktree/cortland/rewind-undo"
 
-    private let runner: ProcessRunning
+    private let snapshots: TurnSnapshots
+    private let headlessSnapshots: TurnSnapshots
     private let gitService: GitService
     /// Paths per `checkout-index` call in a rewind, so a large rewind stays
     /// under the argument length limit. Tests pass a small one.
@@ -95,7 +89,8 @@ nonisolated final class TurnSnapshotService: Sendable {
     }
 
     init(runner: ProcessRunning = ProcessRunner.shared, checkoutBatchSize: Int = 300) {
-        self.runner = runner
+        self.snapshots = TurnSnapshots(runner: runner, refPrefix: Self.refPrefix, batchSize: checkoutBatchSize)
+        self.headlessSnapshots = TurnSnapshots(runner: runner, refPrefix: TurnSnapshots.daemonRefPrefix)
         self.gitService = GitService(runner: runner)
         self.checkoutBatchSize = checkoutBatchSize
     }
@@ -164,118 +159,35 @@ nonisolated final class TurnSnapshotService: Sendable {
     /// the repository's snapshots to the newest `retainedCount` and deletes
     /// the undo ref, unless this pane's turn was marked as a rewind update.
     func takeSnapshot(paneID: UUID, repositoryRoot: String, isSessionStart: Bool = false) throws -> TurnSnapshot {
-        let tree = try writeWorkingTree(repositoryRoot: repositoryRoot)
-        let head = try currentHead(repositoryRoot: repositoryRoot)
-
-        let sequence = (try list(repositoryRoot: repositoryRoot, paneID: paneID).map(\.sequence).max() ?? 0) + 1
-        let createdAt = Date()
-        let message = Self.commitMessage(
-            paneID: paneID,
-            sequence: sequence,
-            head: head,
-            createdAt: createdAt,
-            isSessionStart: isSessionStart
-        )
-
-        var commitArguments = ["commit-tree", tree, "-m", message]
-        if let head { commitArguments += ["-p", head] }
-        let commit = try git(commitArguments, repositoryRoot: repositoryRoot, environment: Self.identityEnvironment)
-
-        let refName = Self.refName(paneID: paneID, sequence: sequence)
-        // The empty old value makes update-ref refuse to overwrite an existing ref.
-        try git(["update-ref", refName, commit, ""], repositoryRoot: repositoryRoot)
-
-        try prune(repositoryRoot: repositoryRoot)
+        let snapshot = try snapshots.takeSnapshot(paneID: paneID, repositoryRoot: repositoryRoot, isSessionStart: isSessionStart)
         // The tree has moved on, so a rewind from before this turn no longer
         // has a state worth undoing to. Deleting a missing ref succeeds. The
         // one turn a rewind update prompt starts is not the tree moving on.
         if !consumeRewindUpdateTurn(paneID: paneID, repositoryRoot: repositoryRoot) {
             try git(["update-ref", "-d", Self.rewindUndoRef], repositoryRoot: repositoryRoot)
         }
-
-        return TurnSnapshot(
-            paneID: paneID,
-            sequence: sequence,
-            refName: refName,
-            commit: commit,
-            head: head,
-            createdAt: Self.parseMetadata(message)?.createdAt ?? createdAt,
-            isSessionStart: isSessionStart
-        )
+        return snapshot
     }
 
     /// This checkout's snapshots, oldest first, optionally only one pane's.
     /// Within a pane that is sequence order.
     func list(repositoryRoot: String, paneID: UUID? = nil) throws -> [TurnSnapshot] {
-        let prefix = paneID.map { Self.refPrefix + $0.uuidString.lowercased() + "/" } ?? Self.refPrefix
-        let output = try git(
-            ["for-each-ref", "--format=%(refname)%1f%(objectname)%1f%(contents)%1e", prefix],
-            repositoryRoot: repositoryRoot,
-            trimmingOutput: false
-        )
-        return Self.parseSnapshotList(output)
+        try snapshots.list(repositoryRoot: repositoryRoot, paneID: paneID)
     }
 
-    /// Pins the patch format GitService.splitDiffByFile parses regardless of
-    /// user git config, and keeps a repo's external diff or textconv driver from running.
-    private static let patchFlags = ["--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"]
-    private static let nameStatusFlags = ["--no-color", "--no-ext-diff"]
+    /// As `list`, with those cortlandd took of `followedPane`'s turns while it
+    /// was a worker with no pane.
+    func list(repositoryRoot: String, following followedPane: UUID?) throws -> [TurnSnapshot] {
+        let own = try list(repositoryRoot: repositoryRoot)
+        guard let followedPane else { return own }
+        let headless = try headlessSnapshots.list(repositoryRoot: repositoryRoot, paneID: followedPane)
+        return (own + headless).sorted { $0.createdAt < $1.createdAt }
+    }
 
     /// Every file that differs between `commit`'s tree and the working tree
-    /// now, in path order: modified and deleted files, plus files created since
-    /// (untracked ones included, ignored ones not). A file left as it was when
-    /// the snapshot was taken is absent, however it compares with HEAD, and a
-    /// change committed since the snapshot still counts.
-    ///
-    /// Works in a throwaway index filled by `read-tree`, so the real index,
-    /// HEAD, refs, and working tree are never touched, and no objects are
-    /// written.
+    /// now, in path order (`TurnSnapshots.changesSinceSnapshot`).
     func changesSinceSnapshot(commit: String, repositoryRoot: String) throws -> [TurnSnapshotChange] {
-        let tempIndex = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cortland-turn-diff-index-\(UUID().uuidString)")
-        defer {
-            try? FileManager.default.removeItem(at: tempIndex)
-            try? FileManager.default.removeItem(atPath: tempIndex.path + ".lock")
-        }
-        let indexEnvironment = ["GIT_INDEX_FILE": tempIndex.path]
-
-        try git(["read-tree", commit], repositoryRoot: repositoryRoot, environment: indexEnvironment)
-        // read-tree leaves no stat data, so record it once: the diffs below
-        // then skip unchanged files without rehashing each one. Exits non-zero
-        // when files differ, which is the expected case.
-        _ = try runGit(["update-index", "-q", "--refresh"], repositoryRoot: repositoryRoot, environment: indexEnvironment)
-
-        let nameStatus = try git(
-            ["diff"] + Self.nameStatusFlags + ["--no-renames", "--name-status"],
-            repositoryRoot: repositoryRoot,
-            environment: indexEnvironment,
-            trimmingOutput: false
-        )
-        let patches = GitService.splitDiffByFile(try git(
-            ["diff"] + Self.patchFlags + ["--no-renames"],
-            repositoryRoot: repositoryRoot,
-            environment: indexEnvironment,
-            trimmingOutput: false
-        ))
-        var changes = GitService.parseNameStatusOutput(nameStatus).map { entry in
-            TurnSnapshotChange(
-                path: entry.path,
-                status: entry.status == "D" ? .deleted : .modified,
-                diff: patches[entry.path] ?? "No changes"
-            )
-        }
-
-        let created = try git(
-            ["ls-files", "-z", "--others", "--exclude-standard"],
-            repositoryRoot: repositoryRoot,
-            environment: indexEnvironment,
-            trimmingOutput: false
-        )
-        for path in created.split(separator: "\0").map(String.init) {
-            let diff = (try? gitService.untrackedFileDiff(relativePath: path, repositoryRoot: repositoryRoot)) ?? "No changes"
-            changes.append(TurnSnapshotChange(path: path, status: .added, diff: diff))
-        }
-        return changes.sorted { $0.path < $1.path }
+        try snapshots.changesSinceSnapshot(commit: commit, repositoryRoot: repositoryRoot).map(TurnSnapshotChange.init)
     }
 
     // MARK: - Rewind
@@ -298,10 +210,10 @@ nonisolated final class TurnSnapshotService: Sendable {
         try checkRestoreIsUnblocked(changes, repositoryRoot: repositoryRoot)
         try checkRestoreIsUnfiltered(changes, from: commit, repositoryRoot: repositoryRoot)
 
-        let tree = try writeWorkingTree(repositoryRoot: repositoryRoot)
+        let tree = try snapshots.writeWorkingTree(repositoryRoot: repositoryRoot)
         var commitArguments = ["commit-tree", tree, "-m", "Cortland rewind undo"]
-        if let head = try currentHead(repositoryRoot: repositoryRoot) { commitArguments += ["-p", head] }
-        let undo = try git(commitArguments, repositoryRoot: repositoryRoot, environment: Self.identityEnvironment)
+        if let head = try snapshots.currentHead(repositoryRoot: repositoryRoot) { commitArguments += ["-p", head] }
+        let undo = try git(commitArguments, repositoryRoot: repositoryRoot, environment: TurnSnapshots.identityEnvironment)
         try git(["update-ref", Self.rewindUndoRef, undo], repositoryRoot: repositoryRoot)
 
         let kept = try restoreWorkingTree(changes, from: commit, repositoryRoot: repositoryRoot)
@@ -325,7 +237,7 @@ nonisolated final class TurnSnapshotService: Sendable {
 
     /// The commit at `rewindUndoRef` in this checkout, or nil when there is none.
     func rewindUndoCommit(repositoryRoot: String) throws -> String? {
-        let result = try runGit(
+        let result = try snapshots.runGit(
             ["rev-parse", "--verify", "--quiet", Self.rewindUndoRef + "^{commit}"],
             repositoryRoot: repositoryRoot
         )
@@ -522,165 +434,19 @@ nonisolated final class TurnSnapshotService: Sendable {
         }
     }
 
-    /// Writes the working tree (tracked changes, staged and unstaged, plus
-    /// untracked files that are not ignored) to a tree object through a
-    /// temporary index, and returns the tree's id.
-    private func writeWorkingTree(repositoryRoot: String) throws -> String {
-        let indexPath = try realIndexPath(repositoryRoot: repositoryRoot)
-        let tempIndex = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cortland-turn-index-\(UUID().uuidString)")
-        defer {
-            try? FileManager.default.removeItem(at: tempIndex)
-            try? FileManager.default.removeItem(atPath: tempIndex.path + ".lock")
-        }
-        // Seeding from the real index keeps `add -A` fast: unchanged files keep
-        // their cached stat data and are not rehashed. A repo that never staged
-        // anything has no index yet, and git builds the temp one from scratch.
-        if FileManager.default.fileExists(atPath: indexPath) {
-            try FileManager.default.copyItem(atPath: indexPath, toPath: tempIndex.path)
-        }
-        let indexEnvironment = ["GIT_INDEX_FILE": tempIndex.path]
-
-        // The copy keeps skip-worktree and assume-unchanged bits, and `add -A`
-        // skips those entries, so the tree would hold the index version instead
-        // of the local edit. Clear them in the temp index only.
-        let flagged = Self.skipOrAssumeUnchangedPaths(try git(
-            ["ls-files", "-v", "-z"],
-            repositoryRoot: repositoryRoot,
-            environment: indexEnvironment,
-            trimmingOutput: false
-        ))
-        // update-index applies only the first of these flags per call, so each
-        // runs on its own; a path without that bit is left as it is.
-        let batchSize = max(checkoutBatchSize, 1)
-        for flag in ["--no-skip-worktree", "--no-assume-unchanged"] {
-            for start in stride(from: 0, to: flagged.count, by: batchSize) {
-                let batch = Array(flagged[start..<min(start + batchSize, flagged.count)])
-                try git(["update-index", flag, "--"] + batch, repositoryRoot: repositoryRoot, environment: indexEnvironment)
-            }
-        }
-
-        try git(["add", "-A"], repositoryRoot: repositoryRoot, environment: indexEnvironment)
-        return try git(["write-tree"], repositoryRoot: repositoryRoot, environment: indexEnvironment)
-    }
-
-    /// HEAD's commit, or nil for a repository with no commits yet.
-    private func currentHead(repositoryRoot: String) throws -> String? {
-        let headResult = try runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], repositoryRoot: repositoryRoot)
-        let headSHA = headResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        return headResult.succeeded && !headSHA.isEmpty ? headSHA : nil
-    }
-
-    /// Deletes the oldest snapshot refs beyond the newest `retainedCount`,
-    /// across every pane in the repository. Internal for tests.
-    func prune(repositoryRoot: String) throws {
-        let snapshots = try list(repositoryRoot: repositoryRoot)
-        for snapshot in Self.snapshotsToPrune(snapshots, keeping: Self.retainedCount) {
-            try git(["update-ref", "-d", snapshot.refName, snapshot.commit], repositoryRoot: repositoryRoot)
-        }
-    }
-
     // MARK: - Pure helpers
 
-    /// Paths from `git ls-files -v -z` output marked skip-worktree (`S`/`s`)
-    /// or assume-unchanged (a lowercase tag).
-    static func skipOrAssumeUnchangedPaths(_ lsFilesOutput: String) -> [String] {
-        lsFilesOutput.split(separator: "\0").compactMap { entry in
-            guard entry.count > 2, let tag = entry.first else { return nil }
-            guard tag.isLowercase || tag == "S" else { return nil }
-            return String(entry.dropFirst(2))
-        }
-    }
+    typealias Metadata = TurnSnapshots.Metadata
 
     static func refName(paneID: UUID, sequence: Int) -> String {
-        refPrefix + paneID.uuidString.lowercased() + "/" + String(sequence)
+        TurnSnapshots.refName(prefix: refPrefix, paneID: paneID, sequence: sequence)
     }
 
-    /// Splits `refs/worktree/cortland/turns/<pane-uuid>/<sequence>` into its parts.
     static func parseRefName(_ refName: String) -> (paneID: UUID, sequence: Int)? {
-        guard refName.hasPrefix(refPrefix) else { return nil }
-        let parts = refName.dropFirst(refPrefix.count).split(separator: "/")
-        guard parts.count == 2,
-              let paneID = UUID(uuidString: String(parts[0])),
-              let sequence = Int(parts[1]) else { return nil }
-        return (paneID, sequence)
+        TurnSnapshots.parseRefName(refName, prefix: refPrefix)
     }
 
-    /// The commit message, with the metadata as git-style trailers.
-    /// A session start adds `Cortland-Session-Start: true`; other snapshots
-    /// carry no such line.
-    static func commitMessage(paneID: UUID, sequence: Int, head: String?, createdAt: Date, isSessionStart: Bool = false) -> String {
-        var message = """
-        Cortland turn snapshot
-
-        Cortland-Pane: \(paneID.uuidString.lowercased())
-        Cortland-Sequence: \(sequence)
-        Cortland-Head: \(head ?? "none")
-        Cortland-Created: \(String(format: "%.6f", createdAt.timeIntervalSince1970))
-        """
-        if isSessionStart {
-            message += "\nCortland-Session-Start: true"
-        }
-        return message
-    }
-
-    struct Metadata: Equatable {
-        let paneID: UUID
-        let sequence: Int
-        let head: String?
-        let createdAt: Date
-        var isSessionStart = false
-    }
-
-    /// Reads the trailers `commitMessage` writes; nil when any required one is
-    /// missing. The session start trailer is optional and defaults to false.
-    static func parseMetadata(_ message: String) -> Metadata? {
-        var fields: [String: String] = [:]
-        for line in message.split(separator: "\n") {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let key = line[..<colon].trimmingCharacters(in: .whitespaces)
-            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            fields[key] = value
-        }
-        guard let paneID = fields["Cortland-Pane"].flatMap(UUID.init(uuidString:)),
-              let sequence = fields["Cortland-Sequence"].flatMap({ Int($0) }),
-              let head = fields["Cortland-Head"],
-              let created = fields["Cortland-Created"].flatMap({ Double($0) }) else { return nil }
-        return Metadata(
-            paneID: paneID,
-            sequence: sequence,
-            head: head == "none" ? nil : head,
-            createdAt: Date(timeIntervalSince1970: created),
-            isSessionStart: fields["Cortland-Session-Start"] == "true"
-        )
-    }
-
-    /// Parses `for-each-ref` output (fields split by 0x1F, records by 0x1E)
-    /// into snapshots ordered oldest first. Refs outside the snapshot layout
-    /// are skipped, as are snapshot refs whose commit lacks the metadata, so
-    /// one malformed ref cannot stop every later snapshot in the repo.
-    static func parseSnapshotList(_ output: String) -> [TurnSnapshot] {
-        var snapshots: [TurnSnapshot] = []
-        for record in output.split(separator: "\u{1E}") {
-            let fields = record.split(separator: "\u{1F}", maxSplits: 2, omittingEmptySubsequences: false)
-            guard fields.count == 3 else { continue }
-            let refName = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let parsedRef = parseRefName(refName) else { continue }
-            guard let metadata = parseMetadata(String(fields[2])) else { continue }
-            snapshots.append(TurnSnapshot(
-                paneID: parsedRef.paneID,
-                sequence: parsedRef.sequence,
-                refName: refName,
-                commit: String(fields[1]),
-                head: metadata.head,
-                createdAt: metadata.createdAt,
-                isSessionStart: metadata.isSessionStart
-            ))
-        }
-        return snapshots.sorted {
-            ($0.createdAt, $0.sequence) < ($1.createdAt, $1.sequence)
-        }
-    }
+    static func parseMetadata(_ message: String) -> Metadata? { TurnSnapshots.parseMetadata(message) }
 
     /// The snapshot "This turn" compares against. While panes in `workingPanes`
     /// (the tab's agents mid-turn) are working and the followed pane isn't one
@@ -755,29 +521,7 @@ nonisolated final class TurnSnapshotService: Sendable {
         return snapshot
     }
 
-    /// The oldest snapshots beyond the newest `keeping`.
-    static func snapshotsToPrune(_ snapshots: [TurnSnapshot], keeping: Int) -> [TurnSnapshot] {
-        let sorted = snapshots.sorted { ($0.createdAt, $0.sequence) < ($1.createdAt, $1.sequence) }
-        return Array(sorted.dropLast(keeping))
-    }
-
     // MARK: - Git
-
-    /// Snapshot commits carry a fixed identity so they never fail on a machine
-    /// without `user.name` / `user.email` configured.
-    private static let identityEnvironment = [
-        "GIT_AUTHOR_NAME": "Cortland",
-        "GIT_AUTHOR_EMAIL": "cortland@localhost",
-        "GIT_COMMITTER_NAME": "Cortland",
-        "GIT_COMMITTER_EMAIL": "cortland@localhost"
-    ]
-
-    /// The real index, resolved through git so a linked worktree's per-worktree
-    /// index is found.
-    private func realIndexPath(repositoryRoot: String) throws -> String {
-        let path = try git(["rev-parse", "--git-path", "index"], repositoryRoot: repositoryRoot)
-        return path.hasPrefix("/") ? path : URL(fileURLWithPath: repositoryRoot).appendingPathComponent(path).path
-    }
 
     /// Runs git and returns its stdout, throwing on a non-zero exit.
     @discardableResult
@@ -787,27 +531,6 @@ nonisolated final class TurnSnapshotService: Sendable {
         environment: [String: String] = [:],
         trimmingOutput: Bool = true
     ) throws -> String {
-        let result = try runGit(arguments, repositoryRoot: repositoryRoot, environment: environment)
-        guard result.succeeded else {
-            throw TurnSnapshotError.gitFailed(command: arguments.first ?? "", stderr: result.stderr)
-        }
-        return trimmingOutput ? result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : result.stdout
-    }
-
-    /// GIT_OPTIONAL_LOCKS=0 so nothing here refreshes or locks the real index
-    /// the agent is about to `git add` into.
-    private func runGit(
-        _ arguments: [String],
-        repositoryRoot: String,
-        environment: [String: String] = [:]
-    ) throws -> ProcessResult {
-        var env = environment
-        env["GIT_OPTIONAL_LOCKS"] = "0"
-        return try runner.run(
-            executableURL: URL(fileURLWithPath: "/usr/bin/git"),
-            arguments: ["-C", repositoryRoot] + arguments,
-            currentDirectoryURL: URL(fileURLWithPath: repositoryRoot),
-            environment: env
-        )
+        try snapshots.git(arguments, repositoryRoot: repositoryRoot, environment: environment, trimmingOutput: trimmingOutput)
     }
 }

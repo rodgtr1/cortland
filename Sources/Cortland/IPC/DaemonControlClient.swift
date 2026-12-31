@@ -15,6 +15,9 @@ final class DaemonControlClient {
     /// cortlandd runs headless sessions' checks (its ack's `headless_checks`),
     /// even for one the agent view shows.
     private(set) var runsHeadlessChecks = false
+    /// cortlandd scans those sessions' turns for risky changes (`risk_alarm`).
+    /// A remote window leaves the host's alone.
+    private(set) var scansRisk = false
     /// cortlandd said it is handing over to a newer build (`--takeover`): when
     /// the channel closes, the new one is about to answer.
     private(set) var daemonUpgrading = false
@@ -117,6 +120,7 @@ final class DaemonControlClient {
         windowID = attached.ack.windowId
         tookOverFrom = attached.ack.displacedPrevious == true ? Self.name(of: attached.ack.previousWindow?.label) : nil
         runsHeadlessChecks = attached.ack.capabilities?.contains("headless_checks") == true
+        scansRisk = RemoteWindow.current == nil && attached.ack.capabilities?.contains("risk_alarm") == true
         let conn = attached.connection
         connection = conn
         conn.startAsyncIO(

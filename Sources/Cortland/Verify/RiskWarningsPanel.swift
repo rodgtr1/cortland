@@ -190,9 +190,10 @@ final class RiskWarningsPanel: NSObject, NSWindowDelegate {
     @objc private func ignoreChosen(_ sender: NSMenuItem) {
         guard shown.indices.contains(sender.tag),
               let scope = (sender.representedObject as? String).flatMap(RiskScope.init(rawValue:)) else { return }
-        let error = RiskCenter.shared.ignore(paneID: paneID, fingerprint: shown[sender.tag].finding.fingerprint, scope: scope)
-        errorLabel.stringValue = error.map { "Couldn't ignore it: \($0)" } ?? ""
-        errorLabel.isHidden = error == nil
+        RiskCenter.shared.ignore(paneID: paneID, fingerprint: shown[sender.tag].finding.fingerprint, scope: scope) { [weak self] error in
+            self?.errorLabel.stringValue = error.map { "Couldn't ignore it: \($0)" } ?? ""
+            self?.errorLabel.isHidden = error == nil
+        }
     }
 
     @objc private func closeClicked() {

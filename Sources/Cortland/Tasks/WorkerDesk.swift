@@ -621,7 +621,7 @@ extension AutomationCoordinator {
 
     /// A worker's pane is open here, or cortlandd runs it with none.
     private func isOpenWorker(_ paneID: UUID) -> Bool {
-        pane(paneID) != nil || headless[paneID] != nil
+        pane(paneID) != nil || headless[paneID]?.ended == false
     }
 
     /// `task` and its workers for the Agents panel.

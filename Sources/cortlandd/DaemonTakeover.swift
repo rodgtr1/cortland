@@ -207,6 +207,7 @@ extension DaemonServer {
         // What panes on no task sent: the new cortlandd keeps them until their next turn.
         handoffSlots["proofs"] = paneProofs.isEmpty ? nil : paneProofsJSON()
         handoffSlots["queue"] = queueHandoffJSON()
+        obj["risk"] = riskHandoffJSON()
         for key in handoffSlotKeys { if let slot = handoffSlots[key] { obj[key] = slot } }
         return obj
     }
@@ -541,6 +542,7 @@ extension DaemonServer {
             }
             sessionApprovals[pane] = grants
         }
+        restoreRisk(state["risk"]?.objectValue ?? [:])
         nextApprovalId = max(nextApprovalId, state["nextApprovalId"]?.intValue ?? 1)
 
         // The hooks waiting on approvals: their connections are this daemon's now.

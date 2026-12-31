@@ -1,3 +1,4 @@
+import CortlandDaemonProtocol
 import CryptoKit
 import Foundation
 
@@ -18,6 +19,30 @@ public struct RiskBaseline: Equatable, Sendable {
     public var hooks = RiskHooksState()
 
     public init() {}
+}
+
+extension RiskBaseline: Codable {
+    enum CodingKeys: String, CodingKey { case commit, headMoves, tips, hooks }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        commit = try c.decodeIfPresent(String.self, forKey: .commit) ?? ""
+        headMoves = try c.decodeIfPresent(Int.self, forKey: .headMoves) ?? -1
+        if let tips = try c.decodeIfPresent([String: String].self, forKey: .tips) {
+            hasTips = true
+            self.tips = tips
+        }
+        hooks = try c.decodeIfPresent(RiskHooksState.self, forKey: .hooks) ?? RiskHooksState()
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(commit, forKey: .commit)
+        try c.encode(headMoves, forKey: .headMoves)
+        if hasTips { try c.encode(tips, forKey: .tips) }
+        if hooks.ok { try c.encode(hooks, forKey: .hooks) }
+    }
 }
 
 /// What a turn that ended did. No root: it wasn't scanned (no snapshot).
@@ -64,6 +89,32 @@ public struct RiskWarning: Equatable, Sendable {
 
     /// Every category but weakened tests moves its agent up and is in the badge.
     public var countsAsNeedingYou: Bool { RiskTurn.countsAsNeedingYou(finding.category) }
+}
+
+extension RiskWarning: Codable {
+    enum CodingKeys: String, CodingKey { case root, repository, commit, head, headMoves, ignored }
+
+    /// Fails for a rule this version doesn't know (`RiskFinding`).
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(finding: try RiskFinding(from: decoder), root: try c.decode(String.self, forKey: .root),
+                  repository: try c.decodeIfPresent(String.self, forKey: .repository) ?? "",
+                  commit: try c.decodeIfPresent(String.self, forKey: .commit) ?? "",
+                  head: try c.decodeIfPresent(String.self, forKey: .head) ?? "",
+                  headMoves: try c.decodeIfPresent(Int.self, forKey: .headMoves) ?? -1,
+                  ignored: try c.decodeIfPresent(Bool.self, forKey: .ignored) ?? false)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try finding.encode(to: encoder)
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(root, forKey: .root)
+        try c.encode(repository, forKey: .repository)
+        try c.encode(commit, forKey: .commit)
+        try c.encode(head, forKey: .head)
+        try c.encode(headMoves, forKey: .headMoves)
+        if ignored { try c.encode(true, forKey: .ignored) }
+    }
 }
 
 public enum RiskTurn {
@@ -338,6 +389,8 @@ public final class RiskAlarm {
         public var hooks: [String: RiskHooksState] = [:]
         /// Its last turn's snapshot.
         public var lastCommit = ""
+        /// cortlandd, which scans it, has the alarm off.
+        public var off = false
     }
 
     public let store: RiskIgnoreStore
@@ -361,6 +414,51 @@ public final class RiskAlarm {
     public func knows(_ key: String) -> Bool { sessions[key] != nil }
     public func forget(_ key: String) { sessions[key] = nil }
 
+    // MARK: - Between cortlandd and the window
+
+    /// A session as cortlandd tells the window and the next cortlandd:
+    /// `{warnings, turn, hooks?, off?}`, rules, paths and hashes only. Nil
+    /// when nothing is known of it.
+    public func save(_ key: String) -> [String: JSONValue]? {
+        guard let s = sessions[key] else { return nil }
+        var out: [String: JSONValue] = ["warnings": .array(s.warnings.map(RiskJSON.encode)), "turn": .string(s.lastCommit)]
+        if !s.hooks.isEmpty { out["hooks"] = .object(s.hooks.mapValues(RiskJSON.encode)) }
+        if !enabled || s.off { out["off"] = .bool(true) }
+        return out
+    }
+
+    /// Replaces what's known of a session with what `save` gave.
+    /// `[alarm] enabled` here still counts; `off` is the other side's.
+    public func restore(_ key: String, _ saved: [String: JSONValue], othersOff: Bool = false) {
+        var s = Self.session(saved)
+        s.off = othersOff && saved["off"]?.boolValue == true
+        mark(&s)
+        Self.tidy(&s)
+        sessions[key] = s
+        onChange?(key)
+    }
+
+    /// Adds the warnings `save` gave to those found here.
+    public func merge(_ key: String, _ saved: [String: JSONValue]) {
+        let theirs = Self.session(saved)
+        var s = sessions[key] ?? Session(lastCommit: theirs.lastCommit)
+        for w in theirs.warnings where !s.warnings.contains(where: { $0.root == w.root && $0.finding.fingerprint == w.finding.fingerprint }) {
+            s.warnings.append(w)
+        }
+        s.hooks.merge(theirs.hooks) { mine, _ in mine }
+        mark(&s)
+        Self.tidy(&s)
+        guard sessions[key] != s else { return }
+        sessions[key] = s
+        onChange?(key)
+    }
+
+    private static func session(_ saved: [String: JSONValue]) -> Session {
+        Session(warnings: (saved["warnings"]?.arrayValue ?? []).compactMap { RiskJSON.decode(RiskWarning.self, $0) },
+                hooks: (saved["hooks"]?.objectValue ?? [:]).compactMapValues { RiskJSON.decode(RiskHooksState.self, $0) },
+                lastCommit: saved["turn"]?.stringValue ?? "")
+    }
+
     /// Adds what a turn did. Then look again at the older warnings
     /// (`rechecks(for:except:)`).
     public func turnEnded(key: String, scan: RiskTurnScan) {
@@ -368,6 +466,7 @@ public final class RiskAlarm {
         var s = sessions[key] ?? Session()
         let before = s
         s.lastCommit = scan.commit
+        s.off = false
         mark(&s)
         for f in scan.findings {
             if s.warnings.contains(where: { $0.root == scan.root && $0.finding.fingerprint == f.fingerprint }) { continue }
@@ -431,7 +530,7 @@ public final class RiskAlarm {
 
     /// Not ignored, most serious first.
     public func shown(_ key: String) -> [RiskWarning] {
-        guard enabled, let s = sessions[key] else { return [] }
+        guard enabled, let s = sessions[key], !s.off else { return [] }
         func seriousness(_ w: RiskWarning) -> Int {
             switch w.finding.category {
             case .secret: return 0
@@ -456,11 +555,17 @@ public final class RiskAlarm {
     /// Ignores a shown warning, by fingerprint, at `scope`. Throws, keeping
     /// the warning, when that can't be saved or it's no longer shown.
     public func ignore(key: String, fingerprint: String, scope: RiskScope) throws(RiskIgnoreStore.Failure) {
+        let w = try warning(key: key, fingerprint: fingerprint)
+        try store.add(repository: w.repository, finding: w.finding, scope: scope)
+        refilter()
+    }
+
+    /// The shown warning with this fingerprint.
+    public func warning(key: String, fingerprint: String) throws(RiskIgnoreStore.Failure) -> RiskWarning {
         guard let w = shown(key).first(where: { $0.finding.fingerprint == fingerprint }) else {
             throw .message("That warning has changed or is gone.")
         }
-        try store.add(repository: w.repository, finding: w.finding, scope: scope)
-        refilter()
+        return w
     }
 
     public func removeIgnore(repository: String, id: String) throws(RiskIgnoreStore.Failure) {
@@ -512,5 +617,16 @@ public final class RiskAlarm {
         }
         let used = Set(s.warnings.filter { $0.finding.category == .gitHook }.map(\.commit))
         s.hooks = s.hooks.filter { used.contains($0.key) }
+    }
+}
+
+/// Codable values as the protocol's JSON.
+public enum RiskJSON {
+    public static func encode(_ value: some Encodable) -> JSONValue {
+        (try? JSONEncoder().encode(value)).flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) } ?? .null
+    }
+
+    public static func decode<T: Decodable>(_ type: T.Type, _ json: JSONValue) -> T? {
+        (try? JSONEncoder().encode(json)).flatMap { try? JSONDecoder().decode(type, from: $0) }
     }
 }

@@ -136,12 +136,14 @@ nonisolated enum AgentInbox {
         })
     }
 
-    /// How many headless workers need the person for their checks.
-    static func headlessNeedsYou(_ workers: [HeadlessWorker]) -> Int {
+    /// How many headless workers need the person, for their checks or for a
+    /// risky change warning that counts (`risky`).
+    static func headlessNeedsYou(_ workers: [HeadlessWorker], risky: Set<UUID> = []) -> Int {
         let fixing = checkoutsBeingFixed(workers)
         return workers.filter { w in
-            let b = withChecks(bucket(state: w.state, approvalWaiting: false, commandFailed: false),
-                               checks: w.checks, beingFixed: fixing)
+            let b = withRisk(withChecks(bucket(state: w.state, approvalWaiting: false, commandFailed: false),
+                                        checks: w.checks, beingFixed: fixing),
+                             counts: risky.contains(w.paneID))
             return b == .failed || b == .approval
         }.count
     }

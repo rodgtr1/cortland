@@ -53,7 +53,8 @@ private final class BackgroundJob<T>: @unchecked Sendable {
 
 extension DaemonServer {
     /// Runs `work` on a thread, then `done` with its result on the loop.
-    func inBackground<T>(_ work: @escaping () -> T, _ done: @escaping (T) -> Void) {
+    /// `queue` keeps work that mustn't overlap in order; it has to be serial.
+    func inBackground<T>(on queue: DispatchQueue? = nil, _ work: @escaping () -> T, _ done: @escaping (T) -> Void) {
         let inbox = background
         if !inbox.registered {
             inbox.kq = kq
@@ -61,7 +62,7 @@ extension DaemonServer {
             inbox.registered = true
         }
         let job = BackgroundJob(work, done)
-        inbox.queue.async {
+        (queue ?? inbox.queue).async {
             job.result = job.work()
             inbox.deliver {
                 if let result = job.result { job.done(result) }

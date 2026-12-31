@@ -137,6 +137,22 @@ final class Session {
     /// cortlandd runs its checks (`ownsChecks`).
     var paneless = false
 
+    // The risky change alarm (DaemonRisk.swift).
+    /// The turn under way, when cortlandd scans it.
+    var riskTurn: RiskTurnWatch?
+    /// Turns that ended and aren't scanned yet.
+    var riskEnded: [RiskTurnWatch] = []
+    /// Scans and looks again under way.
+    var riskJobs = 0
+    /// A window has it in a tab, and scans it.
+    var riskInWindow = false
+    var riskKeep: RiskKeep?
+    /// Someone saw how it ended.
+    var riskLooked = false
+
+    /// A window lists it as a worker with no pane.
+    var isHeadless: Bool { meta["headless"]?.boolValue == true }
+
     /// The end of a paneless session's output while no hook has reported,
     /// read for a question it asks first (`noticePromptBeforeHooks`).
     var promptTail = Data()
@@ -487,6 +503,12 @@ final class DaemonServer {
     /// one it shows (WindowAttach `headlessChecks`).
     var windowHeadlessChecks = false
 
+    // The risky change alarm for sessions with no pane (DaemonRisk.swift).
+    lazy var risk = RiskAlarm(store: RiskIgnoreStore(
+        path: (daemonHomeDirectory() as NSString).appendingPathComponent(".config/cortland/risk-ignores.json")))
+    /// By checkout.
+    var riskQueues: [String: DispatchQueue] = [:]
+
     /// Children whose NOTE_EXIT arrived before waitpid could reap them.
     var unreaped: Set<pid_t> = []
     /// Killed sessions: hung up, then SIGKILLed at `killAt` if still alive. `reaped`
@@ -516,6 +538,7 @@ final class DaemonServer {
     init(configuration: Configuration) {
         config = configuration
         _ = fcntl(kq, F_SETFD, FD_CLOEXEC)
+        startRisk()
     }
 
     // MARK: - Listening
@@ -1044,7 +1067,14 @@ final class DaemonServer {
         if let exit = session.exit {
             send(.exited(code: exit.code), to: client)
             // A client lost during the replay leaves the session for the next attach.
-            if !client.closed, !client.gone { destroy(session, paneStillOpen: windowClient != nil) }
+            guard !client.closed, !client.gone else { return }
+            session.riskLooked = true
+            if riskHolds(session) {
+                forget(session.id)
+                session.client = nil
+            } else {
+                destroy(session, paneStillOpen: windowClient != nil)
+            }
             return
         }
         updateFlow(session)
@@ -1206,6 +1236,7 @@ final class DaemonServer {
         var reads = 0
         while reads < 8, readOutput(session) { reads += 1 }
         endActivity(session)
+        riskTurnEnded(session)
         // Nobody is left to fix anything.
         dropChecks(session, ended: true)
         session.pid = 0
@@ -1222,29 +1253,42 @@ final class DaemonServer {
         onWorkerSessionExited(session, exitCode: Int(code))
         queueNewLeadGone(session.paneId)
         resolveOutputWaitersOnClose(sessionId: session.id)
-        pushStateEvent([
-            "kind": .string("session_exited"),
-            "sessionId": .string(session.id),
-            "paneId": .string(session.paneId),
-            "exitCode": .number(Double(code)),
-        ])
+        let kept = riskKeepsEnded(session)
+        pushExited(session, code: code)
 
         if let client = session.client {
             send(.exited(code: code), to: client)
         }
         // Still attached after that send, so the client has been told.
-        if session.client != nil || config.exitedTTL == 0 {
+        if (session.client != nil && !kept) || config.exitedTTL == 0 {
             // When a window is attached, the pane remains on screen until the
             // window explicitly sends `pane_closed`; don't emit "closed" yet.
             let paneStillOpen = (session.client != nil && windowClient != nil)
             destroy(session, paneStillOpen: paneStillOpen)
             return
         }
+        if session.client != nil {  // the agent view showed it end
+            session.riskLooked = true
+            forget(session.id)
+            session.client = nil
+        }
         session.exit = (code, now())
         queueLeadChanged(session)
         // Kept up to a day for a window to show how it ended: its last
         // output, not the whole replay (up to 4 MB, for each of 64).
         session.replay.keepLast(Self.exitedReplayBytes)
+    }
+
+    /// `kept`: the window goes on listing it (`riskKeep`).
+    func pushExited(_ session: Session, code: Int32) {
+        var event: [String: JSONValue] = [
+            "kind": .string("session_exited"),
+            "sessionId": .string(session.id),
+            "paneId": .string(session.paneId),
+            "exitCode": .number(Double(code)),
+        ]
+        if session.riskKeep != nil { event["kept"] = .bool(true) }
+        pushStateEvent(event)
     }
 
     private func pruneExited() {
@@ -1290,6 +1334,7 @@ final class DaemonServer {
         if wasPresent {
             endActivity(session)
             dropChecks(session, ended: true)
+            risk.forget(session.id)
             checksShown[session.paneId] = nil
             checksProgress[session.paneId] = nil
             resolveStatusWaiters(sessionId: session.id, newState: nil, closed: true)
