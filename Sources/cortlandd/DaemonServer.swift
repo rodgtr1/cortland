@@ -125,6 +125,9 @@ final class Session {
     /// Mail Cortland typed into the input box and couldn't confirm was sent;
     /// nil when there's none. Later mail never lands on it.
     var mailLeftover: MailLeftover?
+    /// Counts up whenever text may have come into its input box, the person's
+    /// or mail's: the same number later means none did (`queueUnsentClear`).
+    var boxChanges = 0
     /// The agent showed a prompt since its last turn ended: keys may have
     /// answered it (or the next one), so they don't say what its box holds.
     var promptInTurn = false
@@ -383,6 +386,8 @@ final class DaemonServer {
     /// (DaemonQueueNewLead.swift).
     var newLeads: [String: QueueNewLead] = [:]
     var newLeadsWatched = false
+    /// The briefs of new leads whose start failed: a pane that opens for one is closed.
+    var failedNewLeads: Set<String> = []
     /// Queue work due at a time (ms): a reviewer's pane closing after its verdict.
     var queueLater: [(at: Int, work: () -> Void)] = []
     var sessionAutoApprove = false
@@ -1005,6 +1010,7 @@ final class DaemonServer {
             "meta": .object(session.meta),
         ])
         reloadOpenTasksFromSessions()
+        queueNewLeadOpened(session)
     }
 
     private func handleAttach(_ request: AttachRequest, from client: Client) {

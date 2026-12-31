@@ -12,6 +12,7 @@ struct QueueNewLead {
     /// Empty until the window opened it.
     var pane = ""
     var dir = ""
+    var brief: String { dir + "/brief.md" }
     /// The sandbox it must have; empty when the old lead had none.
     var workspace = ""
     var since = ""
@@ -182,7 +183,7 @@ extension DaemonServer {
         queueChanged(root)
 
         let dir = n.dir
-        let brief = dir + "/brief.md"
+        let brief = n.brief
         inBackground({ () -> (ok: Bool, discussion: Bool) in
             guard (try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
                                                             attributes: [.posixPermissions: 0o700])) != nil else { return (false, false) }
@@ -192,8 +193,8 @@ extension DaemonServer {
             return (Self.save(Queue.newLeadBrief(units, discussionPath: found ? path : ""), to: brief), found)
         }) { [weak self] written in
             guard let self, self.newLeads[key] != nil else { return }
-            func failed(_ why: String) {
-                self.queueForgetNewLead(key)
+            func failed(_ why: String, noWindow: Bool = false) {
+                self.queueNewLeadFailed(key, noWindow: noWindow)
                 self.replyControl(client, ipcFail(why))
             }
             guard written.ok else { return failed("Couldn't write the new lead's brief") }
@@ -211,7 +212,8 @@ extension DaemonServer {
                 let pane = (resp["result"]?.objectValue?["pane"]?.objectValue?["pane_id"]?.stringValue ?? "").lowercased()
                 guard resp["ok"]?.boolValue == true, !pane.isEmpty else {
                     let why = resp["error"]?.stringValue ?? ""
-                    return failed(cant(why.isEmpty ? "the window didn't say which" : why))
+                    return failed(cant(why.isEmpty ? "the window didn't say which" : why),
+                                  noWindow: resp["no_window"]?.boolValue == true)
                 }
                 n.pane = pane
                 n.since = Queue.now(ms: true)
@@ -239,6 +241,41 @@ extension DaemonServer {
         if !n.done { queueChanged(n.root) }
     }
 
+    /// Its start failed: the pane that may have opened for it goes first, then its files.
+    private func queueNewLeadFailed(_ key: String, noWindow: Bool = false) {
+        if handedOff { return }  // the new cortlandd has its pane, and cleans up (`queueRecoverNewLeads`)
+        guard let n = newLeads[key] else { return }
+        queueCloseFailedNewLead(n.brief, noWindow: noWindow)
+        queueForgetNewLead(key)
+    }
+
+    /// Closes what runs for this brief, now and later: its new lead's start failed.
+    private func queueCloseFailedNewLead(_ brief: String, noWindow: Bool) {
+        failedNewLeads.insert(brief)
+        for s in Array(sessions.values) where s.exit == nil && Queue.startsNewLead(s.launchArgv, briefPath: brief) {
+            queueCloseStrayLead(s, noWindow: noWindow)
+        }
+    }
+
+    /// A pane opened: one for a new lead whose start had failed by then is closed.
+    func queueNewLeadOpened(_ s: Session) {
+        if failedNewLeads.contains(where: { Queue.startsNewLead(s.launchArgv, briefPath: $0) }) {
+            queueCloseStrayLead(s, noWindow: false)
+        }
+    }
+
+    /// The window there now may not be the one that opened it: what it doesn't close, ends here.
+    private func queueCloseStrayLead(_ s: Session, noWindow: Bool) {
+        let pane = s.paneId
+        DaemonLog.write("queue: closed pane \(pane): it opened for a new lead whose start failed")
+        guard !noWindow, windowClient != nil, s.client != nil else { return destroy(s) }
+        forwardToWindow(nil, request: ["action": .string("pane_close"), "pane_id": .string(pane), "force": .bool(true)],
+                        callerPane: nil) { [weak self] _ in
+            guard let self, let s = self.findSession(paneId: pane) else { return }
+            self.destroy(s)
+        }
+    }
+
     /// A pane closed, or its program ended: a new lead's files go with it.
     func queueNewLeadGone(_ pane: String) {
         if handedOff { return }  // the new cortlandd has its pane
@@ -251,8 +288,10 @@ extension DaemonServer {
         for (key, found) in newLeads where !found.done && !found.pane.isEmpty {
             var n = found
             guard let s = findSession(paneId: n.pane), s.exit == nil else {
-                if findSession(paneId: n.pane) != nil || currentEpochMs() - n.openedMs > Self.newLeadAppearMs {
+                if findSession(paneId: n.pane) != nil {
                     queueForgetNewLead(key)
+                } else if currentEpochMs() - n.openedMs > Self.newLeadAppearMs {
+                    queueNewLeadFailed(key)
                 } else {
                     waiting = true
                 }
@@ -312,6 +351,8 @@ extension DaemonServer {
         for key in (try? FileManager.default.contentsOfDirectory(atPath: base)) ?? [] {
             var n = QueueNewLead(dir: base + "/" + key)
             guard !n.pane.isEmpty, let s = findSession(paneId: n.pane), s.exit == nil else {
+                // None on record: it was still opening, and whoever asked was told it failed.
+                if n.pane.isEmpty { queueCloseFailedNewLead(n.brief, noWindow: true) }
                 try? FileManager.default.removeItem(atPath: n.dir)
                 continue
             }

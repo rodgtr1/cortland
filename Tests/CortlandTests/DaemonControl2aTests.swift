@@ -750,7 +750,7 @@ final class DaemonControl2aTests: XCTestCase {
         }
 
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { controller }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationCreateNewTab(workingDirectory: String?) {}
         func automationOpenFile(_ url: URL) {}
         func automationSetActiveTabAgentState(_ state: AgentState) {}
         func workingDirectory(forPane paneID: UUID?) -> String? { nil }

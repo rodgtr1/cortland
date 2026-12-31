@@ -345,7 +345,7 @@ final class CloseConfirmationTests: XCTestCase {
         var telemetryRates: [String: TelemetryRate] { [:] }
         let controller = PaneSplitController(config: Config())
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { controller }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationCreateNewTab(workingDirectory: String?) {}
         func automationOpenFile(_ url: URL) {}
         func automationSetActiveTabAgentState(_ state: AgentState) {}
         var shouldAutoApproveEdits: Bool { false }
@@ -440,28 +440,25 @@ final class CloseConfirmationTests: XCTestCase {
         XCTAssertEqual(closing(coordinator.leads(closing: tab), target: "tab")?.informativeText, today)
     }
 
-    /// In the alert as it runs: the button Return presses (AppKit's default
-    /// one; it takes the key only in the active app), and the one Escape,
-    /// really pressed, answers with.
+    private final class Pressed: NSObject {
+        var title: String?
+        @objc func press(_ button: NSButton) { title = button.title }
+    }
+
+    /// The button Return presses (AppKit's default one; it takes the key only
+    /// in the active app), and the one Escape, really pressed, presses. The
+    /// alert is laid out as runModal does it but never shown: it would flash
+    /// on the screen of whoever is logged in.
     private func keys(in confirmation: CloseConfirmation?) throws -> [String?] {
         let alert = MainWindowController.alert(for: try XCTUnwrap(confirmation))
-        var byReturn: String?
-        let press = Timer(timeInterval: 0.05, repeats: false) { _ in
-            MainActor.assumeIsolated {
-                byReturn = alert.window.defaultButtonCell?.title
-                if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-                                            windowNumber: alert.window.windowNumber, context: nil, characters: "\u{1B}",
-                                            charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53) {
-                    _ = alert.window.performKeyEquivalent(with: e)
-                }
-            }
-        }
-        let giveUp = Timer(timeInterval: 2, repeats: false) { _ in MainActor.assumeIsolated { NSApp.abortModal() } }
-        for t in [press, giveUp] { RunLoop.main.add(t, forMode: .common) }
-        let answer = alert.runModal()
-        giveUp.invalidate()
-        let index = answer.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-        return [byReturn, alert.buttons.indices.contains(index) ? alert.buttons[index].title : nil]
+        alert.layout()
+        let pressed = Pressed()
+        for b in alert.buttons { (b.target, b.action) = (pressed, #selector(Pressed.press(_:))) }
+        let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                    windowNumber: alert.window.windowNumber, context: nil, characters: "\u{1B}",
+                                                    charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53))
+        _ = alert.window.performKeyEquivalent(with: escape)
+        return [alert.window.defaultButtonCell?.title, pressed.title]
     }
 
     func testReturnAndEscapeCancelClosingALead() throws {

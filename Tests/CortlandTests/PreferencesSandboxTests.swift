@@ -69,6 +69,28 @@ final class PreferencesSandboxTests: XCTestCase {
         XCTAssertEqual(saved.extraReadWrite, ["~/notes"])
     }
 
+    func testApprovalsHelpNamesTheMenuItemAndFits() throws {
+        let preferences = PreferencesWindowController(config: Config())
+        defer { preferences.close() }
+        let tabs = try XCTUnwrap(preferences.window?.contentViewController as? NSTabViewController)
+        let index = try XCTUnwrap(tabs.tabViewItems.firstIndex { $0.label == "Approvals" })
+        tabs.selectedTabViewItemIndex = index
+        let view = try XCTUnwrap(tabs.tabViewItems[index].viewController?.view)
+        view.layoutSubtreeIfNeeded()
+        let help = try XCTUnwrap(SidebarPanelFixtures.all(view, NSTextField.self).first {
+            $0.stringValue.hasSuffix("for this session only, choose View > Auto-approve Agent Edits.")
+        })
+        let shown = help.intrinsicContentSize.height
+        help.maximumNumberOfLines = 0
+        XCTAssertEqual(shown, help.intrinsicContentSize.height, "none of it is cut off")
+
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: rep) }
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-preferences-approvals")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: folder.appendingPathComponent("approvals.png"))
+    }
+
     func testAutoApproveIsOnWhenTheConfigDoesNotSay() throws {
         let preferences = PreferencesWindowController(config: Config.load(from: path))
         defer { preferences.close() }
@@ -129,7 +151,6 @@ final class PreferencesSandboxTests: XCTestCase {
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        window.orderFront(nil)
         func click(_ sandbox: PaneLaunch.SandboxState) throws -> String {
             let header = PaneHeaderView()
             header.frame = NSRect(x: 0, y: 200, width: 600, height: PaneHeaderView.height)
@@ -138,7 +159,7 @@ final class PreferencesSandboxTests: XCTestCase {
             header.update(shortID: "1", name: nil, fullID: "x", sandbox: sandbox)
             header.layoutSubtreeIfNeeded()
             try XCTUnwrap(SidebarPanelFixtures.all(header, NSButton.self).first).performClick(nil)
-            let view = try XCTUnwrap(header.sandboxPopover?.contentViewController?.view)
+            let view = try XCTUnwrap(header.sandboxPopover?.unseenContent)
             let text = try XCTUnwrap(SidebarPanelFixtures.all(view, NSTextField.self).first)
             XCTAssertGreaterThanOrEqual(text.frame.width, 380)
             XCTAssertGreaterThanOrEqual(view.frame.height, text.intrinsicContentSize.height, "all of it shows")

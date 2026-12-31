@@ -256,6 +256,10 @@ for line in sys.stdin:
         processes.append(p)
         if let old { try waitUntil("the old cortlandd hands over") { !old.isRunning } }
         try waitUntil("cortlandd listens") { DaemonSocket.isControlSocketAlive(self.controlSocketPath) }
+        try attachWindow()
+    }
+
+    private func attachWindow() throws {
         let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
         windows.append(client)
         try client.hello()
@@ -1167,6 +1171,110 @@ for line in sys.stdin:
         try waitUntil("the message is typed") { self.leadTyped(leadPane).contains("Second message.") }
     }
 
+    /// What cortlandd knows of the item's box as the person looks, and their "it's empty".
+    private func look(_ repo: URL, _ id: String) throws -> (seen: String, draft: Bool) {
+        let r = try ipc(["action": "queue_unsent_clear", "id": id, "look": true, "cwd": repo.path])["result"] as? [String: Any]
+        return (try XCTUnwrap(r?["seen"] as? String), try XCTUnwrap(r?["draft"] as? Bool))
+    }
+
+    private func sayEmpty(_ repo: URL, _ id: String, seen: String? = nil) throws -> [String: Any] {
+        var r: [String: Any] = ["action": "queue_unsent_clear", "id": id, "cwd": repo.path]
+        r["seen"] = seen
+        return try ipc(r)
+    }
+
+    private func assertRefused(_ reply: [String: Any], _ pane: String, line: UInt = #line) {
+        XCTAssertEqual(reply["ok"] as? Bool, false, "\(reply)", line: line)
+        let error = reply["error"] as? String ?? ""
+        XCTAssertTrue(error.hasPrefix("Text may have come into pane "), error, line: line)
+        XCTAssertTrue(error.hasSuffix("'s input box since you looked at it. Look again, then say it's empty."), error, line: line)
+    }
+
+    private func assertCleared(_ reply: [String: Any], line: UInt = #line) {
+        XCTAssertEqual((reply["result"] as? [String: Any])?["cleared"] as? Bool, true, "\(reply)", line: line)
+    }
+
+    func test_unsentClearKeepsNewText() throws {
+        try startDaemon(env: ["CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("silent")
+        let id = try addLed(repo, lead: leadPane)
+        let pane = try startAndAsk(repo, id)
+        try waitUntil("the lead has the question") { self.leadTyped(leadPane).contains("Which colour") }
+        try typing(pane, unsent: true)
+        setLeadMode("answer")
+        XCTAssertEqual(try ctl(["send", leadPane, "Please answer."], in: repo).code, 0)
+        try waitUntil("the answer waits on you") { self.item(repo, id).unsent == "answer" }
+        XCTAssertEqual(try show(repo, id)["unsent_stage"] as? String, "held")
+        let note = item(repo, id).unsentNote
+
+        // Without a look, your own typing may be there.
+        assertRefused(try sayEmpty(repo, id), pane)
+        let first = try look(repo, id)
+        XCTAssertTrue(first.draft)
+        let parts = first.seen.split(separator: ":").map(String.init)
+        XCTAssertEqual(parts.count, 3, first.seen)
+        XCTAssertEqual(parts.first, String(processes[0].processIdentifier))
+        XCTAssertEqual(try look(repo, id).seen, first.seen, "a look changes nothing")
+
+        // Text since the look, as the window says it, then as keys alone.
+        try typing(pane, unsent: true)
+        try waitUntil("the window's word counts") { try self.look(repo, id).seen != first.seen }
+        assertRefused(try sayEmpty(repo, id, seen: first.seen), pane)
+        leadSessions[pane] = parts[1]
+        let second = try look(repo, id).seen
+        try press(pane, Array("x".utf8))
+        try waitUntil("the key counts") { try self.look(repo, id).seen != second }
+        assertRefused(try sayEmpty(repo, id, seen: second), pane)
+        XCTAssertEqual(item(repo, id).unsentNote, note, "nothing changed")
+        usleep(1_500_000)
+        XCTAssertFalse(workerTyped(pane).contains("Use blue."))
+
+        // You look again and clear it: that brings no text in. Typed once.
+        let third = try look(repo, id).seen
+        try press(pane, [0x15])
+        try XCTUnwrap(window).send(.windowUpdate(["kind": .string("typing_state"), "paneId": .string(pane), "typed": .bool(true),
+                                                  "hasUnsentInput": .bool(true), "mayAddText": .bool(false)]))
+        usleep(300_000)
+        XCTAssertEqual(try look(repo, id).seen, third)
+        assertCleared(try sayEmpty(repo, id, seen: third))
+        try waitUntil("the worker got the answer") { self.workerTyped(pane).contains("Use blue.") }
+        usleep(1_500_000)
+        XCTAssertEqual(workerTyped(pane).components(separatedBy: "Use blue.").count, 2, workerTyped(pane))
+        XCTAssertEqual(item(repo, id).unsent, "")
+        XCTAssertEqual(try look(repo, id).seen, "", "no pane to look at")
+    }
+
+    func testAnUnconfirmedMessageIsNeverTypedAgainOnceYouSayTheBoxIsEmpty() throws {
+        try startDaemon(env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("ignore")
+        let id = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("it may sit unsent") { self.item(repo, id).unsent == "question" }
+        XCTAssertEqual(try show(repo, id)["unsent_stage"] as? String, "unconfirmed")
+        // Cortland's own typing counted.
+        let before = try look(repo, id)
+        XCTAssertTrue(before.draft)
+        XCTAssertFalse(before.seen.hasSuffix(":0"), before.seen)
+        try press(leadPane, Array("x".utf8))
+        try waitUntil("the key counts") { try self.look(repo, id).seen != before.seen }
+        assertRefused(try sayEmpty(repo, id, seen: before.seen), leadPane)
+        XCTAssertEqual(item(repo, id).unsent, "question")
+        // Deleted again: nothing new came in.
+        let again = try look(repo, id).seen
+        try press(leadPane, [0x7F])
+        usleep(300_000)
+        assertCleared(try sayEmpty(repo, id, seen: again))
+        setLeadMode("silent")
+        XCTAssertEqual(try ctl(["send", leadPane, "Second message."], in: repo).code, 0)
+        try waitUntil("later mail goes") { self.leadTyped(leadPane).contains("Second message.") }
+        usleep(1_500_000)
+        XCTAssertEqual(leadKeys(leadPane).count, 1, leadTyped(leadPane))
+    }
+
     // MARK: - A lead at work, and what Cortland left in its box
 
     /// The lead's turns named `turn` last until the hold says something else.
@@ -1627,15 +1735,25 @@ for line in sys.stdin:
     // MARK: - New lead
 
     /// The window, for New lead: it opens each tab it's asked for, as `sandboxRoot`
-    /// says, or refuses.
+    /// says, or refuses; or it goes, or says nothing, as `leaves` says.
     private final class NewLeadWindow: @unchecked Sendable {
+        enum Leaves { case afterOpening, beforeOpening, openedUnanswered }
+
         private let lock = NSLock()
         private var stopped = false
         private var asked: [[String: JSONValue]] = []
         private var refusal = ""
         private var root = ""
+        private var leaving: Leaves?
+        private var started: [Opened] = []
 
         var splits: [[String: JSONValue]] { lock.withLock { asked } }
+        /// The panes it opened.
+        var opened: [Opened] { lock.withLock { started } }
+        var leaves: Leaves? {
+            get { lock.withLock { leaving } }
+            set { lock.withLock { leaving = newValue } }
+        }
         var refuses: String {
             get { lock.withLock { refusal } }
             set { lock.withLock { refusal = newValue } }
@@ -1647,8 +1765,8 @@ for line in sys.stdin:
 
         func stop() { lock.withLock { stopped = true } }
 
-        /// `open` starts a pane with the command, and gives its id.
-        init(_ client: DaemonTestClient, open: @escaping ([String: JSONValue], String) throws -> String) {
+        /// `open` starts a pane with the command.
+        init(_ client: DaemonTestClient, open: @escaping ([String: JSONValue], String) throws -> Opened) {
             nonisolated(unsafe) let (client, open) = (client, open)
             Thread.detachNewThread { [self] in
                 while !lock.withLock({ stopped }) {
@@ -1659,8 +1777,12 @@ for line in sys.stdin:
                     var reply: [String: JSONValue] = ["ok": .bool(false), "error": .string(refuses)]
                     if request.request["action"]?.stringValue == "pane_split", request.peerPid == 0 {
                         lock.withLock { asked.append(request.request) }
-                        if refuses.isEmpty, let pane = try? open(request.request, sandboxRoot) {
-                            reply = ["ok": .bool(true), "result": .object(["pane": .object(["pane_id": .string(pane)])])]
+                        if leaves == .beforeOpening { return client.close() }
+                        if refuses.isEmpty, let new = try? open(request.request, sandboxRoot) {
+                            lock.withLock { started.append(new) }
+                            if leaves == .afterOpening { return client.close() }
+                            if leaves == .openedUnanswered { continue }
+                            reply = ["ok": .bool(true), "result": .object(["pane": .object(["pane_id": .string(new.pane)])])]
                         }
                     }
                     try? client.send(.forwardResponse(ForwardResponseMessage(reqId: request.reqId, response: reply)))
@@ -1669,9 +1791,21 @@ for line in sys.stdin:
         }
     }
 
+    private struct Opened {
+        var pane: String
+        var pid: pid_t
+        /// Its process is gone, not just its session.
+        var ended: Bool { kill(pid, 0) != 0 && errno == ESRCH }
+    }
+
     private func newLeadWindow() throws -> NewLeadWindow {
+        NewLeadWindow(try XCTUnwrap(windows.last), open: newLeadOpener())
+    }
+
+    /// Opens the pane a `pane_split` asks for, on a connection of its own.
+    private func newLeadOpener() -> ([String: JSONValue], String) throws -> Opened {
         let (socketPath, controlSocketPath, home) = (socketPath!, controlSocketPath!, root.path)
-        return NewLeadWindow(try XCTUnwrap(windows.last)) { split, sandboxRoot in
+        return { split, sandboxRoot in
             let pane = UUID().uuidString.lowercased()
             let argv = (split["command"]?.arrayValue ?? []).compactMap(\.stringValue)
             var meta: [String: JSONValue] = ["paneId": .string(pane), "tabId": .string(pane), "tabTitle": .string("Lead"),
@@ -1685,8 +1819,10 @@ for line in sys.stdin:
                 env: ["PATH=/usr/bin:/bin", "HOME=\(home)", "TERM=xterm", "CORTLAND_PANE_ID=\(pane)",
                       "CORTLAND_SOCKET_PATH=\(controlSocketPath)"],
                 replaceEnv: true, cols: 200, rows: 50, meta: meta)))
-            guard case .spawned(let spawned) = try client.next(), spawned.ok else { throw DaemonTestError("no pane") }
-            return pane
+            guard case .spawned(let spawned) = try client.next(), spawned.ok, let pid = spawned.pid else {
+                throw DaemonTestError("no pane")
+            }
+            return Opened(pane: pane, pid: pid_t(pid))
         }
     }
 
@@ -1959,5 +2095,114 @@ for line in sys.stdin:
         _ = try clickNewLead(repo, "qffff")
         try waitUntil("its files go") { self.newLeadFolder() == nil }
         XCTAssertEqual(item(repo, "qffff").lead, "gone-f")
+    }
+
+    /// The panes whose agents were told to read a new lead's brief, and still run.
+    private func runningNewLeads() throws -> Set<String> {
+        let client = DaemonTestClient(fd: try DaemonSocket.connect(socketPath))
+        defer { client.close() }
+        try client.hello()
+        try client.send(.list)
+        let list = try client.next { if case .sessionList(let l) = $0 { return l } else { return nil } }
+        return Set(list.sessions.filter { s in
+            !s.exited && (s.meta?["argv"]?.arrayValue ?? []).contains { $0.stringValue?.contains(newLeadsFolder) == true }
+        }.map(\.sessionId))
+    }
+
+    /// A repository with two items of gone leads, "qaaaa" and "qbbbb", the second
+    /// with a new lead that's reading, and an ordinary pane.
+    private func besideOthers() throws -> (repo: URL, other: String, folder: String, plain: String) {
+        let repo = try makeQueue()
+        try save(repo, "qaaaa", lead: "gone-a")
+        try save(repo, "qbbbb", lead: "gone-b")
+        let plain = try openLead()
+        let other = try opened(clickNewLead(repo, "qbbbb"))
+        try waitUntil("the other new lead leads") { self.item(repo, "qbbbb").lead == other }
+        return (repo, other, try XCTUnwrap(newLeadFolder()), plain)
+    }
+
+    /// Nothing is left of the failed start, the others are as they were, and New
+    /// lead works again.
+    private func assertCleanedUp(_ new: Opened, _ repo: URL, other: String, folder: String, plain: String) throws {
+        try waitUntil("its agent ends") { new.ended }
+        try waitUntil("only the other's folder is left") { self.newLeadFolder() == folder }
+        XCTAssertEqual(try runningNewLeads(), [other])
+        XCTAssertNotNil(agentState(plain), "an ordinary pane stays")
+        XCTAssertEqual(item(repo, "qaaaa").lead, "gone-a")
+        XCTAssertEqual(item(repo, "qbbbb").lead, other)
+        XCTAssertNil(try starting(repo, "qaaaa"))
+        XCTAssertNotNil(try starting(repo, "qbbbb"))
+        XCTAssertEqual(leadPane(try show(repo, "qaaaa"))?["new_lead"] as? Bool, true)
+
+        try attachWindow()
+        let window = try newLeadWindow()
+        defer { window.stop() }
+        let next = try opened(clickNewLead(repo, "qaaaa"))
+        try waitUntil("the next one leads") { self.item(repo, "qaaaa").lead == next }
+        XCTAssertEqual(try runningNewLeads(), [other, next])
+    }
+
+    func test_queueNewLeadEndsWhenItsWindowGoesAsItOpens() throws {
+        try startDaemon()
+        let window = try newLeadWindow()
+        defer { window.stop() }
+        let (repo, other, folder, plain) = try besideOthers()
+        window.leaves = .afterOpening
+        XCTAssertEqual(error(try clickNewLead(repo, "qaaaa")), "Couldn't open an agent's pane: No window attached")
+        try assertCleanedUp(try XCTUnwrap(window.opened.last), repo, other: other, folder: folder, plain: plain)
+    }
+
+    func test_queueNewLeadEndsWhenItOpensAfterItsWindowWent() throws {
+        try startDaemon()
+        let window = try newLeadWindow()
+        defer { window.stop() }
+        let (repo, other, folder, plain) = try besideOthers()
+        window.leaves = .beforeOpening
+        XCTAssertEqual(error(try clickNewLead(repo, "qaaaa")), "Couldn't open an agent's pane: No window attached")
+        XCTAssertEqual(newLeadFolder(), folder)
+        let late = try XCTUnwrap(window.splits.last)
+        try assertCleanedUp(try newLeadOpener()(late, ""), repo, other: other, folder: folder, plain: plain)
+
+        // Even once another window is there, which doesn't know the pane.
+        try attachWindow()
+        let another = try newLeadWindow()
+        defer { another.stop() }
+        let before = try runningNewLeads()
+        let later = try newLeadOpener()(late, "")
+        try waitUntil("its agent ends") { later.ended }
+        XCTAssertEqual(try runningNewLeads(), before)
+    }
+
+    func test_queueNewLeadRefusedLeavesNothingBehind() throws {
+        try startDaemon()
+        let window = try newLeadWindow()
+        defer { window.stop() }
+        let (repo, other, folder, plain) = try besideOthers()
+        window.refuses = "no room"
+        XCTAssertEqual(error(try clickNewLead(repo, "qaaaa")), "Couldn't open an agent's pane: no room")
+        XCTAssertEqual(newLeadFolder(), folder)
+        XCTAssertEqual(try runningNewLeads(), [other])
+        XCTAssertNotNil(agentState(plain))
+        XCTAssertEqual(item(repo, "qaaaa").lead, "gone-a")
+        XCTAssertNil(try starting(repo, "qaaaa"))
+    }
+
+    func test_queueNewLeadEndsWhenCortlanddIsReplacedAsItOpens() throws {
+        try startDaemon()
+        let window = try newLeadWindow()
+        defer { window.stop() }
+        let (repo, other, folder, plain) = try besideOthers()
+        window.leaves = .openedUnanswered
+        nonisolated(unsafe) let test = self
+        let answered = expectation(description: "the click is answered")
+        Thread.detachNewThread {
+            XCTAssertEqual(test.error((try? test.clickNewLead(repo, "qaaaa")) ?? [:]),
+                           "Couldn't open an agent's pane: cortlandd upgrading")
+            answered.fulfill()
+        }
+        try waitUntil("the pane opens") { window.opened.count == 2 }
+        try startDaemon(takeover: true)
+        wait(for: [answered], timeout: 20)
+        try assertCleanedUp(window.opened[1], repo, other: other, folder: folder, plain: plain)
     }
 }

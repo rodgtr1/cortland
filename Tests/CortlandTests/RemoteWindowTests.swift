@@ -246,7 +246,7 @@ final class RemoteWindowTests: XCTestCase {
         var activeAutomationTabID: UUID? { tabs.activeTab?.id }
         var telemetryRates: [String: TelemetryRate] { [:] }
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { nil }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { tabs.createNewTab(workingDirectory: workingDirectory) }
+        func automationCreateNewTab(workingDirectory: String?) { tabs.createNewTab(workingDirectory: workingDirectory) }
         func automationOpenFile(_ url: URL) {}
         func automationSetActiveTabAgentState(_ state: AgentState) {}
         var shouldAutoApproveEdits: Bool { false }

@@ -361,7 +361,7 @@ final class QueuePressTests: XCTestCase {
         let d = Daemon()
         d.items = [["id": "q1", "state": "review", "title": "One"]]
         let vc = panel(d)
-        windows.last?.orderFront(nil)
+        windows.last?.orderFrontUnseen()
         vc.openDrawer("q1")
         layOut(vc)
         let accept = try XCTUnwrap(buttons(vc.view.subviews.last!, "Accept").first)
@@ -388,7 +388,7 @@ final class QueuePressTests: XCTestCase {
         let d = Daemon()
         d.items = [["id": "q1", "state": "review", "title": "One"], ["id": "q2", "state": "review", "title": "Other"]]
         let vc = panel(d)
-        windows.last?.orderFront(nil)
+        windows.last?.orderFrontUnseen()
         var opened: [(menu: NSMenu, anchor: NSView)] = []
         vc.popUp = { opened.append(($0, $1)) }
         vc.openDrawer("q1")
@@ -452,7 +452,7 @@ final class QueuePressTests: XCTestCase {
             let d = Daemon()
             d.items = [draft("One")]
             let vc = panel(d, wide: wide)
-            windows.last?.orderFront(nil)
+            windows.last?.orderFrontUnseen()
             d.held = ["queue_ready"]
             try press(try XCTUnwrap(buttons(vc.view, "Mark ready").first)) {}
             layOut(vc)

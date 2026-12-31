@@ -531,7 +531,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         panel.prompt = "Open"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         finish()
-        _ = mainWindowController?.createNewTab(workingDirectory: url.path)
+        mainWindowController?.createNewTab(workingDirectory: url.path)
     }
 
     @objc private func recallSession() {
@@ -542,7 +542,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     @objc private func startAgent(_ sender: NSButton) {
         guard let agent = agent(forTag: sender.tag) else { return }
         finish()
-        _ = mainWindowController?.createNewTab(command: [AgentConnection.command(agent)])
+        mainWindowController?.createNewTab(command: [AgentConnection.command(agent)])
     }
 
     func windowWillClose(_ notification: Notification) {

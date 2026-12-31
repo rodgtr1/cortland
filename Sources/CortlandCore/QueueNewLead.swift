@@ -78,8 +78,15 @@ extension Queue {
            !argv.contains(where: { a in own.contains(a) || own.contains { $0.hasPrefix("--") && a.hasPrefix($0 + "=") } }) {
             argv += ["--session-id", sessionId]
         }
-        return argv + ["Read \(briefPath) whole: it's your brief, as the new lead of work in this repository's Cortland "
+        return argv + [newLeadPromptStart(briefPath) + "it's your brief, as the new lead of work in this repository's Cortland "
             + "queue. Do what it says."]
+    }
+
+    private static func newLeadPromptStart(_ briefPath: String) -> String { "Read \(briefPath) whole: " }
+
+    /// Whether `argv` is `newLeadArgv`'s for this very brief.
+    public static func startsNewLead(_ argv: [String], briefPath: String) -> Bool {
+        argv.contains { $0.hasPrefix(newLeadPromptStart(briefPath)) }
     }
 
     /// Where the new leads of the cortlandd on `controlSocket` have their

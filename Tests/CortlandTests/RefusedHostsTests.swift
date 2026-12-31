@@ -191,7 +191,6 @@ final class RefusedHostsTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        window.orderFront(nil)
         let state = PaneLaunch.SandboxState(root: "/tmp/w", allowNetwork: true, hosts: ["api.anthropic.com"], gitConfigProtected: true)
         let header = PaneHeaderView()
         header.frame = NSRect(x: 0, y: 200, width: 600, height: PaneHeaderView.height)
@@ -203,7 +202,7 @@ final class RefusedHostsTests: XCTestCase {
         XCTAssertEqual(badge.toolTip?.hasSuffix("\nClick to see the hosts it was refused."), true)
         badge.performClick(nil)
         defer { header.sandboxPopover?.close() }
-        let view = try XCTUnwrap(header.sandboxPopover?.contentViewController?.view)
+        let view = try XCTUnwrap(header.sandboxPopover?.unseenContent)
         let shown = SidebarPanelFixtures.all(view, NSTextField.self).filter { !($0.superview is NSButton) }.map(\.stringValue)
         XCTAssertEqual(Array(shown.dropFirst()), [
             "Hosts it was refused",
@@ -233,7 +232,6 @@ final class RefusedHostsTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        window.orderFront(nil)
         let header = PaneHeaderView()
         window.contentView?.addSubview(header)
         let many = (0..<50).map { RefusedHost(name: "h\($0).test", port: 443, count: 1, remedy: .line("allow_hosts = []", table: "[sandbox]")) }
@@ -242,7 +240,7 @@ final class RefusedHostsTests: XCTestCase {
                       refusals: Refusals(hosts: many))
         try XCTUnwrap(SidebarPanelFixtures.all(header, NSButton.self).first).performClick(nil)
         defer { header.sandboxPopover?.close() }
-        let scroll = try XCTUnwrap(header.sandboxPopover?.contentViewController?.view as? NSScrollView)
+        let scroll = try XCTUnwrap(header.sandboxPopover?.unseenContent as? NSScrollView)
         XCTAssertLessThanOrEqual(scroll.frame.height, 500)
         XCTAssertGreaterThan(try XCTUnwrap(scroll.documentView).frame.height, 1500)
     }
@@ -253,7 +251,7 @@ final class RefusedHostsTests: XCTestCase {
         var activeAutomationTabID: UUID? { nil }
         var telemetryRates: [String: TelemetryRate] { [:] }
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { nil }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationCreateNewTab(workingDirectory: String?) {}
         func automationOpenFile(_ url: URL) {}
         func automationSetActiveTabAgentState(_ state: AgentState) {}
         var shouldAutoApproveEdits: Bool { false }

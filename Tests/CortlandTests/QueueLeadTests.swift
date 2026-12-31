@@ -305,4 +305,16 @@ final class QueueLeadTests: XCTestCase {
             XCTAssertTrue(box.isEmpty, "\(clearing)")
         }
     }
+
+    /// Which keys count as text that may have come into the box since the
+    /// person looked at it: when in doubt, it may have.
+    func testWhichKeysMayBringTextIntoTheBox() {
+        let may = ["a", "é", "ls\r", "\u{1B}[200~hi\u{1B}[201~", "\t", "\u{0A}", "\u{10}", "\u{12}", "\u{16}", "\u{19}", "\u{1B}y",
+                   "\u{1B}[A", "\u{1B}OB", "\u{1B}[97u", "\u{1B}[97;2u", "\u{1B}[121;5u", "\u{1B}[13;2u", "\u{1B}[57400u", "\u{1B}[99~"]
+        for keys in may { XCTAssertTrue(TypedInput.mayAddText(ArraySlice(keys.utf8)), keys.debugDescription) }
+        let not = ["\r", "\u{03}", "\u{15}", "\u{17}", "\u{1B}", "\u{7F}", "\u{7F}\u{7F}", "\u{08}", "\u{01}", "\u{1B}[D", "\u{1B}OC",
+                   "\u{1B}[1;5D", "\u{1B}[3~", "\u{1B}[Z", "\u{1B}b", "\u{1B}\u{7F}", "\u{1B}[I", "\u{1B}[<0;1;1M", "\u{1B}[13u",
+                   "\u{1B}[27u", "\u{1B}[127;5u", "\u{1B}[117;5u", "\u{1B}[97;1:3u", "\u{1B}[57441u", ""]
+        for keys in not { XCTAssertFalse(TypedInput.mayAddText(ArraySlice(keys.utf8)), keys.debugDescription) }
+    }
 }

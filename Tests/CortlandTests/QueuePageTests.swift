@@ -576,6 +576,7 @@ final class QueuePageTests: XCTestCase {
             var clicked: [String] = []
             func notificationTabTitle(forPane paneID: UUID) -> String? { nil }
             func focusPaneFromNotification(paneID: UUID) {}
+            func showApprovalsFromNotification() {}
             func showQueueItemFromNotification(paneID: UUID?, root: String, item: String) { clicked = [root, item] }
         }
         _ = NSApplication.shared
