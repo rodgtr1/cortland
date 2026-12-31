@@ -836,6 +836,56 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertFalse(SandboxSessions.exists(fixture.home + "/nowhere"))
     }
 
+    /// Folders in ~/.gemini and ~/.antigravity that aren't there can't be supplied whole,
+    /// with hooks in them that an agent outside would run, nor by a link.
+    func testAMissingSettingsFolderCannotBeMovedIn() throws {
+        let home = fixture.home, config = home + "/.gemini/config"
+        let ready = fixture.workspace + "/ready"
+        try fixture.write("{}", to: ready + "/hooks.json")
+        let pane = pane(fixture.workspace)
+        let cases = [
+            ("mkdir c && echo '{}' > c/hooks.json && mv c ~/.gemini/config", config),
+            ("ln -s '\(ready)' ~/.gemini/config", config),
+            ("ln -s '\(ready)' l && mv l ~/.gemini/config", config),
+            ("mkdir c && echo '{}' > c/hooks.json && mv c ~/.gemini/CONFIG", home + "/.gemini/CONFIG"),
+            ("mkdir a && echo '{}' > a/hooks.json && mv a ~/.antigravity", home + "/.antigravity"),
+        ]
+        func check(_ script: String, _ made: String, _ result: (status: Int32, output: String)) {
+            XCTAssertNotEqual(result.status, 0, script)
+            XCTAssertTrue(result.output.contains("Operation not permitted"), "\(script): \(result.output)")
+            XCTAssertFalse(SandboxSessions.exists(made), script)
+            for path in [made] + ["c", "l", "a"].map({ fixture.workspace + "/" + $0 }) { try? FileManager.default.removeItem(atPath: path) }
+        }
+        for (script, made) in cases { check(script, made, try run(script, pane)) }
+        // Nor by the checks run in the pane's sandbox, whose profile is made again from its rules.
+        let checks = try XCTUnwrap(Verify.Confinement.of(
+            root: fixture.workspace, own: pane.sandbox, panes: [], config: SandboxConfig(), home: home,
+            controlSocketPath: fixture.controlSocket, daemonSocketPath: fixture.daemonSocket).get())
+        for (script, made) in cases {
+            check(script, made, try fixture.run(["/usr/bin/sandbox-exec", "-p", checks.profile, "/bin/sh", "-c", script]))
+        }
+        // agy's folder in a pane is the pane's own.
+        XCTAssertEqual(try run("d=\"$CORTLAND_AGY_DIR/config\"; mkdir \"$d\" && echo x > \"$d/x\" && cat \"$d/x\"", pane).output, "x\n")
+    }
+
+    /// Someone's dotfiles: refused where the link leads.
+    func testAMissingSettingsFolderCannotBeMovedInThroughALink() throws {
+        let gemini = fixture.home + "/dots/gemini"
+        try fixture.makeFolder(gemini)
+        XCTAssertEqual(symlink(gemini, fixture.home + "/.gemini"), 0)
+        try assertDenied("mkdir c && echo '{}' > c/hooks.json && mv c ~/.gemini/config", pane(fixture.workspace))
+        XCTAssertFalse(SandboxSessions.exists(gemini + "/config"))
+    }
+
+    func testSettingsFoldersThatAreThereStayWritable() throws {
+        for folder in ["/.gemini/config", "/.antigravity"] { try fixture.makeFolder(fixture.home + folder) }
+        let pane = pane(fixture.workspace)
+        for folder in ["~/.gemini/config", "~/.antigravity"] {
+            XCTAssertEqual(try run("echo x > \(folder)/state.json && cat \(folder)/state.json", pane).output, "x\n")
+            try assertDenied("echo '{}' > \(folder)/hooks.json", pane)
+        }
+    }
+
     /// Neither agent has run on this Mac, in or out of a sandbox. What's begun in a
     /// pane is listed and can be resumed outside once it closes.
     func testConversationsFromBeforeTheFirstUseOutside() throws {
