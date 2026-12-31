@@ -99,7 +99,7 @@ extension DaemonReattachTests {
         for pane in [changes, editorPane(file)] {
             let tab = TabModel(createInitialPane: false)
             tab.panes = [pane]
-            XCTAssertEqual(window?.tabs.installTab(tab), true)
+            window?.tabs.installTab(tab)
         }
         window?.tabs.saveSession()
         window?.panes.forEach { $0.shutdown() }

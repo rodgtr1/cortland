@@ -371,7 +371,8 @@ extension DaemonServer {
             // Ask an agent / Get a second opinion: a draft of your answer.
             return replyControl(client, queueAskAgent(root, targets[0], another: req["another"]?.boolValue ?? false))
         case "queue_unsent_clear":
-            return replyControl(client, queueUnsentClear(root, targets[0], look: req["look"]?.boolValue ?? false))
+            return replyControl(client, queueUnsentClear(root, targets[0], look: req["look"]?.boolValue ?? false,
+                                                         looked: req["seen"].map { $0.stringValue ?? "" }))
         case "queue_overrule":
             return replyControl(client, queueOverrule(root, targets[0], text: req["text"]?.stringValue ?? ""))
         default: break

@@ -534,7 +534,7 @@ extension DaemonReattachTests {
         }
     }
 
-    func testLostSessionsOverTheTabLimitRunOn() throws {
+    func testTwentyOneLostSessionsAllReopen() throws {
         try startDaemon()
         let client = try client()
         for index in 0..<21 {
@@ -545,11 +545,22 @@ extension DaemonReattachTests {
         waitUntil("they are detached") { (try? self.sessions())?.allSatisfy { !$0.attached } == true }
         let window = launchInTheApp()
         window.tabs.reopenLostSessions()
-        waitUntil("the tabs open") { window.tabs.tabs.count == Limits.maxTabs }
-        waitUntil("they attach") { (try? self.sessions().filter(\.attached).count) == 19 }
+        waitUntil("the tabs open") { window.tabs.tabs.count == 22 }
+        waitUntil("they attach") { (try? self.sessions().filter(\.attached).count) == 21 }
         pause()
         XCTAssertEqual(try sessions().count, 21)
-        XCTAssertEqual(window.panes.dropFirst().compactMap(sessionID), (0..<19).map { "s\($0)" })
+        XCTAssertEqual(window.panes.dropFirst().compactMap(sessionID), (0..<21).map { "s\($0)" })
+    }
+
+    func testASavedSessionOfTwentyOneTabsAllComesBack() throws {
+        DaemonPty.launcher = nil
+        SessionStore.save(SessionState(tabs: (0..<21).map {
+            SessionTabState(panes: [SessionPaneState(type: "terminal", cwd: root.path, url: nil)],
+                            activePaneIndex: 0, customTitle: "t\($0)")
+        }, activeTabIndex: 19), to: sessionFile)
+        let window = launch()
+        XCTAssertEqual(window.tabs.tabs.map(\.customTitle), (0..<21).map { "t\($0)" })
+        XCTAssertEqual(window.tabs.activeTab?.customTitle, "t19")
     }
 
     func testReopenedNoticeText() {

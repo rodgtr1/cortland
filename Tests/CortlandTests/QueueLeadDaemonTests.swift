@@ -1167,6 +1167,110 @@ for line in sys.stdin:
         try waitUntil("the message is typed") { self.leadTyped(leadPane).contains("Second message.") }
     }
 
+    /// What cortlandd knows of the item's box as the person looks, and their "it's empty".
+    private func look(_ repo: URL, _ id: String) throws -> (seen: String, draft: Bool) {
+        let r = try ipc(["action": "queue_unsent_clear", "id": id, "look": true, "cwd": repo.path])["result"] as? [String: Any]
+        return (try XCTUnwrap(r?["seen"] as? String), try XCTUnwrap(r?["draft"] as? Bool))
+    }
+
+    private func sayEmpty(_ repo: URL, _ id: String, seen: String? = nil) throws -> [String: Any] {
+        var r: [String: Any] = ["action": "queue_unsent_clear", "id": id, "cwd": repo.path]
+        r["seen"] = seen
+        return try ipc(r)
+    }
+
+    private func assertRefused(_ reply: [String: Any], _ pane: String, line: UInt = #line) {
+        XCTAssertEqual(reply["ok"] as? Bool, false, "\(reply)", line: line)
+        let error = reply["error"] as? String ?? ""
+        XCTAssertTrue(error.hasPrefix("Text may have come into pane "), error, line: line)
+        XCTAssertTrue(error.hasSuffix("'s input box since you looked at it. Look again, then say it's empty."), error, line: line)
+    }
+
+    private func assertCleared(_ reply: [String: Any], line: UInt = #line) {
+        XCTAssertEqual((reply["result"] as? [String: Any])?["cleared"] as? Bool, true, "\(reply)", line: line)
+    }
+
+    func test_unsentClearKeepsNewText() throws {
+        try startDaemon(env: ["CORTLAND_DAEMON_MAIL_HUMAN_MS": "1500"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("silent")
+        let id = try addLed(repo, lead: leadPane)
+        let pane = try startAndAsk(repo, id)
+        try waitUntil("the lead has the question") { self.leadTyped(leadPane).contains("Which colour") }
+        try typing(pane, unsent: true)
+        setLeadMode("answer")
+        XCTAssertEqual(try ctl(["send", leadPane, "Please answer."], in: repo).code, 0)
+        try waitUntil("the answer waits on you") { self.item(repo, id).unsent == "answer" }
+        XCTAssertEqual(try show(repo, id)["unsent_stage"] as? String, "held")
+        let note = item(repo, id).unsentNote
+
+        // Without a look, your own typing may be there.
+        assertRefused(try sayEmpty(repo, id), pane)
+        let first = try look(repo, id)
+        XCTAssertTrue(first.draft)
+        let parts = first.seen.split(separator: ":").map(String.init)
+        XCTAssertEqual(parts.count, 3, first.seen)
+        XCTAssertEqual(parts.first, String(processes[0].processIdentifier))
+        XCTAssertEqual(try look(repo, id).seen, first.seen, "a look changes nothing")
+
+        // Text since the look, as the window says it, then as keys alone.
+        try typing(pane, unsent: true)
+        try waitUntil("the window's word counts") { try self.look(repo, id).seen != first.seen }
+        assertRefused(try sayEmpty(repo, id, seen: first.seen), pane)
+        leadSessions[pane] = parts[1]
+        let second = try look(repo, id).seen
+        try press(pane, Array("x".utf8))
+        try waitUntil("the key counts") { try self.look(repo, id).seen != second }
+        assertRefused(try sayEmpty(repo, id, seen: second), pane)
+        XCTAssertEqual(item(repo, id).unsentNote, note, "nothing changed")
+        usleep(1_500_000)
+        XCTAssertFalse(workerTyped(pane).contains("Use blue."))
+
+        // You look again and clear it: that brings no text in. Typed once.
+        let third = try look(repo, id).seen
+        try press(pane, [0x15])
+        try XCTUnwrap(window).send(.windowUpdate(["kind": .string("typing_state"), "paneId": .string(pane), "typed": .bool(true),
+                                                  "hasUnsentInput": .bool(true), "mayAddText": .bool(false)]))
+        usleep(300_000)
+        XCTAssertEqual(try look(repo, id).seen, third)
+        assertCleared(try sayEmpty(repo, id, seen: third))
+        try waitUntil("the worker got the answer") { self.workerTyped(pane).contains("Use blue.") }
+        usleep(1_500_000)
+        XCTAssertEqual(workerTyped(pane).components(separatedBy: "Use blue.").count, 2, workerTyped(pane))
+        XCTAssertEqual(item(repo, id).unsent, "")
+        XCTAssertEqual(try look(repo, id).seen, "", "no pane to look at")
+    }
+
+    func testAnUnconfirmedMessageIsNeverTypedAgainOnceYouSayTheBoxIsEmpty() throws {
+        try startDaemon(env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000"])
+        let repo = try makeRepo()
+        let leadPane = try openLead()
+        setLeadMode("ignore")
+        let id = try addLed(repo, lead: leadPane)
+        _ = try startAndAsk(repo, id)
+        try waitUntil("it may sit unsent") { self.item(repo, id).unsent == "question" }
+        XCTAssertEqual(try show(repo, id)["unsent_stage"] as? String, "unconfirmed")
+        // Cortland's own typing counted.
+        let before = try look(repo, id)
+        XCTAssertTrue(before.draft)
+        XCTAssertFalse(before.seen.hasSuffix(":0"), before.seen)
+        try press(leadPane, Array("x".utf8))
+        try waitUntil("the key counts") { try self.look(repo, id).seen != before.seen }
+        assertRefused(try sayEmpty(repo, id, seen: before.seen), leadPane)
+        XCTAssertEqual(item(repo, id).unsent, "question")
+        // Deleted again: nothing new came in.
+        let again = try look(repo, id).seen
+        try press(leadPane, [0x7F])
+        usleep(300_000)
+        assertCleared(try sayEmpty(repo, id, seen: again))
+        setLeadMode("silent")
+        XCTAssertEqual(try ctl(["send", leadPane, "Second message."], in: repo).code, 0)
+        try waitUntil("later mail goes") { self.leadTyped(leadPane).contains("Second message.") }
+        usleep(1_500_000)
+        XCTAssertEqual(leadKeys(leadPane).count, 1, leadTyped(leadPane))
+    }
+
     // MARK: - A lead at work, and what Cortland left in its box
 
     /// The lead's turns named `turn` last until the hold says something else.

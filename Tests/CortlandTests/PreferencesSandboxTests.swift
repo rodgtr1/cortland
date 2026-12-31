@@ -69,6 +69,28 @@ final class PreferencesSandboxTests: XCTestCase {
         XCTAssertEqual(saved.extraReadWrite, ["~/notes"])
     }
 
+    func testApprovalsHelpNamesTheMenuItemAndFits() throws {
+        let preferences = PreferencesWindowController(config: Config())
+        defer { preferences.close() }
+        let tabs = try XCTUnwrap(preferences.window?.contentViewController as? NSTabViewController)
+        let index = try XCTUnwrap(tabs.tabViewItems.firstIndex { $0.label == "Approvals" })
+        tabs.selectedTabViewItemIndex = index
+        let view = try XCTUnwrap(tabs.tabViewItems[index].viewController?.view)
+        view.layoutSubtreeIfNeeded()
+        let help = try XCTUnwrap(SidebarPanelFixtures.all(view, NSTextField.self).first {
+            $0.stringValue.hasSuffix("for this session only, choose View > Auto-approve Agent Edits.")
+        })
+        let shown = help.intrinsicContentSize.height
+        help.maximumNumberOfLines = 0
+        XCTAssertEqual(shown, help.intrinsicContentSize.height, "none of it is cut off")
+
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: rep) }
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-preferences-approvals")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: folder.appendingPathComponent("approvals.png"))
+    }
+
     func testAutoApproveIsOnWhenTheConfigDoesNotSay() throws {
         let preferences = PreferencesWindowController(config: Config.load(from: path))
         defer { preferences.close() }

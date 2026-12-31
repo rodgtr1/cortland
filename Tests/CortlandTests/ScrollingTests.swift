@@ -246,7 +246,7 @@ final class ScrollingTests: XCTestCase {
     func testTypingStaysPutWithoutScrollOnKeystroke() throws {
         try open(onKeystroke: false)
         var sent: [UInt8] = []
-        controller.onTypingStateChanged = { _, _ in sent.append(0) }
+        controller.onTypingStateChanged = { _, _, _ in sent.append(0) }
         for lines in [3, 60] {
             view.scrollDown(lines: 1000)
             view.scrollUp(lines: lines)

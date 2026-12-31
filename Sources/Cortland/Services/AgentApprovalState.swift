@@ -4,7 +4,7 @@ import Foundation
 /// and `codex` sessions started inside Cortland — the scoped replacement for the
 /// old global `~/.claude/settings.json` and `~/.codex/config.toml` writes. The
 /// window controller keeps these in sync with the effective approval level
-/// (persistent `[approval]` mode plus the per-session ⇧⌘A toggle). Direct workers
+/// (persistent `[approval]` mode plus View ▸ Auto-approve Agent Edits, for the session). Direct workers
 /// read the argv values below. Interactive pane shells read `modeFileURL` every
 /// time `claude` or `codex` launches, so a preference change reaches the next
 /// agent even when its pane was already open.

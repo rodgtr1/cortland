@@ -8,8 +8,7 @@ protocol WorktreeFlowHost: AnyObject {
     /// The open tabs, searched to focus a terminal pane already sitting in a checkout.
     var worktreeTabs: [TabModel] { get }
     func worktreeFocusPane(id: UUID)
-    @discardableResult
-    func worktreeCreateTab(workingDirectory: String?, command: [String]?) -> Bool
+    func worktreeCreateTab(workingDirectory: String?, command: [String]?)
 }
 
 /// Resolves whether an open terminal pane already sits in a worktree checkout
