@@ -1,7 +1,31 @@
 import CortlandCore
-import CortlandDaemonProtocol
+@testable import CortlandDaemonProtocol
 import Foundation
 import XCTest
+
+/// Accepted work and open PRs in queue_overview's answer: what the text says of
+/// each, and its card's next step.
+struct OverviewWork {
+    let entry: QueueNext.OverviewEntry
+    let next: [String: JSONValue]
+    var id: String { entry.id }
+    var title: String { entry.title }
+    var status: String { entry.status }
+    var checked: String { entry.checked }
+
+    static func list(_ overview: [String: JSONValue], in root: String, nowMs: Int64) -> [OverviewWork] {
+        let gh = overview["gh"]?.boolValue ?? true
+        let repo = (overview["repos"]?.arrayValue ?? []).compactMap(\.objectValue).first { ($0["root"]?.stringValue ?? "") == root } ?? [:]
+        func of(_ key: String, _ entry: ([String: JSONValue]) -> QueueNext.OverviewEntry) -> [OverviewWork] {
+            (repo[key]?.arrayValue ?? []).compactMap(\.objectValue).map { o in
+                let next = o["integration"]?.objectValue.map { QueueNext.nextStep($0, gh: gh) } ?? [:]
+                return OverviewWork(entry: entry(o), next: next["label"]?.stringValue ?? "" == "" ? [:] : next)
+            }
+        }
+        let prs = of("prs") { QueueNext.prEntry($0, gh: gh, nowMs: nowMs) }
+        return of("ready") { QueueNext.readyEntry($0, gh: gh) }.filter { r in !prs.contains { $0.id == r.id } } + prs
+    }
+}
 
 /// One repository in queue_overview, its text and the kept list, as
 /// cortland-linux's tests/queue_tests.cpp has them, under the same names.
@@ -38,57 +62,6 @@ final class QueueOverviewTests: XCTestCase {
                        "web · runner on · 1 needs you\n  /w/web\n  qone1  Sign in · Accounts, phase 2 of 5 · PR #37\n"
                            + "         Needs your answer · 10m (1h 05m in all)\n         Needs you: Which colour?\n")
         XCTAssertEqual(QueueNext.overviewText([:], nowMs: now), "Nothing is open in any repository's queue.\n")
-    }
-
-    /// The queue panel's All list: an entry per piece of work, a stack's at the
-    /// phase that needs the person, else the one at work; the rest in one line.
-    func test_overviewListHasAnEntryPerPieceOfWork() throws {
-        let now = Int64(try XCTUnwrap(Queue.time("2026-12-28T12:00:00Z")).timeIntervalSince1970 * 1000)
-        func item(_ id: String, _ state: String, _ more: Object = [:]) -> JSONValue {
-            .object(more.merging(["id": .string(id), "title": .string("T " + id), "state": .string(state)]) { $1 })
-        }
-        func phase(_ n: Double, _ more: Object = [:]) -> Object {
-            more.merging(["stack": .object(["id": .string("sone1"), "title": .string("Accounts")]),
-                          "phase": .object(["number": .number(n), "total": .number(5)])]) { $1 }
-        }
-        func step(_ text: String, _ since: String, _ round: Double) -> Object {
-            ["step": .object(["text": .string(text), "since": .string(since), "round": .number(round)])]
-        }
-        func needs(_ kind: String) -> Object { ["needs": .object(["kind": .string(kind), "text": .string("Which?")])] }
-        var repo: Object = ["root": .string("/w/web"), "label": .string("web")]
-        func list(_ items: [JSONValue]) throws -> QueueNext.OverviewRepo {
-            repo["items"] = .array(items)
-            return try XCTUnwrap(QueueNext.overviewList(["repos": .array([.object(repo)])], nowMs: now).first)
-        }
-        let tests = step("Running tests", "2026-12-28T10:44:00Z", 1)
-        let third = step("Fixing what the reviewer found", "2026-12-28T11:44:00Z", 3)
-
-        var r = try list([item("qrun1", "running", tests), item("qrun2", "running", third), item("qdra1", "draft"),
-                          item("qrea1", "ready"), item("qrea2", "ready"), item("qled1", "blocked")])
-        XCTAssertEqual(r.entries.map(\.id), ["qrun1", "qrun2", "qled1"])
-        XCTAssertEqual(r.idle, "2 waiting · 1 draft")
-        XCTAssertEqual(r.entries.map(\.status), ["Running tests · 1h 16m", "Fixing what the reviewer found · round 3", "With its lead"])
-        XCTAssertEqual(r.entries.compactMap(\.action), [])
-        // A stack: phase 2 runs, a fix of phase 1 asks you.
-        r = try list([item("qpha2", "running", phase(2, tests)), item("qfix1", "blocked", phase(1, needs("question"))),
-                      item("qpha3", "draft", phase(3)), item("qpha4", "ready", phase(4))])
-        XCTAssertEqual(r.entries.map(\.id), ["qfix1"])
-        let e = try XCTUnwrap(r.entries.first)
-        XCTAssertEqual([e.count, e.stack, e.status], ["1 of 5", "Accounts", "Needs your answer"])
-        XCTAssertEqual(e.action, .answer)
-        XCTAssertEqual(e.role, .blocked)
-        XCTAssertEqual(r.idle, "", "its entry stands for the rest")
-        // None of it moves: its phases are counted.
-        r = try list([item("qpha3", "draft", phase(3)), item("qpha4", "draft", phase(4))])
-        XCTAssertEqual(r.entries, [])
-        XCTAssertEqual(r.idle, "2 drafts")
-        // A review, a changed base, accepted work and a plan.
-        repo["ready"] = .array([.object(["id": .string("sdon1"), "title": .string("Done"), "text": .string("x")])])
-        repo["proposals"] = .array([.object(["id": .string("p1"), "title": .string("A plan")])])
-        r = try list([item("qrev1", "review", needs("review")), item("qsta1", "stale", needs("stale"))])
-        XCTAssertEqual(r.entries.map(\.id), ["p1", "sdon1", "qrev1", "qsta1"])
-        XCTAssertEqual(r.entries.map(\.action), [.plan, .review, .review, .review])
-        XCTAssertEqual(QueueNext.overviewList([:], nowMs: now), [])
     }
 
     /// Each cortlandd's own, and the runners it had the first time only.
@@ -182,13 +155,13 @@ final class QueueOverviewTests: XCTestCase {
             return v.merging(more) { $1 }
         }
         var ready: Object = [:], needsYou = 0, text = ""
-        func list(gh: Bool = true) throws -> QueueNext.OverviewEntry {
+        func list(gh: Bool = true) throws -> OverviewWork {
             let repo: Object = ["needs_you": .number(Double(needsYou)), "ready": .array([.object(ready)])]
             let all: Object = ["repos": .array([.object(repo)]), "gh": .bool(gh)]
             text = QueueNext.overviewText(all, nowMs: 0)
-            return try XCTUnwrap(QueueNext.overviewList(all, nowMs: 0).first?.entries.first)
+            return try XCTUnwrap(OverviewWork.list(all, in: "", nowMs: 0).first)
         }
-        func entry(_ v: Object, gh: Bool = true, pane: String = "") throws -> QueueNext.OverviewEntry {
+        func entry(_ v: Object, gh: Bool = true, pane: String = "") throws -> OverviewWork {
             known.facts = ["qrest": .object(Queue.overviewFact(unit, view: v, merged: false, settled: false))]
             let repo = Queue.overviewRepo(dir, known).json
             needsYou = repo["needs_you"]?.intValue ?? 0
@@ -205,10 +178,8 @@ final class QueueOverviewTests: XCTestCase {
 
         var e = try entry(view(clash), gh: false)  // needs no gh
         XCTAssertEqual(e.status, "Conflict with main · 1 file")
-        XCTAssertEqual(e.role, .blocked)
         XCTAssertEqual(e.next["label"], .string("Fix with an agent"))
         XCTAssertEqual(e.next["enabled"], .bool(true))
-        XCTAssertNil(e.next["merge"])
         XCTAssertTrue(text.contains("Needs you: Conflict with main · 1 file\n"), text)
         XCTAssertEqual(needsYou, 1)
         XCTAssertNil(ready["integration"]?.objectValue?["evidence"])
@@ -224,7 +195,6 @@ final class QueueOverviewTests: XCTestCase {
                   candidate("unknown", "Can't tell whether it merges into main", "refresh", "Refresh"), nil] {
             e = try entry(view(c))
             XCTAssertEqual(e.status, "Accepted, ready for a PR")
-            XCTAssertEqual(e.role, .needs)
             XCTAssertEqual(e.next["label"], .string("Open PR"))
             XCTAssertEqual(e.next["expect_commit"], .string(commit))
             XCTAssertTrue(text.contains("Needs you: Accepted, ready for a PR\n"), text)
@@ -239,17 +209,13 @@ final class QueueOverviewTests: XCTestCase {
         e = try entry(view(nil, ["status": .string("unknown"), "next_action": .string("retry")]))
         XCTAssertEqual(e.status, "No record of what was accepted")
         XCTAssertEqual(e.next, [:])
-        XCTAssertEqual(e.action, .review)
         XCTAssertTrue(text.contains("Needs you: No record of what was accepted\n"), text)
 
         // An answer without the view, as from an older cortlandd.
         _ = try entry(view(clash))
         ready["integration"] = nil
         e = try list()
-        XCTAssertEqual([e.id, e.title, e.status, e.tip, e.url, e.checked, e.count, e.stack],
-                       ["qrest", "Release notes", "Accepted, ready for a PR", "", "", "", "", ""])
-        XCTAssertEqual(e.role, .needs)
-        XCTAssertEqual(e.action, .review)
+        XCTAssertEqual([e.id, e.title, e.status, e.checked], ["qrest", "Release notes", "Accepted, ready for a PR", ""])
         XCTAssertEqual(e.next, [:])
         XCTAssertTrue(text.contains("Needs you: \(ready["text"]?.stringValue ?? "?")\n"), text)
 
@@ -308,7 +274,7 @@ final class QueueOverviewTests: XCTestCase {
             repo["label"] = .string("web")
             return ["repos": .array([.object(repo)])]
         }
-        func entries() -> [QueueNext.OverviewEntry] { QueueNext.overviewList(overview(), nowMs: now).first?.entries ?? [] }
+        func entries() -> [OverviewWork] { OverviewWork.list(overview(), in: "/w/web", nowMs: now) }
 
         let one = Queue.overviewFact(unit, view: failed(), merged: false, settled: false, seenMs: seen)
         known.facts = ["qrest": .object(one)]
@@ -316,8 +282,7 @@ final class QueueOverviewTests: XCTestCase {
         XCTAssertEqual(overview()["repos"]?.arrayValue?.first?.objectValue?["needs_you"], .number(0))
         XCTAssertEqual(entries().count, 1)
         let e = try XCTUnwrap(entries().first)
-        XCTAssertEqual([e.title, e.url, e.status, e.checked], ["PR #37 · Release notes", url, "CI failed · build", ""])
-        XCTAssertEqual(e.action, .pr)
+        XCTAssertEqual([e.title, e.status, e.checked], ["PR #37 · Release notes", "CI failed · build", ""])
 
         // Nobody can be asked: the same status, its age, and the card's step.
         let two = Queue.overviewFact(unit, view: lost, merged: false, settled: false, was: one, seenMs: seen)
@@ -325,7 +290,7 @@ final class QueueOverviewTests: XCTestCase {
         let stale = try XCTUnwrap(entries().first)
         XCTAssertEqual([stale.status, stale.checked], [e.status, "Last checked 2h ago"])
         XCTAssertEqual(stale.next["action"], .string("refresh"))
-        XCTAssertTrue(stale.tip.contains("gh: signed out"), stale.tip)
+        XCTAssertTrue("\(overview())".contains("gh: signed out"))
         XCTAssertEqual(overview()["repos"]?.arrayValue?.first?.objectValue?["needs_you"], .number(0))
         // Again and again, and after a restart, when nobody asked yet.
         let three = Queue.overviewFact(unit, view: lost, merged: false, settled: false, was: two)

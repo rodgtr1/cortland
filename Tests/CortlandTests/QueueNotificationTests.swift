@@ -14,8 +14,8 @@ final class QueueNotificationTests: XCTestCase {
         func notificationTabTitle(forPane paneID: UUID) -> String? { nil }
         func focusPaneFromNotification(paneID: UUID) { shown.append("pane \(paneID)") }
         func showApprovalsFromNotification() {}
-        func showQueueItemFromNotification(paneID: UUID?, root: String) {
-            shown.append("queue item \(paneID?.uuidString ?? "-") \(root)")
+        func showQueueItemFromNotification(paneID: UUID?, root: String, item: String) {
+            shown.append("queue item \(paneID?.uuidString ?? "-") \(root) \(item)")
         }
 
         var automationTabs: [TabModel] { [] }
@@ -134,10 +134,10 @@ final class QueueNotificationTests: XCTestCase {
     func testAClickShowsThePaneOrTheQueue() {
         let coordinator = notifications()
         send(needs(kind: "question", pane: pane.uuidString))
-        coordinator.clicked(identifier: pane.uuidString, queueRoot: "/repo/app")
-        coordinator.clicked(identifier: "queue:q1abc", queueRoot: "/repo/app")
+        coordinator.clicked(identifier: pane.uuidString, queueRoot: "/repo/app", queueItem: "q1abc")
+        coordinator.clicked(identifier: "queue:q1abc", queueRoot: "/repo/app", queueItem: "q1abc")
         coordinator.clicked(identifier: pane.uuidString, queueRoot: nil)
-        XCTAssertEqual(host.shown, ["queue item \(pane) /repo/app", "queue item - /repo/app", "pane \(pane)"])
+        XCTAssertEqual(host.shown, ["queue item \(pane) /repo/app q1abc", "queue item - /repo/app q1abc", "pane \(pane)"])
         XCTAssertEqual(coordinator.delivered, [:])
     }
 }

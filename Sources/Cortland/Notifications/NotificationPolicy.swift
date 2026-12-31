@@ -106,6 +106,8 @@ extension NotificationsConfig {
 /// A queue item that needs the person, or work ready for its PR: the `needs`
 /// of cortlandd's `queue` event, as its notification says it.
 struct QueueNeed {
+    /// The item's, or the stack's.
+    let id: String
     let title: String
     let body: String
     /// The worker's pane when `needs` has one, else `queue:<id>`.
@@ -113,6 +115,7 @@ struct QueueNeed {
 
     init?(_ needs: [String: JSONValue]) {
         guard let id = needs["id"]?.stringValue, !id.isEmpty else { return nil }
+        self.id = id
         let kind = needs["kind"]?.stringValue, state = needs["state"]?.stringValue
         let name = needs["title"]?.stringValue ?? "", reason = needs["reason"]?.stringValue ?? ""
         // Work ready for its PR: named by its title, so the body is the reason alone.

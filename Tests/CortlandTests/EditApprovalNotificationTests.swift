@@ -12,7 +12,7 @@ final class EditApprovalNotificationTests: XCTestCase {
         func notificationTabTitle(forPane paneID: UUID) -> String? { panes.contains(paneID) ? "tab" : nil }
         func focusPaneFromNotification(paneID: UUID) { clicks.append("pane \(paneID)") }
         func showApprovalsFromNotification() { clicks.append("approvals") }
-        func showQueueItemFromNotification(paneID: UUID?, root: String) {}
+        func showQueueItemFromNotification(paneID: UUID?, root: String, item: String) {}
     }
 
     private let terminal = TerminalViewController(config: Config())

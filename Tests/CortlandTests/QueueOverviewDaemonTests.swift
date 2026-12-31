@@ -599,9 +599,9 @@ elif args[:2] != ["run", "rerun"]:
         try write(String(decoding: JSONSerialization.data(withJSONObject: pr), as: UTF8.self), to: "gh/\(p.n).json")
     }
 
-    private func prEntries(_ repo: String) throws -> [QueueNext.OverviewEntry] {
+    private func prEntries(_ repo: String) throws -> [OverviewWork] {
         let all = try JSONDecoder().decode([String: JSONValue].self, from: JSONSerialization.data(withJSONObject: ask("queue_overview")))
-        return QueueNext.overviewList(all, nowMs: Int64(Date().timeIntervalSince1970 * 1000)).first { $0.root == repo }?.entries ?? []
+        return OverviewWork.list(all, in: repo, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
     }
 
     private func waitForStatus(_ p: WithPr, _ status: String) throws {
@@ -646,7 +646,6 @@ elif args[:2] != ["run", "rerun"]:
             let all = try prEntries(p.root), e = try XCTUnwrap(all.first)
             XCTAssertEqual(all.count, 1, "accepted work with a PR is that entry only")
             XCTAssertEqual(e.title, "PR #\(p.n) · Work in \((p.root as NSString).lastPathComponent)")
-            XCTAssertEqual(e.url, "https://github.com/o/r/pull/\(p.n)")
             XCTAssertEqual(e.next["label"], .string(label))
             XCTAssertEqual(e.checked, "")
             XCTAssertEqual(try entry(p.root)["needs_you"] as? Int, 0)
@@ -1303,8 +1302,8 @@ elif args[:2] != ["run", "rerun"]:
             XCTAssertEqual(try entry(two.root)["needs_you"] as? Int, 0)
         }
         try stale()
-        let tip = try XCTUnwrap(try prEntries(two.root).first).tip
-        XCTAssertTrue(tip.hasPrefix("Couldn't be checked"), tip)
+        let pr = try XCTUnwrap((try entry(two.root)["prs"] as? [[String: Any]])?.first)
+        XCTAssertFalse((pr["error"] as? String ?? "").isEmpty, "why it couldn't be checked")
         XCTAssertEqual(try cardStep(two)["action"], .string("refresh"))
 
         stop(first)

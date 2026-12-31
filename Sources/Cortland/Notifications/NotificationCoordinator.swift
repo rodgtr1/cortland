@@ -21,8 +21,8 @@ protocol NotificationCoordinatorHost: AnyObject {
     func showApprovalsFromNotification()
 
     /// The same for a queue item's notification: its worker's pane when there
-    /// is one, else the queue of the repository at `root`.
-    func showQueueItemFromNotification(paneID: UUID?, root: String)
+    /// is one, else `item`, in the queue of the repository at `root`.
+    func showQueueItemFromNotification(paneID: UUID?, root: String, item: String)
 }
 
 /// Mirrors the app's existing attention signals (agent state transitions, the
@@ -205,7 +205,7 @@ final class NotificationCoordinator: NSObject {
               shouldDeliver(.needsInput) else { return }
         shown[need.identifier] = Shown(trigger: .needsInput, title: need.title, body: need.body)
         post(identifier: need.identifier, title: need.title, subtitle: "", body: need.body,
-             queueRoot: note.object as? String ?? "")
+             queue: (note.object as? String ?? "", need.id))
     }
 
     /// A new edit is announced under its pane's identifier, in place of "waiting
@@ -310,10 +310,10 @@ final class NotificationCoordinator: NSObject {
     }
 
     /// Schedule (or replace, since the identifier is per-pane) a system
-    /// notification. `queueRoot` is a queue item's repository; `isEdit` says
+    /// notification. `queue` is a queue item's repository and id; `isEdit` says
     /// it's about an edit waiting for approval. No sound by default: quiet
     /// hours are macOS Focus/DND's job.
-    private func post(identifier: String, title: String, subtitle: String, body: String, queueRoot: String? = nil,
+    private func post(identifier: String, title: String, subtitle: String, body: String, queue: (root: String, item: String)? = nil,
                       isEdit: Bool = false) {
         guard Self.canNotify else { return }
         let center = UNUserNotificationCenter.current()
@@ -322,7 +322,7 @@ final class NotificationCoordinator: NSObject {
         content.subtitle = subtitle
         content.body = body
         content.sound = nil
-        if let queueRoot { content.userInfo = ["queueRoot": queueRoot] }
+        if let queue { content.userInfo = ["queueRoot": queue.root, "queueItem": queue.item] }
         if isEdit { content.userInfo = ["edit": true] }
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
 
@@ -363,11 +363,11 @@ final class NotificationCoordinator: NSObject {
     // MARK: - Clicks
 
     /// Shows what the notification is about. Internal for tests.
-    func clicked(identifier: String, queueRoot: String?, isEdit: Bool = false) {
+    func clicked(identifier: String, queueRoot: String?, queueItem: String = "", isEdit: Bool = false) {
         shown[identifier] = nil
         let paneID = UUID(uuidString: identifier)
         if let queueRoot {
-            host?.showQueueItemFromNotification(paneID: paneID, root: queueRoot)
+            host?.showQueueItemFromNotification(paneID: paneID, root: queueRoot, item: queueItem)
         } else if isEdit, paneID.flatMap({ host?.notificationTabTitle(forPane: $0) }) == nil {
             host?.showApprovalsFromNotification()
         } else if let paneID {
@@ -386,8 +386,11 @@ extension NotificationCoordinator: UNUserNotificationCenterDelegate {
         let request = response.notification.request
         let identifier = request.identifier
         let queueRoot = request.content.userInfo["queueRoot"] as? String
+        let queueItem = request.content.userInfo["queueItem"] as? String ?? ""
         let isEdit = request.content.userInfo["edit"] as? Bool ?? false
-        Task { @MainActor in self.clicked(identifier: identifier, queueRoot: queueRoot, isEdit: isEdit) }
+        Task { @MainActor in
+            self.clicked(identifier: identifier, queueRoot: queueRoot, queueItem: queueItem, isEdit: isEdit)
+        }
         completionHandler()
     }
 

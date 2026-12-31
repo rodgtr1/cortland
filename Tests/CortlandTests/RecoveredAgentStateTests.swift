@@ -9,7 +9,7 @@ final class RecoveredAgentStateTests: XCTestCase {
         func notificationTabTitle(forPane paneID: UUID) -> String? { "tab" }
         func focusPaneFromNotification(paneID: UUID) {}
         func showApprovalsFromNotification() {}
-        func showQueueItemFromNotification(paneID: UUID?, root: String) {}
+        func showQueueItemFromNotification(paneID: UUID?, root: String, item: String) {}
     }
 
     private let terminal = TerminalViewController(config: Config())
