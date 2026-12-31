@@ -21,11 +21,9 @@ protocol AutomationHost: DiffApprovalHost {
     var diffContextLines: Int { get }
 
     func automationSplitController(forTab tabID: UUID) -> PaneSplitController?
-    /// Returns false when the tab cap refused the tab.
-    func automationCreateNewTab(workingDirectory: String?) -> Bool
-    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) -> Bool
+    func automationCreateNewTab(workingDirectory: String?)
+    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice)
     /// A tab running `command`, behind the one in front: a queue's new lead.
-    /// Nil when the tab cap refused the tab.
     func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],
                                      sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)?
     /// Closes the pane without asking, and its tab if it's alone there.
@@ -50,7 +48,7 @@ protocol AutomationHost: DiffApprovalHost {
 
 extension AutomationHost {
     var diffContextLines: Int { DiffConfig().contextLines }
-    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) -> Bool { false }
+    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) {}
     func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],
                                      sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)? { nil }
     func automationClosePane(_ pane: PaneModel) {}
@@ -1363,7 +1361,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                                         extraReadOnly: (request["sandbox_ro"]?.arrayValue ?? []).compactMap(\.stringValue))
         guard let (tab, pane) = host?.automationOpenBackgroundTab(title: title, workingDirectory: cwd, command: command, sandbox: sandbox),
               let controller = host?.automationSplitController(forTab: tab.id) else {
-            return IPCResponse(ok: false, error: "Tab limit (\(Limits.maxTabs)) reached; close a tab first")
+            return IPCResponse(ok: false, error: "Could not open a tab")
         }
         notifyDaemonPaneMeta(pane: pane)
         return IPCResponse(result: IPCResult(pane: automationPaneInfo(tab: tab, pane: pane, controller: controller, for: nil)))
@@ -1415,14 +1413,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     }
 
     private func handleNewTab(cwd: String?, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
-        let opened = sandboxedCaller.map {
-            host?.automationCreateNewTab(workingDirectory: cwd, sandbox: PaneSandboxChoice(sandboxed: true, within: $0.sandbox))
-        } ?? host?.automationCreateNewTab(workingDirectory: cwd)
-        if opened == true {
-            completion(IPCResponse(ok: true))
+        if let sandboxedCaller {
+            host?.automationCreateNewTab(workingDirectory: cwd, sandbox: PaneSandboxChoice(sandboxed: true, within: sandboxedCaller.sandbox))
         } else {
-            completion(IPCResponse(ok: false, error: "Tab limit (\(Limits.maxTabs)) reached; close a tab first"))
+            host?.automationCreateNewTab(workingDirectory: cwd)
         }
+        completion(IPCResponse(ok: true))
     }
 
     private func handleShowDiff(

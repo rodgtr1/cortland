@@ -13,6 +13,7 @@ final class QueueNotificationTests: XCTestCase {
         var shown: [String] = []
         func notificationTabTitle(forPane paneID: UUID) -> String? { nil }
         func focusPaneFromNotification(paneID: UUID) { shown.append("pane \(paneID)") }
+        func showApprovalsFromNotification() {}
         func showQueueItemFromNotification(paneID: UUID?, root: String) {
             shown.append("queue item \(paneID?.uuidString ?? "-") \(root)")
         }
@@ -21,7 +22,7 @@ final class QueueNotificationTests: XCTestCase {
         var activeAutomationTabID: UUID? { nil }
         var telemetryRates: [String: TelemetryRate] { [:] }
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { nil }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationCreateNewTab(workingDirectory: String?) {}
         func automationOpenFile(_ url: URL) {}
         func automationSetActiveTabAgentState(_ state: AgentState) {}
         var shouldAutoApproveEdits: Bool { false }

@@ -371,7 +371,7 @@ final class SandboxWindowSplitTests: XCTestCase {
         var activeAutomationTabID: UUID? { tab.id }
         var telemetryRates: [String: TelemetryRate] { [:] }
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { controller }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationCreateNewTab(workingDirectory: String?) {}
         func automationOpenFile(_ url: URL) {}
         func automationSetActiveTabAgentState(_ state: AgentState) {}
         func automationRaiseAttention(paneID: UUID?, approvals: Bool) {}
@@ -458,7 +458,7 @@ final class SandboxWindowSplitTests: XCTestCase {
         var activeAutomationTabID: UUID? { tabController.activeTab?.id }
         var telemetryRates: [String: TelemetryRate] { [:] }
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { tabController.splitController(forTab: tabID) }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationCreateNewTab(workingDirectory: String?) {}
         func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],
                                          sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)? {
             tabController.openBackgroundTab(title: title, workingDirectory: workingDirectory, command: command, sandbox: sandbox)

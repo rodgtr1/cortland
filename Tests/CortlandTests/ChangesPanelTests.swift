@@ -1048,9 +1048,8 @@ final class ChangesPanelTests: XCTestCase {
         var createdTabs: [String?] = []
         init(tabs: [TabModel]) { self.worktreeTabs = tabs }
         func worktreeFocusPane(id: UUID) { focusedPaneIDs.append(id) }
-        func worktreeCreateTab(workingDirectory: String?, command: [String]?) -> Bool {
+        func worktreeCreateTab(workingDirectory: String?, command: [String]?) {
             createdTabs.append(workingDirectory)
-            return true
         }
     }
 

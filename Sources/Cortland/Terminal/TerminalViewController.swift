@@ -2437,6 +2437,37 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
         sendProgrammatically(text)
     }
 
+    /// Pastes a picture on `pasteboard` that has no text beside it: a running
+    /// program gets Ctrl+V, which tells Claude Code and Codex to read the
+    /// clipboard themselves; at a prompt, or without shell integration, the
+    /// quoted path of a temp PNG is typed. False when there's nothing to paste.
+    func pastePicture(from pasteboard: NSPasteboard) -> Bool {
+        if let text = pasteboard.string(forType: .string), !text.isEmpty {
+            return false
+        }
+        guard let image = NSImage(pasteboard: pasteboard),
+              let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else {
+            return false
+        }
+        if isCommandRunning {
+            // As the person's own key: the agent's input box may hold the picture now.
+            (terminalView as? AgentAwareTerminalView)?.sendingText { terminalView.send(txt: "\u{16}") }
+            return true
+        }
+
+        let url: URL
+        do {
+            url = try ImagePasteStore.store(png: png)
+        } catch {
+            Log.debug("📋 Failed to write pasted image: \(error)", category: "terminal")
+            return false
+        }
+        send(text: "'\(url.path)'")
+        return true
+    }
+
     /// Types `text` as a paste, bracketed when the program asked for it. Not
     /// the view's own paste, which sends what is on the person's clipboard.
     func send(pasting text: String) {
@@ -2614,7 +2645,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     }
 
     /// True when shell integration is active and a command (e.g. nvim) is
-    /// running in the foreground — image paste should not fire in this state.
+    /// running in the foreground. A pasted picture reaches it as Ctrl+V.
     var isCommandRunning: Bool {
         hasShellIntegration && commandRecorder.isCommandInFlight
     }

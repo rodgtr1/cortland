@@ -345,7 +345,7 @@ final class CloseConfirmationTests: XCTestCase {
         var telemetryRates: [String: TelemetryRate] { [:] }
         let controller = PaneSplitController(config: Config())
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { controller }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationCreateNewTab(workingDirectory: String?) {}
         func automationOpenFile(_ url: URL) {}
         func automationSetActiveTabAgentState(_ state: AgentState) {}
         var shouldAutoApproveEdits: Bool { false }

@@ -358,8 +358,8 @@ final class ProofCenterTests: XCTestCase {
 
         // An agent's tab, a background tab, its move and its close.
         opened()
-        XCTAssertTrue(tc.createNewTab())
-        XCTAssertTrue(tc.installTab(TabModel(), activate: false, byUser: true))
+        tc.createNewTab()
+        tc.installTab(TabModel(), activate: false, byUser: true)
         tc.moveTab(from: tc.tabs.count - 1, to: 0)
         tc.closeTab(index: 0)
         tc.switchToTab(index: 0)

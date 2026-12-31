@@ -215,7 +215,7 @@ final class DaemonReattachTests: XCTestCase {
     /// Opens a window with a command pane, beside the first run's login shell.
     func openCommandPane(_ script: String) throws -> (Window, PaneModel) {
         let window = launch()
-        XCTAssertTrue(window.tabs.createNewTab(workingDirectory: root.path, command: ["/bin/sh", "-c", script]))
+        window.tabs.createNewTab(workingDirectory: root.path, command: ["/bin/sh", "-c", script])
         window.layOut()
         let pane = try XCTUnwrap(window.tabs.activeTab?.activePane)
         waitUntil("both run") { window.panes.allSatisfy { $0.terminalViewController?.savedSession != nil } }

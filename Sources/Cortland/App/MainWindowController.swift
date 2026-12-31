@@ -322,8 +322,8 @@ class MainWindowController: NSWindowController {
     }
 
     /// Effective Cortland approval level (ask/auto/review/bypass):
-    /// the persistent `[approval]` mode, but the per-session ⇧⌘A toggle forces
-    /// at least "auto" and never downgrades a configured "review" or
+    /// the persistent `[approval]` mode, but View ▸ Auto-approve Agent Edits forces
+    /// at least "auto" for the session and never downgrades a configured "review" or
     /// "bypass" (both already auto-approve more than the toggle grants).
     private var effectiveApprovalMode: String {
         let configMode = ApprovalMode(configValue: config.approval?.mode ?? "ask")
@@ -1027,22 +1027,6 @@ class MainWindowController: NSWindowController {
         }
     }
 
-    private func postUserNotification(title: String, body: String, playSound: Bool) {
-        // UNUserNotificationCenter requires a real bundle; skip when running
-        // the bare debug binary.
-        guard Bundle.main.bundleIdentifier != nil else { return }
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            guard granted else { return }
-            let content = UNMutableNotificationContent()
-            content.title = title
-            content.body = body
-            content.sound = playSound ? .default : nil
-            let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-            center.add(request)
-        }
-    }
-
     @objc private func paneAgentStateChanged(_ notification: Notification) {
         guard let pane = notification.object as? PaneModel,
               let state = notification.userInfo?["agentState"] as? AgentState else { return }
@@ -1099,8 +1083,8 @@ class MainWindowController: NSWindowController {
     private var lastPendingApprovalCount = 0
 
     /// The approvals queue changed: sync the badge, and when a new edit landed,
-    /// call for attention the way a blocked agent does — dock bounce, plus a
-    /// user notification when Cortland isn't frontmost.
+    /// bounce the Dock icon the way a blocked agent does. Its notification is
+    /// NotificationCoordinator's.
     @objc private func pendingApprovalsChanged(_ notification: Notification) {
         let pending = ApprovalQueue.shared.pending
         defer { lastPendingApprovalCount = pending.count }
@@ -1108,20 +1092,11 @@ class MainWindowController: NSWindowController {
 
         guard pending.count > lastPendingApprovalCount else { return }
         NSApp.requestUserAttention(.informationalRequest)
-        if !NSApp.isActive, let newest = pending.last {
-            postUserNotification(
-                title: "Agent waiting for edit approval",
-                body: (newest.path as NSString).lastPathComponent,
-                playSound: true
-            )
-        }
     }
 
     /// Forwards to the tab controller. Public entry point used by the menu,
-    /// command palette, keyboard router, and AppDelegate. Returns false when
-    /// the tab cap refused the tab.
-    @discardableResult
-    func createNewTab(workingDirectory: String? = nil, command: [String]? = nil) -> Bool {
+    /// command palette, keyboard router, and AppDelegate.
+    func createNewTab(workingDirectory: String? = nil, command: [String]? = nil) {
         tabController.createNewTab(workingDirectory: workingDirectory, command: command, byUser: true)
     }
 
@@ -1335,7 +1310,7 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     func sidebarContainer(_ container: SidebarContainerView, didRequestAgentIn directory: String, argv: [String], title: String) {
-        guard createNewTab(workingDirectory: directory, command: argv) else { return }
+        createNewTab(workingDirectory: directory, command: argv)
         tabs[safe: activeTabIndex]?.customTitle = title
         reloadTabBar()
     }
@@ -1898,8 +1873,8 @@ extension MainWindowController: SidebarContainerDelegate {
         tab.activePaneIndex = 0
         tab.updateTitleFromActivePane()
 
-        guard tabController.installTab(tab, activate: activate, byUser: byUser), activate else { return }
-        syncSidebarToActiveTab()
+        tabController.installTab(tab, activate: activate, byUser: byUser)
+        if activate { syncSidebarToActiveTab() }
     }
 
     func showQuickOpen() {
@@ -2246,10 +2221,10 @@ extension MainWindowController {
             return false
         }
 
-        // Cmd+V only intercepts when the pasteboard holds an image (pasted
-        // as a temp PNG path); otherwise fall through to normal paste.
+        // Cmd+V only intercepts when the pasteboard holds an image;
+        // otherwise fall through to normal paste.
         if command == .pasteIntoTerminal {
-            return pasteImageAsTempFileIfPossible()
+            return pastePictureIfPossible()
         }
 
         paletteCommandRegistry.perform(command)
@@ -2279,39 +2254,16 @@ extension MainWindowController {
         fresh.save()
     }
 
-    /// When the clipboard holds an image (and no plain text), write it to a
-    /// temp PNG and type the quoted path into the focused terminal — handy
-    /// for handing screenshots to CLI agents. Returns true when handled.
-    private func pasteImageAsTempFileIfPossible() -> Bool {
+    /// Pastes a picture on the clipboard into the focused terminal. Returns
+    /// true when handled.
+    private func pastePictureIfPossible() -> Bool {
         // Only intercept when keyboard focus is really on the terminal;
         // otherwise Cmd+V belongs to the editor/find bar/sidebar field.
         guard let terminal = tabs[safe: activeTabIndex]?.activePane?.terminalViewController,
-              terminal.isTerminalFocused,
-              !terminal.isCommandRunning else {
+              terminal.isTerminalFocused else {
             return false
         }
-
-        let pasteboard = NSPasteboard.general
-        if let text = pasteboard.string(forType: .string), !text.isEmpty {
-            return false
-        }
-        guard let image = NSImage(pasteboard: pasteboard),
-              let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let png = bitmap.representation(using: .png, properties: [:]) else {
-            return false
-        }
-
-        let url: URL
-        do {
-            url = try ImagePasteStore.store(png: png)
-        } catch {
-            Log.debug("📋 Failed to write pasted image: \(error)", category: "app")
-            return false
-        }
-
-        terminal.send(text: "'\(url.path)'")
-        return true
+        return terminal.pastePicture(from: .general)
     }
 
     /// Cmd+Shift+J: focuses the next pane wanting attention, in this tab or
@@ -2573,11 +2525,11 @@ extension MainWindowController: AutomationHost {
         tabController.splitController(forTab: tabID)
     }
 
-    func automationCreateNewTab(workingDirectory: String?) -> Bool {
+    func automationCreateNewTab(workingDirectory: String?) {
         tabController.createNewTab(workingDirectory: workingDirectory)
     }
 
-    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) -> Bool {
+    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) {
         tabController.createNewTab(workingDirectory: workingDirectory, sandbox: sandbox)
     }
 
@@ -2704,6 +2656,10 @@ extension MainWindowController: NotificationCoordinatorHost {
         let tabID = tabs[index].id
         switchToTab(index: index)
         automationSplitController(forTab: tabID)?.focusPane(id: paneID)
+    }
+
+    func showApprovalsFromNotification() {
+        automationRaiseAttention(paneID: nil, approvals: true)
     }
 
     /// A worker that's gone by now has no pane to show: the queue opens. The
@@ -2873,7 +2829,7 @@ extension MainWindowController: SessionHandoffHost {
     }
 
     func handoffOpenTab(workingDirectory: String, command: [String], customTitle: String?) {
-        guard createNewTab(workingDirectory: workingDirectory, command: command) else { return }
+        createNewTab(workingDirectory: workingDirectory, command: command)
         if let customTitle, let tab = tabs[safe: activeTabIndex] {
             tab.customTitle = customTitle
             updateTabBar()
@@ -2893,8 +2849,7 @@ extension MainWindowController: WorktreeFlowHost {
         focusPaneFromNotification(paneID: id)
     }
 
-    @discardableResult
-    func worktreeCreateTab(workingDirectory: String?, command: [String]?) -> Bool {
+    func worktreeCreateTab(workingDirectory: String?, command: [String]?) {
         createNewTab(workingDirectory: workingDirectory, command: command)
     }
 }
