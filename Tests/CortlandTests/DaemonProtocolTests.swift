@@ -458,8 +458,32 @@ final class DaemonProtocolDecodingTests: XCTestCase {
                                                 tabLayouts: [])))
 
         let spawned = #"{"displaced":true,"error":"Window displaced by takeover","ok":false}"#
-        XCTAssertEqual(try DaemonMessage(frame: DaemonFrame(.spawned, payload: Data(spawned.utf8))),
-                       .spawned(SpawnedReply(ok: false, error: "Window displaced by takeover")))
+        var refused = SpawnedReply(ok: false, error: "Window displaced by takeover")
+        refused.displaced = true
+        XCTAssertEqual(try DaemonMessage(frame: DaemonFrame(.spawned, payload: Data(spawned.utf8))), .spawned(refused))
+    }
+
+    func testWindowTakeoverFieldsDecode() throws {
+        // daemoncontrol.cpp handleWindowAttach: refused, then taken over.
+        let json = #"{"already_attached":true,"attachedWindow":{"attachedAtMs":1796326000000,"label":"thinkpad (remote)","remote":true},"error":"Another window is already attached","ok":false,"supportsMultiAttach":true,"supportsTakeover":true}"#
+        guard case .windowAttachAck(let refused) = try decode(.windowAttachAck, json) else { return XCTFail() }
+        XCTAssertEqual([refused.alreadyAttached, refused.supportsTakeover], [true, true])
+        XCTAssertEqual(refused.attachedWindow, AttachedWindow(label: "thinkpad (remote)", remote: true, attachedAtMs: 1_796_326_000_000))
+
+        let taken = #"{"displacedPrevious":true,"ok":true,"ownsControlSocket":true,"previousWindow":{"label":"thinkpad (remote)","remote":true},"windowToken":"w2"}"#
+        guard case .windowAttachAck(let ack) = try decode(.windowAttachAck, taken) else { return XCTFail() }
+        XCTAssertEqual(ack.displacedPrevious, true)
+        XCTAssertEqual(ack.previousWindow, AttachedWindow(label: "thinkpad (remote)", remote: true))
+
+        // daemonserver.cpp handleAttach.
+        let attached = #"{"displaced":true,"error":"Window displaced by takeover","ok":false}"#
+        guard case .attached(let reply) = try decode(.attached, attached) else { return XCTFail() }
+        XCTAssertEqual(reply.displaced, true)
+
+        var request = WindowAttachRequest()
+        (request.takeover, request.windowLabel) = (true, "Mac (remote)")
+        XCTAssertEqual(String(decoding: try DaemonMessage.windowAttach(request).frame.payload, as: UTF8.self),
+                       #"{"takeover":true,"windowLabel":"Mac (remote)"}"#)
     }
 
     // MARK: - Requests decode with the daemon's defaults
