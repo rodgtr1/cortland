@@ -711,6 +711,7 @@ extension DaemonServer {
     func boxReceived(_ bytes: Data, for session: Session) {
         let slice = ArraySlice(bytes)
         if TypedInput.isTerminalGeneratedReport(slice) { return }
+        if TypedInput.mayAddText(slice) { session.boxChanges += 1 }
         // Esc, and Ctrl+C while the agent works, may only interrupt it: they
         // don't show the box is empty. Agents get both as Kitty keys too.
         let key = String(decoding: bytes, as: UTF8.self)
@@ -904,6 +905,7 @@ extension DaemonServer {
             let bytes = TerminalPaste.encode(m.envelope, bracketed: session.pasteMode.enabled)
             handleSessionInput(bytes, for: session)
             writeInput(bytes, to: session)
+            session.boxChanges += 1
             pendingMailEnters.append(PendingMailEnter(
                 sessionId: session.id,
                 paneId: paneId,

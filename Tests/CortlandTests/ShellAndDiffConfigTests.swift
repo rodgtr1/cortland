@@ -299,7 +299,7 @@ final class ShellAndDiffConfigTests: XCTestCase {
         var telemetryRates: [String: TelemetryRate] { [:] }
         var diffContextLines = DiffConfig().contextLines
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { nil }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationCreateNewTab(workingDirectory: String?) {}
         func automationOpenFile(_ url: URL) {}
         func automationSetActiveTabAgentState(_ state: AgentState) {}
         var shouldAutoApproveEdits: Bool { false }

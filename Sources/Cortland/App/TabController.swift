@@ -132,29 +132,19 @@ final class TabController: NSObject {
         hostLayoutsChanged()
     }
 
-    /// Opens a session that another window started, in a tab of its own. False
-    /// when there's no room for one.
-    func openHere(_ session: SessionInfo) -> Bool {
+    /// Opens a session that another window started, in a tab of its own.
+    func openHere(_ session: SessionInfo) {
         if let index = tabs.firstIndex(where: { $0.panes.contains { $0.terminalViewController?.savedSession?.id == session.sessionId } }) {
             switchToTab(index: index, byUser: true)
-            return true
-        }
-        guard tabs.count < Limits.maxTabs else {
-            NSSound.beep()
-            return false
+            return
         }
         reopen(ReopenedTab(sessions: [session]), saved: [], activate: true)
         activeTab.map(restoreFocus)
         host?.syncSidebarToActiveTab()
-        return true
     }
 
     private func openTabs(_ groups: [ReopenedTab]) {
-        let room = max(0, Limits.maxTabs - tabs.count)
-        if groups.count > room {
-            Log.error("\(groups.count - room) of the host's tabs not reopened: too many tabs", category: "app")
-        }
-        for group in groups.prefix(room) {
+        for group in groups {
             reopen(group, saved: [], activate: tabs.isEmpty)
             // Each goes right after the active one, so step along.
             if let last = tabs.indices.last, last > activeTabIndex { moveTab(from: activeTabIndex + 1, to: last) }
@@ -264,6 +254,7 @@ final class TabController: NSObject {
         }
     }
 
+    /// Returns false when a remote window's host is away.
     @discardableResult
     func createNewTab(workingDirectory: String? = nil, command: [String]? = nil,
                       sandbox: PaneSandboxChoice = PaneSandboxChoice(), byUser: Bool = false) -> Bool {
@@ -282,16 +273,18 @@ final class TabController: NSObject {
                                                    sandbox: sandbox)
         }
 
-        return installTab(tab, byUser: byUser)
+        installTab(tab, byUser: byUser)
+        return true
     }
 
-    /// A tab running `command`, added behind the one in front. Nil when the tab cap refused it.
+    /// A tab running `command`, added behind the one in front.
     func openBackgroundTab(title: String, workingDirectory: String, command: [String], sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)? {
         let tab = TabModel()
         guard let pane = tab.panes.first else { return nil }
         pane.createTerminalViewController(config: config, initialDirectory: workingDirectory, command: command, sandbox: sandbox)
         tab.customTitle = title
-        return installTab(tab, activate: false) ? (tab, pane) : nil
+        installTab(tab, activate: false)
+        return (tab, pane)
     }
 
     /// Shared plumbing for adding a fully-built tab: detaches the current tab,
@@ -301,25 +294,10 @@ final class TabController: NSObject {
     /// (Restore installs tabs one at a time with each becoming active, so
     /// insert-after-active preserves the saved order there.)
     ///
-    /// Returns false when the tab cap refuses the tab, so callers can surface
-    /// the failure (IPC must not report ok on a tab that never opened).
-    @discardableResult
     /// `activate: false` adds the tab after the active one without switching
     /// to it, so focus and the visible tab stay as they are. `byUser`: see
     /// `switchToTab`.
-    func installTab(_ tab: TabModel, activate: Bool = true, byUser: Bool = false) -> Bool {
-        // Enforce the tab cap on every live creation path, not just restore.
-        // The tab's panes may already have spawned shells, so tear them down
-        // rather than leak them (mirrors closeTab's shutdown).
-        guard tabs.count < Limits.maxTabs else {
-            Log.error("⚠️ Tab limit (\(Limits.maxTabs)) reached; not opening another tab", category: "app")
-            NSSound.beep()
-            for pane in tab.panes {
-                pane.shutdown()
-            }
-            return false
-        }
-
+    func installTab(_ tab: TabModel, activate: Bool = true, byUser: Bool = false) {
         if byUser && activate { proofCenter.closeAllCards() }
 
         let insertIndex = tabs.isEmpty ? 0 : min(activeTabIndex + 1, tabs.count)
@@ -342,7 +320,7 @@ final class TabController: NSObject {
             paneSplitController.rebuildSplitView(for: tab)
             if RemoteWindow.current != nil { paneSplitController.view.layoutSubtreeIfNeeded() }
             host?.reloadTabBar()
-            return true
+            return
         }
 
         if let currentController = currentSplitController {
@@ -367,7 +345,6 @@ final class TabController: NSObject {
 
         host?.reloadTabBar()
         leaveAgentViewIfHidden()
-        return true
     }
 
     /// The directory a new terminal should start in: the active pane's working
@@ -605,17 +582,11 @@ final class TabController: NSObject {
                 !$0.attached && !claimed.contains($0.sessionId) && $0.meta?["headless"]?.boolValue != true
             }
             let groups = Self.reopenedTabs(lost, saved: saved)
-            // A tab over the limit would be closed, and its sessions ended.
-            let room = max(0, Limits.maxTabs - tabs.count)
-            if groups.count > room {
-                let left = groups.dropFirst(room).reduce(0) { $0 + $1.sessions.count }
-                Log.error("\(left) running sessions not reopened: too many tabs", category: "app")
-            }
             // Each goes right after the active tab, so the last goes first.
-            for group in groups.prefix(room).reversed() {
+            for group in groups.reversed() {
                 reopen(group, saved: saved.flatMap(\.panes))
             }
-            if let notice = Self.reopenedNoticeText(groups.prefix(room).reduce(0) { $0 + $1.sessions.count }) {
+            if let notice = Self.reopenedNoticeText(lost.count) {
                 activeTab?.activePane?.terminalViewController?.setNotice(notice)
             }
             if !lost.isEmpty {
@@ -777,12 +748,7 @@ final class TabController: NSObject {
         bar.onKeep = { [weak self] in self?.keepAgentViewAsTab() }
         bar.onClose = { [weak self] in self?.closeAgentView() }
         agentViewBar = bar
-        guard installTab(tab, byUser: true) else {
-            agentViewWorker = nil
-            agentViewReturnTab = nil
-            agentViewBar = nil
-            return
-        }
+        installTab(tab, byUser: true)
         restoreFocus(for: tab)
         host?.agentViewDidChange()
     }
@@ -854,7 +820,7 @@ final class TabController: NSObject {
         tab.panes.first?.terminalViewController?.onReopenFailed = { [weak self, weak tab] in
             if let tab { self?.closePanes(tab.panes) }
         }
-        guard installTab(tab, byUser: true) else { return }
+        installTab(tab, byUser: true)
         restoreFocus(for: tab)
         saveSession()
         host?.didKeepHeadlessWorker(worker.paneID)
@@ -893,7 +859,7 @@ final class TabController: NSObject {
                 if let pane { self?.closePanes([pane]) }
             }
         }
-        guard installTab(tab, byUser: true) else { return false }
+        installTab(tab, byUser: true)
         restoreFocus(for: tab)
         saveSession()
         for worker in headless { host?.didKeepHeadlessWorker(worker.paneID) }
@@ -1036,7 +1002,7 @@ final class TabController: NSObject {
         }
 
         Log.debug("📦 Restoring session with \(restorable.count) tab(s)", category: "app")
-        for tabState in restorable.prefix(Limits.maxTabs) {
+        for tabState in restorable {
             restoreTab(from: tabState)
         }
 

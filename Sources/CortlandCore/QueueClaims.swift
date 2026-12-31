@@ -163,6 +163,7 @@ extension Queue {
 
     private static func place(_ held: SandboxSessions.Descriptor) -> String? {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        return fcntl(held.fd, F_GETPATH, &buffer) == 0 ? String(cString: buffer) : nil
+        guard fcntl(held.fd, F_GETPATH, &buffer) == 0 else { return nil }
+        return buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 }

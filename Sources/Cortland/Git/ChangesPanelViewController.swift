@@ -289,6 +289,7 @@ final class ChangesPanelViewController: NSViewController {
 
     private var uncommittedHeader: SectionHeaderView!
     private var stageToggleAllButton: NSButton!
+    private var filterNoteLabel: NSTextField!
     private var uncommittedTableView: ChangesFileTableView!
     private var uncommittedTableHeight: NSLayoutConstraint!
     private var cleanLabel: NSTextField!
@@ -318,6 +319,10 @@ final class ChangesPanelViewController: NSViewController {
 
     // (5) Pinned commit area
     private var commitContainer: CommitAreaView!
+    private var hooksNoteLabel: NSTextField!
+    /// Exactly one is active, by whether the hooks note is shown.
+    private var commitBoxBelowNote: NSLayoutConstraint!
+    private var commitBoxAtTop: NSLayoutConstraint!
     private var commitScrollView: NSScrollView!
     private var commitMessageTextView: CommitMessageTextView!
     private var stagedCountLabel: NSTextField!
@@ -859,6 +864,20 @@ final class ChangesPanelViewController: NSViewController {
         uncommittedHeader.trailingStack.addArrangedSubview(stageToggleAllButton)
         bodyStack.addArrangedSubview(uncommittedHeader)
 
+        filterNoteLabel = makeNoteLabel()
+        let filterNoteContainer = NSView()
+        filterNoteContainer.translatesAutoresizingMaskIntoConstraints = false
+        filterNoteContainer.isHidden = true
+        filterNoteContainer.addSubview(filterNoteLabel)
+        bodyStack.addArrangedSubview(filterNoteContainer)
+        NSLayoutConstraint.activate([
+            filterNoteContainer.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
+            filterNoteLabel.topAnchor.constraint(equalTo: filterNoteContainer.topAnchor, constant: 2),
+            filterNoteLabel.leadingAnchor.constraint(equalTo: filterNoteContainer.leadingAnchor, constant: 26),
+            filterNoteLabel.trailingAnchor.constraint(equalTo: filterNoteContainer.trailingAnchor, constant: -12),
+            filterNoteLabel.bottomAnchor.constraint(equalTo: filterNoteContainer.bottomAnchor, constant: -8)
+        ])
+
         uncommittedTableView = ChangesFileTableView()
         uncommittedTableView.headerView = nil
         uncommittedTableView.backgroundColor = AppTheme.sidebarBackground
@@ -1062,6 +1081,10 @@ final class ChangesPanelViewController: NSViewController {
         topRule.translatesAutoresizingMaskIntoConstraints = false
         commitContainer.addSubview(topRule)
 
+        hooksNoteLabel = makeNoteLabel()
+        hooksNoteLabel.isHidden = true
+        commitContainer.addSubview(hooksNoteLabel)
+
         commitScrollView = NSScrollView()
         commitScrollView.hasVerticalScroller = true
         commitScrollView.hasHorizontalScroller = false
@@ -1109,13 +1132,19 @@ final class ChangesPanelViewController: NSViewController {
         actionButtons.translatesAutoresizingMaskIntoConstraints = false
         commitContainer.addSubview(actionButtons)
 
+        commitBoxBelowNote = commitScrollView.topAnchor.constraint(equalTo: hooksNoteLabel.bottomAnchor, constant: 8)
+        commitBoxAtTop = commitScrollView.topAnchor.constraint(equalTo: commitContainer.topAnchor, constant: 10)
         NSLayoutConstraint.activate([
             topRule.topAnchor.constraint(equalTo: commitContainer.topAnchor),
             topRule.leadingAnchor.constraint(equalTo: commitContainer.leadingAnchor),
             topRule.trailingAnchor.constraint(equalTo: commitContainer.trailingAnchor),
             topRule.heightAnchor.constraint(equalToConstant: 1),
 
-            commitScrollView.topAnchor.constraint(equalTo: commitContainer.topAnchor, constant: 10),
+            hooksNoteLabel.topAnchor.constraint(equalTo: commitContainer.topAnchor, constant: 10),
+            hooksNoteLabel.leadingAnchor.constraint(equalTo: commitScrollView.leadingAnchor),
+            hooksNoteLabel.trailingAnchor.constraint(equalTo: commitScrollView.trailingAnchor),
+
+            commitBoxAtTop,
             commitScrollView.leadingAnchor.constraint(equalTo: commitContainer.leadingAnchor, constant: 12),
             commitScrollView.trailingAnchor.constraint(equalTo: commitContainer.trailingAnchor, constant: -12),
             commitMessageHeight,
@@ -1128,6 +1157,16 @@ final class ChangesPanelViewController: NSViewController {
             actionButtons.trailingAnchor.constraint(equalTo: commitScrollView.trailingAnchor),
             actionButtons.bottomAnchor.constraint(equalTo: commitContainer.bottomAnchor, constant: -10)
         ])
+    }
+
+    /// Secondary text that wraps to its width, however narrow, and is never cut off.
+    private func makeNoteLabel() -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: "")
+        label.textColor = AppTheme.secondaryText
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .vertical)
+        return label
     }
 
     private func makeSmallButton(title: String, action: Selector, primary: Bool = false) -> NSButton {
@@ -1252,6 +1291,8 @@ final class ChangesPanelViewController: NSViewController {
         checksHeader?.applyTheme()
         prHeader?.applyTheme()
         cleanLabel?.textColor = AppTheme.secondaryText
+        filterNoteLabel?.textColor = AppTheme.secondaryText
+        hooksNoteLabel?.textColor = AppTheme.secondaryText
         commitContainer?.layer?.backgroundColor = AppTheme.headerBackground.cgColor
         commitMessageTextView?.backgroundColor = AppTheme.windowBackground
         commitMessageTextView?.textColor = AppTheme.primaryText
@@ -1282,6 +1323,8 @@ final class ChangesPanelViewController: NSViewController {
         branchLabel.font = SidebarText.font(13, weight: .semibold)
         gitErrorLabel.font = SidebarText.font(11)
         cleanLabel.font = SidebarText.font(12)
+        filterNoteLabel.font = SidebarText.font(11)
+        hooksNoteLabel.font = SidebarText.font(11)
         checksHeaderStatusLabel.font = SidebarText.font(11)
         prHeaderStatusLabel.font = SidebarText.font(11)
         handoffNoteLabel.font = SidebarText.font(11)
@@ -1422,6 +1465,9 @@ final class ChangesPanelViewController: NSViewController {
         stageToggleAllButton.isHidden = gitStatusModel.isClean
         stageToggleAllButton.title = allStaged ? "Unstage all" : "Stage all"
 
+        filterNoteLabel.stringValue = gitStatusModel.filterNote
+        filterNoteLabel.superview?.isHidden = !uncommittedOpen || gitStatusModel.filterNote.isEmpty
+
         let showTable = uncommittedOpen && count > 0
         uncommittedTableView.isHidden = !showTable
         uncommittedTableHeight.constant = showTable ? CGFloat(count) * fileRowHeight : 0
@@ -1499,6 +1545,13 @@ final class ChangesPanelViewController: NSViewController {
     private func updateCommitControls() {
         guard isViewLoaded else { return }
         let op = gitStatusModel.operation
+
+        let note = gitStatusModel.hooksNote
+        hooksNoteLabel.stringValue = note
+        hooksNoteLabel.isHidden = note.isEmpty
+        // The one that goes first, so the two are never both in force.
+        (note.isEmpty ? commitBoxBelowNote : commitBoxAtTop).isActive = false
+        (note.isEmpty ? commitBoxAtTop : commitBoxBelowNote).isActive = true
 
         stagedCountLabel.stringValue = "\(gitStatusModel.stagedCount) staged"
 

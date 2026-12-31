@@ -738,6 +738,8 @@ extension DaemonServer {
             session.windowHasUnsentInput = unsent
             if unsent {
                 session.typedInput.markUnknown()
+                // A window that doesn't say what the key was: it may be text.
+                if update["mayAddText"]?.boolValue != false { session.boxChanges += 1 }
             } else {
                 session.typedInput.clear()
                 session.recentInputHoldUntil = 0

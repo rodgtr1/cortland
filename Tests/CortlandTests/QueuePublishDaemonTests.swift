@@ -922,7 +922,7 @@ sys.exit(1)
         }
 
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { controller }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationCreateNewTab(workingDirectory: String?) {}
         func automationOpenFile(_ url: URL) {}
         func automationSetActiveTabAgentState(_ state: AgentState) {}
         func workingDirectory(forPane paneID: UUID?) -> String? { nil }
@@ -1172,6 +1172,52 @@ sys.exit(1)
         try fetch(repo)
         let audit = try ctl(["queue", "audit"], in: repo)
         XCTAssertEqual(audit.code, 0, audit.out + audit.err)
+    }
+
+    /// A stack of two accepted phases, the second on the first.
+    private func acceptedStack(_ repo: URL) throws -> (id: String, lastBranch: String) {
+        let a = try acceptedLoose(repo, title: "Greeting", file: "greet.txt", text: "hi\n")
+        let b = try acceptedOnTop(repo, of: a.branch)
+        var stack = QueueStack(id: "sabcd")
+        stack.title = "Greet"
+        stack.items = [a.id, b.id]
+        guard case .success = Queue.createStack(Queue.queueDir(repo.path), stack) else {
+            XCTFail("couldn't save the stack")
+            return (stack.id, b.branch)
+        }
+        for id in stack.items {
+            var it = item(repo, id)
+            it.stack = stack.id
+            save(repo, it)
+        }
+        return (stack.id, b.branch)
+    }
+
+    func testAMergedStackStaysMergedAfterItsBranchIsDeleted() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let stack = try acceptedStack(repo)
+        try git(repo, ["merge", "-q", "--no-ff", "-m", "Merge the stack", stack.lastBranch])
+        try git(repo, ["push", "-q", "origin", "main"])
+        try git(repo, ["branch", "-q", "-d", stack.lastBranch])
+
+        let card = try XCTUnwrap(try card(repo, stack.id))
+        XCTAssertEqual((card["integration"] as? [String: Any])?["status"] as? String, "merged", "\(card)")
+        let ready = try XCTUnwrap(card["ready"] as? [String: Any], "\(card)")
+        XCTAssertEqual(ready["exists"] as? Bool, false)
+        XCTAssertEqual(ready["merged"] as? Bool, true)
+    }
+
+    func testAnUnmergedStackWithItsBranchDeletedIsNotMerged() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let stack = try acceptedStack(repo)
+        try git(repo, ["branch", "-q", "-D", stack.lastBranch])
+
+        let card = try XCTUnwrap(try card(repo, stack.id))
+        let ready = try XCTUnwrap(card["ready"] as? [String: Any], "\(card)")
+        XCTAssertEqual(ready["exists"] as? Bool, false)
+        XCTAssertEqual(ready["merged"] as? Bool, false)
     }
 
     func testAStacksFixIsAcceptedOnItsLastPhase() throws {

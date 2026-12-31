@@ -30,7 +30,7 @@ final class CloseLoneWorkerTests: XCTestCase {
         var activeAutomationTabID: UUID? { tabs.activeTab?.id }
         var telemetryRates: [String: TelemetryRate] { [:] }
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { tabs.splitController(forTab: tabID) }
-        func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+        func automationCreateNewTab(workingDirectory: String?) {}
         func automationClosePane(_ pane: PaneModel) {
             if closesPanes { tabs.closePanes([pane]) }
         }
@@ -109,7 +109,7 @@ final class CloseLoneWorkerTests: XCTestCase {
 
     /// A tab with one pane, running in cortlandd.
     private func openTab() throws -> PaneModel {
-        XCTAssertTrue(tabs.createNewTab(workingDirectory: root.path, command: ["/bin/sleep", "1000"]))
+        tabs.createNewTab(workingDirectory: root.path, command: ["/bin/sleep", "1000"])
         let pane = try XCTUnwrap(tabs.activeTab?.activePane)
         waitUntil("it runs in cortlandd") { pane.terminalViewController?.savedSession != nil }
         return pane
@@ -249,7 +249,7 @@ final class CloseLoneWorkerTests: XCTestCase {
         let tab = TabModel()
         tab.panes = [pane]
         tab.activePaneIndex = 0
-        XCTAssertTrue(tabs.installTab(tab, activate: false))
+        tabs.installTab(tab, activate: false)
         return pane
     }
 

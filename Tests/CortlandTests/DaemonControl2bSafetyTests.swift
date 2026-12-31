@@ -1578,7 +1578,7 @@ private final class MockSafetyHost: AutomationHost {
     }
 
     func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { controllers[tabID] }
-    func automationCreateNewTab(workingDirectory: String?) -> Bool { false }
+    func automationCreateNewTab(workingDirectory: String?) {}
     func automationOpenFile(_ url: URL) {}
     func automationSetActiveTabAgentState(_ state: AgentState) {}
     func workingDirectory(forPane paneID: UUID?) -> String? { nil }
