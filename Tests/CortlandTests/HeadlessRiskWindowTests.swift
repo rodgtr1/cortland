@@ -123,8 +123,83 @@ final class HeadlessRiskWindowTests: XCTestCase {
         // A scan that was under way: added to them.
         warn([ci], here: [pane])
         XCTAssertEqual(Set(messages), [stripe.message, ci.message])
+        XCTAssertEqual(pushed, [stripe.message, ci.message], "cortlandd keeps them all")
+        sent = []
         center.recheck(paneID: pane)
         XCTAssertTrue(sent.isEmpty, "cortlandd has nothing to look at")
+    }
+
+    // MARK: - This window's own panes
+
+    /// What cortlandd was last sent of the pane's warnings; nil when nothing.
+    private var pushed: Set<String>? {
+        guard let last = sent.last(where: { $0["kind"]?.stringValue == "risk_warnings" }),
+              last["sessionId"]?.stringValue == "s1", last["paneId"] == id else { return nil }
+        return Set((last["risk"]?.objectValue?["warnings"]?.arrayValue ?? []).compactMap { $0.objectValue?["message"]?.stringValue })
+    }
+
+    private func load(_ findings: [RiskFinding]?) {
+        var entry: [String: JSONValue] = ["paneId": id]
+        if let findings { entry["risk"] = .object(risk(findings)) }
+        center.load(sessions: ["s1": .object(entry)], headless: list)
+    }
+
+    private func turn(_ commit: String, _ findings: [RiskFinding]) {
+        center.alarm.turnEnded(key: pane.uuidString, scan: RiskTurnScan(root: "/tmp/proj", commit: commit, findings: findings))
+    }
+
+    func testAPanesWarningsGoToCortlanddAndComeBack() {
+        load([stripe])
+        XCTAssertEqual(messages, [stripe.message])
+        turn("c2", [ci])
+        XCTAssertEqual(pushed, [stripe.message, ci.message])
+        // Attached again: what this window found since is newer.
+        center.disconnect()
+        turn("c3", [finding("git-hook", "pre-push", "git hook added: pre-push")])
+        center.connect { [weak self] in self?.sent.append($0) }
+        sent = []
+        load([stripe])
+        XCTAssertEqual(messages.count, 3)
+        XCTAssertEqual(pushed?.count, 3)
+        // Closed: gone here, and nothing more is said of it.
+        sent = []
+        center.paneClosed(pane)
+        XCTAssertEqual(messages, [])
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    /// Found before cortlandd answered: added to what it kept.
+    func testTheFirstSnapshotIsAddedToWhatWasFound() {
+        turn("c2", [ci])
+        XCTAssertNil(pushed)
+        load([stripe])
+        XCTAssertEqual(Set(messages), [stripe.message, ci.message])
+        XCTAssertEqual(pushed, [stripe.message, ci.message])
+    }
+
+    func testAPaneKeepsItsWarningsAfterItsProgramEnds() {
+        tell(["kind": .string("session_opened"), "sessionId": .string("s0"), "paneId": id, "meta": .object(["paneId": id])], here: [pane])
+        turn("c1", [ci])
+        XCTAssertEqual(sent.last?["sessionId"]?.stringValue, "s0")
+        for kind in ["session_exited", "session_closed"] {
+            tell(["kind": .string(kind), "sessionId": .string("s0"), "paneId": id], here: [pane])
+        }
+        XCTAssertEqual(messages, [ci.message])
+        sent = []
+        turn("c2", [stripe])
+        XCTAssertTrue(sent.isEmpty, "no session to keep them with")
+        // Another program in the same pane.
+        tell(["kind": .string("session_opened"), "sessionId": .string("s1"), "paneId": id, "meta": .object(["paneId": id])], here: [pane])
+        XCTAssertEqual(pushed, [stripe.message, ci.message])
+    }
+
+    func testNothingIsSentWithTheAlarmOff() {
+        load([stripe])
+        sent = []
+        center.alarm.setEnabled(false)
+        XCTAssertTrue(sent.isEmpty)
+        center.alarm.setEnabled(true)
+        XCTAssertEqual(pushed, [stripe.message])
     }
 
     // MARK: - Ignoring

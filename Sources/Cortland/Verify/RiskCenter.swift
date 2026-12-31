@@ -74,7 +74,8 @@ struct RiskRowSummary: Equatable {
 
 /// The window's side of the risky change alarm (`RiskAlarm`): the warnings on
 /// the Agents panel's rows, ignoring them, and the list in Preferences. It
-/// scans the agents in this app's panes, keyed by pane id. cortlandd scans its
+/// scans the agents in this app's panes, keyed by pane id, and has cortlandd
+/// keep their warnings for when Cortland opens again. cortlandd scans its
 /// workers with no pane (`risk_alarm`): this shows what it tells of them, and
 /// asks it to ignore. A remote window has none of that.
 @MainActor
@@ -87,6 +88,11 @@ final class RiskCenter {
     private var send: (([String: JSONValue]) -> Void)?
     /// The workers with no pane whose warnings are cortlandd's, and their sessions.
     private var elsewhere: [UUID: String] = [:]
+    /// The other panes' sessions in cortlandd, which keeps their warnings.
+    private var sessions: [UUID: String] = [:]
+    /// cortlandd has told this window what it kept: from then on, what this
+    /// window knows of its panes is newer.
+    private var loaded = false
     private var asked: [Int: (String?) -> Void] = [:]
     private var nextRequest = 1
     /// How long cortlandd has to answer. Tests shorten it.
@@ -94,7 +100,12 @@ final class RiskCenter {
 
     init(store: RiskIgnoreStore = RiskIgnoreStore()) {
         alarm = RiskAlarm(store: store)
-        alarm.onChange = { _ in NotificationCenter.default.post(name: .riskWarningsChanged, object: nil) }
+        alarm.onChange = { [weak self] key in
+            MainActor.assumeIsolated {
+                if let pane = UUID(uuidString: key) { self?.push(pane) }
+            }
+            NotificationCenter.default.post(name: .riskWarningsChanged, object: nil)
+        }
         NotificationCenter.default.addObserver(forName: .paneDidClose, object: nil, queue: .main) { note in
             guard let pane = note.object as? PaneModel else { return }
             let id = pane.id
@@ -132,12 +143,21 @@ final class RiskCenter {
                     (try? TurnSnapshotService.shared.changesSinceSnapshot(commit: commit, repositoryRoot: root))?.map(\.riskChange)
                 })
             }
-            DispatchQueue.main.async { RiskCenter.shared.alarm.apply(done) }
+            DispatchQueue.main.async { self.alarm.apply(done) }
         }
+    }
+
+    /// Has cortlandd keep a pane's warnings as they are now. A pane whose
+    /// program ended has no session there, and its warnings are only here.
+    private func push(_ paneID: UUID) {
+        guard enabled, let session = sessions[paneID], let risk = alarm.save(paneID.uuidString) else { return }
+        send?(["kind": .string("risk_warnings"), "sessionId": .string(session),
+               "paneId": .string(paneID.uuidString.lowercased()), "risk": .object(risk)])
     }
 
     func paneClosed(_ paneID: UUID) {
         RiskBaselines.shared.remove(paneID: paneID)
+        sessions[paneID] = nil
         // The agent view's went, and its worker is cortlandd's still.
         guard elsewhere[paneID] == nil, alarm.knows(paneID.uuidString) else { return }
         alarm.forget(paneID.uuidString)
@@ -203,7 +223,7 @@ final class RiskCenter {
         NotificationCenter.default.post(name: .riskWarningsChanged, object: nil)
     }
 
-    // MARK: - cortlandd's workers with no pane
+    // MARK: - What cortlandd knows
 
     /// cortlandd has the alarm (`risk_alarm`).
     func connect(send: @escaping ([String: JSONValue]) -> Void) {
@@ -212,25 +232,30 @@ final class RiskCenter {
 
     func disconnect() {
         send = nil
+        sessions = [:]
         for request in Array(asked.keys) { answered(request, "Lost the connection to cortlandd, so it may not have been saved.") }
         for pane in Array(elsewhere.keys) { forgetElsewhere(pane) }
     }
 
     /// The attach snapshot's `sessions`.
-    func load(sessions: [String: JSONValue], headless: HeadlessWorkers) {
+    func load(sessions listed: [String: JSONValue], headless: HeadlessWorkers) {
         guard send != nil else { return }
+        sessions = [:]
         for pane in elsewhere.keys where headless[pane] == nil { forgetElsewhere(pane) }
-        for (id, value) in sessions {
+        for (id, value) in listed {
             guard let pane = value.objectValue?["paneId"]?.stringValue.flatMap(UUID.init(uuidString:)) else { continue }
             let known = value.objectValue?["risk"]?.objectValue
             if headless[pane]?.sessionID == id {
                 elsewhere[pane] = id
                 alarm.restore(pane.uuidString, known ?? [:], othersOff: true)
-            } else if let known, value.objectValue?["headless"]?.boolValue != true {
-                // Started with no window open: it's about to have a tab here.
-                alarm.merge(pane.uuidString, known)
+            } else if value.objectValue?["headless"]?.boolValue != true {
+                // From before Cortland quit: it has a tab here, or is about to.
+                if let known, !loaded || !alarm.knows(pane.uuidString) { alarm.merge(pane.uuidString, known) }
+                sessions[pane] = id
+                push(pane)
             }
         }
+        loaded = true
     }
 
     /// A state event, once `headless` has it too. `here`: the panes in this window's tabs.
@@ -250,8 +275,16 @@ final class RiskCenter {
         case "risk_answer":
             answered(event["request"]?.intValue ?? 0, event["error"]?.stringValue)
         case "session_opened":
-            if let pane, let worker = headless[pane] { elsewhere[pane] = worker.sessionID }
+            guard let pane else { return }
+            if let worker = headless[pane] {
+                elsewhere[pane] = worker.sessionID
+            } else {
+                // Its pane may have warnings from the program before.
+                sessions[pane] = event["sessionId"]?.stringValue
+                push(pane)
+            }
         case "session_exited", "session_closed":
+            if let pane, sessions[pane] == event["sessionId"]?.stringValue { sessions[pane] = nil }
             if let pane, headless[pane] == nil, elsewhere[pane] == event["sessionId"]?.stringValue { forgetElsewhere(pane) }
         default:
             break
@@ -260,7 +293,7 @@ final class RiskCenter {
 
     /// A worker with no pane was kept in a tab: its warnings are this window's now.
     func keptHere(_ paneID: UUID) {
-        elsewhere[paneID] = nil
+        if let session = elsewhere.removeValue(forKey: paneID) { sessions[paneID] = session }
     }
 
     private func forgetElsewhere(_ pane: UUID) {

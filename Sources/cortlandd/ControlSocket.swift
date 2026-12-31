@@ -719,7 +719,7 @@ extension DaemonServer {
             }
         case "config_reload":
             loadConfig(from: nil)
-        case "risk_ignore", "risk_recheck", "risk_ignores_changed":
+        case "risk_warnings", "risk_ignore", "risk_recheck", "risk_ignores_changed":
             handleRiskUpdate(kind: kind, update)
         case "verify_answered":
             // A window saved an answer about a fetched verify.toml.

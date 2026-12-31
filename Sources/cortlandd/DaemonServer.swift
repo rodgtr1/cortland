@@ -144,8 +144,6 @@ final class Session {
     var riskEnded: [RiskTurnWatch] = []
     /// Scans and looks again under way.
     var riskJobs = 0
-    /// A window has it in a tab, and scans it.
-    var riskInWindow = false
     var riskKeep: RiskKeep?
     /// Someone saw how it ended.
     var riskLooked = false

@@ -8,6 +8,10 @@ import Foundation
 // shows and ignores them over its control channel. No control-socket action
 // reads or ignores one, so no agent can.
 //
+// A window scans its own panes, and sends their warnings (`risk_warnings`) to
+// be kept here for when it opens again. cortlandd runs no git for those: only
+// the window named their checkouts.
+//
 // The snapshots are under a ref of cortlandd's own
 // (`TurnSnapshots.daemonRefPrefix`), as the window takes its own of a worker
 // the agent view shows. git runs off the loop, one job at a time per checkout.
@@ -42,16 +46,25 @@ enum RiskKeep: String {
 extension DaemonServer {
     func startRisk() {
         risk.onChange = { [weak self] id in
-            guard let self, let s = self.sessions[id] else { return }
-            self.pushStateEvent([
-                "kind": .string("risk_warnings"),
-                "sessionId": .string(id),
-                "paneId": .string(s.paneId),
-                "risk": .object(self.risk.save(id) ?? [:]),
-            ])
+            // What a window sent isn't sent back: it may have changed there since.
+            guard let self, let s = self.sessions[id], self.riskIsOurs(s) else { return }
+            self.pushRisk(s)
             self.riskSettle(s)
         }
     }
+
+    private func pushRisk(_ s: Session) {
+        pushStateEvent([
+            "kind": .string("risk_warnings"),
+            "sessionId": .string(s.id),
+            "paneId": .string(s.paneId),
+            "risk": .object(risk.save(s.id) ?? [:]),
+        ])
+    }
+
+    /// Its warnings are cortlandd's own: it has no pane, or only the agent
+    /// view. Any other's are what a window sent.
+    private func riskIsOurs(_ s: Session) -> Bool { s.paneless || s.isHeadless }
 
     /// Whether cortlandd scans its turns: it has no pane, or only the agent
     /// view, unless that's in a window that does it itself.
@@ -136,7 +149,11 @@ extension DaemonServer {
             return RiskTurn.scanTurn(root: root, commit: baseline.commit, head: head, baseline: baseline, changes: changes)
         }) { [weak self] scan in
             guard let self, self.sessions[s.id] === s else { return }
-            if let scan { self.risk.turnEnded(key: s.id, scan: scan) }
+            if let scan {
+                self.risk.turnEnded(key: s.id, scan: scan)
+                // Kept as a tab since: the window adds these to its own.
+                if !self.riskIsOurs(s), !scan.findings.isEmpty { self.pushRisk(s) }
+            }
             self.riskRecheck(s, except: scan?.commit ?? "") { [weak self] in self?.riskScanned(s, turn) }
         }
     }
@@ -149,14 +166,12 @@ extension DaemonServer {
     private func riskJobDone(_ s: Session) {
         s.riskJobs -= 1
         guard s.riskJobs == 0, sessions[s.id] === s else { return }
-        // Kept as a tab since: the window has them now.
-        if s.riskInWindow { return risk.forget(s.id) }
         riskSettle(s)
     }
 
-    /// Drops warnings that were undone since.
+    /// Drops warnings that were undone since. A window looks at its own panes'.
     private func riskRecheck(_ s: Session, except: String = "", then done: @escaping () -> Void) {
-        let groups = riskMayRunGit(s) ? risk.rechecks(for: s.id, except: except) : []
+        let groups = riskIsOurs(s) && riskMayRunGit(s) ? risk.rechecks(for: s.id, except: except) : []
         guard let root = groups.first?.warnings.first?.root else { return done() }
         inBackground(on: riskQueue(root), {
             var looked = groups
@@ -174,21 +189,23 @@ extension DaemonServer {
     // MARK: - Windows
 
     /// A client attached to the session. Without keepHeadless (Keep as tab)
-    /// its turns are the window's from now on, and so are its warnings, which
-    /// the window knows; those of a scan under way still go to it.
+    /// its turns are the window's from now on, and so are its warnings: kept
+    /// here as the window last sent them. Those of a scan under way still go to it.
     func riskSessionAttached(_ s: Session, keepHeadless: Bool) {
         if keepHeadless {
             if s.exit == nil, !scansRisk(s) { s.riskTurn = nil }  // an older window scans what it shows
             return
         }
         s.riskTurn = nil
-        s.riskInWindow = true
-        if s.riskJobs == 0 { risk.forget(s.id) }
+        s.riskKeep = nil
     }
 
     func handleRiskUpdate(kind: String, _ update: [String: JSONValue]) {
         let session = sessions[update["sessionId"]?.stringValue ?? ""]
         switch kind {
+        case "risk_warnings":
+            guard let session, !riskIsOurs(session), let known = update["risk"]?.objectValue else { return }
+            risk.restore(session.id, known)
         case "risk_ignore":
             func answer(_ error: String?) {
                 var event: [String: JSONValue] = ["kind": .string("risk_answer"), "request": update["request"] ?? .null]
@@ -270,7 +287,6 @@ extension DaemonServer {
             if !turns.isEmpty { o["turns"] = .array(turns.map(\.json)) }
             if let keep = s.riskKeep { o["kept"] = .string(keep.rawValue) }
             if s.riskLooked { o["looked"] = .bool(true) }
-            if s.riskInWindow { continue }
             if !o.isEmpty { out[s.id] = .object(o) }
         }
         return out.isEmpty ? nil : .object(out)

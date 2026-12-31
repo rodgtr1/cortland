@@ -4,6 +4,7 @@ import CortlandIPCCore
 import Darwin
 import Foundation
 import XCTest
+@testable import Cortland
 
 /// cortlandd scans the turns of the workers it runs with no pane for risky
 /// changes (DaemonRisk.swift): the real binary, with stand-in agents whose
@@ -524,6 +525,198 @@ while True:
         XCTAssertEqual(try snapshots(repo), 2)
         XCTAssertEqual(self.events(window.fd, "risk_warnings", worker).count, events)
         close(tab)
+        // Its warnings are still kept for the window.
+        try waitListed(worker, [two])
+    }
+
+    // MARK: - A window's own panes
+
+    /// A window as the app has it: `RiskCenter`, connected to the real cortlandd.
+    @MainActor
+    private final class Window {
+        let center: RiskCenter
+        let fd: Int32
+        var headless = HeadlessWorkers()
+        var here: Set<UUID> = []
+        var sent: [String] = []
+        var taken = 0
+
+        init(_ test: HeadlessRiskDaemonTests) throws {
+            center = RiskCenter(store: RiskIgnoreStore(path: test.root.appendingPathComponent(".config/cortland/risk-ignores.json").path))
+            let window = try test.attachWindow()
+            fd = window.fd
+            center.connect { [unowned self, unowned test] in
+                self.sent.append($0["kind"]?.stringValue ?? "")
+                try? test.update(self.fd, $0)
+            }
+            let sessions = window.ack.snapshot?["sessions"]?.objectValue ?? [:]
+            headless.load(sessions: sessions)
+            center.load(sessions: sessions, headless: headless)
+        }
+    }
+
+    /// Hands the window what cortlandd tells it until `done`, or for `timeout`.
+    @MainActor
+    @discardableResult
+    private func listen(_ window: Window, timeout: TimeInterval = 15, until done: () throws -> Bool = { false }) throws -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            try listen(window.fd, timeout: 0.05)
+            let told = heard[window.fd] ?? []
+            for event in told[window.taken...] {
+                _ = window.headless.apply(event, here: window.here)
+                window.center.apply(event, headless: window.headless, here: window.here)
+            }
+            window.taken = told.count
+            RunLoop.main.run(until: Date() + 0.02)
+            if try done() { return true }
+        } while Date() < deadline
+        return false
+    }
+
+    @MainActor
+    private func shown(_ window: Window, _ agent: Agent) -> [String] {
+        window.center.warnings(paneID: UUID(uuidString: agent.pane)!).map(\.finding.message).sorted()
+    }
+
+    /// A turn in one of the window's panes, scanned by the window.
+    @MainActor
+    private func turn(_ agent: Agent, of window: Window, in repo: URL, _ edit: () throws -> Void) throws {
+        let pane = try XCTUnwrap(UUID(uuidString: agent.pane))
+        let service = TurnSnapshots(refPrefix: TurnSnapshots.windowRefPrefix)
+        let snapshot = try service.takeSnapshot(paneID: pane, repositoryRoot: repo.path, isSessionStart: false)
+        var baseline = RiskTurn.captureBaseline(root: repo.path)
+        baseline.commit = snapshot.commit
+        try edit()
+        window.center.turnEnded(paneID: pane, scan: RiskTurn.scanTurn(
+            root: repo.path, commit: snapshot.commit, head: snapshot.head ?? "", baseline: baseline,
+            changes: try service.changesSinceSnapshot(commit: snapshot.commit, repositoryRoot: repo.path)))
+        try listen(window, timeout: 0.5)
+    }
+
+    @MainActor
+    func testRiskPaneSurvivesTheWindow() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let lead = try startLead(in: repo).agent
+        let warning = [Self.stripe + "pay.ts:1"]
+
+        let window = try Window(self)
+        var tab = try attach(lead, keepHeadless: false)
+        try turn(lead, of: window, in: repo) { try put("const k = '\(key)'\n", "pay.ts", in: repo) }
+        XCTAssertEqual(shown(window, lead), warning)
+        XCTAssertTrue(events(window.fd, "risk_warnings", lead).isEmpty, "not sent back")
+        // Cortland quits, and is updated.
+        window.center.disconnect()
+        close(tab)
+        close(window.fd)
+        try startDaemon(takeover: true)
+
+        let again = try Window(self)
+        XCTAssertEqual(shown(again, lead), warning)
+        tab = try attach(lead, keepHeadless: false)
+        XCTAssertEqual(shown(again, lead), warning)
+        XCTAssertEqual(try snapshots(repo), 0, "cortlandd scanned nothing of it")
+        // Undone, it goes, from cortlandd too.
+        try turn(lead, of: again, in: repo) {
+            try FileManager.default.removeItem(at: repo.appendingPathComponent("pay.ts"))
+        }
+        XCTAssertTrue(try listen(again) { shown(again, lead).isEmpty }, "\(shown(again, lead))")
+        try listen(again, timeout: 0.3)
+        close(tab)
+        close(again.fd)
+        try waitListed(lead, [])
+    }
+
+    @MainActor
+    func testRiskIgnoredOnAnExitedPane() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let (lead, task) = try startLead(in: repo)
+        let worker = try startWorker(lead: lead, task: task)
+        let warning = ["CI file added: Jenkinsfile"]
+        let window = try Window(self)
+        window.here = [try XCTUnwrap(UUID(uuidString: lead.pane))]
+        let tab = try attach(lead, keepHeadless: false)
+        // Each has a warning of its own about the same file.
+        try begin(worker, in: repo)
+        try turn(lead, of: window, in: repo) { try put("x\n", "Jenkinsfile", in: repo) }
+        try status(worker, "done")
+        XCTAssertTrue(try listen(window) { shown(window, worker) == warning })
+
+        try end(lead)
+        XCTAssertTrue(try listen(window) { !events(window.fd, "session_closed", lead).isEmpty })
+        XCTAssertFalse(try sessionIDs().contains(lead.session))
+        XCTAssertEqual(shown(window, lead), warning, "the pane is still open")
+
+        let pane = try XCTUnwrap(UUID(uuidString: lead.pane))
+        let id = try XCTUnwrap(window.center.warnings(paneID: pane).first?.finding.fingerprint)
+        window.sent = []
+        var answers: [String?] = []
+        window.center.ignore(paneID: pane, fingerprint: id, scope: .file) { answers.append($0) }
+        XCTAssertEqual(answers, [nil])
+        XCTAssertEqual(shown(window, lead), [])
+        XCTAssertEqual(window.sent.last, "risk_ignores_changed")
+        XCTAssertFalse(window.sent.contains("risk_ignore"))
+        XCTAssertEqual(window.center.ignored().list.count, 1)
+        // cortlandd reads the file again.
+        try waitTold(window.fd, worker, [])
+        // One that fails says so.
+        window.center.ignore(paneID: pane, fingerprint: "gone", scope: .warning) { answers.append($0) }
+        XCTAssertEqual(answers.count, 2)
+        XCTAssertNotNil(answers.last ?? nil)
+        close(tab)
+    }
+
+    /// cortlandd looks at nothing in a checkout only a window named; the
+    /// window does.
+    @MainActor
+    func testRiskRecheckedWhereCortlanddScanned() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let lead = try startLead(in: repo).agent
+        let warning = ["CI file added: Jenkinsfile"]
+        let window = try Window(self)
+        try turn(lead, of: window, in: repo) { try put("x\n", "Jenkinsfile", in: repo) }
+        XCTAssertEqual(shown(window, lead), warning)
+        try FileManager.default.removeItem(at: repo.appendingPathComponent("Jenkinsfile"))
+        try update(window.fd, ["kind": .string("risk_recheck"), "sessionId": .string(lead.session)])
+        try listen(window, timeout: 1)
+        window.center.disconnect()
+        close(window.fd)
+        XCTAssertEqual(messages(try entry(lead)?["risk"]?.objectValue), warning)
+
+        let again = try Window(self)
+        XCTAssertEqual(shown(again, lead), warning)
+        again.center.recheck(paneID: try XCTUnwrap(UUID(uuidString: lead.pane)))
+        XCTAssertTrue(try listen(again) { shown(again, lead).isEmpty })
+        XCTAssertFalse(again.sent.contains("risk_recheck"))
+        try listen(again, timeout: 0.3)
+        close(again.fd)
+        try waitListed(lead, [])
+    }
+
+    /// No window speaks for a session cortlandd scans, shown or ended.
+    func testRiskIsNotTakenForAWorkerCortlanddScans() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let worker = try startWorker(in: repo)
+        try turn(worker, in: repo) { try put("x\n", "Jenkinsfile", in: repo) }
+        try waitListed(worker, ["CI file added: Jenkinsfile"])
+        let window = try attachWindow()
+        let nothing: [String: JSONValue] = ["kind": .string("risk_warnings"), "sessionId": .string(worker.session),
+                                            "paneId": .string(worker.pane), "risk": .object([:])]
+        try update(window.fd, nothing)
+        let view = try attach(worker, keepHeadless: true)
+        try update(window.fd, nothing)
+        try listen(window.fd, timeout: 0.3)
+        close(view)
+        try end(worker)
+        XCTAssertTrue(try listen(window.fd) { !events(window.fd, "session_exited", worker).isEmpty })
+        try update(window.fd, nothing)
+        try listen(window.fd, timeout: 0.3)
+        close(window.fd)
+        try waitListed(worker, ["CI file added: Jenkinsfile"])
     }
 
     func testRiskAlarmOff() throws {
