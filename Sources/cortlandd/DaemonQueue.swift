@@ -932,6 +932,12 @@ extension DaemonServer {
                 for i in stacks.indices {
                     guard var so = stacks[i].objectValue, let v = viewOf[so["id"]?.stringValue ?? ""] else { continue }
                     so["integration"] = .object(v)
+                    // Keep ready.merged true once the branch is deleted: the view goes
+                    // by the accepted commits, and phones go by ready.merged.
+                    if v["status"]?.stringValue == "merged", var ro = so["ready"]?.objectValue {
+                        ro["merged"] = .bool(true)
+                        so["ready"] = .object(ro)
+                    }
                     stacks[i] = .object(so)
                 }
                 var res = res
