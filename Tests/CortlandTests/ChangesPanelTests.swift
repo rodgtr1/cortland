@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import CortlandCore
 @testable import Cortland
 
 /// Tests for the combined Changes panel: ChangesSelection, late lookups,
@@ -750,6 +751,171 @@ final class ChangesPanelTests: XCTestCase {
         panel._refreshCommitted()
         panel.view.layoutSubtreeIfNeeded()
         XCTAssertEqual(panel._committedScrollY, 200, accuracy: 1)
+    }
+
+    // MARK: - What git leaves out where a sandboxed agent works
+
+    private let hooksNote = "A sandboxed agent works here, so Commit and Push run no git hooks. To run them, commit in a terminal."
+
+    /// Keeps the person's own git config, and their list of sandboxed checkouts, out of it.
+    private func useScratchGit() throws {
+        let home = try makeTempDir("home").path
+        let values: [String: String?] = ["HOME": home, "XDG_CONFIG_HOME": nil, "GIT_CONFIG_GLOBAL": nil, "GIT_CONFIG_NOSYSTEM": "1"]
+        for (name, value) in values {
+            let old = getenv(name).map { String(cString: $0) }
+            addTeardownBlock { if let old { setenv(name, old, 1) } else { unsetenv(name) } }
+            if let value { setenv(name, value, 1) } else { unsetenv(name) }
+        }
+        let oldPath = SandboxedCheckouts.path
+        addTeardownBlock { SandboxedCheckouts.path = oldPath }
+        SandboxedCheckouts.path = home + "/checkouts.json"
+    }
+
+    private func sandbox(_ checkout: String) throws {
+        try SandboxedCheckouts.remember(checkout, rules: [Sandbox.Rule(path: checkout, mode: .readWrite)])
+    }
+
+    private func shownPanel(_ root: String) -> (ChangesPanelViewController, NSWindow) {
+        let panel = ChangesPanelViewController()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 700),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentViewController = panel
+        window.setContentSize(NSSize(width: 320, height: 700))
+        panel.gitStatusModel.showRepository(root)
+        return (panel, window)
+    }
+
+    /// The labels on show that start "A sandboxed agent works", once a fresh status is in.
+    private func notes(_ panel: ChangesPanelViewController) -> [NSTextField] {
+        panel.gitStatusModel.refreshStatus(force: true)
+        XCTAssertTrue(waitUntil { !panel.gitStatusModel.isLoading })
+        return SidebarPanelFixtures.all(panel.view, NSTextField.self)
+            .filter { !$0.isHiddenOrHasHiddenAncestor && $0.stringValue.hasPrefix("A sandboxed agent works") }
+    }
+
+    func test_hooksNoteInASandboxedCheckout() throws {
+        try useScratchGit()
+        let rig = try makeWorktreeRig(branches: ["agent", "plain"], prefix: "hooks")
+        let ran = rig.root + "-ran", hook = "#!/bin/sh\necho \"$0\" >> '\(ran)'\n"
+        let wt = rig.at("agent"), hooks = rig.root + "/.git/hooks"
+        func put(_ path: String, mode: Int = 0o755) throws {
+            try write(hook, to: path)
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
+        }
+        try? FileManager.default.removeItem(atPath: hooks)
+        try sandbox(wt)
+        let (panel, window) = shownPanel(wt)
+        defer { window.close() }
+        func shown() -> [String] { notes(panel).map(\.stringValue) }
+
+        // None that Commit or Push would run.
+        XCTAssertEqual(shown(), [])
+        try put(hooks + "/pre-commit.sample")
+        try put(hooks + "/pre-commit", mode: 0o644)
+        try put(hooks + "/post-checkout")
+        XCTAssertEqual(shown(), [])
+
+        // The default folder, which a worktree shares with its main checkout.
+        for name in ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-push"] {
+            try put(hooks + "/" + name)
+            XCTAssertEqual(shown(), [hooksNote], name)
+            if name == "pre-push" { break }
+            try FileManager.default.removeItem(atPath: hooks + "/" + name)
+        }
+
+        // It follows the checkout shown.
+        panel.gitStatusModel.showRepository(rig.at("plain"))
+        XCTAssertEqual(shown(), [])
+        panel.gitStatusModel.showRepository(wt)
+        XCTAssertEqual(shown(), [hooksNote])
+
+        // core.hooksPath, from the top of the worktree, takes the default's place.
+        try git(["config", "core.hooksPath", ".husky/_"], in: rig.root)
+        XCTAssertEqual(shown(), [])
+        try put(wt + "/.husky/_/commit-msg")
+        XCTAssertEqual(shown(), [hooksNote])
+        try FileManager.default.removeItem(atPath: wt + "/.husky")
+
+        // One in git's config, on something Commit or Push does, and turned on.
+        try git(["config", "hook.my.lint.command", "echo config >> '\(ran)'"], in: rig.root)
+        try git(["config", "hook.my.lint.event", "post-checkout"], in: rig.root)
+        XCTAssertEqual(shown(), [])
+        try git(["config", "--add", "hook.my.lint.event", "pre-commit"], in: rig.root)
+        XCTAssertEqual(shown(), [hooksNote])
+        try git(["config", "hook.my.lint.enabled", "false"], in: rig.root)
+        XCTAssertEqual(shown(), [])
+        try git(["config", "hook.my.lint.enabled", "true"], in: rig.root)
+        XCTAssertEqual(shown(), [hooksNote])
+
+        // As it says: neither looking nor Commit runs one.
+        try put(wt + "/.husky/_/pre-commit")
+        try git(["add", "."], in: wt)
+        var committed: Bool?
+        panel.gitStatusModel.commit(message: "no hooks") { ok, _ in committed = ok }
+        XCTAssertTrue(waitUntil { committed != nil })
+        XCTAssertEqual(committed, true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ran), (try? String(contentsOfFile: ran, encoding: .utf8)) ?? "")
+        // Where no sandboxed agent works, it does run.
+        try git(["commit", "-q", "--allow-empty", "-m", "hooks"], in: rig.at("plain"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ran))
+    }
+
+    func test_filterNoteInTheChangesPanel() throws {
+        try useScratchGit()
+        let rig = try makeWorktreeRig(branches: ["agent", "plain"], prefix: "filter")
+        for wt in rig.worktrees.values {
+            try write("*.bin filter=mine\n", to: wt + "/.gitattributes")
+            try write("one\n", to: wt + "/data.bin")
+            try git(["add", "."], in: wt)
+            try git(["commit", "-qm", "data"], in: wt)
+            try write("two\n", to: wt + "/data.bin")
+        }
+        try git(["config", "filter.mine.clean", "cat"], in: rig.root)
+        let wt = rig.at("agent")
+        try sandbox(wt)
+        let (panel, window) = shownPanel(wt)
+        defer { window.close() }
+
+        let line = "A sandboxed agent works in this checkout, so git's filters are off here, and a file that uses one (data.bin) "
+            + "can show as changed when it isn't."
+        XCTAssertEqual(notes(panel).map(\.stringValue), [line])
+        XCTAssertEqual(notes(panel).map(\.stringValue), [line], "still once after a refresh")
+        XCTAssertEqual(panel.gitStatusModel.files.map(\.path), ["data.bin"])
+
+        // Both notes, whole, at the narrowest the sidebar goes and at its widest.
+        let hook = rig.root + "/.git/hooks/pre-commit"
+        try write("#!/bin/sh\n", to: hook)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
+        for width in [180, 600] as [CGFloat] {
+            window.setContentSize(NSSize(width: width, height: 700))
+            let labels = notes(panel)
+            for _ in 0..<5 {
+                panel.view.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date() + 0.02)
+            }
+            XCTAssertEqual(panel.view.frame.width, width)
+            XCTAssertEqual(Set(labels.map(\.stringValue)), [line, hooksNote])
+            for label in labels {
+                let needed = try XCTUnwrap(label.cell).cellSize(forBounds: NSRect(x: 0, y: 0, width: label.bounds.width, height: 10_000))
+                XCTAssertGreaterThanOrEqual(label.bounds.height + 0.5, needed.height, "\(width): \(label.stringValue)")
+                XCTAssertTrue(panel.view.bounds.contains(label.convert(label.bounds, to: panel.view)), "\(width): \(label.stringValue)")
+            }
+            try save(panel.view, "notes-\(Int(width))")
+        }
+
+        panel.gitStatusModel.showRepository(rig.at("plain"))
+        XCTAssertEqual(notes(panel), [])
+        XCTAssertEqual(panel.gitStatusModel.files.map(\.path), ["data.bin"])
+    }
+
+    private func save(_ view: NSView, _ name: String) throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-changes-notes")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: rep) }
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: folder.appendingPathComponent(name + ".png"))
     }
 
     // MARK: - Review round 1 regression tests
