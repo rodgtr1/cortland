@@ -170,30 +170,9 @@ nonisolated enum AgentIntegrationInstaller {
         return String(decoding: text, as: UTF8.self)
     }
 
-    /// Where the Pi extension lived before the Cortland rename. Left behind, it
-    /// loads alongside the new one and reports every lifecycle event twice.
-    private static func legacyPiExtensionURL(home: URL) -> URL {
-        home.appendingPathComponent(".pi/agent/extensions/sidekick-status.ts")
-    }
-
-    /// Helper binaries this app installed under its former name. Their hook
-    /// entries survive the rename in the user's own settings file, where they
-    /// are worse than useless: the binary they name is either gone or speaks the
-    /// old termprop, so each event fires twice and one of the two goes nowhere.
-    /// Every install strips them. `sidekick-hook` is older still — a retired
-    /// PreToolUse diff popup that duplicated Claude Code's approval prompt.
-    static let legacyHelperNames = [
-        "sidekick-agent-status",
-        "sidekick-telemetry",
-        "sidekick-hook"
-    ]
-
-    /// Evidence that this config opted into the integration, under either name.
-    /// A pre-rename install counts: the launch reconcile then adopts it — adding
-    /// the `cortland-*` entries and dropping the stale ones — rather than reading
-    /// it as "never opted in" and leaving the user with a dead agents panel.
+    /// Evidence that this config opted into the integration.
     private static func namesStatusHelper(_ config: String) -> Bool {
-        config.contains("cortland-agent-status") || config.contains("sidekick-agent-status")
+        config.contains("cortland-agent-status")
     }
 
     private static func claudeSettingsText(home: URL) -> String {
@@ -237,7 +216,6 @@ nonisolated enum AgentIntegrationInstaller {
         case .codex: return namesStatusHelper(codexConfigText(home: home))
         case .pi:
             return FileManager.default.fileExists(atPath: piExtensionURL(home: home).path)
-                || FileManager.default.fileExists(atPath: legacyPiExtensionURL(home: home).path)
         case .agy: return agyHookSetText(home: home).contains("cortland-agent-status")
         }
     }
@@ -813,12 +791,7 @@ nonisolated enum AgentIntegrationInstaller {
             // previous session until the new one finishes a turn.
             addClaudeHook(to: &hooks, event: "SessionStart", command: shellQuotedIfNeeded(telemetryBinary.path))
         }
-        // Strip the entries earlier versions left: the pre-rename `sidekick-*`
-        // helpers, and the older sidekick-hook PreToolUse diff popup that
-        // duplicated Claude Code's own approval prompt (it never emitted a
-        // permission decision, so the harness still asked).
-        removeLegacyHooks(from: &hooks)
-        // Edit-gate: the successor that CAN answer. It routes Edit/Write through
+        // Edit-gate: routes Edit/Write through
         // Cortland's diff-review queue and returns the reviewer's verdict as a
         // permissionDecision (allow/deny), so the desk's prompt replaces
         // Claude's rather than duplicating it; on any failure the hook stays
@@ -883,47 +856,6 @@ nonisolated enum AgentIntegrationInstaller {
         hooks[event] = groups
     }
 
-    /// Removes every hook entry that runs a helper we no longer ship, across all
-    /// events — a rename leaves them scattered wherever a past install put them,
-    /// so this sweeps the whole table rather than an event list that would go
-    /// stale on its own. Internal for tests.
-    static func removeLegacyHooks(from hooks: inout [String: Any]) {
-        for event in Array(hooks.keys) {
-            for name in legacyHelperNames {
-                removeClaudeHook(from: &hooks, event: event, signature: name)
-            }
-        }
-    }
-
-    /// Removes any hook group under `event` that invokes a command whose path
-    /// ends in `signature` (the binary name), dropping groups left empty. Used
-    /// to retire integrations a previous install added. Internal for tests.
-    static func removeClaudeHook(
-        from hooks: inout [String: Any],
-        event: String,
-        signature: String
-    ) {
-        guard var groups = hooks[event] as? [[String: Any]] else { return }
-
-        groups = groups.compactMap { group in
-            let kept = (group["hooks"] as? [[String: Any]] ?? []).filter { hook in
-                guard let command = hook["command"] as? String else { return true }
-                let name = command.split(separator: " ").first.map(String.init) ?? command
-                return !(name == signature || name.hasSuffix("/\(signature)"))
-            }
-            if kept.isEmpty { return nil }
-            var updated = group
-            updated["hooks"] = kept
-            return updated
-        }
-
-        if groups.isEmpty {
-            hooks.removeValue(forKey: event)
-        } else {
-            hooks[event] = groups
-        }
-    }
-
     private static func installCodex(home: URL, helperDirectory: URL?) throws {
         guard let statusBinary = helperURL(named: "cortland-agent-status", in: helperDirectory) else {
             throw InstallError.helperMissing
@@ -932,10 +864,6 @@ nonisolated enum AgentIntegrationInstaller {
         let configURL = codexConfigURL(home: home)
         var config = codexConfigText(home: home)
 
-        // Before adding anything: a pre-rename block still names an event this
-        // install is about to write, and the dedup below keys on the helper
-        // name, so leaving it would give the event two hooks.
-        config = removeLegacyCodexHooks(from: config)
         config = ensureCodexHooksEnabled(in: config)
 
         // Codex gets no edit-gate hook, deliberately. Verified against the
@@ -991,56 +919,6 @@ nonisolated enum AgentIntegrationInstaller {
         )
         // Through a symlink (dotfiles repo) to its target, so the link survives.
         try config.write(to: Config.resolvingSymlinkForWrite(configURL), atomically: true, encoding: .utf8)
-    }
-
-    /// Drops every `[[hooks.<event>]]` block that runs a pre-rename helper.
-    ///
-    /// Works on line ranges rather than a TOML round-trip, like the rest of the
-    /// Codex editing here, so the user's own formatting and comments survive. A
-    /// block runs from its `[[hooks.<event>]]` header to the next table header
-    /// that isn't its own `.hooks` sub-table. Internal for tests.
-    static func removeLegacyCodexHooks(from config: String) -> String {
-        let lines = config.components(separatedBy: "\n")
-        var kept: [String] = []
-        var index = 0
-
-        while index < lines.count {
-            guard isCodexHookEventHeader(lines[index]) else {
-                kept.append(lines[index])
-                index += 1
-                continue
-            }
-            var end = index + 1
-            while end < lines.count, !startsCodexTable(lines[end]) {
-                end += 1
-            }
-            let block = lines[index..<end]
-            let isLegacy = block.contains { line in
-                legacyHelperNames.contains { line.contains($0) }
-            }
-            if !isLegacy {
-                kept.append(contentsOf: block)
-            }
-            index = end
-        }
-
-        return kept.joined(separator: "\n")
-    }
-
-    /// `[[hooks.Stop]]` yes; `[[hooks.Stop.hooks]]` no (that's the sub-table
-    /// belonging to the block above it).
-    private static func isCodexHookEventHeader(_ line: String) -> Bool {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard trimmed.hasPrefix("[[hooks."), trimmed.hasSuffix("]]") else { return false }
-        return !trimmed.dropFirst("[[hooks.".count).dropLast(2).contains(".")
-    }
-
-    /// Any table header that opens something other than the current block's
-    /// `.hooks` sub-table, and therefore ends the block.
-    private static func startsCodexTable(_ line: String) -> Bool {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard trimmed.hasPrefix("[") else { return false }
-        return !(trimmed.hasPrefix("[[hooks.") && trimmed.hasSuffix(".hooks]]"))
     }
 
     /// Makes sure config.toml has `hooks = true` under `[features]`, adding
@@ -1181,10 +1059,6 @@ nonisolated enum AgentIntegrationInstaller {
             of: "__CORTLAND_TELEMETRY_BIN__", with: escaped
         )
         try source.write(to: extensionURL, atomically: true, encoding: .utf8)
-        // Pi loads every file in extensions/, so a leftover sidekick-status.ts
-        // would report each lifecycle event a second time — to a termprop this
-        // build no longer reads.
-        try? FileManager.default.removeItem(at: legacyPiExtensionURL(home: home))
     }
 
     /// Pi status + telemetry extension. Mirror of scripts/pi-cortland-status.ts —

@@ -156,20 +156,6 @@ final class AgentIntegrationInstallerTests: XCTestCase {
         XCTAssertEqual(hookCommands(hooks, event: "Stop").count, 1)
     }
 
-    func testRemoveClaudeHookStripsDeadPermissionRequestHook() {
-        // A previous version registered a "PermissionRequest" ready hook, an
-        // event Claude Code never fires. Reinstalling must remove it.
-        var hooks: [String: Any] = [
-            "PermissionRequest": [["hooks": [["type": "command", "command": "/a/cortland-agent-status ready"]]]],
-            "Notification": [["hooks": [["type": "command", "command": "/a/cortland-agent-status ready"]]]]
-        ]
-        AgentIntegrationInstaller.removeClaudeHook(from: &hooks, event: "PermissionRequest", signature: "cortland-agent-status")
-
-        XCTAssertNil(hooks["PermissionRequest"])
-        // The valid Notification hook (same binary) is untouched.
-        XCTAssertEqual(hookCommands(hooks, event: "Notification"), ["/a/cortland-agent-status ready"])
-    }
-
     // MARK: - Claude auto-approve permission mode
 
     func testAutoApproveSetsAcceptEditsOnEmptySettings() {
@@ -227,8 +213,7 @@ final class AgentIntegrationInstallerTests: XCTestCase {
         XCTAssertEqual(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "unknown"), "default")
         XCTAssertEqual(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "auto"), "acceptEdits")
         XCTAssertEqual(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "review"), "auto")
-        // Backwards compatibility for configs written before the shared name.
-        XCTAssertEqual(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "claude-auto"), "auto")
+        XCTAssertEqual(AgentIntegrationInstaller.claudePermissionMode(forApprovalMode: "claude-auto"), "default")
         // Without a managed disable policy, bypass maps straight through. (The
         // managed-disable fallback to acceptEdits depends on a system file and
         // isn't exercised here.)
@@ -259,10 +244,7 @@ final class AgentIntegrationInstallerTests: XCTestCase {
             AgentIntegrationInstaller.codexApprovalFlags(forApprovalMode: "review"),
             reviewed
         )
-        XCTAssertEqual(
-            AgentIntegrationInstaller.codexApprovalFlags(forApprovalMode: "claude-auto"),
-            reviewed
-        )
+        XCTAssertEqual(AgentIntegrationInstaller.codexApprovalFlags(forApprovalMode: "claude-auto"), ask)
         XCTAssertEqual(
             AgentIntegrationInstaller.codexApprovalFlags(forApprovalMode: "bypass"),
             ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]

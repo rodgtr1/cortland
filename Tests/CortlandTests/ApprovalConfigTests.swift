@@ -68,11 +68,16 @@ final class ApprovalConfigTests: XCTestCase {
         XCTAssertTrue(try approval(from: "mode = \"AUTO\"").autoApprove)
     }
 
-    func testReviewAndLegacyClaudeAutoBothNormalizeToReviewedMode() throws {
+    func testReviewModeApproves() throws {
         XCTAssertEqual(ApprovalMode(configValue: "review"), .review)
-        XCTAssertEqual(ApprovalMode(configValue: "claude-auto"), .review)
         XCTAssertTrue(try approval(from: "mode = \"review\"").autoApprove)
-        XCTAssertTrue(try approval(from: "mode = \"claude-auto\"").autoApprove)
+    }
+
+    func testClaudeAutoIsAsk() throws {
+        for name in ["claude-auto", "Claude-Auto"] {
+            XCTAssertEqual(ApprovalMode(configValue: name), .ask)
+            XCTAssertFalse(try approval(from: "mode = \"\(name)\"").autoApprove)
+        }
     }
 
     func testUnknownModeFailsClosedToAsk() {

@@ -113,8 +113,6 @@ final class AgentIntegrationRemovalTests: XCTestCase {
         XCTAssertFalse(AgentIntegrationRemoval.isOwnedHook(.claude, event: "Stop", command: "/x/cortland-agent-status busy"))
         XCTAssertFalse(AgentIntegrationRemoval.isOwnedHook(.codex, event: "PreToolUse", command: "/x/cortland-agent-status edit-gate"))
         XCTAssertTrue(AgentIntegrationRemoval.isOwnedHook(.codex, event: "Stop", command: "/x/cortland-telemetry codex"))
-        // A pre-rename helper is Cortland's on any event.
-        XCTAssertTrue(AgentIntegrationRemoval.isOwnedHook(.claude, event: "Whatever", command: "/old/sidekick-agent-status busy"))
     }
 
     // MARK: - Nothing to remove

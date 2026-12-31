@@ -46,13 +46,14 @@ final class WorkerShimTests: XCTestCase {
 
     /// Runs the exact worker launch script the app uses, handing it `command`
     /// as the positional argv — the same shape TerminalViewController passes.
-    private func runWorker(_ command: [String], fixture: Fixture, sandboxed: Bool = false) throws -> String {
+    private func runWorker(_ command: [String], fixture: Fixture, sandboxed: Bool = false,
+                           environmentMode: String = "ask") throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", TerminalViewController.workerLaunchScript, "sh"] + command
         var environment = ProcessInfo.processInfo.environment
         environment["CORTLAND_SHIM_DIR"] = fixture.shims.path
-        environment["CORTLAND_APPROVAL_MODE"] = "ask"
+        environment["CORTLAND_APPROVAL_MODE"] = environmentMode
         environment["CORTLAND_SANDBOX"] = sandboxed ? "1" : nil
         environment["CORTLAND_APPROVAL_MODE_FILE"] = fixture.modeFile.path
         environment["PATH"] = "\(fixture.bin.path):/usr/bin:/bin"
@@ -160,6 +161,34 @@ final class WorkerShimTests: XCTestCase {
             for arguments in [["--model", "opus", "fix it"], []] {
                 for (way, output) in try startsOfClaude(arguments, mode: mode, fixture: fixture) {
                     XCTAssertEqual(output, printed(["--permission-mode", "default"] + arguments), "\(way), mode \(mode ?? "missing")")
+                }
+            }
+        }
+    }
+
+    /// From the mode file, and from the environment variable when there's no file.
+    func testClaudeAutoIsAskInEveryWrapperAndShim() throws {
+        let codexAsk = AgentIntegrationInstaller.codexApprovalFlags(forApprovalMode: "ask")
+        let wanted = [
+            "claude": printed(["--permission-mode", "default", "x"]),
+            "codex": "CODEX " + (codexAsk + ["x"]).map { "<\($0)>" }.joined(separator: " ")
+        ]
+        // The other source says review, so reading the wrong one shows too.
+        for (file, variable) in [("claude-auto", "review"), (nil, "claude-auto")] {
+            let fixture = try makeFixture(mode: file)
+            defer { try? fm.removeItem(at: fixture.root) }
+            for (agent, output) in wanted {
+                XCTAssertEqual(
+                    try runWorker(["sh", "-c", "exec \(agent) x"], fixture: fixture, environmentMode: variable),
+                    output, "\(agent) shim, file \(file ?? "missing")"
+                )
+                for (shell, script) in [("zsh", ShellIntegration.zshScript), ("bash", ShellIntegration.bashScript)] {
+                    let path = fixture.root.appendingPathComponent(shell).path
+                    try script.write(toFile: path, atomically: true, encoding: .utf8)
+                    // Without the shims on PATH, so only the wrapper adds flags.
+                    let typed = "PATH='\(fixture.bin.path):/usr/bin:/bin'; TERM_PROGRAM=Cortland; . '\(path)'; \(agent) x"
+                    let printed = try runWorker(["/bin/\(shell)", "-c", typed], fixture: fixture, environmentMode: variable)
+                    XCTAssertTrue(printed.hasSuffix(output), "\(agent) in \(shell), file \(file ?? "missing"): \(printed)")
                 }
             }
         }

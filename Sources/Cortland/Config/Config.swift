@@ -313,7 +313,7 @@ font_size = 13
 #              --permission-mode auto; Codex keeps workspace-write/on-request and
 #              routes eligible boundary requests to approvals_reviewer=auto_review
 #              instead of to you. Claude's file edits outside the project still
-#              come to you. Legacy "claude-auto" is accepted as an alias.
+#              come to you.
 #   "bypass" — full access, no workspace boundary. Claude: --permission-mode
 #              bypassPermissions; Codex: --sandbox danger-full-access
 #              --ask-for-approval never. No prompts at all, anywhere.

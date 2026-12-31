@@ -1355,18 +1355,6 @@ sys.exit(1)
 
     // MARK: - Fix conflicts and Repair PR, which Fix with an agent replaced
 
-    func testAnOlderWindowsButtonsNameTheNewOneAndAddNothing() throws {
-        try startDaemon()
-        let repo = try makeRepo()
-        let a = try acceptedLoose(repo, title: "Readme", file: "README.txt", text: "ours\n")
-        try pushToOriginMain(file: "README.txt", text: "theirs\n")
-        for (action, was) in [("queue_fix_conflicts", "Fix conflicts"), ("queue_repair_pr", "Repair PR")] {
-            let no = error(try control(["action": action, "cwd": repo.path, "id": a.id]))
-            XCTAssertEqual(no, "Nothing was added: Fix with an agent replaced \(was). Restart Cortland to get the new button")
-        }
-        XCTAssertEqual(try list(repo)["items"].map { ($0 as? [[String: Any]])?.count }, 1)
-    }
-
     /// Items those buttons added before they went, in review: still held for,
     /// accepted and published. QueueReviewDaemonTests has one run.
     func testAFixItemTheOldButtonsMadeIsAcceptedAndPublished() throws {

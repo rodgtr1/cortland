@@ -49,6 +49,17 @@ final class PaletteSkillScannerTests: XCTestCase {
         XCTAssertTrue(PaletteSkillScanner.scan(roots: [userRoot]).isEmpty)
     }
 
+    func testSkillTaggedOnlyWithTheOldKeysIsExcluded() throws {
+        try install("ship-it", frontmatter: [
+            "name: ship-it",
+            "sidekick-palette: true",
+            "sidekick-palette-label: Ship It",
+            "sidekick-palette-submit: true"
+        ], in: userRoot)
+
+        XCTAssertTrue(PaletteSkillScanner.scan(roots: [userRoot]).isEmpty)
+    }
+
     func testSubmitAndLabelKeysAreHonored() throws {
         try install("stage-and-commit", frontmatter: [
             "name: stage-and-commit",

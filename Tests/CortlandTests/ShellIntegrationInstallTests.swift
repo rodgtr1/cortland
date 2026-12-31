@@ -70,7 +70,7 @@ final class ShellIntegrationInstallTests: XCTestCase {
         let dir = try makeTempDir()
         defer { try? fm.removeItem(at: dir) }
         let zshrc = dir.appendingPathComponent(".zshrc")
-        let original = "export EDITOR=vim\nalias ll='ls -la'\n"
+        let original = "export EDITOR=vim\n\n\nalias ll='ls -la'\n"
         try original.write(to: zshrc, atomically: true, encoding: .utf8)
 
         XCTAssertFalse(ShellIntegration.isInstalledInZshrc(at: zshrc))

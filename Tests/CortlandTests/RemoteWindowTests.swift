@@ -1096,6 +1096,7 @@ final class RemoteWindowTests: XCTestCase {
         window.tabContentView.setFrameSize(NSSize(width: 800, height: 600))
         window.tabContentView.layoutSubtreeIfNeeded()
         XCTAssertEqual(grid(terminal), [200, 90])
+        waitUntil("the host hears of it") { self.host.resizes.last.map { $0.cols < own[0] && $0.rows < own[1] } ?? false }
         let resized = try XCTUnwrap(host.resizes.last)
         XCTAssertLessThan(resized.cols, own[0])
         XCTAssertLessThan(resized.rows, own[1])
@@ -1321,16 +1322,14 @@ final class RemoteWindowTests: XCTestCase {
     }
 }
 
-/// The app itself, with a scratch home: what a remote window's launch leaves
-/// alone on this Mac. The test sandbox lets no Apple event through, so the app
+/// The app itself, with a scratch home: a first launch, and what a remote
+/// window's launch leaves alone on this Mac. The test sandbox lets no Apple event through, so the app
 /// can't be told to quit here: RemoteWindowTests has what quitting does.
 final class RemoteLaunchTests: XCTestCase {
     func testLaunchingLeavesThisMacAlone() throws {
         let home = URL(fileURLWithPath: "/private/tmp/cortland-rl-\(UUID().uuidString.prefix(8))")
         let config = home.appendingPathComponent(".config/cortland")
         try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
-        // Migration would copy this one.
-        try FileManager.default.createDirectory(at: home.appendingPathComponent(".config/sidekick"), withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
         let daemon = LinuxDaemonStandIn { message in
             switch message {
@@ -1386,10 +1385,39 @@ final class RemoteLaunchTests: XCTestCase {
         XCTAssertEqual(added, [])
     }
 
-    private func launch(_ home: URL) throws -> Process {
+    @MainActor func testAFirstLaunchGetsTheDefaults() throws {
+        let home = URL(fileURLWithPath: "/private/tmp/cortland-fl-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let folder = home.appendingPathComponent(".config/cortland")
+
+        let app = try launch(home, arguments: [])
+        defer {
+            if app.isRunning { app.terminate() }
+            app.waitUntilExit()
+        }
+        // The app serves its control socket once its window is up.
+        wait("the app is up") {
+            !app.isRunning || FileManager.default.fileExists(atPath: folder.appendingPathComponent("cortland.sock").path)
+        }
+        XCTAssertTrue(app.isRunning)
+
+        let text = try String(contentsOf: folder.appendingPathComponent("config.toml"), encoding: .utf8)
+        let made = try Config.decode(text)
+        XCTAssertTrue(made.ignored.isEmpty)
+        let defaults = Config()
+        XCTAssertEqual(made.value.approval?.mode, "ask")
+        XCTAssertEqual(made.value.approval?.mode, defaults.approval?.mode)
+        XCTAssertEqual(made.value.font.family, defaults.font.family)
+        XCTAssertEqual(made.value.font.size, defaults.font.size)
+        XCTAssertEqual(made.value.window.opacity, defaults.window.opacity)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("shell-integration/cortland.zsh").path))
+    }
+
+    private func launch(_ home: URL, arguments: [String] = ["--remote", "box"]) throws -> Process {
         let app = Process()
         app.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("Cortland")
-        app.arguments = ["--remote", "box"]
+        app.arguments = arguments
         app.environment = ["HOME": home.path, "CFFIXED_USER_HOME": home.path, "PATH": "/usr/bin:/bin"]
         app.standardOutput = FileHandle.nullDevice
         app.standardError = FileHandle.nullDevice
