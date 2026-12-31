@@ -1646,6 +1646,8 @@ extension MainWindowController: SidebarContainerDelegate {
         let turnStartedAt = pane.terminalViewController?.turnSnapshotRequestedAt
         // The agent view shows a headless worker, whose turns cortlandd scans.
         let scansRisk = !(tabController.agentViewPane == paneID && automationCoordinator?.daemonScansRisk == true)
+        // It began while Cortland was closed, or before the pane was a tab.
+        let takenUp = scansRisk ? RiskBaselines.shared.takeUp(paneID: paneID) : nil
         TurnSnapshotService.queue.async { [weak self] in
             let service = TurnSnapshotService.shared
             guard let root = GitService().repositoryRoot(from: cwd) else { return }
@@ -1657,7 +1659,8 @@ extension MainWindowController: SidebarContainerDelegate {
                 changeCount: { try service.changesSinceSnapshot(commit: $0.commit, repositoryRoot: root).count }
             )
             // The risky change alarm's look at what the turn changed.
-            let riskScan = !scansRisk ? nil : snapshot.flatMap { RiskBaselines.shared.scanTurn(paneID: paneID, root: root, snapshot: $0) }
+            let riskScan = !scansRisk ? nil : takenUp.map { RiskBaselines.shared.scanTurn(root: root, from: $0) }
+                ?? snapshot.flatMap { RiskBaselines.shared.scanTurn(paneID: paneID, root: root, snapshot: $0) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let hold = self.automationCoordinator?.desk.holdsChecks(pane: paneID) ?? false

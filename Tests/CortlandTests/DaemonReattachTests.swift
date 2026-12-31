@@ -838,6 +838,77 @@ final class DaemonReattachTests: XCTestCase {
         XCTAssertNil(try terminal(pane).turnSnapshotRequestedAt)
     }
 
+    /// An agent that starts a turn with nothing attached, once cortlandd has
+    /// its snapshot of `root`.
+    private func spawnMidTurn() throws -> String {
+        let id = UUID().uuidString.lowercased()
+        let git = { (args: [String]) in
+            try ProcessRunner.shared.run(executableURL: URL(fileURLWithPath: "/usr/bin/git"), arguments: ["-C", self.root.path] + args)
+        }
+        XCTAssertTrue(try git(["init", "-q"]).succeeded)
+        try spawn(id, "echo rea-''dy; while [ ! -e go ]; do sleep 0.05; done; "
+            + "printf '\\033]666;vte.ext.cortland.agent=busy\\007'; while :; do read x; done", until: "rea-dy")
+        try Data().write(to: root.appendingPathComponent("go"))
+        waitUntil("the turn's snapshot") {
+            (try? git(["for-each-ref", TurnSnapshots.daemonRefPrefix]).stdout.isEmpty) == false
+        }
+        pause()
+        save([SavedSession(id: id, command: true)])
+        return id
+    }
+
+    /// The risky change alarm scans it from its start, not from here.
+    func testATurnUnderWayIsTakenUpFromItsStart() throws {
+        try startDaemon()
+        _ = try spawnMidTurn()
+        let pane = launch().panes[0]
+        waitUntil("it works") { pane.agentState == .working }
+        XCTAssertNil(try terminal(pane).turnSnapshotRequestedAt)
+        let baseline = try XCTUnwrap(RiskBaselines.shared.takeUp(paneID: pane.id))
+        try Data("x\n".utf8).write(to: root.appendingPathComponent("Jenkinsfile"))
+        let scan = RiskBaselines.shared.scanTurn(root: root.path, from: baseline)
+        XCTAssertEqual(scan?.findings.map(\.message), ["CI file added: Jenkinsfile"])
+        // The next turn is this window's own.
+        RiskBaselines.shared.goOn(paneID: pane.id, from: baseline)
+        waitForReplay(pane)
+        try terminal(pane).applyAgentStatusReport(token: "done")
+        waitUntil("it is done") { pane.agentState == .done }
+        try terminal(pane).applyAgentStatusReport(token: "busy")
+        waitUntil("it works again") { pane.agentState == .working }
+        XCTAssertNil(RiskBaselines.shared.takeUp(paneID: pane.id))
+    }
+
+    /// cortlandd's word on the state comes on another connection: heard before
+    /// the answer to the attach, it's applied after it, if it's newer.
+    func testAStateHeardWhileAttachingIsAppliedAfterIt() throws {
+        try startDaemon()
+        let id = try spawnMidTurn()
+        for (changedAtMs, expected) in [(1, AgentState.working), (Int64.max, .done)] {
+            var window: Window? = launch()
+            let pane = try XCTUnwrap(window?.panes[0])
+            let terminal = try terminal(pane)
+            var ended: [AgentState?] = []
+            let observer = NotificationCenter.default.addObserver(forName: .paneAgentStateChanged, object: pane, queue: nil) {
+                if $0.userInfo?["agentState"] as? AgentState == .done { ended.append($0.userInfo?["previousAgentState"] as? AgentState) }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            terminal.takeDaemonState(.done, changedAtMs: changedAtMs) { terminal.applyAgentStatusReport(token: "done") }
+            XCTAssertEqual(pane.agentState, .idle)
+            waitForReplay(pane)
+            pause()
+            XCTAssertEqual(pane.agentState, expected)
+            XCTAssertEqual(ended, expected == .done ? [.working] : [], "a turn ended here")
+            // Attached, it's applied at once.
+            var applied = false
+            terminal.takeDaemonState(.done, changedAtMs: 1) { applied = true }
+            XCTAssertTrue(applied)
+            terminal.detachProcess()
+            waitUntil("it is detached") { self.session(id)?.attached == false }
+            windows.removeAll()
+            window = nil
+        }
+    }
+
     // MARK: - session.json
 
     func testOldAndNewSessionFiles() throws {

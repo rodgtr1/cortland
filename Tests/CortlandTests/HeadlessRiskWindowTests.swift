@@ -193,6 +193,46 @@ final class HeadlessRiskWindowTests: XCTestCase {
         XCTAssertEqual(pushed, [stripe.message, ci.message])
     }
 
+    /// It may not be in a tab yet, but it's one cortlandd told of.
+    func testAScanWithNothingAttachedIsAddedToAPanes() {
+        load([stripe])
+        warn([ci])
+        XCTAssertEqual(Set(messages), [stripe.message, ci.message])
+        XCTAssertEqual(pushed, [stripe.message, ci.message])
+    }
+
+    func testATurnThatBeginsIsToldOnlyOfItsOwnPanes() {
+        var baseline = RiskBaseline()
+        baseline.commit = "c1"
+        let at = Date(timeIntervalSince1970: 1_798_000_000.5)
+        center.turnStarted(paneID: pane, at: at, baseline: baseline)
+        XCTAssertTrue(sent.isEmpty, "no session")
+        load(nil)
+        center.turnStarted(paneID: pane, at: at, baseline: baseline)
+        XCTAssertEqual(sent.last, ["kind": .string("risk_turn"), "sessionId": .string("s1"), "turn": .object([
+            "state": .string("working"), "startedAtMs": .number(1_798_000_000_500), "baseline": RiskJSON.encode(baseline),
+        ])])
+        // A worker with no pane is cortlandd's.
+        open()
+        sent = []
+        center.turnStarted(paneID: pane, at: at, baseline: baseline)
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    func testAReleasedTurnIsTakenUpOnce() {
+        var baseline = RiskBaseline()
+        baseline.commit = "c1"
+        let released: [String: JSONValue] = ["kind": .string("turn_released"), "sessionId": .string("s1"), "paneId": id,
+                                             "baseline": RiskJSON.encode(baseline)]
+        tell(released, here: [pane])
+        XCTAssertEqual(RiskBaselines.shared.takeUp(paneID: pane), baseline)
+        XCTAssertNil(RiskBaselines.shared.takeUp(paneID: pane))
+        // Nothing connects a remote window, or one whose cortlandd lacks the alarm.
+        center.disconnect()
+        tell(released, here: [pane])
+        XCTAssertNil(RiskBaselines.shared.takeUp(paneID: pane))
+    }
+
     func testNothingIsSentWithTheAlarmOff() {
         load([stripe])
         sent = []

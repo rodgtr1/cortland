@@ -111,6 +111,14 @@ public struct TurnSnapshots: Sendable {
         return Self.parseSnapshotList(output, prefix: refPrefix)
     }
 
+    /// HEAD when the snapshot `commit` was taken ("" with no commits yet), for
+    /// one known only by its id. Nil when it isn't a snapshot here.
+    public func headOfSnapshot(_ commit: String, repositoryRoot: String) -> String? {
+        guard let text = try? git(["cat-file", "commit", commit], repositoryRoot: repositoryRoot),
+              let metadata = Self.parseMetadata(text) else { return nil }
+        return metadata.head ?? ""
+    }
+
     /// Pins the patch format GitDiffText.splitDiffByFile parses regardless of
     /// user git config, and keeps a repo's external diff or textconv driver from running.
     private static let patchFlags = ["--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"]

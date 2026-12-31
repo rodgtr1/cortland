@@ -1099,9 +1099,9 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 if let vc = pane(paneID)?.terminalViewController {
                     if let stateStr = entry["state"]?.stringValue,
                        let st = AgentState(rawValue: stateStr) {
-                        applyingDaemonState = true
-                        vc.applyDaemonAgentState(st, hookAuthoritative: entry["hookAuthoritative"]?.boolValue ?? false)
-                        applyingDaemonState = false
+                        applyDaemonState(st, at: entry["changedAtMs"], to: vc) {
+                            $0.applyDaemonAgentState(st, hookAuthoritative: entry["hookAuthoritative"]?.boolValue ?? false)
+                        }
                     }
                     if entry["hasUnsentInput"]?.boolValue == true {
                         vc.recoverUnsentInput()
@@ -1112,6 +1112,17 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 }
             }
             NotificationCenter.default.post(name: .paneTelemetryChanged, object: nil)
+        }
+    }
+
+    /// Applies a state cortlandd has, now or once the pane is attached.
+    private func applyDaemonState(_ state: AgentState?, at changedAtMs: JSONValue?, to terminal: TerminalViewController,
+                                  _ apply: @escaping (TerminalViewController) -> Void) {
+        terminal.takeDaemonState(state, changedAtMs: changedAtMs?.int64Value ?? 0) { [weak self, weak terminal] in
+            guard let self, let terminal else { return }
+            applyingDaemonState = true
+            apply(terminal)
+            applyingDaemonState = false
         }
     }
 
@@ -1188,15 +1199,15 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 let version = event["protocolVersion"]?.intValue ?? AgentStatusReport.legacyProtocolVersion
                 vc.noteStaleAgentStatusHelper(reportedVersion: version)
             }
-            applyingDaemonState = true
+            let stateObj = event["agentState"]?.objectValue
+            let st = stateObj?["state"]?.stringValue.flatMap(AgentState.init(rawValue:))
             if let rawToken = event["token"]?.stringValue, !rawToken.isEmpty {
-                vc.applyAgentStatusReport(token: rawToken)
-            } else if let stateObj = event["agentState"]?.objectValue,
-                      let stateStr = stateObj["state"]?.stringValue,
-                      let st = AgentState(rawValue: stateStr) {
-                vc.applyDaemonAgentState(st, hookAuthoritative: stateObj["hookAuthoritative"]?.boolValue ?? true)
+                applyDaemonState(st, at: stateObj?["changedAtMs"], to: vc) { $0.applyAgentStatusReport(token: rawToken) }
+            } else if let st {
+                applyDaemonState(st, at: stateObj?["changedAtMs"], to: vc) {
+                    $0.applyDaemonAgentState(st, hookAuthoritative: stateObj?["hookAuthoritative"]?.boolValue ?? true)
+                }
             }
-            applyingDaemonState = false
 
         case "telemetry":
             guard let paneStr = event["paneId"]?.stringValue,

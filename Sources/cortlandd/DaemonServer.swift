@@ -138,8 +138,12 @@ final class Session {
     var paneless = false
 
     // The risky change alarm (DaemonRisk.swift).
-    /// The turn under way, when cortlandd scans it.
+    /// The turn under way: cortlandd's to scan, or its window's while one has it.
     var riskTurn: RiskTurnWatch?
+    /// When its last turn ended.
+    var riskOverAtMs: Int64 = 0
+    /// The checkouts cortlandd scanned its turns in.
+    var riskScanned: Set<String> = []
     /// Turns that ended and aren't scanned yet.
     var riskEnded: [RiskTurnWatch] = []
     /// Scans and looks again under way.
@@ -1052,10 +1056,12 @@ final class DaemonServer {
         session.screen = nil
 
         let replay = request.replay == false ? Data() : session.replay.replay()
+        var agentState = session.agentStateSnapshot()
+        agentState.turn = riskTurnUnderWay(session)
         send(.attached(AttachedReply(ok: true, sessionId: id, pid: Int(session.pid), exited: session.exit != nil,
                                      exitCode: Int(session.exit?.code ?? 0), replayBytes: replay.count,
                                      cols: session.size.cols, rows: session.size.rows,
-                                     agentState: session.agentStateSnapshot())), to: client)
+                                     agentState: agentState)), to: client)
         for start in stride(from: 0, to: replay.count, by: DaemonProtocol.replayChunkSize) {
             let end = min(start + DaemonProtocol.replayChunkSize, replay.count)
             send(.output(Data(replay[(replay.startIndex + start)..<(replay.startIndex + end)])), to: client)
@@ -1234,7 +1240,7 @@ final class DaemonServer {
         var reads = 0
         while reads < 8, readOutput(session) { reads += 1 }
         endActivity(session)
-        riskTurnEnded(session)
+        riskTurnOver(session)
         // Nobody is left to fix anything.
         dropChecks(session, ended: true)
         session.pid = 0

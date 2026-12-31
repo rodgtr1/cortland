@@ -24,6 +24,8 @@ nonisolated final class RiskBaselines: Sendable {
     private struct State {
         var enabled = true
         var baselines: [UUID: RiskBaseline] = [:]
+        /// Of turns that began with no window: `goOn`.
+        var takenUp: [UUID: RiskBaseline] = [:]
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
@@ -35,12 +37,26 @@ nonisolated final class RiskBaselines: Sendable {
 
     /// Takes a turn's baseline. Runs git: call it on the snapshot queue,
     /// right after the snapshot.
-    func capture(paneID: UUID, workingDirectory: String, snapshot: TurnSnapshot) {
-        guard enabled, let root = GitService().repositoryRoot(from: workingDirectory) else { return }
+    @discardableResult
+    func capture(paneID: UUID, workingDirectory: String, snapshot: TurnSnapshot) -> RiskBaseline? {
+        guard enabled, let root = GitService().repositoryRoot(from: workingDirectory) else { return nil }
         var captured = RiskTurn.captureBaseline(root: root)
         captured.commit = snapshot.commit
         let baseline = captured
         state.withLock { $0.baselines[paneID] = baseline }
+        return baseline
+    }
+
+    /// The pane's turn under way began before this window had it, with this
+    /// baseline: it's scanned from there when it ends (`takeUp`).
+    func goOn(paneID: UUID, from baseline: RiskBaseline) {
+        state.withLock { $0.takenUp[paneID] = baseline }
+    }
+
+    /// The baseline of such a turn, once: it ended, or another began.
+    @discardableResult
+    func takeUp(paneID: UUID) -> RiskBaseline? {
+        state.withLock { $0.takenUp.removeValue(forKey: paneID) }
     }
 
     func baseline(for paneID: UUID) -> RiskBaseline? {
@@ -48,7 +64,10 @@ nonisolated final class RiskBaselines: Sendable {
     }
 
     func remove(paneID: UUID) {
-        _ = state.withLock { $0.baselines.removeValue(forKey: paneID) }
+        state.withLock {
+            $0.baselines[paneID] = nil
+            $0.takenUp[paneID] = nil
+        }
     }
 
     /// Scans a turn that ended with changes since `snapshot`. Nil when the
@@ -60,6 +79,17 @@ nonisolated final class RiskBaselines: Sendable {
         else { return nil }
         return RiskTurn.scanTurn(root: root, commit: snapshot.commit, head: snapshot.head ?? "",
                                  baseline: baseline(for: paneID) ?? RiskBaseline(), changes: changes.map(\.riskChange))
+    }
+
+    /// As `scanTurn`, for a turn that began before this window had it: only its
+    /// baseline is known. Whether files changed isn't asked first, as hooks
+    /// aren't in the working tree.
+    func scanTurn(root: String, from baseline: RiskBaseline) -> RiskTurnScan? {
+        let snapshots = TurnSnapshots(refPrefix: TurnSnapshots.windowRefPrefix)
+        guard enabled, let head = snapshots.headOfSnapshot(baseline.commit, repositoryRoot: root),
+              let changes = try? snapshots.changesSinceSnapshot(commit: baseline.commit, repositoryRoot: root)
+        else { return nil }
+        return RiskTurn.scanTurn(root: root, commit: baseline.commit, head: head, baseline: baseline, changes: changes)
     }
 }
 
@@ -119,6 +149,24 @@ final class RiskCenter {
     func setEnabled(_ on: Bool) {
         RiskBaselines.shared.enabled = on
         alarm.setEnabled(on)
+    }
+
+    /// A turn began in one of this window's panes: cortlandd goes on with it if
+    /// Cortland quits before it ends.
+    func turnStarted(paneID: UUID, at startedAt: Date, baseline: RiskBaseline) {
+        guard enabled, elsewhere[paneID] == nil, let session = sessions[paneID] else { return }
+        send?(["kind": .string("risk_turn"), "sessionId": .string(session), "turn": .object([
+            "state": .string(AgentState.working.rawValue),
+            "startedAtMs": .number((startedAt.timeIntervalSince1970 * 1000).rounded()),
+            "baseline": RiskJSON.encode(baseline),
+        ])])
+    }
+
+    /// A pane's turn is under way as this window takes the pane up: `baseline`
+    /// is cortlandd's, from the turn's start.
+    func turnGoesOn(paneID: UUID, baseline: JSONValue?) {
+        guard let baseline = baseline.flatMap({ RiskJSON.decode(RiskBaseline.self, $0) }), !baseline.commit.isEmpty else { return }
+        RiskBaselines.shared.goOn(paneID: paneID, from: baseline)
     }
 
     /// A pane's turn ended: what it found (nil: no snapshot, or nothing
@@ -268,10 +316,14 @@ final class RiskCenter {
             if headless[pane]?.sessionID == session {
                 elsewhere[pane] = session
                 alarm.restore(pane.uuidString, risk, othersOff: true)
-            } else if here.contains(pane) {
-                // Kept as a tab while its last turn was being scanned.
+            } else if here.contains(pane) || sessions[pane] == session {
+                // A turn that ended before the pane was open here, or before it
+                // was kept as a tab.
                 alarm.merge(pane.uuidString, risk)
             }
+        case "turn_released":
+            guard let pane else { return }
+            turnGoesOn(paneID: pane, baseline: event["baseline"])
         case "risk_answer":
             answered(event["request"]?.intValue ?? 0, event["error"]?.stringValue)
         case "session_opened":

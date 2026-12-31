@@ -398,6 +398,11 @@ while True:
     private var key: String { RiskScanTests.fakeKey("sk_live_", 24) }
 
     private func attach(_ agent: Agent, keepHeadless: Bool) throws -> Int32 {
+        try attached(agent, keepHeadless: keepHeadless).fd
+    }
+
+    /// Also the turn under way that the answer carries.
+    private func attached(_ agent: Agent, keepHeadless: Bool = false) throws -> (fd: Int32, turn: [String: JSONValue]?) {
         let fd = try connect()
         write(try DaemonMessage.attach(AttachRequest(sessionId: agent.session, cols: 80, rows: 24,
                                                      keepHeadless: keepHeadless ? true : nil)).encoded(), to: fd)
@@ -406,7 +411,7 @@ while True:
         }
         XCTAssertTrue(reply.ok)
         usleep(300_000)
-        return fd
+        return (fd, reply.agentState?.turn)
     }
 
     private func end(_ agent: Agent) throws {
@@ -527,6 +532,207 @@ while True:
         close(tab)
         // Its warnings are still kept for the window.
         try waitListed(worker, [two])
+    }
+
+    /// Kept as a tab in the middle of a turn that has changed a hook, before
+    /// and after cortlandd has its snapshot: the window scans it, from its start.
+    @MainActor
+    func testRiskKeptAsATabInTheMiddleOfATurn() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let (lead, task) = try startLead(in: repo)
+        for early in [false, true] {
+            let worker = try startWorker(lead: lead, task: task)
+            let window = try Window(self)
+            let hook = early ? "pre-commit" : "pre-push"
+            if early {
+                try status(worker, "busy")
+            } else {
+                try begin(worker, in: repo)
+                try put("#!/bin/sh\n", ".git/hooks/" + hook, in: repo)
+            }
+            window.here = [try XCTUnwrap(UUID(uuidString: worker.pane))]
+            let tab = try attached(worker)
+            window.headless.remove(paneID: try XCTUnwrap(UUID(uuidString: worker.pane)))
+            window.center.keptHere(try XCTUnwrap(UUID(uuidString: worker.pane)))
+            XCTAssertTrue(try listen(window) { !events(window.fd, "turn_released", worker).isEmpty })
+            if early { try put("#!/bin/sh\n", ".git/hooks/" + hook, in: repo) }
+            XCTAssertEqual(tab.turn?["state"]?.stringValue, "working")
+            if !early { XCTAssertEqual(tab.turn?["baseline"], events(window.fd, "turn_released", worker).last?["baseline"]) }
+            let taken = try snapshots(repo)
+            try status(worker, "done")
+            try listen(window, timeout: 1)
+            XCTAssertTrue(events(window.fd, "risk_warnings", worker).isEmpty, "cortlandd scanned it too")
+            XCTAssertEqual(try endTakenUp(worker, of: window, in: repo), ["git hook added: " + hook])
+            XCTAssertEqual(try snapshots(repo), taken)
+            window.center.disconnect()
+            close(tab.fd)
+            close(window.fd)
+            try waitListed(worker, ["git hook added: " + hook])
+        }
+    }
+
+    // MARK: - Panes with no window
+
+    /// The window scans a turn it took up in the middle, as MainWindowController does.
+    @MainActor
+    private func endTakenUp(_ agent: Agent, of window: Window, in repo: URL, line: UInt = #line) throws -> [String] {
+        let pane = try XCTUnwrap(UUID(uuidString: agent.pane))
+        let baseline = try XCTUnwrap(RiskBaselines.shared.takeUp(paneID: pane), line: line)
+        window.center.turnEnded(paneID: pane, scan: RiskBaselines.shared.scanTurn(root: repo.path, from: baseline))
+        try listen(window, timeout: 0.5)
+        return shown(window, agent)
+    }
+
+    /// A window's snapshot of a turn that begins, and what it tells cortlandd.
+    @MainActor
+    private func beginInWindow(_ agent: Agent, of window: Window, in repo: URL) throws {
+        let pane = try XCTUnwrap(UUID(uuidString: agent.pane))
+        let startedAt = Date()
+        let snapshot = try TurnSnapshots(refPrefix: TurnSnapshots.windowRefPrefix)
+            .takeSnapshot(paneID: pane, repositoryRoot: repo.path, isSessionStart: false)
+        let baseline = try XCTUnwrap(RiskBaselines.shared.capture(paneID: pane, workingDirectory: repo.path, snapshot: snapshot))
+        window.center.turnStarted(paneID: pane, at: startedAt, baseline: baseline)
+        try listen(window, timeout: 0.3)
+    }
+
+    /// Whichever way the window comes and goes.
+    @MainActor
+    func testRiskPaneWithNoWindow() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let lead = try startLead(in: repo).agent
+        let ci = "CI file added: Jenkinsfile", push = "git hook added: pre-push", commit = "git hook added: pre-commit"
+
+        // Begun and ended alone; the window hears of it.
+        let window = try Window(self)
+        try turn(lead, in: repo) { try put("x\n", "Jenkinsfile", in: repo) }
+        XCTAssertTrue(try listen(window) { shown(window, lead) == [ci] }, "\(shown(window, lead))")
+        XCTAssertEqual(try snapshots(repo), 1)
+
+        // Begun in the window, which closes: the hook shows its baseline came along.
+        let tab = try attached(lead)
+        XCTAssertNil(tab.turn)
+        try status(lead, "busy")
+        try beginInWindow(lead, of: window, in: repo)
+        try put("#!/bin/sh\n", ".git/hooks/pre-push", in: repo)
+        window.center.disconnect()
+        close(tab.fd)
+        close(window.fd)
+        usleep(200_000)
+        try status(lead, "done")
+        try waitListed(lead, [ci, push])
+        XCTAssertEqual(try snapshots(repo), 1, "the window took it")
+
+        // Begun alone, through an upgrade, and ended in a window opened meanwhile.
+        let before = Int64(Date().timeIntervalSince1970 * 1000)
+        try begin(lead, in: repo)
+        let after = Int64(Date().timeIntervalSince1970 * 1000)
+        try put("#!/bin/sh\n", ".git/hooks/pre-commit", in: repo)
+        try startDaemon(takeover: true)
+        let again = try Window(self)
+        let pane = try XCTUnwrap(UUID(uuidString: lead.pane))
+        again.here = [pane]
+        let back = try attached(lead)
+        XCTAssertEqual(back.turn?["state"]?.stringValue, "working")
+        let startedAt = try XCTUnwrap(back.turn?["startedAtMs"]?.int64Value)
+        XCTAssertTrue((before...after).contains(startedAt))
+        again.center.turnGoesOn(paneID: pane, baseline: back.turn?["baseline"])
+        try status(lead, "done")
+        try listen(again, timeout: 1)
+        XCTAssertTrue(events(again.fd, "risk_warnings", lead).isEmpty, "cortlandd scanned it too")
+        XCTAssertEqual(try endTakenUp(lead, of: again, in: repo), [ci, commit, push])
+        again.center.disconnect()
+        close(back.fd)
+        close(again.fd)
+        try waitListed(lead, [ci, commit, push])
+    }
+
+    /// A turn that ends just as the window attaches is cortlandd's still, and
+    /// one that ends with its program too.
+    @MainActor
+    func testRiskEndedAsTheWindowAttaches() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let lead = try startLead(in: repo).agent
+        let window = try Window(self)
+        try begin(lead, in: repo)
+        try put("x\n", "Jenkinsfile", in: repo)
+        try status(lead, "done")
+        let tab = try attached(lead)
+        XCTAssertNil(tab.turn)
+        XCTAssertTrue(try listen(window) { shown(window, lead) == ["CI file added: Jenkinsfile"] })
+        try listen(window, timeout: 0.5)
+        XCTAssertEqual(events(window.fd, "risk_warnings", lead).count, 1)
+        window.center.disconnect()
+        close(tab.fd)
+        close(window.fd)
+        try waitListed(lead, ["CI file added: Jenkinsfile"])
+
+        try begin(lead, in: repo)
+        try put("x\n", ".gitlab-ci.yml", in: repo)
+        try end(lead)
+        try waitListed(lead, ["CI file added: .gitlab-ci.yml", "CI file added: Jenkinsfile"])
+    }
+
+    /// A window's word on a turn that's over says nothing of the next one.
+    @MainActor
+    func testRiskTurnThatIsOverIsIgnored() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let lead = try startLead(in: repo).agent
+        let window = try Window(self)
+        var baseline = RiskBaseline()
+        baseline.commit = "0123456789"
+        let pane = try XCTUnwrap(UUID(uuidString: lead.pane))
+        var tab = try attached(lead)
+        try status(lead, "busy")
+        let startedAt = Date()
+        window.center.turnStarted(paneID: pane, at: startedAt, baseline: baseline)
+        usleep(200_000)
+        close(tab.fd)
+        tab = try attached(lead)
+        XCTAssertEqual(tab.turn?["baseline"]?.objectValue?["commit"]?.stringValue, "0123456789")
+        try status(lead, "done")
+        for next in ["done", "busy"] {
+            try status(lead, next)
+            window.center.turnStarted(paneID: pane, at: startedAt, baseline: baseline)
+            usleep(200_000)
+            close(tab.fd)
+            tab = try attached(lead)
+            XCTAssertNil(tab.turn, next)
+        }
+        close(tab.fd)
+    }
+
+    /// Of a pane's warnings, cortlandd looks again at those where it scanned
+    /// the pane, and not in a checkout that only the window named.
+    @MainActor
+    func testRiskPaneRecheckedWhereCortlanddScannedIt() throws {
+        try startDaemon()
+        let repo = try makeRepo(), other = try makeRepo("other")
+        let lead = try startLead(in: repo).agent
+        let window = try Window(self)
+        for checkout in [repo, other] {
+            try turn(lead, of: window, in: checkout) { try put("x\n", "Jenkinsfile", in: checkout) }
+            try FileManager.default.removeItem(at: checkout.appendingPathComponent("Jenkinsfile"))
+        }
+        window.center.disconnect()
+        close(window.fd)
+        let roots = { try (self.entry(lead)?["risk"]?.objectValue?["warnings"]?.arrayValue ?? [])
+            .compactMap { ($0.objectValue?["root"]?.stringValue as NSString?)?.lastPathComponent }.sorted() }
+        XCTAssertEqual(try roots(), ["other"], "the window looked again at its own")
+        // Another in the repository cortlandd is about to scan.
+        let again = try Window(self)
+        try turn(lead, of: again, in: repo) { try put("x\n", ".gitlab-ci.yml", in: repo) }
+        try FileManager.default.removeItem(at: repo.appendingPathComponent(".gitlab-ci.yml"))
+        again.center.disconnect()
+        close(again.fd)
+        let kept = try roots()
+        XCTAssertTrue(kept.contains("repo"))
+        try turn(lead, in: repo) { try put("plain\n", "a.txt", in: repo) }
+        try waitUntil("it looks again") { try !roots().contains("repo") }
+        XCTAssertEqual(try roots(), kept.filter { $0 != "repo" })
     }
 
     // MARK: - A window's own panes
@@ -729,6 +935,11 @@ while True:
         try put("x\n", "Jenkinsfile", in: repo)
         try status(worker, "done")
         try listen(window.fd, timeout: 1)
+        // Nor a pane with nothing attached.
+        let lead = try startLead(in: repo).agent
+        try status(lead, "busy")
+        usleep(800_000)
+        try status(lead, "done")
         XCTAssertEqual(try snapshots(repo), 0)
         XCTAssertEqual(told(window.fd, worker), [])
 
