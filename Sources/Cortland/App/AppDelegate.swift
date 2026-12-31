@@ -26,11 +26,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // What's installed on this Mac is the local window's to look after.
         let isLocal = RemoteWindow.current == nil
 
-        // Before anything reads or writes under ~/.config/cortland: carry over a
-        // pre-rename ~/.config/sidekick directory, once. ShellIntegration below
-        // would otherwise create the new directory and make the copy look done.
-        if isLocal { ConfigMigration.migrateIfNeeded() }
-
         // Set activation policy to regular app
         NSApp.setActivationPolicy(.regular)
         Log.debug("✅ Activation policy set", category: "app")

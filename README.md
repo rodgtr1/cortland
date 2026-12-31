@@ -2,9 +2,7 @@
 
 ![Cortland's Agents panel showing live agent status and per-agent context-usage bars](screenshot-agents-panel.png)
 
-Cortland is a native macOS terminal made for AI agents. (Formerly Sidekick:
-same app, new name. Upgrading carries your `~/.config/sidekick` settings over
-to `~/.config/cortland` and rewires the agent hooks on first launch.)
+Cortland is a native macOS terminal made for AI agents.
 
 Instead of treating Claude Code, Codex, and Pi like ordinary shell processes,
 Cortland understands what they're doing: it tracks each agent's state live and
@@ -935,8 +933,7 @@ enable_blur = true
 
 [approval]
 mode = "ask"                 # ask | auto | review | bypass; auto/review are workspace-only
-                             # auto-approval, bypass removes the boundary;
-                             # legacy claude-auto aliases review
+                             # auto-approval, bypass removes the boundary
 auto_allow = []              # Claude/Pi desk: silently approve matches, even under ask
                              # or outside the project under auto/review
 always_ask = []              # Claude/Pi desk: always review matches, e.g. [".env"]

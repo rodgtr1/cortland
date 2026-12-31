@@ -258,6 +258,22 @@ final class AgentHookReconcileTests: XCTestCase {
         XCTAssertEqual(try text(of: codexConfigURL), config)
     }
 
+    func testCodexKeepsOtherPeoplesHooks() throws {
+        let theirs = """
+            [[hooks.Stop]]
+            [[hooks.Stop.hooks]]
+            type = "command"
+            command = "/usr/local/bin/their-own-hook"
+            """
+        try write(oldCodexIntegration + "\n\n" + theirs + "\n", to: codexConfigURL)
+
+        XCTAssertEqual(reconcile([.codex])[.codex], .reconciled)
+
+        let config = try text(of: codexConfigURL)
+        XCTAssertTrue(config.contains(theirs))
+        XCTAssertTrue(config.contains("cortland-agent-status done"))
+    }
+
     private func occurrences(of needle: String, in haystack: String) -> Int {
         haystack.components(separatedBy: needle).count - 1
     }
@@ -283,6 +299,15 @@ final class AgentHookReconcileTests: XCTestCase {
         XCTAssertTrue(ext.contains(helpers.appendingPathComponent("cortland-telemetry").path))
         // The current contract also routes file edits through the approval desk.
         XCTAssertTrue(ext.contains("show_diff"))
+    }
+
+    func testOtherPiExtensionsStay() throws {
+        let theirs = piExtensionURL.deletingLastPathComponent().appendingPathComponent("theirs.ts")
+        try write("// old cortland extension\n", to: piExtensionURL)
+        try write("// theirs\n", to: theirs)
+
+        XCTAssertEqual(reconcile([.pi])[.pi], .reconciled)
+        XCTAssertEqual(try text(of: theirs), "// theirs\n")
     }
 
     func testPiExtensionWithoutEditGateIsReconciled() throws {

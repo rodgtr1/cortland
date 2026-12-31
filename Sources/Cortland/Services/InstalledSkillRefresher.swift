@@ -20,11 +20,6 @@ nonisolated enum InstalledSkillRefresher {
     /// inside a skills root.
     static let skillName = "cortland-panes"
 
-    /// What the same skill was called before the Cortland rename. Installing the
-    /// current one removes it: two skills describing the same panes, one of them
-    /// naming binaries that no longer exist, is worse than either alone.
-    static let legacySkillName = "sidekick-panes"
-
     /// The delegate skill (`[skills] delegate`, on by default). Unlike
     /// cortland-panes, a user may keep their own `delegate`, so Cortland only
     /// touches a copy that carries `managedMarker`.
@@ -295,8 +290,6 @@ nonisolated enum InstalledSkillRefresher {
            ) {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: reason])
         }
-
-        removeLegacySkill(from: root, fileManager: fileManager)
     }
 
     // MARK: - The queue skill
@@ -356,17 +349,6 @@ nonisolated enum InstalledSkillRefresher {
             }
         }
         return wroteAny ? .refreshed : .upToDate
-    }
-
-    /// Deletes a pre-rename `sidekick-panes/` from this root. Best-effort — the
-    /// skill that matters is already installed — and a symlink is left alone,
-    /// same as everywhere else here: it's the user pointing an agent at their own
-    /// checkout, not something an installer of ours put there.
-    static func removeLegacySkill(from root: URL, fileManager: FileManager = .default) {
-        let legacy = root.appendingPathComponent(legacySkillName, isDirectory: true)
-        guard fileManager.fileExists(atPath: legacy.path) else { return }
-        guard !isSymbolicLink(legacy, fileManager: fileManager) else { return }
-        try? fileManager.removeItem(at: legacy)
     }
 
     // MARK: - The delegate skill

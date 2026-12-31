@@ -102,43 +102,18 @@ enum ShellIntegration {
     /// Appends the source line to ~/.zshrc. Returns false if it was already
     /// present. Throws (leaving the file untouched) if an existing ~/.zshrc
     /// cannot be read.
-    ///
-    /// A pre-rename stanza is dropped on the way past. It is already inert — its
-    /// guard tests `TERM_PROGRAM == "Sidekick"`, which no build sets any more —
-    /// but leaving a dead line next to the live one invites the user to debug
-    /// the wrong one. Only touched when they ask for an install; nothing here
-    /// edits a shell rc file on its own.
     @discardableResult
     static func installInZshrc(at url: URL = zshrcURL) throws -> Bool {
-        let contents = try zshrcContents(at: url)
+        var contents = try zshrcContents(at: url)
         guard !contents.contains("shell-integration/cortland.zsh") else { return false }
 
-        var kept = removingLegacyStanza(from: contents)
-        if !kept.isEmpty && !kept.hasSuffix("\n") {
-            kept += "\n"
+        if !contents.isEmpty && !contents.hasSuffix("\n") {
+            contents += "\n"
         }
-        kept += "\n\(zshrcMarker)\n\(zshrcSourceLine)\n"
+        contents += "\n\(zshrcMarker)\n\(zshrcSourceLine)\n"
         // Through a symlink (dotfiles repo) to its target, so the link survives.
-        try kept.write(to: Config.resolvingSymlinkForWrite(url), atomically: true, encoding: .utf8)
+        try contents.write(to: Config.resolvingSymlinkForWrite(url), atomically: true, encoding: .utf8)
         return true
-    }
-
-    /// Drops the marker comment and source line an install wrote under the app's
-    /// former name, and the blank line they were introduced by. Internal for
-    /// tests.
-    static func removingLegacyStanza(from contents: String) -> String {
-        var lines = contents.components(separatedBy: "\n")
-        lines.removeAll { line in
-            line.contains("shell-integration/sidekick.zsh")
-                || line.trimmingCharacters(in: .whitespaces) == "# Sidekick shell integration"
-        }
-        // Collapse a run of blank lines the removal opened up mid-file.
-        var result: [String] = []
-        for line in lines {
-            if line.isEmpty, result.last?.isEmpty == true { continue }
-            result.append(line)
-        }
-        return result.joined(separator: "\n")
     }
 
     // MARK: - Script contents
@@ -193,7 +168,6 @@ __cortland_approval_mode() {
     if [[ -n "$CORTLAND_APPROVAL_MODE_FILE" && -r "$CORTLAND_APPROVAL_MODE_FILE" ]]; then
         IFS= read -r mode < "$CORTLAND_APPROVAL_MODE_FILE"
     fi
-    [[ "$mode" == "claude-auto" ]] && mode="review"
     printf '%s' "${mode:-ask}"
 }
 
@@ -325,7 +299,6 @@ __cortland_approval_mode() {
     if [[ -n "$CORTLAND_APPROVAL_MODE_FILE" && -r "$CORTLAND_APPROVAL_MODE_FILE" ]]; then
         IFS= read -r mode < "$CORTLAND_APPROVAL_MODE_FILE"
     fi
-    [[ "$mode" == "claude-auto" ]] && mode="review"
     printf '%s' "${mode:-ask}"
 }
 
@@ -490,7 +463,6 @@ mode="$CORTLAND_APPROVAL_MODE"
 if [ -n "$CORTLAND_APPROVAL_MODE_FILE" ] && [ -r "$CORTLAND_APPROVAL_MODE_FILE" ]; then
     IFS= read -r mode < "$CORTLAND_APPROVAL_MODE_FILE"
 fi
-[ "$mode" = "claude-auto" ] && mode=review
 """#
 
     /// PATH shim for `claude` in Cortland worker panes. Explicit caller flags

@@ -29,13 +29,6 @@ nonisolated enum PaletteSkillScanner {
     private static let submitKey = "cortland-palette-submit"
     private static let labelKey = "cortland-palette-label"
 
-    /// The same keys under the app's former name. These live in files the user
-    /// wrote — their own skills, in their own directories — so the rename can't
-    /// reach them, and dropping support would empty the palette for everyone who
-    /// had tagged anything, with no error to explain it. Both spellings are
-    /// read; the current one wins where a file carries both.
-    private static let legacyPrefix = "sidekick-palette"
-
     /// Collects tagged skills from `<root>/<skill>/SKILL.md` across the given
     /// roots, sorted by title. On a name collision the later root wins, so
     /// callers pass roots in precedence order (user first, workspace last) —
@@ -84,20 +77,15 @@ nonisolated enum PaletteSkillScanner {
             fields[key] = value
         }
 
-        /// The current key's value, falling back to the pre-rename spelling.
-        func value(_ key: String) -> String? {
-            fields[key] ?? fields[key.replacingOccurrences(of: "cortland-palette", with: legacyPrefix)]
-        }
-
-        guard value(paletteKey) == "true" else { return nil }
+        guard fields[paletteKey] == "true" else { return nil }
         let name = fields["name"].flatMap { $0.isEmpty ? nil : $0 } ?? fallbackName
         // The name is typed into the focused pane, which may be a shell, so a
         // cloned repo's skill must not smuggle `;` or `$(` in through it.
         guard isValidName(name) else { return nil }
         return PaletteSkill(
             name: name,
-            title: value(labelKey).flatMap { $0.isEmpty ? nil : $0 } ?? defaultTitle(for: name),
-            submit: value(submitKey) == "true"
+            title: fields[labelKey].flatMap { $0.isEmpty ? nil : $0 } ?? defaultTitle(for: name),
+            submit: fields[submitKey] == "true"
         )
     }
 

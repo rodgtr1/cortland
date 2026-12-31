@@ -113,12 +113,11 @@ nonisolated enum AgentIntegrationRemoval {
 
     // MARK: - Ownership
 
-    /// Helper names whose mention marks a Cortland hook. The pre-rename names
-    /// count too: every install strips them, so they are Cortland's.
+    /// Helper names whose mention marks a Cortland hook.
     static let helperNames = ["cortland-agent-status", "cortland-telemetry"]
 
     static func mentionsHelper(_ text: String) -> Bool {
-        (helperNames + AgentIntegrationInstaller.legacyHelperNames).contains { text.contains($0) }
+        helperNames.contains { text.contains($0) }
     }
 
     /// "<helper path> <args>" as Cortland writes it: the path bare, or in
@@ -135,7 +134,7 @@ nonisolated enum AgentIntegrationRemoval {
         }
         let path = group(1) ?? group(2) ?? ""
         let name = path.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? path
-        guard (helperNames + AgentIntegrationInstaller.legacyHelperNames).contains(name) else { return nil }
+        guard helperNames.contains(name) else { return nil }
         let args = group(3) ?? ""
         return args.isEmpty ? name : "\(name) \(args)"
     }
@@ -158,9 +157,6 @@ nonisolated enum AgentIntegrationRemoval {
 
     static func isOwnedHook(_ agent: AgentID, event: String, command: String) -> Bool {
         guard let sig = helperSignature(command) else { return false }
-        // A pre-rename helper on any event: every install strips those.
-        if let name = sig.split(separator: " ").first,
-           AgentIntegrationInstaller.legacyHelperNames.contains(String(name)) { return true }
         return ownedHooks(agent).contains("\(event)\t\(sig)")
     }
 

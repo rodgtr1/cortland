@@ -55,7 +55,6 @@ skill_source="${repo}/.claude/skills/cortland-panes"
 queue_skill_source="${repo}/.claude/skills/cortland-queue"
 claude_settings="${HOME}/.claude/settings.json"
 codex_config="${HOME}/.codex/config.toml"
-legacy_skill="sidekick-panes"
 
 # Has this machine ever opted in? Two kinds of evidence, either one is enough:
 # a hook entry naming our status helper, or the helpers themselves sitting in
@@ -63,17 +62,12 @@ legacy_skill="sidekick-panes"
 # name the copy inside the bundle, and count too — the user opted into hooks
 # either way, and the entry dedup below keys on the binary name, not its path,
 # so refreshing an app-installed integration adds no duplicate entries.)
-#
-# A pre-rename install counts as opted in, under either name: the point of a
-# refresh over one of those is precisely to replace the sidekick-* wiring, and
-# treating it as "never installed" would leave a dead agents panel behind.
 integration_installed() {
-    if [ -e "$status_bin" ] \
-        || [ -e "${bin_dir}/sidekick-agent-status" ] || [ -e "${bin_dir}/sidekick-mcp" ]; then
+    if [ -e "$status_bin" ]; then
         return 0
     fi
     for config in "$claude_settings" "$codex_config"; do
-        if [ -f "$config" ] && grep -qE 'cortland-agent-status|sidekick-agent-status' "$config"; then
+        if [ -f "$config" ] && grep -q 'cortland-agent-status' "$config"; then
             return 0
         fi
     done
@@ -107,16 +101,8 @@ else
     install -m 0755 "$repo/.build/release/cortland-agent-status" "$status_bin"
 fi
 
-# Pre-rename helpers in ~/.local/bin: nothing points at them once the hooks
-# below are rewritten, and leaving them on PATH invites a stale one to be run
-# by hand. Only the ones we put there.
-rm -f "${bin_dir}/sidekick-agent-status" "${bin_dir}/sidekick-mcp" "${bin_dir}/sidekick-telemetry"
-
 # Install the same pane-orchestration and queue skills for Claude Code, Codex, and Pi.
 # All three load Agent Skills standard SKILL.md files; Pi reads ~/.pi/agent/skills.
-# The pre-rename copy goes: two skills describing the same panes, one of them
-# naming binaries that no longer exist, is worse than either alone. A symlinked
-# one is the user's own checkout and stays.
 for skill_root in "${HOME}/.claude/skills" "${HOME}/.codex/skills" "${HOME}/.pi/agent/skills"; do
     mkdir -p "${skill_root}/cortland-panes/agents"
     install -m 0644 "${skill_source}/SKILL.md" "${skill_root}/cortland-panes/SKILL.md"
@@ -126,9 +112,6 @@ for skill_root in "${HOME}/.claude/skills" "${HOME}/.codex/skills" "${HOME}/.pi/
         mkdir -p "${skill_root}/cortland-queue/agents"
         install -m 0644 "${queue_skill_source}/SKILL.md" "${skill_root}/cortland-queue/SKILL.md"
         install -m 0644 "${queue_skill_source}/agents/openai.yaml" "${skill_root}/cortland-queue/agents/openai.yaml"
-    fi
-    if [ -d "${skill_root}/${legacy_skill}" ] && [ ! -L "${skill_root}/${legacy_skill}" ]; then
-        rm -rf "${skill_root:?}/${legacy_skill}"
     fi
 done
 
@@ -175,33 +158,6 @@ def add_hook(event, command, matcher=None, timeout=None):
     if matcher:
         group["matcher"] = matcher
     groups.append(group)
-
-def remove_hook(event, signature):
-    groups = hooks.get(event)
-    if not groups:
-        return
-    kept = []
-    for group in groups:
-        hooks_list = [
-            h for h in group.get("hooks", [])
-            if signature not in (h.get("command") or "")
-        ]
-        if hooks_list:
-            group["hooks"] = hooks_list
-            kept.append(group)
-    if kept:
-        hooks[event] = kept
-    else:
-        hooks.pop(event, None)
-
-# Helpers we no longer ship, swept out of every event. The sidekick-* ones are
-# pre-rename: the binary they name is gone, so each event they still sit on
-# fires twice and one of the two goes nowhere. sidekick-hook is older still — a
-# PreToolUse diff popup that duplicated Claude Code's own approval prompt.
-# Mirrors AgentIntegrationInstaller.removeLegacyHooks.
-for legacy in ("sidekick-agent-status", "sidekick-telemetry", "sidekick-hook"):
-    for event in list(hooks):
-        remove_hook(event, legacy)
 
 # This event list mirrors AgentIntegrationInstaller (statusHooks +
 # sharedRefinementHooks + claudeOnlyStatusHooks); the two installers write the
@@ -264,48 +220,6 @@ def ensure_hooks_enabled(text):
 
     return text[:features.end()] + section + text[section_end:]
 
-LEGACY_HELPERS = ("sidekick-agent-status", "sidekick-telemetry", "sidekick-hook")
-
-def remove_legacy_hooks(text):
-    """Drop every [[hooks.<event>]] block that runs a pre-rename helper.
-
-    Line ranges rather than a TOML round-trip, so the user's own formatting and
-    comments survive. A block runs from its [[hooks.<event>]] header to the next
-    table header that isn't its own .hooks sub-table. Mirrors
-    AgentIntegrationInstaller.removeLegacyCodexHooks.
-    """
-    def is_event_header(line):
-        stripped = line.strip()
-        return (stripped.startswith("[[hooks.") and stripped.endswith("]]")
-                and "." not in stripped[len("[[hooks."):-2])
-
-    def starts_table(line):
-        stripped = line.strip()
-        if not stripped.startswith("["):
-            return False
-        return not (stripped.startswith("[[hooks.") and stripped.endswith(".hooks]]"))
-
-    lines = text.split("\n")
-    kept = []
-    index = 0
-    while index < len(lines):
-        if not is_event_header(lines[index]):
-            kept.append(lines[index])
-            index += 1
-            continue
-        end = index + 1
-        while end < len(lines) and not starts_table(lines[end]):
-            end += 1
-        block = lines[index:end]
-        if not any(helper in line for line in block for helper in LEGACY_HELPERS):
-            kept.extend(block)
-        index = end
-    return "\n".join(kept)
-
-# Before adding anything: a pre-rename block still names an event we are about
-# to write, and the dedup below keys on the helper name, so leaving it would
-# give the event two hooks.
-text = remove_legacy_hooks(text)
 text = ensure_hooks_enabled(text)
 
 # Mirrors AgentIntegrationInstaller.installCodex (statusHooks +
@@ -352,20 +266,12 @@ for event, command in commands.items():
 path.write_text(text)
 PY
 
-# Pi coding agent: install the status extension when pi is set up. Pi loads
-# every file in extensions/, so the pre-rename copy has to go or each lifecycle
-# event gets reported twice, once to a termprop this build no longer reads.
+# Pi coding agent: install the status extension when pi is set up.
 pi_note=""
 if [ -d "${HOME}/.pi/agent" ]; then
     mkdir -p "${HOME}/.pi/agent/extensions"
     install -m 0644 "$repo/scripts/pi-cortland-status.ts" "${HOME}/.pi/agent/extensions/cortland-status.ts"
-    rm -f "${HOME}/.pi/agent/extensions/sidekick-status.ts"
     pi_note="  ${HOME}/.pi/agent/extensions/cortland-status.ts"
-fi
-
-# The pre-rename MCP server points at a binary this install just deleted.
-if command -v claude >/dev/null 2>&1 && claude mcp list 2>/dev/null | grep -q '^sidekick'; then
-    claude mcp remove --scope user sidekick >/dev/null 2>&1 || true
 fi
 
 cat <<EOF

@@ -65,13 +65,6 @@ if [[ $REPLY =~ ^[Yy]$ ]]; then
     fi
     sudo ln -sf "/Applications/${APP_NAME}/Contents/MacOS/cortland-ctl" /usr/local/bin/cortland-ctl
     sudo ln -sf "/Applications/${APP_NAME}/Contents/MacOS/cortland-agent-status" /usr/local/bin/cortland-agent-status
-    # The pre-rename symlinks point into a bundle that may not exist any more.
-    # Only symlinks, and only the two names we created.
-    for stale in /usr/local/bin/sidekick-ctl /usr/local/bin/sidekick-agent-status; do
-        if [ -L "$stale" ]; then
-            sudo rm -f "$stale"
-        fi
-    done
     echo "✅ CLI tools installed"
 fi
 
@@ -94,11 +87,6 @@ fi
 
 echo ""
 echo "🎉 Installation complete!"
-if [ -d "/Applications/Sidekick.app" ]; then
-    echo ""
-    echo "ℹ️  /Applications/Sidekick.app is the pre-rename app. Your settings were"
-    echo "    copied to ~/.config/cortland on first launch; delete it when ready."
-fi
 echo ""
 echo "To run:"
 echo "  - Launch from Applications folder"

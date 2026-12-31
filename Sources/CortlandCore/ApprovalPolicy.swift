@@ -1,9 +1,8 @@
 import CortlandProof
 import Foundation
 
-/// Provider-neutral permission intent. The persisted string remains tolerant so
-/// configs written before Codex auto-review existed keep working: the old
-/// `claude-auto` spelling now means the shared safety-reviewed mode.
+/// Provider-neutral permission intent. A persisted string that names no mode means
+/// `ask`.
 public enum ApprovalMode: String, CaseIterable, Sendable {
     case ask
     case auto
@@ -13,7 +12,7 @@ public enum ApprovalMode: String, CaseIterable, Sendable {
     public init(configValue: String) {
         switch configValue.lowercased() {
         case "auto": self = .auto
-        case "review", "claude-auto": self = .review
+        case "review": self = .review
         case "bypass": self = .bypass
         default: self = .ask
         }

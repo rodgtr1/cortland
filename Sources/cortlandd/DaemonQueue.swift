@@ -272,10 +272,6 @@ extension DaemonServer {
             }
             return reply(queueCandidateOutput(root, unit: unit))
 
-        // Buttons a window from before Fix with an agent still has.
-        case "queue_fix_conflicts", "queue_repair_pr":
-            return fail("Nothing was added: Fix with an agent replaced "
-                + "\(action == "queue_repair_pr" ? "Repair PR" : "Fix conflicts"). Restart Cortland to get the new button")
         // Start a fix: the worktree, command and brief of its agent (DaemonStartFix.swift).
         case "queue_start_fix":
             return queueStartFix(client: client, root: root, sid: id)
