@@ -2176,6 +2176,7 @@ extension MainWindowController: SidebarContainerDelegate {
         let failure = RemoteFailureView()
         let banner = RemoteDisconnectedBanner()
         pill.onReconnect = { [weak remote] in remote?.reconnectNow() }
+        pill.onRemove = { [weak remote] in remote?.askToRemove() }
         banner.onReconnect = { [weak remote] in remote?.reconnectNow() }
         banner.onTakeBack = { [weak remote] in remote?.takeOver() }
         banner.onClose = { [weak self] in self?.window?.performClose(nil) }
@@ -2211,7 +2212,7 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     private func showRemoteState(_ remote: RemoteWindow) {
-        remotePill?.show(remote.state)
+        remotePill?.show(remote.state, canRemove: remote.canRemove)
         remoteFailureView?.show(remote.state, host: remote)
         remoteBanner?.show(remote.state, host: remote)
         guard case .failed = remote.state else { return }
@@ -2230,7 +2231,31 @@ extension MainWindowController: SidebarContainerDelegate {
             self?.hostNotices.append(text)
             if remote?.isConnected == true { self?.showHostNotices() }
         }
+        remote.onAskToRemove = { [weak self, weak remote] sessions, answer in
+            guard let window = self?.window, let remote else { return answer(false) }
+            Self.removalAlert(for: remote, sessions: sessions).beginSheetModal(for: window) { answer($0 == .alertSecondButtonReturn) }
+        }
+        remote.onRemoveFailed = { [weak self, weak remote] reason in
+            guard let window = self?.window, let remote else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Couldn't remove cortlandd from \(remote.name)."
+            alert.informativeText = reason
+            alert.beginSheetModal(for: window)
+        }
+        remote.onRemoved = { [weak self] in self?.window?.close() }
         remote.connect()
+    }
+
+    /// Cancel goes first, so that Return doesn't remove. Internal for unit tests.
+    static func removalAlert(for remote: RemoteWindow, sessions: Int?) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = remote.removalTitle
+        alert.informativeText = remote.removalText(sessions: sessions)
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Remove").hasDestructiveAction = true
+        return alert
     }
 
     private func showHostNotices() {

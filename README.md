@@ -773,7 +773,7 @@ remote_bin = "/usr/bin/cortlandd"  # when it isn't on the host's PATH
 comes with Cortland for Linux. If a Linux host (x86_64 or aarch64) has none,
 Cortland offers to install it: it asks first, then downloads it, checks it, and
 puts it in `~/.local/share/cortland/remote/` there, and changes nothing else. It
-needs no admin rights. Each install is logged to
+needs no admin rights. Each install, update and removal is logged to
 `~/Library/Logs/Cortland/remote-install.log` on the Mac. It never offers this for
 a host with a `remote_bin`.
 
@@ -783,6 +783,11 @@ a new window offers to update it. What runs on the host keeps running, and
 `always_update = true` for the host in `config.toml`, and later windows update it
 without asking. Cortland never updates a `cortlandd` from a package, or one that
 `remote_bin` names: it only says when that one is older.
+
+To remove the `cortlandd` that Cortland installed, choose **Remove cortlandd
+from** the host in the menu of its name beside the tabs, or in the command
+palette. It says how many sessions run there and asks first, then stops them,
+deletes `~/.local/share/cortland/remote/` on the host, and closes the window.
 
 Each host has one window, with its own
 icon in the Dock. Closing it leaves everything on the host running, whatever

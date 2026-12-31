@@ -2,8 +2,8 @@ import CryptoKit
 import Foundation
 
 /// Puts the pinned cortlandd in ~/.local/share/cortland/remote/ on a host, over
-/// ssh, once the person has said so (`RemoteInstaller` in cortland-linux).
-/// Nothing else on the host is written.
+/// ssh, once the person has said so (`RemoteInstaller` in cortland-linux), and
+/// removes it again. Nothing else on the host is written.
 public struct RemoteInstaller: Sendable {
     /// What the person is asked about.
     public struct Offer: Equatable, Sendable {
@@ -41,8 +41,10 @@ public struct RemoteInstaller: Sendable {
     public var download: @Sendable (URL, URL, ProcessStop) throws -> Void = RemoteInstaller.fetch
     /// Where downloads are kept.
     public var cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/Cortland/remote")
-    /// A line for each install.
+    /// A line for each install, update and removal.
     public var log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Cortland/remote-install.log")
+    /// Where the host lists its processes.
+    var processes = "/proc"
 
     public init() {}
 
@@ -163,20 +165,9 @@ public struct RemoteInstaller: Sendable {
     /// Returns the path of the cortlandd there.
     private func upload(_ tarball: URL, _ offer: Offer, _ stop: ProcessStop) throws -> String {
         let name = offer.host.name
-        do {
-            try offer.host.checkSSH()
-        } catch {
-            throw Failure("\(error)")
-        }
         let input = try FileHandle(forReadingFrom: tarball)
         defer { try? input.close() }
-        let result = try runner.run(
-            executableURL: URL(fileURLWithPath: RemoteHost.ssh),
-            arguments: ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
-                        "-o", "ServerAliveCountMax=3", "--", offer.host.host,
-                        RemoteProbe.forAnyShell(Self.script(for: offer))],
-            currentDirectoryURL: nil, environment: nil, timeout: 600, input: input, stop: stop
-        )
+        let result = try run(Self.script(for: offer), on: offer.host, input: input, timeout: 600, stop: stop)
         let said = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         switch result.terminationStatus {
         case 0: break
@@ -192,6 +183,20 @@ public struct RemoteInstaller: Sendable {
             throw Failure("\(name) didn't say where cortlandd is.")
         }
         return String(bin)
+    }
+
+    private func run(_ script: String, on host: RemoteHost, input: FileHandle, timeout: TimeInterval, stop: ProcessStop) throws -> ProcessResult {
+        do {
+            try host.checkSSH()
+        } catch {
+            throw Failure("\(error)")
+        }
+        return try runner.run(
+            executableURL: URL(fileURLWithPath: RemoteHost.ssh),
+            arguments: ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+                        "-o", "ServerAliveCountMax=3", "--", host.host, RemoteProbe.forAnyShell(script)],
+            currentDirectoryURL: nil, environment: nil, timeout: timeout, input: input, stop: stop
+        )
     }
 
     /// cortland-linux's install script (`installOrUpdate`), but for the cleanup,
@@ -309,16 +314,85 @@ public struct RemoteInstaller: Sendable {
         """#
     }
 
+    // MARK: - Removing it
+
+    /// Stops the cortlandd that Cortland installed on `host`, with every session
+    /// in it, and deletes its folder. Blocks. Throws a `Failure`.
+    public func remove(_ managed: RemoteProbe.Managed, from host: RemoteHost, stop: ProcessStop = ProcessStop()) throws {
+        var failure: Failure?
+        do {
+            let result = try run(removalScript, on: host, input: .nullDevice, timeout: 60, stop: stop)
+            if !result.succeeded {
+                let said = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                failure = Failure(said.isEmpty ? "\(host.name) stopped answering over SSH." : said)
+            }
+        } catch {
+            failure = error as? Failure ?? Failure(error.localizedDescription)
+        }
+        if failure != nil, stop.isStopped { failure = Failure("The window was closed before it was done.") }
+        var entry: [String: Any] = ["action": "uninstall", "host": host.name, "remotePath": "~/.local/share/cortland/remote"]
+        if let version = managed.version { entry["version"] = version }
+        record(entry, failure: failure)
+        if let failure { throw failure }
+    }
+
+    /// cortland-linux's (`uninstall`), but it deletes nothing while cortlandd
+    /// runs. `--stop` exits with 0 even when it couldn't stop it, so the host's
+    /// processes are what counts. A window's `--bridge` isn't the daemon, and
+    /// ends by itself.
+    private var removalScript: String {
+        #"""
+        set -eu
+        [ -n "${HOME:-}" ] && [ "$HOME" != "/" ] || { echo 'Refusing to run with empty or root HOME' >&2; exit 11; }
+        BASE="$HOME/.local/share/cortland/remote"
+        REAL="$(cd "$BASE" && pwd -P)"
+        is_running() {
+          for exe in '\#(processes)'/[0-9]*/exe; do
+            case "$(readlink "$exe" 2>/dev/null || true)" in
+              "$REAL"/*/cortlandd*) ;;
+              *) continue ;;
+            esac
+            case "$(tr '\0' ' ' 2>/dev/null <"${exe%exe}cmdline" || true)" in
+              *' --bridge '*) ;;
+              *) return 0 ;;
+            esac
+          done
+          return 1
+        }
+        if [ -x "$BASE/current/cortlandd" ]; then
+          "$BASE/current/cortlandd" --stop </dev/null || true
+        fi
+        tries=0
+        while is_running; do
+          tries=$((tries + 1))
+          if [ "$tries" -gt 5 ]; then
+            echo "cortlandd didn't stop, so nothing was deleted." >&2
+            exit 17
+          fi
+          sleep 1
+        done
+        rm -rf -- "$BASE"
+        rmdir -- "$HOME/.local/share/cortland" 2>/dev/null || true
+
+        """#
+    }
+
     // MARK: - The log
 
-    /// With Linux's fields.
     private func record(_ offer: Offer, failure: Failure?) {
         var entry: [String: Any] = [
-            "ts": Date().formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)),
-            "action": offer.from == nil ? "install" : "update", "host": offer.host.name, "ok": failure == nil, "version": offer.version,
+            "action": offer.from == nil ? "install" : "update", "host": offer.host.name, "version": offer.version,
             "buildId": offer.buildId, "sha256": offer.file.sha256, "source": offer.url.absoluteString, "remotePath": offer.folder,
         ]
         if let from = offer.from { entry["fromVersion"] = from }
+        record(entry, failure: failure)
+    }
+
+    /// With Linux's fields.
+    private func record(_ entry: [String: Any], failure: Failure?) {
+        var entry = entry
+        entry["ts"] = Date().formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+        entry["ok"] = failure == nil
         if let failure { entry["error"] = [failure.description, failure.cause].compactMap(\.self).joined(separator: " ") }
         guard var line = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
         line.append(0x0A)

@@ -5,8 +5,8 @@ import CortlandDaemonProtocol
 import CryptoKit
 import XCTest
 
-/// Installing cortlandd on a host that has none, and updating an older one, from
-/// a remote window. The host is a scratch home, and this Mac's shells with a few of Linux's tools.
+/// Installing cortlandd on a host that has none, updating an older one, and
+/// removing it, from a remote window. The host is a scratch home, and this Mac's shells with a few of Linux's tools.
 @MainActor
 final class RemoteInstallTests: XCTestCase {
     private let root = URL(fileURLWithPath: NSTemporaryDirectory() + "remote-install-\(UUID().uuidString.prefix(8))")
@@ -41,6 +41,13 @@ final class RemoteInstallTests: XCTestCase {
     private var config: URL { root.appendingPathComponent("config.toml") }
     /// What the host's folder held when a cortlandd was told to take over.
     private var takeovers: URL { root.appendingPathComponent("takeovers") }
+    /// The same when it was told to stop.
+    private var stops: URL { root.appendingPathComponent("stops") }
+    /// The host's /proc.
+    private var processes: URL { root.appendingPathComponent("proc") }
+    /// How often a window started its way to the host.
+    private final class Connections: @unchecked Sendable { var count = 0 }
+    private let connections = Connections()
 
     override func setUp() async throws {
         let daemon = LinuxDaemonStandIn { [hostProtocol] message in
@@ -71,6 +78,7 @@ final class RemoteInstallTests: XCTestCase {
         installer.runner = ssh
         installer.download = { [downloads] in try downloads.get($0, $1, $2) }
         (installer.cache, installer.log) = (cache, log)
+        installer.processes = processes.path
     }
 
     override func tearDown() async throws {
@@ -94,13 +102,16 @@ final class RemoteInstallTests: XCTestCase {
 
     /// A cortlandd that answers the flags, and whose bridge is the stand-in.
     /// With TAKEOVER in the environment, that build answers after a takeover, or
-    /// none for "fails".
+    /// none for "fails". SESSIONS run in it, and with STOP it doesn't stop.
     private func cortlandd(_ version: String) -> String {
         """
         #!/bin/sh
         case "$1" in
         --version) echo "cortlandd \(version)" ;;
-        --session-count) echo 0 ;;
+        --session-count) echo "${SESSIONS-0}" ;;
+        --stop)
+          echo $(ls "$HOME/\(base)") >> '\(stops.path)'
+          [ -n "${STOP:-}" ] || rm -rf '\(processes.path)/4242' ;;
         --takeover-detached)
           echo \(version) $2 $(ls "$HOME/\(base)") >> '\(takeovers.path)'
           if [ "${TAKEOVER:-}" = fails ]; then echo 'cortlandd: timed out waiting for takeover' >&2; exit 1; fi
@@ -164,8 +175,9 @@ final class RemoteInstallTests: XCTestCase {
         window.onNotice = { [unowned self] in notices.append($0) }
         // What ssh would run on the host, run here.
         let environment = ssh.environment.map { "\($0)=\($1)" }
-        window.transportCommand = { host in
-            ["/usr/bin/env"] + environment + ["/bin/sh", "-c", try XCTUnwrap(host.transportCommand().last)]
+        window.transportCommand = { [connections] host in
+            connections.count += 1
+            return ["/usr/bin/env"] + environment + ["/bin/sh", "-c", try XCTUnwrap(host.transportCommand().last)]
         }
         window.connect()
         waitUntil("it answers", line: line) { window.isConnected || failure != nil }
@@ -789,6 +801,268 @@ final class RemoteInstallTests: XCTestCase {
         open()
         XCTAssertEqual(failure, .otherProtocol(1), "nothing newer to offer")
         XCTAssertEqual(said.detail, "Update Cortland on box.")
+    }
+
+    // MARK: - Removing
+
+    /// The pinned version, running, with a window's bridge beside it.
+    private func installRunning() throws {
+        try installEarlier("9.8.7")
+        let bin = try XCTUnwrap(realpath(home.path + "/\(base)/current/cortlandd", nil).map { path in
+            defer { free(path) }
+            return String(cString: path)
+        })
+        for (pid, arguments) in [("4242", ["--socket", "s", "--remote-managed"]), ("4343", ["--bridge", "--remote-managed"])] {
+            try? FileManager.default.removeItem(at: processes.appendingPathComponent(pid))
+            try write(([bin] + arguments).map { $0 + "\0" }.joined(), to: processes.appendingPathComponent(pid + "/cmdline"))
+            try FileManager.default.createSymbolicLink(atPath: processes.path + "/\(pid)/exe", withDestinationPath: bin)
+        }
+        try? FileManager.default.removeItem(at: stops)
+    }
+
+    private var asked: [Int?] = []
+    private var problems: [String] = []
+    private var removals = 0
+
+    /// Chooses Remove, and answers the question.
+    private func askToRemove(_ answer: Bool, line: UInt = #line) {
+        let before = asked.count
+        window.onAskToRemove = { [unowned self] sessions, reply in
+            asked.append(sessions)
+            reply(answer)
+        }
+        window.onRemoveFailed = { [unowned self] in problems.append($0) }
+        window.onRemoved = { [unowned self] in removals += 1 }
+        XCTAssertTrue(window.canRemove, line: line)
+        window.askToRemove()
+        waitUntil("it asks", line: line) { asked.count > before }
+    }
+
+    func testRemoveAsksWithTheHostsCountAndCancelChangesNothing() throws {
+        try installRunning()
+        let before = try tree(home)
+        open()
+        var states: [RemoteWindow.State] = []
+        window.onStateChange = { [unowned self] in states.append(window.state) }
+        let connected = connections.count
+        for count in ["3", "1", "0", "", "cortlandd: no"] {
+            ssh.environment["SESSIONS"] = count
+            askToRemove(false)
+        }
+        XCTAssertEqual(asked, [3, 1, 0, nil, nil])
+        XCTAssertEqual(states, [])
+        XCTAssertEqual(connections.count, connected)
+        XCTAssertEqual(try tree(home), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stops.path))
+        XCTAssertEqual(try logged().count, 0)
+
+        let then = "\n\nIt deletes ~/.local/share/cortland/remote/ on box and nothing else."
+        XCTAssertEqual([3, 1, 0, nil].map(window.removalText), [
+            "This stops the 3 sessions running there, and any agents in them. You can't undo that." + then,
+            "This stops the session running there, and any agent in it. You can't undo that." + then,
+            "Nothing is running there." + then,
+            "This stops every session running there, and any agents in them. You can't undo that." + then,
+        ])
+        let alert = MainWindowController.removalAlert(for: window, sessions: 3)
+        XCTAssertEqual(alert.messageText, "Remove cortlandd from box?")
+        XCTAssertEqual(alert.buttons.map(\.title), ["Cancel", "Remove"])
+        XCTAssertEqual(alert.buttons.map(\.hasDestructiveAction), [false, true])
+        alert.layout()
+        XCTAssertEqual(alert.buttons[1].keyEquivalent, "", "Return doesn't remove")
+    }
+
+    func testRemoveStopsItThenDeletesOnlyItsFolder() throws {
+        let before = try tree(home)
+        for (count, shell) in ["/bin/sh", "/bin/zsh", "/bin/csh", "/bin/dash"].enumerated() {
+            ssh.shell = shell == "/bin/dash" ? "/bin/sh" : shell
+            if shell == "/bin/dash" { try tool("sh", "exec /bin/dash \"$@\"") }
+            try installRunning()
+            try write("keep", to: home.appendingPathComponent(base + "/shell/cortland.bash"))
+            let beside = home.appendingPathComponent(".local/share/cortland/mine.txt")
+            let hasFileBeside = count == 0
+            if hasFileBeside { try write("keep", to: beside) }
+            open()
+            askToRemove(true)
+            waitUntil("it's removed with \(shell)") { removals == count + 1 }
+
+            XCTAssertEqual(try String(contentsOf: stops, encoding: .utf8), "9.8.7 current shell\n", "once, with all still there")
+            var after = try tree(home)
+            if hasFileBeside {
+                XCTAssertEqual(after.removeValue(forKey: ".local/share/cortland/mine.txt"), "keep")
+                XCTAssertNotNil(after.removeValue(forKey: ".local/share/cortland"))
+                try FileManager.default.removeItem(at: beside.deletingLastPathComponent())
+            }
+            XCTAssertEqual(after, before, shell)
+
+            // Nothing connects any more.
+            let (calls, connected) = (ssh.calls.count, connections.count)
+            for again in [window.reconnectNow, window.connect, window.checkConnection, window.askToRemove] { again() }
+            RunLoop.main.run(until: Date() + 0.2)
+            XCTAssertEqual([ssh.calls.count, connections.count], [calls, connected])
+            XCTAssertFalse(window.canRemove)
+        }
+        XCTAssertEqual(problems, [])
+        let entries = try logged()
+        XCTAssertEqual(entries.count, 4, "one line each")
+        XCTAssertNotNil(entries[0]["ts"])
+        XCTAssertEqual(entries[0].filter { $0.key != "ts" } as NSDictionary, [
+            "action": "uninstall", "host": "box", "ok": true, "version": "9.8.7", "remotePath": "~/.local/share/cortland/remote",
+        ] as NSDictionary)
+    }
+
+    func testOneThatWontStopKeepsItsFolderAndTheWindowConnectsAgain() throws {
+        try tool("sleep", "exit 0")
+        try installRunning()
+        let before = try tree(home)
+        open()
+        ssh.environment["STOP"] = "fails"
+        var states: [RemoteWindow.State] = []
+        window.onStateChange = { [unowned self] in states.append(window.state) }
+        askToRemove(true)
+        waitUntil("it fails") { problems.count == 1 }
+        XCTAssertEqual(problems, ["cortlandd didn't stop, so nothing was deleted."])
+        waitUntil("it connects again") { window.isConnected }
+        XCTAssertEqual(states, [.removing, .reconnecting(nil), .connected])
+        XCTAssertEqual(try tree(home), before)
+        XCTAssertEqual(removals, 0)
+        let entry = try XCTUnwrap(logged().first)
+        XCTAssertEqual([entry["action"], entry["error"]] as? [String], ["uninstall", "cortlandd didn't stop, so nothing was deleted."])
+        XCTAssertEqual(try logged().count, 1)
+
+        ssh.environment["STOP"] = nil
+        askToRemove(true)
+        waitUntil("it can be tried again") { removals == 1 }
+    }
+
+    func testNothingConnectsWhileItsRemoved() throws {
+        try installRunning()
+        let gate = root.appendingPathComponent("gate")
+        try tool("rm", "case \"$*\" in *share/cortland/remote) while [ ! -e '\(gate.path)' ]; do /bin/sleep 0.05; done ;; esac; exec /bin/rm \"$@\"")
+        open()
+        window.retryDelays = [0.05]
+        let works = window.transportCommand
+        window.transportCommand = { [connections] _ in
+            connections.count += 1
+            return ["/usr/bin/false"]
+        }
+        window.reconnectNow()
+        let tried = connections.count
+        waitUntil("it goes on trying") { connections.count > tried + 2 }
+        window.transportCommand = works
+        askToRemove(true)
+        XCTAssertEqual(window.state, .removing)
+        // One that was starting then has been refused by now.
+        RunLoop.main.run(until: Date() + 0.2)
+        let connected = connections.count
+        for again in [window.reconnectNow, window.connect, window.checkConnection, window.askToRemove, window.takeOver, window.connectWithoutUpdate] { again() }
+        window.install()
+        RunLoop.main.run(until: Date() + 0.4)
+        XCTAssertEqual(window.state, .removing)
+        XCTAssertEqual(connections.count, connected)
+        let view = RemoteFailureView()
+        view.show(window.state, host: window)
+        XCTAssertEqual(view.title.stringValue, "Removing cortlandd from box…")
+        XCTAssertTrue(view.close.isHiddenOrHasHiddenAncestor)
+        try write("", to: gate)
+        waitUntil("it's removed") { removals == 1 }
+        RunLoop.main.run(until: Date() + 0.3)
+        XCTAssertEqual(connections.count, connected)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.path + "/" + base))
+    }
+
+    func testAFailedRemovalPutsBackACardOrAPause() throws {
+        try installRunning()
+        try installEarlier()
+        open()
+        XCTAssertTrue(isAskingToUpdate)
+        let card = window.state
+        let works = ssh.environment
+        try tool("rm", "case \"$*\" in *share/cortland/remote) echo 'rm: Permission denied' >&2; exit 1 ;; esac; exec /bin/rm \"$@\"")
+        askToRemove(true)
+        waitUntil("it fails") { problems == ["rm: Permission denied"] }
+        XCTAssertEqual(window.state, card)
+
+        try installEarlier("9.8.7")
+        open()
+        window.displaced(by: "desk")
+        let pause = window.state
+        askToRemove(true)
+        waitUntil("it fails again") { problems.count == 2 }
+        XCTAssertEqual(window.state, pause)
+
+        // The host can't be asked: nothing is removed, or logged.
+        let lines = try logged().count
+        ssh.fails = ProcessResult(terminationStatus: 255, stdout: "", stderr: "Connection refused\n")
+        window.askToRemove()
+        waitUntil("it says why") { problems.last == "Connection refused" }
+        XCTAssertEqual(window.state, pause)
+        XCTAssertEqual(try logged().count, lines)
+        XCTAssertEqual(ssh.environment, works)
+    }
+
+    func testOnlyCortlandsOwnHasRemove() throws {
+        func titles() -> [String] {
+            let pill = RemoteHostPill(name: "box")
+            pill.show(.connected, canRemove: true)
+            pill.show(window.state, canRemove: window.canRemove)
+            RemoteWindow.current = window
+            defer { RemoteWindow.current = nil }
+            let palette = PaletteCommandRegistry(host: PaletteHost()).paletteActions().map(\.title)
+            return (pill.menu?.items.map(\.title) ?? []) + palette.filter { $0.hasPrefix("Remove cortlandd") }
+        }
+        let remove = "Remove cortlandd from box…"
+        try installRunning()
+        open()
+        XCTAssertEqual(titles(), ["Reconnect Now", remove, remove])
+        let pill = RemoteHostPill(name: "box")
+        var clicks = 0
+        pill.onRemove = { clicks += 1 }
+        pill.show(window.state, canRemove: true)
+        pill.menu?.performActionForItem(at: 1)
+        XCTAssertEqual(clicks, 1)
+
+        // A package's that has come since is what runs there now.
+        try tool("cortlandd", cortlandd("9.8.7"))
+        let before = try tree(home)
+        window.onRemoveFailed = { [unowned self] in problems.append($0) }
+        window.askToRemove()
+        waitUntil("it says so") { problems == ["box no longer runs the cortlandd that Cortland installed."] }
+
+        open()
+        XCTAssertTrue(window.isConnected)
+        XCTAssertEqual(titles(), ["Reconnect Now"])
+        for bin in [tools.path + "/cortlandd", home.path + "/\(base)/current/cortlandd"] {
+            open(remoteBin: bin)
+            XCTAssertTrue(window.isConnected)
+            XCTAssertEqual(titles(), ["Reconnect Now"])
+            let calls = ssh.calls.count
+            window.askToRemove()
+            XCTAssertEqual(ssh.calls.count, calls)
+        }
+        XCTAssertEqual(try tree(home), before)
+
+        // One that has just been installed has it.
+        try FileManager.default.removeItem(at: tools.appendingPathComponent("cortlandd"))
+        try FileManager.default.removeItem(at: home.appendingPathComponent(base))
+        open()
+        XCTAssertEqual(titles(), ["Reconnect Now"])
+        window.install()
+        waitUntil("it installs") { window.isConnected }
+        XCTAssertEqual(titles(), ["Reconnect Now", remove, remove])
+    }
+
+    func testRemovalRefusesAnEmptyOrRootHome() throws {
+        try installRunning()
+        let before = try tree(home)
+        for home in ["", "/"] {
+            ssh.environment["HOME"] = home
+            XCTAssertThrowsError(try installer.remove(.init(version: "9.8.7"), from: RemoteHost(name: "box", host: "box"))) {
+                XCTAssertEqual("\($0)", "Refusing to run with empty or root HOME")
+            }
+        }
+        XCTAssertEqual(try tree(home), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stops.path))
+        XCTAssertEqual(try logged().map { $0["ok"] as? Bool }, [false, false])
     }
 
     func testAProgramIsStoppedFromAnotherThread() throws {

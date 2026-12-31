@@ -8,6 +8,7 @@ final class RemoteHostPill: NSView {
     private let label: NSTextField
     private(set) var isConnected = false
     var onReconnect: () -> Void = {}
+    var onRemove: () -> Void = {}
     private var themeObserver: ThemeObserver?
 
     init(name: String) {
@@ -50,16 +51,25 @@ final class RemoteHostPill: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func show(_ state: RemoteWindow.State) {
+    /// `canRemove`: whether the menu has Remove cortlandd.
+    func show(_ state: RemoteWindow.State, canRemove: Bool = false) {
         isConnected = state == .connected
         // Not over a first connection, which has its own Try again.
         menu?.items.first?.isEnabled = switch state {
         case .connected, .reconnecting: true
-        case .connecting, .installing, .failed, .paused: false
+        case .connecting, .installing, .removing, .failed, .paused: false
+        }
+        if let menu, canRemove != (menu.items.count > 1) {
+            if canRemove {
+                menu.addItem(withTitle: "Remove cortlandd from \(label.stringValue)…", action: #selector(removeClicked), keyEquivalent: "").target = self
+            } else {
+                menu.removeItem(at: 1)
+            }
         }
         let status = switch state {
         case .connecting: "connecting"
         case .installing: "installing cortlandd"
+        case .removing: "removing cortlandd"
         case .reconnecting: "reconnecting"
         case .connected: "connected"
         case .failed: "not connected"
@@ -71,6 +81,7 @@ final class RemoteHostPill: NSView {
     }
 
     @objc private func reconnectClicked() { onReconnect() }
+    @objc private func removeClicked() { onRemove() }
 
     override func mouseDown(with event: NSEvent) { openMenu() }
 
@@ -227,7 +238,7 @@ final class RemoteDisconnectedBanner: NSView {
     func show(_ state: RemoteWindow.State, host: RemoteWindow) {
         let problem: String?
         switch state {
-        case .connecting, .installing, .connected, .failed:
+        case .connecting, .installing, .removing, .connected, .failed:
             return isHidden = true
         case .reconnecting(let text):
             isPaused = false
@@ -265,7 +276,8 @@ final class RemoteDisconnectedBanner: NSView {
     @objc private func closeClicked() { onClose() }
 }
 
-/// Over a remote window's panes until it has first connected.
+/// Over a remote window's panes until it has first connected, and while
+/// cortlandd is removed.
 final class RemoteFailureView: NSView {
     var onRetry: () -> Void = {}
     var onTakeOver: () -> Void = {}
@@ -356,6 +368,9 @@ final class RemoteFailureView: NSView {
             isHidden = true
         case .connecting:
             showProgress("Connecting to \(host.name)…")
+            buttons.isHidden = true
+        case .removing:
+            showProgress("Removing cortlandd from \(host.name)…")
             buttons.isHidden = true
         case .installing(let step):
             showProgress(host.text(for: step))
