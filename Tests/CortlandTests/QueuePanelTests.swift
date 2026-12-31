@@ -1216,11 +1216,9 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(font.pointSize, QueueTextStyle.body.size(wide: false))
         XCTAssertEqual(lines.first?.attributedTitle.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, AppTheme.accent)
 
-        // Text and images open in the editor.
+        // Text opens in the editor; QueuePictureViewerTests has the pictures.
         lines.last?.performClick(nil)
-        thumbs.first?.mouseUp(with: try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
-                                                                         windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)))
-        XCTAssertEqual(spy.files, [dir + "/reports/q1/test-output.log", dir + "/reports/q1/after.png"])
+        XCTAssertEqual(spy.files, [dir + "/reports/q1/test-output.log"])
     }
 
     /// What a sandboxed worker saved never picks the app it opens in: only a

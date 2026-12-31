@@ -126,7 +126,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// Stack IDs expanded in the narrow sidebar (collapsed by default).
     private var expandedTracks: Set<String> = []
     /// The item the drawer shows, and whether it's read only (a past run).
-    private(set) var drawerId: String?
+    private(set) var drawerId: String? { didSet { if drawerId != oldValue { viewer?.close() } } }
     private(set) var drawerReadOnly = false
     /// Set when the drawer opens to show evidence: it scrolls there once it has it.
     private var drawerScrollsToEvidence = false
@@ -136,7 +136,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// queue_show has answered for the drawer's item: until then it's the list's.
     private var drawerLoaded = false
     /// The repository of the drawer's item.
-    private var drawerRoot = ""
+    private var drawerRoot = "" { didSet { if drawerRoot != oldValue { viewer?.close() } } }
+    /// The drawer's item's pictures, large, over the whole window, while they're open.
+    private(set) var viewer: QueuePictureViewer?
     /// The item whose drawer opens once the queue is here.
     private var drawerWaiting: (id: String, root: String)?
     /// The reads of the drawer's item asked for, and the newest one shown.
@@ -355,6 +357,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             rebuild()
             isLayingOut = false
         }
+    }
+
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        viewer?.close()
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -2345,6 +2352,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerReadShown = read
         drawerItem = item
         drawerLoaded = true
+        viewer?.update(Self.viewerPictures(item))
         if waitsOnAnswer(item) {
             boxes.box(root: drawerRoot, id: id)
                 .sync(question: item["question_at"]?.stringValue ?? "", offers: answerOffers(item))
@@ -3513,12 +3521,28 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return content + lines
     }
 
-    /// A real video opens in the Mac's app for its type; everything else in Cortland's editor.
+    private static func viewerPictures(_ it: Object) -> [QueuePictureViewer.Picture] {
+        pictures(it).map { f in
+            let path = f["path"]?.stringValue ?? ""
+            return .init(path: path, name: f["name"]?.stringValue ?? (path as NSString).lastPathComponent)
+        }
+    }
+
+    /// A picture opens in the viewer, among all of the item's; a real video in the Mac's
+    /// app for its type; everything else in Cortland's editor.
     ///
     /// A sandboxed worker wrote the file, so the file never picks the app: `open(_:)` and
     /// `urlForApplication(toOpen: URL)` give an executable to Terminal, outside the sandbox, and obey
     /// the `com.apple.LaunchServices.OpenWith` attribute, which a worker can set on any file.
     func openEvidence(_ path: String, name: String) {
+        let pictures = Self.viewerPictures(drawerItem ?? [:])
+        if let at = pictures.firstIndex(where: { $0.path == path }) {
+            guard let window = view.window else { return }
+            viewer?.close()
+            viewer = QueuePictureViewer(pictures, at: at, over: window)
+            viewer?.onClose = { [weak self] in self?.viewer = nil }
+            return
+        }
         if case .success(let video) = Queue.evidenceVideo(Queue.queueDir(drawerRoot), drawerId ?? "", name),
            let type = UTType(filenameExtension: (name as NSString).pathExtension),
            let app = NSWorkspace.shared.urlForApplication(toOpen: type) {
