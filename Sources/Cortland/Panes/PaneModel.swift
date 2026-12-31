@@ -114,8 +114,7 @@ class PaneModel: Identifiable, Hashable {
     var terminalViewController: TerminalViewController?
     var editorViewController: EditorViewController?
     var uncommittedChangesViewController: UncommittedChangesViewController?
-    var queueHost: QueueHostViewController?
-    var queuePanelViewController: QueuePanelViewController? { queueHost?.here }
+    var queuePage: QueuePageViewController?
     var view: NSView?
     var paneType: PaneType = .terminal
     // Set on the main actor; read once in the nonisolated deinit at end-of-life.
@@ -269,33 +268,15 @@ class PaneModel: Identifiable, Hashable {
         repositoryPath: String,
         delegate: QueuePanelDelegate?
     ) {
-        let model = QueuePanelModel()
-        model.follow(directory: repositoryPath, paneId: "")
-        let queueVC = QueueHostViewController(model: model, overview: QueueOverviewModel(), inTab: true)
-        queueVC.delegate = delegate
-        queueVC.setActive(true)
-        self.queueHost = queueVC
+        let page = QueuePageViewController(directory: repositoryPath)
+        page.delegate = delegate
+        page.setActive(true)
+        self.queuePage = page
         self.currentDirectory = repositoryPath
 
-        _ = queueVC.view
-
-        self.view = queueVC.view
+        self.view = page.view
         self.paneType = .queue
-        let repoName = URL(fileURLWithPath: repositoryPath).lastPathComponent
-        self.title = Self.queueTitle(queueVC, repoName: repoName)
-        queueVC.onHeaderInfoChanged = { [weak self, weak queueVC] in
-            guard let self, let queueVC else { return }
-            let title = Self.queueTitle(queueVC, repoName: repoName)
-            guard title != self.title else { return }
-            self.title = title
-            NotificationCenter.default.post(name: .paneTitleChanged, object: self, userInfo: ["title": title])
-        }
-    }
-
-    /// A queue tab's: its repository, the one opened from the All list, or none for the list.
-    private static func queueTitle(_ host: QueueHostViewController, repoName: String) -> String {
-        let name = host.scope.all ? host.repoName : repoName
-        return name.isEmpty ? "Queue" : "Queue · \(name)"
+        self.title = "Queue"
     }
 
     func updateTitleForEditor(fileName: String) {
@@ -346,7 +327,7 @@ class PaneModel: Identifiable, Hashable {
     /// and can't touch the main-actor view controller.
     func shutdown() {
         terminalViewController?.terminateProcess()
-        queueHost?.setActive(false)
+        queuePage?.setActive(false)
         NotificationCenter.default.post(name: .paneDidClose, object: self)
     }
 
@@ -370,7 +351,7 @@ class PaneModel: Identifiable, Hashable {
         case .uncommittedChanges:
             uncommittedChangesViewController?.view.window?.makeFirstResponder(uncommittedChangesViewController?.view)
         case .queue:
-            queueHost?.view.window?.makeFirstResponder(queueHost?.view)
+            queuePage?.view.window?.makeFirstResponder(queuePage?.view)
         }
     }
 

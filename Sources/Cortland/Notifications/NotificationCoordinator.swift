@@ -17,8 +17,8 @@ protocol NotificationCoordinatorHost: AnyObject {
     func focusPaneFromNotification(paneID: UUID)
 
     /// The same for a queue item's notification: its worker's pane when there
-    /// is one, else the queue of the repository at `root`.
-    func showQueueItemFromNotification(paneID: UUID?, root: String)
+    /// is one, else `item`, in the queue of the repository at `root`.
+    func showQueueItemFromNotification(paneID: UUID?, root: String, item: String)
 }
 
 /// Mirrors the app's existing attention signals (agent state transitions, the
@@ -180,7 +180,7 @@ final class NotificationCoordinator: NSObject {
               shouldDeliver(.needsInput) else { return }
         delivered[need.identifier] = .needsInput
         post(identifier: need.identifier, title: need.title, subtitle: "", body: need.body,
-             queueRoot: note.object as? String ?? "")
+             queue: (note.object as? String ?? "", need.id))
     }
 
     @objc private func appDidResignActive() {
@@ -257,9 +257,9 @@ final class NotificationCoordinator: NSObject {
     }
 
     /// Schedule (or replace, since the identifier is per-pane) a system
-    /// notification. `queueRoot` is a queue item's repository. No sound by
+    /// notification. `queue` is a queue item's repository and id. No sound by
     /// default: quiet hours are macOS Focus/DND's job.
-    private func post(identifier: String, title: String, subtitle: String, body: String, queueRoot: String? = nil) {
+    private func post(identifier: String, title: String, subtitle: String, body: String, queue: (root: String, item: String)? = nil) {
         guard Self.canNotify else { return }
         let center = UNUserNotificationCenter.current()
         let content = UNMutableNotificationContent()
@@ -267,7 +267,7 @@ final class NotificationCoordinator: NSObject {
         content.subtitle = subtitle
         content.body = body
         content.sound = nil
-        if let queueRoot { content.userInfo = ["queueRoot": queueRoot] }
+        if let queue { content.userInfo = ["queueRoot": queue.root, "queueItem": queue.item] }
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
 
         center.getNotificationSettings { settings in
@@ -310,11 +310,11 @@ final class NotificationCoordinator: NSObject {
     // MARK: - Clicks
 
     /// Shows what the notification is about. Internal for tests.
-    func clicked(identifier: String, queueRoot: String?) {
+    func clicked(identifier: String, queueRoot: String?, queueItem: String = "") {
         delivered[identifier] = nil
         let paneID = UUID(uuidString: identifier)
         if let queueRoot {
-            host?.showQueueItemFromNotification(paneID: paneID, root: queueRoot)
+            host?.showQueueItemFromNotification(paneID: paneID, root: queueRoot, item: queueItem)
         } else if let paneID {
             host?.focusPaneFromNotification(paneID: paneID)
         }
@@ -331,7 +331,8 @@ extension NotificationCoordinator: UNUserNotificationCenterDelegate {
         let request = response.notification.request
         let identifier = request.identifier
         let queueRoot = request.content.userInfo["queueRoot"] as? String
-        Task { @MainActor in self.clicked(identifier: identifier, queueRoot: queueRoot) }
+        let queueItem = request.content.userInfo["queueItem"] as? String ?? ""
+        Task { @MainActor in self.clicked(identifier: identifier, queueRoot: queueRoot, queueItem: queueItem) }
         completionHandler()
     }
 

@@ -1366,43 +1366,52 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String) {
-        openQueueInNewTab(repositoryPath: repositoryPath)
-        guard QueueScope.shared.all, let tab = tabs[safe: activeTabIndex]?.activePane?.queueHost else { return }
-        // What the sidebar shows of the All list.
-        let repo = container.queueHost?.repo ?? ""
-        if repo.isEmpty { tab.showList() } else { tab.showRepo(repo) }
+        openQueuePage(for: repositoryPath)
     }
 
     /// A click in a pane's header: a worker's or a lead's pane, or a queue item
-    /// in the queue panel (in a tab, when the panel shows another repository's).
+    /// in the queue panel (on the full-width page, when the panel shows another repository's).
     func goTo(_ target: PaneTaskTag.Target) {
         switch target {
         case .pane(let id):
             automationRaiseAttention(paneID: id, approvals: false)
         case .queueItem(let id, let root):
             if refusedRemotely(RemoteWindow.notAvailableText) { return }
-            sidebarContainerView.openQueueItem(id, root: root, showPanel: { showPanel(.queue) }, openTab: {
-                openQueueInNewTab(repositoryPath: root)
-                return tabs[safe: activeTabIndex]?.activePane?.queuePanelViewController
-            })
+            openQueueItem(id, root: root)
         }
     }
 
-    private func openQueueInNewTab(repositoryPath: String) {
-        if refusedRemotely(RemoteWindow.notAvailableText) { return }
-        let clean = Verify.cleanPath(repositoryPath)
+    private func openQueueItem(_ id: String, root: String) {
+        sidebarContainerView.openQueueItem(id, root: root, showPanel: { showPanel(.queue) }, openTab: {
+            // A page that's open already keeps its order.
+            (showQueuePage() ?? openQueuePage(for: root))?.panel(for: root)
+        })
+    }
+
+    /// Goes to the window's queue tab; nil when none is open.
+    private func showQueuePage() -> QueuePageViewController? {
         for (tabIndex, tab) in tabs.enumerated() {
             for pane in tab.panes where pane.paneType == .queue {
-                // With All on, every queue tab shows the same list.
-                if QueueScope.shared.all || Verify.cleanPath(pane.currentDirectory) == clean {
-                    switchToTab(index: tabIndex)
-                    automationSplitController(forTab: tab.id)?.focusPane(id: pane.id)
-                    return
-                }
+                switchToTab(index: tabIndex)
+                automationSplitController(forTab: tab.id)?.focusPane(id: pane.id)
+                return pane.queuePage
             }
+        }
+        return nil
+    }
+
+    /// The full-width queue with `repositoryPath` first: the tab that's open, or a new one.
+    @discardableResult
+    private func openQueuePage(for repositoryPath: String) -> QueuePageViewController? {
+        if refusedRemotely(RemoteWindow.notAvailableText) { return nil }
+        if let pane = tabs.lazy.flatMap(\.panes).first(where: { $0.paneType == .queue }) {
+            pane.currentDirectory = repositoryPath
+            pane.queuePage?.open(for: repositoryPath)
+            return showQueuePage()
         }
         let pane = PaneFactory.queuePane(repositoryPath: repositoryPath, delegate: sidebarContainerView)
         openSinglePaneTab(pane: pane)
+        return pane.queuePage
     }
 
     func sidebarContainerCloseAgentView(_ container: SidebarContainerView) -> Bool {
@@ -2498,7 +2507,6 @@ extension MainWindowController {
     /// `[queue] enabled`: the rail's Queue icon, its badge and the panel follow it.
     func applyQueueEnabled() {
         guard sidebarContainerView != nil else { return }
-        QueueScope.shared.take(config)
         activityBarView?.queueEnabled = config.queueEnabled
         sidebarContainerView.setQueueEnabled(config.queueEnabled)
         if !config.queueEnabled { activityBarView?.selectPanel(sidebarContainerView.currentPanel) }
@@ -2844,24 +2852,16 @@ extension MainWindowController: NotificationCoordinatorHost {
         automationSplitController(forTab: tabID)?.focusPane(id: paneID)
     }
 
-    /// A worker that's gone by now has no pane to show: the queue opens. The
-    /// Queue panel follows the active pane's repository, so another one's queue
-    /// opens in a tab, or with All on in the panel.
-    func showQueueItemFromNotification(paneID: UUID?, root: String) {
+    /// A worker that's gone by now has no pane to show: its item opens in the
+    /// queue, wherever its repository's is.
+    func showQueueItemFromNotification(paneID: UUID?, root: String, item: String) {
         if let paneID, notificationTabTitle(forPane: paneID) != nil || automationCoordinator?.headless[paneID] != nil {
             automationRaiseAttention(paneID: paneID, approvals: false)
             return
         }
         automationRaiseAttention(paneID: nil, approvals: false)
-        if RemoteWindow.current != nil { return showPanel(.queue) }
-        if QueueScope.shared.all {
-            showPanel(.queue)
-            sidebarContainerView.queueHost?.showRepo(root)
-        } else if root.isEmpty || Verify.cleanPath(sidebarContainerView.queueModel.root) == Verify.cleanPath(root) {
-            showPanel(.queue)
-        } else {
-            openQueueInNewTab(repositoryPath: root)
-        }
+        if RemoteWindow.current != nil || root.isEmpty || item.isEmpty { return showPanel(.queue) }
+        openQueueItem(item, root: root)
     }
 
     /// Check (and if never asked, request) notification permission, reporting

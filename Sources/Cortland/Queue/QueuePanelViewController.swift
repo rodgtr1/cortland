@@ -15,6 +15,20 @@ protocol QueuePanelDelegate: AnyObject {
     func queuePanel(openStackTab title: String, panes: [UUID]) -> Bool
 }
 
+/// What the full-width page (QueuePageViewController) shows of one repository
+/// among the others'. Each piece acts through the panel that made it.
+struct QueuePageParts {
+    var proposals: [NSView] = []
+    /// `isQuiet`: an open PR that needs nothing of you.
+    var cards: [(view: NSView, isQuiet: Bool)] = []
+    /// Its name, its runner, + Add, and its tracks and loose items.
+    var section: NSView?
+    /// It has stations, so the page has the key.
+    var hasStations = false
+    /// While Past runs is open.
+    var past: [(finished: String, view: NSView)] = []
+}
+
 /// The queue view (docs/queue.md in the Linux repository, "Queue panel: the
 /// tracks view"; src/QueueView.qml, QueueDrawer.qml, QueueProposal.qml there),
 /// in AppKit for both the narrow sidebar and the full-width Queue tab:
@@ -37,24 +51,26 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     let model: QueuePanelModel
     let inTab: Bool
+    /// One repository of the full-width page: its view is only the drawer, over
+    /// the page, and the page shows `parts`.
+    let isPart: Bool
+    private(set) var parts = QueuePageParts()
+    /// `parts` were made anew.
+    var onParts: (() -> Void)?
+    /// The repository's name on the page's cards, sections and past runs.
+    var repoLabel = "" { didSet { if repoLabel != oldValue { rebuild() } } }
+    /// The page has nothing else to show: the empty state, in its section.
+    var isAlone = false { didSet { if isAlone != oldValue { rebuild() } } }
+    /// Pressed or let go: the page holds every repository, not only this one.
+    var onPress: ((Bool) -> Void)?
+    var onDrawerOpened: (() -> Void)?
     weak var delegate: QueuePanelDelegate?
     /// Called when repo name / header info refreshes (used by SidebarContainerView).
     var onHeaderInfoChanged: (() -> Void)?
     /// `notice` changed.
     var onNotice: ((String) -> Void)?
-    var onDrawerClosed: (() -> Void)?
-    /// What `prWork` says changed.
-    var onPrWork: (() -> Void)?
-    /// A tab's This repo | All, for its header; the sidebar has it in its own.
-    var makeScopeSwitch: ((_ halves: Bool) -> NSView)?
-    /// Over the All list: only its drawer shows.
-    var isOverList = false {
-        didSet {
-            guard isOverList != oldValue else { return }
-            _ = view
-            applyBackground()
-        }
-    }
+    /// `isBusy` may have changed.
+    var onWork: (() -> Void)?
     /// Asks for text (Send back, Change, an answer that isn't to a question); nil when cancelled. Tests replace it.
     var askText: @MainActor (_ title: String, _ message: String, _ initial: String) -> String? = { QueuePanelViewController.alertText($0, $1, $2) }
     /// Asks for Send back's feedback, in a sheet with room for paragraphs; `done`
@@ -145,24 +161,25 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var drawerBuiltFor: String?
     /// Set while the background opens or closes: the drawer stays scrolled as it is.
     private var drawerHoldsScroll = false
-    private var isLayingOut = false
+    private(set) var isLayingOut = false
     /// Per-proposal choices (hands-off mode, review, sandbox, per-phase worker & reviewer).
     private var proposalStates: [String: ProposalState] = [:]
     /// The last message shown at the top (a failure, or what was done).
     private(set) var notice = ""
+    private var noticeIsError = false
     /// Fixes cortlandd was asked to start and hasn't answered for, by unit.
     /// New leads asked for here, by the closed lead's pane: "" until cortlandd
     /// has answered and the queue shows it, else why it couldn't start.
     private var newLeads: [String: String] = [:]
-    private var startingFix: Set<String> = [] { didSet { onPrWork?() } }
-    /// Units whose PR is being asked about, for Refresh or before a step from the All list.
-    private var checkingPr: Set<String> = [] { didSet { onPrWork?() } }
+    private var startingFix: Set<String> = [] { didSet { onWork?() } }
+    /// Units whose PR is being asked about, for Refresh.
+    private var checkingPr: Set<String> = [] { didSet { onWork?() } }
     /// Requests of card and drawer buttons cortlandd hasn't answered yet, by action and item.
-    private var working: Set<String> = [] { didSet { onPrWork?() } }
+    private var working: Set<String> = [] { didSet { onWork?() } }
     /// A rebuild waits for the press that's on.
     private var rebuildWaits = false
     /// The item whose Send back is reading or has its box open.
-    private var sendingBack: String?
+    private var sendingBack: String? { didSet { onWork?() } }
     /// What Preview update found for a unit whose PR someone else pushed to:
     /// Update PR then sends `expect`, so it pushes only onto what was shown.
     private struct PushPreview {
@@ -172,7 +189,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
     private var pushPreview: PushPreview?
     /// Units whose preview cortlandd hasn't answered yet.
-    private var previewing: Set<String> = [] { didSet { onPrWork?() } }
+    private var previewing: Set<String> = [] { didSet { onWork?() } }
     /// Why a unit's preview failed, said on its card.
     private var previewProblems: [String: String] = [:]
     /// How long a message that isn't an error stays; an error stays until the next one.
@@ -186,8 +203,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return inTab
     }
 
-    init(model: QueuePanelModel = QueuePanelModel(), inTab: Bool = false, boxes: QueueAnswerBoxes = .shared) {
+    init(model: QueuePanelModel = QueuePanelModel(), inTab: Bool = false, isPart: Bool = false, boxes: QueueAnswerBoxes = .shared) {
         self.model = model
+        self.isPart = isPart
         self.boxes = boxes
         self.inTab = inTab
         super.init(nibName: nil, bundle: nil)
@@ -298,7 +316,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             self?.onHeaderInfoChanged?()
             self?.settlePreview()
             self?.rebuild()
-            self?.openWaitingDrawer()
         }
         model.onRefreshed = { [weak self] in
             guard let self, self.model.root == self.drawerRoot else { return }
@@ -313,9 +330,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     private func applyBackground() {
-        mainScroll.isHidden = isOverList
-        (view as? QueuePanelRootView)?.passesClicks = isOverList
-        if inTab { view.layer?.backgroundColor = isOverList ? nil : AppTheme.windowBackground.cgColor }
+        mainScroll.isHidden = isPart
+        (view as? QueuePanelRootView)?.passesClicks = isPart
+        if inTab, !isPart { view.layer?.backgroundColor = AppTheme.windowBackground.cgColor }
     }
 
     override func viewDidLayout() {
@@ -338,6 +355,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     func showNotice(_ text: String, isError: Bool) {
         noticeCount += 1
         notice = text
+        noticeIsError = isError
         onNotice?(text)
         rebuild()
         guard !isError, !text.isEmpty else { return }
@@ -366,7 +384,18 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     func follow(directory: String, paneId: String) { model.follow(directory: directory, paneId: paneId) }
 
-    func queuePress(_ on: Bool) { model.setHeld(on) }
+    func queuePress(_ on: Bool) {
+        if let onPress { onPress(on) } else { model.setHeld(on) }
+    }
+
+    /// Its drawer is open, or about to be.
+    var hasDrawer: Bool { drawerId != nil || drawerWaiting != nil }
+
+    /// Something is open here or not answered yet: the page keeps it until that's done.
+    var isBusy: Bool {
+        hasDrawer || sendingBack != nil || newLeads.values.contains("") || (!notice.isEmpty && !noticeIsError)
+            || !working.isEmpty || !startingFix.isEmpty || !checkingPr.isEmpty || !previewing.isEmpty
+    }
 
     /// Builds the panel anew from the model: after the press, while a button
     /// is held down, as its click would go with it.
@@ -385,29 +414,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         shownFixes = []
         drawerTopBarHeight.constant = SidebarText.size(38)
 
-        // Main panel body.
-        content.removeFromSuperview()
-        let views = panelViews(wide: wide)
-        content = QueueUI.vstack(views, spacing: Self.itemGap(wide: wide))
-        for (i, sub) in views.enumerated() where i > 0 && Self.startsSection(sub) {
-            content.setCustomSpacing(Self.sectionGap(wide: wide), after: views[i - 1])
-        }
-        content.edgeInsets = wide
-            ? NSEdgeInsets(top: 18, left: 24, bottom: 24, right: 24)
-            : NSEdgeInsets(top: 12, left: 12, bottom: 16, right: 12)
-        content.translatesAutoresizingMaskIntoConstraints = false
-        mainDocument.addSubview(content)
-        NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: mainDocument.topAnchor),
-            content.leadingAnchor.constraint(equalTo: mainDocument.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: mainDocument.trailingAnchor),
-            content.bottomAnchor.constraint(equalTo: mainDocument.bottomAnchor),
-        ])
-        for sub in views {
-            if sub is QueueFlowView || sub is QueueDivider || sub.identifier?.rawValue.hasPrefix("queueFullWidth") == true {
-                sub.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -(content.edgeInsets.left + content.edgeInsets.right)).isActive = true
-            }
-        }
+        if isPart { parts = pageParts(wide: wide) } else { rebuildContent(wide: wide) }
 
         // Detail drawer (pinned top bar + scrollable body).
         if drawerId != nil {
@@ -425,6 +432,34 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             placeAnswerBox(nil, wide: wide)
             drawerOverlay.isHidden = true
         }
+        if isPart { onParts?() }
+    }
+
+    private func rebuildContent(wide: Bool) {
+        content.removeFromSuperview()
+        let views = panelViews(wide: wide)
+        content = QueueUI.vstack(views, spacing: Self.itemGap(wide: wide))
+        for (i, sub) in views.enumerated() where i > 0 && Self.startsSection(sub) {
+            content.setCustomSpacing(Self.sectionGap(wide: wide), after: views[i - 1])
+        }
+        content.edgeInsets = wide
+            ? NSEdgeInsets(top: 18, left: 24, bottom: 24, right: 24)
+            : NSEdgeInsets(top: 12, left: 12, bottom: 16, right: 12)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        mainDocument.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: mainDocument.topAnchor),
+            content.leadingAnchor.constraint(equalTo: mainDocument.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: mainDocument.trailingAnchor),
+            content.bottomAnchor.constraint(equalTo: mainDocument.bottomAnchor),
+        ])
+        for sub in views where Self.isFullWidth(sub) {
+            sub.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -(content.edgeInsets.left + content.edgeInsets.right)).isActive = true
+        }
+    }
+
+    private static func isFullWidth(_ v: NSView) -> Bool {
+        v is QueueFlowView || v is QueueDivider || v.identifier?.rawValue.hasPrefix("queueFullWidth") == true
     }
 
     private func queueButton(
@@ -468,8 +503,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     private func panelViews(wide: Bool) -> [NSView] {
         var out: [NSView] = []
-        // With no title row to have it.
-        if let makeScopeSwitch, !wide || !model.loaded || !model.error.isEmpty { out.append(makeFullWidth(makeScopeSwitch(!wide))) }
         if !notice.isEmpty { out.append(QueueUI.label(notice, style: .body, wide: wide, color: AppTheme.secondaryText)) }
         if !model.error.isEmpty {
             out.append(QueueUI.label(model.error, style: .body, wide: wide, color: AppTheme.secondaryText))
@@ -511,57 +544,138 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 for c in needs { out.append(makeFullWidth(needsCard(c, wide: false))) }
             }
         }
-        let tracks = (model.view["tracks"]?.arrayValue ?? []).compactMap(\.objectValue)
+        let stations = stationViews(wide: wide)
         if !tracks.isEmpty {
             out.append(sectionHead("Tracks", wide: wide, tip: "A track is a stack drawn as a line: a station per phase, in the order they run."))
-            for (idx, t) in tracks.enumerated() {
-                if wide && idx > 0 { out.append(QueueDivider()) }
-                out.append(makeFullWidth(wide ? wideTrackView(t) : trackView(t)))
-            }
         }
-        let loose = (model.view["loose"]?.arrayValue ?? []).compactMap(\.objectValue)
-        if !loose.isEmpty {
-            if wide {
-                if !tracks.isEmpty { out.append(QueueDivider()) }
-                out.append(makeFullWidth(wideLooseView(loose)))
-            } else {
-                out.append(sectionHead("Loose items", wide: false, tip: "Items in no stack."))
-                for s in loose {
-                    out.append(stationWithFixes(s))
-                }
-            }
-        }
-        if wide && (!tracks.isEmpty || !loose.isEmpty) {
-            // The key, a footnote under a rule.
-            let key = QueueUI.vstack([QueueDivider(), trackLegend(wide: wide)], spacing: 12)
-            for v in key.arrangedSubviews { v.widthAnchor.constraint(equalTo: key.widthAnchor).isActive = true }
-            key.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-key")
-            out.append(key)
-        }
+        out += stations
+        if wide && !stations.isEmpty { out.append(trackKey(wide: wide)) }
         let past = (model.view["past"]?.arrayValue ?? []).compactMap(\.objectValue)
         if !past.isEmpty {
-            let toggleTitle = "\(pastOpen ? "▾" : "▸") Past runs (\(past.count))"
-            let toggle = QueueActionButton(toggleTitle) { [weak self] in
-                self?.togglePast()
-            }
-            toggle.isBordered = false
-            toggle.alignment = .left
-            toggle.attributedTitle = NSAttributedString(string: toggleTitle, attributes: [
-                .font: QueueTextStyle.title.font(wide: wide, weight: .semibold),
-                .foregroundColor: AppTheme.primaryText,
-            ])
-            toggle.identifier = NSUserInterfaceItemIdentifier("queuePastRuns")
-            out.append(toggle)
+            out.append(pastToggle(count: past.count, open: pastOpen, wide: wide) { [weak self] in self?.togglePast() })
             if pastOpen {
-                if let days = model.status["retain_days"]?.intValue {
-                    let kept = QueueUI.label(Self.retentionText(days), style: .secondary, wide: wide, color: AppTheme.secondaryText)
-                    kept.identifier = NSUserInterfaceItemIdentifier("queueRetention")
-                    out.append(kept)
-                }
+                if let kept = retentionLine(wide: wide) { out.append(kept) }
                 for run in past { out.append(pastRow(run, wide: wide)) }
             }
         }
         return out
+    }
+
+    private var tracks: [Object] { (model.view["tracks"]?.arrayValue ?? []).compactMap(\.objectValue) }
+
+    /// The tracks, then the loose items.
+    private func stationViews(wide: Bool) -> [NSView] {
+        var out: [NSView] = []
+        for (idx, t) in tracks.enumerated() {
+            if wide && idx > 0 { out.append(QueueDivider()) }
+            out.append(makeFullWidth(wide ? wideTrackView(t) : trackView(t)))
+        }
+        let loose = (model.view["loose"]?.arrayValue ?? []).compactMap(\.objectValue)
+        guard !loose.isEmpty else { return out }
+        if wide {
+            if !out.isEmpty { out.append(QueueDivider()) }
+            out.append(makeFullWidth(wideLooseView(loose)))
+        } else {
+            out.append(sectionHead("Loose items", wide: false, tip: "Items in no stack."))
+            for s in loose { out.append(stationWithFixes(s)) }
+        }
+        return out
+    }
+
+    /// The key, a footnote under a rule.
+    func trackKey(wide: Bool) -> NSView {
+        let key = QueueUI.vstack([QueueDivider(), trackLegend(wide: wide)], spacing: 12)
+        for v in key.arrangedSubviews { v.widthAnchor.constraint(equalTo: key.widthAnchor).isActive = true }
+        key.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-key")
+        return key
+    }
+
+    func pastToggle(count: Int, open: Bool, wide: Bool, onClick: @escaping () -> Void) -> NSView {
+        let title = "\(open ? "▾" : "▸") Past runs (\(count))"
+        let toggle = QueueActionButton(title, onClick: onClick)
+        toggle.isBordered = false
+        toggle.alignment = .left
+        toggle.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: QueueTextStyle.title.font(wide: wide, weight: .semibold),
+            .foregroundColor: AppTheme.primaryText,
+        ])
+        toggle.identifier = NSUserInterfaceItemIdentifier("queuePastRuns")
+        return toggle
+    }
+
+    /// How long past runs are kept; nil until it's known.
+    func retentionLine(wide: Bool) -> NSView? {
+        guard let days = model.status["retain_days"]?.intValue else { return nil }
+        let kept = QueueUI.label(Self.retentionText(days), style: .secondary, wide: wide, color: AppTheme.secondaryText)
+        kept.identifier = NSUserInterfaceItemIdentifier("queueRetention")
+        return kept
+    }
+
+    // MARK: - On the full-width page
+
+    private func pageParts(wide: Bool) -> QueuePageParts {
+        var out = QueuePageParts(section: pageSection(wide: wide))
+        out.proposals = model.proposals.map { proposalCard($0, wide: wide) }
+        out.cards = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue).map {
+            (needsCard($0, wide: wide), $0["next"]?.objectValue?["status"]?.stringValue == "published")
+        }
+        out.hasStations = !tracks.isEmpty || !(model.view["loose"]?.arrayValue ?? []).isEmpty
+        if pastOpen {
+            out.past = (model.view["past"]?.arrayValue ?? []).compactMap(\.objectValue).map {
+                ($0["finished"]?.stringValue ?? "", pastRow($0, wide: wide))
+            }
+        }
+        return out
+    }
+
+    /// The repository's name, runner and + Add, what stops things there, then
+    /// its tracks and loose items.
+    private func pageSection(wide: Bool) -> NSView {
+        let name = QueueUI.label(repoLabel, size: SidebarText.size(16), weight: .semibold, color: AppTheme.primaryText, wraps: false)
+        name.identifier = NSUserInterfaceItemIdentifier("queueSectionName")
+        let reads = model.loaded && model.error.isEmpty, acts = reads && !isAlone
+        var head: [NSView] = [name]
+        if acts {
+            if wide {
+                let add = queueButton("+ Add", primary: model.runnerOn, wide: true) { [weak self] in self?.addItem() }
+                head = [QueueUI.headerRow(name, QueueUI.hstack(runnerViews() + [add], spacing: 8))]
+            } else {
+                head.append(runnerRow(plans: false))
+            }
+        }
+        head.append(QueueDivider())
+        let top = QueueUI.vstack(head, spacing: 8)
+        for v in head where v !== name { v.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true }
+        var out: [NSView] = [makeFullWidth(top)]
+
+        func say(_ text: String, _ color: NSColor = AppTheme.secondaryText) {
+            out.append(QueueUI.label(text, style: .secondary, wide: wide, color: color))
+        }
+        if !model.error.isEmpty {
+            say(model.error)
+        } else if !model.loaded {
+            say("Loading the queue\u{2026}")
+        } else {
+            if wide || !acts {
+                if !stopsText.isEmpty { say(stopsText) }
+                if model.status["has_checks"]?.boolValue == false { say("No checks set up") }
+                if model.unsandboxed { out.append(sandboxNoticeLine(wide: wide)) }
+            }
+            for e in model.errors { say(e, AppTheme.error) }
+            out += isAlone ? [emptyState(wide: wide)] : stationViews(wide: wide)
+        }
+        let section = QueueUI.vstack(out, spacing: Self.itemGap(wide: wide))
+        for v in out where Self.isFullWidth(v) { v.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true }
+        section.identifier = NSUserInterfaceItemIdentifier("queueSection-\(model.directory)")
+        return section
+    }
+
+    /// What starts a card's first line on the page: "orchard-api · ".
+    private func repoStart(wide: Bool) -> NSMutableAttributedString {
+        NSMutableAttributedString(string: repoLabel.isEmpty ? "" : "\(repoLabel) \u{B7} ", attributes: [
+            .font: QueueTextStyle.secondary.font(wide: wide, weight: .semibold),
+            .foregroundColor: AppTheme.primaryText,
+        ])
     }
 
     static func retentionText(_ days: Int) -> String {
@@ -570,7 +684,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// A section's heading with a rule under it.
-    private func sectionHead(_ text: String, wide: Bool, tip: String = "") -> NSView {
+    func sectionHead(_ text: String, wide: Bool, tip: String = "") -> NSView {
         let rule = QueueDivider()
         let head = QueueUI.vstack([QueueUI.heading(text, wide: wide, tip: tip), rule], spacing: wide ? 8 : 6)
         rule.widthAnchor.constraint(equalTo: head.widthAnchor).isActive = true
@@ -590,26 +704,12 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         var subText = model.repoName
         if !model.defaultBranch.isEmpty { subText += subText.isEmpty ? model.defaultBranch : " · \(model.defaultBranch)" }
         let sub = QueueUI.label(subText, style: .body, wide: true, color: AppTheme.secondaryText, wraps: false)
-        let left: NSStackView
-        if let makeScopeSwitch {
-            left = QueueUI.hstack([title, makeScopeSwitch(false), sub], spacing: 14)
-        } else {
-            left = QueueUI.hstack([title, sub], spacing: 10)
-            left.alignment = .firstBaseline
-        }
+        let left = QueueUI.hstack([title, sub], spacing: 10)
+        left.alignment = .firstBaseline
 
-        let on = model.runnerOn
-        let busy = model.status["busy"]?.intValue ?? 0
-        let maxRun = model.status["max_running"]?.intValue ?? 0
-        let startable = model.counts["startable"]?.intValue ?? 0
-        var runInfo = on ? "\(busy) running · max \(maxRun)" : "Runner off"
-        if !on && startable > 0 { runInfo = "Runner paused · \(startable) ready" }
-
-        var rightItems: [NSView] = [
-            queueButton(on ? "Pause runner" : "Start runner", primary: !on, wide: true) { [weak self] in self?.toggleRunner() },
-            QueueUI.label(runInfo, style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: false),
+        var rightItems = runnerViews() + [
             queueButton("Plan work with an agent", wide: true) { [weak self] in self?.planWithAgent() },
-            queueButton("+ Add", primary: on, wide: true) { [weak self] in self?.addItem() },
+            queueButton("+ Add", primary: model.runnerOn, wide: true) { [weak self] in self?.addItem() },
         ]
         if model.status["has_checks"]?.boolValue == false {
             rightItems.insert(QueueUI.label("No checks set up", style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: false), at: 0)
@@ -618,6 +718,23 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
         return QueueUI.headerRow(left, right)
     }
+
+    /// The runner's button, and what it's doing.
+    private func runnerViews() -> [NSView] {
+        let on = model.runnerOn
+        let busy = model.status["busy"]?.intValue ?? 0
+        let maxRun = model.status["max_running"]?.intValue ?? 0
+        let startable = model.counts["startable"]?.intValue ?? 0
+        var runInfo = on ? "\(busy) running · max \(maxRun)" : "Runner off"
+        if !on && startable > 0 { runInfo = "Runner paused · \(startable) ready" }
+        return [
+            queueButton(on ? "Pause runner" : "Start runner", primary: !on, wide: true) { [weak self] in self?.toggleRunner() },
+            QueueUI.label(runInfo, style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: false),
+        ]
+    }
+
+    /// Why nothing starts, when cortlandd says.
+    private var stopsText: String { model.status["why"]?.stringValue ?? model.status["paused_why"]?.stringValue ?? "" }
 
     private func emptyState(wide: Bool) -> NSView {
         QueueUI.vstack([
@@ -629,14 +746,14 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         ], spacing: 6)
     }
 
-    private func runnerRow() -> NSView {
+    /// `plans`: with Plan work with an agent.
+    private func runnerRow(plans: Bool = true) -> NSView {
         let on = model.runnerOn
         let busy = model.status["busy"]?.intValue ?? 0
         let max = model.status["max_running"]?.intValue ?? 0
         var line = on ? "\(busy) running · up to \(max) at once" : "Runner off"
         let startable = model.counts["startable"]?.intValue ?? 0
         if !on && startable > 0 { line = "Runner paused · \(startable) ready" }
-        let why = model.status["why"]?.stringValue ?? model.status["paused_why"]?.stringValue ?? ""
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -646,17 +763,18 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             queueButton("+ Add", wide: false) { [weak self] in self?.addItem() },
         ], spacing: 6)
 
-        let planBtn = queueButton("Plan work with an agent", wide: false) { [weak self] in self?.planWithAgent() }
-
         let statusDot = QueueDotView(dot: "filled", role: on ? "running" : "draft", size: 7)
         let statusRow = QueueUI.hstack([
             statusDot,
             QueueUI.label(line, style: .secondary, wide: false, color: AppTheme.secondaryText, wraps: false),
         ], spacing: 6)
 
-        var views: [NSView] = [topBtns, planBtn, statusRow]
+        var views: [NSView] = [topBtns, statusRow]
+        if plans {
+            views.insert(queueButton("Plan work with an agent", wide: false) { [weak self] in self?.planWithAgent() }, at: 1)
+        }
         if model.unsandboxed { views.append(sandboxNoticeLine(wide: false)) }
-        if !why.isEmpty { views.append(QueueUI.label(why, style: .secondary, wide: false, color: AppTheme.secondaryText)) }
+        if !stopsText.isEmpty { views.append(QueueUI.label(stopsText, style: .secondary, wide: false, color: AppTheme.secondaryText)) }
         if model.status["has_checks"]?.boolValue == false {
             views.append(QueueUI.label("No checks set up", style: .secondary, wide: false, color: AppTheme.secondaryText))
         }
@@ -775,10 +893,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let dot = QueueDotView(dot: "filled", role: "review", size: 8)
         let phaseCountText = phases.count == 1 ? "1 item" : "\(phases.count) phases"
         let fromText = paneOpen ? "from \(p["pane_label"]?.stringValue ?? "an agent")" : "its agent's pane is closed"
-        let eyebrow = NSMutableAttributedString(string: "Proposed plan", attributes: [
+        let eyebrow = repoStart(wide: wide)
+        eyebrow.append(NSAttributedString(string: "Proposed plan", attributes: [
             .font: QueueTextStyle.secondary.font(wide: wide, weight: .medium),
             .foregroundColor: AppTheme.accent,
-        ])
+        ]))
         eyebrow.append(NSAttributedString(string: " · \(phaseCountText) · \(fromText)", attributes: [
             .font: QueueTextStyle.secondary.font(wide: wide, weight: .regular),
             .foregroundColor: AppTheme.secondaryText,
@@ -1132,10 +1251,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let dot = QueueDotView(dot: "filled", role: markRole, size: 7)
         let kindText = c["kind"]?.stringValue ?? ""
         let whereText = c["where"]?.stringValue ?? ""
-        let headerAttr = NSMutableAttributedString(string: kindText, attributes: [
+        let headerAttr = repoStart(wide: wide)
+        headerAttr.append(NSAttributedString(string: kindText, attributes: [
             .font: QueueTextStyle.secondary.font(wide: wide, weight: .semibold),
             .foregroundColor: roleColor,
-        ])
+        ]))
         if !whereText.isEmpty {
             headerAttr.append(NSAttributedString(string: " · \(whereText)", attributes: [
                 .font: QueueTextStyle.secondary.font(wide: wide),
@@ -1793,8 +1913,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             if starts { self?.newLead(id, for: pane, in: root); return }
             self?.withLeadMenu(id, in: root, isStack: isStack, lead: pane, while: { true }) { menu in
                 guard let self else { return }
-                self.view.layoutSubtreeIfNeeded()
-                if let button = Self.find(anchor, in: self.view) { self.popUp(menu, button) }
+                let host = inDrawer ? self.view : self.parts.section ?? self.view
+                host.layoutSubtreeIfNeeded()
+                if let button = Self.find(anchor, in: host) { self.popUp(menu, button) }
             }
         }
         change.identifier = anchor
@@ -1873,6 +1994,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             if dropped > 0 { line += ", \(dropped) dropped" }
         }
         if !finished.isEmpty { line += " · \(finished)" }
+        if !repoLabel.isEmpty { line = "\(repoLabel) · \(line)" }
         var views: [NSView] = [QueueUI.label(line, style: .body, wide: wide, wraps: false)]
         for s in (run["stations"]?.arrayValue ?? []).compactMap(\.objectValue) {
             let id = s["id"]?.stringValue ?? ""
@@ -1891,8 +2013,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return QueueUI.vstack(views, spacing: 2)
     }
 
-    func togglePast() {
-        pastOpen.toggle()
+    func togglePast() { showPast(!pastOpen) }
+
+    func showPast(_ open: Bool) {
+        guard open != pastOpen else { return }
+        pastOpen = open
         rebuild()
     }
 
@@ -1902,6 +2027,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// record once it's back. `readOnly`: from Past runs, no actions.
     func openDrawer(_ id: String, readOnly: Bool = false, toEvidence: Bool = false, toAnswer: Bool = false) {
         guard !id.isEmpty else { return }
+        drawerWaiting = nil
         // The same click again, with its read still out.
         if let o = drawerOpening, o.root == model.root, o.id == id, o.readOnly == readOnly,
            o.toEvidence == toEvidence, o.toAnswer == toAnswer { return }
@@ -1922,21 +2048,27 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerReadShown = drawerReads
         drawerOpening = DrawerOpening(root: drawerRoot, id: id, readOnly: readOnly, toEvidence: toEvidence,
                                       toAnswer: toAnswer, read: drawerReads + 1)
+        onDrawerOpened?()
         rebuild()
         readDrawer()
     }
 
-    /// Opens the drawer of an item of `root`'s queue, in a panel just opened
-    /// once it has that queue. One that turns out to be another's opens nothing.
+    /// Opens the drawer of an item of `root`'s queue, or of a stack's or accepted
+    /// work's last phase, once the panel has that queue as it is now. One that
+    /// turns out to be another's opens nothing.
     func openDrawerOnceLoaded(_ id: String, root: String) {
         drawerWaiting = (id, root)
-        openWaitingDrawer()
+        onDrawerOpened?()
+        model.whenRead { [weak self] in self?.openWaitingDrawer() }
     }
 
     private func openWaitingDrawer() {
-        guard let waiting = drawerWaiting, !model.isSwitching, !model.root.isEmpty else { return }
+        guard let waiting = drawerWaiting else { return }
         drawerWaiting = nil
-        if model.shows(waiting.root) { openDrawer(waiting.id) }
+        onWork?()
+        guard model.shows(waiting.root) else { return }
+        guard let item = drawerTarget(waiting.id) else { return say("That isn't open any more.", true) }
+        openDrawer(item)
     }
 
     /// Reads the drawer's item again. A reply for another item, or older than
@@ -1996,9 +2128,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     func closeDrawer() {
-        // Asked for in the All list, it's confirmed here or not at all.
-        if isOverList { pushPreview = nil }
         drawerId = nil
+        drawerWaiting = nil
         drawerOpening = nil
         drawerScrollsToEvidence = false
         drawerGoesToAnswer = false
@@ -2008,13 +2139,12 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerItem = nil
         drawerLoaded = false
         rebuild()
-        onDrawerClosed?()
+        onWork?()
     }
 
-    /// The item an entry of the All list opens: its own, the last phase of
-    /// accepted work, or for a stack with a PR that's still at work the phase or
+    /// The item that shows `id`: itself, the last phase of accepted work, or for a stack with a PR that's still at work the phase or
     /// fix it's at. nil when it isn't in the queue any more.
-    func drawerTarget(_ id: String) -> String? {
+    private func drawerTarget(_ id: String) -> String? {
         if model.itemsById[id] != nil { return id }
         if let card = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue).first(where: { $0["id"]?.stringValue == id }) {
             return needsCardTargetId(card)
@@ -3177,13 +3307,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
     }
 
-    /// What a unit's button says while a click on it is at work; nil when none is.
-    func prWork(_ unit: String, hasPr: Bool = true) -> String? {
-        if isWorking("queue_stack_pr", unit) { return hasPr ? "Updating PR\u{2026}" : "Opening PR\u{2026}" }
-        if isWorking("queue_rerun_ci", unit) { return "Re-running CI\u{2026}" }
-        return checkingPr.contains(unit) || previewing.contains(unit) || startingFix.contains(unit) ? "Checking\u{2026}" : nil
-    }
-
     /// Refresh: asks origin and GitHub about a unit's PR now.
     func refreshPr(_ unit: String) {
         guard checkingPr.insert(unit).inserted else { return }
@@ -3193,60 +3316,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             guard let self else { return }
             self.checkingPr.remove(unit)
             if ok { self.rebuild() } else { self.say(error, true) }
-        }
-    }
-
-    /// Accepted work's next step from the All list, on a PR or not, `shown` as its entry had it.
-    /// This queue is read first, so it's the card's own step that runs, and only
-    /// when that's still the one shown. (cortlandd asks origin and GitHub once
-    /// more before it changes anything.) `openDrawer` opens its drawer, where an
-    /// update over someone else's push is confirmed; false when it can't.
-    func runFromList(_ unit: String, shown: Object, openDrawer: @escaping @MainActor () -> Bool) {
-        guard prWork(unit) == nil else { return }
-        checkingPr.insert(unit)
-        say("", false)
-        func run(_ now: Object?, title: String) {
-            checkingPr.remove(unit)
-            guard let now else { return say("That isn't open any more.", true) }
-            func same(_ key: String) -> Bool { (now[key]?.stringValue ?? "") == (shown[key]?.stringValue ?? "") }
-            guard now["enabled"]?.boolValue == true, same("action"), same("expect_commit"), same("expect_base") else {
-                return say("Nothing was done, as it changed meanwhile: \(now["headline"]?.stringValue ?? "")", true)
-            }
-            var expect: [String: String] = [:]
-            for key in ["expect_commit", "expect_base"] { expect[key] = now[key]?.stringValue }
-            switch now["action"]?.stringValue ?? "" {
-            case "open_pr", "push_to_pr": publish(["action": "queue_stack_pr", "id": unit].merging(expect) { $1 })
-            case "preview_push": if openDrawer() { previewPush(unit, expect: expect) }
-            case "start_fix": startFix(unit, title: title)
-            case "rerun_ci": act("queue_rerun_ci", unit)
-            case "refresh": refreshPr(unit)
-            case "go_to_agent":
-                if let pane = UUID(uuidString: now["pane"]?.stringValue ?? "") { delegate?.queuePanel(goToPane: pane) }
-            default: break
-            }
-        }
-        model.readAnew { [weak self] in
-            guard let self else { return }
-            guard self.model.error.isEmpty else {
-                self.checkingPr.remove(unit)
-                return self.say(self.model.error, true)
-            }
-            let card = (self.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
-                .first { $0["role"]?.stringValue == "stack_ready" && $0["id"]?.stringValue == unit }
-            if let next = card?["next"]?.objectValue { return run(next, title: card?["title"]?.stringValue ?? unit) }
-            guard let item = self.drawerTarget(unit) else { return run(nil, title: unit) }
-            // No card, as a phase or a fix is still open: its item has the view.
-            self.model.show(item, in: self.model.root) { [weak self] item, error in
-                guard let self else { return }
-                guard let item else {
-                    self.checkingPr.remove(unit)
-                    return self.say(error.isEmpty ? "Cortland's daemon didn't answer." : error, true)
-                }
-                let view = item["integration"]?.objectValue
-                let mine = view?["unit"]?.stringValue == unit ? view : nil
-                run(mine.map { QueueNext.nextStep($0, gh: self.model.status["gh"]?.boolValue ?? true) },
-                    title: mine?["title"]?.stringValue ?? unit)
-            }
         }
     }
 

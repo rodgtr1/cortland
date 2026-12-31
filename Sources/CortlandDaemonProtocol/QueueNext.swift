@@ -589,38 +589,14 @@ public enum QueueNext {
         }.joined(separator: "\n")
     }
 
-    /// One piece of work in the queue panel's All list: an item, a stack at
-    /// one of its phases, accepted work, an open PR, or a proposed plan.
-    public struct OverviewEntry: Equatable, Sendable {
-        public enum Role: Sendable { case needs, blocked, running, done, sub }
-        public enum Action: Sendable { case answer, review, plan, pr }
-        /// The item's, the unit's of accepted work or a PR, or the plan's.
-        public var id: String
-        public var title: String
-        public var status: String
-        public var role: Role
-        /// What it needs from the person; nil when nothing.
-        public var action: Action?
-        /// "2 of 5" for a stack's.
-        public var count = ""
-        /// Its stack's title.
-        public var stack = ""
-        /// Accepted work's next step, on a PR or not, as its card has it
-        /// (`nextStep`); empty with no button there. `url`: its open PR's page.
-        public var next: [String: JSONValue] = [:]
-        public var url = ""
+    /// Accepted work or an open PR, as `overviewText` says it.
+    struct OverviewEntry: Equatable {
+        /// The unit's: a stack, or a loose item.
+        var id: String
+        var title: String
+        var status: String
         /// "Last checked 2h ago": `status` is from then, as the PR can't be asked about now.
-        public var checked = ""
-        /// More about accepted work, for a tooltip.
-        public var tip = ""
-    }
-
-    public struct OverviewRepo: Equatable, Sendable {
-        public var root: String
-        public var label: String
-        public var entries: [OverviewEntry]
-        /// "3 waiting · 1 draft": the items no entry stands for; empty for none.
-        public var idle: String
+        var checked = ""
     }
 
     /// "less than a minute ago", "12m ago", "3h ago", "2 days ago".
@@ -631,19 +607,11 @@ public enum QueueNext {
         return mins < 48 * 60 ? "\(mins / 60)h ago" : "\(mins / (24 * 60)) days ago"
     }
 
-    private static let roles: [String: OverviewEntry.Role] = ["needs": .needs, "blocked": .blocked, "done": .done, "sub": .sub]
-
-    /// An entry's next step, without what the drawer has.
-    private static func entryStep(_ next: [String: JSONValue]) -> [String: JSONValue] {
-        next.filter { !["merge", "remains", "ci"].contains($0.key) }
-    }
-
     /// Accepted work that waits for its PR, or needs the person on it
-    /// (queue_overview's `ready`), as its entry: its card's headline and next step.
-    private static func readyEntry(_ r: [String: JSONValue], gh: Bool) -> OverviewEntry {
+    /// (queue_overview's `ready`), with its card's headline.
+    static func readyEntry(_ r: [String: JSONValue], gh: Bool) -> OverviewEntry {
         var e = OverviewEntry(id: str(r, "id"), title: str(r, "title"),
-                              status: r["pr"] != nil ? "Accepted, and its PR needs you" : "Accepted, ready for a PR",
-                              role: .needs, action: .review)
+                              status: r["pr"] != nil ? "Accepted, and its PR needs you" : "Accepted, ready for a PR")
         let integration = obj(r, "integration")
         if integration.isEmpty { return e }  // not looked at yet, or an older cortlandd
         let next = nextStep(integration, gh: gh), merge = obj(next, "merge")
@@ -652,117 +620,24 @@ public enum QueueNext {
         } else if str(merge, "state") == "conflict" {
             e.status = str(merge, "headline")
         }
-        e.role = roles[str(next, "tone")] ?? .running
-        e.tip = [str(next, "reason"), str(next, "note")].filter { !$0.isEmpty }.joined(separator: "\n")
-        // With no button on its card, Review opens it.
-        if !str(next, "label").isEmpty { e.next = entryStep(next) }
         return e
     }
 
-    /// An open PR (queue_overview's `prs`) as its entry: its card's headline
-    /// and next step. While it can't be asked about, the headline it last had.
-    private static func prEntry(_ p: [String: JSONValue], gh: Bool, nowMs: Int64) -> OverviewEntry {
+    /// An open PR (queue_overview's `prs`), with its card's headline. While it
+    /// can't be asked about, the headline it last had.
+    static func prEntry(_ p: [String: JSONValue], gh: Bool, nowMs: Int64) -> OverviewEntry {
         let pr = obj(p, "pr"), known = obj(p, "known")
         let number = pr["number"]?.intValue ?? 0
         let label = number != 0 ? "PR #\(number)" : "PR"
-        let next = nextStep(obj(p, "integration"), gh: gh)
-        let said = known.isEmpty ? next : nextStep(obj(known, "integration"), gh: gh)
+        let said = nextStep(obj(known.isEmpty ? p : known, "integration"), gh: gh)
         // The title has the number, as a card's first line does.
         var status = str(said, "headline")
         if number != 0, status.hasPrefix(label + " ") { status = "PR" + status.dropFirst(label.count) }
-        let error = str(p, "error")
-        let tip = [error.isEmpty ? str(next, "reason") : "Couldn't be checked: \(error)", str(next, "note")]
-        var e = OverviewEntry(id: str(p, "id"), title: "\(label) · \(str(p, "title"))", status: status,
-                              role: roles[str(said, "tone")] ?? .running, action: .pr)
-        e.next = entryStep(next)
-        e.url = str(pr, "url")
-        e.tip = tip.filter { !$0.isEmpty }.joined(separator: "\n")
+        var e = OverviewEntry(id: str(p, "id"), title: "\(label) · \(str(p, "title"))", status: status)
         if !known.isEmpty {
             let at = msOf(str(known, "at"))
             e.checked = at == 0 ? "Not checked lately" : "Last checked \(agoText(nowMs - at))"
         }
         return e
-    }
-
-    /// An open item in its one line: what the person has to do, else its step.
-    private static func entryStatus(_ item: [String: JSONValue], nowMs: Int64) -> String {
-        let needs = obj(item, "needs")
-        if !needs.isEmpty {
-            switch str(needs, "kind") {
-            case "review": return "Needs your review"
-            case "stale": return "Its base changed"
-            case "prompt": return "Stopped at a prompt"
-            case "sandbox": return "The sandbox denied something"
-            case "limit": return "Stopped by a usage limit"
-            case "api_error": return "Stopped by an API error"
-            case "login": return "Not logged in"
-            case "idle": return "Went idle without reporting"
-            default: return "Needs your answer"
-            }
-        }
-        if item["unsent"] != nil { return "A message to its agent wasn't confirmed" }
-        let step = obj(item, "step")
-        if !str(step, "text").isEmpty {
-            // A round says more than its time, and there's one line.
-            guard (step["round"]?.intValue ?? 1) <= 1, let own = ownTime(step, nowMs: nowMs) else { return stepName(step) }
-            return "\(stepName(step)) · \(stepTime(own))"
-        }
-        switch str(item, "state") {
-        case "checking": return "Running the checks"
-        case "review": return "Being reviewed"
-        case "blocked": return "With its lead"
-        default: return "Working"
-        }
-    }
-
-    /// queue_overview's answer as the queue panel's All list, in its order. A
-    /// stack is one entry, at the phase that needs the person, else the one at work.
-    public static func overviewList(_ overview: [String: JSONValue], nowMs: Int64) -> [OverviewRepo] {
-        func objects(_ o: [String: JSONValue], _ k: String) -> [[String: JSONValue]] {
-            (o[k]?.arrayValue ?? []).compactMap(\.objectValue)
-        }
-        func moves(_ it: [String: JSONValue]) -> Bool {
-            it["needs"] != nil || it["unsent"] != nil || !["draft", "ready"].contains(str(it, "state"))
-        }
-        return objects(overview, "repos").map { repo in
-            var entries = objects(repo, "proposals").map {
-                OverviewEntry(id: str($0, "id"), title: str($0, "title"), status: "A proposed plan", role: .needs, action: .plan)
-            }
-            let gh = overview["gh"]?.boolValue ?? true
-            let prs = objects(repo, "prs").map { prEntry($0, gh: gh, nowMs: nowMs) }
-            let items = objects(repo, "items")
-            // Each stack's entry: its first item that needs the person, else its first at work.
-            var shown: [String: String] = [:]
-            for needing in [true, false] {
-                for it in items where moves(it) && (!needing || it["needs"] != nil) {
-                    let stack = str(obj(it, "stack"), "id")
-                    if !stack.isEmpty && shown[stack] == nil { shown[stack] = str(it, "id") }
-                }
-            }
-            for r in objects(repo, "ready") where shown[str(r, "id")] == nil && !prs.contains(where: { $0.id == str(r, "id") }) {
-                entries.append(readyEntry(r, gh: gh))
-            }
-            entries += prs
-            var waiting = 0, drafts = 0
-            for it in items {
-                let id = str(it, "id"), stack = obj(it, "stack")
-                if let entry = shown[str(stack, "id")], entry != id { continue }  // it stands for this one
-                guard moves(it) else {
-                    if str(it, "state") == "draft" { drafts += 1 } else { waiting += 1 }
-                    continue
-                }
-                let needs = it["needs"] != nil, blocked = needs && str(it, "state") == "blocked"
-                var e = OverviewEntry(id: id, title: str(it, "title"), status: entryStatus(it, nowMs: nowMs),
-                                      role: blocked || (!needs && it["unsent"] != nil) ? .blocked : needs ? .needs : .running,
-                                      action: blocked ? .answer : needs ? .review : nil)
-                let phase = obj(it, "phase")
-                if !phase.isEmpty { e.count = "\(phase["number"]?.intValue ?? 0) of \(phase["total"]?.intValue ?? 0)" }
-                e.stack = str(stack, "title")
-                entries.append(e)
-            }
-            let idle = [waiting == 0 ? "" : "\(waiting) waiting", drafts == 0 ? "" : drafts == 1 ? "1 draft" : "\(drafts) drafts"]
-            return OverviewRepo(root: str(repo, "root"), label: str(repo, "label"), entries: entries,
-                                idle: idle.filter { !$0.isEmpty }.joined(separator: " · "))
-        }
     }
 }

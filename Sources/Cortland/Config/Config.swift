@@ -126,9 +126,6 @@ public struct Config: Codable {
     /// `[queue] enabled`; on when the file doesn't say.
     var queueEnabled: Bool { queue?.enabled ?? true }
 
-    /// `[queue] all_repos`; off when the file doesn't say.
-    var queueAllRepos: Bool { queue?.allRepos ?? false }
-
     /// `[remote] enabled`; off when the file doesn't say.
     var remoteEnabled: Bool { remote?.enabled ?? false }
 
@@ -453,9 +450,6 @@ enabled = true
 #   (cortland-ctl queue add | list | show | ready | unready | drop | order).
 # enabled: false turns it off: queue requests fail, saying so.
 enabled = true
-# all_repos: the Queue panel lists every repository with open work, not only the
-#   focused pane's. The panel's "This repo | All" switch sets it.
-all_repos = false
 # retain_days: how many days a finished run is kept before it's removed with
 #   its reports and evidence (never its branches). 0 keeps runs until you
 #   remove them.
@@ -1270,8 +1264,6 @@ nonisolated public struct AlarmConfig: Codable, Equatable, Sendable {
 nonisolated public struct QueueConfig: Codable, Equatable, Sendable {
     /// The queue on or off.
     public var enabled: Bool
-    /// The panel's This repo | All switch: every repository with open work.
-    public var allRepos = false
     public var maxRunning: Int?
     public var heavyChecks: Int?
     public var checkWait: String?
@@ -1288,7 +1280,6 @@ nonisolated public struct QueueConfig: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case enabled
-        case allRepos = "all_repos"
         case maxRunning = "max_running"
         case heavyChecks = "heavy_checks"
         case checkWait = "check_wait"
@@ -1316,7 +1307,6 @@ nonisolated public struct QueueConfig: Codable, Equatable, Sendable {
             return c.configValue(String.self, forKey: key)
         }
         enabled = c.configValue(Bool.self, forKey: .enabled) ?? enabled
-        allRepos = c.configValue(Bool.self, forKey: .allRepos) ?? allRepos
         maxRunning = c.configValue(Int.self, forKey: .maxRunning)
         heavyChecks = c.configValue(Int.self, forKey: .heavyChecks)
         checkWait = (try? c.decode(Int.self, forKey: .checkWait)).map(String.init) ?? span(.checkWait)

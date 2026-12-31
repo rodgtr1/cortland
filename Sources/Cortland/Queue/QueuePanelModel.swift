@@ -156,7 +156,7 @@ final class QueuePanelModel {
 
     /// Any directory in the repository (a worktree's is its main checkout's queue).
     private(set) var directory = ""
-    /// One repository's for good, opened from the All list: it follows no pane.
+    /// One repository's for good, on the full-width page: it follows no pane.
     let isFixed: Bool
     /// The focused pane: a queue worker's shows its queue.
     private(set) var paneId = ""
@@ -195,6 +195,8 @@ final class QueuePanelModel {
     private(set) var errors: [String] = []
     /// Why there's nothing to show (the queue is off, not a repository, …).
     private(set) var error = ""
+    /// `error` says there's no repository there to have a queue.
+    private(set) var noRepository = false
     private(set) var loaded = false
     private var dirty = true
     /// One refresh's answers. `about`: the folder and pane it was asked for.
@@ -274,6 +276,10 @@ final class QueuePanelModel {
     var counts: Object { view["counts"]?.objectValue ?? [:] }
     /// Nothing at all in the queue: the empty state.
     var isEmpty: Bool { itemsById.isEmpty && proposals.isEmpty }
+    /// Something other than past runs.
+    var hasOpenWork: Bool {
+        !proposals.isEmpty || ["needs", "tracks", "loose"].contains { !(view[$0]?.arrayValue ?? []).isEmpty }
+    }
 
     /// The focused pane's folder and id; a change refreshes.
     func follow(directory: String, paneId: String) {
@@ -526,9 +532,9 @@ final class QueuePanelModel {
         guard reply["ok"]?.boolValue == true else {
             var e = reply["error"]?.stringValue ?? ""
             if e.isEmpty { e = "Cortland's daemon didn't answer." }
-            if e.hasPrefix("Invalid arguments") {
-                e = "This pane's folder is gone. Focus a pane in a git repository to see its queue."
-            }
+            let gone = e.hasPrefix("Invalid arguments")
+            if gone { e = "This pane's folder is gone. Focus a pane in a git repository to see its queue." }
+            noRepository = gone || e.hasPrefix("Not in a git repository") || !askDirectory.hasPrefix("/")
             error = e
             root = ""
             rootDirectory = askDirectory
@@ -545,6 +551,7 @@ final class QueuePanelModel {
             return
         }
         error = ""
+        noRepository = false
         let res = reply["result"]?.objectValue ?? [:]
         root = res["root"]?.stringValue ?? root
         rootDirectory = askDirectory

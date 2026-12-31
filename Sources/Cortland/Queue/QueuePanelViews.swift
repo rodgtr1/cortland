@@ -325,9 +325,17 @@ final class QueueFlowView: NSView {
 
     private let hSpacing: CGFloat
     private let vSpacing: CGFloat
-    private let fixedItemWidth: CGFloat?
+    private var fixedItemWidth: CGFloat?
     private var lastLayoutWidth: CGFloat = -1
     private var computedHeight: CGFloat = 0
+
+    /// Shows these, in this order; a view that's here already stays in place.
+    func show(_ views: [NSView], fixedItemWidth: CGFloat) {
+        self.fixedItemWidth = fixedItemWidth
+        for v in views where v.superview !== self { v.translatesAutoresizingMaskIntoConstraints = true }
+        subviews = views
+        needsLayout = true
+    }
 
     init(views: [NSView], hSpacing: CGFloat = 6, vSpacing: CGFloat = 6, fixedItemWidth: CGFloat? = nil) {
         self.hSpacing = hSpacing
@@ -433,7 +441,7 @@ final class QueueDivider: NSView {
 }
 
 /// What a fix's agent is doing, under what it's fixing: on its card, in its
-/// drawer and in All. Its time goes on by itself.
+/// drawer. Its time goes on by itself.
 final class QueueAgentLine: NSView {
     typealias Object = [String: JSONValue]
 
@@ -859,8 +867,8 @@ final class QueueTextWithButton: NSView {
     }
 }
 
-/// A panel's own view: over the All list only its drawer takes clicks, and the
-/// rest go to the list under it.
+/// A panel's own view: over the full-width page only its drawer takes clicks,
+/// and the rest go to the page under it.
 final class QueuePanelRootView: NSView {
     var passesClicks = false
     override func hitTest(_ point: NSPoint) -> NSView? {
