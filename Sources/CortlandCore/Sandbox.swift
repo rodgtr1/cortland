@@ -153,9 +153,9 @@ public struct Sandbox: Sendable {
     }
 
     /// A sandbox a pane started with, from the rules kept of it (`describe`).
-    public init(rules: [Rule], allowNetwork: Bool, controlSocketPath: String, daemonSocketPath: String,
+    public init(rules: [Rule], allowNetwork: Bool, home: String, controlSocketPath: String, daemonSocketPath: String,
                 proxy: ProxyAccess? = nil) {
-        self.options = Options(workspaceRoot: "", allowNetwork: allowNetwork, controlSocketPath: controlSocketPath,
+        self.options = Options(workspaceRoot: "", allowNetwork: allowNetwork, home: home, controlSocketPath: controlSocketPath,
                                daemonSocketPath: daemonSocketPath, proxy: proxy)
         self.rules = rules.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
     }
@@ -192,8 +192,9 @@ public struct Sandbox: Sendable {
         }
         // An agent's folder in home that isn't there yet stays that way: a pane has
         // its own. One made here could hold a link where every project's
-        // conversations go, also when it's moved in whole.
-        for path in agentFoldersInHome { lines.append("(deny file-write-create (literal \(Self.quoted(path))))") }
+        // conversations go, also when it's moved in whole, or hooks that an agent
+        // outside would run.
+        for path in Set(agentFoldersInHome + agentConfigFolders).sorted() { lines.append("(deny file-write-create (literal \(Self.quoted(path))))") }
         lines.append("(deny mach-lookup (global-name-regex #\"\(Self.keychainServices)\"))")
         // Only what this sandbox started can be stopped from in here. Another
         // sandbox isn't the same one, even with the same rules: not another
@@ -232,6 +233,22 @@ public struct Sandbox: Sendable {
             }
             return out
         }
+    }
+
+    /// The writable folders on the way from home to an agent's protected settings, by
+    /// name and, for a link, where it leads.
+    private var agentConfigFolders: [String] {
+        let home = Self.realPath(options.home), modes = modes
+        func named(_ path: String) -> String { Self.join(Self.realPath(Self.parent(path)), Self.name(path)) }
+        var out: [String] = []
+        for item in Self.agentConfig where Self.mode(of: named(Self.join(home, item)), in: modes) == .readOnly {
+            var folder = home
+            for part in item.split(separator: "/").dropLast() {
+                folder = Self.join(folder, String(part))
+                out += [named(folder), Self.realPath(folder)].filter { Self.mode(of: $0, in: modes) == .readWrite }
+            }
+        }
+        return out
     }
 
     /// The denied folders that something open is in.

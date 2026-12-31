@@ -763,7 +763,7 @@ final class VerifyChecksTests: XCTestCase {
             XCTAssertEqual(requests.count, run)
         }
         XCTAssertEqual(requests[0].argv, ["/usr/bin/sandbox-exec", "-p", Sandbox(
-            rules: rules, allowNetwork: true, controlSocketPath: "/c.sock", daemonSocketPath: "/d.sock"
+            rules: rules, allowNetwork: true, home: "/Users/nobody", controlSocketPath: "/c.sock", daemonSocketPath: "/d.sock"
         ).profile, "/bin/sh", "-c", "true"])
         XCTAssertNil(requests[0].environment["SECRET_TOKEN"])
         XCTAssertEqual(requests[0].environment["CORTLAND_VERIFY"], "1")

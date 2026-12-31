@@ -30,6 +30,7 @@ extension Verify {
         private let allowNetwork: Bool
         /// The only hosts they can reach. Nil: any, or they're offline.
         private let hosts: [String]?
+        private let home: String
         private let controlSocketPath: String
         private let daemonSocketPath: String
         private let keptVariables: [String]
@@ -41,7 +42,7 @@ extension Verify {
         }
 
         private func profile(_ proxy: Sandbox.ProxyAccess?) -> String {
-            Sandbox(rules: rules, allowNetwork: allowNetwork, controlSocketPath: controlSocketPath,
+            Sandbox(rules: rules, allowNetwork: allowNetwork, home: home, controlSocketPath: controlSocketPath,
                     daemonSocketPath: daemonSocketPath, proxy: proxy).profile
         }
 
@@ -67,7 +68,7 @@ extension Verify {
             guard !sandbox.rules.isEmpty else { return no("its sandbox's rules aren't known: open the pane again") }
             return .success(Confinement(
                 rules: Sandbox.withoutAgy(sandbox.rules), allowNetwork: sandbox.allowNetwork, hosts: sandbox.hosts,
-                controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath,
+                home: home, controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath,
                 keptVariables: config.env + (config.profile(workspaceRoot: workspace, home: home)?.env ?? []),
                 shimDirectory: PaneLaunch.sandboxShimDirectoryPath(home: home)
             ))
@@ -119,7 +120,7 @@ extension Verify {
             rules.append(Sandbox.Rule(path: common, mode: .readOnly))
             return .success(Confinement(
                 rules: rules, allowNetwork: allowNetwork, hosts: allowNetwork ? config.hosts(with: profile) : nil,
-                controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath, keptVariables: config.env + (profile?.env ?? []),
+                home: home, controlSocketPath: controlSocketPath, daemonSocketPath: daemonSocketPath, keptVariables: config.env + (profile?.env ?? []),
                 shimDirectory: PaneLaunch.sandboxShimDirectoryPath(home: home)
             ))
         }
