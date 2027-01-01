@@ -80,7 +80,7 @@ def ipc(obj):
         if not b: break
         data += b
     s.close()
-ipc({"action": "agent_status", "status": "busy", "protocol_version": 2})
+if me != "unreported": ipc({"action": "agent_status", "status": "busy", "protocol_version": 2})
 r = subprocess.run([os.path.join(open(os.path.join(root, "ctl")).read(), "cortland-ctl"), "queue", "list", "--all"],
                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 out = os.path.join(root, "out", me)
@@ -1406,7 +1406,12 @@ elif args[:2] != ["run", "rerun"]:
         _ = try ask("queue_start", ["cwd": one])
         try write(Self.agent, to: "bin/fixer", mode: 0o755)
         try spawn([root.path + "/bin/fixer", "Fix \(id) with me: it conflicts"], in: one)
-        for name in ["claude", "reviewer", "fixer"] {
+        // As the phone starts one, before its agent has reported and after.
+        for name in ["unreported", "phoned"] {
+            try write(Self.agent, to: "bin/" + name, mode: 0o755)
+            try spawn(["/bin/sh", "-c", "cd '\(one)' && exec '\(root.path)/bin/\(name)' 'Fix \(id) with me: it conflicts'"], in: one)
+        }
+        for name in ["claude", "reviewer", "fixer", "unreported", "phoned"] {
             let refused = try said(name)
             XCTAssertTrue(refused.hasPrefix("exit 1") && refused.contains("Not from a queue worker's or reviewer's pane"),
                           "\(name): \(refused)")

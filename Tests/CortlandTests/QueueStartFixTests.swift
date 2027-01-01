@@ -93,6 +93,24 @@ final class QueueStartFixTests: XCTestCase {
         XCTAssertTrue(brief(ci: false).contains("cortland-ctl verify --wait"))
     }
 
+    /// As the phone starts one: `new_tab`'s `exec`, with the brief in quotes.
+    func testACommandLineWithAFixsBriefStartsAFix() {
+        func line(_ line: String) -> [String] { ["/bin/sh", "-c", line] }
+        let fix = "cd '/r/w' && exec 'claude' '--model' 'opus' 'Fix q2222 with me: \"It'\\''s \"T\"\".\n\nMore.'"
+        XCTAssertTrue(Queue.startsFix(line(fix)))
+        XCTAssertTrue(Queue.startsFix(line(fix), unit: "q2222"))
+        XCTAssertFalse(Queue.startsFix(line(fix), unit: "q3333"), "another unit's")
+        for other in ["grep -rn Fix q2222 with me: .", "echo \"Fix q2222 with me: it\"", "claude 'See Fix q2222 with me: it'",
+                      "claude 'Fix the header with me: it'", "claude 'Fix q1111 with me: it'"] {
+            XCTAssertFalse(Queue.startsFix(line(other)), other)
+            XCTAssertFalse(Queue.startsFix(line(other), unit: "q2222"), other)
+        }
+        // No other way to run it.
+        for argv in [["/bin/zsh", "-c", fix], ["/bin/sh", "-lc", fix], ["/bin/sh", "-c", fix, "x"], [fix]] {
+            XCTAssertFalse(Queue.startsFix(argv), argv[0])
+        }
+    }
+
     /// The card, in the sidebar and the full tab, each saved as a PNG in the temporary folder.
     func testTheCardSaysSoAndUpdatePrSendsTheTip() throws {
         let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-queue-startfix")

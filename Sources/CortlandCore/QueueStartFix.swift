@@ -10,11 +10,12 @@ extension Queue {
     static func fixBriefStart(_ unit: String) -> String { "Fix \(unit) with me: " }
 
     /// Whether `argv` started `unit`'s fix (any unit's, without one).
+    /// The phone starts it with a command line, which has the brief in quotes.
     public static func startsFix(_ argv: [String], unit: String = "") -> Bool {
-        argv.contains {
-            unit.isEmpty ? $0.range(of: "^Fix [sq][a-z2-9]{4} with me: ", options: .regularExpression) != nil
-                : $0.hasPrefix(fixBriefStart(unit))
-        }
+        let start = unit.isEmpty ? "Fix [sq][a-z2-9]{4} with me: " : NSRegularExpression.escapedPattern(for: fixBriefStart(unit))
+        if argv.contains(where: { $0.range(of: "^" + start, options: .regularExpression) != nil }) { return true }
+        return argv.count == 3 && argv[0] == "/bin/sh" && argv[1] == "-c"
+            && argv[2].range(of: "'" + start, options: .regularExpression) != nil
     }
 
     /// What a fix's agent is told. `commit` is the accepted work, with the
