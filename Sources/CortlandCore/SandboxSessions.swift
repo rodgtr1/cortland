@@ -18,6 +18,10 @@ import Foundation
 /// to those. A conversation begun where there's no link (a directory without one
 /// yet) lands in the pane's folder, and `publish` hard links it into the real
 /// one: the same file, so what the agent adds later is there too.
+///
+/// When another project is known to share the workspace root's folder, that isn't
+/// opened. The pane's own folder then holds hard links to the workspace's
+/// conversations in it (`showOwn`).
 enum SandboxSessions {
     struct Workspace: Codable, Equatable {
         var home: String
@@ -49,7 +53,7 @@ enum SandboxSessions {
         /// What the name of every directory inside `directory` starts with.
         func inside(_ directory: String) -> String { (self == .claude ? "" : "--") + plain(directory) + "-" }
 
-        private func plain(_ directory: String) -> String {
+        fileprivate func plain(_ directory: String) -> String {
             if self == .claude {
                 return String(decoding: directory.precomposedStringWithCanonicalMapping.utf16.map { unit -> UInt8 in
                     let byte = UInt8(truncatingIfNeeded: unit)
@@ -70,8 +74,11 @@ enum SandboxSessions {
         /// Claude Code keeps a linked worktree's memory with the main checkout, so
         /// that one folder of the main checkout's is here, not its conversations.
         var folders: [String] = []
-        /// In those, conversations of a project whose path has the same name.
+        /// In those, conversations that don't say where they began.
         var foreign: [String] = []
+        /// The workspace root's folder when another project uses it too, so it isn't
+        /// among `folders`.
+        var shared: String?
     }
 
     /// A workspace with more folders than this shows only the newest: each is a rule.
@@ -95,11 +102,12 @@ enum SandboxSessions {
             // The agent itself uses the root's folder, whoever else does.
             let rootFolder = prefix + rootName
             if !isLink(rootFolder) {
-                store.folders.append(Sandbox.realPath(rootFolder))
-                for (file, cwd) in began(in: rootFolder) {
-                    if let cwd, !Sandbox.isWithin(cwd, w.root), same(agent.name(cwd), rootName) {
-                        store.foreign.append(Sandbox.realPath(rootFolder) + "/" + file)
-                    }
+                let real = Sandbox.realPath(rootFolder)
+                if owner(began(in: rootFolder), w) == .other || hasTwin(w, agent) {
+                    store.shared = real
+                    if agent == .claude, !isLink(real + "/memory") { store.folders.append(real + "/memory") }
+                } else {
+                    store.folders.append(real)
                 }
             }
             if agent == .claude, let checkout = w.mainCheckout {
@@ -135,6 +143,28 @@ enum SandboxSessions {
     /// link to them. Private, like the agents' own.
     static func makeFolders(_ w: Workspace) {
         for store in stores(w) { for folder in [store.parent] + store.folders { makeFolder(folder) } }
+    }
+
+    /// Puts the conversations in the real folder `shared` that say they began in the
+    /// workspace, each with the folder beside it, into the pane's own folder of the
+    /// root's name. By hard link, so what's added to one is in the real file at once;
+    /// on another volume it's a copy, and that happens when the pane ends (`publish`).
+    /// Each is checked in a staging folder, as in `link`.
+    static func showOwn(_ w: Workspace, _ agent: Agent, from shared: String, in paneFolder: String) {
+        guard let from = openFolder(shared), let to = openFolder(paneFolder + "/" + agent.store + "/" + agent.name(w.root)),
+              let staging = makeStaging(beside: paneFolder) else { return }
+        defer { rmdir(staging.path) }
+        for name in entries(from) where name.hasSuffix(".jsonl") {
+            let isOwn = link(name, in: from, into: to, by: staging.held, closing: true) { staged in
+                start(of: staged, in: staging.held).map { Sandbox.isWithin($0, w.root) } ?? false
+            }
+            // "..jsonl" would be this folder itself, and "...jsonl" the one with every
+            // project's. Memory is linked to.
+            let beside = String(name.dropLast(6))
+            guard isOwn, !["", ".", ".."].contains(beside), !same(beside, "memory"), let source = openFolder(beside, in: from) else { continue }
+            mkdirat(to.fd, beside, 0o700)
+            if let target = openFolder(beside, in: to) { _ = link(source, into: target, by: staging.held, closing: true) }
+        }
     }
 
     /// Where Claude Code keeps the rest of a conversation: the folder of its name.
@@ -183,12 +213,7 @@ enum SandboxSessions {
         var staging: (path: String, held: Descriptor)?
         defer { if let staging { rmdir(staging.path) } }
         func makeStaging() -> Descriptor? {
-            if staging == nil {
-                var template = Array((paneFolder + ".XXXXXX").utf8CString)
-                guard mkdtemp(&template) != nil else { return nil }
-                let path = String(decoding: template.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
-                staging = openFolder(path).map { (path, $0) }
-            }
+            if staging == nil { staging = Self.makeStaging(beside: paneFolder) }
             return staging?.held
         }
 
@@ -265,6 +290,13 @@ enum SandboxSessions {
         return (complete, targets)
     }
 
+    private static func makeStaging(beside paneFolder: String) -> (path: String, held: Descriptor)? {
+        var template = Array((paneFolder + ".XXXXXX").utf8CString)
+        guard mkdtemp(&template) != nil else { return nil }
+        let path = String(decoding: template.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        return openFolder(path).map { (path, $0) }
+    }
+
     /// Deletes the copy of ~/.claude.json in a pane's folder that stays.
     static func removeState(in paneFolder: String) {
         guard let pane = openFolder(paneFolder),
@@ -290,7 +322,7 @@ enum SandboxSessions {
                 if let source = openFolder(name, in: from), let target = openFolder(name, in: to),
                    link(source, into: target, by: staging, closing: closing, depth: depth + 1) { continue }
                 complete = false
-            } else if here.st_mode & S_IFMT == S_IFREG, !link(name, in: from, into: to, by: staging, closing: closing) {
+            } else if here.st_mode & S_IFMT == S_IFREG, !link(name, in: from, into: to, by: staging, closing: closing, adding: true) {
                 complete = false
             }
         }
@@ -299,25 +331,75 @@ enum SandboxSessions {
 
     /// The same for one file. False when it's gone or swapped since, or another
     /// file has its name in `to`: neither is lost.
-    static func link(_ name: String, in from: Descriptor, into to: Descriptor, by staging: Descriptor, closing: Bool) -> Bool {
+    /// - Parameters:
+    ///   - adding: when `to` has an older copy of the file, adds the rest to that
+    ///     once `closing`.
+    ///   - isWanted: a last check, of the name it has in `staging`.
+    static func link(_ name: String, in from: Descriptor, into to: Descriptor, by staging: Descriptor, closing: Bool, adding: Bool = false,
+                     where isWanted: (String) -> Bool = { _ in true }) -> Bool {
         let staged = UUID().uuidString
-        guard linkat(from.fd, name, staging.fd, staged, 0) == 0 else { return false }
+        if linkFile(from.fd, name, staging.fd, staged) != 0 {
+            // From another volume: what's checked is then the copy.
+            guard errno == EXDEV, closing, copy(name, in: from, to: staged, in: staging, withTimes: true) else { return false }
+        }
         defer { unlinkat(staging.fd, staged, 0) }
-        guard let file = info(staged, in: staging), file.st_mode & S_IFMT == S_IFREG else { return false }
-        if linkat(staging.fd, staged, to.fd, name, 0) == 0 { return true }
-        if errno == EXDEV { return closing && copy(staged, in: staging, to: name, in: to) }
-        guard let there = info(name, in: to) else { return false }
-        return there.st_ino == file.st_ino && there.st_dev == file.st_dev
+        guard let file = info(staged, in: staging), file.st_mode & S_IFMT == S_IFREG, isWanted(staged) else { return false }
+        if linkFile(staging.fd, staged, to.fd, name) == 0 { return true }
+        let isOtherVolume = errno == EXDEV
+        if let there = info(name, in: to), there.st_ino == file.st_ino, there.st_dev == file.st_dev { return true }
+        guard closing else { return false }
+        if isOtherVolume, copy(staged, in: staging, to: name, in: to, withTimes: true) { return true }
+        return adding && addRest(of: staged, in: staging, to: name, in: to)
     }
+
+    /// `linkat`, which a test makes fail as it does between volumes.
+    nonisolated(unsafe) static var linkFile: (Int32, String, Int32, String) -> Int32 = { linkat($0, $1, $2, $3, 0) }
 
     /// For agents' folders on another volume than the pane's: a hard link can't
     /// cross, so the file is copied once the pane is done with it.
-    static func copy(_ name: String, in folder: Descriptor, to newName: String, in target: Descriptor) -> Bool {
-        guard let source = Descriptor(openat(folder.fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)),
+    /// - Parameter withTimes: agents continue the conversation changed last.
+    static func copy(_ name: String, in folder: Descriptor, to newName: String, in target: Descriptor, withTimes: Bool = false) -> Bool {
+        guard let source = Descriptor(openat(folder.fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)),
+              let info = source.info, info.st_mode & S_IFMT == S_IFREG,
               let out = Descriptor(openat(target.fd, newName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)) else { return false }
-        if fcopyfile(source.fd, out.fd, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 { return true }
+        if fcopyfile(source.fd, out.fd, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 {
+            if withTimes { futimens(out.fd, [info.st_atimespec, info.st_mtimespec]) }
+            return true
+        }
         unlinkat(target.fd, newName, 0)
         return false
+    }
+
+    /// Adds to the file `newName` in `target` what `name` has after the same
+    /// beginning. False, changing nothing, when the two went on differently, or
+    /// `newName` is empty: that's no copy of this one.
+    private static func addRest(of name: String, in folder: Descriptor, to newName: String, in target: Descriptor) -> Bool {
+        func open(_ name: String, _ folder: Descriptor, _ mode: Int32) -> Descriptor? {
+            Descriptor(openat(folder.fd, name, mode | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
+        }
+        guard let mine = open(name, folder, O_RDONLY), let size = mine.info?.st_size,
+              let there = open(newName, target, O_RDWR | O_APPEND) ?? open(newName, target, O_RDONLY),
+              let old = there.info, old.st_mode & S_IFMT == S_IFREG else { return false }
+        let common = min(size, old.st_size)
+        var at: off_t = 0
+        func read(_ file: Descriptor, upTo end: off_t) -> [UInt8] {
+            var part = [UInt8](repeating: 0, count: Int(min(1 << 16, end - at)))
+            let count = pread(file.fd, &part, part.count, at)
+            return Array(part.prefix(max(0, count)))
+        }
+        while at < common {
+            let part = read(mine, upTo: common)
+            guard !part.isEmpty, part == read(there, upTo: at + off_t(part.count)) else { return false }
+            at += off_t(part.count)
+        }
+        guard size > common else { return true }
+        guard common > 0 else { return false }
+        while at < size {
+            let part = read(mine, upTo: size)
+            guard !part.isEmpty, write(there.fd, part, part.count) == part.count else { return false }
+            at += off_t(part.count)
+        }
+        return true
     }
 
     // MARK: - Whose a folder is
@@ -348,6 +430,23 @@ enum SandboxSessions {
         }
     }
 
+    /// Whether a folder other than the workspace has the workspace's own name. Lists
+    /// only folders whose names lead up to it, and follows no link.
+    private static func hasTwin(_ w: Workspace, _ agent: Agent) -> Bool {
+        let root = linkInfo(w.root), name = agent.name(w.root)
+        /// `rest` is what's left of the workspace's name after `around`'s.
+        func search(_ around: String, _ rest: Substring) -> Bool {
+            Sandbox.contents(of: around).contains { item, isFolder in
+                let part = agent.plain(item).lowercased()
+                guard isFolder, rest == part || rest.hasPrefix(part + "-") else { return false }
+                let folder = (around as NSString).appendingPathComponent(item)
+                if let root, let info = linkInfo(folder), info.st_ino == root.st_ino, info.st_dev == root.st_dev { return false }
+                return rest == part ? same(agent.name(folder), name) : search(folder, rest.dropFirst(part.count + 1))
+            }
+        }
+        return search("/", agent.plain(w.root).lowercased().dropFirst(agent == .claude ? 1 : 0))  // the first "/"
+    }
+
     /// Two names are one folder's on a Mac's usual volume, whatever their case.
     private static func same(_ a: String, _ b: String) -> Bool { a.lowercased() == b.lowercased() }
     private static func starts(_ name: String, with prefix: String) -> Bool { name.lowercased().hasPrefix(prefix.lowercased()) }
@@ -358,24 +457,25 @@ enum SandboxSessions {
         openFolder(folder).map { began(in: $0) } ?? []
     }
 
-    /// The transcripts in a folder, and where each began: the first `cwd` in it,
-    /// which each agent writes within the first lines. Nil when it has none, and
-    /// for what isn't a regular file: a link could lead anywhere, and opening a
-    /// named pipe waits for a writer.
+    /// The transcripts in a folder, and where each began.
     private static func began(in folder: Descriptor) -> [(file: String, cwd: String?)] {
-        entries(folder).filter { $0.hasSuffix(".jsonl") }.map { name in
-            var found: String?
-            if let held = Descriptor(openat(folder.fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)),
-               let info = held.info, info.st_mode & S_IFMT == S_IFREG {
-                var count = 0
-                lines(held, from: 0, limit: 16 * 1024 * 1024) { line in
-                    count += 1
-                    found = string("cwd", in: line).map(clean)
-                    return found == nil && count < 200
-                }
-            }
-            return (name, found)
+        entries(folder).filter { $0.hasSuffix(".jsonl") }.map { ($0, start(of: $0, in: folder)) }
+    }
+
+    /// Where a transcript began: the first `cwd` in it, which each agent writes
+    /// within the first lines. Nil when it has none, and for what isn't a regular
+    /// file: a link could lead anywhere, and opening a named pipe waits for a writer.
+    private static func start(of name: String, in folder: Descriptor) -> String? {
+        guard let held = Descriptor(openat(folder.fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)),
+              let info = held.info, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        var found: String?
+        var count = 0
+        lines(held, from: 0, limit: 16 * 1024 * 1024) { line in
+            count += 1
+            found = string("cwd", in: line).map(clean)
+            return found == nil && count < 200
         }
+        return found
     }
 
     /// The value of `key` in a line of JSON; nil when it's empty or not text.
@@ -475,6 +575,11 @@ enum SandboxSessions {
         return lstat(path, &info) == 0 ? info : nil
     }
     static func exists(_ path: String) -> Bool { linkInfo(path) != nil }
+    /// Whether `real` is the file at `path`, or may be its copy on another volume.
+    static func isPlaced(_ path: String, at real: String) -> Bool {
+        guard let here = linkInfo(path), let there = linkInfo(real) else { return false }
+        return here.st_dev != there.st_dev || here.st_ino == there.st_ino
+    }
     static func isLink(_ path: String) -> Bool { linkInfo(path).map { $0.st_mode & S_IFMT == S_IFLNK } ?? false }
     private static func modified(_ path: String) -> Int { linkInfo(path)?.st_mtimespec.tv_sec ?? 0 }
 
