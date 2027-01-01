@@ -49,11 +49,6 @@ nonisolated struct SessionRecord: Codable, Sendable, Equatable {
     /// field) still decode — see the custom `Codable` conformance below, which
     /// decodes it as `decodeIfPresent ?? true`.
     var isRootThread: Bool = true
-    /// A locally-generated one-line title (via `SessionTitler`/Ollama) for Codex
-    /// sessions, which have no `aiTitle` of their own. Preferred over the raw
-    /// first prompt for display, but below Claude's `aiTitle`. Nil until titled;
-    /// persisted in the cache so a session is titled at most once ever.
-    var generatedTitle: String? = nil
     /// The last genuine human prompt, whitespace-collapsed and truncated to 300
     /// chars. Nil when none was found near the end of the log.
     var lastPrompt: String? = nil
@@ -61,8 +56,8 @@ nonisolated struct SessionRecord: Codable, Sendable, Equatable {
     /// log's mtime. Distinct from `timestamp`, which stays the start time.
     var lastActivity: Date? = nil
 
-    /// The title shown for this session.
-    var displayTitle: String { aiTitle ?? generatedTitle ?? title }
+    /// The title shown for this session: the agent's own, else the first prompt.
+    var displayTitle: String { aiTitle ?? title }
 
     /// The last prompt, when it says something the displayed title doesn't.
     /// `title` is cut to 100 chars, so only that much is compared.
@@ -159,7 +154,7 @@ nonisolated struct SessionRecord: Codable, Sendable, Equatable {
 // MARK: - Codable (custom decode for backward-compatible new fields)
 
 /// Hand-written `init(from:)` so that cache files written before `isRootThread`,
-/// `generatedTitle`, `lastPrompt` and `lastActivity` existed still decode: the
+/// `lastPrompt` and `lastActivity` existed still decode: the
 /// flag defaults to `true` (every pre-existing record was effectively a root),
 /// and the others to `nil`. Declared in an extension so the synthesized memberwise initializer
 /// (used all over the parser and tests) is preserved, and `encode(to:)` stays
@@ -167,7 +162,7 @@ nonisolated struct SessionRecord: Codable, Sendable, Equatable {
 extension SessionRecord {
     enum CodingKeys: String, CodingKey {
         case agent, cwd, repo, sessionID, resumeID, timestamp, title, aiTitle
-        case resumeCommand, logPath, isRootThread, generatedTitle, lastPrompt, lastActivity
+        case resumeCommand, logPath, isRootThread, lastPrompt, lastActivity
     }
 
     nonisolated init(from decoder: Decoder) throws {
@@ -183,7 +178,6 @@ extension SessionRecord {
         resumeCommand = try container.decode(String.self, forKey: .resumeCommand)
         logPath = try container.decode(String.self, forKey: .logPath)
         isRootThread = try container.decodeIfPresent(Bool.self, forKey: .isRootThread) ?? true
-        generatedTitle = try container.decodeIfPresent(String.self, forKey: .generatedTitle)
         lastPrompt = try container.decodeIfPresent(String.self, forKey: .lastPrompt)
         lastActivity = try container.decodeIfPresent(Date.self, forKey: .lastActivity)
     }

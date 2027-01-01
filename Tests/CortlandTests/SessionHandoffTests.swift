@@ -67,6 +67,13 @@ final class SessionHandoffTests: XCTestCase {
         XCTAssertEqual(SessionHandoff.agent(forModel: nil), .claude)
     }
 
+    /// Pi runs Claude and GPT models, so only its name tells it from their CLIs.
+    func testAPiPaneContinuesInPi() {
+        let agent = SessionHandoff.agent(reported: LiveSessionTitles.agent(named: "pi"), forModel: "claude-opus-5", program: "node")
+        XCTAssertEqual(agent, .pi)
+        XCTAssertEqual(SessionHandoff.continuationArgv(agent: agent, path: path), ["pi", SessionHandoff.continuationPrompt(path: path)])
+    }
+
     func testContinuationArgv() {
         XCTAssertEqual(SessionHandoff.continuationArgv(agent: .claude, path: path),
                        ["claude", SessionHandoff.continuationPrompt(path: path)])

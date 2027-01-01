@@ -45,7 +45,6 @@ final class ConfigMissingKeysTests: XCTestCase {
         config.arcade = nil
         config.handoff = nil
         config.changes = nil
-        config.sessionTitles = nil
         config.skills = nil
         config.sessions = nil
         config.alarm = nil

@@ -100,7 +100,7 @@ you work with directly sends proof when you ask: say "prove it". See the
 
 **Session Recall**: `⌃⇧S` opens a searchable list of every Claude Code and
 Codex session on the machine, across all repos, newest first: each row shows
-a one-line title (Claude's own AI title, or one generated locally for Codex),
+a one-line title (the agent's own, or the session's first prompt),
 the repo, and the session's age, and the selected session's last few exchanges
 show beside the list. Enter resumes the selected session in a new
 tab that is already sitting in the session's original directory, so
@@ -110,8 +110,8 @@ transcript, read-only, instead, for when you only need to re-read a conversation
 transcript bodies (prompts, replies, and the commands the agent ran) for the
 "I remember a phrase but not which session" case, entirely in memory. No
 database and nothing leaves the machine: it reads the agents' own session
-logs behind an incremental cache, and Codex titles come from a local Ollama
-model when one is installed.
+logs behind an incremental cache. Codex never writes a title, so its sessions
+show their first prompt.
 
 **Continue in Fresh Session**: when an agent's context is nearly full,
 right-click its tab (or run "Continue in Fresh Session" from the command

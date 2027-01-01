@@ -148,7 +148,7 @@ final class SessionLastPromptTests: XCTestCase {
 
     // MARK: - Cache and ledger
 
-    func testAnOldFormatCacheIsUpgradedAndKeepsItsGeneratedTitle() throws {
+    func testAnOldFormatCacheIsUpgraded() throws {
         _ = try write("claude/p/s1.jsonl", [first, last])
         func refresh() -> [SessionRecord] {
             SessionRecallCache.refresh(
@@ -160,7 +160,7 @@ final class SessionLastPromptTests: XCTestCase {
         _ = refresh()
 
         // Rewrite the cache as the released app left it: same mtime, none of the
-        // new keys, a title of its own.
+        // new keys, a title a local model made.
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: cacheURL)) as? [String: Any])
         var entries = try XCTUnwrap(json["entries"] as? [[String: Any]])
         XCTAssertNotNil(entries[0].removeValue(forKey: "recordVersion"))
@@ -168,7 +168,7 @@ final class SessionLastPromptTests: XCTestCase {
         XCTAssertNotNil(record.removeValue(forKey: "lastPrompt"))
         XCTAssertNotNil(record.removeValue(forKey: "lastActivity"))
         entries[0]["record"] = record
-        entries[0]["generatedTitle"] = "Kept title"
+        entries[0]["generatedTitle"] = "Old title"
         json["entries"] = entries
         try JSONSerialization.data(withJSONObject: json).write(to: cacheURL)
         let old = SessionRecallCache.load(from: cacheURL).entries
@@ -178,15 +178,14 @@ final class SessionLastPromptTests: XCTestCase {
         let upgraded = try XCTUnwrap(refresh().first)
         XCTAssertEqual(upgraded.lastPrompt, "last ask here")
         XCTAssertEqual(upgraded.lastActivity, date("2026-11-03T10:00:00Z"))
-        XCTAssertEqual(upgraded.generatedTitle, "Kept title")
+        XCTAssertEqual(upgraded.displayTitle, "first ask")
         // And the next refresh reuses the upgraded entry, fields and all.
         XCTAssertEqual(refresh().first, upgraded)
     }
 
     func testLedgerBackfillKeepsTheNewFields() {
         let start = Date(timeIntervalSince1970: 1_000)
-        var blank = record("r1", start: start, lastPrompt: "the last ask", lastActivity: Date(timeIntervalSince1970: 90_000))
-        blank.generatedTitle = "Generated"
+        let blank = record("r1", start: start, lastPrompt: "the last ask", lastActivity: Date(timeIntervalSince1970: 90_000))
         let filled = SessionLaunchLedger.backfillCWDs([blank], using: [
             SessionLaunchLedgerEntry(agent: "claude", cwd: "/w/app", branch: nil, timestamp: start)
         ])[0]
@@ -194,7 +193,6 @@ final class SessionLastPromptTests: XCTestCase {
         XCTAssertEqual(filled.timestamp, start)
         XCTAssertEqual(filled.lastPrompt, "the last ask")
         XCTAssertEqual(filled.lastActivity, Date(timeIntervalSince1970: 90_000))
-        XCTAssertEqual(filled.generatedTitle, "Generated")
     }
 
     // MARK: - Query
@@ -223,9 +221,8 @@ final class SessionLastPromptTests: XCTestCase {
         XCTAssertNil(record("a", start: nil, lastPrompt: "title").lastAsked)
         XCTAssertNil(record("a", start: nil, title: String(long.prefix(100)), lastPrompt: long).lastAsked)
         XCTAssertEqual(record("a", start: nil, lastPrompt: "other").lastAsked, "other")
-        // A generated title hides the first prompt, so it's worth showing.
-        var titled = record("a", start: nil, lastPrompt: "title")
-        titled.generatedTitle = "Generated"
+        // The agent's own title hides the first prompt, so it's worth showing.
+        let titled = record("a", start: nil, aiTitle: "Its own", lastPrompt: "title")
         XCTAssertEqual(titled.lastAsked, "title")
     }
 
@@ -355,6 +352,122 @@ final class SessionLastPromptTests: XCTestCase {
         XCTAssertFalse(tail.isHidden)
     }
 
+    /// What `panel`'s row says: its title first, its subtitle or match last.
+    @MainActor
+    private func rowLabels(_ panel: SessionsPanel, _ row: Int) -> [String] {
+        guard row >= 0, row < panel.itemCount, let cell = panel.cellView(forRow: row) else { return [] }
+        let stack = cell.subviews.compactMap { $0 as? NSStackView }.first
+        return stack?.arrangedSubviews.compactMap { ($0 as? NSTextField)?.stringValue } ?? []
+    }
+
+    @MainActor
+    private func selectedTitle(_ panel: SessionsPanel) -> String? { rowLabels(panel, panel.tableView.selectedRow).first }
+
+    @MainActor
+    func testRecallKeepsTheSelectionAsRowsArrive() throws {
+        func session(_ n: Int) -> SessionRecord {
+            record("s\(n)", start: Date(timeIntervalSince1970: TimeInterval(n)), title: "work \(n)")
+        }
+        let panel = SessionsPanel()
+        defer { panel.close() }
+        let sessions = (1...40).map(session)
+        panel.setSessions(sessions)
+        XCTAssertEqual(panel.tableView.selectedRow, 0)
+        XCTAssertEqual(selectedTitle(panel), "work 40")
+
+        // The same rows again, twice: nothing moves.
+        for _ in 0..<30 { panel.moveSelection(by: 1) }
+        let chosen = try XCTUnwrap(selectedTitle(panel))
+        XCTAssertEqual(chosen, "work 10")
+        let scrolled = panel.scrollView.contentView.bounds.origin.y
+        XCTAssertGreaterThan(scrolled, 100)
+        for _ in 0..<2 {
+            panel.setSessions(sessions)
+            XCTAssertEqual(panel.tableView.selectedRow, 30)
+            XCTAssertEqual(panel.scrollView.contentView.bounds.origin.y, scrolled, accuracy: 1)
+        }
+
+        // A newer session pushes it down, and it's followed, in view.
+        panel.setSessions(sessions + [session(41)])
+        XCTAssertEqual(panel.tableView.selectedRow, 31)
+        XCTAssertEqual(selectedTitle(panel), chosen)
+        XCTAssertTrue(panel.tableView.visibleRect.contains(panel.tableView.rect(ofRow: 31)))
+
+        // Scrolled away from the selection, the list stays where it is.
+        panel.tableView.scrollRowToVisible(0)
+        let top = panel.scrollView.contentView.bounds.origin.y
+        panel.setSessions(sessions)
+        XCTAssertEqual(selectedTitle(panel), chosen)
+        XCTAssertEqual(panel.scrollView.contentView.bounds.origin.y, top, accuracy: 1)
+
+        // Another search starts at its top.
+        panel.moveSelection(by: 1)
+        panel.queryChanged("work")
+        XCTAssertEqual(panel.tableView.selectedRow, 0)
+        XCTAssertTrue(panel.tableView.visibleRect.intersects(panel.tableView.rect(ofRow: 0)))
+
+        // A session that's gone leaves the first row selected.
+        panel.moveSelection(by: 1)
+        panel.setSessions([session(1), session(2), session(3)])
+        XCTAssertEqual(selectedTitle(panel), "work 3")
+    }
+
+    @MainActor
+    func testRecallKeepsTheSelectionWhenTheDeepIndexFinishes() throws {
+        // The phrase is in the replies, so only a deep search finds it.
+        func session(_ n: Int) throws -> SessionRecord {
+            let lines = [#"{"type":"user","message":{"role":"user","content":"work \#(n)"}}"#,
+                         #"{"type":"assistant","message":{"role":"assistant","content":"the needle is here"}}"#]
+            return record("d\(n)", start: Date(timeIntervalSince1970: TimeInterval(n)), title: "work \(n)",
+                          logPath: try write("claude/p/d\(n).jsonl", lines).path)
+        }
+        func find<T: NSView>(_ type: T.Type, in view: NSView, where matches: @escaping (T) -> Bool) -> T? {
+            if let found = view as? T, matches(found) { return found }
+            return view.subviews.lazy.compactMap { find(type, in: $0, where: matches) }.first
+        }
+        let panel = SessionsPanel()
+        defer { panel.close() }
+        let content = try XCTUnwrap(panel.contentView)
+        let deep = try XCTUnwrap(find(NSButton.self, in: content) { $0.title == "Deep" })
+        func loading() -> Bool { find(NSTextField.self, in: content) { $0.stringValue == "loading deep search…" } != nil }
+        func wait(until done: () -> Bool, line: UInt = #line) {
+            let deadline = Date().addingTimeInterval(10)
+            while !done(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            XCTAssertTrue(done(), line: line)
+        }
+        let sessions = try (1...5).map(session)
+        panel.setSessions(sessions)
+
+        // No search yet: the person moves while the index is built.
+        deep.performClick(nil)
+        XCTAssertTrue(loading())
+        panel.moveSelection(by: 1)
+        panel.moveSelection(by: 1)
+        XCTAssertEqual(selectedTitle(panel), "work 3")
+        wait(until: { !loading() })
+        XCTAssertEqual(selectedTitle(panel), "work 3")
+
+        // A search starts at its top.
+        panel.queryChanged("needle")
+        wait(until: { self.rowLabels(panel, 0).last?.contains("needle") == true })
+        XCTAssertEqual(panel.itemCount, 5)
+        XCTAssertEqual(panel.tableView.selectedRow, 0)
+
+        // The scan finishes: the rows go until the index is built again, and
+        // the search's results come back with the same session selected.
+        panel.moveSelection(by: 1)
+        XCTAssertEqual(selectedTitle(panel), "work 4")
+        panel.setSessions(sessions + [try session(6)])
+        XCTAssertEqual(panel.itemCount, 0)
+        wait(until: { panel.itemCount == 6 })
+        XCTAssertEqual(panel.tableView.selectedRow, 2)
+        XCTAssertEqual(selectedTitle(panel), "work 4")
+
+        panel.queryChanged("needle is")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertEqual(panel.tableView.selectedRow, 0)
+    }
+
     @MainActor
     func testPreviewOpensAtTheEnd() throws {
         let line = #"{"type":"user","message":{"role":"user","content":"a prompt that takes up a line or two of the preview panel"}}"#
@@ -379,13 +492,14 @@ final class SessionLastPromptTests: XCTestCase {
         _ id: String,
         start: Date?,
         title: String = "title",
+        aiTitle: String? = nil,
         lastPrompt: String? = nil,
         lastActivity: Date? = nil,
         logPath: String? = nil
     ) -> SessionRecord {
         SessionRecord(
             agent: .claude, cwd: nil, repo: nil, sessionID: id, resumeID: id, timestamp: start,
-            title: title, aiTitle: nil, resumeCommand: "claude --resume \(id)",
+            title: title, aiTitle: aiTitle, resumeCommand: "claude --resume \(id)",
             logPath: logPath ?? "/tmp/\(id).jsonl", lastPrompt: lastPrompt, lastActivity: lastActivity
         )
     }

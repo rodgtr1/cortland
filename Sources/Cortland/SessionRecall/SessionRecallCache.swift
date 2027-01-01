@@ -17,12 +17,6 @@ nonisolated enum SessionRecallCache {
         var path: String
         var mtime: Date
         var record: SessionRecord
-        /// A locally-generated title for this session (Codex only), persisted
-        /// separately from the parsed `record` so it survives re-parses and can
-        /// be set without re-scanning. Overlaid onto `record.generatedTitle`
-        /// when the cache hands records back. Optional, so caches written before
-        /// this field still decode (missing key → nil).
-        var generatedTitle: String? = nil
         /// For an agy session, the modification time of agy's conversation
         /// index when the record was parsed: its cwd and title live there, so
         /// a newer index re-parses the record even when the transcript is
@@ -47,10 +41,6 @@ nonisolated enum SessionRecallCache {
             self.entries = entries
         }
     }
-
-    /// Serializes the cache file's read-modify-write between the Session
-    /// Recall refresh and the titlers that store into it from other queues.
-    private static let lock = NSLock()
 
     // MARK: - Public API
 
@@ -107,91 +97,14 @@ nonisolated enum SessionRecallCache {
 
             // New, modified, or un-stattable: re-parse.
             guard let record = SessionLogScanner.parse(log, fileManager: fileManager) else { continue }
-            // A title is made from the first prompt, which a growing log keeps,
-            // so it outlives the re-parse.
             var entry = Entry(path: path, mtime: mtime ?? Date(timeIntervalSince1970: 0), record: record)
-            entry.generatedTitle = byPath[path]?.generatedTitle
             entry.summariesMTime = indexMTime
             entry.recordVersion = recordVersion
             entries.append(entry)
         }
 
-        // A title stored while the scan ran is in the file now, not in
-        // `previous`; read it again under the lock so the save keeps it.
-        lock.lock()
-        defer { lock.unlock() }
-        let current = load(from: cacheURL, fileManager: fileManager)
-        var storedTitles: [String: String] = [:]
-        for entry in current.entries {
-            if let title = entry.generatedTitle, !title.isEmpty { storedTitles[entry.path] = title }
-        }
-        let scanned = Set(entries.map(\.path))
-        for index in entries.indices {
-            if let title = storedTitles[entries[index].path] { entries[index].generatedTitle = title }
-        }
-        // A live session titled before any scan found it stays until a scan
-        // sees it or its log is gone.
-        for entry in current.entries where !scanned.contains(entry.path) && storedTitles[entry.path] != nil
-            && fileManager.fileExists(atPath: entry.path) {
-            entries.append(entry)
-        }
         save(Snapshot(entries: entries), to: cacheURL, fileManager: fileManager)
-        return entries.map(recordWithGeneratedTitle)
-    }
-
-    /// Set (or overwrite) the locally-generated title for the entry at
-    /// `logPath`, then persist. When no entry matches the path, a live session
-    /// Session Recall hasn't scanned yet is parsed as `agent` and added, so its
-    /// title isn't lost; with no `agent` (or a log that won't parse, e.g. one
-    /// deleted between scan and title generation) it is a no-op. Cheap read-
-    /// modify-write of the whole snapshot: the file is small and titling is a
-    /// rare, background trickle, so there's no need for anything finer-grained.
-    static func storeGeneratedTitle(
-        _ title: String,
-        forLogPath logPath: String,
-        cacheURL: URL,
-        agent: SessionAgent? = nil,
-        fileManager: FileManager = .default
-    ) {
-        lock.lock()
-        defer { lock.unlock() }
-        var snapshot = load(from: cacheURL, fileManager: fileManager)
-        if let idx = snapshot.entries.firstIndex(where: { $0.path == logPath }) {
-            snapshot.entries[idx].generatedTitle = title
-        } else {
-            guard let agent,
-                  let record = SessionLogScanner.parse(
-                    SessionLogScanner.DiscoveredLog(url: URL(fileURLWithPath: logPath), agent: agent),
-                    fileManager: fileManager
-                  ) else { return }
-            // No mtime, so the next refresh re-parses it (keeping the title)
-            // instead of trusting a record parsed mid-session.
-            var entry = Entry(path: logPath, mtime: Date(timeIntervalSince1970: 0), record: record)
-            entry.generatedTitle = title
-            snapshot.entries.append(entry)
-        }
-        save(snapshot, to: cacheURL, fileManager: fileManager)
-    }
-
-    /// The locally-generated title stored for `logPath`, or nil.
-    static func generatedTitle(
-        forLogPath logPath: String,
-        cacheURL: URL,
-        fileManager: FileManager = .default
-    ) -> String? {
-        load(from: cacheURL, fileManager: fileManager).entries
-            .first { $0.path == logPath && !($0.generatedTitle ?? "").isEmpty }?
-            .generatedTitle
-    }
-
-    /// Overlay an entry's persisted `generatedTitle` onto its record, so callers
-    /// read a single `record.generatedTitle`. The entry is the source of truth;
-    /// the record's own copy is only what happened to be parsed (nil on a fresh
-    /// scan).
-    private static func recordWithGeneratedTitle(_ entry: Entry) -> SessionRecord {
-        var record = entry.record
-        record.generatedTitle = entry.generatedTitle
-        return record
+        return entries.map(\.record)
     }
 
     /// Decode the persisted cache, or an empty snapshot when the file is absent

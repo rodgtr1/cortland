@@ -54,25 +54,13 @@ public enum SessionTranscript {
     ]
 
     /// Read a log file into ordered turns. Returns an empty array when the file
-    /// can't be read; malformed jsonl lines are skipped without throwing. No cap,
-    /// unless `isEnough` says the turns so far are all the caller needs: reading
-    /// stops there, so a caller after the opening exchange doesn't read (or
-    /// hold) the rest of a long log. The file is streamed a line at a time.
-    public static func turns(at url: URL, until isEnough: (([Turn]) -> Bool)? = nil) -> [Turn] {
+    /// can't be read; malformed jsonl lines are skipped without throwing. No cap.
+    /// The file is streamed a line at a time.
+    public static func turns(at url: URL) -> [Turn] {
         var turns: [Turn] = []
         // An agy transcript is all steps; they're emitted at the end, once
         // each step's latest sighting is known.
         var agySteps = AgySessionLog.LatestSteps()
-        var sawStep = false
-        func withSteps(_ turns: [Turn]) -> [Turn] {
-            var all = turns
-            for text in agySteps.texts {
-                addProse(text.user, role: .user, into: &all)
-                addProse(text.assistant, role: .assistant, into: &all)
-                for tool in text.tools { addTool(tool, into: &all) }
-            }
-            return all
-        }
         let opened = TranscriptLineReader.forEachLine(inFileAt: url.path) { line in
             // Decode lossily (invalid UTF-8 -> U+FFFD), matching the scanner's read.
             let trimmed = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespaces)
@@ -81,15 +69,18 @@ public enum SessionTranscript {
             else { return true }
             if AgySessionLog.isStep(object) {
                 agySteps.add(object)
-                sawStep = true
             } else {
                 appendTurns(from: object, into: &turns)
             }
-            guard let isEnough else { return true }
-            return !isEnough(sawStep ? withSteps(turns) : turns)
+            return true
         }
         guard opened else { return [] }
-        return withSteps(turns)
+        for text in agySteps.texts {
+            addProse(text.user, role: .user, into: &turns)
+            addProse(text.assistant, role: .assistant, into: &turns)
+            for tool in text.tools { addTool(tool, into: &turns) }
+        }
+        return turns
     }
 
     // MARK: - Per-line extraction

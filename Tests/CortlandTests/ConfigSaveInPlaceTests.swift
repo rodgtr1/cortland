@@ -105,6 +105,18 @@ final class ConfigSaveInPlaceTests: XCTestCase {
         XCTAssertEqual(Config.load(from: path).editor?.wordWrap, false)
     }
 
+    /// `[session_titles]` is gone; a file that still has it keeps it.
+    func testAnOldSessionTitlesSectionIsLeftAsItIs() throws {
+        let old = handWritten + "\n[session_titles]\n# mine\nenabled = false\nollama_model = \"llama3:8b\"\n"
+        let saved = try saving(old) { $0.font.size = 17 }
+        XCTAssertEqual(saved, old.replacingOccurrences(of: "size = 13 # small screen", with: "size = 17 # small screen"))
+        XCTAssertEqual(Config.load(from: path).font.size, 17)
+
+        let fresh = directory.appendingPathComponent("fresh.toml").path
+        _ = Config.load(from: fresh)
+        XCTAssertFalse(try String(contentsOfFile: fresh, encoding: .utf8).contains("session_titles"))
+    }
+
     func testAnUnsetKeyIsRemoved() throws {
         let withSize = handWritten.replacingOccurrences(of: "# font_size = 13\n", with: "font_size = 15\n")
         XCTAssertEqual(try saving(withSize) { $0.diff.fontSize = nil },
