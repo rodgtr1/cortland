@@ -635,6 +635,72 @@ final class WorkerDeskTests: XCTestCase {
         XCTAssertNil(pane.sessionTitle)
     }
 
+    /// A name or role first, then the agent's own title, else the tab's: never
+    /// the prompt, nor a title an earlier version had a local model make.
+    func testAgentsPanelNamesSessionsFromTheAgentsOwnTitle() throws {
+        let fm = FileManager.default
+        let home = URL(fileURLWithPath: try XCTUnwrap(realpath(taskDir.path, nil).map { p in defer { free(p) }; return String(cString: p) }))
+        coordinator.sessionLogHome = home
+        func write(_ path: String, _ lines: [String]) throws -> String {
+            let url = home.appendingPathComponent(path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+            return url.path
+        }
+        let ask = #"{"type":"user","message":{"role":"user","content":"continue"}}"#
+        func aiTitle(_ title: String) -> String { #"{"type":"ai-title","aiTitle":"\#(title)"}"# }
+        let titledLog = try write(".claude/projects/p/titled.jsonl", [ask, aiTitle("Fix the login redirect")])
+        let lateLog = try write(".claude/projects/p/late.jsonl", [ask])
+        let codexLog = try write(".codex/sessions/rollout-s.jsonl",
+                                 [#"{"type":"event_msg","payload":{"type":"user_message","message":"Fix the beta bug"}}"#])
+        let piLog = try write(".pi/agent/sessions/p/a_s.jsonl", [#"{"type":"session_info","name":"Crash hunt"}"#])
+        _ = try write("Library/Application Support/Cortland/session-recall-cache.json", ["""
+        {"entries":[{"path":"\(codexLog)","mtime":0,"generatedTitle":"Old Model Title","record":{"agent":"codex","sessionID":"s",
+        "resumeID":"s","title":"Fix the beta bug","resumeCommand":"codex resume s","logPath":"\(codexLog)","generatedTitle":"Old Model Title"}}]}
+        """])
+
+        let names = ["lead", "worker", "own", "late", "codex", "pi", "named"]
+        while tab.panes.count < names.count { tab.addPane(PaneModel()) }
+        let panes = Dictionary(uniqueKeysWithValues: zip(names, tab.panes))
+        for (name, pane) in panes {
+            pane.title = "Tab \(name)"
+            pane.agentState = .done
+        }
+        panes["named"]!.name = "impl"
+        seedTask()
+
+        func report(_ name: String, _ agent: String, _ log: String) {
+            _ = send(.reportTelemetry(paneID: panes[name]!.id, usage: TranscriptUsage(), logPath: log, agent: agent))
+        }
+        func title(_ name: String) -> String? {
+            AgentDashboardViewController.rows(tabs: [tab], held: [], files: TurnChangedFilesStore())
+                .first { $0.paneID == panes[name]!.id }?.title
+        }
+        func wait(for name: String, toBe expected: String, line: UInt = #line) {
+            let deadline = Date().addingTimeInterval(5)
+            while title(name) != expected, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            XCTAssertEqual(title(name), expected, line: line)
+        }
+        for (name, agent, log) in [("codex", "codex", codexLog), ("late", "claude", lateLog), ("worker", "claude", titledLog),
+                                   ("named", "claude", titledLog), ("own", "claude", titledLog), ("pi", "pi", piLog)] {
+            report(name, agent, log)
+        }
+        // Logs are read in order, so once the last has its title the others were read.
+        wait(for: "pi", toBe: "Crash hunt")
+        XCTAssertEqual(title("own"), "Fix the login redirect")
+        XCTAssertEqual(title("late"), "Tab late")
+        XCTAssertEqual(title("codex"), "Tab codex")
+        XCTAssertNil(panes["codex"]!.sessionTitle)
+        XCTAssertEqual(title("named"), "impl")
+        XCTAssertEqual(title("worker"), "reviewer")
+        XCTAssertEqual(coordinator.paneReportedAgent[panes["pi"]!.id], .pi)
+
+        // Claude writes its title on a later turn.
+        _ = try write(".claude/projects/p/late.jsonl", [ask, aiTitle("Fix the retry backoff")])
+        report("late", "claude", lateLog)
+        wait(for: "late", toBe: "Fix the retry backoff")
+    }
+
     private func runningCat(_ command: [String] = ["/bin/cat"]) throws -> TerminalViewController {
         let pane = PaneModel()
         tab.addPane(pane)

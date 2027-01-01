@@ -148,7 +148,7 @@ final class SessionLastPromptTests: XCTestCase {
 
     // MARK: - Cache and ledger
 
-    func testAnOldFormatCacheIsUpgradedAndKeepsItsGeneratedTitle() throws {
+    func testAnOldFormatCacheIsUpgraded() throws {
         _ = try write("claude/p/s1.jsonl", [first, last])
         func refresh() -> [SessionRecord] {
             SessionRecallCache.refresh(
@@ -160,7 +160,7 @@ final class SessionLastPromptTests: XCTestCase {
         _ = refresh()
 
         // Rewrite the cache as the released app left it: same mtime, none of the
-        // new keys, a title of its own.
+        // new keys, a title a local model made.
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: cacheURL)) as? [String: Any])
         var entries = try XCTUnwrap(json["entries"] as? [[String: Any]])
         XCTAssertNotNil(entries[0].removeValue(forKey: "recordVersion"))
@@ -168,7 +168,7 @@ final class SessionLastPromptTests: XCTestCase {
         XCTAssertNotNil(record.removeValue(forKey: "lastPrompt"))
         XCTAssertNotNil(record.removeValue(forKey: "lastActivity"))
         entries[0]["record"] = record
-        entries[0]["generatedTitle"] = "Kept title"
+        entries[0]["generatedTitle"] = "Old title"
         json["entries"] = entries
         try JSONSerialization.data(withJSONObject: json).write(to: cacheURL)
         let old = SessionRecallCache.load(from: cacheURL).entries
@@ -178,15 +178,14 @@ final class SessionLastPromptTests: XCTestCase {
         let upgraded = try XCTUnwrap(refresh().first)
         XCTAssertEqual(upgraded.lastPrompt, "last ask here")
         XCTAssertEqual(upgraded.lastActivity, date("2026-11-03T10:00:00Z"))
-        XCTAssertEqual(upgraded.generatedTitle, "Kept title")
+        XCTAssertEqual(upgraded.displayTitle, "first ask")
         // And the next refresh reuses the upgraded entry, fields and all.
         XCTAssertEqual(refresh().first, upgraded)
     }
 
     func testLedgerBackfillKeepsTheNewFields() {
         let start = Date(timeIntervalSince1970: 1_000)
-        var blank = record("r1", start: start, lastPrompt: "the last ask", lastActivity: Date(timeIntervalSince1970: 90_000))
-        blank.generatedTitle = "Generated"
+        let blank = record("r1", start: start, lastPrompt: "the last ask", lastActivity: Date(timeIntervalSince1970: 90_000))
         let filled = SessionLaunchLedger.backfillCWDs([blank], using: [
             SessionLaunchLedgerEntry(agent: "claude", cwd: "/w/app", branch: nil, timestamp: start)
         ])[0]
@@ -194,7 +193,6 @@ final class SessionLastPromptTests: XCTestCase {
         XCTAssertEqual(filled.timestamp, start)
         XCTAssertEqual(filled.lastPrompt, "the last ask")
         XCTAssertEqual(filled.lastActivity, Date(timeIntervalSince1970: 90_000))
-        XCTAssertEqual(filled.generatedTitle, "Generated")
     }
 
     // MARK: - Query
@@ -223,9 +221,8 @@ final class SessionLastPromptTests: XCTestCase {
         XCTAssertNil(record("a", start: nil, lastPrompt: "title").lastAsked)
         XCTAssertNil(record("a", start: nil, title: String(long.prefix(100)), lastPrompt: long).lastAsked)
         XCTAssertEqual(record("a", start: nil, lastPrompt: "other").lastAsked, "other")
-        // A generated title hides the first prompt, so it's worth showing.
-        var titled = record("a", start: nil, lastPrompt: "title")
-        titled.generatedTitle = "Generated"
+        // The agent's own title hides the first prompt, so it's worth showing.
+        let titled = record("a", start: nil, aiTitle: "Its own", lastPrompt: "title")
         XCTAssertEqual(titled.lastAsked, "title")
     }
 
@@ -379,13 +376,14 @@ final class SessionLastPromptTests: XCTestCase {
         _ id: String,
         start: Date?,
         title: String = "title",
+        aiTitle: String? = nil,
         lastPrompt: String? = nil,
         lastActivity: Date? = nil,
         logPath: String? = nil
     ) -> SessionRecord {
         SessionRecord(
             agent: .claude, cwd: nil, repo: nil, sessionID: id, resumeID: id, timestamp: start,
-            title: title, aiTitle: nil, resumeCommand: "claude --resume \(id)",
+            title: title, aiTitle: aiTitle, resumeCommand: "claude --resume \(id)",
             logPath: logPath ?? "/tmp/\(id).jsonl", lastPrompt: lastPrompt, lastActivity: lastActivity
         )
     }

@@ -20,7 +20,6 @@ public struct Config: Codable {
     public var arcade: ArcadeConfig?  // Make optional for backwards compatibility
     public var handoff: HandoffConfig?  // Make optional for backwards compatibility
     public var changes: ChangesConfig?  // Make optional for backwards compatibility
-    public var sessionTitles: SessionTitlesConfig?  // Make optional for backwards compatibility
     public var skills: SkillsConfig?  // Make optional for backwards compatibility
     public var sessions: SessionsConfig?  // Make optional for backwards compatibility
     /// `[alarm]`: the risky change alarm. Optional for backwards compatibility.
@@ -49,7 +48,6 @@ public struct Config: Codable {
     // and its default keeps synthesized Codable happy without persisting it.
     enum CodingKeys: String, CodingKey {
         case theme, font, cursor, window, behavior, shell, diff, editor, sidebar, approval, telemetry, notifications, arcade, handoff, changes
-        case sessionTitles = "session_titles"
         case skills
         case sessions
         case verify
@@ -76,7 +74,6 @@ public struct Config: Codable {
         self.arcade = ArcadeConfig()
         self.handoff = HandoffConfig()
         self.changes = ChangesConfig()
-        self.sessionTitles = SessionTitlesConfig()
         self.skills = SkillsConfig()
         self.sessions = SessionsConfig()
         self.alarm = AlarmConfig()
@@ -107,7 +104,6 @@ public struct Config: Codable {
         arcade = container.configSection(ArcadeConfig.self, forKey: .arcade)
         handoff = container.configSection(HandoffConfig.self, forKey: .handoff)
         changes = container.configSection(ChangesConfig.self, forKey: .changes)
-        sessionTitles = container.configSection(SessionTitlesConfig.self, forKey: .sessionTitles)
         skills = container.configSection(SkillsConfig.self, forKey: .skills)
         sessions = container.configSection(SessionsConfig.self, forKey: .sessions)
         alarm = container.configSection(AlarmConfig.self, forKey: .alarm)
@@ -536,14 +532,6 @@ enabled = false
 allowed_logins = []
 # allowed_origins: the web pages let in, e.g. ["https://homelab.example.ts.net"].
 allowed_origins = []
-
-[session_titles]
-# The Agents panel titles each agent session in a few words: the agent's own
-#   title, else one the local Ollama makes from the first prompt and reply.
-#   Never a cloud model.
-enabled = true
-# ollama_model: the Ollama model to use; "" uses gemma4:12b-mlx.
-ollama_model = ""
 
 [skills]
 # Skills Cortland installs alongside cortland-panes for each integrated agent.
@@ -1145,34 +1133,6 @@ nonisolated public struct ChangesConfig: Codable, Sendable {
 
     var showOnAgentDoneSetting: ChangesShowOnAgentDone {
         ChangesShowOnAgentDone(configValue: showOnAgentDone)
-    }
-}
-
-// MARK: - Session Titles Configuration
-
-/// Settings for `[session_titles]` in `config.toml`: the Agents panel's titles
-/// for live agent sessions. Optional in `Config` so files written before this
-/// section existed still parse.
-nonisolated public struct SessionTitlesConfig: Codable, Equatable, Sendable {
-    public var enabled: Bool
-    /// Ollama model to title with; empty uses `SessionTitler.ollamaModel`.
-    public var ollamaModel: String
-
-    enum CodingKeys: String, CodingKey {
-        case enabled
-        case ollamaModel = "ollama_model"
-    }
-
-    public init(enabled: Bool = true, ollamaModel: String = "") {
-        self.enabled = enabled
-        self.ollamaModel = ollamaModel
-    }
-
-    public init(from decoder: Decoder) throws {
-        self.init()
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        enabled = container.configValue(Bool.self, forKey: .enabled) ?? enabled
-        ollamaModel = container.configValue(String.self, forKey: .ollamaModel) ?? ollamaModel
     }
 }
 

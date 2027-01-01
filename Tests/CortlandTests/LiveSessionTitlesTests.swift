@@ -1,26 +1,23 @@
 import XCTest
 @testable import Cortland
 
-/// Session titles in the Agents panel: which reported logs count, where a
-/// title comes from, the background queue's once-per-session rule, and the
-/// row's title and status text. Every test works in a temporary home; none
-/// runs Ollama or reads the real `~/.claude` or `~/.codex`.
+/// Session titles in the Agents panel: which reported logs count, the agent's
+/// own title, the background queue, and the row's title and status text. Every
+/// test works in a temporary home; none reads the real `~/.claude`, `~/.codex`
+/// or `~/.pi`.
 @MainActor
 final class LiveSessionTitlesTests: XCTestCase {
     private var home: URL!
     private var claudeDir: URL!
     private var codexDir: URL!
-    private var cacheURL: URL!
     private let fm = FileManager.default
 
     override func setUpWithError() throws {
-        // Resolved (/private/var, not /var), the spelling the Session Recall
-        // scan reports, so cache keys match.
+        // Resolved (/private/var, not /var), as `canonicalAgentLog` returns it.
         let temp = realpath(fm.temporaryDirectory.path, nil).map { p in defer { free(p) }; return String(cString: p) }
         home = URL(fileURLWithPath: try XCTUnwrap(temp)).appendingPathComponent("LiveSessionTitlesTests-\(UUID().uuidString)")
         claudeDir = home.appendingPathComponent(".claude/projects/-repo")
         codexDir = home.appendingPathComponent(".codex/sessions/2026/11/28")
-        cacheURL = home.appendingPathComponent("cache/session-recall-cache.json")
         try fm.createDirectory(at: claudeDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: codexDir, withIntermediateDirectories: true)
     }
@@ -51,6 +48,7 @@ final class LiveSessionTitlesTests: XCTestCase {
         XCTAssertEqual(LiveSessionTitles.agent(named: "claude"), .claude)
         XCTAssertEqual(LiveSessionTitles.agent(named: "codex"), .codex)
         XCTAssertEqual(LiveSessionTitles.agent(named: "agy"), .agy)
+        XCTAssertEqual(LiveSessionTitles.agent(named: "pi"), .pi)
         XCTAssertNil(LiveSessionTitles.agent(named: "Claude"))
         XCTAssertNil(LiveSessionTitles.agent(named: nil))
     }
@@ -128,148 +126,88 @@ final class LiveSessionTitlesTests: XCTestCase {
                        realRoot.appendingPathComponent("day/new.jsonl").path)
     }
 
-    // MARK: - Title source
+    // MARK: - The agent's own title
 
-    func testSourcePrefersCacheThenAgentThenModel() {
-        XCTAssertEqual(
-            LiveSessionTitles.source(cachedTitle: "Cached", agentTitle: "Own", prompt: "p", reply: "r"),
-            .cached("Cached")
-        )
-        XCTAssertEqual(
-            LiveSessionTitles.source(cachedTitle: nil, agentTitle: "Own", prompt: "p", reply: "r"),
-            .agent("Own")
-        )
-        XCTAssertEqual(
-            LiveSessionTitles.source(cachedTitle: "", agentTitle: "  ", prompt: "p", reply: "r"),
-            .model(prompt: "p", reply: "r")
-        )
-        XCTAssertEqual(
-            LiveSessionTitles.source(cachedTitle: nil, agentTitle: nil, prompt: "", reply: ""),
-            .nothingYet
-        )
-    }
+    private func aiTitle(_ title: String) -> String { #"{"type":"ai-title","aiTitle":"\#(title)"}"# }
 
-    func testAgentTitleIsCapped() {
-        let long = String(repeating: "a", count: 200)
-        guard case .agent(let title) = LiveSessionTitles.source(cachedTitle: nil, agentTitle: long, prompt: "", reply: "")
-        else { return XCTFail("Expected the agent's title") }
-        XCTAssertEqual(title.count, SessionTitler.maxTitleChars)
-    }
-
-    func testOpeningIsFirstPromptAndTheReplyAfterIt() {
-        let turns: [SessionTranscript.Turn] = [
-            .init(role: .assistant, text: "banner"),
-            .init(role: .user, text: "first prompt"),
-            .init(role: .tool, text: "ls"),
-            .init(role: .assistant, text: "first reply"),
-            .init(role: .user, text: "second prompt"),
-        ]
-        let opening = LiveSessionTitles.opening(of: turns)
-        XCTAssertEqual(opening.prompt, "first prompt")
-        XCTAssertEqual(opening.reply, "first reply")
-        XCTAssertEqual(LiveSessionTitles.opening(of: []).prompt, "")
-    }
-
-    // MARK: - Resolving
-
-    func testTheOpeningReadStopsAtTheFirstReply() throws {
+    func testTheWholeLogIsRead() throws {
         let later = (0..<50).map { #"{"type":"user","message":{"role":"user","content":"later prompt \#($0)"}}"# }
         let url = claudeDir.appendingPathComponent("long.jsonl")
         _ = try write(claudeLog + "\n" + later.joined(separator: "\n"), to: url)
-        let opening = SessionTranscript.turns(at: url, until: LiveSessionTitles.hasOpening)
-        XCTAssertEqual(opening.map(\.text), ["fix the flaky watcher test", "Looking at the watcher."])
-        XCTAssertEqual(SessionTranscript.turns(at: url).count, 52, "without a stop it reads the whole log")
+        XCTAssertEqual(SessionTranscript.turns(at: url).count, 52)
 
-        // agy: the reply step closes the opening too.
         let agyURL = home.appendingPathComponent("agy.jsonl")
         _ = try write("""
         {"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>add tests</USER_REQUEST>"}
         {"step_index":1,"type":"PLANNER_RESPONSE","content":"Adding them."}
         {"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>more</USER_REQUEST>"}
         """, to: agyURL)
-        XCTAssertEqual(SessionTranscript.turns(at: agyURL, until: LiveSessionTitles.hasOpening).map(\.text),
-                       ["add tests", "Adding them."])
+        XCTAssertEqual(SessionTranscript.turns(at: agyURL).map(\.text), ["add tests", "Adding them.", "more"])
     }
 
-    func testClaudesOwnTitleNeedsNoModel() throws {
-        let path = try write(claudeLog + "\n{\"type\":\"ai-title\",\"aiTitle\":\"Fix flaky watcher\"}\n",
-                             to: claudeDir.appendingPathComponent("s.jsonl"))
-        let titler = SessionTitler(runner: { _ in XCTFail("model must not run"); return nil })
-        let outcome = LiveSessionTitles.resolve(logPath: path, agent: .claude, cacheURL: cacheURL, titler: titler)
-        XCTAssertEqual(outcome, .titled("Fix flaky watcher"))
+    func testOnlyTheAgentsOwnTitleCounts() throws {
+        let titled = try write(claudeLog + "\n" + aiTitle("Fix flaky watcher") + "\n", to: claudeDir.appendingPathComponent("s.jsonl"))
+        XCTAssertEqual(LiveSessionTitles.title(logPath: titled, agent: .claude), "Fix flaky watcher")
+        // Never the first prompt.
+        let untitled = try write(claudeLog, to: claudeDir.appendingPathComponent("u.jsonl"))
+        XCTAssertNil(LiveSessionTitles.title(logPath: untitled, agent: .claude))
+        let codex = try write(codexLog, to: codexDir.appendingPathComponent("rollout-abc.jsonl"))
+        XCTAssertNil(LiveSessionTitles.title(logPath: codex, agent: .codex))
+        XCTAssertNil(LiveSessionTitles.title(logPath: claudeDir.appendingPathComponent("unwritten.jsonl").path, agent: .claude))
     }
 
-    func testModelTitleIsStoredAndReusedFromTheCache() throws {
-        let path = try write(codexLog, to: codexDir.appendingPathComponent("rollout-abc.jsonl"))
-        final class Prompts: @unchecked Sendable { var seen: [String] = [] }
-        let prompts = Prompts()
-        let titler = SessionTitler(runner: { prompt in prompts.seen.append(prompt); return "Dark mode toggle\n" })
-        XCTAssertEqual(
-            LiveSessionTitles.resolve(logPath: path, agent: .codex, cacheURL: cacheURL, titler: titler),
-            .titled("Dark mode toggle")
-        )
-        XCTAssertEqual(prompts.seen.count, 1)
-        XCTAssertTrue(prompts.seen[0].contains("add a dark mode toggle"))
-        XCTAssertTrue(prompts.seen[0].contains("I'll add it to Preferences."))
-        XCTAssertEqual(SessionRecallCache.generatedTitle(forLogPath: path, cacheURL: cacheURL), "Dark mode toggle")
-
-        let again = LiveSessionTitles.resolve(logPath: path, agent: .codex, cacheURL: cacheURL, titler: titler)
-        XCTAssertEqual(again, .titled("Dark mode toggle"))
-        XCTAssertEqual(prompts.seen.count, 1)
+    /// Asks `queue` and waits for the read to finish, titled or not.
+    private func read(_ path: String, _ agent: SessionAgent, with queue: LiveSessionTitleQueue) {
+        queue.request(path, agent: agent)
+        // The queue is serial, so a second log's answer comes after the first's.
+        let marker = claudeDir.appendingPathComponent("marker-\(UUID().uuidString).jsonl")
+        try? (aiTitle("done") + "\n").write(to: marker, atomically: true, encoding: .utf8)
+        queue.request(marker.path, agent: .claude)
+        drain { queue.title(for: marker.path) != nil }
     }
 
-    func testEmptyLogHasNothingYetAndModelFailureFails() throws {
-        let titler = SessionTitler(runner: { _ in nil })
-        let empty = claudeDir.appendingPathComponent("empty.jsonl").path
-        XCTAssertEqual(LiveSessionTitles.resolve(logPath: empty, agent: .claude, cacheURL: cacheURL, titler: titler), .nothingYet)
-        let path = try write(claudeLog, to: claudeDir.appendingPathComponent("s.jsonl"))
-        XCTAssertEqual(LiveSessionTitles.resolve(logPath: path, agent: .claude, cacheURL: cacheURL, titler: titler), .failed)
+    func testLiveTitlesAreTheAgentsOwnCutShortAndKept() throws {
+        let log = claudeDir.appendingPathComponent("s.jsonl")
+        let long = String(repeating: "a", count: 200)
+        let path = try write(claudeLog + "\n" + aiTitle(long) + "\n", to: log)
+        let queue = LiveSessionTitleQueue()
+        read(path, .claude, with: queue)
+        XCTAssertEqual(queue.title(for: path), String(long.prefix(LiveSessionTitles.maxTitleChars)))
+        // Found once, it's kept and the log isn't read again.
+        _ = try write(claudeLog + "\n" + aiTitle("Another") + "\n", to: log)
+        read(path, .claude, with: queue)
+        XCTAssertEqual(queue.title(for: path), String(long.prefix(LiveSessionTitles.maxTitleChars)))
     }
 
-    func testStoredTitleSurvivesSessionRecallRefresh() throws {
-        let path = try write(codexLog, to: codexDir.appendingPathComponent("rollout-abc.jsonl"))
-        SessionRecallCache.storeGeneratedTitle("Dark mode toggle", forLogPath: path, cacheURL: cacheURL, agent: .codex)
-        let records = SessionRecallCache.refresh(
-            claudeProjectsRoot: home.appendingPathComponent(".claude/projects"),
-            codexSessionsRoot: home.appendingPathComponent(".codex/sessions"),
-            cacheURL: cacheURL
-        )
-        XCTAssertEqual(records.first { $0.logPath == path }?.generatedTitle, "Dark mode toggle")
+    func testLiveTitlesAskAgainUntilTheAgentWritesOne() throws {
+        let log = claudeDir.appendingPathComponent("s.jsonl")
+        let queue = LiveSessionTitleQueue()
+        read(log.path, .claude, with: queue)   // not written yet
+        XCTAssertNil(queue.title(for: log.path))
+        _ = try write(claudeLog, to: log)
+        read(log.path, .claude, with: queue)
+        XCTAssertNil(queue.title(for: log.path))
+        _ = try write(claudeLog + "\n" + aiTitle("Fix flaky watcher") + "\n", to: log)
+        read(log.path, .claude, with: queue)
+        XCTAssertEqual(queue.title(for: log.path), "Fix flaky watcher")
     }
 
-    func testATitleStoredWhileRefreshScansIsKept() throws {
-        let path = try write(codexLog, to: codexDir.appendingPathComponent("rollout-abc.jsonl"))
-        let claudeRoot = home.appendingPathComponent(".claude/projects")
-        let codexRoot = home.appendingPathComponent(".codex/sessions")
-        _ = SessionRecallCache.refresh(claudeProjectsRoot: claudeRoot, codexSessionsRoot: codexRoot, cacheURL: cacheURL)
-
-        // The titler stores its title in the middle of the next scan.
-        let cacheURL = self.cacheURL!
-        let midScan = HookedFileManager {
-            SessionRecallCache.storeGeneratedTitle("Dark mode toggle", forLogPath: path, cacheURL: cacheURL)
-        }
-        let records = SessionRecallCache.refresh(
-            claudeProjectsRoot: claudeRoot, codexSessionsRoot: codexRoot, cacheURL: cacheURL, fileManager: midScan
-        )
-        XCTAssertTrue(midScan.fired)
-        XCTAssertEqual(records.first { $0.logPath == path }?.generatedTitle, "Dark mode toggle")
-        XCTAssertEqual(SessionRecallCache.generatedTitle(forLogPath: path, cacheURL: cacheURL), "Dark mode toggle")
-    }
-
-    func testLiveTitlesAndSessionRecallShareOneOllamaQueue() {
-        let key = DispatchSpecificKey<String>()
-        SessionTitler.ollamaQueue.setSpecific(key: key, value: "ollama")
-        defer { SessionTitler.ollamaQueue.setSpecific(key: key, value: nil) }
-        let ranOn = Calls()
-        let queue = LiveSessionTitleQueue(resolver: { _, _ in
-            if DispatchQueue.getSpecific(key: key) == "ollama" { _ = ranOn.next() }
-            return .titled("T")
-        })
-        var done = false
-        queue.onTitled = { _, _ in done = true }
-        queue.request("/a.jsonl", agent: .claude)
-        drain(queue) { done }
-        XCTAssertEqual(ranOn.total, 1)
+    func testPiLiveTitles() throws {
+        let dir = home.appendingPathComponent(".pi/agent/sessions/--repo--")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let plainLog = """
+        {"type":"session","version":3,"id":"01a2","timestamp":"2026-12-03T16:23:41.172Z","cwd":"/repo"}
+        {"type":"message","id":"u1","message":{"role":"user","content":"why does the app crash"}}
+        """
+        let plain = try write(plainLog, to: dir.appendingPathComponent("a_plain.jsonl"))
+        let named = try write(plainLog + "\n" + #"{"type":"session_info","id":"i1","name":"Crash hunt"}"# + "\n",
+                              to: dir.appendingPathComponent("a_named.jsonl"))
+        XCTAssertEqual(LiveSessionTitles.canonicalAgentLog(named, agent: .pi, home: home), named)
+        let queue = LiveSessionTitleQueue()
+        read(named, .pi, with: queue)
+        read(plain, .pi, with: queue)
+        XCTAssertEqual(queue.title(for: named), "Crash hunt")
+        XCTAssertNil(queue.title(for: plain))
     }
 
     // MARK: - Queue
@@ -277,16 +215,18 @@ final class LiveSessionTitlesTests: XCTestCase {
     private final class Calls: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0
-        var outcome: LiveSessionTitles.Outcome = .titled("T")
-        func next() -> LiveSessionTitles.Outcome {
+        private var offMain = true
+        func next() -> String? {
             lock.lock(); defer { lock.unlock() }
             count += 1
-            return outcome
+            if Thread.isMainThread { offMain = false }
+            return "T"
         }
         var total: Int { lock.lock(); defer { lock.unlock() }; return count }
+        var ranOffMain: Bool { lock.lock(); defer { lock.unlock() }; return offMain }
     }
 
-    private func drain(_ queue: LiveSessionTitleQueue, until done: @escaping () -> Bool) {
+    private func drain(until done: () -> Bool) {
         let deadline = Date().addingTimeInterval(5)
         while !done() && Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -300,29 +240,13 @@ final class LiveSessionTitlesTests: XCTestCase {
         queue.onTitled = { path, title in titled.append("\(path)=\(title)") }
         queue.request("/a.jsonl", agent: .claude)
         queue.request("/a.jsonl", agent: .claude)   // in flight: not asked twice
-        drain(queue) { !titled.isEmpty }
+        drain { !titled.isEmpty }
         XCTAssertEqual(titled, ["/a.jsonl=T"])
         XCTAssertEqual(queue.title(for: "/a.jsonl"), "T")
         queue.request("/a.jsonl", agent: .claude)   // titled: never again
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         XCTAssertEqual(calls.total, 1)
-    }
-
-    func testQueueAsksAgainOnlyWhenThereWasNothingYet() {
-        let calls = Calls()
-        calls.outcome = .nothingYet
-        let queue = LiveSessionTitleQueue(resolver: { _, _ in calls.next() })
-        queue.request("/a.jsonl", agent: .codex)
-        drain(queue) { calls.total == 1 }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-        calls.outcome = .failed
-        queue.request("/a.jsonl", agent: .codex)
-        drain(queue) { calls.total == 2 }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-        queue.request("/a.jsonl", agent: .codex)    // failed: never again
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-        XCTAssertEqual(calls.total, 2)
-        XCTAssertNil(queue.title(for: "/a.jsonl"))
+        XCTAssertTrue(calls.ranOffMain)
     }
 
     // MARK: - Agents panel
@@ -360,22 +284,5 @@ final class LiveSessionTitlesTests: XCTestCase {
         }
         XCTAssertNil(noPath)
         XCTAssertNil(noAgent)
-    }
-}
-
-/// Runs `hook` once, the first time the scan stats a file.
-private final class HookedFileManager: FileManager, @unchecked Sendable {
-    private let hook: () -> Void
-    private(set) var fired = false
-    init(hook: @escaping () -> Void) {
-        self.hook = hook
-        super.init()
-    }
-    override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
-        if !fired {
-            fired = true
-            hook()
-        }
-        return try super.attributesOfItem(atPath: path)
     }
 }

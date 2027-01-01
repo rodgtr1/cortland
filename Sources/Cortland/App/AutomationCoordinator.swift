@@ -135,10 +135,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// reports. A title is kept for its log, so a pane that moves to a new
     /// session (/clear, a second agent) drops it.
     var paneSessionLog: [UUID: String] = [:]
-    /// Titles sessions for the Agents panel; nil when `[session_titles]` is
-    /// off (or not yet applied), which leaves rows on their tab titles.
-    private var sessionTitleQueue: LiveSessionTitleQueue?
-    private var sessionTitlesConfig: SessionTitlesConfig?
+    /// Reads sessions' own titles for the Agents panel.
+    private let sessionTitleQueue = LiveSessionTitleQueue()
+    /// The home whose agent logs count. Tests use a temporary one.
+    var sessionLogHome = FileManager.default.homeDirectoryForCurrentUser
 
     /// In-flight `wait agent-status` requests, resolved by the
     /// PaneAgentStateChanged push rather than a poll. Keyed by request id so a
@@ -174,6 +174,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     init(host: AutomationHost) {
         self.host = host
         super.init()
+        sessionTitleQueue.onTitled = { [weak self] logPath, _ in self?.applySessionTitles(forLog: logPath) }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(paneAgentStateChanged(_:)),
@@ -2165,36 +2166,19 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
 
     // MARK: - Session titles
 
-    /// Applies `[session_titles]`. A changed setting starts a fresh queue, so
-    /// titles come back as panes next report; an unchanged one keeps them.
-    func setSessionTitles(_ config: SessionTitlesConfig) {
-        guard config != sessionTitlesConfig else { return }
-        sessionTitlesConfig = config
-        if config.enabled {
-            let queue = LiveSessionTitleQueue(ollamaModel: config.ollamaModel)
-            queue.onTitled = { [weak self] logPath, _ in self?.applySessionTitles(forLog: logPath) }
-            sessionTitleQueue = queue
-        } else {
-            sessionTitleQueue = nil
-        }
-        applySessionTitles(forLog: nil)
-    }
-
     /// Records the session a telemetry report names. A log under the agent's
-    /// own session directory becomes the pane's session and is titled once;
+    /// own session directory becomes the pane's session;
     /// anything else is ignored, except that a reset (SessionStart) without one
     /// still ends the old session.
     private func noteSession(paneID: UUID, logPath: String?, agent: String?, isReset: Bool) {
         guard RemoteWindow.current == nil else { return }
-        let home = FileManager.default.homeDirectoryForCurrentUser
         let live = Set(host?.automationTabs.flatMap { $0.panes.map(\.id) } ?? []).union(headless.paneIDs)
         paneSessionLog = paneSessionLog.filter { $0.key == paneID || live.contains($0.key) }
         if let reported = logPath, let known = LiveSessionTitles.agent(named: agent),
-           let logPath = LiveSessionTitles.canonicalAgentLog(reported, agent: known, home: home) {
+           let logPath = LiveSessionTitles.canonicalAgentLog(reported, agent: known, home: sessionLogHome) {
             paneSessionLog[paneID] = logPath
-            // A brand-new log has nothing to title yet; the queue lets it be
-            // asked again after the first turn.
-            sessionTitleQueue?.request(logPath, agent: known)
+            // Asked each time, until the agent has written a title.
+            sessionTitleQueue.request(logPath, agent: known)
             applySessionTitle(paneID: paneID)
         } else if isReset {
             endSession(paneID: paneID)
@@ -2216,17 +2200,16 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// Agents panel when it changed.
     private func applySessionTitle(paneID: UUID) {
         guard let context = automationPane(id: paneID) else { return }
-        let title = paneSessionLog[paneID].flatMap { sessionTitleQueue?.title(for: $0) }
+        let title = paneSessionLog[paneID].flatMap { sessionTitleQueue.title(for: $0) }
         guard context.pane.sessionTitle != title else { return }
         context.pane.sessionTitle = title
         NotificationCenter.default.post(name: .paneTelemetryChanged, object: context.tab)
     }
 
-    /// Refreshes every pane in the session logged at `logPath` (every pane
-    /// when nil).
-    private func applySessionTitles(forLog logPath: String?) {
+    /// Refreshes every pane in the session logged at `logPath`.
+    private func applySessionTitles(forLog logPath: String) {
         guard let host else { return }
-        for pane in host.automationTabs.flatMap(\.panes) where logPath == nil || paneSessionLog[pane.id] == logPath {
+        for pane in host.automationTabs.flatMap(\.panes) where paneSessionLog[pane.id] == logPath {
             applySessionTitle(paneID: pane.id)
         }
     }

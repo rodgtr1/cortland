@@ -2,11 +2,8 @@ import XCTest
 @testable import Cortland
 
 /// Covers the Session Recall polish pass: Codex rollout dedupe
-/// (`SessionQuery.dedupeSessions` + the `isRootThread` flag) and local Codex
-/// titling (`SessionTitler` + `SessionRecallCache.storeGeneratedTitle`).
-///
-/// All pure/in-memory — the titler is driven through an injected fake runner, so
-/// the real `ollama` binary is never invoked.
+/// (`SessionQuery.dedupeSessions` + the `isRootThread` flag), the title a row
+/// shows, and caches from earlier versions.
 final class SessionRecallPolishTests: XCTestCase {
     private let fm = FileManager.default
 
@@ -95,8 +92,8 @@ final class SessionRecallPolishTests: XCTestCase {
     // MARK: - Part 1: backward-compatible decoding
 
     func testRecordDecodesWithoutIsRootThreadField() throws {
-        // JSON predating isRootThread/generatedTitle must still decode, with the
-        // flag defaulting to true and the generated title to nil.
+        // JSON predating isRootThread must still decode, with the flag
+        // defaulting to true.
         let json = """
         {
           "agent": "codex",
@@ -109,121 +106,84 @@ final class SessionRecallPolishTests: XCTestCase {
         """
         let decoded = try JSONDecoder().decode(SessionRecord.self, from: Data(json.utf8))
         XCTAssertTrue(decoded.isRootThread)
-        XCTAssertNil(decoded.generatedTitle)
         XCTAssertEqual(decoded.title, "old record")
     }
 
-    // MARK: - Part 2: SessionTitler cleanup
+    // MARK: - Part 2: titles and old caches
 
-    func testTitlerCleansQuotesAndTrailingPeriod() {
-        let titler = SessionTitler(runner: { _ in "  \"Fix Login Bug.\"  \n" })
-        XCTAssertEqual(titler.title(for: "please fix the login bug"), "Fix Login Bug")
-    }
-
-    func testTitlerRejectsEmptyOutput() {
-        let titler = SessionTitler(runner: { _ in "   \n" })
-        XCTAssertNil(titler.title(for: "some request"))
-    }
-
-    func testTitlerRejectsEchoOfPrompt() {
-        let prompt = "Refactor the parser"
-        let titler = SessionTitler(runner: { _ in prompt })
-        XCTAssertNil(titler.title(for: prompt), "a title identical to the prompt adds nothing")
-    }
-
-    func testTitlerStripsThinkingTraceAndTakesTitle() {
-        // A reasoning model streams its trace before the answer, terminated by a
-        // "...done thinking." marker, with the real title on a later line.
-        let raw = """
-        Thinking...
-        The user wants to fix the login bug, so a good title is short.
-        ...done thinking.
-
-        Fix Login Bug
-        """
-        let titler = SessionTitler(runner: { _ in raw })
-        XCTAssertEqual(titler.title(for: "please fix the login bug"), "Fix Login Bug")
-    }
-
-    func testTitlerStripsAnsiEscapeSequences() {
-        // The CLI interleaves cursor-move / erase codes (ESC[3D, ESC[K) into
-        // stdout; they must not end up in the title.
-        let esc = "\u{1B}"
-        let raw = "\(esc)[3D\(esc)[KFix \(esc)[KLogin Bug\(esc)[K\n"
-        let titler = SessionTitler(runner: { _ in raw })
-        XCTAssertEqual(titler.title(for: "fix the login flow"), "Fix Login Bug")
-    }
-
-    func testTitlerReturnsNilWhenRunnerFails() {
-        let titler = SessionTitler(runner: { _ in nil })
-        XCTAssertNil(titler.title(for: "anything"))
-    }
-
-    func testTitlerSkipsBlankInputWithoutCallingRunner() {
-        final class Flag: @unchecked Sendable { var hit = false }
-        let flag = Flag()
-        let titler = SessionTitler(runner: { _ in flag.hit = true; return "X" })
-        XCTAssertNil(titler.title(for: "   \n  "))
-        XCTAssertFalse(flag.hit, "blank input never reaches the runner")
-    }
-
-    func testPromptBuilderTruncatesLongInput() {
-        let long = String(repeating: "a", count: 5_000)
-        let prompt = SessionTitler.buildPrompt(from: long)
-        // Exactly maxPromptChars of the raw input is embedded — no more.
-        XCTAssertTrue(prompt.contains(String(repeating: "a", count: SessionTitler.maxPromptChars)))
-        XCTAssertFalse(prompt.contains(String(repeating: "a", count: SessionTitler.maxPromptChars + 1)))
-    }
-
-    // MARK: - Part 2: cache round-trip
-
-    func testStoreGeneratedTitleRoundTrips() throws {
+    /// Logs under a temporary home, and the Session Recall scan of them.
+    private func withLogs(_ logs: [String: [String]], _ body: (_ base: URL, _ cache: URL, _ refresh: () -> [SessionRecord]) throws -> Void) throws {
         let base = fm.temporaryDirectory.appendingPathComponent("SRPolish-\(UUID().uuidString)")
-        let claudeRoot = base.appendingPathComponent(".claude/projects")
-        let codexRoot = base.appendingPathComponent(".codex/sessions/2026/07")
-        let cacheURL = base.appendingPathComponent("cache/session-recall-cache.json")
-        try fm.createDirectory(at: claudeRoot, withIntermediateDirectories: true)
-        try fm.createDirectory(at: codexRoot, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: base) }
-
-        let meta: [String: Any] = [
-            "type": "session_meta",
-            "payload": [
-                "cwd": "/Users/travis/Repos/beta",
-                "session_id": "sess-1",
-                "id": "sess-1",
-                "thread_source": "user",
-                "timestamp": "2026-07-05T12:00:00.000Z",
-            ],
-        ]
-        let msg: [String: Any] = ["type": "event_msg", "payload": ["type": "user_message", "message": "Fix the beta bug"]]
-        let lines = try [meta, msg].map { String(decoding: try JSONSerialization.data(withJSONObject: $0), as: UTF8.self) }
-            .joined(separator: "\n") + "\n"
-        let logURL = codexRoot.appendingPathComponent("rollout-2026-07-05-sess-1.jsonl")
-        try lines.write(to: logURL, atomically: true, encoding: .utf8)
-
-        func refresh() -> [SessionRecord] {
+        for (path, lines) in logs {
+            let url = base.appendingPathComponent(path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+        }
+        let cacheURL = base.appendingPathComponent("cache/session-recall-cache.json")
+        try body(base, cacheURL) {
             SessionRecallCache.refresh(
-                claudeProjectsRoot: claudeRoot,
-                codexSessionsRoot: base.appendingPathComponent(".codex/sessions"),
+                claudeProjectsRoot: base.appendingPathComponent("claude"),
+                codexSessionsRoot: base.appendingPathComponent("codex"),
                 cacheURL: cacheURL,
                 fileManager: fm
             )
         }
-
-        let first = refresh()
-        XCTAssertEqual(first.count, 1)
-        XCTAssertNil(first.first?.generatedTitle)
-
-        let path = try XCTUnwrap(SessionRecallCache.load(from: cacheURL, fileManager: fm).entries.first?.path)
-        SessionRecallCache.storeGeneratedTitle("Beta Bug Fix", forLogPath: path, cacheURL: cacheURL, fileManager: fm)
-
-        let after = refresh()
-        XCTAssertEqual(after.first?.generatedTitle, "Beta Bug Fix", "the title survives the cache round-trip")
     }
 
-    func testCacheEntryDecodesWithoutGeneratedTitleField() throws {
-        // An Entry serialized before generatedTitle existed must still decode.
+    private let codexLog = [
+        #"{"type":"session_meta","payload":{"cwd":"/r/beta","session_id":"s1","id":"s1","thread_source":"user","timestamp":"2026-07-05T12:00:00.000Z"}}"#,
+        #"{"type":"event_msg","payload":{"type":"user_message","message":"Fix the beta bug"}}"#,
+    ]
+
+    @MainActor
+    private func shownTitle(_ record: SessionRecord) throws -> String {
+        let cell = SessionRowCellView()
+        cell.configure(with: record)
+        let stack = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSStackView }.first)
+        return try XCTUnwrap(stack.arrangedSubviews.first as? NSTextField).stringValue
+    }
+
+    @MainActor
+    func testSessionRecallShowsTheAgentsTitleElseTheFirstPrompt() throws {
+        let ask = #"{"type":"user","message":{"role":"user","content":"continue"}}"#
+        try withLogs([
+            "claude/p/titled.jsonl": [ask, #"{"type":"ai-title","aiTitle":"Fix the login redirect"}"#],
+            "claude/p/plain.jsonl": [ask],
+            "codex/rollout-s1.jsonl": codexLog,
+        ]) { _, _, refresh in
+            let shown = try Dictionary(uniqueKeysWithValues: refresh().map { ($0.sessionID, try shownTitle($0)) })
+            XCTAssertEqual(shown, ["titled": "Fix the login redirect", "plain": "continue", "s1": "Fix the beta bug"])
+        }
+    }
+
+    /// Caches from earlier versions hold titles a local model made.
+    @MainActor
+    func testCachedGeneratedTitlesAreIgnored() throws {
+        try withLogs(["codex/rollout-s1.jsonl": codexLog]) { _, cacheURL, refresh in
+            XCTAssertEqual(refresh().count, 1)
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: cacheURL)) as? [String: Any])
+            var entries = try XCTUnwrap(json["entries"] as? [[String: Any]])
+            var record = try XCTUnwrap(entries[0]["record"] as? [String: Any])
+            record["generatedTitle"] = "Old Model Title"
+            record["cwd"] = "/kept/from/the/cache"   // shows the entry is used, not read again
+            entries[0]["record"] = record
+            entries[0]["generatedTitle"] = "Old Model Title"
+            json["entries"] = entries
+            try JSONSerialization.data(withJSONObject: json).write(to: cacheURL)
+
+            let kept = try XCTUnwrap(refresh().first)
+            XCTAssertEqual(try shownTitle(kept), "Fix the beta bug")
+            XCTAssertEqual(kept.cwd, "/kept/from/the/cache")
+            let saved = try String(contentsOf: cacheURL, encoding: .utf8)
+            XCTAssertTrue(saved.contains("Fix the beta bug"))
+            XCTAssertFalse(saved.contains("Old Model Title"))
+            XCTAssertFalse(saved.contains("generatedTitle"))
+        }
+    }
+
+    func testCacheEntryDecodesWithoutNewerFields() throws {
+        // An Entry serialized before isRootThread existed must still decode.
         let json = """
         {
           "entries": [
@@ -241,7 +201,6 @@ final class SessionRecallPolishTests: XCTestCase {
         """
         let snapshot = try JSONDecoder().decode(SessionRecallCache.Snapshot.self, from: Data(json.utf8))
         XCTAssertEqual(snapshot.entries.count, 1)
-        XCTAssertNil(snapshot.entries.first?.generatedTitle)
         XCTAssertTrue(snapshot.entries.first?.record.isRootThread ?? false)
     }
 }

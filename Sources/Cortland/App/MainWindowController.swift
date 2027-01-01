@@ -770,7 +770,6 @@ class MainWindowController: NSWindowController {
         configureWindowBackgroundEffect()
         activityBarView?.topInset = CGFloat(newConfig.window.padding)
         sidebarContainerView?.setShowHiddenFiles(newConfig.editor?.showHiddenFiles ?? false)
-        automationCoordinator?.setSessionTitles(newConfig.sessionTitles ?? SessionTitlesConfig())
 
         for tab in tabs {
             for pane in tab.panes {
@@ -2109,7 +2108,6 @@ extension MainWindowController: SidebarContainerDelegate {
             self?.sendReviewComments(text, toPane: paneID) ?? false
         }
         if let remote = RemoteWindow.current { return follow(remote) }
-        automationCoordinator.setSessionTitles(config.sessionTitles ?? SessionTitlesConfig())
 
         if let launcher = DaemonPty.launcher {
             if attachDaemonControl(launcher) { return }
