@@ -99,7 +99,8 @@ func reportOverSocket(_ status: AgentStatusReport.Status, activity: AgentActivit
     )
 }
 
-let activity = status == .busy
+// agy's `gated` is a `busy` too, unlike Codex's, which was a `ready`.
+let activity = status == .busy || (status == .gated && requestedStatus == .busy)
     ? AgentActivity.report(payload: payload, busy: true, home: ProcessInfo.processInfo.environment["HOME"] ?? "")
     : nil
 let told = reportOverTTY(status)

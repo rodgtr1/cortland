@@ -1114,7 +1114,9 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             self.delegate?.terminalDidDetectAgentState(self, state: state)
         }
         agentStateDetector.readVisibleScreen = { [weak self] in
-            self?.readVisibleScreenText() ?? ""
+            // Past output going by isn't what's on screen now.
+            guard let self, !self.isReplaying else { return "" }
+            return self.readVisibleScreenText(forPrompts: true)
         }
         // A change under the repo (commit, checkout, stage) can flip the branch
         // without moving the cwd, so refresh the title from FSEvents rather than
@@ -1907,7 +1909,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                 if let parsed = AgentState(rawValue: daemonState.state),
                    daemonState.hookAuthoritative || parsed != .idle {
                     self?.recovering = nil
-                    self?.agentStateDetector.recover(parsed, hookAuthoritative: daemonState.hookAuthoritative)
+                    self?.agentStateDetector.recover(parsed, hookAuthoritative: daemonState.hookAuthoritative,
+                                                     gated: daemonState.gated == true)
                     self?.lastAgentState = parsed
                     if parsed != .idle {
                         self?.delegate?.terminalDidRecoverAgentState(self!, state: parsed)
@@ -2758,21 +2761,31 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     private(set) var noticeText: String?
 
-    private func readVisibleScreenText() -> String {
+    /// `forPrompts`: to look for a question on. It ends at the last row with
+    /// anything on it, as cortlandd's read does: a program that doesn't fill the
+    /// screen draws its menu above blank rows. And nothing is marked as a
+    /// suggestion, since a menu's gray footer under the cursor isn't one.
+    private func readVisibleScreenText(forPrompts: Bool = false) -> String {
         let terminal = terminalView.getTerminal()
         let cursor = terminal.getCursorLocation()
         var lines: [String] = []
         // Interactive dialogs live at the bottom. Restricting the scan keeps a
         // prompt higher in the viewport's scrollback from looking current.
-        let firstRow = max(0, terminal.rows - 12)
-        for row in firstRow..<terminal.rows {
+        var end = terminal.rows
+        if forPrompts, let view = terminalView as? AgentAwareTerminalView {
+            func isBlank(_ row: Int) -> Bool {
+                view.liveLine(row: row)?.translateToString(trimRight: true).allSatisfy { $0.isWhitespace || $0 == "\0" } ?? true
+            }
+            while end > 0, isBlank(end - 1) { end -= 1 }
+        }
+        for row in max(0, end - 12)..<end {
             // What the program shows now, even while the person is scrolled up.
             if let line = (terminalView as? AgentAwareTerminalView)?.liveLine(row: row) {
                 // Dim/gray suggestion text at the cursor (Claude Code's
                 // autosuggest, shell autosuggestions) reads identically to
                 // typed input once flattened; mark it so agents monitoring
                 // this pane don't attribute it to the user.
-                if row == cursor.y, let marked = GhostText.markedLine(line, cursorCol: cursor.x) {
+                if !forPrompts, row == cursor.y, let marked = GhostText.markedLine(line, cursorCol: cursor.x) {
                     lines.append(marked)
                 } else {
                     lines.append(line.translateToString(trimRight: true))
@@ -2868,11 +2881,14 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     ///
     /// Takes the hook's raw status token, not a mapped state: some tokens
     /// ("gated") carry more than the state they map to, and the detector is the
-    /// one parser for both transports.
-    func applyAgentStatusReport(token: String) {
+    /// one parser for both transports. `decided`: cortlandd took it already.
+    func applyAgentStatusReport(token: String, decided: Bool = false) {
         if AgentStateDetector.state(fromStatus: token) != nil { finishRecovery() }
-        agentStateDetector.handleStatusToken(token)
+        agentStateDetector.handleStatusToken(token, decided: decided)
     }
+
+    /// The pane needs you, with agy's menu on its screen.
+    var isAtAgyMenu: Bool { agentStateDetector.isAtAgyMenu }
 
     /// Reports a state Cortland itself knows the agent to be in — the edit-gate
     /// desk parking a pane on its hook. Carries the same authority as a hook's
@@ -2899,10 +2915,10 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
 
     /// Applies an authoritative state update pushed by `cortlandd` over the
     /// window control channel (Step 2a).
-    func applyDaemonAgentState(_ state: AgentState, hookAuthoritative: Bool) {
+    func applyDaemonAgentState(_ state: AgentState, hookAuthoritative: Bool, gated: Bool = false) {
         recovering = nil
         if hookAuthoritative {
-            agentStateDetector.handleStatusReport(state)
+            agentStateDetector.handleStatusReport(state, gated: gated)
         } else {
             agentStateDetector.recover(state, hookAuthoritative: false)
             lastAgentState = state

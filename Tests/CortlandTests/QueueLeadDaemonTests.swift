@@ -1744,6 +1744,31 @@ for line in sys.stdin:
         XCTAssertEqual(item(repo, first).unsent, "question", "it may still be there")
     }
 
+    /// agy is gated for the rest of its turn: only an open menu is a prompt.
+    func testEnterInAnAgyPaneWithNoMenuClearsTheBox() throws {
+        for agent in ["codex", "agy"] {
+            if agent == "codex" {
+                try startDaemon(queue: "max_running = 2\n", env: ["CORTLAND_DAEMON_MAIL_CONFIRM_MS": "1000"])
+            }
+            let repo = try makeRepo(agent)
+            let leadPane = try openLead()
+            setLeadMode("ignore")
+            let id = try addLed(repo, lead: leadPane)
+            _ = try startAndAsk(repo, id)
+            try waitUntil("it may sit unsent") { self.item(repo, id).unsent == "question" }
+            let told = try ipc(["action": "reset_telemetry", "pane_id": leadPane, "agent": agent])
+            XCTAssertEqual(told["ok"] as? Bool, true, "\(told)")
+            try leadReports(leadPane, "gated", "working")
+            try press(leadPane, [0x0D])
+            if agent == "agy" {
+                try waitUntil("the card is gone") { self.item(repo, id).unsent.isEmpty }
+            } else {
+                usleep(1_000_000)
+                XCTAssertEqual(item(repo, id).unsent, "question", "it may have answered a prompt")
+            }
+        }
+    }
+
     // MARK: - New lead
 
     /// The window, for New lead: it opens each tab it's asked for, as `sandboxRoot`

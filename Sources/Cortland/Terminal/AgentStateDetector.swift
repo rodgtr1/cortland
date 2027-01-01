@@ -27,9 +27,10 @@ final class AgentStateDetector {
     private var recentOutput = ""
     private var suppressedPromptMarkers: Set<String> = []
     // Set by a `gated` report: an approval request that a machine reviewer is
-    // answering. The pane is working, but the reviewer may escalate to the human
-    // and no hook reports that, so the screen scrape runs even though the pane is
-    // hook-authoritative. See `applyExplicitState`.
+    // answering, or a tool of agy's. The pane is working, but the reviewer may
+    // escalate to the human, or agy ask for a permission, and no hook reports
+    // that, so the screen scrape runs even though the pane is
+    // hook-authoritative. Lasts until the turn ends. See `applyExplicitState`.
     private var escalationWatch = false
     /// True only when the most recent state transition was a gated escalation
     /// from working to ready detected by `pollForBlockedState`.
@@ -62,9 +63,17 @@ final class AgentStateDetector {
     }
 
     /// Applies an explicit OSC 666 status report. Unknown tokens are ignored
-    /// (they don't flip the pane hook-authoritative).
-    func handleStatusToken(_ raw: String) {
+    /// (they don't flip the pane hook-authoritative). `decided`: cortlandd had
+    /// the report first and took it, so the screen here isn't asked.
+    func handleStatusToken(_ raw: String, decided: Bool = false) {
         guard let state = Self.state(fromStatus: raw) else { return }
+        // agy runs several tools at once: one of them starting or ending says
+        // nothing about the menu another has open. An answer (handleUserInput)
+        // has moved the pane on from ready already.
+        if !decided, state == .working, isAtAgyMenu {
+            escalationWatch = true
+            return
+        }
         applyExplicitState(state, escalating: Self.isGated(raw))
     }
 
@@ -72,8 +81,16 @@ final class AgentStateDetector {
     /// control socket rather than as an OSC 666 escape in the pane's output.
     /// It is the same report by another road (a hook with no controlling
     /// terminal can't write the escape), so it carries the same authority.
-    func handleStatusReport(_ state: AgentState) {
-        applyExplicitState(state)
+    /// `gated`: cortlandd says the session is (see `escalationWatch`).
+    func handleStatusReport(_ state: AgentState, gated: Bool = false) {
+        applyExplicitState(state, escalating: gated)
+    }
+
+    /// Needs you, with agy's menu on screen.
+    var isAtAgyMenu: Bool {
+        state == .ready && hasExplicitStatus
+            && AgentPromptMarkers.lineAnchored(in: TerminalText.normalize(readVisibleScreen?() ?? ""))
+                .contains(AgentPromptMarkers.agyMenu)
     }
 
     /// - Parameter escalating: the report was `gated` — see `escalationWatch`.
@@ -83,12 +100,12 @@ final class AgentStateDetector {
         agentDoneTimer?.invalidate()
         agentDoneTimer = nil
 
-        // A report that MOVES the state resolves the gated request one way or
-        // another (Stop, done, an escalation answered), so it disarms the watch.
-        // A same-state repeat — the busy the next tool call fires — leaves it
-        // running: the session is still under the machine reviewer.
+        // The end of the turn (Stop, done) disarms the watch. Until then there
+        // may be another question, whether the last was answered or the busy of
+        // the next tool call came: the session is still under the machine
+        // reviewer, or still agy's.
         let isSameState = state == self.state
-        escalationWatch = escalating || (escalationWatch && isSameState)
+        escalationWatch = escalating || (escalationWatch && (state == .working || state == .ready))
         notifyStateChange(state)
         // A gated report almost always arrives while the pane is already
         // .working, where notifyStateChange dedups and never reaches its polling
@@ -240,14 +257,16 @@ final class AgentStateDetector {
     }
 
     /// Takes on the state of an agent that was running before the app was, as
-    /// if it had been there all along: `onStateChange` is not called.
-    func recover(_ state: AgentState, hookAuthoritative: Bool) {
+    /// if it had been there all along: `onStateChange` is not called. `gated`:
+    /// see `escalationWatch`.
+    func recover(_ state: AgentState, hookAuthoritative: Bool, gated: Bool = false) {
         self.state = state
         hasExplicitStatus = hookAuthoritative
-        if state == .working, !hookAuthoritative {
+        escalationWatch = gated
+        if state == .working, !hookAuthoritative || gated {
             startBlockedPolling(suppressingVisiblePrompt: false)
-            scheduleDoneAfterQuietPeriod()
         }
+        if state == .working, !hookAuthoritative { scheduleDoneAfterQuietPeriod() }
     }
 
     /// The agent can't be heard for now, which says nothing about its state:
@@ -296,47 +315,8 @@ final class AgentStateDetector {
 
     // MARK: - Prompt/working heuristics
 
-    nonisolated private static var promptMarkers: [String] { AgentPromptMarkers.markers }
-
-    nonisolated private static var interactivePermissionPromptMarker: String {
-        AgentPromptMarkers.interactivePermissionPrompt
-    }
-
     nonisolated static func agentPromptMarkers(in output: String) -> Set<String> {
         AgentPromptMarkers.matching(in: output)
-    }
-
-    /// The same markers, but each must START a line of `output` once the chrome
-    /// a TUI frames its dialogs in is trimmed.
-    ///
-    /// An agent renders a prompt at the start of its own line; text that merely
-    /// CONTAINS a marker is text ABOUT the marker — a quoted literal
-    /// (`"allow command?",`), a diff line (`+    "allow command?"`), a grep hit.
-    /// This very file holds the markers as literals, so a pane reading it is the
-    /// worst case: the loose match would call that a question to the human.
-    nonisolated static func lineAnchoredAgentPromptMarkers(in output: String) -> Set<String> {
-        let lines = output.split(separator: "\n", omittingEmptySubsequences: false)
-            .map(trimmingPromptChrome)
-        func anyLineStarts(with prefix: String) -> Bool {
-            lines.contains { $0.hasPrefix(prefix) }
-        }
-        var matched = Set(promptMarkers.filter(anyLineStarts))
-        if anyLineStarts(with: "do you want to") && anyLineStarts(with: "1. yes") {
-            matched.insert(interactivePermissionPromptMarker)
-        }
-        return matched
-    }
-
-    /// Drops what a TUI puts to the LEFT of a prompt on its own line:
-    /// indentation and the box-drawing verticals its dialogs are framed in.
-    /// Nothing else — every other leading character is content that tells a
-    /// marker being ASKED from a marker being mentioned. Quoting and diff
-    /// punctuation (`"`, `+`, `-`, `>`) is the obvious case; so are the bullet
-    /// Codex renders transcript items with (`• Allow command?`), the ASCII pipe
-    /// a Markdown table row starts with (`| Allow command? |`), and `❯`.
-    nonisolated private static func trimmingPromptChrome(_ line: Substring) -> Substring {
-        let chrome: Set<Character> = [" ", "\t", "│", "┃", "║", "▌", "▏", "▎", "▍"]
-        return line.drop { chrome.contains($0) }
     }
 
     /// Heuristic "agent is working" signal for sessions WITHOUT the status hook
@@ -367,7 +347,7 @@ final class AgentStateDetector {
     /// agent is between outputs.
     private func visiblePromptMarkers(in normalized: String) -> Set<String> {
         escalationWatch
-            ? Self.lineAnchoredAgentPromptMarkers(in: normalized)
+            ? AgentPromptMarkers.lineAnchored(in: normalized)
             : Self.agentPromptMarkers(in: normalized)
     }
 
@@ -375,7 +355,7 @@ final class AgentStateDetector {
         stopBlockedPolling()
         if suppressingVisiblePrompt {
             let screen = TerminalText.normalize(readVisibleScreen?() ?? "")
-            suppressedPromptMarkers = visiblePromptMarkers(in: screen)
+            suppressedPromptMarkers = visiblePromptMarkers(in: screen).subtracting([AgentPromptMarkers.agyMenu])
         }
         blockedPollingTimer = Timer.scheduledTimer(withTimeInterval: blockedPollInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pollForBlockedState() }

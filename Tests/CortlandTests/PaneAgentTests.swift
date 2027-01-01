@@ -143,6 +143,14 @@ final class PaneAgentTests: XCTestCase {
         XCTAssertEqual(requests(1).map { $0["status"] as? String }, ["busy"])
     }
 
+    func testAnAgyToolIsGatedAndStillSaysWhatItDoes() throws {
+        try runHook("cortland-agent-status", "busy",
+                    payload: #"{"hookEventName":"PreToolUse","toolCall":{"id":"c1","name":"read_file"}}"#, under: ["agy"])
+        let sent = try XCTUnwrap(requests(1).first)
+        XCTAssertEqual(sent["status"] as? String, "gated")
+        XCTAssertEqual((sent["activity"] as? [String: Any])?["kind"] as? String, "read", "\(sent)")
+    }
+
     func testALaunchersProgramStillReports() throws {
         try runHook("cortland-agent-status", "done", payload: "{}", under: ["codex", "codex"], ownGroup: false)
         XCTAssertEqual(requests(1).map { $0["status"] as? String }, ["done"])

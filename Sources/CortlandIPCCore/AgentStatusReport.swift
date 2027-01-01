@@ -61,7 +61,8 @@ public enum AgentStatusReport {
     ///
     /// `gated` is the one status no hook config names: it is what `ready`
     /// becomes when a machine reviewer, not the human, is answering the
-    /// approval request (see `effectiveStatus(requested:environment:)`).
+    /// approval request (see `effectiveStatus(requested:environment:)`), and
+    /// what `busy` becomes when agy starts a tool (see `agyStatus`).
     public enum Status: String, Sendable, CaseIterable {
         case busy, ready, done, idle, gated
     }
@@ -130,18 +131,23 @@ public enum AgentStatusReport {
     /// What a status hook's argument means for agy's payload (protocol §7.5),
     /// which has no notification or permission hook to say so itself. A
     /// question agy puts to the person is a tool call, so the any-tool `busy`
-    /// hook sees it first and reports `ready`. agy's Stop with background work
+    /// hook sees it first and reports `ready`. Any other tool may need a
+    /// permission, which agy asks for after this hook and no hook reports, so it
+    /// is `gated`: working, but watch the screen. agy's Stop with background work
     /// still going (a background command, a subagent) isn't the end of the
     /// turn: agy resumes and stops again once that work ends. A stop on an
     /// error or a limit needs the person, not a "finished" notification. Any
     /// other payload, Claude's and Codex's included, leaves `requested` as is.
     public static func agyStatus(requested: Status, payload: [String: Any]) -> Status {
-        if requested == .busy,
-           let call = payload["toolCall"] as? [String: Any],
-           call["name"] as? String == "ask_question",
-           // PostToolUse means the question was answered: back to work.
-           payload["hookEventName"] as? String != "PostToolUse" {
-            return .ready
+        if requested == .busy {
+            let event = payload["hookEventName"] as? String
+            if let call = payload["toolCall"] as? [String: Any],
+               call["name"] as? String == "ask_question",
+               // PostToolUse means the question was answered: back to work.
+               event != "PostToolUse" {
+                return .ready
+            }
+            if event == "PreToolUse" { return .gated }
         }
         if requested == .done, let reason = payload["terminationReason"] {
             if let idle = payload["fullyIdle"] as? Bool, !idle { return .busy }

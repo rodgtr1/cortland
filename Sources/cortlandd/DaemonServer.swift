@@ -79,7 +79,8 @@ final class Session {
     var totalOutputBytes = 0
     /// Its first pid: a cursor from another session never resolves here.
     let generation: Int
-    /// Drawn on the first read of a pane no window shows; until a client attaches.
+    /// Drawn on the first read of a pane no window shows, until a client
+    /// attaches; and to see whether agy's menu is open (`agyMenuOpen`).
     var screen: ScreenReader?
     /// Whether the program asked for bracketed paste, for `pane_run` and mail.
     var pasteMode = BracketedPasteTracker()
@@ -100,7 +101,15 @@ final class Session {
     var hookAuthoritative = false
     /// `runsAgent` when a queue's lead was last looked at (`queueLeadSawState`).
     var ranAgent = false
-    var gated = false
+    /// Working, but its screen may come to show a question no hook reports: a
+    /// machine reviewer has an approval request, or agy runs a tool. Until the
+    /// turn ends (DaemonPromptWatch.swift).
+    var gated = false {
+        // A window reads its panes' screens itself: this one was only for the watch.
+        didSet { if oldValue, !gated, client != nil { screen = nil } }
+    }
+    /// Prompts on its screen when it was last answered: not new questions.
+    var answeredPrompts: Set<String> = []
     var staleHelper = false
     /// What its agent is doing, as its hooks say, and the queue item that's for
     /// (DaemonActivity.swift). Not kept over a takeover.
@@ -260,7 +269,8 @@ final class Session {
             telemetry: telemetry,
             logPath: logPath,
             agent: reportedAgent,
-            hasUnsentInput: hasUnsentInput ? true : nil
+            hasUnsentInput: hasUnsentInput ? true : nil,
+            gated: gated ? true : nil
         )
     }
 
@@ -352,6 +362,9 @@ final class DaemonServer {
     var lastAgentEventByPane: [String: [String: JSONValue]] = [:]
     var statusWaiters: [StatusWaiter] = []
     var outputWaiters: [OutputWaiter] = []
+    /// When gated sessions' screens are next looked at; nil while there are
+    /// none to watch (DaemonPromptWatch.swift).
+    var promptWatchAt: Int?
     var pendingPaneRuns: [PendingPaneRun] = []
     var pendingForwards: [Int: PendingForward] = [:]
     var nextForwardReqId = 1

@@ -8,8 +8,12 @@ import Foundation
 ///
 /// `cortlandd`'s queue adds an item's worktree there right before an agy
 /// session starts in it, **only when the repository's main checkout is already
-/// listed** (the same repository: no new trust), and removes only the entries
-/// Cortland added (tracked in `agy-trusted.json`) once their folder is gone.
+/// listed** (the same repository: no new trust). With it goes a
+/// `permissions.allow` rule for reading one file, the worktree's `.git`: agy
+/// asks before it reads any `.git`, and a worktree's is a single line naming
+/// its folder in the repository, where an agent looks when git fails. Only
+/// what Cortland added (tracked in `agy-trusted.json`) is removed, once the
+/// worktree's folder is gone.
 public enum AgyTrust {
     public enum Added: Equatable, Sendable {
         case added
@@ -20,6 +24,8 @@ public enum AgyTrust {
     }
 
     private static let listKey = "trustedWorkspaces"
+    private static let permissionsKey = "permissions"
+    private static let allowKey = "allow"
     private static let fileLock = NSLock()
     private static let homeLock = NSLock()
     nonisolated(unsafe) private static var testHomeOverride = ""
@@ -128,6 +134,55 @@ public enum AgyTrust {
         return removed
     }
 
+    /// The allow rule for reading `worktree`'s `.git` and nothing else. Nil for
+    /// a path that isn't absolute or has a character agy's rules use.
+    public static func gitFileRule(worktree: String) -> String? {
+        guard worktree.hasPrefix("/") else { return nil }
+        let path = clean(worktree)
+        let special = path.unicodeScalars.contains {
+            $0 == "(" || $0 == ")" || $0 == "*" || $0.properties.generalCategory == .control
+        }
+        return special ? nil : "read_file(\(path)/.git)"
+    }
+
+    /// Appends `rule` to `permissions.allow`, making either if missing. False,
+    /// with nothing changed, if it's there already or either is another type.
+    public static func addAllowRule(_ settings: inout [String: Any], rule: String) -> Bool {
+        var permissions: [String: Any] = [:]
+        if let raw = settings[permissionsKey] {
+            guard let object = raw as? [String: Any] else { return false }
+            permissions = object
+        }
+        var allow: [Any] = []
+        if let raw = permissions[allowKey] {
+            guard let list = raw as? [Any] else { return false }
+            allow = list
+        }
+        if allow.contains(where: { $0 as? String == rule }) { return false }
+        allow.append(rule)
+        permissions[allowKey] = allow
+        settings[permissionsKey] = permissions
+        return true
+    }
+
+    /// Removes each of `rules` from `permissions.allow`, keeping all others and
+    /// their order. Returns how many were removed.
+    @discardableResult
+    public static func removeAllowRules(_ settings: inout [String: Any], rules: [String]) -> Int {
+        guard var permissions = settings[permissionsKey] as? [String: Any],
+              let allow = permissions[allowKey] as? [Any] else { return 0 }
+        let kept = allow.filter { entry in
+            guard let rule = entry as? String else { return true }
+            return !rules.contains(rule)
+        }
+        let removed = allow.count - kept.count
+        if removed > 0 {
+            permissions[allowKey] = kept
+            settings[permissionsKey] = permissions
+        }
+        return removed
+    }
+
     // MARK: - File-level operations (thread-safe)
 
     private static func appendLog(_ log: inout String, _ line: String) {
@@ -187,6 +242,8 @@ public enum AgyTrust {
         return data
     }
 
+    /// Each entry is `{"path", "added"}`, with `rule` if Cortland added that
+    /// allow rule, and `trusted: false` if it added only the rule.
     private static func loadLedger(path: String) -> [[String: Any]] {
         guard let data = FileManager.default.contents(atPath: path),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -202,9 +259,9 @@ public enum AgyTrust {
         return saveAtomic(data, to: path)
     }
 
-    /// Trusts `worktree` for agy if `mainCheckout` is already trusted, recording
-    /// it in Cortland's ledger once `settings.json` is saved. Returns true if
-    /// `worktree` is now trusted.
+    /// Trusts `worktree` for agy if `mainCheckout` is already trusted, and allows
+    /// reading its `.git`, recording what was added in Cortland's ledger once
+    /// `settings.json` is saved. Returns true if `worktree` is now trusted.
     @discardableResult
     public static func trustWorktree(
         mainCheckout: String,
@@ -226,9 +283,10 @@ public enum AgyTrust {
             return false
         }
         let wt = clean(worktree)
+        let trusted: Bool
         switch addTrusted(&obj, mainCheckout: mainCheckout, worktree: wt) {
         case .alreadyThere:
-            return true
+            trusted = false
         case .noList:
             appendLog(&log, "agy trust: \(sPath) has no trustedWorkspaces list; left alone")
             return false
@@ -239,30 +297,37 @@ public enum AgyTrust {
             appendLog(&log, "agy trust: \(mainCheckout) or \(wt) isn't an absolute path; left alone")
             return false
         case .added:
-            break
+            trusted = true
         }
+        var addedRule: String?
+        if let rule = gitFileRule(worktree: wt), addAllowRule(&obj, rule: rule) { addedRule = rule }
+        guard trusted || addedRule != nil else { return true }
         guard let bytes = encodeJSON(obj) else {
             appendLog(&log, "agy trust: couldn't encode \(sPath)")
-            return false
+            return !trusted
         }
         let saveErr = saveAtomic(bytes, to: sPath)
         if !saveErr.isEmpty {
             appendLog(&log, "agy trust: \(saveErr)")
-            return false
+            return !trusted
         }
         // Record only after settings.json succeeded.
-        ledger.append(["path": wt, "added": Int64(Date().timeIntervalSince1970 * 1000)])
+        var entry: [String: Any] = ["path": wt, "added": Int64(Date().timeIntervalSince1970 * 1000)]
+        if !trusted { entry["trusted"] = false }
+        if let addedRule { entry["rule"] = addedRule }
+        ledger.append(entry)
+        let what = trusted ? "trusted \(wt) (its main checkout is)" : "allowed reading \(wt)/.git"
         let ledgerErr = saveLedger(ledger, path: lPath)
         if !ledgerErr.isEmpty {
-            appendLog(&log, "agy trust: trusted \(wt) but couldn't record it as Cortland's (\(ledgerErr)); it stays trusted")
+            appendLog(&log, "agy trust: \(what) but couldn't record it as Cortland's (\(ledgerErr)); it stays")
             return true
         }
-        appendLog(&log, "agy trust: trusted \(wt) (its main checkout is)")
+        appendLog(&log, "agy trust: \(what)")
         return true
     }
 
-    /// Untrusts entries Cortland added whose worktree folder no longer exists.
-    /// Never touches entries added by the user.
+    /// Takes out the trust and rules Cortland added for worktrees whose folder
+    /// no longer exists. Never touches entries added by the user.
     public static func forgetGone(log: inout String) {
         fileLock.lock()
         defer { fileLock.unlock() }
@@ -272,21 +337,26 @@ public enum AgyTrust {
         guard !ledger.isEmpty else { return }
 
         var kept: [[String: Any]] = []
-        var gone: [String] = []
+        var gone = false
+        var untrust: [String] = []
+        var rules: [String] = []
         for entry in ledger {
             guard let p = entry["path"] as? String, !p.isEmpty else { continue }
             if FileManager.default.fileExists(atPath: p) {
                 kept.append(entry)
-            } else {
-                gone.append(p)
+                continue
             }
+            gone = true
+            if entry["trusted"] as? Bool ?? true { untrust.append(p) }
+            if let rule = entry["rule"] as? String { rules.append(rule) }
         }
-        guard !gone.isEmpty else { return }
+        guard gone else { return }
 
         let sPath = settingsPath()
         let loaded = loadJSONObject(at: sPath)
         if var obj = loaded.obj {
-            if removeTrusted(&obj, paths: gone) > 0, let bytes = encodeJSON(obj) {
+            let removed = removeTrusted(&obj, paths: untrust) + removeAllowRules(&obj, rules: rules)
+            if removed > 0, let bytes = encodeJSON(obj) {
                 let err = saveAtomic(bytes, to: sPath)
                 if !err.isEmpty {
                     appendLog(&log, "agy trust: \(err)")
@@ -302,6 +372,11 @@ public enum AgyTrust {
             appendLog(&log, "agy trust: \(ledgerErr)")
             return
         }
-        appendLog(&log, "agy trust: untrusted \(gone.joined(separator: ", ")) (removed)")
+        if !untrust.isEmpty {
+            appendLog(&log, "agy trust: untrusted \(untrust.joined(separator: ", ")) (removed)")
+        }
+        if !rules.isEmpty {
+            appendLog(&log, "agy trust: took out \(rules.joined(separator: ", ")) (removed)")
+        }
     }
 }

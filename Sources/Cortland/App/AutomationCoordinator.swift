@@ -1101,7 +1101,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                     if let stateStr = entry["state"]?.stringValue,
                        let st = AgentState(rawValue: stateStr) {
                         applyDaemonState(st, at: entry["changedAtMs"], to: vc) {
-                            $0.applyDaemonAgentState(st, hookAuthoritative: entry["hookAuthoritative"]?.boolValue ?? false)
+                            $0.applyDaemonAgentState(st, hookAuthoritative: entry["hookAuthoritative"]?.boolValue ?? false,
+                                                     gated: entry["gated"]?.boolValue ?? false)
                         }
                     }
                     if entry["hasUnsentInput"]?.boolValue == true {
@@ -1192,10 +1193,13 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         case "agent_state":
             // OSC 666 sequences in PTY output are already parsed locally
             // by TerminalViewController; don't double-apply them from StateEvent.
-            if event["source"]?.stringValue == "osc" { return }
+            // But one the pane ignored, for an agy menu on its screen that
+            // cortlandd saw go, counts.
+            let isOSC = event["source"]?.stringValue == "osc"
             guard let paneStr = event["paneId"]?.stringValue,
                   let paneID = UUID(uuidString: paneStr),
-                  let vc = automationPane(id: paneID)?.pane.terminalViewController else { return }
+                  let vc = automationPane(id: paneID)?.pane.terminalViewController,
+                  !isOSC || vc.isAtAgyMenu else { return }
             if event["staleHelper"]?.boolValue == true {
                 let version = event["protocolVersion"]?.intValue ?? AgentStatusReport.legacyProtocolVersion
                 vc.noteStaleAgentStatusHelper(reportedVersion: version)
@@ -1203,10 +1207,11 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             let stateObj = event["agentState"]?.objectValue
             let st = stateObj?["state"]?.stringValue.flatMap(AgentState.init(rawValue:))
             if let rawToken = event["token"]?.stringValue, !rawToken.isEmpty {
-                applyDaemonState(st, at: stateObj?["changedAtMs"], to: vc) { $0.applyAgentStatusReport(token: rawToken) }
+                applyDaemonState(st, at: stateObj?["changedAtMs"], to: vc) { $0.applyAgentStatusReport(token: rawToken, decided: true) }
             } else if let st {
                 applyDaemonState(st, at: stateObj?["changedAtMs"], to: vc) {
-                    $0.applyDaemonAgentState(st, hookAuthoritative: stateObj?["hookAuthoritative"]?.boolValue ?? true)
+                    $0.applyDaemonAgentState(st, hookAuthoritative: stateObj?["hookAuthoritative"]?.boolValue ?? true,
+                                             gated: stateObj?["gated"]?.boolValue ?? false)
                 }
             }
 

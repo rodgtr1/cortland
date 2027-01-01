@@ -507,6 +507,7 @@ extension DaemonServer {
 
         // 4. wait_output deadlines on panes no window shows.
         expireOutputWaiters(at: t)
+        watchGatedScreens(at: t)
 
         // 5. Parked approval client hangup checks.
         if !parkedApprovals.isEmpty, t - lastHangupCheckAt >= Self.hangupCheckIntervalMs {
@@ -541,6 +542,7 @@ extension DaemonServer {
         for waiter in statusWaiters {
             waits.append(waiter.deadlineAt - t)
         }
+        if let promptWatchAt { waits.append(promptWatchAt - t) }
         if !parkedApprovals.isEmpty {
             waits.append(Self.hangupCheckIntervalMs - (t - lastHangupCheckAt))
         }
@@ -699,7 +701,6 @@ extension DaemonServer {
             guard let session = (!sid.isEmpty ? sessions[sid] : nil) ?? findSession(paneId: pid),
                   session.gated,
                   session.agentState == .working else { return }
-            session.gated = false
             transitionAgentState(session, to: .ready, hookAuthoritative: true)
         case "ipc_event":
             // Window-originated events (e.g. `command` from OSC 133, or agent_state
@@ -902,12 +903,24 @@ extension DaemonServer {
     ) {
         guard let state = AgentStatusTokens.state(fromStatus: raw) else { return }
         if state == .working { session.networkTurn.agentBusy() }
+        let isGatedToken = AgentStatusTokens.isGated(raw)
+        // agy runs several tools at once: one of them starting or ending says
+        // nothing about the menu another has open. An answer
+        // (handleSessionInput) has moved it on from ready already.
+        if state == .working, session.agentState == .ready, session.hookAuthoritative,
+           isGatedToken || session.gated, agyMenuOpen(session) {
+            session.gated = true
+            // The window reads what comes in the output itself.
+            if !fromOutput { pushAgentState(session) }
+            return
+        }
         let previous = session.agentState
         let changed = session.agentState != state
         session.hookAuthoritative = true
         session.promptTail = Data()
-        let isGatedToken = AgentStatusTokens.isGated(raw)
-        session.gated = isGatedToken || (session.gated && !changed)
+        if changed, state == .working { notePromptsAnswered(session) }
+        // Until the turn ends, there may be another question.
+        session.gated = isGatedToken || (session.gated && (state == .working || state == .ready))
         if changed {
             session.agentState = state
             session.agentStateChangedAtMs = currentEpochMs()
@@ -1001,7 +1014,9 @@ extension DaemonServer {
         session.hookAuthoritative = hookAuthoritative
         guard session.agentState != newState else { return }
         let previous = session.agentState
-        session.gated = false
+        if newState == .working { notePromptsAnswered(session) }
+        // One tool can ask twice: the watch outlasts an answer, not the turn.
+        if newState == .done || newState == .idle { session.gated = false }
         session.agentState = newState
         session.agentStateChangedAtMs = atMs ?? currentEpochMs()
 
@@ -1021,11 +1036,14 @@ extension DaemonServer {
         activitySawState(session, to: newState)
         proofSawState(session, from: previous, to: newState)
         queueLeadSawState(session)
+        pushAgentState(session)
+    }
 
+    private func pushAgentState(_ session: Session) {
         pushStateEvent([
             "kind": .string("agent_state"),
             "sessionId": .string(session.id),
-            "paneId": .string(pid),
+            "paneId": .string(session.paneId),
             "agentState": .object(agentStateJSON(for: session)),
         ])
     }
@@ -1037,6 +1055,7 @@ extension DaemonServer {
             "hookAuthoritative": .bool(session.hookAuthoritative),
             "staleHelper": .bool(session.staleHelper),
         ]
+        if session.gated { obj["gated"] = .bool(true) }
         if !session.name.isEmpty { obj["name"] = .string(session.name) }
         if !session.tabId.isEmpty { obj["tabId"] = .string(session.tabId) }
         if !session.tabTitle.isEmpty { obj["tabTitle"] = .string(session.tabTitle) }
