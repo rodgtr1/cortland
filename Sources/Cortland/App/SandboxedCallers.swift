@@ -111,10 +111,10 @@ extension AutomationCoordinator {
         case .agentIdle: return refuse("agent_idle")
         case .verifyRun(let ref, let wait): return pane(ref ?? own, mayDrive) { .verifyRun(paneID: $0, wait: wait) }
 
-        case .newTab(let cwd):
+        case .newTab(let cwd, let command):
             let fallback = automationPane(id: caller.paneID)?.pane.resolvedWorkingDirectory() ?? ""
             return directory(for: caller, requested: cwd, fallback: fallback)
-                .map { .newTab(cwd: $0) }
+                .map { .newTab(cwd: $0, command: command) }
         case .showDiff(let paneID, let path, _, _):
             guard let paneID, mayDrive(caller, paneID) else { return .failure(.init(SandboxCaller.paneRefusal)) }
             guard SandboxCaller.mayShow(path, from: caller.sandbox, paneID: paneID.uuidString,

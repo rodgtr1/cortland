@@ -1353,6 +1353,25 @@ sys.exit(1)
         XCTAssertEqual(try nextStep(repo, f.id)["action"] as? String, "start_fix")
     }
 
+    /// As the phone starts it, with `new_tab`'s `exec`: another fix goes to its
+    /// pane, before its agent has reported and after.
+    func testAFixStartedByACommandLineIsFound() throws {
+        try startDaemon()
+        let repo = try makeRepo()
+        let f = try startedFix(repo)
+        let brief = Queue.fixBrief(unit: f.id, title: "t", prUrl: "", branch: f.branch, commit: f.commit, target: "main",
+                                   targetCommit: "", files: [], failed: [], hasCI: true, hasChecks: true)
+        let pane = try spawnPane(["-c", "import time; time.sleep(600)"],
+                                 argv: ["/bin/sh", "-c", "cd '\(f.dir.path)' && exec 'claude' '\(brief)'"], cwd: f.dir)
+        func found() throws -> String? { (try startFix(repo, f.id)["result"] as? [String: Any])?["pane"] as? String }
+        XCTAssertEqual(try found(), pane, "before its first report")
+        for status in ["ready", "busy", "done"] {
+            let told = try control(["action": "agent_status", "pane_id": pane, "status": status, "protocol_version": 2])
+            XCTAssertEqual(told["ok"] as? Bool, true, "\(told)")
+            XCTAssertEqual(try found(), pane, status)
+        }
+    }
+
     // MARK: - Fix conflicts and Repair PR, which Fix with an agent replaced
 
     /// Items those buttons added before they went, in review: still held for,

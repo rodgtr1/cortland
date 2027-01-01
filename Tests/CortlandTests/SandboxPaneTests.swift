@@ -458,7 +458,11 @@ final class SandboxWindowSplitTests: XCTestCase {
         var activeAutomationTabID: UUID? { tabController.activeTab?.id }
         var telemetryRates: [String: TelemetryRate] { [:] }
         func automationSplitController(forTab tabID: UUID) -> PaneSplitController? { tabController.splitController(forTab: tabID) }
-        func automationCreateNewTab(workingDirectory: String?) {}
+        // As MainWindowController does.
+        func automationCreateNewTab(workingDirectory: String?) { tabController.createNewTab(workingDirectory: workingDirectory) }
+        func automationCreateNewTab(workingDirectory: String?, command: [String]?, sandbox: PaneSandboxChoice) {
+            tabController.createNewTab(workingDirectory: workingDirectory, command: command, sandbox: sandbox)
+        }
         func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],
                                          sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)? {
             tabController.openBackgroundTab(title: title, workingDirectory: workingDirectory, command: command, sandbox: sandbox)
@@ -526,6 +530,65 @@ final class SandboxWindowSplitTests: XCTestCase {
         all.forEach { $0.terminalViewController?.loadViewIfNeeded() }
         XCTAssertGreaterThan(front.panes.count, 1, "a program's own split opens")
         XCTAssertEqual(all.filter(opensFiles).map(\.id), [boxed.id])
+    }
+
+    /// `new_tab` as cortlandd forwards it: its command line runs in the new tab,
+    /// and in the caller's own sandbox when it has one.
+    func testANewTabRunsItsCommandLine() throws {
+        try fixture.makeRepository()
+        let tabs = TabsHost()
+        let coordinator = AutomationCoordinator(host: tabs)
+        let client = DaemonControlClient()
+        coordinator.attachDaemonControlClient(client) {}
+        defer {
+            coordinator.detachDaemonControlClient()
+            tabs.tabController.tabs.flatMap(\.panes).forEach { $0.shutdown() }
+        }
+        func ask(_ fields: [String: JSONValue], from caller: UUID? = nil) {
+            client.onForwardRequest?(ForwardRequestMessage(
+                reqId: 1, restricted: caller != nil, peerPid: 1, callerPane: caller?.uuidString,
+                request: fields.merging(["action": .string("new_tab"), "cwd": .string(fixture.workspace)]) { old, _ in old }))
+            RunLoop.main.run(until: Date() + 0.1)
+        }
+        func terminal() throws -> TerminalViewController {
+            let terminal = try XCTUnwrap(tabs.tabController.activeTab?.panes.first?.terminalViewController)
+            terminal.loadViewIfNeeded()
+            terminal.view.layoutSubtreeIfNeeded()
+            return terminal
+        }
+
+        // What it was given and where it ran, from the program itself.
+        let brief = String(repeating: "It's broken:\n\tsee \"greet.txt\" and $HOME.\n", count: 150) + "End"
+        let quoted = "'" + brief.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
+        ask(["exec": .string("pwd -P > where; printf %s \(quoted) > got.tmp; mv got.tmp got; exec sleep 60")])
+        XCTAssertEqual(tabs.tabController.tabs.count, 1)
+        XCTAssertTrue(try terminal().startedWithCommand)
+        let deadline = Date() + 15
+        while fixture.read(fixture.workspace + "/got") == nil, Date() < deadline { RunLoop.main.run(until: Date() + 0.05) }
+        XCTAssertEqual(fixture.read(fixture.workspace + "/got"), brief)
+        XCTAssertEqual(fixture.read(fixture.workspace + "/where"), Sandbox.realPath(fixture.workspace) + "\n")
+
+        for shell: [String: JSONValue] in [[:], ["exec": .string("")]] {
+            ask(shell)
+            XCTAssertFalse(try terminal().startedWithCommand)
+        }
+        XCTAssertEqual(tabs.tabController.tabs.count, 3)
+
+        ask(["exec": .string(String(repeating: "x", count: 32_769))])
+        XCTAssertEqual(tabs.tabController.tabs.count, 3, "too long")
+
+        // From a sandboxed pane.
+        tabs.tabController.createNewTab(workingDirectory: fixture.workspace, command: ["/bin/sleep", "60"],
+                                        sandbox: PaneSandboxChoice(sandboxed: true, allowNetwork: false))
+        let sandbox = try XCTUnwrap(terminal().sandbox)
+        let caller = try XCTUnwrap(tabs.tabController.activeTab?.panes.first).id
+        ask(["exec": .string("exec sleep 60")], from: caller)
+        XCTAssertEqual(tabs.tabController.tabs.count, 5)
+        XCTAssertNotEqual(tabs.tabController.activeTab?.panes.first?.id, caller)
+        XCTAssertTrue(try terminal().startedWithCommand)
+        XCTAssertEqual(try terminal().sandbox?.withoutRules, sandbox.withoutRules)
+        ask(["exec": .string("exec sleep 60"), "cwd": .string(fixture.home)], from: caller)
+        XCTAssertEqual(tabs.tabController.tabs.count, 5, "outside its workspace")
     }
 
     func testASplitStartsSandboxedWhenAsked() throws {

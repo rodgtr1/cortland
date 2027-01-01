@@ -16,6 +16,8 @@ nonisolated struct IPCCommand: Codable, Sendable {
     let direction: String?
     let focus: Bool?
     let command: [String]?
+    /// `new_tab`: a command line for the new tab, run by /bin/sh.
+    var exec: String? = nil
     let text: String?
     let key: String?
     let source: String?
@@ -77,7 +79,7 @@ nonisolated struct IPCCommand: Codable, Sendable {
     var wait: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief, headless, wait, accepted, remember, sandbox
+        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief, headless, wait, accepted, remember, sandbox, exec
         case sandboxNetwork = "sandbox_network"
         case doneWhen = "done_when"
         case paneID = "pane_id"
@@ -99,6 +101,7 @@ nonisolated struct IPCCommand: Codable, Sendable {
         direction = try c.decodeIfPresent(String.self, forKey: .direction)
         focus = try c.decodeIfPresent(Bool.self, forKey: .focus)
         command = try c.decodeIfPresent([String].self, forKey: .command)
+        exec = try c.decodeIfPresent(String.self, forKey: .exec)
         text = try c.decodeIfPresent(String.self, forKey: .text)
         key = try c.decodeIfPresent(String.self, forKey: .key)
         source = try c.decodeIfPresent(String.self, forKey: .source)
@@ -510,7 +513,7 @@ nonisolated struct TaskCommand: Sendable {
 
 nonisolated enum IPCCommandType {
     case ping
-    case newTab(cwd: String?)
+    case newTab(cwd: String?, command: [String]?)
     case showDiff(paneID: UUID?, path: String, old: String, new: String)
     case agentReady
     case agentBusy
@@ -591,7 +594,11 @@ nonisolated enum IPCCommandType {
         case "ping":
             return .command(.ping)
         case "new_tab":
-            return .command(.newTab(cwd: command.cwd.flatMap(Self.validatedDirectory)))
+            let exec = command.exec ?? ""
+            // UTF-16 units, as Linux counts them.
+            guard exec.utf16.count <= 32_768 else { return .invalidArguments }
+            return .command(.newTab(cwd: command.cwd.flatMap(Self.validatedDirectory),
+                                    command: exec.isEmpty ? nil : ["/bin/sh", "-c", exec]))
         case "show_diff":
             guard let path = command.path,
                   let old = command.old,
