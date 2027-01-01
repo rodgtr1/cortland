@@ -423,6 +423,43 @@ final class WorkerShimTests: XCTestCase {
         }
     }
 
+    func testTheOpenShimOpensOnlyWebLinks() throws {
+        let root = fm.temporaryDirectory.appendingPathComponent("sk-open-shim-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        try ShellIntegration.installSandboxShims(home: root)
+        try fm.createDirectory(atPath: root + "/bin", withIntermediateDirectories: true)
+        try "#!/bin/sh\nprintf '<%s>' \"$@\"\nexit 3\n".write(toFile: root + "/bin/cortland-ctl", atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root + "/bin/cortland-ctl")
+        func run(_ arguments: [String], bin: String = "/bin") throws -> (status: Int32, output: String, error: String) {
+            let process = Process(), pipe = Pipe(), errors = Pipe()
+            process.executableURL = URL(fileURLWithPath: PaneLaunch.sandboxShimDirectoryPath(home: root) + "/open")
+            process.arguments = arguments
+            process.environment = ["PATH": "\(PaneLaunch.sandboxShimDirectoryPath(home: root)):\(root)\(bin):/usr/bin:/bin"]
+            process.standardOutput = pipe
+            process.standardError = errors
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile(), said = errors.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (process.terminationStatus, String(decoding: data, as: UTF8.self), String(decoding: said, as: UTF8.self))
+        }
+        let link = "https://example.com/a?b=c&d=$(x) y"
+        for arguments in [[link], ["-g", link], ["-u", link], ["-g", "-u", link]] {
+            let got = try run(arguments)
+            XCTAssertEqual(got.output, "<open-url><\(link)>", "\(arguments)")
+            XCTAssertEqual(got.status, 3, "cortland-ctl's own")
+        }
+        XCTAssertEqual(try run(["HTTP://example.com"]).output, "<open-url><HTTP://example.com>")
+        for arguments in [["/etc/hosts"], ["file.txt"], ["."], ["-a", "Terminal"], [], ["-g"], ["-g", "/etc/hosts"], ["-a", "Safari", link],
+                          [link, link], ["file:///etc/hosts"], ["mailto:a@example.com"], ["-R", link]] {
+            let got = try run(arguments)
+            XCTAssertEqual(got.status, 1, "\(arguments)")
+            XCTAssertEqual(got.output, "")
+            XCTAssertEqual(got.error, "open: a sandboxed pane can open only web links (http and https). "
+                + "Open anything else from an ordinary pane.\n")
+        }
+        XCTAssertEqual(try run([link], bin: "/none").status, 127)
+    }
+
     /// A pane without a shim dir (unset/empty env) must still exec the argv.
     func testLaunchScriptWorksWithoutShimDir() throws {
         let fixture = try makeFixture(mode: "review")

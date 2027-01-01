@@ -196,6 +196,10 @@ public struct Sandbox: Sendable {
         // outside would run.
         for path in Set(agentFoldersInHome + agentConfigFolders).sorted() { lines.append("(deny file-write-create (literal \(Self.quoted(path))))") }
         lines.append("(deny mach-lookup (global-name-regex #\"\(Self.keychainServices)\"))")
+        // Launch Services starts apps outside the sandbox, whatever asks it to
+        // (`open`, NSWorkspace, AppleScript), and its database says which app opens what.
+        lines.append("(deny lsopen)")
+        lines.append("(deny mach-lookup (global-name \"com.apple.lsd.modifydb\"))")
         // Only what this sandbox started can be stopped from in here. Another
         // sandbox isn't the same one, even with the same rules: not another
         // pane's in this folder, nor this pane's checks.

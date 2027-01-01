@@ -67,7 +67,7 @@ enum ShellIntegration {
 
     /// Writes (or refreshes) the shims only sandboxed panes and their checks use.
     static func installSandboxShims(home: String = NSHomeDirectory()) throws {
-        try write([("swift", swiftShim)], to: URL(fileURLWithPath: PaneLaunch.sandboxShimDirectoryPath(home: home)))
+        try write([("swift", swiftShim), ("open", openShim)], to: URL(fileURLWithPath: PaneLaunch.sandboxShimDirectoryPath(home: home)))
     }
 
     private static func write(_ shims: [(String, String)], to directory: URL) throws {
@@ -437,6 +437,29 @@ case "$1" in
         exec "$real" "$command" --disable-sandbox "$@" ;;
 esac
 exec "$real" "$@"
+"""#
+
+    /// PATH shim for `open` in sandboxed panes and their checks, which can't
+    /// open anything themselves: Cortland opens web links for them.
+    static let openShim = #"""
+#!/bin/sh
+# Cortland sandbox shim (open), written and refreshed by Cortland at launch.
+# A sandboxed pane can't start apps. Cortland opens its web links.
+while [ $# -gt 1 ]; do
+    case "$1" in
+        -g|-u) shift ;;
+        *) break ;;
+    esac
+done
+if [ $# -eq 1 ]; then
+    case "$1" in
+        [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*)
+            ctl=$(command -v cortland-ctl) || { echo "cortland-ctl: command not found" >&2; exit 127; }
+            exec "$ctl" open-url "$1" ;;
+    esac
+fi
+echo "open: a sandboxed pane can open only web links (http and https). Open anything else from an ordinary pane." >&2
+exit 1
 """#
 
     // MARK: - Worker shim contents

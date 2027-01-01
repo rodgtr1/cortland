@@ -142,6 +142,37 @@ final class SandboxTests: XCTestCase {
         XCTAssertFalse(result.output.contains("sandbox_apply"), result.output)
     }
 
+    private static let noApps = "(deny lsopen)\n(deny mach-lookup (global-name \"com.apple.lsd.modifydb\"))\n"
+
+    /// No app starts from a pane, nor from its checks or a disposable worktree's,
+    /// whatever its network.
+    func testNoProfileStartsApps() throws {
+        try fixture.makeRepository()
+        let linked = try fixture.makeWorktree()
+        for hosts in [nil, ["a.test"]] as [[String]?] {
+            for network in [true, false] {
+                var config = SandboxConfig()
+                config.allowNetwork = network
+                config.allowHosts = hosts
+                let pane = PaneLaunch.build(PaneLaunch.Request(
+                    paneID: UUID().uuidString, shell: "/bin/zsh", startDirectory: fixture.workspace, homeDirectory: fixture.home,
+                    baseEnvironment: ["TMPDIR=\(fixture.userFolder)/T"], socketPath: fixture.controlSocket, approvalMode: .ask,
+                    approvalModeFilePath: fixture.home + "/approval-mode",
+                    sandbox: .init(config: config, daemonSocketPath: fixture.daemonSocket)))
+                let checks = try XCTUnwrap(Verify.Confinement.of(
+                    root: fixture.workspace, own: pane.sandbox, panes: [], config: config, home: fixture.home,
+                    controlSocketPath: fixture.controlSocket, daemonSocketPath: fixture.daemonSocket).get())
+                let disposable = try Verify.Confinement.ofWorktree(
+                    linked, config: config, home: fixture.home, environment: [:],
+                    controlSocketPath: fixture.controlSocket, daemonSocketPath: fixture.daemonSocket).get()
+                for profile in [pane.args[1], checks.profile, disposable.profile] {
+                    XCTAssertTrue(profile.contains(Self.noApps), profile)
+                    XCTAssertFalse(profile.contains("(allow lsopen"), profile)
+                }
+            }
+        }
+    }
+
     func testAPlainRepository() throws {
         try fixture.makeRepository()
         let (home, work) = (fixture.home, fixture.workspace)
@@ -185,6 +216,7 @@ final class SandboxTests: XCTestCase {
         }
         XCTAssertTrue(text.contains("(deny mach-lookup (global-name-regex #\"^com\\.apple\\.(SecurityServer|"), text)
         XCTAssertTrue(text.contains("(deny signal)\n(allow signal (target self) (target same-sandbox) (target children))\n"), text)
+        XCTAssertTrue(text.contains(Self.noApps), text)
         XCTAssertFalse(text.contains("(deny network*)"))
         XCTAssertTrue(text.hasSuffix("(deny network-outbound (literal \"\(fixture.daemonSocket)\"))\n"), text)
     }

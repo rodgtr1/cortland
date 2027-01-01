@@ -1181,6 +1181,116 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertEqual(result.output, denied.map { "\($0) 1100\n" }.joined() + "com.apple.trustd.agent 0\n")
     }
 
+    /// An app that only leaves a file behind. Each is opened by its path, and
+    /// taken out of Launch Services again: neither a link nor a file type of its
+    /// own, which could raise a dialog.
+    private func makeApp(_ name: String) throws -> String {
+        let app = fixture.root + "/\(name).app", program = app + "/Contents/MacOS/\(name)"
+        try fixture.write("""
+        #include <stdio.h>
+        int main(void) { FILE *f = fopen("\(fixture.root)/\(name).ran", "w"); if (f) fclose(f); return 0; }
+        """, to: fixture.root + "/\(name).c")
+        try fixture.write("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>test.cortland.\((fixture.root as NSString).lastPathComponent).\(name)</string>
+        <key>CFBundleExecutable</key><string>\(name)</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+        <key>LSBackgroundOnly</key><true/>
+        </dict></plist>
+        """, to: app + "/Contents/Info.plist")
+        try fixture.makeFolder((program as NSString).deletingLastPathComponent)
+        for command in [["/usr/bin/cc", "-o", program, fixture.root + "/\(name).c"], ["/usr/bin/codesign", "-s", "-", app]] {
+            let made = try fixture.run(command)
+            XCTAssertEqual(made.status, 0, made.output)
+        }
+        return app
+    }
+
+    func testNoAppStartsAndNoneIsRegistered() throws {
+        let register = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        let known = try makeApp("known"), unknown = try makeApp("unknown"), tool = fixture.root + "/start"
+        try fixture.write("""
+        #import <AppKit/AppKit.h>
+        int main(int count, char **names) { @autoreleasepool {
+            NSURL *url = [NSURL fileURLWithPath:@(names[2])];
+            __block long code = 0;
+            if (names[1][0] == 'l') { code = LSOpenCFURLRef((__bridge CFURLRef)url, NULL); }
+            else if (names[1][0] == 'r') { code = LSRegisterURL((__bridge CFURLRef)url, true); }
+            else {
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                [NSWorkspace.sharedWorkspace openApplicationAtURL:url configuration:[NSWorkspaceOpenConfiguration configuration]
+                    completionHandler:^(NSRunningApplication *app, NSError *error) {
+                        NSError *cause = error.userInfo[NSUnderlyingErrorKey] ?: error;
+                        code = cause.code;
+                        dispatch_semaphore_signal(done);
+                    }];
+                if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC))) code = 1;
+            }
+            printf("%ld\\n", code);
+            return code != 0;
+        } }
+        """, to: tool + ".m")
+        let built = try fixture.run(["/usr/bin/cc", "-fobjc-arc", "-framework", "AppKit", "-framework", "CoreServices", "-o", tool, tool + ".m"])
+        XCTAssertEqual(built.status, 0, built.output)
+        func unregister(_ app: String) { _ = try? fixture.run([register, "-u", app]) }
+        defer { [known, unknown].forEach(unregister) }
+
+        func isRegistered(_ app: String) throws -> Bool {
+            let dump = try fixture.run([register, "-dump"]).output
+            XCTAssertTrue(dump.contains("/Safari.app"), "it lists apps")
+            return dump.contains(app)
+        }
+        func ran(_ app: String) -> String { app.replacingOccurrences(of: ".app", with: ".ran") }
+        func started(_ app: String, within seconds: TimeInterval) -> Bool {
+            let deadline = Date() + seconds
+            while Date() < deadline {
+                if FileManager.default.fileExists(atPath: ran(app)) { return true }
+                usleep(50_000)
+            }
+            return false
+        }
+        let inside = ["/usr/bin/sandbox-exec", "-p", fixture.sandbox().profile]
+        let ways = [["/usr/bin/open", "-g"], [tool, "workspace"], [tool, "ls"]]
+
+        let added = try fixture.run([register, "-f", known])
+        XCTAssertEqual(added.status, 0, added.output)
+        XCTAssertTrue(try isRegistered(known))
+        for app in [known, unknown] {
+            for way in ways {
+                let result = try fixture.run(inside + way + [app])
+                XCTAssertNotEqual(result.status, 0, "\(way) \(app)")
+                XCTAssertTrue(result.output.contains("-54"), "denied, not something else: \(result.output)")
+            }
+        }
+        XCTAssertFalse(started(known, within: 2))
+        XCTAssertFalse(started(unknown, within: 0.1))
+        XCTAssertFalse(try isRegistered(unknown), "nor added by opening it")
+
+        _ = try fixture.run(inside + [register, "-f", unknown])
+        XCTAssertNotEqual(try fixture.run(inside + [tool, "register", unknown]).status, 0)
+        XCTAssertFalse(try isRegistered(unknown))
+
+        // The same, outside.
+        for app in [known, unknown] {
+            for way in ways {
+                if app == unknown { unregister(app) }
+                let result = try fixture.run(way + [app])
+                XCTAssertEqual(result.status, 0, result.output)
+                XCTAssertTrue(started(app, within: 15), "\(way) \(app)")
+                try FileManager.default.removeItem(atPath: ran(app))
+                usleep(500_000)  // it has ended
+            }
+        }
+        for add in [[register, "-f"], [tool, "register"]] {
+            unregister(unknown)
+            XCTAssertFalse(try isRegistered(unknown))
+            let result = try fixture.run(add + [unknown])
+            XCTAssertEqual(result.status, 0, result.output)
+            XCTAssertTrue(try isRegistered(unknown))
+        }
+    }
+
     func testTheNetwork() throws {
         // Listening is enough: connections wait to be accepted.
         let tcp = socket(AF_INET, SOCK_STREAM, 0)

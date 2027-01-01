@@ -310,6 +310,9 @@ struct CortlandCtl {
             if args.count == 2 { request["pane_id"] = args[1] }
             return request
         case "attention": return ["action": "focus_attention"]
+        case "open-url":
+            guard args.count == 2 else { throw CLIError("open-url requires a link") }
+            return ["action": "open_url", "url": args[1]]
         case "agent-ready": return ["action": "agent_ready"]
         case "agent-busy": return ["action": "agent_busy"]
         case "agent-done": return ["action": "agent_done"]
@@ -1438,6 +1441,7 @@ struct CortlandCtl {
           status [--follow]                                agents working and needing you, as Waybar-style JSON
                                                            (one line; --follow prints a line per change)
           attention                                        raise Cortland on the next agent needing you
+          open-url <url>                                   open an http or https link in your browser
           Every <pane> takes a pane id, a short id (482 or #482, shown on the tab
           or the pane's header), a pane's name, or the title of a tab with one pane.
           pane list | current

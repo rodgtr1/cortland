@@ -331,6 +331,10 @@ What it blocks:
 - **Signals to programs outside**: an agent can't `kill` Cortland, your editor
   or another agent. It can stop what its own pane started, but not what another
   pane or the pane's checks did, even in the same folder.
+- **Starting programs outside the sandbox**: an agent can't open apps or files
+  in other apps, and can't change which app opens a type of file. Web links open
+  in your browser through Cortland, except from an offline pane. A pane limited
+  to listed hosts can open only links to those.
 - **The network**, only for an offline pane, or for all of them with **Allow
   network in sandboxed panes** off. With `allow_hosts`, all but [the hosts you
   list](#only-the-hosts-you-list). Cortland's own socket stays reachable.
