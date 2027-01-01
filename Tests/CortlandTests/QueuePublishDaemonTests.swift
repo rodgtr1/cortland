@@ -629,7 +629,8 @@ sys.exit(1)
             if !takeover { old.terminate() }
             let new = try startDaemon(extra: ["CORTLAND_DAEMON_BUILD_ID": "two"], takeover: takeover)
             try waitUntil("the new one answers") {
-                let fd = try DaemonSocket.connect(self.controlSocketPath)
+                // There's no socket for a moment as one hands over to the other.
+                guard let fd = try? DaemonSocket.connect(self.controlSocketPath) else { return false }
                 defer { Darwin.close(fd) }
                 var pid: pid_t = 0
                 var length = socklen_t(MemoryLayout<pid_t>.size)

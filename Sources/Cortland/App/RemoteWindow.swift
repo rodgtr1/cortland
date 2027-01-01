@@ -126,6 +126,8 @@ final class RemoteWindow {
 
     /// Seconds before each try to connect again; the last one repeats.
     var retryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30]
+    /// Whether a change of this Mac's network checks the connection, or ends the wait for the next try.
+    var watchesNetwork = true
     var timing = RemoteTransport.Timing()
     var installer = RemoteInstaller()
     /// Where "Always update on this host" is kept.
@@ -570,6 +572,7 @@ final class RemoteWindow {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkConnection() }
         }
+        guard watchesNetwork else { return }
         let network = NWPathMonitor()
         network.pathUpdateHandler = { [weak self] path in
             MainActor.assumeIsolated {

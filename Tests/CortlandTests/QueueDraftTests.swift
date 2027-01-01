@@ -382,14 +382,17 @@ final class QueueDraftTests: XCTestCase {
         view.setSelectedRange(NSRange(location: 12, length: 5))
         let clip = try XCTUnwrap(view.enclosingScrollView?.contentView)
         clip.scroll(to: NSPoint(x: 0, y: 90))
-        // A new width or font lays the lines out anew: AppKit then keeps the line at the top.
+        // A new width or font lays the lines out anew: AppKit then keeps the line at the top,
+        // but moves by up to a line each time, so each is checked from where the last left it.
+        var top: CGFloat = 90
         func check(_ what: String, within: CGFloat = 0) {
             settle(vc)
             XCTAssertTrue(vc.answerBox?.textView === view, what)
             XCTAssertTrue(window.firstResponder === view, what)
             XCTAssertEqual(view.string, long, what)
             XCTAssertEqual(view.selectedRange(), NSRange(location: 12, length: 5), what)
-            XCTAssertEqual(clip.bounds.minY, 90, accuracy: within, what)
+            XCTAssertEqual(clip.bounds.minY, top, accuracy: within, what)
+            top = clip.bounds.minY
         }
         vc.model.refresh()
         check("a refresh")

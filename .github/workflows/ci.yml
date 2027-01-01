@@ -40,6 +40,20 @@ jobs:
       - name: Toolchain
         run: swift --version
 
+      # As in build-app.sh: the Metal toolchain can be gone for a while, and it
+      # mounts at a new path each time, which a build kept from before still
+      # has the old one of.
+      - name: Metal toolchain
+        run: |
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          metal=$(xcrun -f metal)
+          for manifest in .build/out/Intermediates.noindex/XCBuildData/*.xcbuilddata/manifest.json; do
+            [ -f "$manifest" ] || continue
+            if grep -q MetalToolchain "$manifest" && ! grep -qF "$metal" "$manifest"; then
+              rm -rf "$(dirname "$manifest")"
+            fi
+          done
+
       - name: Build
         run: swift build
 
@@ -51,7 +65,6 @@ jobs:
         run: |
           set -euo pipefail
           swift build --build-tests
-          bundle=$(ls -d "$(swift build --show-bin-path)"/*.xctest)
           profile="$RUNNER_TEMP/test.sb"
           cat > "$profile" <<'SB'
           (version 1)
@@ -70,10 +83,10 @@ jobs:
           "${box[@]}" /bin/rm -f "$canary" 2>/dev/null || true
           [ -e "$canary" ] || { echo "The sandbox is not working: no tests were run." >&2; exit 1; }
           rm -f "$canary"
-          env -u CORTLAND_SOCKET_PATH -u CORTLAND_DAEMON_SOCKET -u CORTLAND_PANE_ID "${box[@]}" "$(xcrun -f xctest)" "$bundle"
+          env -u CORTLAND_SOCKET_PATH -u CORTLAND_DAEMON_SOCKET -u CORTLAND_PANE_ID scripts/test-classes.sh 4 "${box[@]}"
 
       # These apply Cortland's own sandbox, and macOS doesn't allow one inside
       # the Test step's. They use a temporary home, and a cortlandd of their
       # own on temporary sockets.
       - name: Test the sandbox
-        run: env -u CORTLAND_SOCKET_PATH -u CORTLAND_DAEMON_SOCKET -u CORTLAND_PANE_ID swift test --filter 'SandboxLiveTests|SandboxDaemonLiveTests'
+        run: env -u CORTLAND_SOCKET_PATH -u CORTLAND_DAEMON_SOCKET -u CORTLAND_PANE_ID swift test --skip-build --filter 'SandboxLiveTests|SandboxDaemonLiveTests'

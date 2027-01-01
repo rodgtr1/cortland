@@ -164,10 +164,12 @@ final class ChangesFileListTests: XCTestCase {
         for width in [600, 410, 320] as [CGFloat] {
             pane.view.frame.size.width = width
             settle(pane)
-            XCTAssertEqual(stack(pane).frame.width, width, accuracy: 1)
+            // Scroll bars that are always shown (with a mouse, say) take some of the pane.
+            let visible = scrollView(pane).contentView.frame.width
+            XCTAssertEqual(stack(pane).frame.width, visible, accuracy: 1)
             for view in stack(pane).arrangedSubviews {
                 XCTAssertEqual(view.frame.minX, 12, accuracy: 1, "width \(width)")
-                XCTAssertEqual(view.frame.maxX, width - 12, accuracy: 1, "width \(width)")
+                XCTAssertEqual(view.frame.maxX, visible - 12, accuracy: 1, "width \(width)")
             }
         }
     }

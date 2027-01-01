@@ -258,6 +258,8 @@ final class RemoteWindowTests: XCTestCase {
     private func connect(_ command: [String]? = nil, config: Config = Config(), until state: RemoteWindow.State? = .connected,
                          line: UInt = #line) -> Window {
         let remote = RemoteWindow(host: RemoteHost(name: "box", transport: "command", host: "box", command: command ?? bridge.command))
+        // A real change of this Mac's network would end a wait that a test times.
+        remote.watchesNetwork = false
         RemoteWindow.current = remote
         let window = Window(remote, config: config)
         windows.append(window)
@@ -598,6 +600,7 @@ final class RemoteWindowTests: XCTestCase {
         window.remote.close()
         // Again, with a shorter wait than 5 s.
         let remote = RemoteWindow(host: window.remote.host)
+        remote.watchesNetwork = false
         remote.timing.checkTimeout = 0.5
         remote.retryDelays = [0.1]
         RemoteWindow.current = remote
