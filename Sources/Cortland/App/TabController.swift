@@ -400,6 +400,11 @@ final class TabController: NSObject {
         leaveAgentViewIfHidden()
     }
 
+    /// Quitting: editors' unsaved edits that nobody was asked about are kept.
+    func keepUnsavedEdits() {
+        tabs.flatMap(\.panes).forEach { $0.editorViewController?.keepUnsavedEdits() }
+    }
+
     func closeCurrentTab() {
         closeTab(index: activeTabIndex)
     }

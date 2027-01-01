@@ -523,14 +523,25 @@ class MainWindowController: NSWindowController {
     /// proceed. When there are unsaved buffers the alert leads with Save, which
     /// saves each of them through the editor's own save path (so an
     /// external-change or encoding prompt still applies); a save the user
-    /// cancels, or one that fails, aborts the close too.
+    /// cancels, or one that fails, aborts the close too. Closing without saving
+    /// deletes the copies kept for recovery.
     private func runConfirmation(_ confirmation: CloseConfirmation, dirtyEditors: [EditorViewController]) -> Bool {
-        let alert = Self.alert(for: confirmation)
-        guard confirmation.offersSave else { return alert.runModal() == .alertFirstButtonReturn }
-        switch alert.runModal() {
+        Self.runConfirmation(confirmation, dirtyEditors: dirtyEditors) { $0.runModal() }
+    }
+
+    /// Internal for unit tests, which answer the alert without showing it.
+    static func runConfirmation(
+        _ confirmation: CloseConfirmation,
+        dirtyEditors: [EditorViewController],
+        answer: (NSAlert) -> NSApplication.ModalResponse
+    ) -> Bool {
+        let response = answer(alert(for: confirmation))
+        guard confirmation.offersSave else { return response == .alertFirstButtonReturn }
+        switch response {
         case .alertFirstButtonReturn:
             return dirtyEditors.allSatisfy { $0.saveFile() }
         case .alertThirdButtonReturn:
+            dirtyEditors.forEach { $0.discardUnsavedEdits() }
             return true
         default:
             return false
@@ -618,6 +629,12 @@ class MainWindowController: NSWindowController {
     /// app termination (see `applicationWillTerminate`).
     func recordSessionCosts() {
         tabController.recordSessionCosts()
+    }
+
+    /// Keeps the editors' last unsaved edits for recovery. Called once at app
+    /// termination.
+    func keepUnsavedEdits() {
+        tabController.keepUnsavedEdits()
     }
 
     private func setupTitlebarBackground() {

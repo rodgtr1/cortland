@@ -134,6 +134,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        mainWindowController?.keepUnsavedEdits()
         // Closing the last connection ends no session (DaemonPty), and the rest is the local window's.
         if let remote = RemoteWindow.current { return remote.stopInstalling() }
         mainWindowController?.saveSession()
