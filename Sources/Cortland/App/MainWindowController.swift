@@ -1329,6 +1329,14 @@ extension MainWindowController: SidebarContainerDelegate {
         reloadTabBar()
     }
 
+    func sidebarContainer(_ container: SidebarContainerView, didRequestTerminalIn directory: String) {
+        createNewTab(workingDirectory: directory)
+    }
+
+    func sidebarContainerDidToggleHiddenFiles(_ container: SidebarContainerView) {
+        toggleHiddenFiles()
+    }
+
     func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String) {
         openQueuePage(for: repositoryPath)
     }

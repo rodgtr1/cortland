@@ -63,6 +63,35 @@ final class SidebarPanelFixtures {
         return all(view, NSButton.self).first { $0.title == text && !$0.isHiddenOrHasHiddenAncestor }?.font
     }
 
+    /// The filled menu of a right click on `row`, or below the rows when nil.
+    static func rightClick(_ table: NSTableView, row: Int?) throws -> NSMenu? {
+        let rect = table.rect(ofRow: row ?? table.numberOfRows - 1)
+        let point = NSPoint(x: rect.midX, y: row == nil ? rect.maxY + 20 : rect.midY)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown, location: table.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+            windowNumber: table.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        let menu = table.menu(for: event)
+        if let menu { menu.delegate?.menuNeedsUpdate?(menu) }
+        return menu
+    }
+
+    static func press(_ keyCode: UInt16, in view: NSView) throws {
+        let characters = [36: "\r", 76: "\u{3}", 125: "\u{F701}", 126: "\u{F700}"][keyCode] ?? ""
+        view.keyDown(with: try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: keyCode > 120 ? [.function, .numericPad] : [], timestamp: 0,
+            windowNumber: view.window?.windowNumber ?? 0, context: nil, characters: characters,
+            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode)))
+    }
+
+    /// Writes `view` to cortland-files-and-search/`name`.png in the temporary folder.
+    static func picture(_ view: NSView, _ name: String) throws {
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: rep) }
+        let shots = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cortland-files-and-search")
+        try FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: shots.appendingPathComponent("\(name).png"))
+    }
+
     // MARK: - Files and Search
 
     func files() throws -> FileTreeViewController {
