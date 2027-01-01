@@ -164,7 +164,7 @@ final class QueueDrawerWaitsTests: XCTestCase {
             d.item["agent_review"] = verdict.isEmpty ? "stopped" : "done"
             d.item["verdict"] = verdict
             reload(vc)
-            XCTAssertEqual(titles(), ["Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop", "Open diff"], verdict)
+            XCTAssertEqual(titles(), ["Accept", "Send back\u{2026}", "Retry", "Drop", "Open diff"], verdict)
             XCTAssertEqual(try more().toolTip, "More actions (Change lead\u{2026})", verdict)
             let before = opened.count
             d.replies["queue_lead_panes"] = ["ok": false, "error": "No window attached"]

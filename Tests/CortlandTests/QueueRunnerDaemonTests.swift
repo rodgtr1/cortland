@@ -809,7 +809,7 @@ while True:
         try waitUntil("the first's checks run") { try self.step(repo, first)["progress"] != nil }
         let running = try timeline(repo, first)
         XCTAssertEqual(running.lines, ["now Worker is working on it", "next Checks", "next Review"])
-        XCTAssertEqual(running.now["text"] as? String, "Running the checks")
+        XCTAssertEqual(running.now["text"] as? String, "Working · running its checks")
         XCTAssertEqual(running.now["progress"] as? [String: Int], ["passed": 0, "failed": 0, "total": 1])
         let doing = try XCTUnwrap(running.steps[0]["doing"] as? [String: Any])
         XCTAssertEqual(doing["text"] as? String, "Running the checks")
@@ -976,7 +976,7 @@ while True:
         setMode("verifystopped")
         let id = try addReady(repo, "First")
         _ = try ctlJSON(["queue", "start"], in: repo)
-        try waitUntil("its checks run") { try self.step(repo, id)["text"] as? String == "Running the checks" }
+        try waitUntil("its checks run") { try self.step(repo, id)["text"] as? String == "Working · running its checks" }
         FileManager.default.createFile(atPath: root.appendingPathComponent("stop").path, contents: nil)
         try waitUntil("its worker works again") { try self.step(repo, id)["text"] as? String == "Working" }
     }

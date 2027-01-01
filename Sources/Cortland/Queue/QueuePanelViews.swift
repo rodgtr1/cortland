@@ -57,6 +57,8 @@ final class QueueActionButton: NSButton {
     private var buttonControlSize: NSControl.ControlSize = .small
     /// In a sidebar panel: its sizes follow `[sidebar] font_size`.
     private var inSidebar = false
+    /// The second click of a double click does nothing: each must be one of its own.
+    var ignoresDoubleClicks = false
     private var textSize: CGFloat { inSidebar ? SidebarText.size(fontSize) : fontSize }
     private var bezelSize: NSControl.ControlSize { inSidebar ? SidebarText.controlSize(buttonControlSize, text: fontSize) : buttonControlSize }
     private var isRestyling = false
@@ -158,6 +160,7 @@ final class QueueActionButton: NSButton {
     /// AppKit tracks the whole press in here: it returns once the button is let
     /// go and its action has run.
     override func mouseDown(with event: NSEvent) {
+        if ignoresDoubleClicks, event.clickCount > 1 { return }
         if isEnabled {
             pressHolder = queuePressHolder
             pressHolder?.queuePress(true)
@@ -167,9 +170,10 @@ final class QueueActionButton: NSButton {
     }
 
     /// A disabled button isn't tracked, and would pass the click on to the row
-    /// under it: a double-click on Mark ready would open the item.
+    /// under it: a double-click on Mark ready would open the item. So would one
+    /// whose second click it ignores.
     override func mouseUp(with event: NSEvent) {
-        if isEnabled { super.mouseUp(with: event) }
+        if isEnabled, !(ignoresDoubleClicks && event.clickCount > 1) { super.mouseUp(with: event) }
     }
 
     private func endPress() {

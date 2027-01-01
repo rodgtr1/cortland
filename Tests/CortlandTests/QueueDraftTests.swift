@@ -1004,7 +1004,7 @@ final class QueueDraftTests: XCTestCase {
 
     func testOtherKindsStillUseTheDialog() throws {
         let d = Daemon()
-        for kind in ["prompt", "limit", "sandbox", "idle", "api_error"] {
+        for kind in ["limit", "sandbox", "idle", "api_error"] {
             d.item["blocked_kind"] = kind
             let vc = panel(d)
             vc.askText = { _, _, initial in
@@ -1093,7 +1093,7 @@ final class QueueDraftTests: XCTestCase {
                     if state == "reply-and-draft" { d.draft = Self.green }
                     let vc = panel(d, wide: wide)
                     let body = SidebarPanelFixtures.all(vc.view, NSTextField.self).first { $0.stringValue == long }
-                    XCTAssertEqual(body == nil, state == "no-reply")
+                    XCTAssertEqual(body != nil, state == "reply", "a draft takes its place")
                     if let body {
                         let line = NSLayoutManager().defaultLineHeight(for: try XCTUnwrap(body.font))
                         XCTAssertGreaterThan(body.frame.height, line * 1.5)

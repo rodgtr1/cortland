@@ -68,10 +68,11 @@ enum AppTheme {
         let weight: NSFont.Weight = primary ? .medium : .regular
         button.font = NSFont.systemFont(ofSize: fontSize, weight: weight)
         if primary {
-            button.bezelColor = accent
+            let fill = danger ? error : accent
+            button.bezelColor = fill
             button.attributedTitle = NSAttributedString(string: button.title, attributes: [
                 .font: NSFont.systemFont(ofSize: fontSize, weight: .medium),
-                .foregroundColor: accentForeground,
+                .foregroundColor: readableText(on: fill),
             ])
         } else if danger {
             button.bezelColor = nil

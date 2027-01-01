@@ -202,8 +202,10 @@ extension Queue {
 
     // MARK: - Its words
 
-    /// The step going on while checks run, whoever started them.
+    /// Checks that run: the queue's own, and what a worker is doing while its own do.
     public static let checksRunText = "Running the checks"
+    /// The step going on while a worker's own run.
+    static let ownChecksRunText = "Working · running its checks"
     public static let checksWaitText = "Waiting for a checks slot"
 
     /// The first sentence of a text, without its markup, in one line of at
@@ -792,11 +794,11 @@ private struct TimelineBuilder {
         if live.ownRunMs != 0 {
             // Its own checks are part of its turn: the words and the time are
             // theirs while they run, the step stays the worker's.
-            nowText = Queue.checksRunText
+            nowText = Queue.ownChecksRunText
             since = live.ownRunMs
             less = 0
             progress = live.progress
-            put("doing", .object(["text": .string(nowText), "since": .string(Queue.isoOf(since))]))
+            put("doing", .object(["text": .string(Queue.checksRunText), "since": .string(Queue.isoOf(since))]))
         } else if !live.doing.isEmpty {
             put("doing", .object(live.doing))
             let from = Queue.msOf(Queue.str(live.doing, "since"))

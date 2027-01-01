@@ -419,7 +419,7 @@ final class QueuePressTests: XCTestCase {
         XCTAssertEqual(opened.count, 1)
     }
 
-    func testEvidenceClickedAgainWaitsForItsReadAndRefreshesStillRead() throws {
+    func testACardClickedAgainWaitsForItsReadAndRefreshesStillRead() throws {
         let d = Daemon()
         d.items = [["id": "q1", "state": "done", "title": "One", "stack": "s1"],
                    ["id": "q2", "state": "draft", "title": "Fix", "stack": "s1", "fix_of": "q1"]]
@@ -428,7 +428,7 @@ final class QueuePressTests: XCTestCase {
                               "fixes": [["id": "q2", "title": "Fix", "fix_of": "q1", "pending": true]]]]]
         let vc = panel(d, wide: true)
         d.held = ["queue_show"]
-        func click() throws { try XCTUnwrap(buttons(vc.content, "Evidence").first).performClick(nil) }
+        func click() throws { try XCTUnwrap(buttons(vc.content, "Parser").first).performClick(nil) }
         try click()
         try click()
         XCTAssertEqual(vc.drawerId, "q1")

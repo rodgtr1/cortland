@@ -513,8 +513,8 @@ final class QueueTimelineTests: XCTestCase {
         // still its turn's.
         t.live.ownRunMs = Told.ms(12)
         t.live.progress = far
-        XCTAssertEqual(t.says(16), "Running the checks · 4m (16m in all)")
-        XCTAssertEqual(t.tell(16)["headline"], .string("Running the checks · 16m so far"))
+        XCTAssertEqual(t.says(16), "Working · running its checks · 4m (16m in all)")
+        XCTAssertEqual(t.tell(16)["headline"], .string("Working · running its checks · 16m so far"))
         XCTAssertEqual(t.now(16)["progress"], .object(far))
         XCTAssertEqual(t.lines(16), ["now Worker is working on it", "next Checks", "next Review"])
         XCTAssertEqual(step(t, 16)["since"], .string(Told.iso(0)))
@@ -545,7 +545,8 @@ final class QueueTimelineTests: XCTestCase {
         t.it.reviewStarted = ""
         XCTAssertEqual(t.says(72), "Fixing what the reviewer found · round 2 · 31m (1h 12m in all)")
         t.live.ownRunMs = Told.ms(72)
-        XCTAssertEqual(t.says(76), "Running the checks · round 2 · 4m (1h 16m in all)")
+        XCTAssertEqual(t.says(76), "Working · running its checks · round 2 · 4m (1h 16m in all)")
+        XCTAssertEqual(t.tell(76)["headline"], .string("Working · running its checks · round 2 · 1h 16m so far"))
         XCTAssertTrue(t.lines(76).contains("now Worker is fixing it"))
         t.live.ownRunMs = 0
         XCTAssertEqual(t.says(80), "Fixing what the reviewer found · round 2 · 39m (1h 20m in all)")
@@ -575,7 +576,7 @@ final class QueueTimelineTests: XCTestCase {
         XCTAssertEqual(t.lines(16), ["now Worker is working on it", "next Checks", "next Review"])
         // Its own checks through Cortland beat them.
         t.live.ownRunMs = Told.ms(14)
-        XCTAssertEqual(t.says(16), "Running the checks · 2m (16m in all)")
+        XCTAssertEqual(t.says(16), "Working · running its checks · 2m (16m in all)")
         t.live = QueueTimelineLive()
         XCTAssertEqual(t.says(20), "Working · 20m")
     }
