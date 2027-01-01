@@ -352,6 +352,122 @@ final class SessionLastPromptTests: XCTestCase {
         XCTAssertFalse(tail.isHidden)
     }
 
+    /// What `panel`'s row says: its title first, its subtitle or match last.
+    @MainActor
+    private func rowLabels(_ panel: SessionsPanel, _ row: Int) -> [String] {
+        guard row >= 0, row < panel.itemCount, let cell = panel.cellView(forRow: row) else { return [] }
+        let stack = cell.subviews.compactMap { $0 as? NSStackView }.first
+        return stack?.arrangedSubviews.compactMap { ($0 as? NSTextField)?.stringValue } ?? []
+    }
+
+    @MainActor
+    private func selectedTitle(_ panel: SessionsPanel) -> String? { rowLabels(panel, panel.tableView.selectedRow).first }
+
+    @MainActor
+    func testRecallKeepsTheSelectionAsRowsArrive() throws {
+        func session(_ n: Int) -> SessionRecord {
+            record("s\(n)", start: Date(timeIntervalSince1970: TimeInterval(n)), title: "work \(n)")
+        }
+        let panel = SessionsPanel()
+        defer { panel.close() }
+        let sessions = (1...40).map(session)
+        panel.setSessions(sessions)
+        XCTAssertEqual(panel.tableView.selectedRow, 0)
+        XCTAssertEqual(selectedTitle(panel), "work 40")
+
+        // The same rows again, twice: nothing moves.
+        for _ in 0..<30 { panel.moveSelection(by: 1) }
+        let chosen = try XCTUnwrap(selectedTitle(panel))
+        XCTAssertEqual(chosen, "work 10")
+        let scrolled = panel.scrollView.contentView.bounds.origin.y
+        XCTAssertGreaterThan(scrolled, 100)
+        for _ in 0..<2 {
+            panel.setSessions(sessions)
+            XCTAssertEqual(panel.tableView.selectedRow, 30)
+            XCTAssertEqual(panel.scrollView.contentView.bounds.origin.y, scrolled, accuracy: 1)
+        }
+
+        // A newer session pushes it down, and it's followed, in view.
+        panel.setSessions(sessions + [session(41)])
+        XCTAssertEqual(panel.tableView.selectedRow, 31)
+        XCTAssertEqual(selectedTitle(panel), chosen)
+        XCTAssertTrue(panel.tableView.visibleRect.contains(panel.tableView.rect(ofRow: 31)))
+
+        // Scrolled away from the selection, the list stays where it is.
+        panel.tableView.scrollRowToVisible(0)
+        let top = panel.scrollView.contentView.bounds.origin.y
+        panel.setSessions(sessions)
+        XCTAssertEqual(selectedTitle(panel), chosen)
+        XCTAssertEqual(panel.scrollView.contentView.bounds.origin.y, top, accuracy: 1)
+
+        // Another search starts at its top.
+        panel.moveSelection(by: 1)
+        panel.queryChanged("work")
+        XCTAssertEqual(panel.tableView.selectedRow, 0)
+        XCTAssertTrue(panel.tableView.visibleRect.intersects(panel.tableView.rect(ofRow: 0)))
+
+        // A session that's gone leaves the first row selected.
+        panel.moveSelection(by: 1)
+        panel.setSessions([session(1), session(2), session(3)])
+        XCTAssertEqual(selectedTitle(panel), "work 3")
+    }
+
+    @MainActor
+    func testRecallKeepsTheSelectionWhenTheDeepIndexFinishes() throws {
+        // The phrase is in the replies, so only a deep search finds it.
+        func session(_ n: Int) throws -> SessionRecord {
+            let lines = [#"{"type":"user","message":{"role":"user","content":"work \#(n)"}}"#,
+                         #"{"type":"assistant","message":{"role":"assistant","content":"the needle is here"}}"#]
+            return record("d\(n)", start: Date(timeIntervalSince1970: TimeInterval(n)), title: "work \(n)",
+                          logPath: try write("claude/p/d\(n).jsonl", lines).path)
+        }
+        func find<T: NSView>(_ type: T.Type, in view: NSView, where matches: @escaping (T) -> Bool) -> T? {
+            if let found = view as? T, matches(found) { return found }
+            return view.subviews.lazy.compactMap { find(type, in: $0, where: matches) }.first
+        }
+        let panel = SessionsPanel()
+        defer { panel.close() }
+        let content = try XCTUnwrap(panel.contentView)
+        let deep = try XCTUnwrap(find(NSButton.self, in: content) { $0.title == "Deep" })
+        func loading() -> Bool { find(NSTextField.self, in: content) { $0.stringValue == "loading deep search…" } != nil }
+        func wait(until done: () -> Bool, line: UInt = #line) {
+            let deadline = Date().addingTimeInterval(10)
+            while !done(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            XCTAssertTrue(done(), line: line)
+        }
+        let sessions = try (1...5).map(session)
+        panel.setSessions(sessions)
+
+        // No search yet: the person moves while the index is built.
+        deep.performClick(nil)
+        XCTAssertTrue(loading())
+        panel.moveSelection(by: 1)
+        panel.moveSelection(by: 1)
+        XCTAssertEqual(selectedTitle(panel), "work 3")
+        wait(until: { !loading() })
+        XCTAssertEqual(selectedTitle(panel), "work 3")
+
+        // A search starts at its top.
+        panel.queryChanged("needle")
+        wait(until: { self.rowLabels(panel, 0).last?.contains("needle") == true })
+        XCTAssertEqual(panel.itemCount, 5)
+        XCTAssertEqual(panel.tableView.selectedRow, 0)
+
+        // The scan finishes: the rows go until the index is built again, and
+        // the search's results come back with the same session selected.
+        panel.moveSelection(by: 1)
+        XCTAssertEqual(selectedTitle(panel), "work 4")
+        panel.setSessions(sessions + [try session(6)])
+        XCTAssertEqual(panel.itemCount, 0)
+        wait(until: { panel.itemCount == 6 })
+        XCTAssertEqual(panel.tableView.selectedRow, 2)
+        XCTAssertEqual(selectedTitle(panel), "work 4")
+
+        panel.queryChanged("needle is")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertEqual(panel.tableView.selectedRow, 0)
+    }
+
     @MainActor
     func testPreviewOpensAtTheEnd() throws {
         let line = #"{"type":"user","message":{"role":"user","content":"a prompt that takes up a line or two of the preview panel"}}"#

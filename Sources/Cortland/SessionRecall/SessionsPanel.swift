@@ -22,6 +22,10 @@ final class SessionsPanel: FilterableListPanel {
     private var filtered: [SessionRecord] = []
     /// The query in effect, re-applied when a background refresh lands.
     private var currentQuery: String = ""
+    /// The selected session, when a deep search's rows gave way to rows without
+    /// it while the index is built again, and the one selected in its stead.
+    /// The search's results select it again, unless the person has moved on.
+    private var lostPlace: (path: String, standIn: String?)?
     /// Cap the rows shown. The list is sorted last-active-first, so this surfaces the
     /// most recent sessions by default; typing narrows across all of them. Keeps
     /// the panel a quick pick instead of an endless scroll.
@@ -174,9 +178,45 @@ final class SessionsPanel: FilterableListPanel {
     }
 
     override func reloadAndSelectFirst() {
+        lostPlace = nil
         super.reloadAndSelectFirst()
+        if itemCount > 0 { tableView.scrollRowToVisible(0) }
         // Row 0 may already have been selected, but hold another session now.
         updatePreview()
+    }
+
+    private var selectedPath: String? {
+        let row = tableView.selectedRow
+        return row >= 0 && row < filtered.count ? filtered[row].logPath : nil
+    }
+
+    /// Reloads rows that arrived on their own (`change` puts them in
+    /// `filtered`): the selected session stays selected at its new row, and the
+    /// list stays scrolled where it was. The first row if the session is gone.
+    private func reloadKeepingPlace(_ change: () -> Void) {
+        let selected = selectedPath
+        var wanted = selected
+        if let lostPlace, lostPlace.standIn == selected { wanted = lostPlace.path }
+        let clip = scrollView.contentView
+        let origin = clip.bounds.origin
+        let wasInView = tableView.selectedRow >= 0
+            && tableView.rect(ofRow: tableView.selectedRow).intersects(tableView.visibleRect)
+        change()
+
+        func row(of path: String?) -> Int? { path.flatMap { path in filtered.firstIndex { $0.logPath == path } } }
+        let found = row(of: wanted)
+        if let row = found ?? row(of: selected) {
+            tableView.reloadData()
+            tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            tableView.layoutSubtreeIfNeeded()
+            clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: origin, size: clip.bounds.size)).origin)
+            scrollView.reflectScrolledClipView(clip)
+            if wasInView || wanted != selected { tableView.scrollRowToVisible(row) }
+            updatePreview()
+        } else {
+            reloadAndSelectFirst()
+        }
+        lostPlace = found == nil ? wanted.map { ($0, selectedPath) } : nil
     }
 
     @objc func tableViewSelectionDidChange(_ notification: Notification) {
@@ -241,9 +281,11 @@ final class SessionsPanel: FilterableListPanel {
         if let record, let previewPanel, previewPanel.isVisible { previewPanel.load(record) }
     }
 
-    private func applyFilter() {
+    /// - Parameter keepingPlace: whether a deep search's results keep the
+    ///   selection (the same search again) or start at the top (a new one).
+    private func applyFilter(keepingPlace: Bool = false) {
         if deepMode {
-            applyDeepFilter()
+            applyDeepFilter(keepingPlace: keepingPlace)
         } else {
             applyShallowFilter()
         }
@@ -289,7 +331,7 @@ final class SessionsPanel: FilterableListPanel {
     /// Match against transcript bodies using the in-memory deep index. Until the
     /// index has loaded, show the shallow results so the panel stays responsive
     /// and refresh once the (off-main) load lands.
-    private func applyDeepFilter() {
+    private func applyDeepFilter(keepingPlace: Bool) {
         guard let deepIndex else {
             deepSearchWorkItem?.cancel()
             filtered = SessionQuery.run(
@@ -324,14 +366,14 @@ final class SessionsPanel: FilterableListPanel {
             return
         }
 
-        scheduleDeepSearch(using: deepIndex)
+        scheduleDeepSearch(using: deepIndex, keepingPlace: keepingPlace)
     }
 
     /// Run the phrase search off the main actor after a short pause in typing.
     /// It used to run inline on every keystroke, walking every indexed
     /// transcript's text on the main thread; a large index froze the panel while
     /// it typed. The rows on screen stay put until the newest search lands.
-    private func scheduleDeepSearch(using index: SessionDeepSearch.Index) {
+    private func scheduleDeepSearch(using index: SessionDeepSearch.Index, keepingPlace: Bool) {
         deepSearchWorkItem?.cancel()
         deepSearchGeneration += 1
         let generation = deepSearchGeneration
@@ -352,7 +394,12 @@ final class SessionsPanel: FilterableListPanel {
                 let results = SessionDeepSearch.search(query, in: ordered, index: index, limit: matchLimit)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, generation == self.deepSearchGeneration else { return }
-                    self.applyDeepResults(results, index: index)
+                    if keepingPlace {
+                        self.reloadKeepingPlace { self.applyDeepResults(results, index: index) }
+                    } else {
+                        self.applyDeepResults(results, index: index)
+                        self.reloadAndSelectFirst()
+                    }
                 }
             }
         }
@@ -376,7 +423,6 @@ final class SessionsPanel: FilterableListPanel {
                 index: index
             )
         )
-        reloadAndSelectFirst()
     }
 
     /// The footer for a deep search. A capped search knows it found *at least*
@@ -443,8 +489,7 @@ final class SessionsPanel: FilterableListPanel {
                 }
                 self.deepIndex = index
                 guard self.deepMode else { return }
-                self.applyFilter()
-                self.reloadAndSelectFirst()
+                self.reloadKeepingPlace { self.applyFilter(keepingPlace: true) }
             }
         }
     }
@@ -525,7 +570,7 @@ final class SessionsPanel: FilterableListPanel {
         )
     }
 
-    /// Show these sessions.
+    /// Show these sessions, keeping the person's place in the list.
     func setSessions(_ records: [SessionRecord]) {
         all = records
         // The body index was keyed to the previous record set; drop it
@@ -534,8 +579,7 @@ final class SessionsPanel: FilterableListPanel {
         // reinstalling an index built from the old records.
         deepIndex = nil
         deepGeneration += 1
-        applyFilter()
-        reloadAndSelectFirst()
+        reloadKeepingPlace { applyFilter(keepingPlace: true) }
     }
 
     /// Refresh the unified session list off the main thread (the module is
