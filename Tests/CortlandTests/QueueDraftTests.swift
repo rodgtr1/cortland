@@ -803,6 +803,41 @@ final class QueueDraftTests: XCTestCase {
         }
     }
 
+    func testTheCardsAnswerIsInTheBoxBeforeTheItemIsRead() throws {
+        let d = advised()
+        let vc = panel(d, wide: true)
+        d.held = ["queue_show"]
+        try click(vc, Self.review)
+        XCTAssertEqual(vc.answerBox?.text, Self.reply)
+        XCTAssertTrue(drawerLabels(vc).contains(Self.proposed))
+        // What's typed meanwhile stays once it's read.
+        type(vc, "1. CSV.")
+        d.held = []
+        d.release()
+        settle(vc)
+        XCTAssertEqual(vc.answerBox?.text, "1. CSV.")
+    }
+
+    /// With scroll bars that are always shown, one in the box narrowed its text,
+    /// so the box changed height, so the bar went again, without end: AppKit
+    /// throws from the run loop, which fails this.
+    func testTheBoxSettlesWithScrollBarsAlwaysShown() throws {
+        let line = "Yes, for this item only, with the scratch folder you proposed, and never while the other checks run. "
+        for count in 4...6 {
+            let d = advised(reply: String(repeating: line, count: count))
+            let vc = panel(d, wide: true)
+            vc.openDrawer("q2")
+            let box = try XCTUnwrap(vc.answerBox)
+            try XCTUnwrap(box.textView.enclosingScrollView).scrollerStyle = .legacy
+            for width in stride(from: CGFloat(800), through: 1040, by: 20) {
+                vc.view.window?.setContentSize(NSSize(width: width, height: 460))
+                vc.model.refresh()
+                RunLoop.main.run(until: Date() + 0.005)
+            }
+            XCTAssertEqual(box.textView.frame.width, box.view.frame.width - 2, accuracy: 0.5, "nothing beside the text")
+        }
+    }
+
     func testTheBackgroundIsBehindAToggleClosedForEachQuestion() throws {
         let d = advised(background: Self.background)
         let vc = panel(d)

@@ -273,6 +273,14 @@ final class QueueAnswerBoxView: NSView {
 
 /// Passes the wheel on to the drawer while all of the text shows.
 private final class QueueAnswerScrollView: NSScrollView {
+    /// Always over the text. One beside it narrows the text, which changes the
+    /// height the box takes from it, which hides or shows the scroller again:
+    /// layout never settles, and AppKit ends the app.
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
+    }
+
     override func scrollWheel(with event: NSEvent) {
         if (documentView?.frame.height ?? 0) > contentView.bounds.height + 1 {
             super.scrollWheel(with: event)

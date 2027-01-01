@@ -5,6 +5,7 @@
 - In that sandbox, a test that writes outside the temporary folders fails. Keep test files under `NSTemporaryDirectory()`.
 - Someone's real Cortland is usually running, on two sockets under the home folder: `~/.config/cortland/cortland.sock` and `~/Library/Application Support/Cortland/run/cortlandd.sock`. Start a dev build or `cortlandd` with a scratch `HOME`, and with `CORTLAND_SOCKET_PATH`, `CORTLAND_DAEMON_SOCKET` and `CORTLAND_PANE_ID` unset, or it can take over that Cortland and its sessions. Panes set some of these, so unset them every time.
 - Stop processes by PID, never `pkill -f` or `killall Cortland`: the person's Cortland matches too.
+- Agents in Cortland panes can't get Screen Recording: panes run under `cortlandd`, a bare executable, and the permission can't be added to it. Don't start computer use or ask the person to grant it. Check UI with tests, and with views rendered to images inside tests, and say what you didn't check on screen. If that permission prompt is already up, press Esc.
 - Keep Unix socket paths short: the limit is 103 bytes.
 - `.claude/skills/cortland-panes`, `delegate` and `cortland-queue` ship in the app, and their text is the Linux repo's `src/agents/`, byte for byte. Change both repos together. `BundledSkillsTests` compares them only when `../cortland-linux` is beside the checkout, so CI and worktrees skip it.
 - If a build rewrites `Package.resolved` and you didn't change a dependency, restore it before you commit.
