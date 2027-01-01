@@ -34,6 +34,21 @@ class EditorViewController: NSViewController {
     /// save-time overwrite check still sees that change.
     private var dismissedExternalDate: Date?
 
+    // Crash recovery: a private copy of the unsaved edits (EditorRecovery), and
+    // the bar that offers what an earlier editor of the file left behind.
+    /// The open file's real path and where this editor keeps its copy. Nil when
+    /// its edits aren't kept: an image, or no file.
+    private var recovery: (path: String, file: URL)?
+    /// Edits made since the copy was last written or discarded.
+    private var hasUnkeptEdits = false
+    private var recoveryTimer: Timer?
+    private var offeredRecovery: EditorRecovery.Found?
+    private var recoveryBar: NSView!
+    private var recoveryBarLabel: NSTextField!
+    private var recoveryBarHeight: NSLayoutConstraint!
+    /// Test hook: how long after an edit the copy is written.
+    var _recoveryDelay: TimeInterval = 2
+
     // Markdown read mode: the rendered view sits over the editor and the
     // buffer stays the single source of truth for both.
     private var readerView: MarkdownReaderView!
@@ -111,6 +126,8 @@ class EditorViewController: NSViewController {
 
         changeBar = makeChangeBar()
         view.addSubview(changeBar)
+        recoveryBar = makeRecoveryBar()
+        view.addSubview(recoveryBar)
 
         let wordWrap = config.editor?.wordWrap ?? true
 
@@ -216,32 +233,37 @@ class EditorViewController: NSViewController {
         styleFormatButton()
 
         changeBarHeight = changeBar.heightAnchor.constraint(equalToConstant: 0)
+        recoveryBarHeight = recoveryBar.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             changeBar.topAnchor.constraint(equalTo: view.topAnchor),
             changeBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             changeBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             changeBarHeight,
-            lineNumberRuler.topAnchor.constraint(equalTo: changeBar.bottomAnchor),
+            recoveryBar.topAnchor.constraint(equalTo: changeBar.bottomAnchor),
+            recoveryBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            recoveryBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            recoveryBarHeight,
+            lineNumberRuler.topAnchor.constraint(equalTo: recoveryBar.bottomAnchor),
             lineNumberRuler.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             lineNumberRuler.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             lineNumberRuler.widthAnchor.constraint(equalToConstant: lineNumberRuler.ruleThickness),
-            scrollView.topAnchor.constraint(equalTo: changeBar.bottomAnchor),
+            scrollView.topAnchor.constraint(equalTo: recoveryBar.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: lineNumberRuler.trailingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            readerView.topAnchor.constraint(equalTo: changeBar.bottomAnchor),
+            readerView.topAnchor.constraint(equalTo: recoveryBar.bottomAnchor),
             readerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             readerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             readerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            imagePane.topAnchor.constraint(equalTo: changeBar.bottomAnchor),
+            imagePane.topAnchor.constraint(equalTo: recoveryBar.bottomAnchor),
             imagePane.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             imagePane.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             imagePane.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            failurePane.topAnchor.constraint(equalTo: changeBar.bottomAnchor),
+            failurePane.topAnchor.constraint(equalTo: recoveryBar.bottomAnchor),
             failurePane.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             failurePane.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             failurePane.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            formatButton.topAnchor.constraint(equalTo: changeBar.bottomAnchor, constant: 8),
+            formatButton.topAnchor.constraint(equalTo: recoveryBar.bottomAnchor, constant: 8),
             // Clear of the pane's close button, which sits in this corner.
             formatButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -38),
             formatButton.heightAnchor.constraint(equalToConstant: 22)
@@ -314,6 +336,7 @@ class EditorViewController: NSViewController {
         styleImagePane()
         styleFailurePane()
         styleChangeBar()
+        styleRecoveryBar()
         styleFormatButton()
         if isReadMode {
             renderReader(preserveScroll: true)
@@ -370,6 +393,7 @@ class EditorViewController: NSViewController {
 
     @objc private func textDidChange() {
         isModified = true
+        editsNeedKeeping()
         // Trigger syntax highlighting after a small delay to avoid performance issues
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(updateSyntaxHighlighting), object: nil)
         perform(#selector(updateSyntaxHighlighting), with: nil, afterDelay: 0.3)
@@ -409,6 +433,7 @@ class EditorViewController: NSViewController {
 
         do {
             let (content, encoding) = try Self.read(contentsOf: url)
+            releaseRecovery()
             isProgrammaticLoad = true
             textView.string = content
             isProgrammaticLoad = false
@@ -438,6 +463,7 @@ class EditorViewController: NSViewController {
             // otherwise it lands in the editor and ⇧⌘M renders it.
             setReadMode(opensMarkdownInReadMode, preserveScroll: false)
             startWatching(url)
+            claimRecovery(for: url)
         } catch {
             Log.error("Failed to open \(url.path): \(error.localizedDescription)", category: "editor")
             fail("Failed to open file: \(error.localizedDescription)")
@@ -521,6 +547,8 @@ class EditorViewController: NSViewController {
 
         currentURL = url
         updateTitle()
+        releaseRecovery()
+        claimRecovery(for: url)
         return true
     }
 
@@ -535,6 +563,7 @@ class EditorViewController: NSViewController {
             dismissedExternalDate = nil
             hideChangeBar()
             isModified = false
+            removeRecovery()
             return true
         } catch {
             Log.error("Failed to save \(url.path): \(error.localizedDescription)", category: "editor")
@@ -558,8 +587,11 @@ class EditorViewController: NSViewController {
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Overwrite")
         alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+        return _answerExternalChange(alert) == .alertFirstButtonReturn
     }
+
+    /// Test hook: answers the alert above without showing it.
+    var _answerExternalChange: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
 
     /// The encoding this save should use: the one the file was opened with,
     /// unless the buffer has since grown characters it can't represent (an emoji
@@ -1057,6 +1089,7 @@ class EditorViewController: NSViewController {
     /// shrunk to fit, captioned. The buffer is emptied and never saved; the
     /// watcher refreshes the picture when the file is rewritten.
     private func showImage(_ image: NSImage, at url: URL) {
+        releaseRecovery()
         isProgrammaticLoad = true
         textView.string = ""
         isProgrammaticLoad = false
@@ -1168,6 +1201,8 @@ class EditorViewController: NSViewController {
             if isReadMode {
                 renderReader(preserveScroll: true)
             }
+            removeRecovery()
+            findRecovery()
         } catch {
             Log.error("Failed to reload \(url.path): \(error.localizedDescription)", category: "editor")
         }
@@ -1177,35 +1212,42 @@ class EditorViewController: NSViewController {
     var isShowingExternalChangeBar: Bool { changeBarHeight.constant > 0 }
 
     private func makeChangeBar() -> NSView {
+        changeBarLabel = NSTextField(labelWithString: "")
+        return makeBar(
+            label: changeBarLabel,
+            first: NSButton(title: "Reload", target: self, action: #selector(reloadTapped)),
+            second: NSButton(title: "Keep Mine", target: self, action: #selector(keepTapped))
+        )
+    }
+
+    /// A bar across the top of the editor: a question and its two answers.
+    private func makeBar(label: NSTextField, first: NSButton, second: NSButton) -> NSView {
         let bar = NSView()
         bar.translatesAutoresizingMaskIntoConstraints = false
         bar.wantsLayer = true
         bar.isHidden = true
 
-        changeBarLabel = NSTextField(labelWithString: "")
-        changeBarLabel.font = NSFont.systemFont(ofSize: 12)
-        changeBarLabel.lineBreakMode = .byTruncatingMiddle
-        changeBarLabel.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.systemFont(ofSize: 12)
+        label.lineBreakMode = .byTruncatingMiddle
+        label.translatesAutoresizingMaskIntoConstraints = false
 
-        let reload = NSButton(title: "Reload", target: self, action: #selector(reloadTapped))
-        let keep = NSButton(title: "Keep Mine", target: self, action: #selector(keepTapped))
-        for button in [reload, keep] {
+        for button in [first, second] {
             AppTheme.styleButton(button)
             button.translatesAutoresizingMaskIntoConstraints = false
         }
-        reload.keyEquivalent = ""
+        first.keyEquivalent = ""
 
-        bar.addSubview(changeBarLabel)
-        bar.addSubview(reload)
-        bar.addSubview(keep)
+        bar.addSubview(label)
+        bar.addSubview(first)
+        bar.addSubview(second)
         NSLayoutConstraint.activate([
-            changeBarLabel.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
-            changeBarLabel.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-            changeBarLabel.trailingAnchor.constraint(lessThanOrEqualTo: reload.leadingAnchor, constant: -12),
-            keep.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -10),
-            keep.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-            reload.trailingAnchor.constraint(equalTo: keep.leadingAnchor, constant: -6),
-            reload.centerYAnchor.constraint(equalTo: bar.centerYAnchor)
+            label.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
+            label.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: first.leadingAnchor, constant: -12),
+            second.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -10),
+            second.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            first.trailingAnchor.constraint(equalTo: second.leadingAnchor, constant: -6),
+            first.centerYAnchor.constraint(equalTo: bar.centerYAnchor)
         ])
         return bar
     }
@@ -1239,6 +1281,158 @@ class EditorViewController: NSViewController {
             dismissedExternalDate = Self.modificationDate(of: url)
         }
         hideChangeBar()
+    }
+
+    // MARK: - Crash recovery
+
+    /// Keeps this file's edits from now on, and offers those left behind.
+    private func claimRecovery(for url: URL) {
+        recovery = EditorRecovery.realPath(of: url).map { ($0, EditorRecovery.claim($0)) }
+        findRecovery()
+    }
+
+    /// Not restarted by each edit, so steady typing is written as it goes.
+    private func editsNeedKeeping() {
+        guard recovery != nil else { return }
+        hasUnkeptEdits = true
+        guard recoveryTimer == nil else { return }
+        let timer = Timer(timeInterval: _recoveryDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.writeRecovery() }
+        }
+        // Under an alert or a menu too.
+        RunLoop.main.add(timer, forMode: .common)
+        recoveryTimer = timer
+    }
+
+    private func settleRecovery() {
+        recoveryTimer?.invalidate()
+        recoveryTimer = nil
+        hasUnkeptEdits = false
+    }
+
+    private func recoveryCopy(of path: String) -> EditorRecovery.Copy {
+        EditorRecovery.Copy(path: path, base: lastKnownModificationDate, savedAt: Date(), text: textView.string)
+    }
+
+    private func writeRecovery() {
+        if let recovery, hasUnkeptEdits {
+            EditorRecovery.write(recoveryCopy(of: recovery.path), to: recovery.file)
+        }
+        settleRecovery()
+    }
+
+    private func removeRecovery() {
+        settleRecovery()
+        if let recovery { EditorRecovery.remove(recovery.file) }
+    }
+
+    /// This editor is done with its file. Unsaved edits that nobody discarded
+    /// stay on disk, for the next editor of it to offer.
+    private func releaseRecovery() {
+        writeRecovery()
+        if let recovery { EditorRecovery.release(recovery.file) }
+        recovery = nil
+        offerRecovery(nil)
+    }
+
+    /// The pane is closing.
+    func shutdown() {
+        releaseRecovery()
+    }
+
+    /// Cortland is quitting: writes the last edits and waits for them.
+    func keepUnsavedEdits() {
+        writeRecovery()
+        EditorRecovery.flush()
+    }
+
+    /// The person is closing the editor without saving: its edits aren't kept,
+    /// unless the close is cancelled and more are made.
+    func discardUnsavedEdits() {
+        removeRecovery()
+    }
+
+    /// Offers the newest edits left for this file. Those the file has by now
+    /// are of no use, and go.
+    private func findRecovery() {
+        guard let recovery, FileManager.default.isWritableFile(atPath: recovery.path) else { return offerRecovery(nil) }
+        for found in EditorRecovery.orphans(of: recovery.path) {
+            if isModified || !bufferMatches(found.copy.text) { return offerRecovery(found) }
+            EditorRecovery.remove(found.file)
+        }
+        offerRecovery(nil)
+    }
+
+    /// Unit for unit: Swift's == takes differently composed accents for the same.
+    private func bufferMatches(_ text: String) -> Bool {
+        (textView.string as NSString).isEqual(to: text)
+    }
+
+    private func offerRecovery(_ found: EditorRecovery.Found?) {
+        offeredRecovery = found
+        if let found {
+            styleRecoveryBar()
+            let date = DateFormatter.localizedString(from: found.copy.savedAt, dateStyle: .short, timeStyle: .short)
+            recoveryBarLabel.stringValue = "Recover unsaved edits from \(date)?"
+        }
+        recoveryBar.isHidden = found == nil
+        recoveryBarHeight.constant = found == nil ? 0 : 32
+        view.needsLayout = true
+    }
+
+    private func makeRecoveryBar() -> NSView {
+        recoveryBarLabel = NSTextField(labelWithString: "")
+        let recover = NSButton(title: "Recover", target: self, action: #selector(recoverTapped))
+        recover.toolTip = "Put them in the editor, unsaved"
+        let discard = NSButton(title: "Discard", target: self, action: #selector(discardRecoveryTapped))
+        discard.toolTip = "Delete them and keep the file as it is"
+        return makeBar(label: recoveryBarLabel, first: recover, second: discard)
+    }
+
+    private func styleRecoveryBar() {
+        recoveryBar?.layer?.backgroundColor = AppTheme.sidebarBackground.cgColor
+        recoveryBarLabel?.textColor = AppTheme.primaryText
+    }
+
+    /// Test hook: the bar's question, nil when it isn't up.
+    var _recoveryQuestion: String? { recoveryBar.isHidden ? nil : recoveryBarLabel.stringValue }
+
+    /// Puts the edits found in the buffer, unsaved, as one undo step. When the
+    /// file has changed since they were made, that counts as a change on disk.
+    @objc func recoverTapped() {
+        guard let found = offeredRecovery, let recovery else { return }
+        if !bufferMatches(found.copy.text) {
+            let edit = DocumentFormatter.minimalEdit(from: textView.string, to: found.copy.text)
+            textView.breakUndoCoalescing()
+            guard textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
+            textView.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
+            textView.didChangeText()
+            textView.breakUndoCoalescing()
+        }
+        offerRecovery(nil)
+
+        if isModified {
+            let changed = Self.fileChangedExternally(recorded: found.copy.base, current: lastKnownModificationDate)
+            if changed {
+                lastKnownModificationDate = found.copy.base
+                dismissedExternalDate = nil
+            }
+            // The one found goes only once this editor's own has the same text.
+            if EditorRecovery.writeNow(recoveryCopy(of: recovery.path), to: recovery.file) {
+                settleRecovery()
+                EditorRecovery.remove(found.file)
+            }
+            if changed, liveReloadEnabled { showChangeBar() }
+        } else {
+            EditorRecovery.remove(found.file) // saved since, by hand
+        }
+        if isReadMode { renderReader(preserveScroll: true) }
+    }
+
+    @objc func discardRecoveryTapped() {
+        guard let found = offeredRecovery else { return }
+        EditorRecovery.remove(found.file)
+        findRecovery() // an older one
     }
 }
 

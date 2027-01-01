@@ -227,6 +227,9 @@ writing to them:
   two views, so switching to read shows unsaved edits and live reload
   re-renders as the file grows. On, Markdown opens rendered instead.
 
+Unsaved edits to local files survive a crash: open the file again to recover
+or discard them.
+
 ### Agents
 
 **Preferences → Agents** has one row per supported agent (Claude Code, Codex,
