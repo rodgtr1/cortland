@@ -332,9 +332,11 @@ What it blocks:
   or another agent. It can stop what its own pane started, but not what another
   pane or the pane's checks did, even in the same folder.
 - **Starting programs outside the sandbox**: an agent can't open apps or files
-  in other apps, and can't change which app opens a type of file. Web links open
-  in your browser through Cortland, except from an offline pane. A pane limited
-  to listed hosts can open only links to those.
+  in other apps, control them (Apple Events), run your shortcuts, or use
+  `launchctl`. It can't change which app opens a type of file, nor any other
+  preference, so an app you build and run there can't save its own. Web links
+  open in your browser through Cortland, except from an offline pane. A pane
+  limited to listed hosts can open only links to those.
 - **The network**, only for an offline pane, or for all of them with **Allow
   network in sandboxed panes** off. With `allow_hosts`, all but [the hosts you
   list](#only-the-hosts-you-list). Cortland's own socket stays reachable.
@@ -360,6 +362,9 @@ What a sandboxed pane can still reach:
   machine's localhost and your local network, such as databases, dev servers
   and Ollama. `allow_network = false` stops all of this, but a cloud agent then
   can't work.
+- **Programs that run commands for whoever connects to their socket**, such as
+  Docker or a `tmux` server you started: an agent can have one run something
+  outside the sandbox, unless its pane is offline or limited to listed hosts.
 - **The repository's other branches.** A linked worktree shares its
   repository's `.git`. Config and hooks there are read-only, but an agent can
   still change other branches. It can also write replacement refs, the old

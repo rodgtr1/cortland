@@ -142,10 +142,17 @@ final class SandboxTests: XCTestCase {
         XCTAssertFalse(result.output.contains("sandbox_apply"), result.output)
     }
 
-    private static let noApps = "(deny lsopen)\n(deny mach-lookup (global-name \"com.apple.lsd.modifydb\"))\n"
+    private static let noApps = """
+    (deny lsopen)
+    (deny mach-lookup (global-name "com.apple.lsd.modifydb"))
+    (deny appleevent-send)
+    (deny user-preference-write)
+    (deny process-exec* (literal "/bin/launchctl") (literal "/usr/bin/shortcuts"))
 
-    /// No app starts from a pane, nor from its checks or a disposable worktree's,
-    /// whatever its network.
+    """
+
+    /// No app starts from a pane, nor does another program for it, nor from its
+    /// checks or a disposable worktree's, whatever its network.
     func testNoProfileStartsApps() throws {
         try fixture.makeRepository()
         let linked = try fixture.makeWorktree()
