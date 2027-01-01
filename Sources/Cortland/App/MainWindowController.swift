@@ -2678,8 +2678,8 @@ extension MainWindowController: AutomationHost {
         tabController.createNewTab(workingDirectory: workingDirectory)
     }
 
-    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) {
-        tabController.createNewTab(workingDirectory: workingDirectory, sandbox: sandbox)
+    func automationCreateNewTab(workingDirectory: String?, command: [String]?, sandbox: PaneSandboxChoice) {
+        tabController.createNewTab(workingDirectory: workingDirectory, command: command, sandbox: sandbox)
     }
 
     func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],

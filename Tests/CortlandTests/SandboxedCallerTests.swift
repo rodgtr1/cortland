@@ -427,6 +427,40 @@ while True:
             .contains("only inside its own workspace"))
     }
 
+    /// cortlandd hands a new tab's command line to the window as it came.
+    @MainActor
+    func testANewTabsCommandLineReachesTheWindow() throws {
+        let window = DaemonControlClient()
+        let launcher = DaemonLauncher(socketPath: fixture.daemonSocket, binaryPath: "/usr/bin/false")
+        XCTAssertTrue(window.attach(launcher: launcher, controlSocketPath: fixture.controlSocket, timeout: 2))
+        defer { window.detach() }
+        var asked: [ForwardRequestMessage] = []
+        window.onForwardRequest = { [weak window] in
+            asked.append($0)
+            window?.sendForwardResponse(reqId: $0.reqId, response: ["ok": .bool(true)])
+        }
+        let exec = "exec 'claude' '" + String(repeating: #"it'\''s "this"\#n\#n"#, count: 400) + "'"
+        /// Off the main thread, where the window answers.
+        func open(_ pane: String, in folder: String) -> String {
+            let answered = expectation(description: "answered")
+            nonisolated(unsafe) var reply = "?"
+            nonisolated(unsafe) let test = self
+            DispatchQueue.global().async {
+                reply = (try? test.error(pane, ["action": "new_tab", "cwd": folder, "exec": exec])) ?? "no answer"
+                answered.fulfill()
+            }
+            wait(for: [answered], timeout: 20)
+            return reply
+        }
+        for pane in [plain, boxed] {
+            XCTAssertEqual(open(pane, in: fixture.workspace), "")
+            XCTAssertEqual(asked.last?.request["exec"]?.stringValue, exec)
+            XCTAssertEqual(asked.last?.restricted, pane == boxed)
+        }
+        XCTAssertTrue(open(boxed, in: fixture.home).contains("only inside its own workspace"))
+        XCTAssertEqual(asked.count, 2)
+    }
+
     func testEventsAreOnlyOfItsPanes() throws {
         for pane in [plain, boxed] {
             XCTAssertEqual(try error(pane, ["action": "agent_status", "pane_id": pane, "status": "busy", "protocol_version": 2]), "")

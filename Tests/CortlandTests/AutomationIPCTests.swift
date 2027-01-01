@@ -31,6 +31,36 @@ final class AutomationIPCTests: XCTestCase {
         XCTAssertNil(sandboxNetwork)
     }
 
+    private func newTab(_ fields: [String: String]) throws -> IPCCommandType.ParseResult {
+        let json = try JSONSerialization.data(withJSONObject: fields.merging(["action": "new_tab"]) { $1 })
+        return IPCCommandType.parse(try JSONDecoder().decode(IPCCommand.self, from: json))
+    }
+
+    func testNewTabCarriesItsCommandLineUnchanged() throws {
+        let brief = String(repeating: "Fix it: it's \"broken\", $HOME and `all`.\n\n", count: 200)
+        let exec = "cd '/tmp' && exec 'claude' '" + brief.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
+        XCTAssertGreaterThan(exec.count, 5000)
+        guard case .command(.newTab(let cwd, let command)) = try newTab(["cwd": "/usr/bin", "exec": exec]) else {
+            return XCTFail("Expected newTab")
+        }
+        XCTAssertEqual(cwd, "/usr/bin")
+        XCTAssertEqual(command, ["/bin/sh", "-c", exec])
+    }
+
+    func testNewTabWithNoCommandLineIsAShell() throws {
+        for fields in [[:], ["exec": ""]] {
+            guard case .command(.newTab(_, let command)) = try newTab(fields) else { return XCTFail("Expected newTab") }
+            XCTAssertNil(command)
+        }
+    }
+
+    func testNewTabRefusesACommandLineThatIsTooLong() throws {
+        guard case .command = try newTab(["exec": String(repeating: "x", count: 32_768)]) else { return XCTFail("the most it takes") }
+        guard case .invalidArguments = try newTab(["exec": String(repeating: "x", count: 32_769)]) else {
+            return XCTFail("Expected invalid arguments")
+        }
+    }
+
     func testPaneSplitParsesWorktreeBranch() throws {
         let json = """
         {"action":"pane_split","pane_id":"\(UUID().uuidString)","direction":"right","worktree":"feature/login"}

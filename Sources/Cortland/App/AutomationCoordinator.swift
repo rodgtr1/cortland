@@ -22,7 +22,7 @@ protocol AutomationHost: DiffApprovalHost {
 
     func automationSplitController(forTab tabID: UUID) -> PaneSplitController?
     func automationCreateNewTab(workingDirectory: String?)
-    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice)
+    func automationCreateNewTab(workingDirectory: String?, command: [String]?, sandbox: PaneSandboxChoice)
     /// A tab running `command`, behind the one in front: a queue's new lead.
     func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],
                                      sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)?
@@ -48,7 +48,7 @@ protocol AutomationHost: DiffApprovalHost {
 
 extension AutomationHost {
     var diffContextLines: Int { DiffConfig().contextLines }
-    func automationCreateNewTab(workingDirectory: String?, sandbox: PaneSandboxChoice) {}
+    func automationCreateNewTab(workingDirectory: String?, command: [String]?, sandbox: PaneSandboxChoice) {}
     func automationOpenBackgroundTab(title: String, workingDirectory: String, command: [String],
                                      sandbox: PaneSandboxChoice) -> (TabModel, PaneModel)? { nil }
     func automationClosePane(_ pane: PaneModel) {}
@@ -634,8 +634,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         switch command {
         case .ping:
             handlePing(completion: completion)
-        case .newTab(let cwd):
-            handleNewTab(cwd: cwd, sandboxedCaller: sandboxedCaller, completion: completion)
+        case .newTab(let cwd, let command):
+            handleNewTab(cwd: cwd, command: command, sandboxedCaller: sandboxedCaller, completion: completion)
         case .showDiff(let paneID, let path, let old, let new):
             handleShowDiff(paneID: paneID, path: path, old: old, new: new,
                            registerDisconnect: registerDisconnect, completion: completion)
@@ -1512,9 +1512,12 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         completion(IPCResponse(ok: true, result: result))
     }
 
-    private func handleNewTab(cwd: String?, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
+    private func handleNewTab(cwd: String?, command: [String]?, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {
         if let sandboxedCaller {
-            host?.automationCreateNewTab(workingDirectory: cwd, sandbox: PaneSandboxChoice(sandboxed: true, within: sandboxedCaller.sandbox))
+            host?.automationCreateNewTab(workingDirectory: cwd, command: command,
+                                         sandbox: PaneSandboxChoice(sandboxed: true, within: sandboxedCaller.sandbox))
+        } else if let command {
+            host?.automationCreateNewTab(workingDirectory: cwd, command: command, sandbox: PaneSandboxChoice())
         } else {
             host?.automationCreateNewTab(workingDirectory: cwd)
         }
