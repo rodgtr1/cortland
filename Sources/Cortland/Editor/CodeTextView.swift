@@ -67,6 +67,19 @@ class CodeTextView: NSTextView {
         }
     }
 
+    /// Return: the new line starts with the spaces and tabs its line starts
+    /// with, but only those before the cursor.
+    override func insertNewline(_ sender: Any?) {
+        let ns = string as NSString
+        let cursor = selectedRange().location
+        let start = ns.lineRange(for: NSRange(location: cursor, length: 0)).location
+        var end = start
+        while end < cursor, [0x20, 0x09].contains(ns.character(at: end)) { end += 1 }
+        let indent = ns.substring(with: NSRange(location: start, length: end - start))
+        // No range given: what's selected, as NSTextView's own.
+        insertText("\n" + indent, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
     // MARK: - Line operations
 
     private func reindent(add: Bool) {

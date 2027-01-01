@@ -747,6 +747,8 @@ extension DaemonReattachTests {
 
     var paletteHostWindow: NSWindow? { nil }
     var canSendEditorSelection: Bool { false }
+    var canSaveFile = false
+    var did: [String] = []
     var isArcadeEnabled: Bool { false }
     var isQueueEnabled: Bool { false }
     var paletteSkillRoots: [URL] { [] }
@@ -754,19 +756,20 @@ extension DaemonReattachTests {
     func selectTab(index: Int) {}
     func cycleTabs(forward: Bool) {}
     func closeActiveTab() {}
-    func focusAgentAttentionTab() {}
+    func focusAgentAttentionTab() { did.append("attention") }
     func focusAgentInbox() {}
     func splitActivePane(direction: SplitDirection) {}
     func focusAdjacentPane(forward: Bool) {}
-    func closeCurrentPane() {}
+    func closeCurrentPane() { did.append("close pane") }
+    func openSandboxed(_ open: SandboxedOpen) { did.append("sandboxed \(open)") }
     func jumpToPrompt(previous: Bool) {}
     func findInActiveTerminal() {}
-    func togglePanel(_ panel: SidebarPanel) {}
-    func showPanel(_ panel: SidebarPanel) {}
+    func togglePanel(_ panel: SidebarPanel) { did.append("toggle \(panel)") }
+    func showPanel(_ panel: SidebarPanel) { did.append("show \(panel)") }
     func toggleSidebar() {}
     func toggleHiddenFiles() {}
     func refreshFileTree() {}
-    func saveCurrentFile() {}
+    func saveCurrentFile() { did.append("save") }
     func toggleMarkdownReadMode() {}
     func formatCurrentDocument() {}
     func sendEditorSelectionToAgent() {}

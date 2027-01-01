@@ -125,12 +125,12 @@ class MainWindowController: NSWindowController {
     // `convenience init()` immediately overwrites this with the real Config.load()
     // result. (Initializing with Config.load() here would parse config.toml from
     // disk twice at startup and throw the first read away.)
-    private var config: Config = Config()
+    var config: Config = Config()
     private var titlebarBackgroundView: TitlebarBackgroundView!
     /// Retained so ⌘K reuses one panel instead of stacking duplicates.
     private var keyboardShortcutsPanel: KeyboardShortcutsPanel?
     private var tabBarSpacerView: TitlebarBackgroundView!
-    private var tabBarView: TabBarView!
+    var tabBarView: TabBarView!
     private var activityBarView: ActivityBarView!
     private var sidebarContainerView: SidebarContainerView!
     private var mainContentView: NSView!
@@ -143,7 +143,7 @@ class MainWindowController: NSWindowController {
     /// Owns the tab/pane tree, the per-tab split controllers, the tab lifecycle,
     /// and session save/restore. MWC reads it through the forwarders below and
     /// drives it for create/switch/close.
-    private var tabController: TabController!
+    var tabController: TabController!
     private var tabs: [TabModel] { tabController.tabs }
     private var activeTabIndex: Int { tabController.activeTabIndex }
     private var currentPaneSplitController: PaneSplitController? { tabController.currentSplitController }
@@ -2050,7 +2050,7 @@ extension MainWindowController: SidebarContainerDelegate {
         editorPane?.editorViewController?.formatDocument()
     }
 
-    /// The editor pane Send Selection to Agent acts on, found the way Format
+    /// The editor pane Send Selection to Agent and Save File act on, found the way Format
     /// Document finds its pane.
     private var selectionEditorPane: PaneModel? {
         guard let activeTab = tabs[safe: activeTabIndex] else { return nil }
@@ -2058,6 +2058,8 @@ extension MainWindowController: SidebarContainerDelegate {
             activeTab.activePane.flatMap { $0.paneType == .editor ? $0 : nil } ??
             currentPaneSplitController?.activePane.flatMap { $0.paneType == .editor ? $0 : nil }
     }
+
+    var canSaveFile: Bool { selectionEditorPane?.editorViewController != nil }
 
     var canSendEditorSelection: Bool {
         selectionEditorPane?.editorViewController?.canSendSelectionToAgent == true
@@ -2860,6 +2862,10 @@ extension MainWindowController: PaletteCommandHost {
     func focusAgentInbox() {
         showPanel(.agents)
         sidebarContainerView.focusAgentInbox()
+    }
+
+    func openSandboxed(_ open: SandboxedOpen) {
+        tabBar(tabBarView, didRequest: open, forTab: activeTabIndex)
     }
 
     func splitActivePane(direction: SplitDirection) {

@@ -22,6 +22,8 @@ protocol PaletteCommandHost: AnyObject {
     func splitActivePane(direction: SplitDirection)
     func focusAdjacentPane(forward: Bool)
     func closeCurrentPane()
+    /// What the active tab's menu opens, as it does.
+    func openSandboxed(_ open: SandboxedOpen)
 
     // Active terminal
     func jumpToPrompt(previous: Bool)
@@ -37,6 +39,8 @@ protocol PaletteCommandHost: AnyObject {
 
     // Files / misc
     func saveCurrentFile()
+    /// Whether `saveCurrentFile` would find an editor pane.
+    var canSaveFile: Bool { get }
     /// Flips the focused editor pane between Markdown reader and editor.
     func toggleMarkdownReadMode()
     /// Runs the project's formatter over the focused editor pane's buffer.
@@ -121,11 +125,13 @@ final class PaletteCommandRegistry {
             ("Close Tab", "xmark.rectangle", .closeTab),
             ("Split Pane Horizontally", "rectangle.split.2x1", .splitPane(.horizontal)),
             ("Split Pane Vertically", "rectangle.split.1x2", .splitPane(.vertical)),
+            ("Close Pane", "xmark.rectangle", .closeCurrentPane),
             ("Find in Terminal", "magnifyingglass", .findInTerminal),
             ("Jump to Previous Prompt", "arrow.up.to.line", .jumpToPrompt(previous: true)),
             ("Jump to Next Prompt", "arrow.down.to.line", .jumpToPrompt(previous: false)),
             ("Quick Open File", "doc.text.magnifyingglass", .quickOpen),
             ("Recall Session", "clock.arrow.circlepath", .showSessions),
+            ("Go to Agent Needing You", "bell", .focusAgentAttention),
             ("Toggle Sidebar", "sidebar.left", .toggleSidebar),
             ("Toggle Hidden Files", "eye.slash", .toggleHiddenFiles),
             ("Zoom In", "plus.magnifyingglass", .zoomIn),
@@ -144,11 +150,28 @@ final class PaletteCommandRegistry {
             }
         }
 
+        // Sandboxed ones, whether or not `[sandbox] enabled` is on. The offline
+        // kind is in the tab menu only.
+        if !remote, let split = routed.firstIndex(where: { $0.2 == .splitPane(.vertical) }) {
+            let sandboxed: [(String, String, SandboxedOpen)] = [
+                ("New Sandboxed Pane", "rectangle.split.2x1", .split),
+                ("New Sandboxed Tab", "plus.rectangle", .tab)
+            ]
+            actions.insert(contentsOf: sandboxed.map { title, symbol, open in
+                PaletteAction(title: title, subtitle: nil, symbolName: symbol) { [weak self] in
+                    self?.host?.openSandboxed(open)
+                }
+            }, at: split + 1)
+        }
+
         // Panel-show entries: always show (not toggle), so keep explicit actions.
-        let panels: [(String, String, SidebarPanel)] = remote ? [] : [
+        // A remote window has only the Agents panel.
+        let agents = ("Show Agents Panel", "sparkles", SidebarPanel.agents)
+        let panels: [(String, String, SidebarPanel)] = remote ? [agents] : [
             ("Show Files Panel", "folder", .files),
             ("Show Changes Panel", "arrow.branch", .changes),
-            ("Show Search Panel", "magnifyingglass.circle", .search)
+            ("Show Search Panel", "magnifyingglass.circle", .search),
+            agents
         ]
         actions.append(contentsOf: panels.map { title, symbol, panel in
             PaletteAction(title: title, subtitle: KeyboardCommand.showPanel(panel).displayShortcut, symbolName: symbol) { [weak self] in
@@ -189,6 +212,14 @@ final class PaletteCommandRegistry {
         )
 
         if !remote {
+            if host?.canSaveFile == true {
+                actions.append(
+                    PaletteAction(title: "Save File", subtitle: KeyboardCommand.saveFile.displayShortcut, symbolName: "square.and.arrow.down") { [weak self] in
+                        self?.perform(.saveFile)
+                    }
+                )
+            }
+
             actions.append(
                 PaletteAction(title: "Format Document", subtitle: KeyboardCommand.formatDocument.displayShortcut, symbolName: "text.alignleft") { [weak self] in
                     self?.host?.formatCurrentDocument()
