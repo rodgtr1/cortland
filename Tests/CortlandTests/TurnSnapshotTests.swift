@@ -111,8 +111,16 @@ final class TurnSnapshotTests: XCTestCase {
         for token in ["busy", "busy", "gated", "busy", "ready", "busy", "done", "busy", "busy", "done"] {
             detector.handleStatusToken(token)
         }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        // Queued after every state change, so once it has run they all have.
+        // macOS can keep the main thread busy first, for longer than a fixed wait.
+        var delivered = false
+        DispatchQueue.main.async { delivered = true }
+        let deadline = Date().addingTimeInterval(5)
+        while !delivered && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
 
+        XCTAssertTrue(delivered)
         XCTAssertEqual(turnStarts, 2)
     }
 
