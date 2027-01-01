@@ -3741,7 +3741,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if model.itemsById[id]?["blocked_kind"]?.stringValue == "question" {
             let item = model.itemsById[id] ?? [:]
             if let start = model.draft(id).shown ?? QueueLeadAdvice(item["lead_advice"]?.objectValue)?.reply {
-                boxes.box(root: model.root, id: id).want(question: item["question_at"]?.stringValue ?? "", key: start.key)
+                let box = boxes.box(root: model.root, id: id), question = item["question_at"]?.stringValue ?? ""
+                box.want(question: question, key: start.key)
+                // The card has it already: it's there to send before queue_show is back.
+                if !question.isEmpty { box.sync(question: question, offers: [start]) }
             }
             return openDrawer(id, toAnswer: true)
         }
