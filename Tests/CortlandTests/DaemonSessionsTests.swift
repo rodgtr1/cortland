@@ -750,7 +750,6 @@ extension DaemonReattachTests {
     var isArcadeEnabled: Bool { false }
     var isQueueEnabled: Bool { false }
     var paletteSkillRoots: [URL] { [] }
-    var extensionPaletteCommands: [ExtensionPaletteCommand] { [] }
     func createNewTabFromCommand() {}
     func selectTab(index: Int) {}
     func cycleTabs(forward: Bool) {}
@@ -778,5 +777,4 @@ extension DaemonReattachTests {
     func continueActiveTabInFreshSession() {}
     func renameActivePane() {}
     func sendToActiveTerminal(text: String, submit: Bool) {}
-    func runExtensionPaletteCommand(_ command: ExtensionPaletteCommand) {}
 }

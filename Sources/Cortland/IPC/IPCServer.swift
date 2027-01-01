@@ -49,11 +49,7 @@ nonisolated struct IPCCommand: Codable, Sendable {
     /// An `agent_status` whose status went through the terminal already: only
     /// cortlandd reads the rest of it (`activity`).
     var activityOnly: Bool? = nil
-    /// Repository location for `extension_install`.
-    let url: String?
-    /// Extension id for `extension_update`.
-    let id: String?
-    /// Numeric approval id for `approval_resolve` (shares the JSON key `id`).
+    /// Numeric approval id for `approval_resolve` (the JSON key `id`).
     var approvalID: Int? = nil
     /// `approval_resolve`: accept or reject.
     var accepted: Bool? = nil
@@ -79,7 +75,8 @@ nonisolated struct IPCCommand: Codable, Sendable {
     var wait: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, url, id, name, report, task, role, brief, headless, wait, accepted, remember, sandbox, exec
+        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, name, report, task, role, brief, headless, wait, accepted, remember, sandbox, exec
+        case approvalID = "id"
         case sandboxNetwork = "sandbox_network"
         case doneWhen = "done_when"
         case paneID = "pane_id"
@@ -120,19 +117,7 @@ nonisolated struct IPCCommand: Codable, Sendable {
         agent = try c.decodeIfPresent(String.self, forKey: .agent)
         protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion)
         activityOnly = try c.decodeIfPresent(Bool.self, forKey: .activityOnly)
-        url = try c.decodeIfPresent(String.self, forKey: .url)
-        if c.contains(.id), try !c.decodeNil(forKey: .id) {
-            if let intVal = try? c.decode(Int.self, forKey: .id) {
-                id = nil
-                approvalID = intVal
-            } else {
-                id = try c.decode(String.self, forKey: .id)
-                approvalID = nil
-            }
-        } else {
-            id = nil
-            approvalID = nil
-        }
+        approvalID = try? c.decodeIfPresent(Int.self, forKey: .approvalID)
         accepted = try c.decodeIfPresent(Bool.self, forKey: .accepted)
         remember = try c.decodeIfPresent(String.self, forKey: .remember)
         name = try c.decodeIfPresent(String.self, forKey: .name)
@@ -286,12 +271,6 @@ nonisolated struct IPCResult: Codable, Sendable {
     /// True when a `since` cursor couldn't be served as a delta (stale or
     /// evicted) and `text` is a full re-read instead. Absent otherwise.
     let truncated: Bool?
-    /// The report from `extension_validate`.
-    let validation: ExtensionValidationReport?
-    /// The installed extension from `extension_install`.
-    let installation: ExtensionInstallResult?
-    /// The outcome of `extension_update`.
-    let update: ExtensionUpdateResult?
     /// `wait_children`: what the lead's workers did.
     var events: [IPCWorkerEvent]? = nil
     /// `pane_message`: how the sender was named in the envelope.
@@ -328,7 +307,7 @@ nonisolated struct IPCResult: Codable, Sendable {
     var paneID: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case panes, pane, agents, text, matched, commands, worktrees, cursor, truncated, validation, installation, update
+        case panes, pane, agents, text, matched, commands, worktrees, cursor, truncated
         case events, from, held, task, file, delivered, title, done, lead, workers
         case root, status, passed, failed, checks, reused, approvals, evidence
         case buildID = "build_id"
@@ -344,10 +323,7 @@ nonisolated struct IPCResult: Codable, Sendable {
         commands: [IPCCommandRecord]? = nil,
         worktrees: [IPCWorktreeInfo]? = nil,
         cursor: String? = nil,
-        truncated: Bool? = nil,
-        validation: ExtensionValidationReport? = nil,
-        installation: ExtensionInstallResult? = nil,
-        update: ExtensionUpdateResult? = nil
+        truncated: Bool? = nil
     ) {
         self.panes = panes
         self.pane = pane
@@ -358,9 +334,6 @@ nonisolated struct IPCResult: Codable, Sendable {
         self.worktrees = worktrees
         self.cursor = cursor
         self.truncated = truncated
-        self.validation = validation
-        self.installation = installation
-        self.update = update
     }
 }
 
@@ -550,9 +523,6 @@ nonisolated enum IPCCommandType {
     /// ignores values it can't use, never failing the request over them.
     case reportTelemetry(paneID: UUID, usage: TranscriptUsage, logPath: String?, agent: String?)
     case resetTelemetry(paneID: UUID, logPath: String?, agent: String?)
-    case extensionValidate(folder: String)
-    case extensionInstall(url: String)
-    case extensionUpdate(id: String)
     /// Runs the per-project checks for a pane's repository; nil pane: the caller's.
     case verifyRun(paneID: PaneRef?, wait: Bool)
     case approvalList(paneID: PaneRef?)
@@ -755,19 +725,6 @@ nonisolated enum IPCCommandType {
         case "reset_telemetry":
             guard let paneID = uuid(command.paneID) else { return .invalidArguments }
             return .command(.resetTelemetry(paneID: paneID, logPath: command.logPath, agent: command.agent))
-        case "extension_validate":
-            guard let path = command.path, let folder = validatedExtensionFolder(path) else { return .invalidArguments }
-            return .command(.extensionValidate(folder: folder))
-        case "extension_install":
-            guard let raw = command.url, case .success(let url) = ExtensionInstaller.validatedLocation(raw) else {
-                return .invalidArguments
-            }
-            return .command(.extensionInstall(url: url))
-        case "extension_update":
-            guard let id = command.id, !id.isEmpty, !id.contains("/"), id != ".", id != ".." else {
-                return .invalidArguments
-            }
-            return .command(.extensionUpdate(id: id))
         case "verify_run":
             if let raw = command.paneID {
                 guard let paneID = PaneRef(raw) else { return .invalidArguments }
@@ -880,18 +837,6 @@ nonisolated enum IPCCommandType {
             return nil
         }
         return resolved
-    }
-
-    /// Requires an absolute path to an existing directory. Symlinks are not
-    /// resolved, because an extension's folder name must equal its id and an
-    /// installed extension is often a symlink named for its id.
-    private static func validatedExtensionFolder(_ path: String) -> String? {
-        guard path.hasPrefix("/") else { return nil }
-        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: standardized, isDirectory: &isDirectory),
-              isDirectory.boolValue else { return nil }
-        return standardized
     }
 
     /// Resolves symlinks and requires an absolute path to an existing directory.

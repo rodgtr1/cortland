@@ -1316,7 +1316,7 @@ final class RemoteWindowTests: XCTestCase {
 
     func testForwardedRequestsThatNeedFilesAreRefused() {
         func refusal(_ request: [String: JSONValue]) -> String? { AutomationCoordinator.remoteRefusal(request, on: "box") }
-        for action in ["worktree_list", "verify_run", "extension_install", "show_diff"] {
+        for action in ["worktree_list", "verify_run", "show_diff"] {
             XCTAssertEqual(refusal(["action": .string(action)]), "Not available in remote windows: files live on box.")
         }
         XCTAssertNotNil(refusal(["action": .string("pane_split"), "worktree": .string("topic")]))
