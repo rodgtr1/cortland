@@ -245,11 +245,16 @@ final class TreeSitterHighlighterTests: XCTestCase {
 
         textView.setSelectedRange(NSRange(location: 0, length: 0))
         textView.insertText(Self.openStringEdit, replacementRange: NSRange(location: 0, length: 0))
-        // The editor debounces highlighting by 0.3s off the main run loop.
-        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        // The editor debounces highlighting by 0.3s off the main run loop, which
+        // macOS can keep busy for longer than a fixed wait.
+        let beta = (storage.string as NSString).range(of: "func beta").location
+        let deadline = Date().addingTimeInterval(5)
+        while color(storage, at: beta) != scheme.string && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
 
         XCTAssertEqual(
-            color(storage, at: (storage.string as NSString).range(of: "func beta").location),
+            color(storage, at: beta),
             scheme.string,
             "the keyword colors below the edit must not survive the reparse"
         )
