@@ -1,4 +1,5 @@
 import XCTest
+import CortlandCore
 import TOMLKit
 @testable import Cortland
 

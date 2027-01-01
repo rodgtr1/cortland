@@ -485,12 +485,15 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
     public var logPath: String?
     public var agent: String?
     public var hasUnsentInput: Bool?
+    /// `Attached` only: a pane's turn under way, `{state, startedAtMs, baseline?}`,
+    /// for the window to scan as it ends (the risky change alarm).
+    public var turn: [String: JSONValue]?
 
     public init(state: String, changedAtMs: Int64, hookAuthoritative: Bool,
                 staleHelper: Bool? = nil, name: String? = nil, tabId: String? = nil,
                 tabTitle: String? = nil, telemetry: [String: JSONValue]? = nil,
                 logPath: String? = nil, agent: String? = nil,
-                hasUnsentInput: Bool? = nil) {
+                hasUnsentInput: Bool? = nil, turn: [String: JSONValue]? = nil) {
         self.state = state
         self.changedAtMs = changedAtMs
         self.hookAuthoritative = hookAuthoritative
@@ -502,6 +505,7 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
         self.logPath = logPath
         self.agent = agent
         self.hasUnsentInput = hasUnsentInput
+        self.turn = turn
     }
 
     public init(from decoder: Decoder) throws {
@@ -517,6 +521,7 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
         logPath = try c.decodeIfPresent(String.self, forKey: .logPath)
         agent = try c.decodeIfPresent(String.self, forKey: .agent)
         hasUnsentInput = try c.decodeIfPresent(Bool.self, forKey: .hasUnsentInput)
+        turn = try c.decodeIfPresent([String: JSONValue].self, forKey: .turn)
     }
 }
 

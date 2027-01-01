@@ -525,14 +525,15 @@ final class AgentDashboardViewController: NSViewController {
         reloadApprovals()
         elsewhere.show(RemoteWindow.current?.others.opened ?? [])
         let tabs = delegate?.agentDashboardTabs(self) ?? []
+        let headless = delegate?.agentDashboardHeadless(self) ?? []
         updateFooter(tabs)
         var rows = Self.rows(
             tabs: tabs,
             held: Set(ApprovalQueue.shared.pending.compactMap(\.paneID)),
             files: turnFiles,
             checks: VerifyModel.shared?.paneChecks ?? [:],
-            headless: delegate?.agentDashboardHeadless(self) ?? [],
-            risks: Self.riskSummaries(tabs),
+            headless: headless,
+            risks: Self.riskSummaries(tabs.flatMap(\.panes).map(\.id) + headless.map(\.worker.paneID)),
             refusals: TerminalViewController.refusals,
             work: AgentWork.byPane
         )
@@ -583,11 +584,11 @@ final class AgentDashboardViewController: NSViewController {
         }
     }
 
-    /// Each pane's risky change warnings, for its row.
-    private static func riskSummaries(_ tabs: [TabModel]) -> [UUID: RiskRowSummary] {
+    /// Each pane's or headless worker's risky change warnings, for its row.
+    private static func riskSummaries(_ panes: [UUID]) -> [UUID: RiskRowSummary] {
         var out: [UUID: RiskRowSummary] = [:]
-        for pane in tabs.flatMap(\.panes) {
-            if let summary = RiskCenter.shared.summary(paneID: pane.id) { out[pane.id] = summary }
+        for id in panes {
+            if let summary = RiskCenter.shared.summary(paneID: id) { out[id] = summary }
         }
         return out
     }
@@ -676,9 +677,11 @@ final class AgentDashboardViewController: NSViewController {
             let worker = entry.worker
             let assigned = workerOf[worker.paneID]
             let approval = held.contains(worker.paneID)
-            // A finished worker whose checks need someone moves up; its status still says done.
+            // A finished worker whose checks or warnings need someone moves up; its status still says done.
             let stateBucket = AgentInbox.bucket(state: worker.state, approvalWaiting: approval, commandFailed: false)
-            let bucket = AgentInbox.withChecks(stateBucket, checks: worker.checks, beingFixed: beingFixed)
+            let risk = risks[worker.paneID]
+            let bucket = AgentInbox.withRisk(AgentInbox.withChecks(stateBucket, checks: worker.checks, beingFixed: beingFixed),
+                                             counts: risk?.counts ?? false)
             let repo = worker.cwd.isEmpty ? "" : URL(fileURLWithPath: worker.cwd).lastPathComponent
             let lastReply = assigned?.worker.lastReply ?? ""
             rows.append(Row(
@@ -703,6 +706,7 @@ final class AgentDashboardViewController: NSViewController {
                 headless: true,
                 headlessChecks: worker.checks,
                 statusBucket: bucket == stateBucket ? nil : stateBucket,
+                risk: risk,
                 work: work[worker.paneID] ?? [:]
             ))
         }

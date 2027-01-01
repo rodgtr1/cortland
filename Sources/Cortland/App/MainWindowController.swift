@@ -398,7 +398,7 @@ class MainWindowController: NSWindowController {
     private var closingPanes: [PaneModel] { tabs.filter { !$0.isAgentView }.flatMap(\.panes) }
 
     /// The workers cortlandd runs with no pane, the agent view's included.
-    private var headlessWorkers: [HeadlessWorker] { automationCoordinator?.headless.all ?? [] }
+    private var headlessWorkers: [HeadlessWorker] { automationCoordinator?.headless.running ?? [] }
 
     private var busyAgentPaneCount: Int {
         tabs.filter { !$0.isAgentView }.reduce(0) { count, tab in
@@ -1091,9 +1091,12 @@ class MainWindowController: NSWindowController {
     /// by an edit for review), plus edits queued for approval.
     func refreshAgentsBadge() {
         let pending = ApprovalQueue.shared.pending
+        let headless = automationCoordinator?.headless
+        let risky = RiskCenter.shared.panesNeedingYou()
+        // One the agent view shows counts once.
         let waiting = AgentInbox.needsYou(panes: tabs.flatMap(\.panes), held: Set(pending.compactMap(\.paneID)),
-                                          risky: RiskCenter.shared.panesNeedingYou())
-            + AgentInbox.headlessNeedsYou(automationCoordinator?.headless.all ?? [])
+                                          risky: risky.subtracting(headless?.paneIDs ?? []))
+            + AgentInbox.headlessNeedsYou(headless?.all ?? [], risky: risky)
         activityBarView.updateAgentsBadge(count: waiting + pending.count)
     }
 
@@ -1332,7 +1335,7 @@ extension MainWindowController: SidebarContainerDelegate {
     }
 
     func sidebarContainer(_ container: SidebarContainerView, didRequestStackTab title: String, panes: [UUID]) -> Bool {
-        let workers = panes.compactMap { automationCoordinator?.headless[$0] }
+        let workers = panes.compactMap { automationCoordinator?.headless[$0] }.filter { !$0.ended }
         return tabController.keepStackAsTab(workers, paneIDs: panes, title: title)
     }
 
@@ -1641,6 +1644,10 @@ extension MainWindowController: SidebarContainerDelegate {
         guard RemoteWindow.current == nil, next == .done, let cwd = pane.resolvedWorkingDirectory() else { return }
         let paneID = pane.id
         let turnStartedAt = pane.terminalViewController?.turnSnapshotRequestedAt
+        // The agent view shows a headless worker, whose turns cortlandd scans.
+        let scansRisk = !(tabController.agentViewPane == paneID && automationCoordinator?.daemonScansRisk == true)
+        // It began while Cortland was closed, or before the pane was a tab.
+        let takenUp = scansRisk ? RiskBaselines.shared.takeUp(paneID: paneID) : nil
         TurnSnapshotService.queue.async { [weak self] in
             let service = TurnSnapshotService.shared
             guard let root = GitService().repositoryRoot(from: cwd) else { return }
@@ -1652,14 +1659,15 @@ extension MainWindowController: SidebarContainerDelegate {
                 changeCount: { try service.changesSinceSnapshot(commit: $0.commit, repositoryRoot: root).count }
             )
             // The risky change alarm's look at what the turn changed.
-            let riskScan = snapshot.flatMap { RiskBaselines.shared.scanTurn(paneID: paneID, root: root, snapshot: $0) }
+            let riskScan = !scansRisk ? nil : takenUp.map { RiskBaselines.shared.scanTurn(root: root, from: $0) }
+                ?? snapshot.flatMap { RiskBaselines.shared.scanTurn(paneID: paneID, root: root, snapshot: $0) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let hold = self.automationCoordinator?.desk.holdsChecks(pane: paneID) ?? false
                 // The agent view shows a headless worker, whose checks cortlandd runs.
                 let checksElsewhere = self.tabController.agentViewPane == paneID
                     && self.automationCoordinator?.daemonRunsHeadlessChecks == true
-                if !checksElsewhere { RiskCenter.shared.turnEnded(paneID: paneID, scan: riskScan) }
+                if !checksElsewhere && scansRisk { RiskCenter.shared.turnEnded(paneID: paneID, scan: riskScan) }
                 guard !checksElsewhere else {
                     if snapshot != nil {
                         self.sidebarContainerView.refreshWorktreesIfVisible()

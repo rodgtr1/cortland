@@ -3,7 +3,8 @@ import CortlandDaemonProtocol
 import Foundation
 
 /// A worker cortlandd runs with no pane (`task spawn --headless`): the Agents
-/// inbox lists it, with a hollow dot, until its session ends.
+/// inbox lists it, with a hollow dot, until its session ends, or later when
+/// it ended with risky change warnings (`ended`).
 nonisolated struct HeadlessWorker: Equatable {
     let paneID: UUID
     let sessionID: String
@@ -21,6 +22,8 @@ nonisolated struct HeadlessWorker: Equatable {
     var startedAt = Date()
     /// Its checks, which cortlandd runs; nil for nothing to show.
     var checks: HeadlessChecksState?
+    /// Its program ended, and cortlandd keeps it for its warnings (`kept`).
+    var ended = false
 }
 
 /// A headless worker's checks as cortlandd tells them (the `checks` of a
@@ -79,24 +82,29 @@ nonisolated struct HeadlessWorkers: Equatable {
 
     var paneIDs: Set<UUID> { Set(all.map(\.paneID)) }
 
+    /// Those whose program hasn't ended.
+    var running: [HeadlessWorker] { all.filter { !$0.ended } }
+
     /// The attach snapshot's `sessions`: replaces the list. A session whose
     /// pane is in `here` (a tab of this window's) isn't one.
     mutating func load(sessions: [String: JSONValue], here: Set<UUID> = []) {
         all = sessions.compactMap { sessionID, value -> HeadlessWorker? in
             guard let entry = value.objectValue, entry["headless"]?.boolValue == true,
-                  entry["exited"]?.boolValue != true,
+                  entry["exited"]?.boolValue != true || entry["kept"]?.boolValue == true,
                   var worker = Self.worker(sessionID: sessionID, paneID: entry["paneId"]?.stringValue,
                                            meta: entry["meta"]?.objectValue ?? [:]),
                   !here.contains(worker.paneID) else { return nil }
             Self.applyState(entry, to: &worker)
             worker.checks = HeadlessChecksState(entry["checks"]?.objectValue)
+            worker.ended = entry["exited"]?.boolValue == true
             return worker
         }
         .sorted { $0.sessionID < $1.sessionID }
     }
 
     /// A state event from cortlandd: `session_opened` with `meta.headless`
-    /// adds one, `session_exited` and `session_closed` take it away, and
+    /// adds one, `session_exited` (unless it's `kept`) and `session_closed`
+    /// take it away, and
     /// `agent_state`, `pane_renamed` and `headless_checks` update it. True
     /// when the list changed.
     mutating func apply(_ event: [String: JSONValue], here: Set<UUID> = []) -> Bool {
@@ -114,6 +122,10 @@ nonisolated struct HeadlessWorkers: Equatable {
             }
         case "session_exited", "session_closed":
             let sessionID = event["sessionId"]?.stringValue
+            if event["kind"]?.stringValue == "session_exited", event["kept"]?.boolValue == true {
+                for i in all.indices where all[i].sessionID == sessionID { all[i].ended = true }
+                break
+            }
             all.removeAll { $0.sessionID == sessionID }
         case "agent_state":
             guard let at = index(event), let state = event["agentState"]?.objectValue else { return false }

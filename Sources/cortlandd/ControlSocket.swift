@@ -247,7 +247,9 @@ extension DaemonServer {
         sandboxConfig = SandboxConfig()
         var heavyChecks = 1
         var checkWait = "1h"
+        var alarm = true
         defer {
+            risk.setEnabled(alarm)
             headlessChecksModel?.reloadAll()
             gateConfigure(heavyChecks: heavyChecks, checkWait: checkWait)
             queueConfigChanged()
@@ -287,6 +289,7 @@ extension DaemonServer {
         if let headless = table["tasks"]?.table?["headless_workers"]?.bool {
             headlessWorkers = headless
         }
+        if let on = table["alarm"]?.table?["enabled"]?.bool { alarm = on }
         if let queue = table["queue"]?.table {
             if let on = queue["enabled"]?.bool { queueEnabled = on }
             if let n = queue["heavy_checks"]?.int { heavyChecks = min(max(n, 1), 16) }
@@ -595,7 +598,7 @@ extension DaemonServer {
             ownsTasks: true,
             controlSocketPath: config.controlSocketPath,
             snapshot: buildStateSnapshot(),
-            capabilities: ["headless_checks"]
+            capabilities: ["headless_checks", "risk_alarm"]
         )
         send(.windowAttachAck(ack), to: client)
         client.windowAcked = true
@@ -716,6 +719,8 @@ extension DaemonServer {
             }
         case "config_reload":
             loadConfig(from: nil)
+        case "risk_warnings", "risk_turn", "risk_ignore", "risk_recheck", "risk_ignores_changed":
+            handleRiskUpdate(kind: kind, update)
         case "verify_answered":
             // A window saved an answer about a fetched verify.toml.
             headlessChecksModel?.recheckAnswers()
@@ -846,9 +851,11 @@ extension DaemonServer {
             if let exit = session.exit {
                 entry["exited"] = .bool(true)
                 entry["exitCode"] = .number(Double(exit.code))
+                if session.riskKeep != nil { entry["kept"] = .bool(true) }
             }
+            if let known = risk.save(session.id) { entry["risk"] = .object(known) }
             // A worker started with no pane: the window lists it rather than reopening it.
-            if session.meta["headless"]?.boolValue == true {
+            if session.isHeadless {
                 entry["headless"] = .bool(true)
                 entry["meta"] = .object(session.meta)
                 if let checks = checksShown[session.paneId] { entry["checks"] = .object(Self.checksJSON(checks)) }

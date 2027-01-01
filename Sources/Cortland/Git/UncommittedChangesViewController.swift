@@ -1,4 +1,5 @@
 import Cocoa
+import CortlandCore
 
 final class UncommittedChangesViewController: NSViewController {
     var onOpenFile: ((String) -> Void)?
@@ -931,7 +932,7 @@ final class UncommittedChangesViewController: NSViewController {
     ) throws -> (snapshot: TurnSnapshot, sections: [ChangeSection])? {
         let service = TurnSnapshotService.shared
         guard let snapshot = scope.snapshot(
-            in: try service.list(repositoryRoot: repositoryPath),
+            in: try service.list(repositoryRoot: repositoryPath, following: followedPane),
             followedPane: followedPane,
             tabPanes: tabPanes,
             workingPanes: workingPanes

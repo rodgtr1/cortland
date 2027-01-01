@@ -233,7 +233,8 @@ final class DaemonControl2aTests: XCTestCase {
             name: "impl",
             tabId: "tab-1",
             tabTitle: "cortland (main)",
-            telemetry: ["model": .string("claude-opus-4-8"), "inputTokens": .number(100)]
+            telemetry: ["model": .string("claude-opus-4-8"), "inputTokens": .number(100)],
+            turn: ["state": .string("working"), "startedAtMs": .number(1_796_234_400_000)]
         )
 
         let messages: [DaemonMessage] = [

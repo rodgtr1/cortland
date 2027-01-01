@@ -1,4 +1,5 @@
 import XCTest
+@testable import CortlandCore
 @testable import Cortland
 
 /// Rewinding the working tree to a turn snapshot and undoing that, against
@@ -349,7 +350,7 @@ final class TurnSnapshotRewindTests: XCTestCase {
         XCTAssertFalse(listed.contains { $0.refName == TurnSnapshotService.rewindUndoRef || $0.commit == undo })
 
         // Retention at its limit, run on its own, neither counts nor deletes it.
-        try service.prune(repositoryRoot: repo.path)
+        try TurnSnapshots(refPrefix: TurnSnapshots.windowRefPrefix).prune(repositoryRoot: repo.path)
         XCTAssertEqual(try service.list(repositoryRoot: repo.path), listed)
         XCTAssertEqual(try undoRef(in: repo), undo)
 
@@ -418,14 +419,14 @@ final class TurnSnapshotRewindTests: XCTestCase {
             self.failsCheckoutIndex = failsCheckoutIndex
         }
 
-        /// The arguments after `-C <root>` of each `checkout-index` call.
+        /// The arguments after `-c <setting> -C <root>` of each `checkout-index` call.
         var checkoutIndexCalls: [[String]] {
             lock.lock(); defer { lock.unlock() }
             return recorded.filter { $0.first == "checkout-index" }
         }
 
         func run(executableURL: URL, arguments: [String], currentDirectoryURL: URL?, environment: [String: String]?) throws -> ProcessResult {
-            let gitArguments = Array(arguments.dropFirst(2))
+            let gitArguments = Array(arguments.dropFirst(4))
             lock.lock()
             recorded.append(gitArguments)
             lock.unlock()

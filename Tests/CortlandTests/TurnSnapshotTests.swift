@@ -1,4 +1,5 @@
 import XCTest
+@testable import CortlandCore
 @testable import Cortland
 
 /// Per-turn working tree snapshots, against real temporary git repositories.
@@ -354,6 +355,21 @@ final class TurnSnapshotTests: XCTestCase {
 
         // A fresh service (as after an app restart) lists the same thing.
         XCTAssertEqual(try TurnSnapshotService().list(repositoryRoot: repo.path), [a1, b1, a2, a3])
+    }
+
+    /// Show change on a worker with no pane follows the snapshots cortlandd
+    /// took of its turns, which no other list has.
+    func testFollowingAWorkerListsCortlanddsSnapshotsToo() throws {
+        let repo = try makeRepoWithCommit()
+        let service = TurnSnapshotService(), worker = UUID(), pane = UUID()
+        let headless = try TurnSnapshots(refPrefix: TurnSnapshots.daemonRefPrefix)
+            .takeSnapshot(paneID: worker, repositoryRoot: repo.path)
+        let own = try service.takeSnapshot(paneID: pane, repositoryRoot: repo.path)
+        XCTAssertEqual(try service.list(repositoryRoot: repo.path), [own])
+        XCTAssertEqual(try service.list(repositoryRoot: repo.path, following: pane), [own])
+        XCTAssertEqual(Set(try service.list(repositoryRoot: repo.path, following: worker).map(\.commit)), [headless.commit, own.commit])
+        XCTAssertEqual(TurnSnapshotService.turnSnapshot(in: try service.list(repositoryRoot: repo.path, following: worker),
+                                                        followedPane: worker)?.refName, headless.refName)
     }
 
     func testParseRefNameRejectsForeignRefs() {

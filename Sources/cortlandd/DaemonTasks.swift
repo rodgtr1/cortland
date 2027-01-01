@@ -1725,7 +1725,8 @@ extension DaemonServer {
                     }
                     return
                 }
-                if let s {
+                // One that ended with warnings goes when they're dealt with.
+                if let s, s.riskKeep == nil {
                     destroy(s)
                 }
             } else {
@@ -1777,7 +1778,8 @@ extension DaemonServer {
                         "kind": .string("close_pane"),
                         "paneId": .string(wp),
                     ])
-                } else if let s {
+                } else if let s, s.riskKeep == nil {
+                    // One that ended with warnings goes when they're dealt with.
                     destroy(s)
                 }
             }

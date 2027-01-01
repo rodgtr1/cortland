@@ -1000,6 +1000,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// The last state `agentStateDetector` delivered, so a change can be judged
     /// as a turn start (see `TurnSnapshotService.startsTurn`).
     private var lastAgentState: AgentState = .idle
+    /// What cortlandd last said of the state while the pane was attaching (`takeDaemonState`).
+    private var stateWhileAttaching: (state: AgentState?, changedAtMs: Int64, apply: () -> Void)?
     /// When the current turn asked for its turn snapshot; nil when the
     /// current turn took none.
     private(set) var turnSnapshotRequestedAt: Date?
@@ -1103,9 +1105,11 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             // inherits an earlier turn's.
             if state == .working, previous == .done || previous == .idle {
                 self.turnSnapshotRequestedAt = startsTurn ? Date() : nil
+                RiskBaselines.shared.takeUp(paneID: self.paneID)
             }
             if startsTurn {
-                self.snapshotTurn(isSessionStart: TurnSnapshotService.isSessionStart(from: previous))
+                self.snapshotTurn(startedAt: self.turnSnapshotRequestedAt ?? Date(),
+                                  isSessionStart: TurnSnapshotService.isSessionStart(from: previous))
             }
             self.delegate?.terminalDidDetectAgentState(self, state: state)
         }
@@ -1137,7 +1141,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     /// Saves this pane's working tree as the new turn's starting point, off
     /// the main thread. Failures are logged by the service and never reach
     /// agent state handling.
-    private func snapshotTurn(isSessionStart: Bool) {
+    private func snapshotTurn(startedAt: Date, isSessionStart: Bool) {
         guard RemoteWindow.current == nil else { return }
         let paneID = self.paneID
         let cwd = currentCWD
@@ -1145,7 +1149,8 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             guard let snapshot = TurnSnapshotService.shared.snapshotTurn(paneID: paneID, workingDirectory: cwd, isSessionStart: isSessionStart)
             else { return }
             // What the risky change alarm compares the turn's end with.
-            RiskBaselines.shared.capture(paneID: paneID, workingDirectory: cwd, snapshot: snapshot)
+            guard let baseline = RiskBaselines.shared.capture(paneID: paneID, workingDirectory: cwd, snapshot: snapshot) else { return }
+            DispatchQueue.main.async { RiskCenter.shared.turnStarted(paneID: paneID, at: startedAt, baseline: baseline) }
         }
     }
 
@@ -1890,7 +1895,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             }
             self?.hostWasBusy = pty?.attachedBusy == true
             view?.prepareForReplay(cols: size.cols, rows: size.rows)
+            let heard = self?.stateWhileAttaching
+            self?.stateWhileAttaching = nil
             if let daemonState = pty?.attachedAgentState {
+                if let self, !self.keepHeadless, RemoteWindow.current == nil {
+                    RiskCenter.shared.turnGoesOn(paneID: self.paneID, baseline: daemonState.turn?["baseline"])
+                }
                 if daemonState.hasUnsentInput == true {
                     self?.recoverUnsentInput()
                 }
@@ -1904,6 +1914,12 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
                     }
                 }
             }
+            if let heard {
+                let was = pty?.attachedAgentState
+                let isNewer = was.map { heard.changedAtMs > $0.changedAtMs
+                    || (heard.changedAtMs == $0.changedAtMs && heard.state?.rawValue == $0.state) } ?? true
+                if isNewer { heard.apply() }
+            }
         }
         pty.onReplayDone = { [weak self] in self?.replayDidFinish() }
         pty.onUnavailable = unavailable
@@ -1916,6 +1932,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     private func abandonReopening() {
         sessionToReopen = nil
         recovering = nil
+        stateWhileAttaching = nil
         reopenedCommand = false
         (terminalView as? AgentAwareTerminalView)?.endReplay(attached: false)
     }
@@ -2869,6 +2886,15 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
     func applyAgentStatusReport(_ state: AgentState) {
         finishRecovery()
         agentStateDetector.handleStatusReport(state)
+    }
+
+    /// Applies what cortlandd's control channel says of the agent's state. While
+    /// the pane is still attaching, on a connection of its own, that waits: the
+    /// answer has the state as of the attach, and only what's newer counts, so a
+    /// turn that ends in between ends here too.
+    func takeDaemonState(_ state: AgentState?, changedAtMs: Int64, apply: @escaping () -> Void) {
+        guard isViewLoaded, sessionToReopen != nil, RemoteWindow.current == nil else { return apply() }
+        stateWhileAttaching = (state, changedAtMs, apply)
     }
 
     /// Applies an authoritative state update pushed by `cortlandd` over the

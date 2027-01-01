@@ -1,4 +1,5 @@
 import XCTest
+import CortlandCore
 @testable import Cortland
 
 /// The changes pane's "This turn" and "This session" scopes: the diff since a

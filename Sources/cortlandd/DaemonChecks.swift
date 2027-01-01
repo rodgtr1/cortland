@@ -168,6 +168,7 @@ extension DaemonServer {
     /// A session's agent changed state: a turn that starts gets the working
     /// tree noted; one that ends is checked for changed files.
     func checksSawState(_ s: Session, from previous: AgentState, to next: AgentState) {
+        riskSawState(s, from: previous, to: next)
         guard ownsChecks(s) else { return }
         let pane = s.paneId
         // As the window's TurnSnapshotService.startsTurn: hook-reported, from done or idle.
@@ -273,6 +274,7 @@ extension DaemonServer {
     /// due go to it (`checks_released`). With it (the agent view) they stay
     /// here, unless the window is too old to leave them.
     func checksSessionAttached(_ s: Session, keepHeadless: Bool) {
+        riskSessionAttached(s, keepHeadless: keepHeadless)
         guard s.paneless else { return }
         if keepHeadless {
             if !ownsChecks(s) { dropChecks(s, ended: false) }  // an older window checks what it shows
