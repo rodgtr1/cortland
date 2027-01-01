@@ -727,12 +727,6 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             noteReportedAgent(paneID: paneID, agent: agent)
             noteSession(paneID: paneID, logPath: logPath, agent: agent, isReset: true)
             handleResetTelemetry(paneID: paneID, completion: completion)
-        case .extensionValidate(let folder):
-            handleExtensionValidate(folder: folder, completion: completion)
-        case .extensionInstall(let url):
-            handleExtensionInstall(url: url, completion: completion)
-        case .extensionUpdate(let id):
-            handleExtensionUpdate(id: id, completion: completion)
         case .verifyRun(let ref, let wait):
             var target: UUID?
             if let ref {
@@ -1453,7 +1447,7 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     /// use this Mac's files. Nil when it can.
     static func remoteRefusal(_ request: [String: JSONValue], on host: String) -> String? {
         let action = request["action"]?.stringValue ?? ""
-        let usesFiles = action.hasPrefix("worktree_") || action.hasPrefix("extension_") || action == "verify_run"
+        let usesFiles = action.hasPrefix("worktree_") || action == "verify_run"
             || action == "show_diff" || (action == "pane_split" && request["worktree"]?.stringValue?.isEmpty == false)
         return usesFiles ? "Not available in remote windows: files live on \(host)." : nil
     }
@@ -2059,46 +2053,6 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
                 case .failure(let error):
                     completion(IPCResponse(ok: false, error: Self.worktreeErrorMessage(error)))
                 }
-            }
-        }
-    }
-
-    private func handleExtensionValidate(folder: String, completion: @escaping @Sendable (IPCResponse) -> Void) {
-        // Runs the extension's own `panel` command, so check off the main
-        // thread and hop back to reply, like the worktree verbs.
-        DispatchQueue.global(qos: .userInitiated).async {
-            let report = ExtensionValidator.validate(folder: URL(fileURLWithPath: folder, isDirectory: true))
-            DispatchQueue.main.async {
-                completion(IPCResponse(result: IPCResult(validation: report)))
-            }
-        }
-    }
-
-    private func handleExtensionInstall(url: String, completion: @escaping @Sendable (IPCResponse) -> Void) {
-        // The registry clones off the main thread and rescans when done.
-        Task {
-            do {
-                let installed = try await ExtensionRegistry.shared.install(from: url)
-                completion(IPCResponse(result: IPCResult(installation: installed)))
-            } catch {
-                completion(IPCResponse(ok: false, error: error.localizedDescription))
-            }
-        }
-    }
-
-    private func handleExtensionUpdate(id: String, completion: @escaping @Sendable (IPCResponse) -> Void) {
-        Task {
-            do {
-                // A pane process can ask for this, so new upstream code must
-                // not run until the user re-enables it (Preferences updates
-                // are the user's own click and keep the extension enabled).
-                let update = try await ExtensionRegistry.shared.update(id, disableIfChanged: true)
-                let text = update.disabled == true
-                    ? "\(id) was updated and has been disabled. Re-enable it in Cortland (Settings > Extensions) to run the new version."
-                    : nil
-                completion(IPCResponse(result: IPCResult(text: text, update: update)))
-            } catch {
-                completion(IPCResponse(ok: false, error: error.localizedDescription))
             }
         }
     }

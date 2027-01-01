@@ -217,7 +217,6 @@ class PreferencesWindowController: NSWindowController {
         setupApprovalsTab()
         setupNotificationsTab()
         setupAppearanceTab()
-        setupExtensionsTab()
         setupRemoteTab()
         setupExtrasTab()
         setupAboutTab()
@@ -947,14 +946,6 @@ class PreferencesWindowController: NSWindowController {
         form.finish()
 
         addTab(editorView, identifier: "editor", label: "Editor", symbol: "square.and.pencil")
-    }
-
-    /// The pane's rows live in `ExtensionsPreferencesPane`, which rescans the
-    /// extensions folder each time the tab is shown.
-    private func setupExtensionsTab() {
-        let (extensionsView, extensionsContent) = makeScrollingPane()
-        let pane = ExtensionsPreferencesPane(content: extensionsContent)
-        addTab(extensionsView, identifier: "extensions", label: "Extensions", symbol: "puzzlepiece.extension", controller: pane)
     }
 
     /// `RemotePreferencesPane` keeps its status current while it's shown.

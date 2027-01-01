@@ -56,12 +56,10 @@ public enum SandboxCaller {
     // MARK: - Refusals
 
     /// Never from a sandboxed pane, whatever they name. Approvals are the
-    /// person's, removing worktrees reaches outside the workspace, and an
-    /// extension's commands run outside the sandbox. The `agent_*` verbs act on
-    /// the active tab, whichever that is.
+    /// person's, and removing worktrees reaches outside the workspace. The
+    /// `agent_*` verbs act on the active tab, whichever that is.
     public static let refusedActions: Set<String> = [
         "focus_attention", "approval_list", "approval_resolve", "worktree_remove", "worktree_prune",
-        "extension_validate", "extension_install", "extension_update",
         "agent_ready", "agent_busy", "agent_done", "agent_idle",
         "task_proof_try", "task_proof_again",
     ]

@@ -352,6 +352,26 @@ while True:
         XCTAssertEqual(try error(plain, ["action": "approval_list"]), "", "an ordinary pane isn't")
     }
 
+    /// Extensions are gone, and their commands with them: unknown to any pane.
+    func testExtensionCommandsAreUnknown() throws {
+        for action in ["validate", "install", "update"].map({ "extension_" + $0 }) {
+            for pane in [plain, boxed] {
+                XCTAssertEqual(try error(pane, ["action": action, "path": "/tmp", "url": "https://example.invalid/x", "id": "x"]),
+                               "Unknown command: \(action)")
+            }
+        }
+        let ctl = Process(), err = Pipe()
+        ctl.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("cortland-ctl")
+        ctl.arguments = ["extension", "install", "x"]
+        ctl.environment = ["CORTLAND_SOCKET_PATH": fixture.controlSocket, "HOME": fixture.home, "PATH": "/usr/bin:/bin"]
+        ctl.standardError = err
+        try ctl.run()
+        let said = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        ctl.waitUntilExit()
+        XCTAssertEqual(ctl.terminationStatus, 1)
+        XCTAssertTrue(said.contains("Unknown command: extension"), said)
+    }
+
     func testItStaysRestrictedAfterATakeover() throws {
         try assertRestricted()
         client.close()

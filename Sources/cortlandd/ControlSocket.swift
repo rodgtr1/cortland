@@ -1773,7 +1773,6 @@ extension DaemonServer {
 
         case "new_tab", "pane_focus",
              "agent_ready", "agent_busy", "agent_done", "agent_idle",
-             "extension_validate", "extension_install", "extension_update",
              "focus_attention":
             forwardToWindow(client, request: root, callerPane: callerPaneId)
 

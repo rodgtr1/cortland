@@ -31,6 +31,15 @@ final class AutomationIPCTests: XCTestCase {
         XCTAssertNil(sandboxNetwork)
     }
 
+    func testExtensionCommandsAreUnknown() throws {
+        for verb in ["validate", "install", "update"] {
+            let json = #"{"action":"extension_\#(verb)","path":"/tmp","url":"https://example.invalid/x","id":"x"}"#
+            guard case .unknownAction = IPCCommandType.parse(try JSONDecoder().decode(IPCCommand.self, from: Data(json.utf8))) else {
+                return XCTFail(verb)
+            }
+        }
+    }
+
     private func newTab(_ fields: [String: String]) throws -> IPCCommandType.ParseResult {
         let json = try JSONSerialization.data(withJSONObject: fields.merging(["action": "new_tab"]) { $1 })
         return IPCCommandType.parse(try JSONDecoder().decode(IPCCommand.self, from: json))
