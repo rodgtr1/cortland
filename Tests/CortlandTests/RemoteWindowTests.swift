@@ -326,6 +326,9 @@ final class RemoteWindowTests: XCTestCase {
         XCTAssertTrue(window.tabs.createNewTab())
         waitUntil("a second starts") { window.panes.count == 2 && window.panes.allSatisfy { $0.terminalViewController?.isProcessRunning == true } }
 
+        // A pane counts as running while it still connects, before it has a session to end.
+        waitUntil("the host starts both") { self.host.spawns.count == 2 }
+
         window.tabs.closeTab(index: 1)
         waitUntil("its session ends") { self.host.kills == 1 }
 
