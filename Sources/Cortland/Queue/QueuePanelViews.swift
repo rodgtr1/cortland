@@ -534,6 +534,50 @@ final class QueueAgentLine: NSView {
     }
 }
 
+/// How long a merge check has run and what to expect, counted here each second
+/// without a rebuild of the panel.
+final class QueueMergeProgress: NSView {
+    private let merge: [String: JSONValue]
+    private let now: () -> Date
+    private let label: NSTextField
+    nonisolated(unsafe) private var timer: Timer?
+
+    var text: String { label.stringValue }
+
+    /// `merge`: a next step's. nil when none waits or runs.
+    init?(_ merge: [String: JSONValue], wide: Bool, now: @escaping () -> Date) {
+        (self.merge, self.now) = (merge, now)
+        label = QueueUI.label("", style: .secondary, wide: wide, color: AppTheme.secondaryText)
+        label.isSelectable = false
+        super.init(frame: .zero)
+        say()
+        if text.isEmpty { return nil }
+        translatesAutoresizingMaskIntoConstraints = false
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor), label.bottomAnchor.constraint(equalTo: bottomAnchor),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor), label.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit { timer?.invalidate() }
+
+    private func say() {
+        label.stringValue = QueueNext.mergeProgress(merge, nowMs: Int64(now().timeIntervalSince1970 * 1000))
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        timer?.invalidate()
+        timer = window == nil ? nil : Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.say() }
+        }
+    }
+}
+
 /// A station's dot on a track: filled (done, running), halo (needs you),
 /// ring (waiting, ready) or dashed (draft), as docs/queue.md draws them.
 final class QueueDotView: NSView {

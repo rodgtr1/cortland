@@ -457,22 +457,19 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(result?.1, "no reply for queue_drop")
     }
 
-    func testStackWorkerPanesFollowTheStacksOrder() {
+    func testStackItemIdsFollowTheStacksOrder() {
         let d = FakeDaemon()
-        let a = UUID(), b = UUID()
         d.replies["queue_list"] = listReply(items: [
-            ["id": "q1", "state": "running", "title": "One", "stack": "s1", "pane": b.uuidString],
-            ["id": "q2", "state": "running", "title": "Two", "stack": "s1", "pane": a.uuidString],
+            ["id": "q1", "state": "running", "title": "One", "stack": "s1"],
+            ["id": "q2", "state": "running", "title": "Two", "stack": "s1"],
             ["id": "q3", "state": "draft", "title": "Three", "stack": "s1"],
-            ["id": "q4", "state": "running", "title": "Other", "pane": UUID().uuidString],
+            ["id": "q4", "state": "running", "title": "Other"],
         ], stacks: [["id": "s1", "title": "S", "items": ["q2", "q1", "q3"]]])
         d.replies["queue_status"] = ["ok": true, "result": [:] as [String: Any]]
         let m = model(d)
         m.follow(directory: "/r/repo", paneId: "")
         m.refresh()
         XCTAssertEqual(m.stackItemIds("s1"), ["q2", "q1", "q3"])
-        XCTAssertEqual(m.stackWorkerPanes("s1"), [a, b])
-        XCTAssertEqual(m.stackWorkerPanes("nope"), [])
     }
 
     // MARK: - The panel
@@ -547,11 +544,11 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(QueuePanelViewController.sandboxNotice,
                        "This Mac has no sandbox-exec, so sandboxed queue items can't start.")
         for s in ["Start runner", "Plan work with an agent", "Proposed plan", "Needs you", "Needs review",
-                  "Tracks", "Parser", "Open tab", "Loose items", "Past runs (1)"].map({ $0 }) {
+                  "Tracks", "Parser", "Loose items", "Past runs (1)"].map({ $0 }) {
             XCTAssertTrue(shown.contains { $0.caseInsensitiveCompare(s) == .orderedSame || $0.hasSuffix(s) }, "\(s) in \(shown)")
         }
         XCTAssertEqual(button(vc.view, "Change\u{2026}")?.isEnabled, false, "its pane is closed")
-        XCTAssertEqual(button(vc.view, "Open tab")?.isEnabled, true)
+        XCTAssertNil(button(vc.view, "Open tab"), "each item has its own Open")
         // Past runs fold open.
         XCTAssertFalse(texts(vc.view).contains { $0.hasPrefix("Finished") })
         vc.togglePast()
@@ -896,16 +893,13 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(spy.diffs.first?.1, "main")
     }
 
-    func testOpenTabGathersTheStacksWorkers() {
+    func testOpenGathersAnItemsWorkerAndReviewer() {
         let d = FakeDaemon()
         let a = UUID(), b = UUID(), r = UUID()
         let (vc, spy) = panel(d, items: [
             ["id": "q1", "state": "running", "title": "One", "stack": "s1", "pane": a.uuidString],
             ["id": "q2", "state": "review", "title": "Two", "stack": "s1", "pane": b.uuidString, "reviewer_pane": r.uuidString],
         ], stacks: [["id": "s1", "title": "Parser", "items": ["q1", "q2"]]])
-        button(vc.view, "Open tab")?.performClick(nil)
-        XCTAssertEqual(spy.stackTabs.first?.0, "Queue · Parser")
-        XCTAssertEqual(spy.stackTabs.first?.1, [a, b, r])
         // An item's Open: its worker and its reviewer, in one tab.
         let q2 = vc.drawerActions(vc.model.itemsById["q2"] ?? [:])
         XCTAssertEqual(q2.filter { $0.title.hasPrefix("Go to") }.count, 0)
@@ -915,8 +909,6 @@ final class QueuePanelTests: XCTestCase {
         vc.openItem("q9")
         vc.openItem("q3", ["id": .string("q3"), "title": .string("Three")])
         XCTAssertEqual(vc.notice, "No worker of Three is running.")
-        vc.openStackTab("s9", title: "Nothing")
-        XCTAssertEqual(vc.notice, "No worker of Nothing is running.")
     }
 
     // MARK: - Send back

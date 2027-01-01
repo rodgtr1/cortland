@@ -667,7 +667,7 @@ extension DaemonServer {
         func annotated(_ it: QueueItem, body: Bool) -> [String: JSONValue] {
             var o = Queue.toJSON(it, body: body)
             o["file"] = .string(Queue.itemPath(qdir, it.id))
-            // The worker's and reviewer's panes, for Go to pane, Go to reviewer, Answer, and Open tab.
+            // The worker's and reviewer's panes, for Go to pane, Go to reviewer, Answer, and Open.
             let pane = queueWorkerPane(it)
             if !pane.isEmpty { o["pane"] = .string(pane) }
             let reviewerPane = queueReviewerPane(it)

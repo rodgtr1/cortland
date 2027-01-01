@@ -1439,7 +1439,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         // So does CI that GitHub stopped: what happened, then what it means.
         // And what a fix's agent is at, under what it's fixing.
         let rerun = next["action"]?.stringValue == "rerun_ci", fixing = next["agent"] != nil
-        if (running || rerun || fixing) && meta.hasSuffix(" · \(headline)") { meta.removeLast(headline.count + 3) }
+        // And a conflict, with its files on hover.
+        let conflict = Self.conflictTip(next)
+        if (running || rerun || fixing || !conflict.isEmpty) && meta.hasSuffix(" · \(headline)") { meta.removeLast(headline.count + 3) }
         // Those have a line of their own below.
         let left = c["ready"]?.objectValue?["uncommitted"]?.arrayValue?.count ?? 0
         if left > 0 { meta = meta.replacingOccurrences(of: " · \(left) with uncommitted changes", with: "") }
@@ -1469,7 +1471,18 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             }
             views.append(QueueUI.vstack(lines, spacing: 4))
         }
-        if fixing { views.append(fixLines(c["id"]?.stringValue ?? "", next, wide: wide)) }
+        if fixing {
+            views.append(fixLines(c["id"]?.stringValue ?? "", next, wide: wide))
+        } else if !conflict.isEmpty {
+            views.append(mergeHeadline(next["merge"]?.objectValue ?? [:], wide: wide))
+        }
+        if role == "stack_ready", saysReason(next, wide: wide) {
+            views.append(QueueUI.label(next["reason"]?.stringValue ?? "", style: .secondary, wide: wide, color: AppTheme.secondaryText))
+        }
+        if let merge = Self.cardMerge(next) {
+            views.append(mergeHeadline(merge, wide: wide))
+            if let line = QueueMergeProgress(merge, wide: wide, now: model.now) { views.append(line) }
+        }
         if role == "stack_ready", !rerun {
             views += whyLines(c["id"]?.stringValue ?? "", next, in: model.root, beside: views, wide: wide)
         }
@@ -1701,9 +1714,171 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let color = agentAtWork(unit, next) ? AppTheme.primaryText : QueueAgentLine.color(tone: next["tone"]?.stringValue ?? "")
         let headline = QueueUI.label(next["headline"]?.stringValue ?? "", style: .body, wide: wide, weight: .semibold, color: color)
         headline.identifier = NSUserInterfaceItemIdentifier("queueNextHeadline")
+        let conflict = Self.conflictTip(next)
+        if !conflict.isEmpty { headline.toolTip = conflict }
+        let dot = next["tone"]?.stringValue == "run" ? [QueueDotView(dot: "filled", role: "running", size: 8, pulses: true)] : []
         let line = QueueAgentLine(next, live: model.fixAgent(unit), wide: wide, now: model.now)
         shownFixes.append((unit, next, line))
-        return QueueUI.vstack([headline] + [line].compactMap { $0 }, spacing: 3)
+        return QueueUI.vstack([dot.isEmpty ? headline : QueueUI.hstack(dot + [headline], spacing: 5)] + [line].compactMap { $0 }, spacing: 3)
+    }
+
+    // MARK: - The merge check
+
+    /// The files of a conflict that the next step's headline already says, for its tooltip; else empty.
+    private static func conflictTip(_ next: Object) -> String {
+        guard let merge = next["merge"]?.objectValue, merge["state"]?.stringValue == "conflict",
+              merge["headline"] == next["headline"] else { return "" }
+        return mergeTip(merge)
+    }
+
+    /// Each file in conflict, or with none why it's as it is.
+    private static func mergeTip(_ merge: Object) -> String {
+        let files = (merge["files"]?.arrayValue ?? []).compactMap { $0.objectValue?["line"]?.stringValue }.map { "\u{2022} \($0)" }
+        return (files.isEmpty ? [merge["reason"]?.stringValue ?? ""] : files).joined(separator: "\n")
+    }
+
+    /// The merge check, when its card says it: while it waits or runs, or with something to act on
+    /// that the headline doesn't say. With the PR open, only one that failed.
+    private static func cardMerge(_ next: Object) -> Object? {
+        guard let merge = next["merge"]?.objectValue, conflictTip(next).isEmpty else { return nil }
+        let state = merge["state"]?.stringValue ?? ""
+        if next["status"]?.stringValue == "published" { return state == "failed" ? merge : nil }
+        let unfinished = state == "unchecked" && !(merge["checked_at"]?.stringValue ?? "").isEmpty
+        return unfinished || ["checking", "waiting", "conflict", "failed", "unknown"].contains(state) ? merge : nil
+    }
+
+    /// Whether a card has its next step's reason: not with the PR open, nor in
+    /// the sidebar beside a button, nor where it only says "not on a PR yet" again.
+    private func saysReason(_ next: Object, wide: Bool) -> Bool {
+        let status = next["status"]?.stringValue ?? "", hasButton = !(next["label"]?.stringValue ?? "").isEmpty
+        if (next["reason"]?.stringValue ?? "").isEmpty || status == "published" { return false }
+        return !hasButton || (wide && status != "not_published")
+    }
+
+    /// The merge check's headline on a card, in one line, with the rest on hover.
+    private func mergeHeadline(_ merge: Object, wide: Bool) -> NSView {
+        let l = QueueUI.label(merge["headline"]?.stringValue ?? "", style: .secondary, wide: wide, weight: .medium,
+                              color: QueueAgentLine.color(tone: merge["tone"]?.stringValue ?? ""),
+                              wraps: merge["state"]?.stringValue != "conflict")
+        l.toolTip = Self.mergeTip(merge)
+        return l
+    }
+
+    /// The merge check's own button, never the filled one; none when the next step does the same.
+    private func mergeButtons(_ step: Object, in root: String, wide: Bool) -> [NSView] {
+        let unit = step["id"]?.stringValue ?? "", next = step["next"]?.objectValue ?? [:]
+        let merge = next["merge"]?.objectValue ?? [:]
+        let action = merge["action"]?.stringValue ?? "", label = merge["label"]?.stringValue ?? ""
+        let nextAction = next["action"]?.stringValue ?? "", fixes = ["start_fix", "go_to_agent"]
+        // A fix whose agent is open is the same one.
+        guard action != nextAction, !(fixes.contains(action) && fixes.contains(nextAction)) else { return [] }
+        switch action {
+        case "check", "cancel":
+            let b = queueButton(label, wide: wide) { [weak self] in self?.checkMerge(unit, merge, in: root) }
+            b.isEnabled = !isWorking("queue_merge_check", unit)
+            if action == "check" {
+                b.toolTip = "Run the checks on the accepted commit and \(merge["target_branch"]?.stringValue ?? "") combined, "
+                    + "in a checkout of their own. Moves no branch, and pushes and merges nothing."
+            }
+            return [b]
+        case "refresh":
+            return [refreshButton(unit, label, in: root, wide: wide)]
+        case "start_fix":
+            return [fixButton(unit, title: step["title"]?.stringValue ?? unit, in: root, wide: wide)]
+        case "go_to_agent":
+            guard let pane = UUID(uuidString: merge["pane"]?.stringValue ?? "") else { return [] }
+            return [queueButton(label, wide: wide) { [weak self] in self?.delegate?.queuePanel(goToPane: pane) }]
+        default:
+            return []
+        }
+    }
+
+    /// Starts the merge check, or stops the one that waits or runs. Nothing is pushed or merged.
+    private func checkMerge(_ unit: String, _ merge: Object, in root: String) {
+        let stops = merge["action"]?.stringValue == "cancel"
+        var r: [String: Any] = ["action": "queue_merge_check", "id": unit]
+        if stops { r["cancel"] = true }
+        requestOnce(r, in: root) { [weak self] ok, res, error in
+            guard let self else { return }
+            if !ok {
+                self.say(error, true)
+            } else if !stops {
+                self.say(res["started"]?.boolValue == false ? res["candidate"]?.objectValue?["headline"]?.stringValue ?? ""
+                    : "Checking it with \(merge["target_branch"]?.stringValue ?? ""). Nothing is pushed or merged.", false)
+            }
+            self.rebuild()
+        }
+        rebuild()
+    }
+
+    // MARK: - The drawer's PR section
+
+    /// Where the item's accepted work stands and why, what the merge check
+    /// says, and their buttons. `filled`: its next step may be the filled one.
+    private func prSection(_ step: Object, filled: Bool, wide: Bool) -> NSView {
+        let unit = step["id"]?.stringValue ?? "", next = step["next"]?.objectValue ?? [:]
+        let view = step["integration"]?.objectValue ?? [:], merge = next["merge"]?.objectValue ?? [:]
+        func list(_ o: Object?, _ k: String) -> [Object] { (o?[k]?.arrayValue ?? []).compactMap(\.objectValue) }
+        func get(_ o: Object?, _ k: String) -> String { o?[k]?.stringValue ?? "" }
+        func say(_ text: String, _ color: NSColor = AppTheme.secondaryText) -> [NSView] {
+            text.isEmpty ? [] : [QueueUI.label(text, style: .secondary, wide: wide, color: color)]
+        }
+        func link(_ text: String, _ url: String, _ color: NSColor) -> [NSView] {
+            guard !text.isEmpty, let u = URL(string: url), !url.isEmpty else { return say(text, color) }
+            return [QueueUI.pressable(text, style: .secondary, wide: wide, color: color) { [weak self] in self?.openURL(u) }]
+        }
+
+        let pr = next["pr"]?.objectValue, onto = get(next, "onto")
+        let branch = pr == nil ? get(view["accepted"]?.objectValue, "branch") : get(pr, "branch")
+        var top = link([get(pr, "label"), branch, onto.isEmpty ? "" : "onto \(onto)"].filter { !$0.isEmpty }.joined(separator: " · "),
+                       get(pr, "url"), AppTheme.primaryText)
+        top.append(fixLines(unit, next, wide: wide))
+        top += say(get(next, "reason"))
+        for r in list(next, "remains") {
+            top += say("\u{2022} \(get(r, "line"))", get(r, "in") == "not_accepted" ? AppTheme.secondaryText : AppTheme.warning)
+        }
+        top += whyLines(unit, next, in: drawerRoot, whole: true, wide: wide)
+        for beside in ["also", "update"] { top += say(get(next[beside]?.objectValue, "problem"), AppTheme.warning) }
+
+        var ci: [NSView] = []
+        for c in list(next["ci"]?.objectValue, "checks") {
+            let color = ["fail": AppTheme.warning, "pass": AppTheme.primaryText][get(c, "state")] ?? AppTheme.secondaryText
+            ci += link("\u{2022} \(get(c, "name")): \(get(c, "summary"))", get(c, "url"), color)
+        }
+        if !ci.isEmpty {
+            ci.insert(QueueUI.label("GitHub checks", style: .secondary, wide: wide, weight: .medium, color: AppTheme.secondaryText), at: 0)
+        }
+
+        var tried: [NSView] = []
+        if !get(merge, "headline").isEmpty, get(merge, "headline") != get(next, "headline") {
+            tried.append(QueueUI.label(get(merge, "headline"), style: .body, wide: wide, weight: .medium,
+                                       color: QueueAgentLine.color(tone: get(merge, "tone"))))
+        }
+        if let line = QueueMergeProgress(merge, wide: wide, now: model.now) { tried.append(line) }
+        for f in list(merge, "files") { tried += say("\u{2022} \(get(f, "line"))", AppTheme.warning) }
+        for c in list(merge, "checks") {
+            tried += say("\u{2022} \(get(c, "name")): \(get(c, "reason").isEmpty ? get(c, "state") : get(c, "reason"))", AppTheme.warning)
+        }
+        tried += say(get(merge, "reason")) + say(get(merge, "note"))
+
+        var end: [NSView] = []
+        if !drawerReadOnly {
+            // An update over someone else's push, to confirm.
+            if previewing.contains(unit) { end += say("Checking what's on its pull request\u{2026}") }
+            end += previewLines(unit, wide: wide)
+            let buttons = stepButtons(step, in: drawerRoot, filled: filled, wide: wide) + updateButtons(step, in: drawerRoot, wide: wide)
+                + mergeButtons(step, in: drawerRoot, wide: wide)
+            if !buttons.isEmpty { end.append(QueueUI.buttons(buttons)) }
+        }
+
+        let groups = [top, ci, tried, end].filter { !$0.isEmpty }.map { views in
+            let group = QueueUI.vstack(views, spacing: 4)
+            for v in views { v.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true }
+            return group
+        }
+        let body = QueueUI.vstack(groups, spacing: 10)
+        for g in groups { g.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true }
+        return drawerSection(get(view, "kind") == "stack" ? "Stack PR · \(get(view, "title"))" : "PR", content: [body], wide: wide)
     }
 
     private func agentAtWork(_ unit: String, _ next: Object) -> Bool {
@@ -1737,10 +1912,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private func tryKey(_ unit: String, in root: String) -> String { "\(root)\n\(unit)" }
 
     /// Why a unit's button is off, and why the last try failed, unless `views`
-    /// say it already. With its PR open, only a try that failed here.
-    private func whyLines(_ unit: String, _ next: Object, in root: String, beside views: [NSView] = [], wide: Bool) -> [NSView] {
+    /// say it already. With its PR open, only a try that failed here, unless `whole`.
+    private func whyLines(_ unit: String, _ next: Object, in root: String, beside views: [NSView] = [], whole: Bool = false,
+                          wide: Bool) -> [NSView] {
         func get(_ k: String) -> String { next[k]?.stringValue ?? "" }
-        let isOpen = get("status") == "published"
+        let isOpen = !whole && get("status") == "published"
         let failed = get("action") == "publishing" ? nil : failedTries[tryKey(unit, in: root)]
         let problem = failed.map { "The last try failed: \($0.error)" } ?? (isOpen ? "" : get("problem"))
         let said = views.flatMap(Self.texts)
@@ -1754,10 +1930,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         ((v as? NSTextField).map { [$0.stringValue] } ?? []) + v.subviews.flatMap(texts)
     }
 
-    private func previewButtons(_ preview: PushPreview, wide: Bool) -> [NSView] {
+    private func previewButtons(_ preview: PushPreview, in root: String, filled: Bool, wide: Bool) -> [NSView] {
         [
-            queueButton("Update PR", primary: true, wide: wide) { [weak self] in
-                self?.publish(["action": "queue_stack_pr", "id": preview.stack].merging(preview.expect) { $1 })
+            queueButton("Update PR", primary: filled, wide: wide) { [weak self] in
+                self?.publish(["action": "queue_stack_pr", "id": preview.stack].merging(preview.expect) { $1 }, in: root)
             },
             queueButton("Cancel", wide: wide) { [weak self] in
                 self?.pushPreview = nil
@@ -1796,7 +1972,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// The buttons of accepted work's next step itself, on its card and in its drawer.
-    private func stepButtons(_ c: Object, wide: Bool) -> [NSView] {
+    private func stepButtons(_ c: Object, in root: String, filled: Bool = true, wide: Bool) -> [NSView] {
         let id = c["id"]?.stringValue ?? ""
         var out: [NSView] = []
         let next = c["next"]?.objectValue ?? [:]
@@ -1806,50 +1982,71 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let preview = pushPreview?.stack == id ? pushPreview : nil
         switch action {
         case _ where preview != nil:
-            if let preview { out += previewButtons(preview, wide: wide) }
+            if let preview { out += previewButtons(preview, in: root, filled: filled, wide: wide) }
         case "open_pr", "push_to_pr", "preview_push":
-            let b = queueButton(label.isEmpty ? "Open PR" : label, primary: true, wide: wide) { [weak self] in
+            let b = queueButton(label.isEmpty ? "Open PR" : label, primary: filled, wide: wide) { [weak self] in
                 var expect: [String: String] = [:]
                 if let e = next["expect_commit"]?.stringValue ?? ready["commit"]?.stringValue { expect["expect_commit"] = e }
                 if let e = next["expect_base"]?.stringValue ?? ready["base"]?.stringValue { expect["expect_base"] = e }
-                if action == "preview_push" { self?.previewPush(id, expect: expect); return }
-                self?.publish(["action": "queue_stack_pr", "id": id].merging(expect) { $1 })
+                if action == "preview_push" { self?.previewPush(id, expect: expect, in: root); return }
+                self?.publish(["action": "queue_stack_pr", "id": id].merging(expect) { $1 }, in: root)
             }
             b.isEnabled = (next.isEmpty || next["enabled"]?.boolValue != false) && !previewing.contains(id)
             out.append(b)
         case "start_fix":
             let title = c["title"]?.stringValue ?? id
-            let b = queueButton("Fix with an agent", primary: true, wide: wide) { [weak self] in self?.startFix(id, title: title) }
-            b.isEnabled = next["enabled"]?.boolValue != false && !startingFix.contains(id)
+            let b = fixButton(id, title: title, primary: filled, in: root, wide: wide)
+            if next["enabled"]?.boolValue == false { b.isEnabled = false }
             out.append(b)
             if let also = next["also"]?.objectValue, also["action"]?.stringValue == "rerun_ci" {
-                let r = queueButton("Re-run CI", wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
+                let r = queueButton("Re-run CI", wide: wide) { [weak self] in self?.act("queue_rerun_ci", id, in: root) }
                 r.isEnabled = also["enabled"]?.boolValue != false
                 out.append(r)
             }
         case "go_to_agent":
             if let uuid = UUID(uuidString: next["pane"]?.stringValue ?? "") {
-                out.append(queueButton("Go to agent", primary: !agentAtWork(id, next), wide: wide) { [weak self] in
+                out.append(queueButton("Go to agent", primary: filled && !agentAtWork(id, next), wide: wide) { [weak self] in
                     self?.delegate?.queuePanel(goToPane: uuid)
                 })
             }
         case "rerun_ci":
-            let b = queueButton("Re-run CI", primary: true, wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
+            let b = queueButton("Re-run CI", primary: filled, wide: wide) { [weak self] in self?.act("queue_rerun_ci", id, in: root) }
             b.isEnabled = next["enabled"]?.boolValue != false
             out.append(b)
         case "refresh":
-            let asking = checkingPr.contains(id)
-            let b = queueButton(asking ? "Checking\u{2026}" : label, primary: true, wide: wide) { [weak self] in self?.refreshPr(id) }
-            b.isEnabled = !asking
-            out.append(b)
+            out.append(refreshButton(id, label, primary: filled, in: root, wide: wide))
         case "publishing":
-            let b = queueButton(label, primary: true, wide: wide) {}
+            let b = queueButton(label, primary: filled, wide: wide) {}
             b.isEnabled = false
             out.append(b)
         default:
             break
         }
         return out
+    }
+
+    /// Update branch, beside the next step, when GitHub can take the PR's base in.
+    private func updateButtons(_ c: Object, in root: String, wide: Bool) -> [NSView] {
+        guard let o = c["next"]?.objectValue?["update"]?.objectValue else { return [] }
+        let id = c["id"]?.stringValue ?? ""
+        let b = queueButton(o["label"]?.stringValue ?? "Update branch", wide: wide) { [weak self] in
+            self?.act("queue_update_branch", id, in: root)
+        }
+        b.isEnabled = o["enabled"]?.boolValue != false
+        return [b]
+    }
+
+    private func fixButton(_ id: String, title: String, primary: Bool = false, in root: String, wide: Bool) -> QueueActionButton {
+        let b = queueButton("Fix with an agent", primary: primary, wide: wide) { [weak self] in self?.startFix(id, title: title, in: root) }
+        b.isEnabled = !startingFix.contains(id)
+        return b
+    }
+
+    private func refreshButton(_ id: String, _ label: String, primary: Bool = false, in root: String, wide: Bool) -> QueueActionButton {
+        let asking = checkingPr.contains(id)
+        let b = queueButton(asking ? "Checking\u{2026}" : label, primary: primary, wide: wide) { [weak self] in self?.refreshPr(id, in: root) }
+        b.isEnabled = !asking
+        return b
     }
 
     /// The card's buttons, by its role (docs/queue.md's list by state).
@@ -1861,17 +2058,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         switch c["role"]?.stringValue ?? "" {
         case "stack_ready":
-            var out = stepButtons(c, wide: wide)
+            var out = stepButtons(c, in: model.root, wide: wide)
             let next = c["next"]?.objectValue ?? [:]
             let ready = c["ready"]?.objectValue ?? [:]
-            var update: [NSView] = []
-            if let o = next["update"]?.objectValue {
-                let b = queueButton(o["label"]?.stringValue ?? "Update branch", wide: wide) { [weak self] in
-                    self?.act("queue_update_branch", id)
-                }
-                b.isEnabled = o["enabled"]?.boolValue != false
-                update = [b]
-            }
+            let update = updateButtons(c, in: model.root, wide: wide)
             let onlyView = out.isEmpty
             if !onlyView { out += update }
             if let url = next["view_url"]?.stringValue, let u = URL(string: url) {
@@ -1879,6 +2069,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 out.append(queueButton("View PR", primary: onlyView, wide: wide) { [weak self] in self?.openURL(u) })
             }
             if onlyView { out += update }
+            if Self.cardMerge(next) != nil { out += mergeButtons(c, in: model.root, wide: wide) }
             if let branch = ready["branch"]?.stringValue, !branch.isEmpty {
                 out.append(queueButton("Copy branch", wide: wide) { [weak self] in
                     NSPasteboard.general.clearContents()
@@ -1993,11 +2184,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if hasDraft {
             leftButtons.append(readyButton("Mark track ready", sid, state: "draft", wide: true))
         }
-        if !model.stackWorkerPanes(sid).isEmpty {
-            let openTab = queueButton("Open tab", wide: true) { [weak self] in self?.openStackTab(sid, title: title) }
-            openTab.toolTip = "This stack's workers together in one tab, \u{201C}Queue · \(title)\u{201D}"
-            leftButtons.append(openTab)
-        }
         if !leftButtons.isEmpty {
             leftItems.append(QueueUI.buttons(leftButtons))
         }
@@ -2103,7 +2289,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// Compact narrow-sidebar track view: collapsed by default (▸ title,
-    /// connected mini-dots, done/total, and Mark ready / Open tab) so the
+    /// connected mini-dots, done/total, and Mark ready) so the
     /// sidebar stays scannable, expanding phase rows on click.
     private func trackView(_ t: Object) -> NSView {
         let sid = t["stack"]?.stringValue ?? ""
@@ -2115,7 +2301,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let expanded = expandedTracks.contains(sid)
         let stations = (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue)
         let hasDraft = stations.contains { $0["state"]?.stringValue == "draft" }
-        let hasWorkers = !model.stackWorkerPanes(sid).isEmpty
 
         let titleText = "\(expanded ? "\u{25BE}" : "\u{25B8}") \(title)"
         let toggle = QueueActionButton(titleText) { [weak self] in
@@ -2166,11 +2351,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         var trackButtons: [NSView] = []
         if hasDraft {
             trackButtons.append(readyButton("Mark ready", sid, state: "draft", wide: false))
-        }
-        if hasWorkers {
-            let openTab = queueButton("Open tab", wide: false) { [weak self] in self?.openStackTab(sid, title: title) }
-            openTab.toolTip = "This stack's workers together in one tab, \u{201C}Queue · \(title)\u{201D}"
-            trackButtons.append(openTab)
         }
         var items: [NSView] = [toggle, metaRow]
         if !trackButtons.isEmpty { items.append(QueueUI.buttons(trackButtons)) }
@@ -2466,26 +2646,29 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The unit (a stack, or a loose item) whose PR the drawer's item is on; empty with no drawer.
     private var drawerUnit: String {
         guard let id = drawerId, !drawerReadOnly else { return "" }
+        if let unit = drawerItem?["integration"]?.objectValue?["unit"]?.stringValue, !unit.isEmpty { return unit }
         if let stack = drawerItem?["stack"]?.stringValue, !stack.isEmpty { return stack }
         let card = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
             .first { $0["role"]?.stringValue == "stack_ready" && needsCardTargetId($0) == id }
         return card?["id"]?.stringValue ?? id
     }
 
-    /// The drawer's unit while a fix's agent is open on it.
-    private func drawerFix() -> Object? {
-        let fix = unitStep(drawerUnit)
-        return fix?["next"]?.objectValue?["agent"] == nil ? nil : fix
+    /// What the drawer's PR section shows: its unit's step, the same as its
+    /// card's; nil when queue_show gives the item no integration.
+    private func drawerStep() -> Object? {
+        unitStep(drawerItem?["integration"]?.objectValue?["unit"]?.stringValue ?? "")
     }
 
     /// A unit's card, or with none, as a phase or a fix is still open, what
     /// queue_show has of it for the drawer.
     private func unitStep(_ unit: String) -> Object? {
         guard !unit.isEmpty else { return nil }
-        var step = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        let view = drawerItem?["integration"]?.objectValue ?? [:], isDrawers = view["unit"]?.stringValue == unit
+        // The drawer can still be open on another repository's item: its card isn't here.
+        var step = isDrawers && drawerRoot != model.root ? nil : (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
             .first { $0["role"]?.stringValue == "stack_ready" && $0["id"]?.stringValue == unit }
-        if step == nil, let view = drawerItem?["integration"]?.objectValue, view["unit"]?.stringValue == unit {
-            step = ["id": .string(unit), "title": view["title"] ?? .string(unit),
+        if step == nil, isDrawers {
+            step = ["id": .string(unit), "title": view["title"] ?? .string(unit), "integration": .object(view),
                     "next": .object(QueueNext.nextStep(view, gh: model.status["gh"]?.boolValue ?? true))]
         }
         return step
@@ -2715,26 +2898,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         if hasUnsentBox(it) { views.append(unsentSection(it, id: id, wide: wide)) }
 
-        let unit = drawerUnit
-        if let fix = drawerFix() {
-            // A preview has its own buttons, below.
-            let buttons = pushPreview?.stack == unit ? [] : stepButtons(fix, wide: wide)
-            let next = fix["next"]?.objectValue ?? [:]
-            views.append(drawerSection("PR", content: [fixLines(unit, next, wide: wide)] + whyLines(unit, next, in: drawerRoot, wide: wide)
-                + (buttons.isEmpty ? [] : [QueueUI.buttons(buttons)]), wide: wide))
-        } else if let failed = failedTries[tryKey(unit, in: drawerRoot)], !drawerReadOnly {
-            views.append(makeFullWidth(QueueUI.label("The last try failed: \(failed.error)", style: .secondary, wide: wide, color: AppTheme.warning)))
-        }
-
-        // An update over someone else's push, to confirm.
-        if !unit.isEmpty {
-            if previewing.contains(unit) {
-                views.append(QueueUI.label("Checking what's on its pull request\u{2026}", style: .body, wide: wide, color: AppTheme.secondaryText))
-            }
-            views += previewLines(unit, wide: wide).map(makeFullWidth)
-            if let p = pushPreview, p.stack == unit { views.append(makeFullWidth(QueueUI.buttons(previewButtons(p, wide: wide)))) }
-        }
-
         // What needs you: an answer, a denial, or a decision with its buttons.
         let waits = waitsOnAnswer(it)
         let denied = !drawerReadOnly && state == "blocked" && it["blocked_kind"]?.stringValue == "sandbox"
@@ -2749,6 +2912,16 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let actions = drawerButtons(it, id: id, wide: wide)
         if decides, let actions { views.append(actions) }
 
+        // Its PR, above the steps when the next step there is yours.
+        let step = drawerStep(), next = step?["next"]?.objectValue ?? [:]
+        let prIsYours = !drawerReadOnly && next["enabled"]?.boolValue == true && next["action"]?.stringValue != "view_pr"
+        // One filled button at most: the item's own comes first.
+        let pr = step.map { prSection($0, filled: !(waits || denied || decides), wide: wide) }
+        if let pr, prIsYours { views.append(pr) }
+        if pr == nil, !drawerReadOnly, let failed = failedTries[tryKey(drawerUnit, in: drawerRoot)] {
+            views.append(makeFullWidth(QueueUI.label("The last try failed: \(failed.error)", style: .secondary, wide: wide, color: AppTheme.warning)))
+        }
+
         if let timeline = it["timeline"]?.objectValue, !(timeline["steps"]?.arrayValue ?? []).isEmpty {
             let stepsView = QueueStepsView(
                 timeline: timeline, doing: model.doing(id), color: QueueDotView.color(role: dotRole), wide: wide, now: model.now(),
@@ -2758,6 +2931,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             steps.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-queueSteps")
             views.append(steps)
         }
+        if let pr, !prIsYours { views.append(pr) }
         let folds = foldRows(it, wide: wide)
         if !folds.isEmpty {
             let stack = QueueUI.vstack(folds, spacing: 0)
@@ -2816,7 +2990,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         field("Sandbox", ["open": "on, network: open", "listed": "on, network: only listed hosts", "offline": "on, offline"][
             it["network_mode"]?.stringValue ?? ""] ?? "")
         field("Finished", Self.formatFinishedDate(it["finished"]?.stringValue ?? ""))
-        field("PR", it["pr_url"]?.stringValue ?? "")
 
         if !rows.isEmpty {
             let grid = NSGridView(views: rows)
@@ -3791,12 +3964,12 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     /// Fix with an agent: opens the agent cortlandd answers with in a new tab,
     /// or goes to the one that's open already.
-    func startFix(_ id: String, title: String) {
+    func startFix(_ id: String, title: String, in root: String? = nil) {
         guard startingFix.insert(id).inserted else { return }
-        let key = tryKey(id, in: model.root), action = nextAction(id)
+        let root = root ?? model.root, key = tryKey(id, in: root), action = nextAction(id)
         failedTries[key] = nil
         say("Opening an agent on its branch\u{2026}", false)
-        model.request(["action": "queue_start_fix", "id": id, "cwd": model.root]) { [weak self] ok, res, error in
+        model.request(["action": "queue_start_fix", "id": id, "cwd": root]) { [weak self] ok, res, error in
             guard let self else { return }
             self.startingFix.remove(id)
             if !ok {
@@ -3814,11 +3987,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// Refresh: asks origin and GitHub about a unit's PR now.
-    func refreshPr(_ unit: String) {
+    func refreshPr(_ unit: String, in root: String? = nil) {
         guard checkingPr.insert(unit).inserted else { return }
         rebuild()
         let r: [String: Any] = Queue.isStackId(unit) ? ["action": "queue_list", "stack": unit] : ["action": "queue_show", "id": unit]
-        model.request(r.merging(["refresh": true, "cwd": model.root]) { $1 }) { [weak self] ok, _, error in
+        model.request(r.merging(["refresh": true, "cwd": root ?? model.root]) { $1 }) { [weak self] ok, _, error in
             guard let self else { return }
             self.checkingPr.remove(unit)
             if ok { self.rebuild() } else { self.say(error, true) }
@@ -4022,12 +4195,12 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     /// Preview update: cortlandd checks everything and pushes nothing. The
     /// card then says what it found, with Update PR and Cancel.
-    private func previewPush(_ id: String, expect: [String: String]) {
+    private func previewPush(_ id: String, expect: [String: String], in root: String) {
         guard previewing.insert(id).inserted else { return }
         previewProblems[id] = nil
-        failedTries[tryKey(id, in: model.root)] = nil
+        failedTries[tryKey(id, in: root)] = nil
         rebuild()
-        let r: [String: Any] = ["action": "queue_stack_pr", "id": id, "preview": true, "cwd": model.root]
+        let r: [String: Any] = ["action": "queue_stack_pr", "id": id, "preview": true, "cwd": root]
         model.request(r.merging(expect) { $1 }) { [weak self] ok, res, error in
             guard let self else { return }
             self.previewing.remove(id)
@@ -4078,14 +4251,15 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
     }
 
-    func publish(_ r: [String: Any]) {
-        let id = r["id"] as? String ?? "", key = tryKey(id, in: model.root), action = nextAction(id)
+    func publish(_ r: [String: Any], in root: String? = nil) {
+        let root = root ?? model.root
+        let id = r["id"] as? String ?? "", key = tryKey(id, in: root), action = nextAction(id)
         guard !isWorking("queue_stack_pr", id) else { return }
         if pushPreview?.stack == id { pushPreview = nil }
         previewProblems[id] = nil
         failedTries[key] = nil
         say("Pushing the branch and opening its pull request\u{2026}", false)
-        requestOnce(r, in: model.root) { [weak self] ok, res, error in
+        requestOnce(r, in: root) { [weak self] ok, res, error in
             guard let self else { return }
             if !ok {
                 self.failedTries[key] = (action, error)
@@ -4110,19 +4284,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// Open: the item's worker and reviewer together in one tab, or the tab
-    /// they're already in, as a stack's Open tab does.
+    /// they're already in.
     func openItem(_ id: String, _ item: Object? = nil) {
         guard let it = item ?? model.itemsById[id] else { return }
         let panes = itemPanes(it)
         let title = it["title"]?.stringValue ?? id
-        guard !panes.isEmpty else { return say("No worker of \(title) is running.", true) }
-        if delegate?.queuePanel(openStackTab: "Queue · \(title)", panes: panes) != true {
-            say("No worker of \(title) could be opened.", true)
-        }
-    }
-
-    func openStackTab(_ stack: String, title: String) {
-        let panes = model.stackWorkerPanes(stack)
         guard !panes.isEmpty else { return say("No worker of \(title) is running.", true) }
         if delegate?.queuePanel(openStackTab: "Queue · \(title)", panes: panes) != true {
             say("No worker of \(title) could be opened.", true)
