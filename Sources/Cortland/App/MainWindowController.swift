@@ -2464,9 +2464,12 @@ extension MainWindowController {
     /// `[queue] enabled`: the rail's Queue icon, its badge and the panel follow it.
     func applyQueueEnabled() {
         guard sidebarContainerView != nil else { return }
+        let changed = activityBarView?.queueEnabled != config.queueEnabled
         activityBarView?.queueEnabled = config.queueEnabled
         sidebarContainerView.setQueueEnabled(config.queueEnabled)
         if !config.queueEnabled { activityBarView?.selectPanel(sidebarContainerView.currentPanel) }
+        // First-run setup offers the queue only while it's on.
+        if changed { onboardingWindowController?.render() }
     }
 
     func toggleSidebar() {
