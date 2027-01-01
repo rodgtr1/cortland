@@ -207,13 +207,21 @@ final class ChangesPaneLayoutTests: XCTestCase {
                 status: .modified
             )
         }
-        pane.display(wrapped)
-        // The window's own layout pass only; no forced layout of the pane.
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-
         func textViews(_ view: NSView) -> [NSTextView] {
             (view as? NSTextView).map { [$0] } ?? view.subviews.flatMap(textViews)
         }
+        func fits(_ textView: NSTextView) -> Bool {
+            textView.layoutManager!.ensureLayout(for: textView.textContainer!)
+            return textView.frame.height >= textView.layoutManager!.usedRect(for: textView.textContainer!).height
+        }
+        pane.display(wrapped)
+        // The window's own layout pass only; no forced layout of the pane. It
+        // comes when the run loop gets to it, later on a busy Mac.
+        let deadline = Date().addingTimeInterval(5)
+        repeat {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        } while !(textViews(stack(pane)).count == 4 && textViews(stack(pane)).allSatisfy(fits)) && Date() < deadline
+
         let diffs = textViews(stack(pane))
         XCTAssertEqual(diffs.count, 4)
         for textView in diffs {
