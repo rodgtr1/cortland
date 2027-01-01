@@ -41,19 +41,21 @@ final class ScreenReader {
     /// The bottom 12 written rows of the screen, as the window's visible read:
     /// suggestion text at the cursor is marked so it can't pass for typed input.
     /// Blank rows below the last written one are dropped first, since a screen
-    /// no window has sized is mostly empty below a short output.
-    func visibleText(lineLimit: Int?) -> String {
+    /// no window has sized is mostly empty below a short output. Without
+    /// `markingSuggestions` nothing is marked: to look for a question on, as a
+    /// menu's gray footer under the cursor isn't a suggestion.
+    func visibleText(lineLimit: Int?, markingSuggestions: Bool = true) -> String {
         let cursor = terminal.getCursorLocation()
         var rows: [String] = []
         for row in 0..<terminal.rows {
             guard let line = terminal.getLine(row: row) else { continue }
-            if row == cursor.y, let marked = GhostText.markedLine(line, cursorCol: cursor.x) {
+            if markingSuggestions, row == cursor.y, let marked = GhostText.markedLine(line, cursorCol: cursor.x) {
                 rows.append(marked)
             } else {
                 rows.append(line.translateToString(trimRight: true))
             }
         }
-        while let last = rows.last, last.allSatisfy(\.isWhitespace) { rows.removeLast() }
+        while let last = rows.last, last.allSatisfy({ $0.isWhitespace || $0 == "\0" }) { rows.removeLast() }
         return TerminalTranscript.lastLines(of: rows.suffix(12).joined(separator: "\n"), limit: lineLimit)
     }
 

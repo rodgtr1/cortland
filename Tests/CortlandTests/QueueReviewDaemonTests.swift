@@ -133,6 +133,10 @@ if me == "reviewer":
         subprocess.run(["/usr/bin/git", "checkout", "-q", "--detach", "HEAD~1"])
     if mode == "leave":
         sys.exit()
+    if mode == "menu":
+        ipc({"action": "agent_status", "status": "gated", "protocol_version": 2})
+        sys.stdout.buffer.write(open(os.path.join(root, "menu"), "rb").read())
+        sys.stdout.buffer.flush()
     if mode in ("accept", "touch", "detach"):
         reply(ipc({"action": "queue_verdict", "id": rid, "verdict": "accept", "text": "Checked the diff: it does it."}))
     elif mode == "send_back":
@@ -857,6 +861,26 @@ while True:
         XCTAssertEqual(accepted["state"] as? String, "done")
         XCTAssertEqual(accepted["accepted_commit"] as? String, try git(repo, ["rev-parse", it.branch]).out)
         XCTAssertEqual(item(repo, id).acceptedBy, "you")
+    }
+
+    /// agy asks for a permission and no hook says so: cortlandd sees its menu.
+    func testAReviewerAtAnAgyMenuNeedsYou() throws {
+        try AgyMenu.read.write(to: root.appendingPathComponent("menu"), atomically: true, encoding: .utf8)
+        setReviewerMode("menu")
+        try startDaemon()
+        let window = try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        try command(pane, ["do": "report"])
+        var needs: [String: JSONValue] = [:]
+        let deadline = Date() + 30
+        while needs["kind"]?.stringValue != "reviewer_prompt", Date() < deadline {
+            needs = try window.next { if case .stateEvent(let event) = $0 { return event["needs"]?.objectValue } else { return nil } }
+        }
+        XCTAssertEqual(needs["kind"]?.stringValue, "reviewer_prompt")
+        XCTAssertEqual(needs["id"]?.stringValue, id)
+        XCTAssertEqual(needs["pane"]?.stringValue, try XCTUnwrap(reviewerPane(repo, item(repo, id))))
+        XCTAssertTrue(needs["reason"]?.stringValue?.hasPrefix("The reviewer is waiting at a prompt in its pane") == true, "\(needs)")
     }
 
     /// The reviewer runs git itself, on the commits that ship. A worker's git is as it was.

@@ -718,8 +718,9 @@ extension DaemonServer {
         let isEsc = key == "\u{1B}" || key == "\u{1B}[27u" || key.hasPrefix("\u{1B}[27;")
         let isCtrlC = key == "\u{03}" || key.hasPrefix("\u{1B}[99;5")
         let interrupts = isEsc || (isCtrlC && session.agentState == .working)
+        guard session.mailLeftover != nil || pendingMailEnters.contains(where: { $0.sessionId == session.id }) else { return }
         // Nor do keys that may answer a prompt, Enter included.
-        let atPrompt = session.agentState == .ready || session.gated || session.promptInTurn
+        let atPrompt = session.agentState == .ready || session.promptInTurn || gatedPromptMayBeOpen(session)
         func note(_ left: inout MailLeftover) {
             left.touched = true
             if atPrompt {

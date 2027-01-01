@@ -485,6 +485,8 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
     public var logPath: String?
     public var agent: String?
     public var hasUnsentInput: Bool?
+    /// Its screen is watched for a question (the `gated` status).
+    public var gated: Bool?
     /// `Attached` only: a pane's turn under way, `{state, startedAtMs, baseline?}`,
     /// for the window to scan as it ends (the risky change alarm).
     public var turn: [String: JSONValue]?
@@ -493,7 +495,7 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
                 staleHelper: Bool? = nil, name: String? = nil, tabId: String? = nil,
                 tabTitle: String? = nil, telemetry: [String: JSONValue]? = nil,
                 logPath: String? = nil, agent: String? = nil,
-                hasUnsentInput: Bool? = nil, turn: [String: JSONValue]? = nil) {
+                hasUnsentInput: Bool? = nil, gated: Bool? = nil, turn: [String: JSONValue]? = nil) {
         self.state = state
         self.changedAtMs = changedAtMs
         self.hookAuthoritative = hookAuthoritative
@@ -505,6 +507,7 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
         self.logPath = logPath
         self.agent = agent
         self.hasUnsentInput = hasUnsentInput
+        self.gated = gated
         self.turn = turn
     }
 
@@ -521,6 +524,7 @@ public struct AgentStateSnapshot: Codable, Equatable, Sendable {
         logPath = try c.decodeIfPresent(String.self, forKey: .logPath)
         agent = try c.decodeIfPresent(String.self, forKey: .agent)
         hasUnsentInput = try c.decodeIfPresent(Bool.self, forKey: .hasUnsentInput)
+        gated = try c.decodeIfPresent(Bool.self, forKey: .gated)
         turn = try c.decodeIfPresent([String: JSONValue].self, forKey: .turn)
     }
 }

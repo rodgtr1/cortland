@@ -170,9 +170,16 @@ final class AgyIntegrationTests: XCTestCase {
         AgentStatusReport.agyStatus(requested: requested, payload: payload)
     }
 
-    func testToolAndInvocationEventsStayBusy() {
+    func testInvocationAndToolEndEventsStayBusy() {
         XCTAssertEqual(agyStatus(.busy, ["hookEventName": "PreInvocation"]), .busy)
-        XCTAssertEqual(agyStatus(.busy, ["hookEventName": "PreToolUse", "toolCall": ["name": "run_command"]]), .busy)
+        XCTAssertEqual(agyStatus(.busy, ["hookEventName": "PostToolUse", "toolCall": ["name": "run_command"]]), .busy)
+    }
+
+    /// It may ask for a permission next, and no hook says so.
+    func testAToolStartingIsGated() {
+        XCTAssertEqual(agyStatus(.busy, ["hookEventName": "PreToolUse", "toolCall": ["name": "run_command"]]), .gated)
+        XCTAssertEqual(agyStatus(.busy, ["hookEventName": "PreToolUse"]), .gated)
+        XCTAssertEqual(agyStatus(.busy, ["hook_event_name": "PreToolUse", "tool_name": "Bash"]), .busy, "Claude's")
     }
 
     func testAskQuestionReportsReady() {
