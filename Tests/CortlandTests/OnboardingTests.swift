@@ -11,6 +11,7 @@ final class OnboardingTests: XCTestCase {
     private var suite = ""
     private var state: [Agent: AgentConnection.Facts] = [:]
     private var installed: [Agent] = []
+    private var config = Config()
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("onboarding-\(UUID().uuidString)")
@@ -21,6 +22,7 @@ final class OnboardingTests: XCTestCase {
             state[agent] = .init(agent: agent, executable: nil, detected: false, installed: false, missingSkills: [])
         }
         installed = []
+        config = Config()
     }
 
     override func tearDownWithError() throws {
@@ -38,6 +40,7 @@ final class OnboardingTests: XCTestCase {
                 self.state[agent]!.installed = true
                 return []
             },
+            readConfig: { [unowned self] in self.config },
             log: AgentInstallLog(defaults: defaults)
         )
     }
@@ -109,7 +112,7 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(m.rowState(.pi), .done)
         XCTAssertEqual(m.rowNote(.pi), "Hooks already installed.")
         XCTAssertEqual(m.rowState(.codex), .ready)
-        XCTAssertEqual(m.rowNote(.codex), OnboardingModel.changes(.codex))
+        XCTAssertEqual(m.rowNote(.codex), m.changes(.codex))
         XCTAssertEqual(m.connectable, [.claude, .codex, .agy])
         XCTAssertEqual(m.primaryTitle(busy: false), "Skip the rest")
 
@@ -136,6 +139,24 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(m.setupHeading, "Cortland is set up")
         XCTAssertEqual(m.primaryTitle(busy: false), "Next")
         XCTAssertFalse(m.showsSkipSetup)
+    }
+
+    func testEachAgentsLineNamesTheSkillsInstallAdds() {
+        let m = model()
+        func lines(_ skills: String) -> [Agent: String] {
+            [.claude: "Adds hooks to ~/.claude/settings.json and Cortland's skills (\(skills)) to ~/.claude/skills.",
+             .codex: "Adds hooks to ~/.codex/config.toml (turning on its hooks feature) and Cortland's skills (\(skills)) to ~/.codex/skills.",
+             .pi: "Adds the extension ~/.pi/agent/extensions/cortland-status.ts and Cortland's skills (\(skills)) to ~/.pi/agent/skills.",
+             .agy: "Adds hooks to ~/.gemini/config/hooks.json and Cortland's skills (\(skills)) to ~/.gemini/config/skills."]
+        }
+        func shown() -> [Agent: String] {
+            Dictionary(uniqueKeysWithValues: Agent.allCases.map { ($0, m.changes($0)) })
+        }
+        XCTAssertEqual(shown(), lines("cortland-panes, cortland-queue, delegate, second-opinion"))
+        config.skills = SkillsConfig(secondOpinion: false)
+        XCTAssertEqual(shown(), lines("cortland-panes, cortland-queue, delegate"))
+        config.skills = SkillsConfig(delegate: false)
+        XCTAssertEqual(shown(), lines("cortland-panes, cortland-queue, second-opinion"))
     }
 
     func testSkipTheRestSkipsWhatIsOpen() {
@@ -247,7 +268,7 @@ final class OnboardingTests: XCTestCase {
         let setup = texts()
         XCTAssertTrue(setup.contains("Claude Code"))
         XCTAssertTrue(setup.contains("Install"))
-        XCTAssertTrue(setup.contains(OnboardingModel.changes(.claude)))
+        XCTAssertTrue(setup.contains(m.changes(.claude)))
         XCTAssertTrue(setup.contains("Skip the rest"))
         m.goTo(.start)
         controller.render()
@@ -257,6 +278,51 @@ final class OnboardingTests: XCTestCase {
         XCTAssertFalse(texts().contains("Skip setup"))
         controller.close()
         XCTAssertEqual(dismissed, false, "closing without Done isn't finishing")
+    }
+
+    private func views<T: NSView>(_ controller: OnboardingWindowController, _ type: T.Type) throws -> [T] {
+        SidebarPanelFixtures.all(try XCTUnwrap(controller.window?.contentView), type)
+    }
+
+    func testTheLastPageOffersTheQueueUnlessItIsOff() throws {
+        let m = model()
+        let controller = OnboardingWindowController(model: m, mainWindowController: nil)
+        defer { controller.close() }
+        m.goTo(.start)
+        let note = "For bigger work (\u{2303}\u{21E7}Q): plan it with an agent. Each item is built in its own git worktree, "
+            + "checked, reviewed by a second model, then left for you to accept."
+        func shown() throws -> (button: Bool, note: Bool) {
+            controller.render()
+            return (try views(controller, NSButton.self).contains { $0.title == "Open the Queue\u{2026}" },
+                    try views(controller, NSTextField.self).contains { $0.stringValue == note })
+        }
+        var s = try shown()
+        XCTAssertTrue(s.button)
+        XCTAssertTrue(s.note)
+        // The three buttons are the same width, so their notes line up.
+        controller.window?.contentView?.layoutSubtreeIfNeeded()
+        let widths = try views(controller, NSButton.self)
+            .filter { ["Open a project\u{2026}", "Recall a session\u{2026}", "Open the Queue\u{2026}"].contains($0.title) }
+            .map(\.frame.width)
+        XCTAssertEqual(widths.count, 3)
+        XCTAssertEqual(Set(widths).count, 1, "\(widths)")
+
+        config.queue = QueueConfig(enabled: false)
+        s = try shown()
+        XCTAssertFalse(s.button)
+        XCTAssertFalse(s.note)
+    }
+
+    func testOpenTheQueueFinishesSetupThenOpensThePanel() throws {
+        let m = model()
+        let controller = OnboardingWindowController(model: m, mainWindowController: nil)
+        var events: [String] = []
+        controller.onDismiss = { events.append("dismissed, finished \($0)") }
+        controller.openQueuePanel = { events.append("queue panel") }
+        m.goTo(.start)
+        controller.render()
+        try XCTUnwrap(try views(controller, NSButton.self).first { $0.title == "Open the Queue\u{2026}" }).performClick(nil)
+        XCTAssertEqual(events, ["dismissed, finished true", "queue panel"])
     }
 
     func testPrimaryTextReadsOnTheAccent() {

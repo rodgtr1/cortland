@@ -59,19 +59,30 @@ final class OnboardingModel {
     ]
 
     /// What Install changes, per agent (AgentIntegrationInstaller).
-    static func changes(_ agent: AgentID) -> String {
+    func changes(_ agent: AgentID) -> String {
+        let skills = "Cortland's skills (\(skillNames))"
         switch agent {
-        case .claude: return "Adds hooks to ~/.claude/settings.json and the cortland-panes skill to ~/.claude/skills."
+        case .claude: return "Adds hooks to ~/.claude/settings.json and \(skills) to ~/.claude/skills."
         case .codex:
-            return "Adds hooks to ~/.codex/config.toml (turning on its hooks feature) and the cortland-panes skill "
-                + "to ~/.codex/skills."
+            return "Adds hooks to ~/.codex/config.toml (turning on its hooks feature) and \(skills) to ~/.codex/skills."
         case .pi:
-            return "Adds the extension ~/.pi/agent/extensions/cortland-status.ts and the cortland-panes skill to "
-                + "~/.pi/agent/skills."
-        case .agy:
-            return "Adds hooks to ~/.gemini/config/hooks.json and the cortland-panes skill to ~/.gemini/config/skills."
+            return "Adds the extension ~/.pi/agent/extensions/cortland-status.ts and \(skills) to ~/.pi/agent/skills."
+        case .agy: return "Adds hooks to ~/.gemini/config/hooks.json and \(skills) to ~/.gemini/config/skills."
         }
     }
+
+    /// The skills Install adds: delegate and second-opinion only while
+    /// `[skills]` has them on, and neither when config.toml can't be read.
+    private var skillNames: String {
+        let config = readConfig()
+        var names = ["cortland-panes", "cortland-queue"]
+        if !config.loadDidFail, config.skills?.delegate ?? true { names.append("delegate") }
+        if !config.loadDidFail, config.skills?.secondOpinion ?? true { names.append("second-opinion") }
+        return names.joined(separator: ", ")
+    }
+
+    /// Start offers the queue: not while `[queue]` is off, or in a remote window.
+    var offersQueue: Bool { readConfig().queueEnabled && RemoteWindow.current == nil }
 
     private(set) var step: Step = .welcome
     private(set) var stage: Stage = .find
@@ -89,6 +100,8 @@ final class OnboardingModel {
     var readFacts: (AgentID) -> AgentConnection.Facts
     /// Installs one agent's hooks and skills, returning skill errors.
     var install: (AgentID) throws -> [String]
+    /// Reads config.toml, for `[skills]` and `[queue]`. Injectable for tests.
+    var readConfig: () -> Config
     /// Records an install for Preferences > Agents.
     var log: AgentInstallLog
 
@@ -101,10 +114,12 @@ final class OnboardingModel {
                 bundledSecondOpinionSkill: AgentIntegrationInstaller.secondOpinionSkillToInstall()
             )
         },
+        readConfig: @escaping () -> Config = { Config.load() },
         log: AgentInstallLog = AgentInstallLog()
     ) {
         self.readFacts = readFacts
         self.install = install
+        self.readConfig = readConfig
         self.log = log
         reloadAgents()
     }
@@ -253,7 +268,7 @@ final class OnboardingModel {
         case .error:
             if case .some(.some(let error)) = results[agent], !error.isEmpty { return error }
             return "Couldn't install hooks for \(agent.displayName)."
-        case .ready: return Self.changes(agent)
+        case .ready: return changes(agent)
         }
     }
 

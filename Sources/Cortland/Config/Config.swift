@@ -445,15 +445,53 @@ max_auto_rounds = 2
 enabled = true
 
 [queue]
-# The work queue: a per-repository backlog of specs in <repo>/.cortland/queue,
-#   one Markdown file per item, each run by a worker in its own worktree
-#   (cortland-ctl queue add | list | show | ready | unready | drop | order).
-# enabled: false turns it off: queue requests fail, saying so.
+# The work queue (experimental): specs in a repository's .cortland/queue/ that
+# Cortland runs as agent tasks. Nothing is merged or pushed automatically.
+# Preferences > Agents has enabled, max_running and review. An item's own
+# worker:, review_by:, review: and timeout: win over the keys below.
+# Times look like "45s", "10m" or "1h30m".
+# enabled: true | false. false hides the queue panel.
 enabled = true
-# retain_days: how many days a finished run is kept before it's removed with
-#   its reports and evidence (never its branches). 0 keeps runs until you
-#   remove them.
-# retain_days = 14
+# max_running: 1 to 16. Items worked on at once, per repository.
+max_running = 2
+# worker: the command that works on an item.
+worker = "claude"
+# reviewer: the command that reviews an item once its checks pass. "" picks one
+#   at least as capable as the worker, from another installed family if any.
+reviewer = ""
+# review: how far the reviewer's verdict goes.
+#   "suggest": shown to you; you decide.
+#   "send_back": it also sends work back by itself; you accept.
+#   "accept": it also accepts by itself, unless the change weakens tests.
+#   "off": no reviewer.
+review = "suggest"
+# max_review_rounds: 0 to 20. With "send_back" or "accept", how many reviews
+#   may send an item back before its lead (the planning agent), or you, decides.
+max_review_rounds = 2
+# followups: "draft" | "ready". What fix items added by an approving reviewer
+#   start as; "ready" ones can run without you.
+followups = "draft"
+# lead_timeout: how long a worker's question waits for the lead before it
+#   comes to you.
+lead_timeout = "10m"
+# idle_timeout: a worker idle this long without reporting is nudged once; idle
+#   that long again, the item comes to you. "off" never does this.
+idle_timeout = "15m"
+# timeout: how long a worker may work in one run (not counting checks, review
+#   or waiting on an answer) before it's stopped for you to look. "off": none.
+timeout = "3h"
+# heavy_checks: 1 to 16. Runs of the [verify] checks at once per repository;
+#   the rest wait their turn.
+heavy_checks = 1
+# check_wait: how long checks wait for their turn before giving up. "off": no
+#   limit.
+check_wait = "1h"
+# auto_resume: 0 to 20. Times per run a worker that went away (pane closed,
+#   Cortland restarted) is resumed by itself; 0 never does.
+auto_resume = 2
+# retain_days: days a finished run and its reports are kept (branches are never
+#   removed). 0 keeps them forever.
+retain_days = 14
 
 # [sandbox]
 # Experimental, and not finished. cortland-ctl pane split --sandbox starts a
@@ -1315,7 +1353,7 @@ nonisolated public struct QueueConfig: Codable, Equatable, Sendable {
     public var maxReviewRounds: Int?
     public var followups: String?
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case enabled
         case maxRunning = "max_running"
         case heavyChecks = "heavy_checks"

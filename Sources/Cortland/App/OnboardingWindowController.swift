@@ -13,6 +13,8 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     /// Called once, when the window closes by any route. `finished` is true
     /// when the person reached the end (Done, or a way in on Start).
     var onDismiss: (_ finished: Bool) -> Void = { _ in }
+    /// Opens the queue panel, once setup has closed.
+    lazy var openQueuePanel: () -> Void = { [weak self] in self?.mainWindowController?.showPanel(.queue) }
     private var finished = false
     private let body = NSStackView()
     private let buttons = NSStackView()
@@ -363,8 +365,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
             views.append(button("Install all \(connectable.count)", #selector(installAll)))
         }
         views.append(note(
-            "Install also installs the cortland-panes and cortland-queue skills (and delegate and second-opinion, "
-                + "unless they're turned off). Your existing settings are kept; only Cortland's entries are added.", width: width))
+            "Your existing settings are kept; only Cortland's entries are added.", width: width))
         return column(views, spacing: 8)
     }
 
@@ -393,22 +394,33 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         grid.columnSpacing = 14
         grid.rowSpacing = 4
         grid.column(at: 0).xPlacement = .leading
-        grid.rowAlignment = .firstBaseline
+        // Centered: a key cap has no baseline to line up, which makes each row taller.
+        grid.rowAlignment = .none
+        for i in 0..<grid.numberOfRows { grid.row(at: i).yPlacement = .center }
         body.addArrangedSubview(grid)
 
         let start = heading("Start working")
         body.addArrangedSubview(start)
         body.setCustomSpacing(10, after: grid)
         body.addArrangedSubview(label("Your terminal is ready behind this window. Pick a way in:"))
-        body.addArrangedSubview(row([
-            button("Open a project\u{2026}", #selector(openProject)),
-            note("Pick a folder and open a terminal there.", width: textWidth - 180)
-        ], spacing: 10))
-        body.addArrangedSubview(row([
-            button("Recall a session\u{2026}", #selector(recallSession)),
-            note("Pick up an earlier agent conversation ("
-                + (KeyboardCommand.showSessions.displayShortcut ?? "") + ").", width: textWidth - 180)
-        ], spacing: 10))
+        var ways = [
+            (button("Open a project\u{2026}", #selector(openProject)), "Pick a folder and open a terminal there."),
+            (button("Recall a session\u{2026}", #selector(recallSession)),
+             "Pick up an earlier agent conversation (" + (KeyboardCommand.showSessions.displayShortcut ?? "") + ").")
+        ]
+        if model.offersQueue {
+            ways.append((button("Open the Queue\u{2026}", #selector(openQueue)),
+                         "For bigger work (" + (KeyboardCommand.showPanel(.queue).displayShortcut ?? "")
+                             + "): plan it with an agent. Each item is built in its own git worktree, checked, reviewed "
+                             + "by a second model, then left for you to accept."))
+        }
+        // As wide as the widest, so the notes line up.
+        let buttonWidth = ways.map { $0.0.intrinsicContentSize.width }.max() ?? 0
+        for (way, what) in ways {
+            way.widthAnchor.constraint(equalToConstant: buttonWidth).isActive = true
+            way.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            body.addArrangedSubview(row([way, note(what, width: textWidth - buttonWidth - 10)], spacing: 10))
+        }
         let agents = model.startableAgents
         if !agents.isEmpty {
             body.addArrangedSubview(label("Start an agent in a new tab", weight: .medium))
@@ -537,6 +549,11 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     @objc private func recallSession() {
         finish()
         mainWindowController?.showSessions()
+    }
+
+    @objc private func openQueue() {
+        finish()
+        openQueuePanel()
     }
 
     @objc private func startAgent(_ sender: NSButton) {

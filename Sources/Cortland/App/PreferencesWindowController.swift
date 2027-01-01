@@ -80,6 +80,11 @@ class PreferencesWindowController: NSWindowController {
     /// `[alarm] enabled`, and the warnings ignored (`RiskCenter`).
     private var alarmEnabledCheckbox: NSButton!
     private var queueEnabledCheckbox: NSButton!
+    private var queueMaxRunningTitle: NSTextField!
+    private var queueMaxRunningSlider: NSSlider!
+    private var queueMaxRunningLabel: NSTextField!
+    private var queueReviewTitle: NSTextField!
+    private var queueReviewPopup: NSPopUpButton!
     private var sandboxEnabledCheckbox: NSButton!
     private var sandboxAutoApproveCheckbox: NSButton!
     private var sandboxNetworkCheckbox: NSButton!
@@ -146,7 +151,8 @@ class PreferencesWindowController: NSWindowController {
             repaintBackgrounds(in: paneView)
             recolorLabels(in: paneView, color: AppTheme.primaryText)
         }
-        [opacityLabel, fontSizeLabel, editorFontSizeLabel, diffFontSizeLabel, sidebarFontSizeLabel, shellIntegrationStatusLabel].forEach {
+        [opacityLabel, fontSizeLabel, editorFontSizeLabel, diffFontSizeLabel, sidebarFontSizeLabel, queueMaxRunningLabel,
+         shellIntegrationStatusLabel].forEach {
             $0?.textColor = AppTheme.secondaryText
         }
         agentFactsLabels.values.forEach { $0.textColor = AppTheme.secondaryText }
@@ -524,7 +530,29 @@ class PreferencesWindowController: NSWindowController {
         )
         queueEnabledCheckbox.font = NSFont.systemFont(ofSize: 13)
         let queueHelp = Self.wrappingLabel(
-            "Queue items live in .cortland/queue/ in each repository. Nothing is merged or pushed automatically: each item waits for you to accept it. Uncheck to hide the queue panel.",
+            "Queue items live in .cortland/queue/ in each repository. Nothing is merged or pushed automatically. Uncheck to hide the queue panel.",
+            fontSize: 11,
+            maxLines: 4,
+            preferredWidth: 420
+        )
+
+        queueMaxRunningSlider = NSSlider()
+        queueMaxRunningSlider.minValue = 1
+        queueMaxRunningSlider.maxValue = 16
+        queueMaxRunningSlider.numberOfTickMarks = 16
+        queueMaxRunningSlider.allowsTickMarkValuesOnly = true
+        queueMaxRunningSlider.target = self
+        queueMaxRunningSlider.action = #selector(queueMaxRunningChanged(_:))
+
+        queueMaxRunningLabel = Self.valueLabel("2")
+
+        queueReviewPopup = NSPopUpButton()
+        queueReviewPopup.addItems(withTitles: Self.queueReviewOptions.map(\.title))
+        queueReviewPopup.target = self
+        queueReviewPopup.action = #selector(queueReviewChanged(_:))
+
+        let queueReviewHelp = Self.wrappingLabel(
+            "An item's own review: setting wins. An accepted item still isn't merged. The worker, reviewer, timeouts and more are [queue] keys in config.toml.",
             fontSize: 11,
             maxLines: 4,
             preferredWidth: 420
@@ -533,6 +561,13 @@ class PreferencesWindowController: NSWindowController {
         form.fieldLabel("Work queue", gapAbove: 30)
         form.checkbox(queueEnabledCheckbox, gapAbove: 10)
         form.fullWidth(queueHelp, gapAbove: 6)
+        queueMaxRunningTitle = form.fieldLabel("Items worked on at once, per repository", gapAbove: 14)
+        form.sliderRow(queueMaxRunningSlider, valueLabel: queueMaxRunningLabel, gapAbove: 10)
+        queueReviewTitle = form.fieldLabel("After the reviewer's verdict", gapAbove: 14)
+        form.leadingControl(queueReviewPopup, gapAbove: 10, width: 280)
+        form.fullWidth(queueReviewHelp, gapAbove: 6)
+        // Settings of the queue above, not sections of their own.
+        [queueMaxRunningTitle, queueReviewTitle].forEach { $0?.font = NSFont.systemFont(ofSize: 13) }
 
         sandboxEnabledCheckbox = NSButton(
             checkboxWithTitle: "Sandbox new panes by default",
@@ -1203,6 +1238,11 @@ class PreferencesWindowController: NSWindowController {
         secondOpinionSkillCheckbox.state = (config.skills?.secondOpinion ?? true) ? .on : .off
 
         queueEnabledCheckbox.state = config.queueEnabled ? .on : .off
+        // The slider keeps a value outside 1 to 16 at its nearest end.
+        queueMaxRunningSlider.integerValue = config.queue?.maxRunning ?? 2
+        updateQueueMaxRunningLabel()
+        queueReviewPopup.selectItem(at: Self.queueReviewIndex(config.queue?.review))
+        updateQueueControlsEnabled()
         let sandbox = config.sandbox ?? SandboxConfig()
         sandboxEnabledCheckbox.state = sandbox.enabled ? .on : .off
         sandboxAutoApproveCheckbox.state = sandbox.autoApprove ? .on : .off
@@ -1237,6 +1277,14 @@ class PreferencesWindowController: NSWindowController {
         [notifyNeedsInputCheckbox, notifyFinishedCheckbox, notifyCommandFailedCheckbox,
          notifyLongCommandCheckbox].forEach { $0?.isEnabled = on }
         [longCommandThresholdField, backgroundGraceField].forEach { $0?.isEnabled = on }
+    }
+
+    /// The queue's other settings are off and dimmed while it is.
+    private func updateQueueControlsEnabled() {
+        let on = queueEnabledCheckbox.state == .on
+        queueMaxRunningSlider.isEnabled = on
+        queueReviewPopup.isEnabled = on
+        [queueMaxRunningTitle, queueMaxRunningSlider, queueMaxRunningLabel, queueReviewTitle].forEach { $0?.alphaValue = on ? 1 : 0.5 }
     }
 
     private func updateShellIntegrationStatus() {
@@ -1304,6 +1352,41 @@ class PreferencesWindowController: NSWindowController {
     @objc private func queueEnabledChanged(_ sender: NSButton) {
         let enabled = sender.state == .on
         mutateConfig { Self.settingQueueEnabled(enabled, in: &$0) }
+        updateQueueControlsEnabled()
+        mainWindowController?.applyRuntimeConfig(config)
+    }
+
+    @objc private func queueMaxRunningChanged(_ sender: NSSlider) {
+        let count = sender.integerValue
+        mutateConfig {
+            if $0.queue == nil { $0.queue = QueueConfig() }
+            $0.queue?.maxRunning = count
+        }
+        updateQueueMaxRunningLabel()
+        mainWindowController?.applyRuntimeConfig(config)
+    }
+
+    /// `[queue] review` choices in popup order.
+    private static let queueReviewOptions: [(title: String, value: QueueReviewMode)] = [
+        ("Show it to me; I decide", .suggest),
+        ("Send work back; I accept", .send_back),
+        ("Send work back and accept it", .accept),
+        ("Off: no reviewer", .off)
+    ]
+
+    /// The popup item for a stored value, in any spelling the queue accepts.
+    /// Unknown or missing values select the default, `suggest`.
+    private static func queueReviewIndex(_ configValue: String?) -> Int {
+        let mode = configValue.flatMap(QueueReviewMode.init(name:)) ?? .suggest
+        return queueReviewOptions.firstIndex { $0.value == mode } ?? 0
+    }
+
+    @objc private func queueReviewChanged(_ sender: NSPopUpButton) {
+        let mode = Self.queueReviewOptions[safe: sender.indexOfSelectedItem]?.value ?? .suggest
+        mutateConfig {
+            if $0.queue == nil { $0.queue = QueueConfig() }
+            $0.queue?.review = mode.rawValue
+        }
         mainWindowController?.applyRuntimeConfig(config)
     }
 
@@ -1947,6 +2030,10 @@ class PreferencesWindowController: NSWindowController {
 
     private func updateDiffFontSizeLabel() {
         diffFontSizeLabel.stringValue = "\(Int(diffFontSizeSlider.doubleValue))pt"
+    }
+
+    private func updateQueueMaxRunningLabel() {
+        queueMaxRunningLabel.stringValue = "\(queueMaxRunningSlider.integerValue)"
     }
 
     private func updateSidebarFontSizeLabel() {
