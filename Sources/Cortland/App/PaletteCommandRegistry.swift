@@ -225,6 +225,14 @@ final class PaletteCommandRegistry {
             )
         }
 
+        if let remote = RemoteWindow.current, remote.canRemove {
+            actions.append(
+                PaletteAction(title: "Remove cortlandd from \(remote.name)…", subtitle: "Stop it and delete it there", symbolName: "trash") { [weak remote] in
+                    remote?.askToRemove()
+                }
+            )
+        }
+
         // A window on another machine, each in a process of its own.
         actions.append(contentsOf: (host?.remoteHosts ?? []).map { name in
             PaletteAction(title: "Connect to Remote Host: \(name)", subtitle: "Open a window on \(name)", symbolName: "network") { [weak self] in

@@ -144,7 +144,8 @@ while True:
     /// starts a turn on it), swallow (the first Enter is lost: the message
     /// stays in its box until the next one), late (starts its turn after 2 s)
     /// or "key <key>" (nudged, it answers with that --for). Asked for a
-    /// draft, it drafts. It ends a turn only once the file "hold" is gone or
+    /// draft, it drafts. It replies to a question only once the file
+    /// "holdreply" is gone. It ends a turn only once the file "hold" is gone or
     /// says something else than when the turn began, and notes in "early"
     /// whether anything was typed meanwhile.
     private static let leadScript = #"""
@@ -221,6 +222,7 @@ for line in sys.stdin:
                    "text": "A product choice: blue or green.\n\nBackground:\nThe style guide says nothing."}
         if req is not None:
             if key and mode != "stale": req["for"] = key.group(1)
+            while os.path.exists(os.path.join(root, "holdreply")): time.sleep(0.05)
             state["replies"].append(ipc(req))
     elif m and 'kind="draft"' in msg:
         state["replies"].append(ipc({"action": "queue_draft", "id": m.group(1), "text": "Blue, as the plan says.",
@@ -463,6 +465,16 @@ for line in sys.stdin:
         return try XCTUnwrap(workerPane(repo, item(repo, id)))
     }
 
+    /// startAndAsk for a lead that answers by itself: it holds its answer until
+    /// the item was seen blocked, which otherwise lasts only a moment.
+    private func startAndAskThenLetTheLeadAnswer(_ repo: URL, _ id: String) throws -> String {
+        let hold = root.appendingPathComponent("holdreply")
+        try Data().write(to: hold)
+        let pane = try startAndAsk(repo, id)
+        try FileManager.default.removeItem(at: hold)
+        return pane
+    }
+
     /// The worker asks again, its last question still open.
     private func askAgain(_ repo: URL, _ id: String, _ question: String) throws {
         try question.write(to: root.appendingPathComponent("asknext"), atomically: true, encoding: .utf8)
@@ -488,7 +500,7 @@ for line in sys.stdin:
         let leadPane = try openLead()
         let id = try addLed(repo, lead: leadPane)
         XCTAssertEqual(item(repo, id).leadConversation, "claude:aaaa1111-2222-3333")
-        let workerPane = try startAndAsk(repo, id)
+        let workerPane = try startAndAskThenLetTheLeadAnswer(repo, id)
         // The lead gets the whole question, with both commands keyed to it.
         try waitUntil("the lead got the whole question") { self.leadTyped(leadPane).contains("</cortland>") }
         let typed = leadTyped(leadPane)
@@ -796,7 +808,7 @@ for line in sys.stdin:
         try closeLead(old)
         // Its session resumed in a new pane (Cortland restarted, say).
         let new = try openLead()
-        let workerPane = try startAndAsk(repo, id)
+        let workerPane = try startAndAskThenLetTheLeadAnswer(repo, id)
         try waitUntil("the new pane got the question") { self.leadTyped(new).contains("Which colour") }
         try waitUntil("the worker got the answer") { self.workerTyped(workerPane).contains("Use blue.") }
         XCTAssertEqual(item(repo, id).lead, new)

@@ -741,7 +741,7 @@ extension DaemonReattachTests {
     }
 }
 
-@MainActor private final class PaletteHost: PaletteCommandHost {
+@MainActor final class PaletteHost: PaletteCommandHost {
     var stopped = 0
     func stopAllSessions() { stopped += 1 }
 

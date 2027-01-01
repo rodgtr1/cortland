@@ -14,7 +14,7 @@ public struct RemoteHost: Codable, Equatable, Sendable {
     public var remoteBin: String
     /// The program and arguments that speak `cortlandd --bridge`'s framing.
     public var command: [String]
-    /// Not used yet.
+    /// Updates the cortlandd that Cortland installed there without asking.
     public var alwaysUpdate: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -94,10 +94,15 @@ public struct RemoteHost: Codable, Equatable, Sendable {
         }
         try checkSSH()
         let bin = remoteBin.isEmpty ? "cortlandd" : remoteBin
-        let managed = bin.contains(".local/share/cortland/remote/")
         return [Self.ssh, "-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-                "-o", "ConnectTimeout=10", "--", host, bin + " --bridge" + (managed ? " --remote-managed" : "")]
+                "-o", "ConnectTimeout=10", "--", host, bin + " --bridge" + (runsManaged ? " --remote-managed" : "")]
     }
+
+    /// Whether config.toml says which cortlandd to run, so no other is looked for.
+    public var namesRemoteBin: Bool { !remoteBin.isEmpty && remoteBin != "cortlandd" }
+
+    /// Whether it's the cortlandd that Cortland installed there.
+    var runsManaged: Bool { remoteBin.contains(".local/share/cortland/remote/") }
 
     /// Throws unless ssh can be given this host and its `remoteBin`.
     func checkSSH() throws {

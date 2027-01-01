@@ -25,8 +25,27 @@ final class RemoteWindow {
     /// Why the window has no host.
     enum Failure: Error, Equatable {
         case ssh(String)
-        case notThere
-        case otherProtocol(Int)
+        /// It has no cortlandd, and the person is asked whether to install it.
+        case notThere(RemoteInstaller.Offer)
+        /// It has none, and none can be installed: its `uname -sm`.
+        case cantInstall(String)
+        /// Nothing is at the `remote_bin` in config.toml.
+        case noRemoteBin
+        /// It has an older one that Cortland installed, and the person is asked
+        /// whether to update it.
+        case older(RemoteInstaller.Offer)
+        /// An install or an update.
+        case installFailed(String, RemoteInstaller.Offer)
+        /// With the update that may help.
+        case otherProtocol(Int, RemoteInstaller.Offer? = nil)
+
+        /// What the person is asked to install.
+        var offer: RemoteInstaller.Offer? {
+            switch self {
+            case .notThere(let offer), .older(let offer), .otherProtocol(_, let offer?): offer
+            default: nil
+            }
+        }
         /// Another window has it: its name, or nil when the host's cortlandd is
         /// too old to take over from it. And whether this one can attach beside it.
         case alreadyAttached(by: String?, alongside: Bool = false)
@@ -35,6 +54,11 @@ final class RemoteWindow {
 
     enum State: Equatable {
         case connecting
+        /// The person said to install or update cortlandd on the host.
+        case installing(RemoteInstaller.Step)
+        /// The person said to remove cortlandd from the host. The window closes
+        /// after it, so nothing connects from here on unless it fails.
+        case removing
         case connected
         /// It was connected, and goes on trying until it is again. With what the
         /// person may have to do about it.
@@ -89,15 +113,37 @@ final class RemoteWindow {
     /// Opens a session that another window started.
     var onOpenHere: (SessionInfo) -> Void = { _ in }
 
+    /// Asks whether to remove cortlandd, with how many sessions run in it, nil
+    /// when that can't be read. Then hears the answer.
+    var onAskToRemove: (Int?, @escaping (Bool) -> Void) -> Void = { _, _ in }
+    /// Why it couldn't be removed.
+    var onRemoveFailed: (String) -> Void = { _ in }
+    /// It's gone, and the window has nothing left to show.
+    var onRemoved: () -> Void = {}
+
     /// Its host can't be reached for now, after it could.
     var onLost: () -> Void = {}
 
     /// Seconds before each try to connect again; the last one repeats.
     var retryDelays: [TimeInterval] = [1, 2, 4, 8, 16, 30]
     var timing = RemoteTransport.Timing()
+    var installer = RemoteInstaller()
+    /// Where "Always update on this host" is kept.
+    var configPath = "~/.config/cortland/config.toml"
+    /// The child that the window connects through.
+    var transportCommand: @Sendable (RemoteHost) throws -> [String] = { try $0.transportCommand() }
 
     private var attempt = 0
     private var client: DaemonControlClient?
+    /// Ends the probe or the install under way.
+    private var stop = ProcessStop()
+    private var installs = DispatchGroup()
+    /// The update that the person went on without. It isn't asked about again.
+    private var skippedUpdate: RemoteInstaller.Offer?
+    private var saidPackageIsOld = false
+    /// The host's cortlandd is the one that Cortland installed.
+    private var hasManaged = false
+    private var isAskingToRemove = false
     /// The host with its cortlandd found, once the window has been attached.
     private var attached: RemoteHost?
     /// Tries since the connection was lost.
@@ -126,21 +172,181 @@ final class RemoteWindow {
 
     /// Finds cortlandd on the host, connects and attaches. Also for Try again.
     func connect() {
+        if state == .removing { return }
         guard attached == nil else { return reconnectNow() }
+        if case .failed(.installFailed(_, let offer)) = state { return install(offer) }
         connect(takingOver: false)
     }
 
     private func connect(takingOver: Bool) {
         watchForChanges()
         state = .connecting
-        let host = host
-        open(takingOver: takingOver) { () -> Result<RemoteHost, Failure> in
-            switch RemoteProbe.findCortlandd(on: host) {
-            case .found(let host): .success(host)
-            case .notThere: .failure(.notThere)
-            case .sshFailed(let text): .failure(.ssh(text))
+        let (host, installer, skipsUpdate) = (host, installer, skippedUpdate != nil)
+        open(takingOver: takingOver) { [weak self] stop -> Result<RemoteHost, Failure> in
+            let probed = RemoteProbe.findCortlandd(on: host, runner: installer.runner, stop: stop)
+            if case .found(_, managed: let managed, package: _) = probed {
+                DispatchQueue.main.async { self?.hasManaged = managed != nil }
+            }
+            switch probed {
+            case .found(let found, managed: let managed?, package: _):
+                if !skipsUpdate, let update = installer.update(of: managed, on: host) { return .failure(.older(update)) }
+                return .success(found)
+            case .found(let found, managed: nil, package: let version):
+                if let notice = installer.notice(ofPackage: version, on: found) {
+                    DispatchQueue.main.async { self?.sayPackageIsOld(notice) }
+                }
+                return .success(found)
+            case .notThere where host.namesRemoteBin: return .failure(.noRemoteBin)
+            case .notThere(let system):
+                return .failure(installer.offer(for: host, system: system).map(Failure.notThere) ?? .cantInstall(system))
+            case .sshFailed(let text): return .failure(.ssh(text))
             }
         }
+    }
+
+    private func sayPackageIsOld(_ notice: String) {
+        if !saidPackageIsOld { onNotice(notice) }
+        saidPackageIsOld = true
+    }
+
+    /// The person chose to install or update cortlandd on the host. `always`:
+    /// and to update it there without asking from now on.
+    func install(always: Bool = false) {
+        guard case .failed(let failure) = state, let offer = failure.offer else { return }
+        if always, !Config.setAlwaysUpdate(on: host, in: configPath) {
+            onNotice("Couldn't save \u{201C}Always update on this host\u{201D} in config.toml.")
+        }
+        install(offer)
+    }
+
+    /// The person chose to connect with the older cortlandd that's there.
+    func connectWithoutUpdate() {
+        switch state {
+        case .failed(.older(let offer)), .failed(.installFailed(_, let offer)):
+            guard offer.from != nil else { return }
+            skippedUpdate = offer
+            connect(takingOver: false)
+        default: break
+        }
+    }
+
+    /// Then the window connects.
+    private func install(_ offer: RemoteInstaller.Offer) {
+        letGo()
+        state = .installing(.downloading)
+        let (attempt, installer, stop) = (attempt, installer, stop)
+        DispatchQueue.global(qos: .userInitiated).async(group: installs) { [weak self] in
+            let result = Result {
+                try installer.install(offer, stop: stop) { step in
+                    DispatchQueue.main.async { if self?.attempt == attempt { self?.state = .installing(step) } }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self, self.attempt == attempt else { return }
+                switch result {
+                case .failure(let error): self.fail(.installFailed("\(error)", offer))
+                case .success(let host):
+                    self.hasManaged = true
+                    self.state = .installing(.starting)
+                    self.open { _ in .success(host) }
+                }
+            }
+        }
+    }
+
+    // MARK: - Removing cortlandd
+
+    /// Whether the host has the cortlandd that Cortland installed, and nothing
+    /// is being done with it.
+    var canRemove: Bool {
+        switch state {
+        case .connected, .reconnecting, .paused, .failed: hasManaged
+        case .connecting, .installing, .removing: false
+        }
+    }
+
+    /// Looks at the host again, then asks. The window goes on as it was until
+    /// the person says yes.
+    func askToRemove() {
+        guard canRemove, !isAskingToRemove else { return }
+        isAskingToRemove = true
+        let (host, runner) = (host, installer.runner)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let probed = RemoteProbe.findCortlandd(on: host, runner: runner)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.canRemove else { return self.isAskingToRemove = false }
+                switch probed {
+                case .found(_, managed: let managed?, package: _):
+                    self.onAskToRemove(managed.sessions) { [weak self] yes in
+                        self?.isAskingToRemove = false
+                        if yes { self?.remove(managed) }
+                    }
+                case .found, .notThere:
+                    self.isAskingToRemove = false
+                    self.onRemoveFailed("\(self.name) no longer runs the cortlandd that Cortland installed.")
+                case .sshFailed(let text):
+                    self.isAskingToRemove = false
+                    self.onRemoveFailed(text)
+                }
+            }
+        }
+    }
+
+    private func remove(_ managed: RemoteProbe.Managed) {
+        guard canRemove else { return }
+        let before = state
+        letGo()
+        others.hostWentAway()
+        if isConnected { onLost() }
+        state = .removing
+        let (attempt, host, installer, stop) = (attempt, host, installer, stop)
+        DispatchQueue.global(qos: .userInitiated).async(group: installs) { [weak self] in
+            let result = Result { try installer.remove(managed, from: host, stop: stop) }
+            DispatchQueue.main.async {
+                guard let self, self.attempt == attempt else { return }
+                switch result {
+                case .success:
+                    self.close()
+                    self.onRemoved()
+                case .failure(let error):
+                    self.goOn(from: before)
+                    self.onRemoveFailed("\(error)")
+                }
+            }
+        }
+    }
+
+    /// cortlandd is still there: the window is again what it was, and one that
+    /// had the sessions connects.
+    private func goOn(from before: State) {
+        switch before {
+        case .paused(let pause): state = .paused(Pause(by: pause.by))
+        case .failed: state = before
+        default:
+            tries = 0
+            state = .reconnecting(nil)
+            retry()
+        }
+    }
+
+    var removalTitle: String { "Remove cortlandd from \(name)?" }
+
+    func removalText(sessions: Int?) -> String {
+        let stops = switch sessions {
+        case 0?: "Nothing is running there."
+        case 1?: "This stops the session running there, and any agent in it. You can't undo that."
+        case let count?: "This stops the \(count) sessions running there, and any agents in them. You can't undo that."
+        case nil: "This stops every session running there, and any agents in them. You can't undo that."
+        }
+        return stops + "\n\nIt deletes ~/.local/share/cortland/remote/ on \(name) and nothing else."
+    }
+
+    /// The app is quitting. What's left of an install goes too, on this Mac and
+    /// on the host.
+    func stopInstalling() {
+        stop.stop()
+        _ = installs.wait(timeout: .now() + 2)
     }
 
     /// The person chose to take the sessions from the window that has them.
@@ -153,7 +359,7 @@ final class RemoteWindow {
             guard let attached, pause.by != nil, !pause.isTakingBack else { return }
             isAlongside = false
             state = .paused(Pause(by: pause.by, isTakingBack: true))
-            open(takingOver: true) { .success(attached) }
+            open(takingOver: true) { _ in .success(attached) }
         default:
             break
         }
@@ -183,15 +389,16 @@ final class RemoteWindow {
     }
 
     /// Connects to the host that `find` returns, in place of what's there or on
-    /// its way, and attaches. `find` can block.
-    private func open(takingOver: Bool = false, _ find: @escaping @Sendable () -> Result<RemoteHost, Failure>) {
+    /// its way, and attaches. `find` can block, and
+    /// ends early when it's told to stop.
+    private func open(takingOver: Bool = false, _ find: @escaping @Sendable (ProcessStop) -> Result<RemoteHost, Failure>) {
         letGo()
         let attempt = attempt
-        let (link, timing, generation) = (link, timing, link.generation)
+        let (link, timing, generation, stop, transportCommand) = (link, timing, link.generation, stop, transportCommand)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let found = find().flatMap { host -> Result<RemoteHost, Failure> in
+            let found = find(stop).flatMap { host -> Result<RemoteHost, Failure> in
                 do {
-                    let transport = RemoteTransport(name: host.name, command: try host.transportCommand(), timing: timing, onNotice: { text in
+                    let transport = RemoteTransport(name: host.name, command: try transportCommand(host), timing: timing, onNotice: { text in
                         DispatchQueue.main.async { if self?.attempt == attempt { self?.onNotice(text) } }
                     }, onEnd: { reason in
                         DispatchQueue.main.async { if self?.attempt == attempt { self?.lose(reason) } }
@@ -205,6 +412,7 @@ final class RemoteWindow {
             DispatchQueue.main.async {
                 guard let self, self.attempt == attempt else { return }
                 switch found {
+                case .failure(.older(let offer)) where self.host.alwaysUpdate: self.install(offer)
                 case .failure(let failure): self.fail(failure)
                 case .success(let host):
                     self.attach(takingOver: takingOver) { [weak self] failure in
@@ -219,6 +427,8 @@ final class RemoteWindow {
     private func letGo() {
         nextTry?.cancel()
         nextTry = nil
+        stop.stop()
+        stop = ProcessStop()
         attempt += 1
         client?.detach()
         client = nil
@@ -250,7 +460,7 @@ final class RemoteWindow {
         client.attach(to: link, request, timeout: timeout) { [weak self] error in
             guard let self, self.attempt == attempt else { return client.detach() }
             if let error {
-                if let version = error.otherProtocol { return then(.otherProtocol(version)) }
+                if let version = error.otherProtocol { return then(.otherProtocol(version, skippedUpdate)) }
                 return then(error.alreadyAttached ? .alreadyAttached(by: error.canTakeOverFrom, alongside: error.canAttachAlongside)
                     : .other(error.description))
             }
@@ -316,7 +526,7 @@ final class RemoteWindow {
 
     private func retry() {
         guard let attached else { return }
-        open { .success(attached) }
+        open { _ in .success(attached) }
     }
 
     private func lose(_ reason: String) {
@@ -330,7 +540,7 @@ final class RemoteWindow {
     /// Connects again without waiting, also when the link seems to be up. Not
     /// while paused.
     func reconnectNow() {
-        if isPaused { return }
+        if isPaused || state == .removing { return }
         guard attached != nil else {
             if case .failed = state { connect() }
             return
@@ -349,7 +559,7 @@ final class RemoteWindow {
         switch state {
         case .connected: link.check()
         case .reconnecting: reconnectNow()
-        case .connecting, .failed, .paused: break
+        case .connecting, .installing, .removing, .failed, .paused: break
         }
     }
 
@@ -384,6 +594,7 @@ final class RemoteWindow {
         link.close()
         letGo()
         attached = nil
+        hasManaged = false
     }
 
     /// The window's control channel closed while the link may still be up. A
@@ -511,24 +722,52 @@ final class RemoteWindow {
     static func note(on failure: Failure, host: RemoteHost) -> String? {
         switch failure {
         case .ssh(let text): isRefusal(text) ? text : nil
-        case .otherProtocol, .notThere: text(for: failure, host: host).title
-        case .alreadyAttached, .other: nil
+        case .otherProtocol: text(for: failure, host: host).title
+        case .notThere, .cantInstall, .noRemoteBin, .older, .installFailed, .alreadyAttached, .other: nil
+        }
+    }
+
+    /// The one line while cortlandd is installed.
+    func text(for step: RemoteInstaller.Step) -> String {
+        switch step {
+        case .downloading: "Downloading cortlandd…"
+        case .checking: "Checking the download…"
+        case .copying: "Copying it to \(name)…"
+        case .starting: "Starting it…"
         }
     }
 
     static func text(for failure: Failure, host: RemoteHost) -> (title: String, detail: String) {
         let name = host.name.isEmpty ? host.host : host.name
+        func versions(_ offer: RemoteInstaller.Offer) -> String {
+            "\(name) has \(offer.from ?? "an older one"), and this Cortland comes with \(offer.version). "
+                + "Your sessions and agents there keep running during the update."
+        }
         switch failure {
         case .ssh(let text):
             let hint = isRefusal(text) && host.transport == "ssh"
                 ? "\n\nConnect once with `ssh \(host.host)` in a terminal, then try again." : ""
             return ("Couldn't connect to \(name).", text + hint)
-        case .notThere:
+        case .notThere(let offer):
+            return ("Keep your sessions running on \(name)?",
+                    "Cortland needs a small helper there, called cortlandd. It keeps your terminals and agents running "
+                        + "when you close Cortland, lose Wi-Fi or shut your Mac.\n\n"
+                        + "It goes in ~/.local/share/cortland/remote/ on \(name). It's a \(offer.size) download and needs "
+                        + "no admin rights. Nothing else there changes, and you can remove it any time.")
+        case .cantInstall(let system):
             return ("\(name) doesn't have cortlandd, the helper that keeps sessions running.",
-                    "Install Cortland there, or set `remote_bin` for this host in config.toml.")
-        case .otherProtocol(let version):
+                    "Cortland can only install it on Linux, on x86_64 or aarch64. "
+                        + "\(name) is \(system.isEmpty ? "another system" : system).")
+        case .noRemoteBin:
+            return ("\(name) doesn't have cortlandd, the helper that keeps sessions running.",
+                    "There's no cortlandd at \(host.remoteBin). Correct `remote_bin` for this host in config.toml, or remove it.")
+        case .older(let offer):
+            return ("Update cortlandd on \(name)?", versions(offer))
+        case .installFailed(let reason, let offer):
+            return ("Couldn't \(offer.from == nil ? "install" : "update") cortlandd on \(name).", reason)
+        case .otherProtocol(let version, let update):
             return ("\(name) runs cortlandd protocol \(version); this Cortland needs \(DaemonProtocol.protocolVersion).",
-                    "Update Cortland on \(name).")
+                    update.map(versions) ?? "Update Cortland on \(name).")
         case .alreadyAttached(by: let label?, alongside: let alongside):
             return ("Sessions on \(name) are open in another window (\(label)).",
                     alongside

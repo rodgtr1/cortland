@@ -56,6 +56,21 @@ struct ConfigFileEdit {
         }
     }
 
+    /// Adds a table to the `[[array]]` at `path`: `values` are its keys, with
+    /// what they're set to written as TOML.
+    mutating func append(_ values: [(key: String, value: String)], to path: [String]) {
+        let lines = values.map { "\(Self.key([$0.key])) = \($0.value)" }
+        if let entry = Layout(bytes).entries.first(where: { $0.path == path }), let items = entry.items {
+            // `hosts = [{ … }]` can't have a `[[remote.hosts]]` too.
+            insertItems(["{ \(lines.joined(separator: ", ")) }"], before: items.count, of: items, in: entry.value)
+            return
+        }
+        if let last = bytes.last {
+            bytes += Array((last == UInt8(ascii: "\n") ? "\n" : "\n\n").utf8)
+        }
+        bytes += Array(("[[\(Self.key(path[...]))]]\n" + lines.joined(separator: "\n") + "\n").utf8)
+    }
+
     /// Removes the line that sets `path`.
     mutating func remove(_ path: [String]) {
         guard let entry = Layout(bytes).entries.first(where: { $0.path == path }), !entry.inline else { return }
@@ -194,7 +209,8 @@ struct ConfigFileEdit {
     }
 }
 
-/// Where each section header and value is in the text of a TOML file.
+/// Where each section header and value is in the text of a TOML file. A table
+/// in an array has its index in its path: `remote.hosts.0.name`.
 private struct Layout {
     struct Entry {
         var path: [String]
@@ -231,18 +247,22 @@ private struct Layout {
 
     init(_ bytes: [UInt8]) {
         self.bytes = bytes
-        // Nil under a `[[header]]`: its values have no single path.
-        var table: [String]? = []
+        var table: [String] = [], counts: [[String]: Int] = [:]
         while true {
             skip(" \t\r\n")
             guard i < bytes.count else { return }
             if at("[") {
                 let isArray = at("[[")
                 i += isArray ? 2 : 1
-                guard let path = readKey() else { return }
+                guard var path = readKey() else { return }
                 i += isArray ? 2 : 1
-                table = isArray ? nil : path
-                if !isArray { headers.append((path, i)) }
+                if isArray {
+                    let index = counts[path, default: 0]
+                    counts[path] = index + 1
+                    path.append(String(index))
+                }
+                table = path
+                headers.append((path, i))
             } else {
                 guard readEntry(in: table, inline: false) else { return }
             }
@@ -301,7 +321,7 @@ private struct Layout {
         let valueStart = i
         var items: [Item]?
         if at("[") {
-            guard let read = readItems() else { return false }
+            guard let read = readItems(path: path) else { return false }
             items = read
         } else {
             guard skipValue(path: path) else { return false }
@@ -317,7 +337,7 @@ private struct Layout {
         if at("\"") || at("'") {
             skipString()
         } else if at("[") {
-            return readItems() != nil
+            return readItems(path: nil) != nil
         } else if at("{") {
             i += 1
             while true {
@@ -336,8 +356,8 @@ private struct Layout {
         return true
     }
 
-    /// Reads `[a, b]`; nil if it doesn't end.
-    private mutating func readItems() -> [Item]? {
+    /// Reads `[a, b]` at `path`; nil if it doesn't end.
+    private mutating func readItems(path: [String]?) -> [Item]? {
         var items: [Item] = []
         i += 1
         while true {
@@ -353,7 +373,7 @@ private struct Layout {
                 continue
             }
             let start = i
-            guard skipValue(path: nil) else { return nil }
+            guard skipValue(path: path.map { $0 + [String(items.count)] }) else { return nil }
             items.append(Item(range: start..<i, comma: nil))
         }
     }
