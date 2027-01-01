@@ -25,10 +25,10 @@ final class SandboxSessionsTests: XCTestCase {
     }
 
     /// A pane's own folder, as the pane would find it.
-    private func pane(_ workspace: SandboxSessions.Workspace? = nil) throws -> (folder: String, rules: [Sandbox.Rule]) {
+    private func pane(_ workspace: SandboxSessions.Workspace? = nil, rw: [String] = [], ro: [String] = []) throws -> (folder: String, rules: [Sandbox.Rule]) {
         let w = workspace ?? self.workspace
         let (sandbox, notice) = Sandbox.forPane(
-            .init(workspaceRoot: w.root, home: home, temporaryDirectory: fixture.userFolder + "/T", userFolder: fixture.userFolder,
+            .init(workspaceRoot: w.root, extraReadWrite: rw, extraReadOnly: ro, home: home, temporaryDirectory: fixture.userFolder + "/T", userFolder: fixture.userFolder,
                   controlSocketPath: "", daemonSocketPath: "", workingDirectory: w.workingDirectory),
             workspace: w.root, directory: w.workingDirectory, usesAgy: false)
         XCTAssertNil(notice)
@@ -282,6 +282,280 @@ final class SandboxSessionsTests: XCTestCase {
             XCTAssertFalse(isThere(real(agent, made, "a.jsonl")))
         }
         XCTAssertFalse(isThere(pane.folder))
+    }
+
+    // MARK: - A folder shared with a project of the same name
+
+    /// Another project, whose path gives the workspace's name.
+    private var twin: String { home + "/w-app" }
+
+    private func add(_ text: String, to path: String) throws {
+        let file = try XCTUnwrap(FileHandle(forWritingAtPath: path))
+        try file.seekToEnd()
+        try file.write(contentsOf: Data(text.utf8))
+        try file.close()
+    }
+
+    private func mode(_ path: String, _ rules: [Sandbox.Rule]) -> Sandbox.Mode? { rules.first { $0.path == path }?.mode }
+
+    /// Every file in `folder` by its path there, with no link followed.
+    private func files(_ folder: String) throws -> [String] {
+        try FileManager.default.subpathsOfDirectory(atPath: folder).filter { path in
+            var info = stat()
+            return lstat(folder + "/" + path, &info) == 0 && info.st_mode & S_IFMT != S_IFDIR
+        }.sorted()
+    }
+
+    /// Without a twin, the real folder itself is opened and linked to.
+    func testAFolderOfOnesOwnIsLinked() throws {
+        let files = FileManager.default
+        // Like the name, but not the same; and a link to one that is.
+        for folder in [app + "-old", home + "/w-ap", home + "/w-app-x", home + "/elsewhere"] { try fixture.makeFolder(folder) }
+        try files.createSymbolicLink(atPath: twin, withDestinationPath: home + "/elsewhere")
+        // The workspace isn't its own twin when it's spelled another way.
+        for root in [app, home + "/W/App"] where files.fileExists(atPath: root) {
+            XCTAssertEqual(SandboxSessions.stores(.init(home: home, root: root, workingDirectory: root)).map(\.shared), [nil, nil], root)
+        }
+        for agent in Agent.allCases {
+            XCTAssertEqual(agent.name(twin), agent.name(app))
+            try fixture.write(talk(app), to: real(agent, app, "mine.jsonl"))
+            try fixture.write(talk(app + "/deep"), to: real(agent, app, "deep.jsonl"))
+            try fixture.write("{}\n", to: real(agent, app, "quiet.jsonl"))
+        }
+        let pane = try pane()
+        for agent in Agent.allCases {
+            let folder = agent.store + "/" + agent.name(app), parent = home + "/" + agent.store
+            XCTAssertEqual(pane.rules.filter { Sandbox.isWithin($0.path, parent) },
+                           [.init(path: parent, mode: .deny), .init(path: home + "/" + folder, mode: .readWrite)])
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: pane.folder + "/" + agent.store), [agent.name(app)])
+            XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: pane.folder + "/" + folder), home + "/" + folder)
+        }
+    }
+
+    /// The other project is known by its folder, in any case, or by a conversation.
+    func testASharedFolderGivesOnlyTheWorkspacesOwn() throws {
+        let files = FileManager.default
+        try fixture.write(talk(app, "PRIVATE"), to: home + "/private/key.jsonl")
+        try fixture.write(talk(home + "/other", "SECRET"), to: real(.claude, home + "/other", "secret.jsonl"))
+        try fixture.write(talk(home + "/other", "SECRET"), to: real(.pi, home + "/other", "secret.jsonl"))
+        for agent in Agent.allCases {
+            for name in ["mine", ".", "..", "memory", ""] { try fixture.write(talk(app), to: real(agent, app, name + ".jsonl")) }
+            try fixture.write(talk(app + "/deep"), to: real(agent, app, "deep.jsonl"))
+            try fixture.write("result", to: real(agent, app, "mine/tool-results/1.txt"))
+            try fixture.write("{}\n", to: real(agent, app, "nocwd.jsonl"))
+            try fixture.write("result", to: real(agent, app, "nocwd/tool-results/1.txt"))
+            try fixture.write("MEMORY", to: real(agent, app, "memory/MEMORY.md"))
+            try files.createSymbolicLink(atPath: real(agent, app, "link.jsonl"), withDestinationPath: home + "/private/key.jsonl")
+            try files.createSymbolicLink(atPath: real(agent, app, "mine/link"), withDestinationPath: home + "/private")
+            for pipe in ["pipe.jsonl", "mine/pipe"] { XCTAssertEqual(mkfifo(real(agent, app, pipe), 0o600), 0) }
+        }
+        func check(_ what: String) throws {
+            nonisolated(unsafe) var made: (folder: String, rules: [Sandbox.Rule])?
+            nonisolated(unsafe) let test = self
+            try returns { made = try? test.pane() }
+            let pane = try XCTUnwrap(made, what)
+            for agent in Agent.allCases {
+                let store = pane.folder + "/" + agent.store, folder = real(agent, app, "").dropLast(), name = agent.name(app)
+                let memory = agent == .claude ? [name + "/memory"] : []
+                XCTAssertEqual(try self.files(store), (["..jsonl", "...jsonl", ".jsonl", "deep.jsonl", "memory.jsonl", "mine.jsonl",
+                                                        "mine/tool-results/1.txt"].map { name + "/" + $0 } + memory).sorted(), what)
+                XCTAssertEqual(try inode(store + "/" + name + "/mine.jsonl"), try inode(real(agent, app, "mine.jsonl")), what)
+                XCTAssertEqual(mode(String(folder), pane.rules), nil, what)
+                XCTAssertEqual(mode(folder + "/memory", pane.rules), agent == .claude ? .readWrite : nil, what)
+            }
+            XCTAssertEqual(fixture.read(pane.folder + "/.claude/projects/" + Agent.claude.name(app) + "/memory/MEMORY.md"), "MEMORY")
+            Sandbox.removeClaudeFolder(in: pane.rules)
+            XCTAssertFalse(isThere(pane.folder), what)
+        }
+        for folder in [twin, home + "/W-APP"] {
+            try fixture.makeFolder(folder)
+            try check(folder)
+            try files.removeItem(atPath: folder)
+        }
+        for agent in Agent.allCases { try fixture.write(talk(twin + "/old"), to: real(agent, app, "theirs.jsonl")) }
+        try check("only a conversation begun inside it")
+
+        // Memory that's a link isn't opened.
+        try files.removeItem(atPath: real(.claude, app, "memory"))
+        try files.createSymbolicLink(atPath: real(.claude, app, "memory"), withDestinationPath: home + "/private")
+        let pane = try pane()
+        XCTAssertNil(mode(real(.claude, app, "memory"), pane.rules))
+        XCTAssertNil(mode(home + "/private", pane.rules))
+        XCTAssertFalse(isThere(pane.folder + "/.claude/projects/" + Agent.claude.name(app) + "/memory"))
+    }
+
+    /// Where the real folder isn't there yet, and once the agent reports its log.
+    func testANewConversationGoesToTheSharedFolder() throws {
+        try fixture.makeFolder(twin)
+        let pane = try pane()
+        XCTAssertTrue(isThere(real(.claude, app, "memory")), "what the pane's link leads to")
+        for agent in Agent.allCases {
+            let own = pane.folder + "/" + agent.store + "/" + agent.name(app)
+            try fixture.write(talk(app, "NEW"), to: own + "/new.jsonl")
+            XCTAssertEqual(Sandbox.realTranscript(own + "/new.jsonl", in: pane.rules), real(agent, app, "new.jsonl"))
+            XCTAssertEqual(try inode(own + "/new.jsonl"), try inode(real(agent, app, "new.jsonl")))
+            // Its name is taken by one the pane can't see: both stay.
+            try fixture.write(talk(twin, "THEIRS"), to: real(agent, app, "taken.jsonl"))
+            try fixture.write(talk(app, "MINE"), to: own + "/taken.jsonl")
+            XCTAssertEqual(Sandbox.realTranscript(own + "/taken.jsonl", in: pane.rules), own + "/taken.jsonl")
+            try fixture.write(talk(app, "LAST"), to: own + "/last.jsonl")
+        }
+        Sandbox.removeClaudeFolder(in: pane.rules)
+        for agent in Agent.allCases {
+            XCTAssertEqual(fixture.read(real(agent, app, "last.jsonl")), talk(app, "LAST"))
+            XCTAssertEqual(fixture.read(real(agent, app, "taken.jsonl")), talk(twin, "THEIRS"))
+            XCTAssertEqual(fixture.read(pane.folder + "/" + agent.store + "/" + agent.name(app) + "/taken.jsonl"), talk(app, "MINE"))
+        }
+    }
+
+    /// The person's `extra_ro` and `extra_rw` open the real folder, as without a twin.
+    func testThePersonCanOpenASharedFolder() throws {
+        try fixture.makeFolder(twin)
+        for agent in Agent.allCases {
+            try fixture.write(talk(app), to: real(agent, app, "mine.jsonl"))
+            try fixture.write(talk(twin), to: real(agent, app, "theirs.jsonl"))
+            let folder = agent.store + "/" + agent.name(app)
+            for path in ["~/" + folder, "~/" + agent.store] {
+                for pane in [try pane(rw: [path]), try pane(ro: [path])] {
+                    XCTAssertEqual(mode(home + "/" + folder, pane.rules), .readWrite, path)
+                    XCTAssertEqual(Sandbox.realPath(pane.folder + "/" + folder), home + "/" + folder, path)
+                    XCTAssertFalse(pane.rules.contains { $0.mode == .deny && $0.path.hasSuffix("theirs.jsonl") }, path)
+                }
+            }
+            // One conversation: only that.
+            let pane = try pane(ro: ["~/" + folder + "/theirs.jsonl"])
+            XCTAssertEqual(fixture.read(pane.folder + "/" + folder + "/theirs.jsonl"), talk(twin))
+            XCTAssertEqual(try inode(pane.folder + "/" + folder + "/mine.jsonl"), try inode(real(agent, app, "mine.jsonl")))
+            XCTAssertNil(mode(home + "/" + folder, pane.rules))
+        }
+    }
+
+    /// A twin that comes and goes as panes start: a pane has the real folder in its
+    /// rules and by its link, or neither.
+    func testRulesAndFolderAgreeOnWhetherItsShared() throws {
+        for agent in Agent.allCases { try fixture.write(talk(app), to: real(agent, app, "mine.jsonl")) }
+        let twin = twin, stop = DispatchSemaphore(value: 0), stopped = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            while stop.wait(timeout: .now()) == .timedOut {
+                mkdir(twin, 0o700)
+                usleep(300)
+                rmdir(twin)
+                usleep(300)
+            }
+            stopped.signal()
+        }
+        defer { stop.signal(); stopped.wait() }
+        var seen: Set<Bool> = []
+        for _ in 0..<30 {
+            let pane = try pane()
+            for agent in Agent.allCases {
+                let folder = agent.store + "/" + agent.name(app), isOpen = mode(home + "/" + folder, pane.rules) == .readWrite
+                XCTAssertEqual(SandboxSessions.isLink(pane.folder + "/" + folder), isOpen)
+                XCTAssertEqual(fixture.read(pane.folder + "/" + folder + "/mine.jsonl"), talk(app))
+                seen.insert(isOpen)
+            }
+            if mode(real(.claude, app, "memory"), pane.rules) != nil { XCTAssertTrue(isThere(real(.claude, app, "memory"))) }
+            Sandbox.removeClaudeFolder(in: pane.rules)
+        }
+        XCTAssertEqual(seen, [true, false], "both happened")
+    }
+
+    /// Another project's conversation or a link, swapped in for the workspace's just
+    /// as that is checked.
+    func testASwappedConversationIsNeverShown() throws {
+        try fixture.makeFolder(twin)
+        let pane = try pane(), folder = real(.claude, app, ""), own = pane.folder + "/.claude/projects/" + Agent.claude.name(app)
+        try fixture.write("PRIVATE\n", to: home + "/private/key")
+        try fixture.write(talk(app), to: folder + "talk.jsonl")
+        try fixture.write(talk(twin, "SECRET"), to: folder + "theirs")
+        try FileManager.default.createSymbolicLink(atPath: folder + "link", withDestinationPath: home + "/private/key")
+
+        let stop = DispatchSemaphore(value: 0), stopped = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            while stop.wait(timeout: .now()) == .timedOut {
+                for other in ["link", "theirs"] {
+                    renamex_np(folder + other, folder + "talk.jsonl", UInt32(RENAME_SWAP))
+                    renamex_np(folder + other, folder + "talk.jsonl", UInt32(RENAME_SWAP))
+                }
+            }
+            stopped.signal()
+        }
+        defer { stop.signal(); stopped.wait() }
+        var shown = 0
+        for _ in 0..<1000 {
+            SandboxSessions.showOwn(workspace, .claude, from: String(folder.dropLast()), in: pane.folder)
+            var info = stat()
+            guard lstat(own + "/talk.jsonl", &info) == 0 else { continue }
+            shown += 1
+            guard info.st_mode & S_IFMT == S_IFREG, fixture.read(own + "/talk.jsonl") == talk(app) else { return XCTFail("shown") }
+            unlink(own + "/talk.jsonl")
+        }
+        XCTAssertGreaterThan(shown, 0)
+    }
+
+    /// With the agents' folders on another volume, where a hard link can't lead.
+    func testASharedFolderOnAnotherVolumeKeepsWhatWasAdded() throws {
+        let link = SandboxSessions.linkFile, stores = Agent.allCases.map { home + "/" + $0.store + "/" }
+        defer { SandboxSessions.linkFile = link }
+        SandboxSessions.linkFile = { from, name, to, newName in
+            func isReal(_ folder: Int32) -> Bool {
+                var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+                guard fcntl(folder, F_GETPATH, &path) == 0 else { return false }
+                return stores.contains { (String(cString: path) + "/").hasPrefix($0) }
+            }
+            guard isReal(from) == isReal(to) else {
+                errno = EXDEV
+                return -1
+            }
+            return link(from, name, to, newName)
+        }
+        try fixture.makeFolder(twin)
+        let old = Date(timeIntervalSince1970: 1_700_000_000), files = FileManager.default
+        func changed(_ path: String) throws -> Date? { try files.attributesOfItem(atPath: path)[.modificationDate] as? Date }
+        let long = talk(app, String(repeating: "x", count: 200_000))
+        for agent in Agent.allCases {
+            for name in ["resumed", "outside", "both", "same"] {
+                try fixture.write(long, to: real(agent, app, name + ".jsonl"))
+                try files.setAttributes([.modificationDate: old], ofItemAtPath: real(agent, app, name + ".jsonl"))
+            }
+            try fixture.write("result", to: real(agent, app, "resumed/tool-results/1.txt"))
+            try fixture.write("", to: real(agent, app, "empty.jsonl"))
+            try fixture.write(talk(twin), to: real(agent, app, "theirs.jsonl"))
+        }
+        let pane = try pane()
+        func own(_ agent: Agent, _ file: String) -> String { pane.folder + "/" + agent.store + "/" + agent.name(app) + "/" + file }
+        for agent in Agent.allCases {
+            XCTAssertFalse(isThere(own(agent, "theirs.jsonl")))
+            XCTAssertFalse(isThere(own(agent, "empty.jsonl")))
+            XCTAssertTrue(fixture.read(own(agent, "resumed.jsonl")) == long)
+            XCTAssertEqual(fixture.read(own(agent, "resumed/tool-results/1.txt")), "result")
+            XCTAssertNotEqual(try inode(own(agent, "resumed.jsonl")), try inode(real(agent, app, "resumed.jsonl")))
+            XCTAssertEqual(try changed(own(agent, "resumed.jsonl")), old, "--continue takes the one changed last")
+            let more = String(repeating: "y", count: 100_000) + "\n"
+            try add(more, to: own(agent, "resumed.jsonl"))
+            try add("OUTSIDE\n", to: real(agent, app, "outside.jsonl"))
+            try fixture.write(talk(app, "NEW"), to: own(agent, "new.jsonl"))
+            _ = SandboxSessions.publish(pane.folder, workspace: workspace, closing: false)
+            XCTAssertTrue(fixture.read(real(agent, app, "resumed.jsonl")) == long, "not while it runs")
+
+            XCTAssertTrue(SandboxSessions.publish(pane.folder, workspace: workspace, closing: true).complete)
+            XCTAssertTrue(fixture.read(real(agent, app, "resumed.jsonl")) == long + more)
+            XCTAssertTrue(fixture.read(real(agent, app, "outside.jsonl")) == long + "OUTSIDE\n")
+            XCTAssertEqual(fixture.read(real(agent, app, "new.jsonl")), talk(app, "NEW"))
+            XCTAssertEqual(try changed(real(agent, app, "same.jsonl")), old)
+        }
+        for agent in Agent.allCases {
+            try add("HERE\n", to: own(agent, "both.jsonl"))
+            try add("THERE\n", to: real(agent, app, "both.jsonl"))
+            try fixture.write(talk(app), to: own(agent, "empty.jsonl"))
+        }
+        Sandbox.removeClaudeFolder(in: pane.rules)
+        for agent in Agent.allCases {
+            XCTAssertTrue(fixture.read(real(agent, app, "both.jsonl")) == long + "THERE\n")
+            XCTAssertTrue(fixture.read(own(agent, "both.jsonl")) == long + "HERE\n", "the pane's stays too")
+            XCTAssertEqual(fixture.read(real(agent, app, "empty.jsonl")), "", "no older copy")
+            XCTAssertEqual(fixture.read(own(agent, "empty.jsonl")), talk(app))
+        }
     }
 
     private func returns(_ work: @escaping @Sendable () -> Void) throws {

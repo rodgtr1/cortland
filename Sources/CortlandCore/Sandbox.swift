@@ -594,6 +594,8 @@ public struct Sandbox: Sendable {
 
         // The workspace's own conversations, among every project's.
         for store in sessions {
+            // Shared with another project, so it stays denied unless the person opened it.
+            if let shared = store.shared, mode(of: shared, in: modes) != .deny { modes[shared] = .readWrite }
             for folder in store.folders { modes[folder] = .readWrite }
             let opened = chosen.filter { isWithin($0, store.parent) }
             for file in store.foreign where !opened.contains(where: { isWithin(file, $0) }) {

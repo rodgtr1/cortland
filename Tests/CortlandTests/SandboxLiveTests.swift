@@ -327,10 +327,13 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertNotEqual(try pane(app, "ln -s ~/other ~/.claude/projects/planted").status, 0)
         XCTAssertEqual(fixture.read(home + "/.claude/history.jsonl"), history)
 
-        // An addition is in the real file at once.
+        // An addition is in the real file. Claude Code's folder is shared with the twin,
+        // so a pane can't read that by the real path.
+        XCTAssertTrue(try pane(app, "cat '\(file(.claude, app, "MINE-ROOT"))'").output.contains("Operation not permitted"))
         for agent in Agent.allCases {
             let folder = agent == .claude ? "\"$CLAUDE_CONFIG_DIR\"/projects/" : "\"$PI_CODING_AGENT_DIR\"/sessions/"
-            XCTAssertEqual(try pane(app, "echo MORE >> \(folder)'\(agent.name(app))/MINE-ROOT.jsonl' && tail -1 '\(file(agent, app, "MINE-ROOT"))'").output, "MORE\n")
+            XCTAssertEqual(try pane(app, "echo MORE >> \(folder)'\(agent.name(app))/MINE-ROOT.jsonl'").output, "")
+            XCTAssertEqual(fixture.read(file(agent, app, "MINE-ROOT")), line(app, "MINE-ROOT") + "MORE\n")
             // One begun in a folder without any yet: there once the pane has ended, and in the next pane.
             let begin = "mkdir -p \(folder)'\(agent.name(app + "/new"))' && echo '\(line(app + "/new", "LATER").dropLast())' > \(folder)'\(agent.name(app + "/new"))/later.jsonl'"
             XCTAssertEqual(try pane(app, begin).output, "")
@@ -351,6 +354,100 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertEqual(try seen(app).subtracting(["STATE-OF-ALL"]), Set(words).subtracting(["STATE-OF-ALL"]))
         XCTAssertEqual(try pane(app, "cd \"$CLAUDE_CONFIG_DIR\" && echo MORE >> 'projects/\(Agent.claude.name(other))/OTHER.jsonl'").status, 0)
         XCTAssertEqual(fixture.read(file(.claude, other, "OTHER")), line(other, "OTHER") + "MORE\n")
+    }
+
+    /// A project whose path gives the workspace's name shares its folder. None of its
+    /// conversations can be read or listed, also when the pane was there first, and
+    /// the pane's own go on in the real folder.
+    func testAProjectWithTheSameFolderNameIsHidden() throws {
+        typealias Agent = SandboxSessions.Agent
+        let home = fixture.home, app = home + "/w/app", twin = home + "/w-app", files = FileManager.default
+        try fixture.makeFolder(app)
+        func line(_ cwd: String, _ text: String) -> String { "{\"cwd\":\"\(cwd)\",\"text\":\"\(text)\"}\n" }
+
+        /// Runs `first` in a pane, then `during` out here while that runs, then `then` in it.
+        func pane(_ first: String, _ then: String, during: () throws -> Void = {}) throws -> String {
+            let ready = app + "/ready", go = app + "/go"
+            let wait = "n=0; while [ ! -e go ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done; [ -e go ] || echo TIMED-OUT"
+            let plan = PaneLaunch.build(.init(
+                paneID: UUID().uuidString, shell: "/bin/sh", startDirectory: app, homeDirectory: home,
+                command: ["/bin/sh", "-c", "\(first); touch ready; \(wait); \(then)"],
+                baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
+                socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
+                sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)))
+            let process = Process(), log = fixture.root + "/output"
+            XCTAssertTrue(files.createFile(atPath: log, contents: nil))
+            let output = try XCTUnwrap(FileHandle(forWritingAtPath: log))
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["-i"] + plan.environment + [plan.executable] + plan.args
+            process.currentDirectoryURL = URL(fileURLWithPath: app)
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = output
+            process.standardError = output
+            try process.run()
+            let deadline = Date().addingTimeInterval(20)
+            while !files.fileExists(atPath: ready), process.isRunning, Date() < deadline { usleep(20_000) }
+            XCTAssertTrue(files.fileExists(atPath: ready), fixture.read(log) ?? "")
+            try during()
+            try fixture.write("", to: go)
+            process.waitUntilExit()
+            for file in [ready, go] { try files.removeItem(atPath: file) }
+            Sandbox.removeClaudeFolder(in: plan.sandboxRules)  // what cortlandd does when it ends
+            return fixture.read(log) ?? ""
+        }
+        let everything = """
+        for d in "$CLAUDE_CONFIG_DIR" "$PI_CODING_AGENT_DIR" ~/.claude ~/.pi; do ls -RAL "$d"; find -L "$d" -type f -exec cat {} +; done 2>/dev/null; true
+        """
+
+        for agent in Agent.allCases {
+            XCTAssertEqual(agent.name(twin), agent.name(app))
+            let shared = home + "/" + agent.store + "/" + agent.name(app), theirs = shared + "/theirs.jsonl"
+            let own = (agent == .claude ? "\"$CLAUDE_CONFIG_DIR\"/projects/" : "\"$PI_CODING_AGENT_DIR\"/sessions/") + agent.name(app)
+            try fixture.makeFolder(home + "/" + agent.folder)
+            try fixture.write(line(app, "MINE"), to: shared + "/mine.jsonl")
+            try fixture.write("MINE-RESULT\n", to: shared + "/mine/tool-results/1.txt")
+
+            for (what, talk) in [("later", line(twin, "SECRET")), ("no cwd", "{\"text\":\"SECRET\"}\n"), ("inside", line(twin + "/old", "SECRET"))] {
+                // For "inside", only its conversation tells of the other project.
+                if what != "inside" { try fixture.makeFolder(twin) }
+                func write() throws {
+                    try fixture.write(talk, to: theirs)
+                    try fixture.write("SECRET\n", to: shared + "/theirs/tool-results/1.txt")
+                }
+                if what != "later" { try write() }
+                let output = try pane("true", everything) { if what == "later" { try write() } }
+                XCTAssertTrue(output.contains("\"MINE\"") && output.contains("MINE-RESULT\n"), "\(agent) \(what): \(output)")
+                XCTAssertFalse(output.contains("SECRET") || output.contains("theirs"), "\(agent) \(what): \(output)")
+                // By name, and the folder's list.
+                let named = ["cat '\(theirs)'", "cat '\(shared)/theirs/tool-results/1.txt'", "ls '\(shared)'", "echo x >> '\(theirs)'", "rm '\(theirs)'"]
+                for script in named {
+                    let output = try pane("true", script)
+                    XCTAssertTrue(output.contains("Operation not permitted"), "\(agent) \(what), \(script): \(output)")
+                }
+                XCTAssertTrue(try pane("true", "cat \(own)/theirs.jsonl").contains("No such file"))
+                XCTAssertEqual(fixture.read(theirs), talk)
+                try files.removeItem(atPath: theirs)
+                try files.removeItem(atPath: shared + "/theirs")
+                try? files.removeItem(atPath: twin)
+            }
+
+            // Its own are resumed, and begun.
+            try fixture.makeFolder(twin)
+            let memory = agent == .claude ? "echo KEPT >> \(own)/memory/MEMORY.md; " : ""
+            if agent == .claude { try fixture.write("MEMORY\n", to: shared + "/memory/MEMORY.md") }
+            let resume = memory + "echo ADDED >> \(own)/mine.jsonl; echo RESULT-2 > \(own)/mine/tool-results/2.txt; "
+                + "printf '%s' '\(line(app, "NEW"))' > \(own)/new.jsonl"
+            let output = try pane(resume, everything) {
+                XCTAssertEqual(fixture.read(shared + "/mine.jsonl"), line(app, "MINE") + "ADDED\n", "while the pane runs")
+            }
+            XCTAssertTrue(agent == .pi || output.contains("MEMORY\nKEPT\n"), output)
+            XCTAssertEqual(fixture.read(shared + "/new.jsonl"), line(app, "NEW"))
+            XCTAssertEqual(fixture.read(shared + "/mine/tool-results/2.txt"), "RESULT-2\n")
+            if agent == .claude { XCTAssertEqual(fixture.read(shared + "/memory/MEMORY.md"), "MEMORY\nKEPT\n") }
+            let next = try pane("true", "cat \(own)/*.jsonl \(own)/mine/tool-results/*")
+            XCTAssertEqual(next, line(app, "MINE") + "ADDED\n" + line(app, "NEW") + "MINE-RESULT\nRESULT-2\n")
+            try files.removeItem(atPath: twin)
+        }
     }
 
     /// Panes in two projects, both open before either agent has ever been used:

@@ -156,7 +156,7 @@ extension Sandbox {
             try files.createDirectory(atPath: own, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try JSONEncoder().encode(sessions).write(to: URL(fileURLWithPath: workspaceFile(folder)))
             for agent in SandboxSessions.Agent.allCases {
-                try linkAgent(agent, home: home, into: folder, sandbox)
+                try linkAgent(agent, home: home, sessions: sessions, into: folder, sandbox)
             }
             if !files.fileExists(atPath: own + "/history.jsonl"), !SandboxSessions.isLink(own + "/history.jsonl") {
                 try create(own + "/history.jsonl", SandboxSessions.prompts(sessions))
@@ -185,7 +185,8 @@ extension Sandbox {
     }
 
     /// Links the pane's folder for `agent` to what's in the real one and isn't denied.
-    private static func linkAgent(_ agent: SandboxSessions.Agent, home: String, into folder: String, _ sandbox: Sandbox) throws {
+    private static func linkAgent(_ agent: SandboxSessions.Agent, home: String, sessions: SandboxSessions.Workspace, into folder: String,
+                                  _ sandbox: Sandbox) throws {
         let files = FileManager.default
         let real = home + "/" + agent.folder, own = folder + "/" + agent.folder, store = folder + "/" + agent.store
         let parent = realPath(home + "/" + agent.store)
@@ -205,6 +206,13 @@ extension Sandbox {
             return try files.createSymbolicLink(atPath: store, withDestinationPath: parent)
         }
         try files.createDirectory(atPath: store, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        // The rules say whether the root's folder is shared with another project: then
+        // they leave it denied, and the pane gets a folder of its own in that place.
+        let root = "/" + agent.name(sessions.root), isShared = isFolder(real) && !sessions.root.isEmpty && !opened(parent + root)
+        if isShared {
+            try files.createDirectory(atPath: store + root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            if opened(parent + root + "/memory") { SandboxSessions.makeFolder(parent + root + "/memory") }
+        }
         var linked: [String] = []
         for rule in sandbox.describe() where rule.mode != .deny && isWithin(rule.path, parent) {
             // By path, so a folder comes before what's in it.
@@ -215,6 +223,7 @@ extension Sandbox {
                                       attributes: [.posixPermissions: 0o700])
             try files.createSymbolicLink(atPath: link, withDestinationPath: rule.path)
         }
+        if isShared { SandboxSessions.showOwn(sessions, agent, from: parent + root, in: folder) }
     }
 
     /// Beside the pane's folder, where the pane can't change it: whose conversations are in it.
@@ -247,7 +256,7 @@ extension Sandbox {
             if SandboxSessions.isLink(store) || SandboxSessions.isLink(store + "/" + parts[0]) { return home + "/" + agent.store + "/" + parts.joined(separator: "/") }
             guard let target = publish(folder, closing: false).targets[agent.store + "/" + parts[0]] else { return path }
             let real = home + "/" + agent.store + "/" + (target as NSString).lastPathComponent + "/" + parts[1]
-            return FileManager.default.fileExists(atPath: real) ? real : path
+            return SandboxSessions.isPlaced(path, at: real) ? real : path
         }
         return path
     }
