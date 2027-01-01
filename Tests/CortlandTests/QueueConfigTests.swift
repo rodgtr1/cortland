@@ -1,6 +1,7 @@
 import TOMLKit
 import XCTest
 @testable import Cortland
+@testable import cortlandd
 
 /// `[queue]` in config.toml: on unless turned off, and its keys read one by
 /// one so a wrong type leaves that key out rather than the whole config.
@@ -78,8 +79,45 @@ final class QueueConfigTests: XCTestCase {
         XCTAssertTrue(Self.defaultText.contains("\n[queue]\n"), Self.defaultText)
         let config = try TOMLDecoder().decode(Config.self, from: try TOMLTable(string: Self.defaultText))
         XCTAssertEqual(config.queue?.enabled, true)
-        XCTAssertTrue(Self.defaultText.contains("\n# retain_days = 14\n"), "the key and its default, commented out")
-        XCTAssertNil(config.queue?.retainDays)
+    }
+
+    /// Every key is in the default file, with what cortlandd uses without it.
+    func testConfigQueueDefaults() throws {
+        let written = try XCTUnwrap(try TOMLTable(string: Self.defaultText)["queue"]?.table)
+        // A config without [queue] gives cortlandd's own defaults.
+        let path = NSTemporaryDirectory() + "queue-defaults-\(UUID().uuidString).toml"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        try "".write(toFile: path, atomically: true, encoding: .utf8)
+        let server = DaemonServer(configuration: .init(socketPath: "", replayBytes: 0, exitedTTL: 0, idleTimeout: 0))
+        defer { close(server.kq) }
+        server.loadConfig(from: path)
+        let used = server.queueSettings
+
+        let texts: [QueueConfig.CodingKeys: String] = [
+            .worker: used.worker, .reviewer: used.reviewer, .review: used.review,
+            .followups: used.followupsReady ? "ready" : "draft",
+            .leadTimeout: used.leadTimeout, .idleTimeout: used.idleTimeout, .timeout: used.timeout,
+            .checkWait: "1h",
+        ]
+        let numbers: [QueueConfig.CodingKeys: Int] = [
+            .maxRunning: used.maxRunning, .maxReviewRounds: used.maxReviewRounds, .autoResume: used.autoResume,
+            .retainDays: used.retainDays, .heavyChecks: server.checkGate.limit,
+        ]
+        XCTAssertEqual(server.checkGate.maxWaitMs, DaemonServer.checkWaitSeconds("1h") * 1000)
+
+        let known = QueueConfig.CodingKeys.allCases
+        XCTAssertEqual(Set(written.keys), Set(known.map(\.rawValue)))
+        for key in known {
+            // By type too: a number written as a string would be ignored.
+            let value = written[key.rawValue]
+            if key == .enabled {
+                XCTAssertEqual(value?.bool, server.queueEnabled)
+            } else if let text = texts[key] {
+                XCTAssertEqual(value?.string, text, key.rawValue)
+            } else {
+                XCTAssertEqual(value?.int, try XCTUnwrap(numbers[key], key.rawValue), key.rawValue)
+            }
+        }
     }
 
     /// `[queue] all_repos` was the switch between this repository and all.
