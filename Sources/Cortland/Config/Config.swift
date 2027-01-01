@@ -385,7 +385,7 @@ background_grace_seconds = 0
 # Optional mini-games in a floating panel, toggled with ctrl+` — something to
 # keep your hands busy while agents run. Strictly opt-in: when false (the
 # default) the shortcut passes through to the terminal and no palette entry
-# appears. Also toggleable in Preferences ▸ Extras. Game state and high
+# appears. Also toggleable in Preferences ▸ General. Game state and high
 # scores persist across launches in ~/.config/cortland/arcade.json.
 enabled = false
 

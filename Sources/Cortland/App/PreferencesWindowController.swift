@@ -18,12 +18,14 @@ class PreferencesWindowController: NSWindowController {
     static let selectedTabDefaultsKey = "PreferencesSelectedTab"
 
     // General Tab
+    private var themePopup: NSPopUpButton!
     private var opacitySlider: NSSlider!
     private var opacityLabel: NSTextField!
     private var blurCheckbox: NSButton!
     private var restoreSessionCheckbox: NSButton!
     private var confirmCloseCheckbox: NSButton!
     private var rawConfigButton: NSButton!
+    private var arcadeEnabledCheckbox: NSButton!
 
     // Terminal Tab
     private var fontFamilyPopup: NSPopUpButton!
@@ -32,11 +34,13 @@ class PreferencesWindowController: NSWindowController {
     private var boldIsBrightCheckbox: NSButton!
     private var paddingSlider: NSSlider!
     private var paddingLabel: NSTextField!
+    private var cursorShapePopup: NSPopUpButton!
+    private var cursorBlinkCheckbox: NSButton!
+    private var scrollbackField: NSTextField!
+    /// What the scrollback field showed before any typing.
+    private var shownScrollback = 0
     private var shellIntegrationStatusLabel: NSTextField!
     private var shellIntegrationButton: NSButton!
-
-    // Appearance Tab
-    private var themePopup: NSPopUpButton!
 
     // Editor Tab
     private var fileOpenModePopup: NSPopUpButton!
@@ -100,9 +104,6 @@ class PreferencesWindowController: NSWindowController {
     private var alwaysAskField: NSTextField!
     private var worktreeAutoApproveCheckbox: NSButton!
 
-    // Extras Tab
-    private var arcadeEnabledCheckbox: NSButton!
-
     // Notifications Tab
     private var notificationsEnabledCheckbox: NSButton!
     private var notifyNeedsInputCheckbox: NSButton!
@@ -137,7 +138,7 @@ class PreferencesWindowController: NSWindowController {
     }
 
     /// Re-theme the Preferences window itself when the theme changes (e.g. the
-    /// user picks a theme from the Appearance tab while this window is open).
+    /// user picks a theme from the General tab while this window is open).
     private func applyThemeColors() {
         window?.backgroundColor = AppTheme.windowBackground
         contentView?.layer?.backgroundColor = AppTheme.windowBackground.cgColor
@@ -216,9 +217,7 @@ class PreferencesWindowController: NSWindowController {
         setupAgentsTab()
         setupApprovalsTab()
         setupNotificationsTab()
-        setupAppearanceTab()
         setupRemoteTab()
-        setupExtrasTab()
         setupAboutTab()
         tabViewController.onSelect = { [weak self] identifier in
             if identifier == "about" { self?.refreshDiagnostics() }
@@ -330,6 +329,11 @@ class PreferencesWindowController: NSWindowController {
         let (generalView, generalContent) = makeScrollingPane()
         let form = PreferencesFormBuilder(container: generalContent)
 
+        themePopup = NSPopUpButton()
+        themePopup.addItems(withTitles: themeMenuTitles)
+        themePopup.target = self
+        themePopup.action = #selector(themeChanged(_:))
+
         opacitySlider = NSSlider()
         opacitySlider.minValue = 0.3
         opacitySlider.maxValue = 1.0
@@ -360,6 +364,22 @@ class PreferencesWindowController: NSWindowController {
         rawConfigButton = NSButton(title: "View/Edit Raw Config...", target: self, action: #selector(rawConfigButtonClicked(_:)))
         rawConfigButton.bezelStyle = .rounded
 
+        arcadeEnabledCheckbox = NSButton(
+            checkboxWithTitle: "Enable the arcade panel (⌃`)",
+            target: self,
+            action: #selector(arcadeEnabledChanged(_:))
+        )
+        arcadeEnabledCheckbox.font = NSFont.systemFont(ofSize: 13)
+
+        let arcadeBlurb = Self.wrappingLabel(
+            "Mini-games in a floating panel for the dead time while agents run. ⌃` toggles it; hiding pauses the game, and boards and best scores survive relaunches. While disabled, the shortcut passes through to the terminal.",
+            fontSize: 12,
+            maxLines: 4,
+            preferredWidth: 420
+        )
+
+        form.fieldLabel("Color Theme:", gapAbove: 30)
+        form.leadingControl(themePopup, gapAbove: 10, width: 200)
         form.fieldLabel("Window Opacity:", gapAbove: 30)
         form.sliderRow(opacitySlider, valueLabel: opacityLabel, gapAbove: 10)
         form.checkbox(blurCheckbox, gapAbove: 20)
@@ -371,6 +391,9 @@ class PreferencesWindowController: NSWindowController {
         onboardingButton.bezelStyle = .rounded
         form.fieldLabel("First-Run Setup:", gapAbove: 30)
         form.leadingControl(onboardingButton, gapAbove: 10)
+        form.fieldLabel("Arcade:", gapAbove: 30)
+        form.checkbox(arcadeEnabledCheckbox, gapAbove: 10)
+        form.fullWidth(arcadeBlurb, gapAbove: 6)
         form.finish()
 
         addTab(generalView, identifier: "general", label: "General", symbol: "gearshape")
@@ -412,6 +435,25 @@ class PreferencesWindowController: NSWindowController {
 
         paddingLabel = Self.valueLabel("8px")
 
+        cursorShapePopup = NSPopUpButton()
+        cursorShapePopup.addItems(withTitles: Self.cursorShapeOptions.map(\.title))
+        cursorShapePopup.target = self
+        cursorShapePopup.action = #selector(cursorShapeChanged(_:))
+
+        cursorBlinkCheckbox = NSButton(checkboxWithTitle: "Blink", target: self, action: #selector(cursorBlinkChanged(_:)))
+        cursorBlinkCheckbox.font = NSFont.systemFont(ofSize: 13)
+
+        scrollbackField = Self.numberField(target: self, action: #selector(scrollbackChanged(_:)))
+        // On its own a field made in code sends its action only for Return.
+        scrollbackField.cell?.sendsActionOnEndEditing = true
+        scrollbackField.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        let scrollbackUnit = NSTextField(labelWithString: "lines (-1 for unlimited)")
+        scrollbackUnit.font = NSFont.systemFont(ofSize: 13)
+        scrollbackUnit.textColor = AppTheme.primaryText
+        let scrollbackRow = NSStackView(views: [scrollbackField, scrollbackUnit])
+        scrollbackRow.orientation = .horizontal
+        scrollbackRow.alignment = .firstBaseline
+
         shellIntegrationStatusLabel = Self.wrappingLabel("", fontSize: 12, maxLines: 3)
 
         shellIntegrationButton = NSButton(
@@ -428,6 +470,11 @@ class PreferencesWindowController: NSWindowController {
         form.checkbox(boldIsBrightCheckbox, gapAbove: 24)
         form.fieldLabel("Content Padding:", gapAbove: 24)
         form.sliderRow(paddingSlider, valueLabel: paddingLabel, gapAbove: 10)
+        form.fieldLabel("Cursor:", gapAbove: 30)
+        form.leadingControl(cursorShapePopup, gapAbove: 10, width: 200)
+        form.checkbox(cursorBlinkCheckbox, gapAbove: 10)
+        form.fieldLabel("Scrollback:", gapAbove: 30)
+        form.leadingControl(scrollbackRow, gapAbove: 10)
         form.fieldLabel("Shell Integration:", gapAbove: 30)
         form.fullWidth(shellIntegrationStatusLabel, gapAbove: 6)
         form.leadingControl(shellIntegrationButton, gapAbove: 10)
@@ -844,22 +891,6 @@ class PreferencesWindowController: NSWindowController {
         } + ["Auto (Follow System)"]
     }
 
-    private func setupAppearanceTab() {
-        let (appearanceView, appearanceContent) = makeScrollingPane()
-        let form = PreferencesFormBuilder(container: appearanceContent)
-
-        themePopup = NSPopUpButton()
-        themePopup.addItems(withTitles: themeMenuTitles)
-        themePopup.target = self
-        themePopup.action = #selector(themeChanged(_:))
-
-        form.fieldLabel("Color Theme:", gapAbove: 30)
-        form.leadingControl(themePopup, gapAbove: 10, width: 200)
-        form.finish()
-
-        addTab(appearanceView, identifier: "appearance", label: "Appearance", symbol: "paintbrush")
-    }
-
     private func setupEditorTab() {
         let (editorView, editorContent) = makeScrollingPane()
         let form = PreferencesFormBuilder(container: editorContent)
@@ -963,32 +994,6 @@ class PreferencesWindowController: NSWindowController {
             return Config.load(from: configPath).remote ?? RemoteConfig()
         }
         addTab(remoteView, identifier: "remote", label: "Remote", symbol: "globe", controller: pane)
-    }
-
-    private func setupExtrasTab() {
-        let (extrasView, extrasContent) = makeScrollingPane()
-        let form = PreferencesFormBuilder(container: extrasContent)
-
-        arcadeEnabledCheckbox = NSButton(
-            checkboxWithTitle: "Enable the arcade panel (⌃`)",
-            target: self,
-            action: #selector(arcadeEnabledChanged(_:))
-        )
-        arcadeEnabledCheckbox.font = NSFont.systemFont(ofSize: 13)
-
-        let arcadeBlurb = Self.wrappingLabel(
-            "Mini-games in a floating panel for the dead time while agents run. ⌃` toggles it; hiding pauses the game, and boards and best scores survive relaunches. While disabled, the shortcut passes through to the terminal.",
-            fontSize: 12,
-            maxLines: 4,
-            preferredWidth: 420
-        )
-
-        form.fieldLabel("Arcade:", gapAbove: 30)
-        form.checkbox(arcadeEnabledCheckbox, gapAbove: 10)
-        form.fullWidth(arcadeBlurb, gapAbove: 6)
-        form.finish()
-
-        addTab(extrasView, identifier: "extras", label: "Extras", symbol: "puzzlepiece")
     }
 
     /// Build, install kind and renderer, and the `cortland doctor` report
@@ -1184,6 +1189,11 @@ class PreferencesWindowController: NSWindowController {
         paddingSlider.doubleValue = Double(config.window.padding)
         updatePaddingLabel()
 
+        // Load cursor and scrollback. An unknown shape is drawn as a block.
+        cursorShapePopup.selectItem(at: Self.cursorShapeOptions.firstIndex { $0.value == config.cursor.shape } ?? 0)
+        cursorBlinkCheckbox.state = config.cursor.blink ? .on : .off
+        showScrollback()
+
         let editorConfig = config.editor ?? EditorConfig()
         fileOpenModePopup.selectItem(at: editorConfig.fileOpenMode == "builtin" ? 1 : 0)
 
@@ -1211,7 +1221,7 @@ class PreferencesWindowController: NSWindowController {
         liveReloadCheckbox.state = editorConfig.liveReload ? .on : .off
         markdownReadModeCheckbox.state = editorConfig.markdownReadMode ? .on : .off
 
-        // Select the active theme (or "Auto") in the Appearance popup
+        // Select the active theme (or "Auto") in the theme popup
         if let themeIndex = themeSelectionNames.firstIndex(of: config.theme.name) {
             themePopup.selectItem(at: themeIndex)
         } else {
@@ -1255,7 +1265,7 @@ class PreferencesWindowController: NSWindowController {
         backgroundGraceField.integerValue = notifications.backgroundGraceSeconds
         updateNotificationControlsEnabled()
 
-        // Load extras settings (defaults when the section is absent).
+        // Load the arcade setting (default when the section is absent).
         arcadeEnabledCheckbox.state = (config.arcade?.enabled ?? false) ? .on : .off
 
         updateShellIntegrationStatus()
@@ -1532,6 +1542,44 @@ class PreferencesWindowController: NSWindowController {
         mutateConfig { $0.window.padding = padding }
         updatePaddingLabel()
         mainWindowController?.applyRuntimeConfig(config)
+    }
+
+    /// `[cursor] shape` choices in popup order.
+    private static let cursorShapeOptions: [(title: String, value: String)] = [
+        ("Block", "block"),
+        ("Bar", "ibeam"),
+        ("Underline", "underline")
+    ]
+
+    @objc private func cursorShapeChanged(_ sender: NSPopUpButton) {
+        guard let shape = Self.cursorShapeOptions[safe: sender.indexOfSelectedItem]?.value else { return }
+        mutateConfig { $0.cursor.shape = shape }
+        mainWindowController?.applyRuntimeConfig(config)
+    }
+
+    @objc private func cursorBlinkChanged(_ sender: NSButton) {
+        let on = sender.state == .on
+        mutateConfig { $0.cursor.blink = on }
+        mainWindowController?.applyRuntimeConfig(config)
+    }
+
+    /// Sent when the field is left or Return is pressed, changed or not. A
+    /// smaller value drops lines from every open pane, so only a number the
+    /// person changed is saved and applied.
+    @objc private func scrollbackChanged(_ sender: NSTextField) {
+        let typed = Int(sender.stringValue.trimmingCharacters(in: .whitespaces))
+        guard let typed, typed != shownScrollback else {
+            sender.stringValue = String(shownScrollback)
+            return
+        }
+        mutateConfig { $0.behavior.scrollbackLines = max(-1, typed) }
+        showScrollback()
+        mainWindowController?.applyRuntimeConfig(config)
+    }
+
+    private func showScrollback() {
+        shownScrollback = config.behavior.scrollbackLines
+        scrollbackField.stringValue = String(shownScrollback)
     }
 
     @objc private func fileOpenModeChanged(_ sender: NSPopUpButton) {
@@ -2064,8 +2112,10 @@ private final class FlippedView: NSView {
 // MARK: - NSWindowDelegate
 extension PreferencesWindowController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
-        // Nothing to flush: every control persists its own field on change via
-        // mutateConfig. Writing the whole snapshot here would clobber any
+        // Closing leaves the scrollback field too, so what's typed there is saved.
+        window?.makeFirstResponder(nil)
+        // Nothing else to flush: every control persists its own field on change
+        // via mutateConfig. Writing the whole snapshot here would clobber any
         // external edits made while this window was open (M4).
     }
 }

@@ -556,7 +556,7 @@ via `⌘K` ("Keyboard Shortcuts").
 
 ## Extras
 
-Optional modules, all off by default. Enable them in Preferences ▸ Extras
+Optional modules, all off by default. Enable them in Preferences ▸ General
 or per section in `~/.config/cortland/config.toml`.
 
 **Arcade** (`[arcade] enabled = true`): a floating panel of mini-games for
