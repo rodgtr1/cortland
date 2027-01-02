@@ -113,6 +113,8 @@ while True:
     }
 
     private var log: URL { root.appendingPathComponent("daemon.log") }
+    /// Every git cortlandd runs is written here as it starts and ends.
+    private var gitTrace: URL { root.appendingPathComponent("git.trace") }
 
     /// With `takeover`, a new build takes over from the one running.
     private func startDaemon(alarm: Bool = true, takeover: Bool = false, extraArgs: [String] = []) throws {
@@ -122,7 +124,8 @@ while True:
         p.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("cortlandd")
         p.arguments = ["--socket", socketPath, "--control-socket", controlSocketPath, "--config", configPath]
             + (takeover ? ["--takeover"] : []) + extraArgs
-        p.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin", "CORTLAND_DAEMON_BUILD_ID": "build\(processes.count)"]
+        p.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin", "CORTLAND_DAEMON_BUILD_ID": "build\(processes.count)",
+                         "GIT_TRACE2_EVENT": gitTrace.path]
         p.currentDirectoryURL = root
         if !FileManager.default.fileExists(atPath: log.path) { FileManager.default.createFile(atPath: log.path, contents: nil) }
         let handle = try FileHandle(forWritingTo: log)
@@ -376,12 +379,35 @@ while True:
         try git(repo, ["for-each-ref", "--format=%(refname)", prefix]).split(separator: "\n").count
     }
 
-    /// The agent works, and cortlandd has its snapshot.
+    /// Whether the git that ends a turn's baseline (`RiskTurn.captureBaseline`
+    /// reads the remote branches last) has ended since the last snapshot in `repo`.
+    private func baselineTaken(in repo: URL) throws -> Bool {
+        var reading: Set<String> = []
+        var taken = false
+        for line in try String(contentsOf: gitTrace, encoding: .utf8).split(separator: "\n") {
+            guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let sid = event["sid"] as? String else { continue }
+            if event["event"] as? String == "atexit", reading.contains(sid) { taken = true }
+            guard event["event"] as? String == "start", let argv = event["argv"] as? [String],
+                  argv.contains(where: { $0.hasSuffix(repo.path) }) else { continue }
+            if argv.contains("update-ref"), argv.last == "" {
+                reading = []
+                taken = false
+            } else if argv.contains("for-each-ref"), argv.last == "refs/remotes" {
+                reading.insert(sid)
+            }
+        }
+        return taken
+    }
+
+    /// The agent works, and cortlandd has its snapshot and baseline.
     private func begin(_ agent: Agent, in repo: URL, line: UInt = #line) throws {
         let before = try snapshots(repo)
         try status(agent, "busy")
         try waitUntil("the turn's snapshot", line: line) { try self.snapshots(repo) > before }
-        usleep(200_000)
+        // Hooks are compared with the baseline, which more git takes after the snapshot.
+        try waitUntil("the turn's baseline", line: line) { try self.baselineTaken(in: repo) }
+        usleep(200_000)  // cortlandd reads that git's answer
     }
 
     private func turn(_ agent: Agent, in repo: URL, line: UInt = #line, _ edit: () throws -> Void) throws {
