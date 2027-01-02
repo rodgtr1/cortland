@@ -1351,6 +1351,9 @@ final class QueuePanelTests: XCTestCase {
 
     func testTheSidebarMakesTheQueuePanelAndFallsBackToAgentsWhenTheQueueGoesOff() {
         let container = SidebarContainerView(frame: NSRect(x: 0, y: 0, width: 240, height: 400))
+        // Or they ask the Cortland that's running.
+        container.queueModel.send = { _, _ in }
+        container.queueOverview.send = { _, _ in }
         container.setQueueEnabled(true)
         XCTAssertTrue(container.queueModel.counting)
         container.setVisible(true)

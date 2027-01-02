@@ -17,6 +17,10 @@ final class SidebarPanelsTests: XCTestCase {
         container.queueModel.send = { [folder] _, done in
             done(["ok": true, "result": ["root": folder!.path, "items": [], "stacks": [], "errors": []] as [String: Any]])
         }
+        // Or it asks the Cortland that's running.
+        container.queueOverview.send = { _, done in
+            done(["ok": true, "result": ["needs_you": 0, "repos": []] as [String: Any]])
+        }
         container.updateFileTree(path: folder.path)
     }
 
