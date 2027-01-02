@@ -33,6 +33,30 @@ private final class TabButton: NSButton {
     }
 }
 
+/// Fades the end of the strip into its background where there are more tabs.
+/// Clicks go to the tab under it.
+private final class TabStripFade: NSView {
+    static let width: CGFloat = 24
+    private let onLeft: Bool
+
+    init(onLeft: Bool) {
+        self.onLeft = onLeft
+        super.init(frame: .zero)
+        identifier = NSUserInterfaceItemIdentifier("tabStripFade")
+        wantsLayer = true
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let background = Theme.shared.current.windowBackground
+        NSGradient(starting: background, ending: background.withAlphaComponent(0))?.draw(in: bounds, angle: onLeft ? 0 : 180)
+    }
+}
+
 class TabBarView: NSView {
     weak var delegate: TabBarDelegate?
 
@@ -52,6 +76,19 @@ class TabBarView: NSView {
     private let tabSpacing: CGFloat = 1
     private let tabHorizontalPadding: CGFloat = 12
     private var lastTabWidth: CGFloat = 120
+
+    /// How far the strip is scrolled, in points: 0 shows the first tab. The
+    /// buttons are the bar's own subviews, each at its slot less this.
+    private var scrollOffset: CGFloat = 0
+    /// Whether the active tab was in view when the strip last scrolled. If so,
+    /// it's kept there as its slot or the bar's width changes; if not, the
+    /// person scrolled away from it, and the strip stays where they left it.
+    private var keepsActiveTabInView = true
+    private var lastBarWidth: CGFloat = 0
+    private let leftFade = TabStripFade(onLeft: true)
+    private let rightFade = TabStripFade(onLeft: false)
+    /// How fast a drag held at an edge scrolls the strip, in points a second.
+    private let dragScrollSpeed: CGFloat = 900
 
     /// The button being slid in an in-progress drag-reorder. Title refreshes
     /// from working agents dirty layout many times a second, and a layout pass
@@ -134,7 +171,17 @@ class TabBarView: NSView {
 
     private func setupView() {
         wantsLayer = true
+        // Part of a tab can be past either end of the bar.
+        clipsToBounds = true
+        // The tabs' buttons go under these: see addTabView.
+        addSubview(leftFade)
+        addSubview(rightFade)
         applyTheme()
+    }
+
+    /// Adds a view above the others in the strip, but under the fades.
+    private func addTabView(_ view: NSView) {
+        addSubview(view, positioned: .below, relativeTo: leftFade)
     }
 
     private func applyTheme() {
@@ -146,6 +193,8 @@ class TabBarView: NSView {
         // Tab bar is always opaque (no blur)
         layer?.backgroundColor = bgColor.cgColor
         layer?.isOpaque = true
+        leftFade.needsDisplay = true
+        rightFade.needsDisplay = true
     }
 
     /// Runs the working-tab "breathing" animation only while a tab is actually
@@ -184,12 +233,16 @@ class TabBarView: NSView {
         // cancels an in-progress click (see handleTabMouseDown), so only a change
         // in tab count — which needs new buttons anyway — may rebuild.
         let countUnchanged = tabs.count == self.tabs.count && tabs.count == tabButtons.count
+        // Only another active tab, or the one in view changing slots, may scroll.
+        let revealsActiveTab = tabs[safe: activeIndex]?.id != self.tabs[safe: activeTabIndex]?.id
+            || (keepsActiveTabInView && activeIndex != activeTabIndex)
         self.tabs = tabs
         self.activeTabIndex = activeIndex
         if countUnchanged {
             refreshTabButtons()
+            if revealsActiveTab { repositionTabButtons(revealingActiveTab: true) }
         } else {
-            rebuildTabButtons()
+            rebuildTabButtons(revealingActiveTab: revealsActiveTab)
         }
         // Start pulsing when something is working; the timer stops itself when
         // nothing is.
@@ -251,11 +304,11 @@ class TabBarView: NSView {
         indicator.wantsLayer = true
         indicator.layer?.backgroundColor = theme.activeTabBorder.cgColor
         indicator.layer?.cornerRadius = 1
-        addSubview(indicator)
+        addTabView(indicator)
         activeIndicators.append(indicator)
     }
 
-    private func rebuildTabButtons() {
+    private func rebuildTabButtons(revealingActiveTab: Bool = false) {
         // A rebuild discards the buttons a drag gesture is tracking; drop the
         // gesture state with them so preview-slot math doesn't outlive it.
         clearDragState()
@@ -268,17 +321,11 @@ class TabBarView: NSView {
         closeButtons.removeAll()
         activeIndicators.removeAll()
 
-        // Calculate tab width across the full bar (there is no new-tab button).
-        let availableWidth = bounds.width
-        let tabCount = CGFloat(tabs.count)
-        var tabWidth = tabCount > 0 ? availableWidth / tabCount : tabMinWidth
-        tabWidth = max(tabMinWidth, min(tabMaxWidth, tabWidth))
-        lastTabWidth = tabWidth
-
-        // Create tab buttons
+        // Create tab buttons, then put them where the strip is scrolled to.
         for (index, tab) in tabs.enumerated() {
-            createTabButton(for: tab, at: index, width: tabWidth)
+            createTabButton(for: tab, at: index, width: lastTabWidth)
         }
+        repositionTabButtons(revealingActiveTab: revealingActiveTab)
     }
 
     private func createTabButton(for tab: TabModel, at index: Int, width: CGFloat) {
@@ -332,8 +379,8 @@ class TabBarView: NSView {
         closeButton.tag = index
         closeButton.contentTintColor = Theme.shared.current.secondaryText
 
-        addSubview(tabButton)
-        addSubview(closeButton)
+        addTabView(tabButton)
+        addTabView(closeButton)
 
         tabButtons.append(tabButton)
         closeButtons.append(closeButton)
@@ -343,7 +390,7 @@ class TabBarView: NSView {
             indicator.wantsLayer = true
             indicator.layer?.backgroundColor = theme.activeTabBorder.cgColor
             indicator.layer?.cornerRadius = 1
-            addSubview(indicator)
+            addTabView(indicator)
             activeIndicators.append(indicator)
         }
     }
@@ -484,10 +531,18 @@ class TabBarView: NSView {
         let startPoint = convert(event.locationInWindow, from: nil)
         let originalX = button.frame.origin.x
         var dragging = false
+        var point = startPoint
+        // While a drag is held at an edge with more tabs beyond it: which way
+        // the strip scrolls, and when it last did.
+        var scrolling: (direction: CGFloat, since: TimeInterval)?
         defer { clearDragState() }
 
         while true {
-            guard let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) else {
+            // A pointer held still sends no events, so a scrolling strip waits
+            // only until its next step.
+            let deadline = scrolling == nil ? Date.distantFuture : Date(timeIntervalSinceNow: 1.0 / 60)
+            let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: deadline, inMode: .eventTracking, dequeue: true)
+            guard next != nil || (window != nil && scrolling != nil) else {
                 // Tracking aborted: snap everything back to layout positions.
                 rebuildTabButtons()
                 return
@@ -499,9 +554,9 @@ class TabBarView: NSView {
             let buttonIsLive = !tabButtons.isEmpty
                 && (button === tabButtons[safe: index] || button.superview === self)
 
-            let point = convert(next.locationInWindow, from: nil)
+            if let next { point = convert(next.locationInWindow, from: nil) }
 
-            if next.type == .leftMouseUp {
+            if next?.type == .leftMouseUp {
                 clearDragState()
                 if dragging {
                     // A reorder can't be resolved against a stale button — the
@@ -513,13 +568,10 @@ class TabBarView: NSView {
                     let target = dragTargetIndex(for: button)
                     if target != index {
                         delegate?.tabBar(self, didMoveTab: index, to: target)
-                        // The delegate restyled the buttons for the new order;
-                        // snap frames to match (the dragged button is still at
-                        // its drop position).
-                        repositionTabButtons()
-                    } else {
-                        rebuildTabButtons()
                     }
+                    // The dragged button is still at its drop position, and
+                    // above the close buttons: start over with new ones.
+                    rebuildTabButtons()
                 } else if index < tabs.count {
                     // A plain click still selects the tab it started on, even if
                     // a rebuild invalidated the button underneath: dropping it
@@ -545,18 +597,32 @@ class TabBarView: NSView {
                     draggedCloseButton?.isHidden = true
                     // Keep the dragged tab above its siblings while it slides.
                     button.removeFromSuperview()
-                    addSubview(button)
+                    addTabView(button)
                 }
                 let maxX = bounds.width - button.frame.width
                 button.frame.origin.x = min(max(0, originalX + deltaX), max(0, maxX))
 
-                // Live shift: as the drag crosses into a new slot, slide the
-                // other tabs to where they would land if dropped here.
-                let target = dragTargetIndex(for: button)
-                if target != dragPreviewTarget {
-                    dragPreviewTarget = target
-                    applyDragPreviewShift()
+                let direction = dragScrollDirection(at: point)
+                let now = ProcessInfo.processInfo.systemUptime
+                let offsetBefore = scrollOffset
+                if let scrolling, scrolling.direction == direction {
+                    // A step that comes late doesn't jump.
+                    let step = direction * dragScrollSpeed * min(now - scrolling.since, 0.05)
+                    scrollOffset = min(max(0, scrollOffset + step), maxScrollOffset)
                 }
+                scrolling = direction == 0 ? nil : (direction, now)
+                let scrolled = scrollOffset != offsetBefore
+
+                // Live shift: as the drag crosses into a new slot, slide the
+                // other tabs to where they would land if dropped here. They
+                // move at once with a scrolling strip.
+                let target = dragTargetIndex(for: button)
+                if target != dragPreviewTarget || scrolled {
+                    dragPreviewTarget = target
+                    applyDragPreviewShift(animated: !scrolled)
+                }
+                keepsActiveTabInView = isActiveTabInView
+                if scrolled { updateFades() }
                 // Keep the active-tab underline glued to its button, which may
                 // be the one sliding under the cursor.
                 refreshActiveIndicator()
@@ -564,9 +630,17 @@ class TabBarView: NSView {
         }
     }
 
+    /// Which way a drag at `point` scrolls the strip: -1 toward the first tab,
+    /// 1 toward the last, 0 away from the edges or with no tabs beyond one.
+    private func dragScrollDirection(at point: NSPoint) -> CGFloat {
+        if point.x < TabStripFade.width, scrollOffset > 0 { return -1 }
+        if point.x > bounds.width - TabStripFade.width, scrollOffset < maxScrollOffset { return 1 }
+        return 0
+    }
+
     private func dragTargetIndex(for button: NSButton) -> Int {
         guard !tabs.isEmpty else { return 0 }
-        let slot = Int(round(button.frame.origin.x / (lastTabWidth + tabSpacing)))
+        let slot = Int(round((button.frame.origin.x + scrollOffset) / (lastTabWidth + tabSpacing)))
         return min(max(0, slot), tabs.count - 1)
     }
 
@@ -581,14 +655,15 @@ class TabBarView: NSView {
         return index
     }
 
-    /// Animates every non-dragged tab (and its close button) to its preview
-    /// slot for the current hover target.
-    private func applyDragPreviewShift() {
+    /// Moves every non-dragged tab (and its close button) to its preview
+    /// slot for the current hover target. Not animated, it still goes through
+    /// the animator, which ends a slide already under way.
+    private func applyDragPreviewShift(animated: Bool) {
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.12
+            context.duration = animated ? 0.12 : 0
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             for (index, button) in tabButtons.enumerated() where button !== draggingButton {
-                let x = CGFloat(previewSlot(for: index)) * (lastTabWidth + tabSpacing)
+                let x = slotX(for: index)
                 var frame = button.frame
                 frame.origin.x = x
                 button.animator().frame = frame
@@ -599,6 +674,59 @@ class TabBarView: NSView {
                 }
             }
         }
+    }
+
+    // MARK: - Scrolling
+
+    /// How far the strip can scroll: 0 when the tabs fit at their narrowest.
+    private var maxScrollOffset: CGFloat {
+        let count = CGFloat(tabs.count)
+        guard bounds.width > 0, count * (tabMinWidth + tabSpacing) - tabSpacing > bounds.width else { return 0 }
+        return max(0, count * (lastTabWidth + tabSpacing) - tabSpacing - bounds.width)
+    }
+
+    /// Where the tab at `index` (array order) goes in the bar, as scrolled.
+    private func slotX(for index: Int) -> CGFloat {
+        CGFloat(previewSlot(for: index)) * (lastTabWidth + tabSpacing) - scrollOffset
+    }
+
+    private var isActiveTabInView: Bool {
+        guard maxScrollOffset > 0, let button = tabButtons[safe: activeTabIndex] else { return true }
+        let x = button === draggingButton ? button.frame.minX : slotX(for: activeTabIndex)
+        return x >= -0.5 && x + lastTabWidth <= bounds.width + 0.5
+    }
+
+    /// Scrolls just enough to show all of the active tab, clear of the fades.
+    /// The caller keeps the offset in range and moves the buttons.
+    private func scrollToActiveTab() {
+        keepsActiveTabInView = true
+        guard tabs.indices.contains(activeTabIndex) else { return }
+        let x = slotX(for: activeTabIndex) + scrollOffset
+        scrollOffset = max(scrollOffset, x + lastTabWidth + TabStripFade.width - bounds.width)
+        scrollOffset = min(scrollOffset, x - TabStripFade.width)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard maxScrollOffset > 0 else {
+            super.scrollWheel(with: event)
+            return
+        }
+        let x = event.scrollingDeltaX, y = event.scrollingDeltaY
+        // A mouse's wheel counts in lines, a trackpad in points.
+        let delta = (abs(x) > abs(y) ? x : y) * (event.hasPreciseScrollingDeltas ? 1 : 40)
+        guard delta != 0 else { return }
+        scrollOffset -= delta
+        repositionTabButtons()
+        keepsActiveTabInView = isActiveTabInView
+    }
+
+    /// Shows a fade on each side with tabs beyond it.
+    private func updateFades() {
+        let width = TabStripFade.width
+        leftFade.frame = NSRect(x: 0, y: 0, width: width, height: bounds.height)
+        rightFade.frame = NSRect(x: bounds.width - width, y: 0, width: width, height: bounds.height)
+        leftFade.isHidden = scrollOffset < 0.5
+        rightFade.isHidden = scrollOffset > maxScrollOffset - 0.5
     }
 
     private func clearDragState() {
@@ -738,17 +866,23 @@ class TabBarView: NSView {
         }
     }
 
-    /// Recomputes tab widths for the current bounds and updates frames of the
+    /// Recomputes tab widths across the full bar (there is no new-tab button),
+    /// keeps the strip's scroll in range, and updates frames of the
     /// existing buttons without touching the view hierarchy.
-    private func repositionTabButtons() {
+    private func repositionTabButtons(revealingActiveTab: Bool = false) {
         let availableWidth = bounds.width
         let tabCount = CGFloat(tabs.count)
         var tabWidth = tabCount > 0 ? availableWidth / tabCount : tabMinWidth
         tabWidth = max(tabMinWidth, min(tabMaxWidth, tabWidth))
         lastTabWidth = tabWidth
 
+        let widthChanged = bounds.width != lastBarWidth
+        lastBarWidth = bounds.width
+        if revealingActiveTab || (widthChanged && keepsActiveTabInView) { scrollToActiveTab() }
+        scrollOffset = min(max(0, scrollOffset), maxScrollOffset)
+
         for (index, button) in tabButtons.enumerated() {
-            let x = CGFloat(previewSlot(for: index)) * (tabWidth + tabSpacing)
+            let x = slotX(for: index)
             if button !== draggingButton {
                 button.frame = NSRect(x: x, y: 0, width: tabWidth, height: tabHeight)
             }
@@ -765,6 +899,7 @@ class TabBarView: NSView {
         // Frames may be off their array slots mid-drag; let the indicator
         // follow the active button wherever it currently sits.
         refreshActiveIndicator()
+        updateFades()
     }
 }
 

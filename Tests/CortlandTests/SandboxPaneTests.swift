@@ -76,6 +76,11 @@ final class SandboxLaunchTests: XCTestCase {
         }
         XCTAssertNil(value("TOKEN", inside))
         XCTAssertNil(value("CORTLAND_DAEMON_SOCKET", inside))
+        XCTAssertEqual(value("BROWSER", inside), shims + "/open")
+        XCTAssertEqual(value("BROWSER", plan(config, environment: ["BROWSER=firefox"])), shims + "/open", "not passed in")
+        config.env = ["BROWSER"]
+        XCTAssertEqual(value("BROWSER", plan(config, environment: ["BROWSER=firefox"])), "firefox", "the person's own")
+        XCTAssertNil(value("BROWSER", plan(config, environment: [], sandboxed: false)))
         XCTAssertTrue(inside.sandboxRules.contains(.init(path: fixture.userFolder + "/T", mode: .readWrite)), "the pane's TMPDIR")
     }
 
@@ -979,6 +984,25 @@ final class SandboxDaemonLiveTests: XCTestCase {
         try type("type -p swift; echo \"$PROFILE $(type -t codex) s=$CORTLAND_SANDBOX\"", in: pane, until: "read function s=1")
         let screen = try ctl(["pane", "read", pane, "--source", "recent"]).output
         XCTAssertTrue(screen.contains("/sandbox-shims/swift"), screen)
+    }
+
+    /// From a program sandboxed in no pane, and from panes, by who they are.
+    /// With no window, a link that's allowed still opens nothing.
+    @MainActor
+    func testLinksFromASandbox() throws {
+        let link = "https://example.com/"
+        let ctl = Self.binary("cortland-ctl").path
+        let stray = try fixture.run(["/usr/bin/sandbox-exec", "-p", fixture.sandbox().profile, "/usr/bin/env",
+                                     "CORTLAND_SOCKET_PATH=\(fixture.controlSocket)", ctl, "open-url", link])
+        XCTAssertNotEqual(stray.status, 0)
+        XCTAssertTrue(stray.output.contains(SandboxCaller.unknownPane("open_url")), stray.output)
+
+        try ShellIntegration.installSandboxShims(home: fixture.home)
+        let path = "PATH=\(PaneLaunch.sandboxShimDirectoryPath(home: fixture.home)):\((ctl as NSString).deletingLastPathComponent):$PATH"
+        let (boxed, _) = try split("--sandbox")
+        try type("\(path) open \(link)", in: boxed, until: "Cortland has no window open.")
+        let (offline, _) = try split("--no-network")
+        try type("\(path) open \(link)", in: offline, until: "Not allowed from an offline pane: open_url")
     }
 
     func testNoNetworkImpliesTheSandbox() throws {

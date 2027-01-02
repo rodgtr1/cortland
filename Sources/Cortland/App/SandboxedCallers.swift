@@ -106,6 +106,8 @@ extension AutomationCoordinator {
         case .agentBusy: return refuse("agent_busy")
         case .agentDone: return refuse("agent_done")
         case .agentIdle: return refuse("agent_idle")
+        case .openURL(let link):
+            return SandboxCaller.linkRefusal(link, from: caller.sandbox).map { .failure($0) } ?? .success(command)
         case .verifyRun(let ref, let wait): return pane(ref ?? own, mayDrive) { .verifyRun(paneID: $0, wait: wait) }
 
         case .newTab(let cwd, let command):

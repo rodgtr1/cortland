@@ -1181,6 +1181,280 @@ final class SandboxLiveTests: XCTestCase {
         XCTAssertEqual(result.output, denied.map { "\($0) 1100\n" }.joined() + "com.apple.trustd.agent 0\n")
     }
 
+    /// An app that only leaves a file behind. Each is opened by its path, and
+    /// taken out of Launch Services again: neither a link nor a file type of its
+    /// own, which could raise a dialog.
+    private func makeApp(_ name: String) throws -> String {
+        let app = fixture.root + "/\(name).app", program = app + "/Contents/MacOS/\(name)"
+        try fixture.write("""
+        #include <stdio.h>
+        int main(void) { FILE *f = fopen("\(fixture.root)/\(name).ran", "w"); if (f) fclose(f); return 0; }
+        """, to: fixture.root + "/\(name).c")
+        try fixture.write("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>test.cortland.\((fixture.root as NSString).lastPathComponent).\(name)</string>
+        <key>CFBundleExecutable</key><string>\(name)</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+        <key>LSBackgroundOnly</key><true/>
+        </dict></plist>
+        """, to: app + "/Contents/Info.plist")
+        try fixture.makeFolder((program as NSString).deletingLastPathComponent)
+        for command in [["/usr/bin/cc", "-o", program, fixture.root + "/\(name).c"], ["/usr/bin/codesign", "-s", "-", app]] {
+            let made = try fixture.run(command)
+            XCTAssertEqual(made.status, 0, made.output)
+        }
+        return app
+    }
+
+    func testNoAppStartsAndNoneIsRegistered() throws {
+        let register = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        let known = try makeApp("known"), unknown = try makeApp("unknown"), tool = fixture.root + "/start"
+        try fixture.write("""
+        #import <AppKit/AppKit.h>
+        int main(int count, char **names) { @autoreleasepool {
+            NSURL *url = [NSURL fileURLWithPath:@(names[2])];
+            __block long code = 0;
+            if (names[1][0] == 'l') { code = LSOpenCFURLRef((__bridge CFURLRef)url, NULL); }
+            else if (names[1][0] == 'r') { code = LSRegisterURL((__bridge CFURLRef)url, true); }
+            else {
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                [NSWorkspace.sharedWorkspace openApplicationAtURL:url configuration:[NSWorkspaceOpenConfiguration configuration]
+                    completionHandler:^(NSRunningApplication *app, NSError *error) {
+                        NSError *cause = error.userInfo[NSUnderlyingErrorKey] ?: error;
+                        code = cause.code;
+                        dispatch_semaphore_signal(done);
+                    }];
+                if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC))) code = 1;
+            }
+            printf("%ld\\n", code);
+            return code != 0;
+        } }
+        """, to: tool + ".m")
+        let built = try fixture.run(["/usr/bin/cc", "-fobjc-arc", "-framework", "AppKit", "-framework", "CoreServices", "-o", tool, tool + ".m"])
+        XCTAssertEqual(built.status, 0, built.output)
+        func unregister(_ app: String) { _ = try? fixture.run([register, "-u", app]) }
+        defer { [known, unknown].forEach(unregister) }
+
+        func isRegistered(_ app: String) throws -> Bool {
+            let dump = try fixture.run([register, "-dump"]).output
+            XCTAssertTrue(dump.contains("/Safari.app"), "it lists apps")
+            return dump.contains(app)
+        }
+        func ran(_ app: String) -> String { app.replacingOccurrences(of: ".app", with: ".ran") }
+        func started(_ app: String, within seconds: TimeInterval) -> Bool {
+            let deadline = Date() + seconds
+            while Date() < deadline {
+                if FileManager.default.fileExists(atPath: ran(app)) { return true }
+                usleep(50_000)
+            }
+            return false
+        }
+        let inside = ["/usr/bin/sandbox-exec", "-p", fixture.sandbox().profile]
+        let ways = [["/usr/bin/open", "-g"], [tool, "workspace"], [tool, "ls"]]
+
+        let added = try fixture.run([register, "-f", known])
+        XCTAssertEqual(added.status, 0, added.output)
+        XCTAssertTrue(try isRegistered(known))
+        for app in [known, unknown] {
+            for way in ways {
+                let result = try fixture.run(inside + way + [app])
+                XCTAssertNotEqual(result.status, 0, "\(way) \(app)")
+                XCTAssertTrue(result.output.contains("-54"), "denied, not something else: \(result.output)")
+            }
+        }
+        XCTAssertFalse(started(known, within: 2))
+        XCTAssertFalse(started(unknown, within: 0.1))
+        XCTAssertFalse(try isRegistered(unknown), "nor added by opening it")
+
+        _ = try fixture.run(inside + [register, "-f", unknown])
+        XCTAssertNotEqual(try fixture.run(inside + [tool, "register", unknown]).status, 0)
+        XCTAssertFalse(try isRegistered(unknown))
+
+        // The same, outside.
+        for app in [known, unknown] {
+            for way in ways {
+                if app == unknown { unregister(app) }
+                let result = try fixture.run(way + [app])
+                XCTAssertEqual(result.status, 0, result.output)
+                XCTAssertTrue(started(app, within: 15), "\(way) \(app)")
+                try FileManager.default.removeItem(atPath: ran(app))
+                usleep(500_000)  // it has ended
+            }
+        }
+        for add in [[register, "-f"], [tool, "register"]] {
+            unregister(unknown)
+            XCTAssertFalse(try isRegistered(unknown))
+            let result = try fixture.run(add + [unknown])
+            XCTAssertEqual(result.status, 0, result.output)
+            XCTAssertTrue(try isRegistered(unknown))
+        }
+    }
+
+    private var madeUpName: String { "test.cortland.\((fixture.root as NSString).lastPathComponent)" }
+
+    private func build(_ name: String, _ source: String, frameworks: [String]) throws -> String {
+        let tool = fixture.root + "/" + name
+        try fixture.write(source, to: tool + ".m")
+        let built = try fixture.run(["/usr/bin/cc", "-w", "-fobjc-arc"] + frameworks.flatMap { ["-framework", $0] } + ["-o", tool, tool + ".m"])
+        XCTAssertEqual(built.status, 0, built.output)
+        return tool
+    }
+
+    private func appears(_ path: String, within seconds: TimeInterval) -> Bool {
+        let deadline = Date() + seconds
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: path) { return true }
+            usleep(50_000)
+        }
+        return false
+    }
+
+    func testNoJobStartsOrStops() throws {
+        let label = madeUpName, ran = fixture.root + "/job.ran", plist = fixture.root + "/job.plist"
+        let domain = "gui/\(getuid())", launchctl = "/bin/launchctl"
+        let inside = ["/usr/bin/sandbox-exec", "-p", fixture.sandbox().profile]
+        try fixture.write("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict>
+        <key>Label</key><string>\(label)</string>
+        <key>ProgramArguments</key><array><string>/usr/bin/touch</string><string>\(ran)</string></array>
+        </dict></plist>
+        """, to: plist)
+        // launchd takes a new job from any program, unlike a start or a stop.
+        let submit = try build("submit", """
+        #import <Foundation/Foundation.h>
+        #import <ServiceManagement/ServiceManagement.h>
+        int main(int count, char **names) { @autoreleasepool {
+            NSDictionary *job = @{@"Label": @(names[1]), @"ProgramArguments": @[@"/usr/bin/touch", @(names[2])], @"RunAtLoad": @YES};
+            return !SMJobSubmit(kSMDomainUserLaunchd, (__bridge CFDictionaryRef)job, NULL, NULL);
+        } }
+        """, frameworks: ["Foundation", "ServiceManagement"])
+        func remove(_ label: String) { _ = try? fixture.run([launchctl, "bootout", "\(domain)/\(label)"]) }
+        defer { ["", ".submitted", ".program"].forEach { remove(label + $0) } }
+        func isLoaded(_ label: String) throws -> Bool { try fixture.run([launchctl, "print", "\(domain)/\(label)"]).status == 0 }
+
+        let loaded = try fixture.run([launchctl, "bootstrap", domain, plist])
+        XCTAssertEqual(loaded.status, 0, loaded.output)
+        let copy = fixture.root + "/launchctl"
+        try FileManager.default.copyItem(atPath: launchctl, toPath: copy)
+        let start = ["kickstart", "\(domain)/\(label)"], stop = ["bootout", "\(domain)/\(label)"]
+        let add = ["submit", "-l", label + ".submitted", "--", "/usr/bin/touch", ran]
+        for command in [start, stop, add] {
+            let result = try fixture.run(inside + [launchctl] + command)
+            XCTAssertNotEqual(result.status, 0, "\(command)")
+            XCTAssertTrue(result.output.contains("Operation not permitted"), result.output)
+            XCTAssertNotEqual(try fixture.run(inside + [copy] + command).status, 0, "a copy: \(command)")
+        }
+        XCTAssertNotEqual(try fixture.run(inside + [submit, label + ".program", ran]).status, 0)
+        XCTAssertFalse(appears(ran, within: 2))
+        XCTAssertTrue(try isLoaded(label))
+        XCTAssertFalse(try isLoaded(label + ".submitted"))
+        XCTAssertFalse(try isLoaded(label + ".program"))
+        // These only list: macOS starts none of them in a sandbox.
+        for command in [["/usr/bin/crontab", "-l"], ["/usr/bin/at", "-l"], ["/usr/bin/atq"]] {
+            let result = try fixture.run(inside + command)
+            XCTAssertNotEqual(result.status, 0, "\(command)")
+            XCTAssertTrue(result.output.contains("Operation not permitted"), result.output)
+        }
+
+        // The same, outside.
+        for command in [[launchctl] + start, [launchctl] + add, [submit, label + ".program", ran]] {
+            let result = try fixture.run(command)
+            XCTAssertEqual(result.status, 0, result.output)
+            XCTAssertTrue(appears(ran, within: 15), "\(command)")
+            remove(label + ".submitted")  // launchd starts it again when it ends
+            usleep(500_000)
+            try? FileManager.default.removeItem(atPath: ran)
+        }
+        XCTAssertEqual(try fixture.run([launchctl] + stop).status, 0)
+        XCTAssertFalse(try isLoaded(label))
+    }
+
+    /// Outside, macOS would ask the person before the first event to an app. So
+    /// this asks macOS only whether it would, which shows the app can be reached.
+    func testNoAppIsSentAppleEvents() throws {
+        let app = try makeApp("target"), ask = try build("ask", """
+        #import <Foundation/Foundation.h>
+        #import <CoreServices/CoreServices.h>
+        int main(int count, char **names) { @autoreleasepool {
+            NSAppleEventDescriptor *app = [NSAppleEventDescriptor descriptorWithProcessIdentifier:atoi(names[1])];
+            printf("%d\\n", (int)AEDeterminePermissionToAutomateTarget(app.aeDesc, 'TEST', 'run ', false));
+        } }
+        """, frameworks: ["Foundation", "CoreServices"])
+        let program = app + "/Contents/MacOS/target", ready = fixture.root + "/ready"
+        try fixture.write("""
+        #import <AppKit/AppKit.h>
+        int main(void) { @autoreleasepool {
+            NSApplication *app = NSApplication.sharedApplication;
+            [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:NO block:^(NSTimer *timer) { fclose(fopen("\(ready)", "w")); }];
+            [NSTimer scheduledTimerWithTimeInterval:60 repeats:NO block:^(NSTimer *timer) { exit(0); }];
+            [app run];
+        } }
+        """, to: program + ".m")
+        for command in [["/usr/bin/cc", "-w", "-fobjc-arc", "-framework", "AppKit", "-o", program, program + ".m"],
+                        ["/bin/rm", program + ".m"], ["/usr/bin/codesign", "-f", "-s", "-", app]] {
+            let made = try fixture.run(command)
+            XCTAssertEqual(made.status, 0, made.output)
+        }
+        let target = Process()
+        target.executableURL = URL(fileURLWithPath: program)
+        try target.run()
+        defer {
+            target.terminate()
+            target.waitUntilExit()
+            _ = try? fixture.run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", "-u", app])
+        }
+        XCTAssertTrue(appears(ready, within: 15))
+
+        let inside = ["/usr/bin/sandbox-exec", "-p", fixture.sandbox().profile], pid = String(target.processIdentifier)
+        XCTAssertEqual(try fixture.run([ask, pid]).output, "-1744\n", "it would ask the person")
+        let denied = try fixture.run(inside + [ask, pid]).output
+        XCTAssertEqual(denied, "-600\n", "no such app")
+        // If that failed, this would put the question on the person's screen.
+        guard denied == "-600\n" else { return }
+        let told = try fixture.run(inside + ["/usr/bin/osascript", "-e", "tell application \"\(app)\" to «event TESTrun »"])
+        XCTAssertNotEqual(told.status, 0)
+        XCTAssertTrue(told.output.contains("(-600)"), told.output)
+        try assertWorks("test \"$(osascript -e 'do shell script \"echo x\"')\" = x")
+    }
+
+    func testPreferencesCannotBeChanged() throws {
+        let domain = madeUpName, defaults = "/usr/bin/defaults"
+        let inside = ["/usr/bin/sandbox-exec", "-p", fixture.sandbox().profile]
+        let saved = String(cString: getpwuid(getuid()).pointee.pw_dir) + "/Library/Preferences/\(domain).plist"
+        defer {
+            _ = try? fixture.run([defaults, "delete", domain])
+            usleep(1_500_000)  // macOS saves it, empty, a moment later
+            try? FileManager.default.removeItem(atPath: saved)
+        }
+        func value(_ domain: String) throws -> String { try fixture.run([defaults, "read", domain, "key"]).output }
+        for way in [[], ["-currentHost"]] {
+            let result = try fixture.run(inside + [defaults] + way + ["write", domain, "key", "inside"])
+            XCTAssertNotEqual(result.status, 0)
+            XCTAssertTrue(result.output.contains("Could not write domain"), result.output)
+        }
+        XCTAssertFalse(try value(domain).contains("inside"))
+        let result = try fixture.run([defaults, "write", domain, "key", "outside"])
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertEqual(try value(domain), "outside\n")
+
+        // A property list in the workspace is only a file, as for a build script.
+        let file = fixture.workspace + "/Info.plist"
+        let written = try fixture.run(inside + [defaults, "write", file, "key", "inside"])
+        XCTAssertEqual(written.status, 0, written.output)
+        XCTAssertEqual(try value(file), "inside\n")
+    }
+
+    func testNoShortcutRuns() throws {
+        let command = ["/usr/bin/shortcuts", "run", madeUpName]
+        let denied = try fixture.run(["/usr/bin/sandbox-exec", "-p", fixture.sandbox().profile] + command)
+        XCTAssertNotEqual(denied.status, 0)
+        XCTAssertTrue(denied.output.contains("Operation not permitted"), denied.output)
+        let missing = try fixture.run(command)
+        XCTAssertTrue(missing.output.contains("find shortcut"), "it looked for it: \(missing.output)")
+    }
+
     func testTheNetwork() throws {
         // Listening is enough: connections wait to be accepted.
         let tcp = socket(AF_INET, SOCK_STREAM, 0)

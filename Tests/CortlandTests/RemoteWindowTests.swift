@@ -1320,6 +1320,8 @@ final class RemoteWindowTests: XCTestCase {
             XCTAssertEqual(refusal(["action": .string(action)]), "Not available in remote windows: files live on box.")
         }
         XCTAssertNotNil(refusal(["action": .string("pane_split"), "worktree": .string("topic")]))
+        XCTAssertEqual(refusal(["action": .string("open_url"), "url": .string("https://example.com")]),
+                       "Not available in remote windows: the link is from a program on box.")
         for action in ["pane_split", "new_tab", "pane_read", "pane_close", "pane_focus"] {
             XCTAssertNil(refusal(["action": .string(action)]))
         }

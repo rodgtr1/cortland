@@ -717,6 +717,8 @@ while True:
             try turn(lead, of: window, in: checkout) { try put("x\n", "Jenkinsfile", in: checkout) }
             try FileManager.default.removeItem(at: checkout.appendingPathComponent("Jenkinsfile"))
         }
+        // Its second look runs git in the background.
+        XCTAssertTrue(try listen(window) { shown(window, lead).count == 1 })
         window.center.disconnect()
         close(window.fd)
         let roots = { try (self.entry(lead)?["risk"]?.objectValue?["warnings"]?.arrayValue ?? [])

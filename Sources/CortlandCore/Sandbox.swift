@@ -196,6 +196,17 @@ public struct Sandbox: Sendable {
         // outside would run.
         for path in Set(agentFoldersInHome + agentConfigFolders).sorted() { lines.append("(deny file-write-create (literal \(Self.quoted(path))))") }
         lines.append("(deny mach-lookup (global-name-regex #\"\(Self.keychainServices)\"))")
+        // Launch Services starts apps outside the sandbox, whatever asks it to
+        // (`open`, NSWorkspace, AppleScript), and its database says which app opens what.
+        lines.append("(deny lsopen)")
+        lines.append("(deny mach-lookup (global-name \"com.apple.lsd.modifydb\"))")
+        // Nor may another program be made to do it: by Apple Events, by preferences
+        // it obeys, by a shortcut, or by launchd. macOS itself refuses new jobs,
+        // `at`, `crontab` and Automator in a sandbox, but launchctl would still
+        // start and stop the jobs there are. Nothing else may ask launchd that.
+        lines.append("(deny appleevent-send)")
+        lines.append("(deny user-preference-write)")
+        lines.append("(deny process-exec* (literal \"/bin/launchctl\") (literal \"/usr/bin/shortcuts\"))")
         // Only what this sandbox started can be stopped from in here. Another
         // sandbox isn't the same one, even with the same rules: not another
         // pane's in this folder, nor this pane's checks.

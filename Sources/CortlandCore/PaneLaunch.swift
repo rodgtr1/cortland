@@ -276,7 +276,8 @@ public enum PaneLaunch {
     }
 
     /// The shims only sandboxed panes and their checks have on PATH: `swift`,
-    /// whose own sandbox can't start inside Cortland's.
+    /// whose own sandbox can't start inside Cortland's, and `open`, which gives
+    /// web links to Cortland.
     public static func sandboxShimDirectoryPath(home: String) -> String {
         (home as NSString).appendingPathComponent(".config/cortland/sandbox-shims")
     }
@@ -756,6 +757,8 @@ public enum PaneLaunch {
         // shell integration and `workerLaunchScript` put this before them.
         let shims = sandboxShimDirectoryPath(home: home)
         environment.append("CORTLAND_SANDBOX_SHIM_DIR=\(shims)")
+        // Not when the person passes in their own (`[sandbox] env`).
+        if !environment.contains(where: { $0.hasPrefix("BROWSER=") }) { environment.append("BROWSER=\(shims)/open") }
         environment = environment.map { $0.hasPrefix("PATH=") ? "PATH=\(shims):\($0.dropFirst(5))" : $0 }
         // sandbox-exec names the program by its path, so "-zsh" can't say it's a login shell.
         let login = login && shellsWithLoginFlag.contains((plan.executable as NSString).lastPathComponent) ? ["-l"] : []

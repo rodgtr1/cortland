@@ -1778,6 +1778,14 @@ extension DaemonServer {
              "focus_attention":
             forwardToWindow(client, request: root, callerPane: callerPaneId)
 
+        case "open_url":
+            guard root["url"]?.stringValue != nil else { invalid(); return }
+            guard let window = windowClient, !window.closed else {
+                replyControl(client, ipcFail(WebLink.noWindow, noWindow: true))
+                return
+            }
+            forwardToWindow(client, request: root, callerPane: callerPaneId)
+
         default:
             replyControl(client, ipcFail("Unknown command: \(action)"))
         }

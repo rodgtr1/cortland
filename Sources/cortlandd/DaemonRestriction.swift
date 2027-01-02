@@ -93,6 +93,9 @@ extension DaemonServer {
         func refuse(_ why: String) -> Result<[String: JSONValue], SandboxCaller.Refusal> { .failure(.init(why)) }
         guard let caller = sandboxedCaller(client) else { return refuse(SandboxCaller.unknownPane(action)) }
         if SandboxCaller.refusedActions.contains(action) { return refuse(SandboxCaller.refusal(action)) }
+        if action == "open_url", let refusal = SandboxCaller.linkRefusal(request["url"]?.stringValue ?? "", from: caller.sandbox) {
+            return .failure(refusal)
+        }
         var req = request
         for field in Self.ignoredFields { req.removeValue(forKey: field) }
         // On a pane_close, the window's "even alone in its tab".
