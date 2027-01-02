@@ -288,7 +288,7 @@ while True:
         throw DaemonTestError("timed out waiting until \(what)")
     }
 
-    private func pane(sandboxRoot: String?, network: Bool = true) throws -> String {
+    private func pane(sandboxRoot: String?, network: Bool = true, hosts: [String]? = nil) throws -> String {
         let id = UUID().uuidString.lowercased()
         try fixture.makeFolder(fixture.root + "/" + id)
         var meta: [String: JSONValue] = ["paneId": .string(id)]
@@ -298,6 +298,10 @@ while True:
                         "sandboxRules": .array([(sandboxRoot, "rw"), (sandboxRoot + "/.git/config", "ro")].map {
                             .object(["path": .string($0.0), "mode": .string($0.1)])
                         })]) { $1 }
+            if let hosts {
+                meta["sandboxHosts"] = .array(hosts.map(JSONValue.string))
+                meta["sandboxProxyName"] = .string(Sandbox.ProxyAccess.newName())
+            }
         }
         try client.send(.spawn(SpawnRequest(
             sessionId: id, program: "/usr/bin/python3",
@@ -445,6 +449,20 @@ while True:
         XCTAssertTrue(try error(boxed, ["action": "new_tab", "cwd": fixture.home]).contains("only inside its own workspace"))
         XCTAssertTrue(try error(boxed, ["action": "pane_split", "pane_id": boxed, "direction": "right", "cwd": fixture.home])
             .contains("only inside its own workspace"))
+    }
+
+    /// Links by who asks, and as far as the window.
+    func testLinksGoWhereThePaneMay() throws {
+        func open(_ pane: String, _ link: String) throws -> String { try error(pane, ["action": "open_url", "url": link]) }
+        let limited = try pane(sandboxRoot: fixture.workspace, hosts: ["example.com"])
+        for pane in [plain, boxed, limited] { XCTAssertEqual(try open(pane, "https://example.com/"), WebLink.noWindow) }
+        XCTAssertEqual(try open(offline, "https://example.com/"), "Not allowed from an offline pane: open_url")
+        for (link, named) in [("https://other.test/", "other.test:443"), ("https://example.com:8443/", "example.com:8443")] {
+            let refusal = try open(limited, link)
+            XCTAssertTrue(refusal.contains("\(named) isn't one"), refusal)
+        }
+        XCTAssertEqual(try open(boxed, "file:///etc/hosts"), WebLink.refusal)
+        XCTAssertEqual(try error(plain, ["action": "open_url"]), "Invalid arguments for command: open_url")
     }
 
     /// cortlandd hands a new tab's command line to the window as it came.

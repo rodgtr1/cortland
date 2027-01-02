@@ -91,6 +91,16 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         daemonOwnsTasks && daemonTaskIDs.contains(taskID)
     }
     private var applyingDaemonState = false
+    /// Opens a link for `open_url`, and says why if it can't. Tests stand in for it.
+    var openInBrowser: (URL, @escaping @Sendable (String?) -> Void) -> Void = { url, done in
+        guard let browser = URL(string: "https://example.com").flatMap({ NSWorkspace.shared.urlForApplication(toOpen: $0) }) else {
+            done("no app on this Mac opens web links")
+            return
+        }
+        NSWorkspace.shared.open([url], withApplicationAt: browser, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            done(error?.localizedDescription)
+        }
+    }
     /// The pane whose request cortlandd forwarded, while it's carried out.
     private(set) var forwardedCaller: UUID?
 
@@ -663,6 +673,8 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
             handleAgentSummary(paneID: target, sandboxedCaller: sandboxedCaller, completion: completion)
         case .focusAttention:
             handleFocusAttention(completion: completion)
+        case .openURL(let link):
+            handleOpenURL(link, completion: completion)
         case .paneCurrent(let requestedPaneID):
             var paneID: UUID?
             if let requestedPaneID {
@@ -1444,9 +1456,10 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
     }
 
     /// Why a remote window can't do what its host's cortlandd asks: it would
-    /// use this Mac's files. Nil when it can.
+    /// use this Mac's files or browser. Nil when it can.
     static func remoteRefusal(_ request: [String: JSONValue], on host: String) -> String? {
         let action = request["action"]?.stringValue ?? ""
+        if action == "open_url" { return "Not available in remote windows: the link is from a program on \(host)." }
         let usesFiles = action.hasPrefix("worktree_") || action == "verify_run"
             || action == "show_diff" || (action == "pane_split" && request["worktree"]?.stringValue?.isEmpty == false)
         return usesFiles ? "Not available in remote windows: files live on \(host)." : nil
@@ -1750,6 +1763,22 @@ final class AutomationCoordinator: NSObject, IPCServerDelegate {
         var result = IPCResult()
         result.paneID = next?.uuidString.lowercased() ?? ""
         completion(IPCResponse(result: result))
+    }
+
+    /// `open_url`: the link goes to the browser by name, so it can't start
+    /// another app that says it opens some of them.
+    private func handleOpenURL(_ link: String, completion: @escaping @Sendable (IPCResponse) -> Void) {
+        guard let url = WebLink.parse(link) else {
+            completion(IPCResponse(ok: false, error: WebLink.refusal))
+            return
+        }
+        guard host != nil else {
+            completion(IPCResponse(ok: false, error: WebLink.noWindow))
+            return
+        }
+        openInBrowser(url) { error in
+            completion(IPCResponse(ok: error == nil, error: error.map { "Couldn't open the link: \($0)" }))
+        }
     }
 
     private func handlePaneCurrent(paneID: UUID?, sandboxedCaller: SandboxedCaller?, completion: @escaping @Sendable (IPCResponse) -> Void) {

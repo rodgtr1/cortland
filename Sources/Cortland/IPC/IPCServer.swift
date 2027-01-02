@@ -55,6 +55,8 @@ nonisolated struct IPCCommand: Codable, Sendable {
     var accepted: Bool? = nil
     /// `approval_resolve`: optional remember scope ("none", "file", "folder", "session").
     var remember: String? = nil
+    /// `open_url`: the link.
+    var url: String? = nil
     /// A pane's new name for `pane_rename`, or the new pane's for `pane_split`.
     let name: String?
     /// `pane_split`: the new pane reports to the pane the request came from.
@@ -75,7 +77,7 @@ nonisolated struct IPCCommand: Codable, Sendable {
     var wait: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, name, report, task, role, brief, headless, wait, accepted, remember, sandbox, exec
+        case action, path, old, new, cwd, direction, focus, command, text, key, source, lines, since, status, match, format, worktree, force, type, backlog, telemetry, name, report, task, role, brief, headless, wait, accepted, remember, sandbox, exec, url
         case approvalID = "id"
         case sandboxNetwork = "sandbox_network"
         case doneWhen = "done_when"
@@ -91,6 +93,7 @@ nonisolated struct IPCCommand: Codable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         action = try c.decode(String.self, forKey: .action)
         path = try c.decodeIfPresent(String.self, forKey: .path)
+        url = try c.decodeIfPresent(String.self, forKey: .url)
         old = try c.decodeIfPresent(String.self, forKey: .old)
         new = try c.decodeIfPresent(String.self, forKey: .new)
         cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
@@ -500,6 +503,8 @@ nonisolated enum IPCCommandType {
     case agentSummary(paneID: PaneRef?)
     /// Raise the window on the next agent that needs the person.
     case focusAttention
+    /// Open a web link in the person's browser.
+    case openURL(String)
     case paneCurrent(paneID: PaneRef?)
     case paneSplit(paneID: PaneRef, direction: SplitDirection, cwd: String?, command: [String]?, focus: Bool, worktree: String?, name: String?, report: Bool = false,
                    sandbox: Bool? = nil, sandboxNetwork: Bool? = nil)
@@ -614,6 +619,9 @@ nonisolated enum IPCCommandType {
             return .command(.agentSummary(paneID: nil))
         case "focus_attention":
             return .command(.focusAttention)
+        case "open_url":
+            guard let url = command.url else { return .invalidArguments }
+            return .command(.openURL(url))
         case "pane_current":
             if let rawPaneID = command.paneID {
                 guard let paneID = PaneRef(rawPaneID) else { return .invalidArguments }
