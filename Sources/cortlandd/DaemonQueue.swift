@@ -667,7 +667,7 @@ extension DaemonServer {
         func annotated(_ it: QueueItem, body: Bool) -> [String: JSONValue] {
             var o = Queue.toJSON(it, body: body)
             o["file"] = .string(Queue.itemPath(qdir, it.id))
-            // The worker's and reviewer's panes, for Go to pane, Go to reviewer, Answer, and Open tab.
+            // The worker's and reviewer's panes, for Go to pane, Go to reviewer, Answer, and Open.
             let pane = queueWorkerPane(it)
             if !pane.isEmpty { o["pane"] = .string(pane) }
             let reviewerPane = queueReviewerPane(it)
@@ -679,6 +679,11 @@ extension DaemonServer {
                 var why = Queue.unreadyBlocker(it)
                 if why.isEmpty { why = queueUnreadyLiveError(it.id) }
                 if why.isEmpty { o["unready"] = .bool(true) } else { o["unready_note"] = .string(why) }
+            }
+            // Resume: its worker's session is gone and it can carry on; else why not.
+            if it.state == .review || it.state == .blocked {
+                let why = queueResumeError(root, it, automatic: false)
+                if why.isEmpty { o["resumable"] = .bool(true) } else if pane.isEmpty { o["resume_note"] = .string(why) }
             }
             if it.state == .checking {
                 let wait = queueCheckWait(root, it.id)

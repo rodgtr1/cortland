@@ -128,8 +128,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The item the drawer shows, and whether it's read only (a past run).
     private(set) var drawerId: String? { didSet { if drawerId != oldValue { viewer?.close() } } }
     private(set) var drawerReadOnly = false
-    /// Set when the drawer opens to show evidence: it scrolls there once it has it.
-    private var drawerScrollsToEvidence = false
     /// The part of "How this was verified" just opened, to scroll into view.
     private var drawerReveals: String?
     private(set) var drawerItem: Object?
@@ -147,7 +145,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The click that opened the drawer, until the read it asked for is back.
     private struct DrawerOpening {
         let root, id: String
-        let readOnly, toEvidence, toAnswer: Bool
+        let readOnly, toAnswer: Bool
         let read: Int
     }
     private var drawerOpening: DrawerOpening?
@@ -159,6 +157,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var answerSlot: NSView?
     private var answerButtons: NSView?
     private var answerEdges: [NSLayoutConstraint] = []
+    /// The same for the open box of a correction (Overrule…), under the lead's answers.
+    private(set) var correctionBox: QueueAnswerBox?
+    private var correctionSlot: NSView?
+    private var correctionButtons: NSView?
+    private var correctionEdges: [NSLayoutConstraint] = []
     /// Set by a card's Answer…: the box takes the focus and comes into view.
     private var drawerGoesToAnswer = false
     /// The drawer's box about an unsent message: which item and pane it's for
@@ -192,6 +195,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var working: Set<String> = [] { didSet { onWork?() } }
     /// A rebuild waits for the press that's on.
     private var rebuildWaits = false
+    /// Change lead in the drawer's last ⋯ menu, for the leads once they're read.
+    private weak var changeLeadItem: NSMenuItem?
     /// The item whose Send back is reading or has its box open.
     private var sendingBack: String? { didSet { onWork?() } }
     /// What Preview update found for a unit whose PR someone else pushed to:
@@ -206,6 +211,21 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var previewing: Set<String> = [] { didSet { onWork?() } }
     /// Why a unit's preview failed, said on its card.
     private var previewProblems: [String: String] = [:]
+    /// Why a unit's Open PR, Update PR or Fix with an agent failed, and the step
+    /// it was for, by `tryKey`: said on its card and in its drawer.
+    private var failedTries: [String: (action: String, error: String)] = [:]
+    /// A Drop button: the drawer's, or a card's.
+    private struct DropPlace: Hashable {
+        let root, id: String
+        let inDrawer: Bool
+    }
+    /// The Drops clicked once: `armed` until the second click or `dropWait`,
+    /// then for a moment not, which says nothing was dropped.
+    private var drops: [DropPlace: (armed: Bool, click: Int)] = [:]
+    private var dropClicks = 0
+    /// How long Drop waits for its second click, and says that none came.
+    var dropWait: TimeInterval = 5
+    var dropLapsedTime: TimeInterval = 1.5
     /// How long a message that isn't an error stays; an error stays until the next one.
     var noticeLifetime: TimeInterval = 5
     private var noticeCount = 0
@@ -329,6 +349,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         model.onChange = { [weak self] in
             self?.onHeaderInfoChanged?()
             self?.settlePreview()
+            self?.settleTries()
             self?.rebuild()
         }
         model.onRefreshed = { [weak self] in
@@ -410,6 +431,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if let onPress { onPress(on) } else { model.setHeld(on) }
     }
 
+    func queueDrag() { model.holdOn() }
+
+    var queueCovers: [NSView] { isViewLoaded && !drawerOverlay.isHidden ? [drawerOverlay] : [] }
+
     /// Its drawer is open, or about to be.
     var hasDrawer: Bool { drawerId != nil || drawerWaiting != nil }
 
@@ -439,6 +464,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if isPart { parts = pageParts(wide: wide) } else { rebuildContent(wide: wide) }
 
         // Detail drawer (pinned top bar + scrollable body).
+        let wasHidden = drawerOverlay.isHidden
+        defer { if drawerOverlay.isHidden != wasHidden { view.window?.resetCursorRects() } }
         if drawerId != nil {
             drawerOverlay.isHidden = false
             if wide {
@@ -452,6 +479,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             rebuildDrawer(wide: wide)
         } else {
             placeAnswerBox(nil, wide: wide)
+            placeCorrectionBox(nil, wide: wide)
             drawerOverlay.isHidden = true
         }
         if isPart { onParts?() }
@@ -589,21 +617,37 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var lineColor: NSColor { isPanel ? AppTheme.raisedBorder : AppTheme.border }
     private func sectionRule() -> QueueDivider { isPanel ? QueueDivider(color: AppTheme.border) : QueueDivider() }
 
+    /// A new order's rows: the stacks or the loose items, which a drag moves among themselves.
+    private func dragLane() -> QueueDragLane {
+        let behind = isPanel ? AppTheme.raisedBackground : inTab ? AppTheme.windowBackground : AppTheme.sidebarBackground
+        return QueueDragLane(background: behind) { [weak self] key, before in
+            guard let self, let ids = QueuePanel.movedOrder(self.model.view, moving: key, before: before) else { return false }
+            self.model.reorder(ids) { [weak self] error in
+                if !error.isEmpty { self?.say(error, true) }
+            }
+            return true
+        }
+    }
+
     /// The tracks, then the loose items.
     private func stationViews(wide: Bool) -> [NSView] {
         var out: [NSView] = []
+        let stacks = dragLane(), items = dragLane()
         for (idx, t) in tracks.enumerated() {
             if wide && idx > 0 { out.append(sectionRule()) }
-            out.append(makeFullWidth(wide ? wideTrackView(t) : trackView(t)))
+            out.append(makeFullWidth(wide ? wideTrackView(t, in: stacks) : trackView(t, in: stacks)))
         }
         let loose = (model.view["loose"]?.arrayValue ?? []).compactMap(\.objectValue)
         guard !loose.isEmpty else { return out }
         if wide {
             if !out.isEmpty { out.append(sectionRule()) }
-            out.append(makeFullWidth(wideLooseView(loose)))
+            out.append(makeFullWidth(wideLooseView(loose, in: items)))
         } else {
             out.append(sectionHead("Loose items", wide: false, tip: "Items in no stack.", rule: sectionRule()))
-            for s in loose { out.append(stationWithFixes(s)) }
+            for s in loose {
+                let (row, title) = stationWithFixes(s)
+                out.append(makeFullWidth(QueueDragRow(QueuePanel.looseKey(s["id"]?.stringValue ?? ""), row, speaks: title, fills: false, in: items)))
+            }
         }
         return out
     }
@@ -763,11 +807,19 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     private func foldedRows(_ rows: [QueuePanel.FoldedRow], drafts: Int, names: Bool, wide: Bool) -> NSView {
+        let stacks = dragLane(), items = dragLane()
+        let units = (model.view["units"]?.arrayValue ?? []).compactMap(\.objectValue)
         var views: [NSView] = rows.map { row in
-            QueueFoldUI.row(row, wide: wide, lineColor: lineColor) { [weak self] in
+            let view = QueueFoldUI.row(row, wide: wide, lineColor: lineColor) { [weak self] in
                 guard let self, let item = row.item ?? self.drawerTarget(row.id) else { return }
                 self.openDrawer(item)
             }
+            let isStack = units.contains { $0["stack"]?.stringValue == row.id }
+            // Accepted work that only a card has isn't in the order.
+            guard isStack || units.contains(where: { $0["item"]?.stringValue == row.id }) else { return view }
+            view.cursor = .openHand
+            return QueueDragRow(isStack ? QueuePanel.stackKey(row.id) : QueuePanel.looseKey(row.id), view, speaks: view,
+                                in: isStack ? stacks : items)
         }
         if names, !rows.isEmpty {
             let line = NSView(), steps = QueueSteps()
@@ -1425,7 +1477,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         // So does CI that GitHub stopped: what happened, then what it means.
         // And what a fix's agent is at, under what it's fixing.
         let rerun = next["action"]?.stringValue == "rerun_ci", fixing = next["agent"] != nil
-        if (running || rerun || fixing) && meta.hasSuffix(" · \(headline)") { meta.removeLast(headline.count + 3) }
+        // And a conflict, with its files on hover.
+        let conflict = Self.conflictTip(next)
+        if (running || rerun || fixing || !conflict.isEmpty) && meta.hasSuffix(" · \(headline)") { meta.removeLast(headline.count + 3) }
         // Those have a line of their own below.
         let left = c["ready"]?.objectValue?["uncommitted"]?.arrayValue?.count ?? 0
         if left > 0 { meta = meta.replacingOccurrences(of: " · \(left) with uncommitted changes", with: "") }
@@ -1455,7 +1509,21 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             }
             views.append(QueueUI.vstack(lines, spacing: 4))
         }
-        if fixing { views.append(fixLines(c["id"]?.stringValue ?? "", next, wide: wide)) }
+        if fixing {
+            views.append(fixLines(c["id"]?.stringValue ?? "", next, wide: wide))
+        } else if !conflict.isEmpty {
+            views.append(mergeHeadline(next["merge"]?.objectValue ?? [:], wide: wide))
+        }
+        if role == "stack_ready", saysReason(next, wide: wide) {
+            views.append(QueueUI.label(next["reason"]?.stringValue ?? "", style: .secondary, wide: wide, color: AppTheme.secondaryText))
+        }
+        if let merge = Self.cardMerge(next) {
+            views.append(mergeHeadline(merge, wide: wide))
+            if let line = QueueMergeProgress(merge, wide: wide, now: model.now) { views.append(line) }
+        }
+        if role == "stack_ready", !rerun {
+            views += whyLines(c["id"]?.stringValue ?? "", next, in: model.root, beside: views, wide: wide)
+        }
         for beside in ["also", "update"] {
             if let p = next[beside]?.objectValue?["problem"]?.stringValue {
                 views.append(QueueUI.label(p, style: .secondary, wide: wide, color: AppTheme.warning))
@@ -1474,16 +1542,23 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 QueueUI.label($0, style: .secondary, wide: wide, color: AppTheme.warning)
             }, spacing: 4))
         }
+        let draft = QueueDraft(c["draft"]?.objectValue)
         if role == "blocked", let reply = QueueLeadAdvice(c["lead_advice"]?.objectValue)?.reply {
-            let heading = QueueUI.label("The lead proposes an answer", style: .heading, wide: wide, color: AppTheme.accent)
-            let body = QueueUI.label(reply.text, style: .body, wide: wide)
-            body.maximumNumberOfLines = 3
-            body.cell?.truncatesLastVisibleLine = true
-            views.append(makeFullWidth(QueueUI.callout(QueueUI.vstack([heading, body], spacing: 4), tone: AppTheme.accent)))
+            // An agent's newer draft, below, is what Answer… opens with.
+            if draft.shown == nil {
+                let heading = QueueUI.label("The lead proposes an answer", style: .heading, wide: wide, color: AppTheme.accent)
+                let body = QueueUI.label(reply.text, style: .body, wide: wide)
+                body.maximumNumberOfLines = 3
+                body.cell?.truncatesLastVisibleLine = true
+                views.append(makeFullWidth(QueueUI.callout(QueueUI.vstack([heading, body], spacing: 4), tone: AppTheme.accent)))
+            }
         } else if let n = ask["lead"]?.stringValue ?? c["lead_note"]?.stringValue, !n.isEmpty {
             views.append(ask.isEmpty ? QueueUI.label("Lead: \(n)", style: .body, wide: wide) : leadNoteView(n, c, inDrawer: false, wide: wide))
         }
-        if role == "blocked" { views += draftViews(QueueDraft(c["draft"]?.objectValue), wide: wide) }
+        if role == "blocked" { views += draftViews(draft, wide: wide) }
+        if waitsAtPrompt(c) {
+            views.append(QueueUI.label("Answer it in the worker's pane: an approval or a menu takes a key there.", style: .body, wide: wide))
+        }
         if role == "stack_ready" {
             let id = c["id"]?.stringValue ?? ""
             views += previewLines(id, wide: wide)
@@ -1496,10 +1571,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             for d in (c["drafts"]?.arrayValue ?? []).compactMap(\.objectValue) {
                 let did = d["id"]?.stringValue ?? ""
                 views.append(QueueUI.label("\(did) · \(d["fix_label"]?.stringValue ?? "") · \(d["timing"]?.stringValue ?? "")", style: .secondary, wide: wide))
-                views.append(QueueUI.hstack([
+                views.append(makeFullWidth(QueueUI.buttons([
                     readyButton("Mark ready", did, state: "draft", wide: wide),
-                    queueButton("Drop", wide: wide) { [weak self] in self?.act("queue_drop", did) },
-                ]))
+                    dropButton(DropPlace(root: model.root, id: did, inDrawer: false), wide: wide),
+                ])))
             }
         }
         let stack = QueueUI.vstack(views, spacing: 8)
@@ -1677,9 +1752,171 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let color = agentAtWork(unit, next) ? AppTheme.primaryText : QueueAgentLine.color(tone: next["tone"]?.stringValue ?? "")
         let headline = QueueUI.label(next["headline"]?.stringValue ?? "", style: .body, wide: wide, weight: .semibold, color: color)
         headline.identifier = NSUserInterfaceItemIdentifier("queueNextHeadline")
+        let conflict = Self.conflictTip(next)
+        if !conflict.isEmpty { headline.toolTip = conflict }
+        let dot = next["tone"]?.stringValue == "run" ? [QueueDotView(dot: "filled", role: "running", size: 8, pulses: true)] : []
         let line = QueueAgentLine(next, live: model.fixAgent(unit), wide: wide, now: model.now)
         shownFixes.append((unit, next, line))
-        return QueueUI.vstack([headline] + [line].compactMap { $0 }, spacing: 3)
+        return QueueUI.vstack([dot.isEmpty ? headline : QueueUI.hstack(dot + [headline], spacing: 5)] + [line].compactMap { $0 }, spacing: 3)
+    }
+
+    // MARK: - The merge check
+
+    /// The files of a conflict that the next step's headline already says, for its tooltip; else empty.
+    private static func conflictTip(_ next: Object) -> String {
+        guard let merge = next["merge"]?.objectValue, merge["state"]?.stringValue == "conflict",
+              merge["headline"] == next["headline"] else { return "" }
+        return mergeTip(merge)
+    }
+
+    /// Each file in conflict, or with none why it's as it is.
+    private static func mergeTip(_ merge: Object) -> String {
+        let files = (merge["files"]?.arrayValue ?? []).compactMap { $0.objectValue?["line"]?.stringValue }.map { "\u{2022} \($0)" }
+        return (files.isEmpty ? [merge["reason"]?.stringValue ?? ""] : files).joined(separator: "\n")
+    }
+
+    /// The merge check, when its card says it: while it waits or runs, or with something to act on
+    /// that the headline doesn't say. With the PR open, only one that failed.
+    private static func cardMerge(_ next: Object) -> Object? {
+        guard let merge = next["merge"]?.objectValue, conflictTip(next).isEmpty else { return nil }
+        let state = merge["state"]?.stringValue ?? ""
+        if next["status"]?.stringValue == "published" { return state == "failed" ? merge : nil }
+        let unfinished = state == "unchecked" && !(merge["checked_at"]?.stringValue ?? "").isEmpty
+        return unfinished || ["checking", "waiting", "conflict", "failed", "unknown"].contains(state) ? merge : nil
+    }
+
+    /// Whether a card has its next step's reason: not with the PR open, nor in
+    /// the sidebar beside a button, nor where it only says "not on a PR yet" again.
+    private func saysReason(_ next: Object, wide: Bool) -> Bool {
+        let status = next["status"]?.stringValue ?? "", hasButton = !(next["label"]?.stringValue ?? "").isEmpty
+        if (next["reason"]?.stringValue ?? "").isEmpty || status == "published" { return false }
+        return !hasButton || (wide && status != "not_published")
+    }
+
+    /// The merge check's headline on a card, in one line, with the rest on hover.
+    private func mergeHeadline(_ merge: Object, wide: Bool) -> NSView {
+        let l = QueueUI.label(merge["headline"]?.stringValue ?? "", style: .secondary, wide: wide, weight: .medium,
+                              color: QueueAgentLine.color(tone: merge["tone"]?.stringValue ?? ""),
+                              wraps: merge["state"]?.stringValue != "conflict")
+        l.toolTip = Self.mergeTip(merge)
+        return l
+    }
+
+    /// The merge check's own button, never the filled one; none when the next step does the same.
+    private func mergeButtons(_ step: Object, in root: String, wide: Bool) -> [NSView] {
+        let unit = step["id"]?.stringValue ?? "", next = step["next"]?.objectValue ?? [:]
+        let merge = next["merge"]?.objectValue ?? [:]
+        let action = merge["action"]?.stringValue ?? "", label = merge["label"]?.stringValue ?? ""
+        let nextAction = next["action"]?.stringValue ?? "", fixes = ["start_fix", "go_to_agent"]
+        // A fix whose agent is open is the same one.
+        guard action != nextAction, !(fixes.contains(action) && fixes.contains(nextAction)) else { return [] }
+        switch action {
+        case "check", "cancel":
+            let b = queueButton(label, wide: wide) { [weak self] in self?.checkMerge(unit, merge, in: root) }
+            b.isEnabled = !isWorking("queue_merge_check", unit)
+            if action == "check" {
+                b.toolTip = "Run the checks on the accepted commit and \(merge["target_branch"]?.stringValue ?? "") combined, "
+                    + "in a checkout of their own. Moves no branch, and pushes and merges nothing."
+            }
+            return [b]
+        case "refresh":
+            return [refreshButton(unit, label, in: root, wide: wide)]
+        case "start_fix":
+            return [fixButton(unit, title: step["title"]?.stringValue ?? unit, in: root, wide: wide)]
+        case "go_to_agent":
+            guard let pane = UUID(uuidString: merge["pane"]?.stringValue ?? "") else { return [] }
+            return [queueButton(label, wide: wide) { [weak self] in self?.delegate?.queuePanel(goToPane: pane) }]
+        default:
+            return []
+        }
+    }
+
+    /// Starts the merge check, or stops the one that waits or runs. Nothing is pushed or merged.
+    private func checkMerge(_ unit: String, _ merge: Object, in root: String) {
+        let stops = merge["action"]?.stringValue == "cancel"
+        var r: [String: Any] = ["action": "queue_merge_check", "id": unit]
+        if stops { r["cancel"] = true }
+        requestOnce(r, in: root) { [weak self] ok, res, error in
+            guard let self else { return }
+            if !ok {
+                self.say(error, true)
+            } else if !stops {
+                self.say(res["started"]?.boolValue == false ? res["candidate"]?.objectValue?["headline"]?.stringValue ?? ""
+                    : "Checking it with \(merge["target_branch"]?.stringValue ?? ""). Nothing is pushed or merged.", false)
+            }
+            self.rebuild()
+        }
+        rebuild()
+    }
+
+    // MARK: - The drawer's PR section
+
+    /// Where the item's accepted work stands and why, what the merge check
+    /// says, and their buttons. `filled`: its next step may be the filled one.
+    private func prSection(_ step: Object, filled: Bool, wide: Bool) -> NSView {
+        let unit = step["id"]?.stringValue ?? "", next = step["next"]?.objectValue ?? [:]
+        let view = step["integration"]?.objectValue ?? [:], merge = next["merge"]?.objectValue ?? [:]
+        func list(_ o: Object?, _ k: String) -> [Object] { (o?[k]?.arrayValue ?? []).compactMap(\.objectValue) }
+        func get(_ o: Object?, _ k: String) -> String { o?[k]?.stringValue ?? "" }
+        func say(_ text: String, _ color: NSColor = AppTheme.secondaryText) -> [NSView] {
+            text.isEmpty ? [] : [QueueUI.label(text, style: .secondary, wide: wide, color: color)]
+        }
+        func link(_ text: String, _ url: String, _ color: NSColor) -> [NSView] {
+            guard !text.isEmpty, let u = URL(string: url), !url.isEmpty else { return say(text, color) }
+            return [QueueUI.pressable(text, style: .secondary, wide: wide, color: color) { [weak self] in self?.openURL(u) }]
+        }
+
+        let pr = next["pr"]?.objectValue, onto = get(next, "onto")
+        let branch = pr == nil ? get(view["accepted"]?.objectValue, "branch") : get(pr, "branch")
+        var top = link([get(pr, "label"), branch, onto.isEmpty ? "" : "onto \(onto)"].filter { !$0.isEmpty }.joined(separator: " · "),
+                       get(pr, "url"), AppTheme.primaryText)
+        top.append(fixLines(unit, next, wide: wide))
+        top += say(get(next, "reason"))
+        for r in list(next, "remains") {
+            top += say("\u{2022} \(get(r, "line"))", get(r, "in") == "not_accepted" ? AppTheme.secondaryText : AppTheme.warning)
+        }
+        top += whyLines(unit, next, in: drawerRoot, whole: true, wide: wide)
+        for beside in ["also", "update"] { top += say(get(next[beside]?.objectValue, "problem"), AppTheme.warning) }
+
+        var ci: [NSView] = []
+        for c in list(next["ci"]?.objectValue, "checks") {
+            let color = ["fail": AppTheme.warning, "pass": AppTheme.primaryText][get(c, "state")] ?? AppTheme.secondaryText
+            ci += link("\u{2022} \(get(c, "name")): \(get(c, "summary"))", get(c, "url"), color)
+        }
+        if !ci.isEmpty {
+            ci.insert(QueueUI.label("GitHub checks", style: .secondary, wide: wide, weight: .medium, color: AppTheme.secondaryText), at: 0)
+        }
+
+        var tried: [NSView] = []
+        if !get(merge, "headline").isEmpty, get(merge, "headline") != get(next, "headline") {
+            tried.append(QueueUI.label(get(merge, "headline"), style: .body, wide: wide, weight: .medium,
+                                       color: QueueAgentLine.color(tone: get(merge, "tone"))))
+        }
+        if let line = QueueMergeProgress(merge, wide: wide, now: model.now) { tried.append(line) }
+        for f in list(merge, "files") { tried += say("\u{2022} \(get(f, "line"))", AppTheme.warning) }
+        for c in list(merge, "checks") {
+            tried += say("\u{2022} \(get(c, "name")): \(get(c, "reason").isEmpty ? get(c, "state") : get(c, "reason"))", AppTheme.warning)
+        }
+        tried += say(get(merge, "reason")) + say(get(merge, "note"))
+
+        var end: [NSView] = []
+        if !drawerReadOnly {
+            // An update over someone else's push, to confirm.
+            if previewing.contains(unit) { end += say("Checking what's on its pull request\u{2026}") }
+            end += previewLines(unit, wide: wide)
+            let buttons = stepButtons(step, in: drawerRoot, filled: filled, wide: wide) + updateButtons(step, in: drawerRoot, wide: wide)
+                + mergeButtons(step, in: drawerRoot, wide: wide)
+            if !buttons.isEmpty { end.append(QueueUI.buttons(buttons)) }
+        }
+
+        let groups = [top, ci, tried, end].filter { !$0.isEmpty }.map { views in
+            let group = QueueUI.vstack(views, spacing: 4)
+            for v in views { v.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true }
+            return group
+        }
+        let body = QueueUI.vstack(groups, spacing: 10)
+        for g in groups { g.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true }
+        return drawerSection(get(view, "kind") == "stack" ? "Stack PR · \(get(view, "title"))" : "PR", content: [body], wide: wide)
     }
 
     private func agentAtWork(_ unit: String, _ next: Object) -> Bool {
@@ -1710,10 +1947,31 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return out
     }
 
-    private func previewButtons(_ preview: PushPreview, wide: Bool) -> [NSView] {
+    private func tryKey(_ unit: String, in root: String) -> String { "\(root)\n\(unit)" }
+
+    /// Why a unit's button is off, and why the last try failed, unless `views`
+    /// say it already. With its PR open, only a try that failed here, unless `whole`.
+    private func whyLines(_ unit: String, _ next: Object, in root: String, beside views: [NSView] = [], whole: Bool = false,
+                          wide: Bool) -> [NSView] {
+        func get(_ k: String) -> String { next[k]?.stringValue ?? "" }
+        let isOpen = !whole && get("status") == "published"
+        let failed = get("action") == "publishing" ? nil : failedTries[tryKey(unit, in: root)]
+        let problem = failed.map { "The last try failed: \($0.error)" } ?? (isOpen ? "" : get("problem"))
+        let said = views.flatMap(Self.texts)
+        func line(_ text: String, _ style: QueueTextStyle, _ color: NSColor) -> [NSView] {
+            text.isEmpty || said.contains { $0.contains(text) } ? [] : [QueueUI.label(text, style: style, wide: wide, color: color)]
+        }
+        return line(isOpen ? "" : get("note"), .body, AppTheme.primaryText) + line(problem, .secondary, AppTheme.warning)
+    }
+
+    private static func texts(_ v: NSView) -> [String] {
+        ((v as? NSTextField).map { [$0.stringValue] } ?? []) + v.subviews.flatMap(texts)
+    }
+
+    private func previewButtons(_ preview: PushPreview, in root: String, filled: Bool, wide: Bool) -> [NSView] {
         [
-            queueButton("Update PR", primary: true, wide: wide) { [weak self] in
-                self?.publish(["action": "queue_stack_pr", "id": preview.stack].merging(preview.expect) { $1 })
+            queueButton("Update PR", primary: filled, wide: wide) { [weak self] in
+                self?.publish(["action": "queue_stack_pr", "id": preview.stack].merging(preview.expect) { $1 }, in: root)
             },
             queueButton("Cancel", wide: wide) { [weak self] in
                 self?.pushPreview = nil
@@ -1752,7 +2010,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// The buttons of accepted work's next step itself, on its card and in its drawer.
-    private func stepButtons(_ c: Object, wide: Bool) -> [NSView] {
+    private func stepButtons(_ c: Object, in root: String, filled: Bool = true, wide: Bool) -> [NSView] {
         let id = c["id"]?.stringValue ?? ""
         var out: [NSView] = []
         let next = c["next"]?.objectValue ?? [:]
@@ -1762,50 +2020,71 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let preview = pushPreview?.stack == id ? pushPreview : nil
         switch action {
         case _ where preview != nil:
-            if let preview { out += previewButtons(preview, wide: wide) }
+            if let preview { out += previewButtons(preview, in: root, filled: filled, wide: wide) }
         case "open_pr", "push_to_pr", "preview_push":
-            let b = queueButton(label.isEmpty ? "Open PR" : label, primary: true, wide: wide) { [weak self] in
+            let b = queueButton(label.isEmpty ? "Open PR" : label, primary: filled, wide: wide) { [weak self] in
                 var expect: [String: String] = [:]
                 if let e = next["expect_commit"]?.stringValue ?? ready["commit"]?.stringValue { expect["expect_commit"] = e }
                 if let e = next["expect_base"]?.stringValue ?? ready["base"]?.stringValue { expect["expect_base"] = e }
-                if action == "preview_push" { self?.previewPush(id, expect: expect); return }
-                self?.publish(["action": "queue_stack_pr", "id": id].merging(expect) { $1 })
+                if action == "preview_push" { self?.previewPush(id, expect: expect, in: root); return }
+                self?.publish(["action": "queue_stack_pr", "id": id].merging(expect) { $1 }, in: root)
             }
             b.isEnabled = (next.isEmpty || next["enabled"]?.boolValue != false) && !previewing.contains(id)
             out.append(b)
         case "start_fix":
             let title = c["title"]?.stringValue ?? id
-            let b = queueButton("Fix with an agent", primary: true, wide: wide) { [weak self] in self?.startFix(id, title: title) }
-            b.isEnabled = next["enabled"]?.boolValue != false && !startingFix.contains(id)
+            let b = fixButton(id, title: title, primary: filled, in: root, wide: wide)
+            if next["enabled"]?.boolValue == false { b.isEnabled = false }
             out.append(b)
             if let also = next["also"]?.objectValue, also["action"]?.stringValue == "rerun_ci" {
-                let r = queueButton("Re-run CI", wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
+                let r = queueButton("Re-run CI", wide: wide) { [weak self] in self?.act("queue_rerun_ci", id, in: root) }
                 r.isEnabled = also["enabled"]?.boolValue != false
                 out.append(r)
             }
         case "go_to_agent":
             if let uuid = UUID(uuidString: next["pane"]?.stringValue ?? "") {
-                out.append(queueButton("Go to agent", primary: !agentAtWork(id, next), wide: wide) { [weak self] in
+                out.append(queueButton("Go to agent", primary: filled && !agentAtWork(id, next), wide: wide) { [weak self] in
                     self?.delegate?.queuePanel(goToPane: uuid)
                 })
             }
         case "rerun_ci":
-            let b = queueButton("Re-run CI", primary: true, wide: wide) { [weak self] in self?.act("queue_rerun_ci", id) }
+            let b = queueButton("Re-run CI", primary: filled, wide: wide) { [weak self] in self?.act("queue_rerun_ci", id, in: root) }
             b.isEnabled = next["enabled"]?.boolValue != false
             out.append(b)
         case "refresh":
-            let asking = checkingPr.contains(id)
-            let b = queueButton(asking ? "Checking\u{2026}" : label, primary: true, wide: wide) { [weak self] in self?.refreshPr(id) }
-            b.isEnabled = !asking
-            out.append(b)
+            out.append(refreshButton(id, label, primary: filled, in: root, wide: wide))
         case "publishing":
-            let b = queueButton(label, primary: true, wide: wide) {}
+            let b = queueButton(label, primary: filled, wide: wide) {}
             b.isEnabled = false
             out.append(b)
         default:
             break
         }
         return out
+    }
+
+    /// Update branch, beside the next step, when GitHub can take the PR's base in.
+    private func updateButtons(_ c: Object, in root: String, wide: Bool) -> [NSView] {
+        guard let o = c["next"]?.objectValue?["update"]?.objectValue else { return [] }
+        let id = c["id"]?.stringValue ?? ""
+        let b = queueButton(o["label"]?.stringValue ?? "Update branch", wide: wide) { [weak self] in
+            self?.act("queue_update_branch", id, in: root)
+        }
+        b.isEnabled = o["enabled"]?.boolValue != false
+        return [b]
+    }
+
+    private func fixButton(_ id: String, title: String, primary: Bool = false, in root: String, wide: Bool) -> QueueActionButton {
+        let b = queueButton("Fix with an agent", primary: primary, wide: wide) { [weak self] in self?.startFix(id, title: title, in: root) }
+        b.isEnabled = !startingFix.contains(id)
+        return b
+    }
+
+    private func refreshButton(_ id: String, _ label: String, primary: Bool = false, in root: String, wide: Bool) -> QueueActionButton {
+        let asking = checkingPr.contains(id)
+        let b = queueButton(asking ? "Checking\u{2026}" : label, primary: primary, wide: wide) { [weak self] in self?.refreshPr(id, in: root) }
+        b.isEnabled = !asking
+        return b
     }
 
     /// The card's buttons, by its role (docs/queue.md's list by state).
@@ -1817,17 +2096,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         switch c["role"]?.stringValue ?? "" {
         case "stack_ready":
-            var out = stepButtons(c, wide: wide)
+            var out = stepButtons(c, in: model.root, wide: wide)
             let next = c["next"]?.objectValue ?? [:]
             let ready = c["ready"]?.objectValue ?? [:]
-            var update: [NSView] = []
-            if let o = next["update"]?.objectValue {
-                let b = queueButton(o["label"]?.stringValue ?? "Update branch", wide: wide) { [weak self] in
-                    self?.act("queue_update_branch", id)
-                }
-                b.isEnabled = o["enabled"]?.boolValue != false
-                update = [b]
-            }
+            let update = updateButtons(c, in: model.root, wide: wide)
             let onlyView = out.isEmpty
             if !onlyView { out += update }
             if let url = next["view_url"]?.stringValue, let u = URL(string: url) {
@@ -1835,6 +2107,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 out.append(queueButton("View PR", primary: onlyView, wide: wide) { [weak self] in self?.openURL(u) })
             }
             if onlyView { out += update }
+            if Self.cardMerge(next) != nil { out += mergeButtons(c, in: model.root, wide: wide) }
             if let branch = ready["branch"]?.stringValue, !branch.isEmpty {
                 out.append(queueButton("Copy branch", wide: wide) { [weak self] in
                     NSPasteboard.general.clearContents()
@@ -1843,26 +2116,23 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 })
             }
             out.append(queueButton("Open diff", wide: wide) { [weak self] in self?.stackDiff(id) })
-            if let b = evidenceButton(c, wide: wide) { out.append(b) }
             out.append(queueButton("Dismiss", wide: wide) { [weak self] in self?.act("queue_stack_dismiss", id) })
             return out
-        case "stack_held":
-            return evidenceButton(c, wide: wide).map { [$0] } ?? []
         case "review":
             var out: [NSView] = []
-            if timedOut(c) {
-                out.append(queueButton("Resume", primary: true, wide: wide) { [weak self] in self?.act("queue_resume", id) })
-            }
-            // One main button: Resume, else what the verdict says to do.
-            let free = out.isEmpty
-            let back = Queue.sendBackIsPrimary(c["verdict"]?.stringValue ?? "")
-            out.append(queueButton("Accept", primary: free && !back, wide: wide) { [weak self] in self?.act("queue_accept", id) })
-            let send = queueButton("Send back\u{2026}", primary: free && back, wide: wide) { [weak self] in self?.sendBack(id) }
+            let main = mainReviewButton(c)
+            if timedOut(c), canResume(c) { out.append(resumeButton(c, primary: true, wide: wide)) }
+            let recheck = Self.checksNext(c) == "recheck"
+                ? [queueButton("Recheck", primary: main == .recheck, wide: wide) { [weak self] in self?.recheck(id) }] : []
+            if main == .recheck { out += recheck }
+            // Update is only in the drawer.
+            out.append(queueButton("Accept", primary: main == .accept || main == .update, wide: wide) { [weak self] in
+                self?.act("queue_accept", id)
+            })
+            let send = queueButton("Send back\u{2026}", primary: main == .sendBack, wide: wide) { [weak self] in self?.sendBack(id) }
             send.isEnabled = sendingBack == nil
             out.append(send)
-            if c["checks_explain"]?.objectValue?["recheck"]?.objectValue?["safe"]?.boolValue == true {
-                out.append(queueButton("Recheck", wide: wide) { [weak self] in self?.act("queue_recheck", id) })
-            }
+            if main != .recheck { out += recheck }
             if let wt = c["worktree"]?.stringValue, !wt.isEmpty {
                 let base = c["base"]?.stringValue ?? ""
                 out.append(queueButton("Open diff", wide: wide) { [weak self] in self?.delegate?.queuePanel(openDiff: wt, base: base) })
@@ -1870,7 +2140,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             return out
         case "blocked":
             var out: [NSView] = []
-            if let pane = c["pane"]?.stringValue, UUID(uuidString: pane) != nil {
+            if waitsAtPrompt(c) {
+                out.append(queueButton("Open", primary: true, wide: wide) { [weak self] in self?.openItem(id) })
+            } else if let pane = c["pane"]?.stringValue, UUID(uuidString: pane) != nil {
                 let draft = QueueDraft(c["draft"]?.objectValue)
                 let another = draft.hasReply
                 // With a reply from the lead, the answer is a click away.
@@ -1887,43 +2159,64 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 }
                 out.append(queueButton("Open", wide: wide) { [weak self] in self?.openItem(id) })
             }
-            if resumesAfterLogin(c) {
-                out.append(queueButton("Resume", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_resume", id) })
-            }
+            if canResume(c) { out.append(resumeButton(c, primary: out.isEmpty, wide: wide)) }
             out.append(queueButton("Retry", primary: out.isEmpty, wide: wide) { [weak self] in self?.act("queue_retry", id) })
             return out
         case "stale":
-            return [
-                queueButton("Retry", primary: true, wide: wide) { [weak self] in self?.act("queue_retry", id) },
-                queueButton("Drop", wide: wide) { [weak self] in self?.act("queue_drop", id) },
-            ]
+            return [queueButton("Retry", primary: true, wide: wide) { [weak self] in self?.act("queue_retry", id) }]
         default:
             return []
         }
     }
 
-    /// Its worker was stopped at the queue's time limit, and Resume carries it on.
+    /// Its worker was stopped at the queue's time limit.
     private func timedOut(_ it: Object) -> Bool { !(it["timed_out"]?.stringValue ?? "").isEmpty }
 
-    /// Its worker ended and couldn't be resumed with no login: Resume, once
-    /// there is one. A live worker is answered instead, and one never started has no run.
-    private func resumesAfterLogin(_ it: Object) -> Bool {
-        it["state"]?.stringValue == "blocked" && it["blocked_kind"]?.stringValue == "login"
-            && (it["pane"]?.stringValue ?? "").isEmpty && !(it["worktree"]?.stringValue ?? "").isEmpty
+    /// Its worker's session ended and cortlandd can carry it on: Resume. A live
+    /// worker is answered instead.
+    private func canResume(_ it: Object) -> Bool {
+        it["resumable"]?.boolValue == true && ["review", "blocked"].contains(it["state"]?.stringValue ?? "")
+            && ((it["pane"]?.stringValue ?? "").isEmpty || timedOut(it))
     }
 
-    /// "Evidence" on a stack's card that has some: opens its latest phase with evidence, at its files.
-    private func evidenceButton(_ c: Object, wide: Bool) -> NSView? {
-        guard let target = needsCardEvidenceId(c), !target.isEmpty else { return nil }
-        let b = queueButton("Evidence", wide: wide) { [weak self] in self?.openDrawer(target, toEvidence: true) }
-        b.identifier = NSUserInterfaceItemIdentifier("queueEvidenceButton")
+    /// Resume is the drawer's filled button: after a time limit, or with no pane to answer in.
+    private func resumeIsMain(_ it: Object) -> Bool {
+        canResume(it) && (timedOut(it) || it["state"]?.stringValue == "blocked")
+    }
+
+    private func resumeTip(_ it: Object) -> String {
+        timedOut(it) ? "Stopped at its time limit: carry on in its own conversation, worktree and sandbox, with a new limit"
+            : "Its worker's session ended: start it again in its own conversation, worktree and sandbox"
+    }
+
+    private func resumeButton(_ c: Object, primary: Bool, wide: Bool) -> QueueActionButton {
+        let id = c["id"]?.stringValue ?? ""
+        let b = queueButton("Resume", primary: primary, wide: wide) { [weak self] in self?.resume(id) }
+        b.toolTip = resumeTip(c)
         return b
+    }
+
+    /// The filled button of an item in review. One that timed out and can't be
+    /// resumed has the same as one that didn't time out.
+    private func mainReviewButton(_ it: Object) -> Queue.ReviewButton? {
+        Queue.mainReviewButton(canResume(it) ? it : it.filter { $0.key != "timed_out" })
+    }
+
+    /// Its worker is at an approval or a menu in its pane, which takes a key, not a typed answer.
+    private func waitsAtPrompt(_ it: Object) -> Bool {
+        it["role"]?.stringValue == "blocked" && it["blocked_kind"]?.stringValue == "prompt"
+            && UUID(uuidString: it["pane"]?.stringValue ?? "") != nil
+    }
+
+    /// The one next step for an item's checks, as cortlandd says it.
+    private static func checksNext(_ it: Object) -> String {
+        it["checks_explain"]?.objectValue?["next"]?.objectValue?["action"]?.stringValue ?? ""
     }
 
     // MARK: - Tracks and stations
 
     /// Wide two-column metro-line track view (Linux screenshot layout).
-    private func wideTrackView(_ t: Object) -> NSView {
+    private func wideTrackView(_ t: Object, in lane: QueueDragLane) -> NSView {
         let sid = t["stack"]?.stringValue ?? ""
         let title = t["title"]?.stringValue ?? sid
         let done = t["done"]?.intValue ?? 0, total = t["total"]?.intValue ?? 0
@@ -1935,11 +2228,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
         let progress = QueueProgressBar(progress: t["progress"]?.doubleValue ?? 0,
                                         trackColor: isPanel ? AppTheme.border : AppTheme.border.withAlphaComponent(0.6))
-        var leftItems: [NSView] = [
-            QueueUI.label(title, style: .title, wide: true, weight: .semibold, wraps: true),
-            QueueUI.label(subParts.joined(separator: " · "), style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true),
-            progress,
-        ]
+        let name = QueueUI.label(title, style: .title, wide: true, weight: .semibold, wraps: true)
+        let sub = QueueUI.label(subParts.joined(separator: " · "), style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true)
+        // A drag moves the track, rather than select its text.
+        for l in [name, sub] { l.isSelectable = false }
+        var leftItems: [NSView] = [name, sub, progress]
         let lead = leadView(t["lead_pane"]?.objectValue, of: sid, isStack: true, wide: true)
         if let lead { leftItems.insert(lead, at: 2) }
         let stations = (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue)
@@ -1948,11 +2241,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if hasDraft {
             leftButtons.append(readyButton("Mark track ready", sid, state: "draft", wide: true))
         }
-        if !model.stackWorkerPanes(sid).isEmpty {
-            let openTab = queueButton("Open tab", wide: true) { [weak self] in self?.openStackTab(sid, title: title) }
-            openTab.toolTip = "This stack's workers together in one tab, \u{201C}Queue · \(title)\u{201D}"
-            leftButtons.append(openTab)
-        }
         if !leftButtons.isEmpty {
             leftItems.append(QueueUI.buttons(leftButtons))
         }
@@ -1960,14 +2248,14 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         progress.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
         lead?.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
 
-        return wideRow(leftCol, stations: stations.enumerated().map { idx, s in
-            metroStation(s, showConnector: idx < stations.count - 1)
-        })
+        let phases = stations.enumerated().map { idx, s in metroStation(s, showConnector: idx < stations.count - 1) }
+        return QueueDragRow(QueuePanel.stackKey(sid), wideRow(leftCol, stations: phases), handles: [leftCol] + phases.map(\.rail),
+                            speaks: name, in: lane)
     }
 
     /// The loose items in the full tab, laid out as a track's row: no
     /// connectors or progress bar, since they have no order.
-    private func wideLooseView(_ loose: [Object]) -> NSView {
+    private func wideLooseView(_ loose: [Object], in lane: QueueDragLane) -> NSView {
         let items = loose.flatMap { [$0] + ($0["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) }
         let open = items.filter { !["done", "dropped"].contains($0["state"]?.stringValue ?? "") }.count
         let title = QueueUI.label("Loose items", style: .title, wide: true, weight: .semibold, wraps: true)
@@ -1976,11 +2264,14 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             title,
             QueueUI.label("\(open) open", style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true),
         ], spacing: 6)
-        return wideRow(leftCol, stations: loose.map { metroStation($0, showConnector: false) })
+        return wideRow(leftCol, stations: loose.map {
+            let station = metroStation($0, showConnector: false)
+            return QueueDragRow(QueuePanel.looseKey($0["id"]?.stringValue ?? ""), station, speaks: station.titleField, in: lane)
+        })
     }
 
     /// A phase or loose item in the full tab, with its button and fixes under it.
-    private func metroStation(_ s: Object, showConnector: Bool) -> NSView {
+    private func metroStation(_ s: Object, showConnector: Bool) -> QueueMetroStationView {
         let id = s["id"]?.stringValue ?? ""
         let fixTuples = (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue).map { f in
             let fid = f["id"]?.stringValue ?? ""
@@ -2058,9 +2349,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// Compact narrow-sidebar track view: collapsed by default (▸ title,
-    /// connected mini-dots, done/total, and Mark ready / Open tab) so the
+    /// connected mini-dots, done/total, and Mark ready) so the
     /// sidebar stays scannable, expanding phase rows on click.
-    private func trackView(_ t: Object) -> NSView {
+    private func trackView(_ t: Object, in lane: QueueDragLane) -> NSView {
         let sid = t["stack"]?.stringValue ?? ""
         let title = t["title"]?.stringValue ?? sid
         let done = t["done"]?.intValue ?? 0, total = t["total"]?.intValue ?? 0
@@ -2070,7 +2361,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let expanded = expandedTracks.contains(sid)
         let stations = (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue)
         let hasDraft = stations.contains { $0["state"]?.stringValue == "draft" }
-        let hasWorkers = !model.stackWorkerPanes(sid).isEmpty
 
         let titleText = "\(expanded ? "\u{25BE}" : "\u{25B8}") \(title)"
         let toggle = QueueActionButton(titleText) { [weak self] in
@@ -2108,7 +2398,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 dotItems.append(seg)
             }
             if expanded {
-                rows.append(stationWithFixes(s))
+                rows.append(stationWithFixes(s).row)
             }
         }
         let dotRow = QueueUI.hstack(dotItems, spacing: 2)
@@ -2122,19 +2412,16 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if hasDraft {
             trackButtons.append(readyButton("Mark ready", sid, state: "draft", wide: false))
         }
-        if hasWorkers {
-            let openTab = queueButton("Open tab", wide: false) { [weak self] in self?.openStackTab(sid, title: title) }
-            openTab.toolTip = "This stack's workers together in one tab, \u{201C}Queue · \(title)\u{201D}"
-            trackButtons.append(openTab)
-        }
-        var items: [NSView] = [toggle, metaRow]
+        // The whole line drags the track, also beside its text.
+        let head = QueueUI.vstack([toggle, metaRow], spacing: 5)
+        var items: [NSView] = [head]
         if !trackButtons.isEmpty { items.append(QueueUI.buttons(trackButtons)) }
         let lead = expanded ? leadView(t["lead_pane"]?.objectValue, of: sid, isStack: true, wide: false) : nil
         if let lead { items.append(lead) }
         items.append(contentsOf: rows)
         let track = QueueUI.vstack(items, spacing: 5)
-        lead?.widthAnchor.constraint(equalTo: track.widthAnchor).isActive = true
-        return track
+        for v in [head, lead].compactMap({ $0 }) { v.widthAnchor.constraint(equalTo: track.widthAnchor).isActive = true }
+        return QueueDragRow(QueuePanel.stackKey(sid), track, handles: [head], button: toggle, speaks: toggle, in: lane)
     }
 
     /// Who leads a stack, or the drawer's item (queue_list's and queue_show's
@@ -2208,22 +2495,25 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return QueueFlowView(views: chips, hSpacing: 14, vSpacing: 6)
     }
 
-    /// The sidebar's row for a phase or loose item, with its fixes on dashed lines under it.
-    private func stationWithFixes(_ s: Object) -> NSView {
+    /// The sidebar's row for a phase or loose item, with its fixes on dashed lines under it,
+    /// and its title.
+    private func stationWithFixes(_ s: Object) -> (row: NSView, title: NSView) {
         let fixes = (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue)
-        if fixes.isEmpty { return stationRow(s) }
+        let (first, title) = stationRow(s)
+        if fixes.isEmpty { return (first, title) }
         let lines = QueueFixLines.rows(fixes.map { $0["depth"]?.intValue ?? 1 })
         // No space between the rows, so their lines meet.
-        return QueueUI.vstack([stationRow(s)] + zip(fixes, lines).map { stationRow($0, lines: $1) }, spacing: 0)
+        return (QueueUI.vstack([first] + zip(fixes, lines).map { stationRow($0, lines: $1).row }, spacing: 0), title)
     }
 
-    private func stationRow(_ s: Object, lines: QueueFixLines? = nil) -> NSView {
+    private func stationRow(_ s: Object, lines: QueueFixLines? = nil) -> (row: NSView, title: NSView) {
         let id = s["id"]?.stringValue ?? ""
         let dotSize: CGFloat = lines == nil ? 10 : 8
         let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: dotSize)
         let status = QueueUI.label(Self.stationStatus(s, brief: true), style: .secondary, color: AppTheme.secondaryText, wraps: false)
         if s["brief"] != nil { status.toolTip = Self.stationStatus(s) }
-        let text = QueueUI.vstack([QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wraps: false), status], spacing: 1)
+        let title = QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wraps: false)
+        let text = QueueUI.vstack([title, status], spacing: 1)
         let line = QueueUI.hstack([dot, text], spacing: 6)
         var parts: [NSView] = [line]
         if let button = stationButton(s, wide: false) {
@@ -2240,7 +2530,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         row.onClick = { [weak self] in self?.openDrawer(id) }
         row.onDoubleClick = { [weak self] in self?.openItem(id) }
         row.identifier = NSUserInterfaceItemIdentifier("queueStation-\(id)")
-        return row
+        return (row, title)
     }
 
     private func pastRow(_ run: Object, wide: Bool) -> NSView {
@@ -2283,17 +2573,17 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     /// Opens an item's drawer: what the list has at once, queue_show's whole
     /// record once it's back. `readOnly`: from Past runs, no actions.
-    func openDrawer(_ id: String, readOnly: Bool = false, toEvidence: Bool = false, toAnswer: Bool = false) {
+    func openDrawer(_ id: String, readOnly: Bool = false, toAnswer: Bool = false) {
         guard !id.isEmpty else { return }
         drawerWaiting = nil
         // The same click again, with its read still out.
         if let o = drawerOpening, o.root == model.root, o.id == id, o.readOnly == readOnly,
-           o.toEvidence == toEvidence, o.toAnswer == toAnswer { return }
+           o.toAnswer == toAnswer { return }
         if drawerId != id || drawerRoot != model.root {
             backgroundShownFor = nil
             openParts = []
+            disarmDrawersDrop()
         }
-        if toEvidence { openParts.formUnion([Self.verifiedPart, Self.evidencePart]) }
         if drawerId != id || drawerReadOnly != readOnly || !drawerLoaded {
             drawerItem = model.itemsById[id]
             drawerLoaded = false
@@ -2301,11 +2591,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerId = id
         drawerReadOnly = readOnly
         drawerRoot = model.root
-        drawerScrollsToEvidence = toEvidence
         drawerGoesToAnswer = toAnswer
         drawerReadShown = drawerReads
-        drawerOpening = DrawerOpening(root: drawerRoot, id: id, readOnly: readOnly, toEvidence: toEvidence,
-                                      toAnswer: toAnswer, read: drawerReads + 1)
+        drawerOpening = DrawerOpening(root: drawerRoot, id: id, readOnly: readOnly, toAnswer: toAnswer,
+                                      read: drawerReads + 1)
         onDrawerOpened?()
         rebuild()
         readDrawer()
@@ -2357,6 +2646,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             boxes.box(root: drawerRoot, id: id)
                 .sync(question: item["question_at"]?.stringValue ?? "", offers: answerOffers(item))
         }
+        settleTries()
         rebuild()
     }
 
@@ -2390,7 +2680,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerId = nil
         drawerWaiting = nil
         drawerOpening = nil
-        drawerScrollsToEvidence = false
         drawerGoesToAnswer = false
         backgroundShownFor = nil
         openParts = []
@@ -2398,6 +2687,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerItem = nil
         drawerLoaded = false
         unsentLook = nil
+        disarmDrawersDrop()
         rebuild()
         onWork?()
     }
@@ -2421,24 +2711,32 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// The unit (a stack, or a loose item) whose PR the drawer's item is on; empty with no drawer.
     private var drawerUnit: String {
         guard let id = drawerId, !drawerReadOnly else { return "" }
+        if let unit = drawerItem?["integration"]?.objectValue?["unit"]?.stringValue, !unit.isEmpty { return unit }
         if let stack = drawerItem?["stack"]?.stringValue, !stack.isEmpty { return stack }
         let card = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
             .first { $0["role"]?.stringValue == "stack_ready" && needsCardTargetId($0) == id }
         return card?["id"]?.stringValue ?? id
     }
 
-    /// The drawer's unit while a fix's agent is open on it: its card, or with
-    /// none, as a phase or a fix is still open, what queue_show has.
-    private func drawerFix() -> Object? {
-        let unit = drawerUnit
+    /// What the drawer's PR section shows: its unit's step, the same as its
+    /// card's; nil when queue_show gives the item no integration.
+    private func drawerStep() -> Object? {
+        unitStep(drawerItem?["integration"]?.objectValue?["unit"]?.stringValue ?? "")
+    }
+
+    /// A unit's card, or with none, as a phase or a fix is still open, what
+    /// queue_show has of it for the drawer.
+    private func unitStep(_ unit: String) -> Object? {
         guard !unit.isEmpty else { return nil }
-        var fix = (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
+        let view = drawerItem?["integration"]?.objectValue ?? [:], isDrawers = view["unit"]?.stringValue == unit
+        // The drawer can still be open on another repository's item: its card isn't here.
+        var step = isDrawers && drawerRoot != model.root ? nil : (model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
             .first { $0["role"]?.stringValue == "stack_ready" && $0["id"]?.stringValue == unit }
-        if fix == nil, let view = drawerItem?["integration"]?.objectValue, view["unit"]?.stringValue == unit {
-            fix = ["id": .string(unit), "title": view["title"] ?? .string(unit),
-                   "next": .object(QueueNext.nextStep(view, gh: model.status["gh"]?.boolValue ?? true))]
+        if step == nil, isDrawers {
+            step = ["id": .string(unit), "title": view["title"] ?? .string(unit), "integration": .object(view),
+                    "next": .object(QueueNext.nextStep(view, gh: model.status["gh"]?.boolValue ?? true))]
         }
-        return fix?["next"]?.objectValue?["agent"] == nil ? nil : fix
+        return step
     }
 
     private func rebuildDrawer(wide: Bool) {
@@ -2450,28 +2748,22 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             lookAtUnsent(id)
         }
         let box = waitsOnAnswer(it) ? claimAnswerBox(id) : nil
+        let correction = canOverrule(it) ? claimCorrectionBox(id) : nil
         let showing = "\(drawerRoot)\n\(id)"
-        var scrolled = drawerBuiltFor == showing ? drawerScrolled() : (y: 0, boxAt: nil)
-        if box !== answerBox { scrolled.boxAt = nil }
+        let scrolled = drawerBuiltFor == showing ? drawerScrolled() : (y: 0, typing: nil)
         drawerBuiltFor = showing
 
-        // Pinned non-scrolling top bar: id · where, Edit spec (for Draft/Ready), and Back / Close.
+        // Pinned non-scrolling top bar: id · where, and Back / Close.
         for sub in drawerTopBar.subviews { sub.removeFromSuperview() }
         let backBtn = queueButton("\u{2190} Back", wide: wide) { [weak self] in self?.closeDrawer() }
         backBtn.identifier = NSUserInterfaceItemIdentifier("queueDrawerClose")
         let place = drawerStation(id)?["where"]?.stringValue ?? ""
         let idLabel = QueueUI.label(place.isEmpty ? id : "\(id) · \(place)", style: .secondary, wide: wide, weight: .semibold, color: AppTheme.secondaryText, wraps: false)
-        var rightBtns: [NSView] = []
-        let st = it["state"]?.stringValue ?? ""
-        if !drawerReadOnly, (st == "draft" || st == "ready"), let file = it["file"]?.stringValue, !file.isEmpty {
-            rightBtns.append(queueButton("Edit spec", wide: wide) { [weak self] in self?.delegate?.queuePanel(openFile: file) })
-        }
         let closeX = queueButton("\u{2715}", wide: wide) { [weak self] in self?.closeDrawer() }
         closeX.toolTip = "Close (Esc)"
-        rightBtns.append(closeX)
 
         let leftStack = QueueUI.hstack([backBtn, idLabel], spacing: 8)
-        let rightStack = QueueUI.hstack(rightBtns, spacing: 6)
+        let rightStack = QueueUI.hstack([closeX], spacing: 6)
         leftStack.translatesAutoresizingMaskIntoConstraints = false
         rightStack.translatesAutoresizingMaskIntoConstraints = false
         drawerTopBar.addSubview(leftStack)
@@ -2488,7 +2780,9 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         drawerContent.removeFromSuperview()
         answerSlot = nil
         answerButtons = nil
-        let bodyViews = drawerBodyViews(it, id: id, wide: wide)
+        correctionSlot = nil
+        correctionButtons = nil
+        let bodyViews = drawerBodyViews(it, id: id, correction: correction, wide: wide)
         drawerContent = QueueUI.vstack(bodyViews, spacing: wide ? 16 : 14)
         drawerContent.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 16, right: 14)
         drawerContent.translatesAutoresizingMaskIntoConstraints = false
@@ -2503,6 +2797,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             sub.widthAnchor.constraint(equalTo: drawerContent.widthAnchor, constant: -28).isActive = true
         }
         placeAnswerBox(box, wide: wide)
+        placeCorrectionBox(correction, wide: wide)
         settleDrawerScroll(scrolled, of: showing)
     }
 
@@ -2537,50 +2832,95 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return formatter.string(from: parsed)
     }
 
+    struct DrawerAction {
+        let title: String
+        var primary = false
+        /// Why it's off, when it is.
+        var whyNot: String?
+        var tip: String?
+        let run: () -> Void
+    }
+
     /// The drawer's actions, by the item's state; none read only.
-    func drawerActions(_ it: Object) -> [(title: String, run: () -> Void)] {
+    func drawerActions(_ it: Object) -> [DrawerAction] {
         guard !drawerReadOnly else { return [] }
         let id = it["id"]?.stringValue ?? "", root = drawerRoot
-        var out: [(String, () -> Void)] = []
-        func add(_ title: String, _ action: String) { out.append((title, { [weak self] in self?.act(action, id, in: root) })) }
+        var out: [DrawerAction] = []
+        func add(_ title: String, _ action: String, primary: Bool = false) {
+            out.append(DrawerAction(title: title, primary: primary) { [weak self] in self?.act(action, id, in: root) })
+        }
+        func addDrop() {
+            out.append(DrawerAction(title: "Drop") { [weak self] in self?.dropClicked(DropPlace(root: root, id: id, inDrawer: true)) })
+        }
+        func addResume() {
+            guard canResume(it) else { return }
+            out.append(DrawerAction(title: "Resume", primary: resumeIsMain(it), tip: resumeTip(it)) { [weak self] in
+                self?.resume(id, in: root)
+            })
+        }
         switch it["state"]?.stringValue ?? "" {
         case "draft":
             add("Mark ready", "queue_ready")
-            add("Drop", "queue_drop")
+            addDrop()
         case "ready":
             if it["unready"]?.boolValue == true { add("Move to draft", "queue_unready") }
-            add("Drop", "queue_drop")
+            addDrop()
         case "running", "checking":
             break
         case "review":
-            if timedOut(it) { add("Resume", "queue_resume") }
+            if timedOut(it) { addResume() }
             // cortlandd refuses these while the agent reviews.
             if !agentReviews(it) {
-                add("Accept", "queue_accept")
-                out.append(("Send back\u{2026}", { [weak self] in self?.sendBack(id, in: root) }))
-                add("Recheck", "queue_recheck")
-                add("Update", "queue_update_base")
+                let main = mainReviewButton(it)
+                let recheck = recheckAction(it, primary: main == .recheck), update = updateAction(it, primary: main == .update)
+                if main == .recheck { out += recheck }
+                if main == .update { out += update }
+                add("Accept", "queue_accept", primary: main == .accept)
+                out.append(DrawerAction(title: "Send back\u{2026}", primary: main == .sendBack) { [weak self] in self?.sendBack(id, in: root) })
+                if main != .recheck { out += recheck }
+                if main != .update { out += update }
             }
+            if !timedOut(it) { addResume() }
             add("Retry", "queue_retry")
-            add("Drop", "queue_drop")
+            addDrop()
         case "blocked", "stale":
-            if resumesAfterLogin(it) { add("Resume", "queue_resume") }
+            addResume()
             add("Retry", "queue_retry")
-            add("Drop", "queue_drop")
+            addDrop()
         default:
             break
         }
         if let file = it["file"]?.stringValue, !file.isEmpty {
-            out.append(("Open spec", { [weak self] in self?.delegate?.queuePanel(openFile: file) }))
+            out.append(DrawerAction(title: "Open spec") { [weak self] in self?.delegate?.queuePanel(openFile: file) })
         }
         if let wt = it["worktree"]?.stringValue, !wt.isEmpty, FileManager.default.fileExists(atPath: wt) {
             let base = it["base"]?.stringValue ?? ""
-            out.append(("Open diff", { [weak self] in self?.delegate?.queuePanel(openDiff: wt, base: base) }))
+            out.append(DrawerAction(title: "Open diff") { [weak self] in self?.delegate?.queuePanel(openDiff: wt, base: base) })
         }
         if let id = it["id"]?.stringValue, !itemPanes(it).isEmpty {
-            out.append(("Open", { [weak self] in self?.openItem(id, it) }))
+            out.append(DrawerAction(title: "Open") { [weak self] in self?.openItem(id, it) })
         }
         return out
+    }
+
+    /// Recheck, while it can run and the checks didn't pass for the branch as it is.
+    private func recheckAction(_ it: Object, primary: Bool) -> [DrawerAction] {
+        let explain = it["checks_explain"]?.objectValue ?? [:], id = it["id"]?.stringValue ?? "", root = drawerRoot
+        guard explain["recheck"]?.objectValue?["safe"]?.boolValue == true,
+              it["checks"]?.stringValue != "pass" || explain["current"]?.boolValue == false else { return [] }
+        return [DrawerAction(title: "Recheck", primary: primary) { [weak self] in self?.recheck(id, in: root) }]
+    }
+
+    /// Update, while cortlandd offers it: onto the base's commit that was shown.
+    private func updateAction(_ it: Object, primary: Bool) -> [DrawerAction] {
+        let update = it["checks_explain"]?.objectValue?["update"]?.objectValue ?? [:], id = it["id"]?.stringValue ?? "", root = drawerRoot
+        func get(_ k: String) -> String { update[k]?.stringValue ?? "" }
+        guard update["offered"]?.boolValue == true else { return [] }
+        let r = ["action": "queue_update_base", "id": id, "expect_head": get("expect_head"), "expect_onto": get("expect_onto")]
+        return [DrawerAction(title: get("label").isEmpty ? "Update and recheck" : get("label"), primary: primary,
+                             whyNot: update["enabled"]?.boolValue == false ? get("why_not") : nil) { [weak self] in
+            self?.request(r, in: root)
+        }]
     }
 
     /// The item's station in the list (a track's, a past run's, a loose item's, or a fix under any).
@@ -2600,7 +2940,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return makeFullWidth(stack)
     }
 
-    private func drawerBodyViews(_ it: Object, id: String, wide: Bool) -> [NSView] {
+    private func drawerBodyViews(_ it: Object, id: String, correction: QueueAnswerBox?, wide: Bool) -> [NSView] {
         var views: [NSView] = []
         if !notice.isEmpty { views.append(makeFullWidth(QueueUI.label(notice, style: .body, wide: wide, color: AppTheme.secondaryText))) }
 
@@ -2634,23 +2974,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         if hasUnsentBox(it) { views.append(unsentSection(it, id: id, wide: wide)) }
 
-        let unit = drawerUnit
-        if let fix = drawerFix() {
-            // A preview has its own buttons, below.
-            let buttons = pushPreview?.stack == unit ? [] : stepButtons(fix, wide: wide)
-            views.append(drawerSection("PR", content: [fixLines(unit, fix["next"]?.objectValue ?? [:], wide: wide)]
-                + (buttons.isEmpty ? [] : [QueueUI.buttons(buttons)]), wide: wide))
-        }
-
-        // An update over someone else's push, to confirm.
-        if !unit.isEmpty {
-            if previewing.contains(unit) {
-                views.append(QueueUI.label("Checking what's on its pull request\u{2026}", style: .body, wide: wide, color: AppTheme.secondaryText))
-            }
-            views += previewLines(unit, wide: wide).map(makeFullWidth)
-            if let p = pushPreview, p.stack == unit { views.append(makeFullWidth(QueueUI.buttons(previewButtons(p, wide: wide)))) }
-        }
-
         // What needs you: an answer, a denial, or a decision with its buttons.
         let waits = waitsOnAnswer(it)
         let denied = !drawerReadOnly && state == "blocked" && it["blocked_kind"]?.stringValue == "sandbox"
@@ -2665,6 +2988,16 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let actions = drawerButtons(it, id: id, wide: wide)
         if decides, let actions { views.append(actions) }
 
+        // Its PR, above the steps when the next step there is yours.
+        let step = drawerStep(), next = step?["next"]?.objectValue ?? [:]
+        let prIsYours = !drawerReadOnly && next["enabled"]?.boolValue == true && next["action"]?.stringValue != "view_pr"
+        // One filled button at most: the item's own comes first.
+        let pr = step.map { prSection($0, filled: !(waits || denied || decides || resumeIsMain(it)), wide: wide) }
+        if let pr, prIsYours { views.append(pr) }
+        if pr == nil, !drawerReadOnly, let failed = failedTries[tryKey(drawerUnit, in: drawerRoot)] {
+            views.append(makeFullWidth(QueueUI.label("The last try failed: \(failed.error)", style: .secondary, wide: wide, color: AppTheme.warning)))
+        }
+
         if let timeline = it["timeline"]?.objectValue, !(timeline["steps"]?.arrayValue ?? []).isEmpty {
             let stepsView = QueueStepsView(
                 timeline: timeline, doing: model.doing(id), color: QueueDotView.color(role: dotRole), wide: wide, now: model.now(),
@@ -2674,6 +3007,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             steps.identifier = NSUserInterfaceItemIdentifier("queueFullWidth-queueSteps")
             views.append(steps)
         }
+        if let pr, !prIsYours { views.append(pr) }
         let folds = foldRows(it, wide: wide)
         if !folds.isEmpty {
             let stack = QueueUI.vstack(folds, spacing: 0)
@@ -2687,14 +3021,13 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         // The escalation above the box isn't said again here.
         let advice = waits ? drawerAdvice(it) : nil
         let answers = (it["answers"]?.arrayValue ?? []).compactMap(\.objectValue).filter {
-            advice == nil || $0["kind"]?.stringValue != "escalate" || $0["at"]?.stringValue != advice?.at
+            $0["kind"]?.stringValue != "fallback"
+                && (advice == nil || $0["kind"]?.stringValue != "escalate" || $0["at"]?.stringValue != advice?.at)
         }
         if !answers.isEmpty {
-            let ansItems = answers.map { a in
-                QueueUI.label("\(a["by"]?.stringValue ?? "") (\(a["kind"]?.stringValue ?? "")): \(a["text"]?.stringValue ?? "")",
-                              style: .body, wide: wide)
-            }
-            views.append(drawerSection("Answers", content: ansItems, wide: wide))
+            var content = [answersView(answers, wide: wide)]
+            if canOverrule(it) { content += overruleViews(id, correction, wide: wide) }
+            views.append(drawerSection("Answers", content: content, wide: wide))
         }
         // Already above, when that's what it's blocked on.
         let refusals = Refusals(json: it)
@@ -2732,7 +3065,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         field("Sandbox", ["open": "on, network: open", "listed": "on, network: only listed hosts", "offline": "on, offline"][
             it["network_mode"]?.stringValue ?? ""] ?? "")
         field("Finished", Self.formatFinishedDate(it["finished"]?.stringValue ?? ""))
-        field("PR", it["pr_url"]?.stringValue ?? "")
 
         if !rows.isEmpty {
             let grid = NSGridView(views: rows)
@@ -2900,21 +3232,27 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let actions = drawerActions(it)
         let state = it["state"]?.stringValue ?? ""
         let canChangeLead = !drawerReadOnly && !state.isEmpty && state != "done" && state != "dropped"
-        guard !actions.isEmpty || canChangeLead else { return nil }
-        let sendBackFirst = state == "review" && !timedOut(it) && Queue.sendBackIsPrimary(it["verdict"]?.stringValue ?? "")
+        let canAddFix = !drawerReadOnly && Self.takesFix(it)
+        guard !actions.isEmpty || canChangeLead || canAddFix else { return nil }
         var btns: [NSView] = actions.map {
             if $0.title == "Mark ready" || $0.title == "Move to draft" {
                 return readyButton($0.title, id, in: drawerRoot, state: state, wide: wide)
             }
-            let isSendBack = $0.title == "Send back\u{2026}"
-            let b = queueButton($0.title, primary: sendBackFirst && isSendBack, wide: wide, onClick: $0.run)
-            if isSendBack { b.isEnabled = sendingBack == nil }
+            if $0.title == "Drop" { return dropButton(DropPlace(root: drawerRoot, id: id, inDrawer: true), wide: wide) }
+            let b = queueButton($0.title, primary: $0.primary, wide: wide, onClick: $0.run)
+            if $0.title == "Send back\u{2026}" { b.isEnabled = sendingBack == nil }
+            b.toolTip = $0.tip
+            if let why = $0.whyNot {
+                b.isEnabled = false
+                b.toolTip = why
+            }
             return b
         }
-        if canChangeLead {
+        if canChangeLead || canAddFix {
             let more = queueButton("\u{22EF}", wide: wide) { [weak self] in self?.showDrawerMoreMenu(for: it, id: id) }
             more.identifier = Self.drawerMoreId
-            more.toolTip = agentReviews(it) ? "The agent is reviewing it: its verdict comes first" : "More actions (Change lead\u{2026})"
+            more.toolTip = agentReviews(it) ? "The agent is reviewing it: its verdict comes first"
+                : "More actions (\([canChangeLead ? "Change lead\u{2026}" : "", canAddFix ? "Add fix" : ""].filter { !$0.isEmpty }.joined(separator: ", ")))"
             btns.append(more)
         }
         return makeFullWidth(QueueUI.buttons(btns))
@@ -3074,7 +3412,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             QueueUI.label("Allow a folder for this item (it runs again with it writable), or run it again unsandboxed.",
                           style: .secondary, wide: wide, color: AppTheme.secondaryText),
             QueueUI.buttons([
-                queueButton("Allow a folder\u{2026}", primary: true, wide: wide) { [weak self] in
+                queueButton("Allow a folder\u{2026}", primary: !resumeIsMain(it), wide: wide) { [weak self] in
                     self?.allowFolder(id, in: root, suggested: Self.deniedFolder(denied))
                 },
                 queueButton("Re-run unsandboxed", wide: wide) { [weak self] in
@@ -3095,7 +3433,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                             + "Or open its pane and tell the worker how to do without it.",
                           style: .secondary, wide: wide, color: AppTheme.secondaryText),
             QueueUI.buttons([
-                queueButton("Run again", primary: true, wide: wide) { [weak self] in self?.act("queue_retry", id, in: root) },
+                queueButton("Run again", primary: !resumeIsMain(it), wide: wide) { [weak self] in self?.act("queue_retry", id, in: root) },
                 queueButton("Re-run unsandboxed", wide: wide) { [weak self] in
                     self?.request(["action": "queue_retry", "id": id, "unsandboxed": true], in: root)
                 },
@@ -3308,7 +3646,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         if !box.problem.isEmpty { views.append(small(box.problem, AppTheme.error)) }
 
-        let send = queueButton("Send answer", primary: true, wide: wide) { [weak self] in self?.sendAnswer() }
+        let send = queueButton("Send answer", primary: !resumeIsMain(it), wide: wide) { [weak self] in self?.sendAnswer() }
         send.isEnabled = !box.isSending
         send.toolTip = "Send it to the worker (\u{2318}\u{21A9})"
         var buttons: [NSView] = [send]
@@ -3381,35 +3719,48 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// Puts the box over its place in the drawer's new content; nil takes it out.
     private func placeAnswerBox(_ box: QueueAnswerBox?, wide: Bool) {
         NSLayoutConstraint.deactivate(answerEdges)
-        answerEdges = []
-        if answerBox !== box, let old = answerBox, old.view.superview === drawerDocument { old.view.removeFromSuperview() }
+        let old = answerBox
         answerBox = box
-        guard let box, let slot = answerSlot else { return }
+        answerEdges = place(box, over: answerSlot, insteadOf: old, wide: wide)
+    }
+
+    private func placeCorrectionBox(_ box: QueueAnswerBox?, wide: Bool) {
+        NSLayoutConstraint.deactivate(correctionEdges)
+        let old = correctionBox
+        correctionBox = box
+        correctionEdges = place(box, over: correctionSlot, insteadOf: old, wide: wide)
+    }
+
+    private func place(_ box: QueueAnswerBox?, over slot: NSView?, insteadOf old: QueueAnswerBox?, wide: Bool) -> [NSLayoutConstraint] {
+        if old !== box, let old, old.view.superview === drawerDocument { old.view.removeFromSuperview() }
+        guard let box, let slot else { return [] }
         box.view.style(wide: wide)
         if box.view.superview !== drawerDocument { drawerDocument.addSubview(box.view) }
-        answerEdges = [
+        let edges = [
             box.view.topAnchor.constraint(equalTo: slot.topAnchor),
             box.view.bottomAnchor.constraint(equalTo: slot.bottomAnchor),
             box.view.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
             box.view.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
         ]
-        NSLayoutConstraint.activate(answerEdges)
+        NSLayoutConstraint.activate(edges)
+        return edges
     }
 
-    private var answerHasFocus: Bool {
-        guard let box = answerBox, let window = view.window else { return false }
-        return window.firstResponder === box.textView
+    /// The box of the drawer's you're typing in.
+    private var focusedBox: QueueAnswerBox? {
+        guard let window = view.window else { return nil }
+        return [answerBox, correctionBox].compactMap { $0 }.first { window.firstResponder === $0.textView }
     }
 
-    /// How far the drawer is scrolled, and while you type, where the box is in it.
-    private func drawerScrolled() -> (y: CGFloat, boxAt: CGFloat?) {
+    /// How far the drawer is scrolled, and while you type, in which box and where it is.
+    private func drawerScrolled() -> (y: CGFloat, typing: (box: QueueAnswerBox, at: CGFloat)?) {
         let y = drawerScroll.contentView.bounds.minY
-        return (y, answerHasFocus && !drawerHoldsScroll ? answerBox.map { $0.view.frame.minY - y } : nil)
+        return (y, drawerHoldsScroll ? nil : focusedBox.map { ($0, $0.view.frame.minY - y) })
     }
 
     /// After a rebuild: the drawer is scrolled as it was, and what came in above
     /// the box doesn't move it while you type. Then to what it was opened for.
-    private func settleDrawerScroll(_ was: (y: CGFloat, boxAt: CGFloat?), of showing: String) {
+    private func settleDrawerScroll(_ was: (y: CGFloat, typing: (box: QueueAnswerBox, at: CGFloat)?), of showing: String) {
         if isLayingOut {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated { self?.settleDrawerScroll(was, of: showing) }
@@ -3418,8 +3769,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
         guard drawerBuiltFor == showing, view.bounds.width > 0 else { return }
         layOutDrawer()
-        if let box = answerBox, let boxAt = was.boxAt, !drawerGoesToAnswer {
-            scrollDrawer(to: box.view.frame.minY - boxAt)
+        if let typing = was.typing, typing.box.view.superview === drawerDocument, !drawerGoesToAnswer {
+            scrollDrawer(to: typing.box.view.frame.minY - typing.at)
         } else {
             scrollDrawer(to: was.y)
         }
@@ -3427,7 +3778,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             if drawerLoaded { drawerGoesToAnswer = false }
             focusAnswer()
         }
-        scrollDrawerToEvidence()
         revealOpened()
     }
 
@@ -3450,8 +3800,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// Scrolls the drawer no more than it takes to show the box and its buttons.
-    private func revealAnswer() {
-        guard let box = answerBox, let row = answerButtons else { return }
+    private func revealAnswer() { reveal(answerBox, answerButtons) }
+
+    private func reveal(_ box: QueueAnswerBox?, _ row: NSView?) {
+        guard let box, let row else { return }
         layOutDrawer()
         let shown = drawerScroll.contentView.bounds
         let top = box.view.frame.minY - 8
@@ -3469,7 +3821,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         let text = box.trimmed
         guard !text.isEmpty else { return focusAnswer() }
         guard let pane = drawerItem?["pane"]?.stringValue, !pane.isEmpty else {
-            box.problem = "The worker's pane is gone: retry instead."
+            box.problem = canResume(drawerItem ?? [:]) ? "The worker's pane is gone: resume or retry it instead."
+                : "The worker's pane is gone: retry instead."
             return rebuild()
         }
         let question = box.question
@@ -3484,6 +3837,115 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 self.say(error, true)
             }
             self.rebuild()
+        }
+    }
+
+    // MARK: - The lead's answers, and Overrule…
+
+    /// What was answered, by whom, and the question under each.
+    private func answersView(_ answers: [Object], wide: Bool) -> NSView {
+        let views = answers.map { a -> NSView in
+            func get(_ k: String) -> String { a[k]?.stringValue ?? "" }
+            let kind = get("kind"), text = get("text"), drafted = get("drafted_by")
+            let said = switch kind {
+            case "answer" where get("by") == "you":
+                drafted.isEmpty ? "Answered by you: \(text)" : "Answered by you, drafted by \(QueueDraft.name(drafted)): \(text)"
+            case "answer": "Answered by lead: \(text)"
+            case "escalate": "Escalated by lead: \(text)"
+            case "overrule": "Overruled by you: \(text)"
+            default: text
+            }
+            var lines = [QueueUI.label(said, style: .body, wide: wide, weight: kind == "overrule" ? .semibold : nil)]
+            let question = get("question").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !question.isEmpty {
+                let asked = QueueUI.label("Asked: \(question)", style: .secondary, wide: wide, color: AppTheme.secondaryText)
+                asked.maximumNumberOfLines = 3
+                asked.cell?.truncatesLastVisibleLine = true
+                lines.append(asked)
+            }
+            return Self.filling(QueueUI.vstack(lines, spacing: 3))
+        }
+        return Self.filling(QueueUI.vstack(views, spacing: 9))
+    }
+
+    /// Each of its views as wide as the stack.
+    private static func filling(_ stack: NSStackView) -> NSStackView {
+        for v in stack.arrangedSubviews { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        return stack
+    }
+
+    /// The worker works on the lead's answer, or waits again. In review, Send back… carries a correction.
+    private func canOverrule(_ it: Object) -> Bool {
+        !drawerReadOnly && ["running", "blocked"].contains(it["state"]?.stringValue ?? "")
+            && (it["answers"]?.arrayValue ?? []).contains {
+                let a = $0.objectValue ?? [:]
+                return a["kind"]?.stringValue == "answer" && a["by"]?.stringValue != "you"
+            }
+    }
+
+    /// Overrule…, or its box in its place.
+    private func overruleViews(_ id: String, _ box: QueueAnswerBox?, wide: Bool) -> [NSView] {
+        let root = drawerRoot
+        guard let box else {
+            return [QueueUI.buttons([queueButton("Overrule\u{2026}", wide: wide) { [weak self] in self?.openCorrection(id, in: root) }])]
+        }
+        let slot = NSView()
+        slot.translatesAutoresizingMaskIntoConstraints = false
+        correctionSlot = slot
+        let send = queueButton("Send correction", primary: true, wide: wide) { [weak self] in self?.sendCorrection() }
+        send.toolTip = "Send it to the worker (\u{2318}\u{21A9})"
+        let cancel = queueButton("Cancel", wide: wide) { [weak self] in
+            self?.boxes.closeCorrection(root: root, id: id)
+            self?.rebuild()
+        }
+        for b in [send, cancel] { b.isEnabled = !box.isSending }
+        let row = QueueUI.buttons([send, cancel])
+        correctionButtons = row
+        return [slot] + (box.problem.isEmpty ? [] : [QueueUI.label(box.problem, style: .secondary, wide: wide, color: AppTheme.error)]) + [row]
+    }
+
+    private func openCorrection(_ id: String, in root: String) {
+        let box = boxes.openCorrection(root: root, id: id), other = box.panel
+        box.panel = self
+        model.whenLetGo { [weak self] in
+            self?.rebuild()
+            self?.focusCorrection()
+            // Open in another panel's drawer: it came here with its text, and that one has the button again.
+            if let other, other !== self { other.rebuild() }
+        }
+    }
+
+    /// The item's open box, for this panel's drawer; nil while another panel's shows it.
+    private func claimCorrectionBox(_ id: String) -> QueueAnswerBox? {
+        guard let box = boxes.correction(root: drawerRoot, id: id) else { return nil }
+        if let other = box.panel, other !== self, other.correctionBox === box { return nil }
+        box.panel = self
+        box.onResize = { [weak self] in self?.revealCorrection() }
+        box.textView.onSend = { [weak self] in self?.sendCorrection() }
+        box.textView.onCancel = { [weak self] in self?.closeDrawer() }
+        return box
+    }
+
+    private func focusCorrection() {
+        guard let box = correctionBox else { return }
+        view.window?.makeFirstResponder(box.textView)
+        revealCorrection()
+    }
+
+    private func revealCorrection() { reveal(correctionBox, correctionButtons) }
+
+    /// Sends the correction to the worker. Its box closes once cortlandd took it.
+    func sendCorrection() {
+        guard let id = drawerId, let box = correctionBox, !box.isSending else { return }
+        let text = box.trimmed, root = drawerRoot, boxes = boxes
+        guard !text.isEmpty else { return focusCorrection() }
+        box.startSending()
+        rebuild()
+        model.request(["action": "queue_overrule", "id": id, "text": text, "cwd": root]) { [weak self] ok, _, error in
+            box.finishSending(text, question: nil, ok: ok, error: error)
+            // What was typed since stays, in its box.
+            if ok, box.trimmed.isEmpty { boxes.closeCorrection(root: root, id: id) }
+            self?.say(ok ? "Sent to the worker as a correction." : error, !ok)
         }
     }
 
@@ -3552,24 +4014,6 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
     }
 
-    /// The item whose evidence a stack's card opens: its latest phase that has some.
-    func needsCardEvidenceId(_ c: Object) -> String? {
-        let role = c["role"]?.stringValue ?? ""
-        guard role == "stack_ready" || role == "stack_held" else { return nil }
-        let phases = (c[role == "stack_ready" ? "ready" : "held"]?.objectValue?["phases"]?.arrayValue ?? []).compactMap(\.objectValue)
-        return phases.last { ($0["evidence"]?.intValue ?? 0) > 0 }?["id"]?.stringValue
-    }
-
-    /// Once the drawer has its evidence, scrolls the drawer so what the worker reported is at the top.
-    private func scrollDrawerToEvidence() {
-        guard drawerScrollsToEvidence,
-              openParts.isSuperset(of: [Self.verifiedPart, Self.evidencePart]), !(drawerItem?["evidence"]?.arrayValue ?? []).isEmpty,
-              let section = Self.find(NSUserInterfaceItemIdentifier("queueVerified-worker"), in: drawerContent)
-        else { return }
-        drawerScrollsToEvidence = false
-        scrollDrawer(to: section.convert(section.bounds, to: drawerDocument).minY - 8)
-    }
-
     /// Scrolls the drawer no more than it takes to show what a link just opened,
     /// from its top when it's taller than the drawer.
     private func revealOpened() {
@@ -3611,11 +4055,82 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// A card's or the drawer's request: until cortlandd answers, the same
     /// action on the same item isn't sent again.
     private func requestOnce(_ r: [String: Any], in root: String, done: @escaping @MainActor (Bool, Object, String) -> Void) {
-        let key = "\(r["action"] as? String ?? "") \(r["id"] as? String ?? "")"
+        let key = "\(r["action"] as? String ?? "") \(r["id"] as? String ?? r["fix_of"] as? String ?? "")"
         guard working.insert(key).inserted else { return }
         model.request(r.merging(["cwd": root]) { $1 }) { [weak self] ok, res, error in
             self?.working.remove(key)
             done(ok, res, error)
+        }
+    }
+
+    /// Its worker again, in its own conversation.
+    private func resume(_ id: String, in root: String? = nil) {
+        guard !isWorking("queue_resume", id) else { return }
+        say("Resuming \(id)'s worker\u{2026}", false)
+        requestOnce(["action": "queue_resume", "id": id], in: root ?? model.root) { [weak self] ok, _, error in
+            self?.say(ok ? "Resumed \(id)'s worker in its conversation." : error, !ok)
+        }
+    }
+
+    /// Runs an item's checks again.
+    private func recheck(_ id: String, in root: String? = nil) {
+        requestOnce(["action": "queue_recheck", "id": id], in: root ?? model.root) { [weak self] ok, _, error in
+            self?.say(ok ? "\(id)'s checks run again." : error, !ok)
+        }
+    }
+
+    // MARK: - Drop asks twice
+
+    private static let dropText = "Drop", dropAgainText = "Click again to drop", notDroppedText = "Not dropped"
+
+    /// Drop, as wide as its longest text from the start: its second click lands where the first did.
+    private func dropButton(_ place: DropPlace, wide: Bool) -> QueueActionButton {
+        let asked = drops[place], armed = asked?.armed == true
+        let b = queueButton(asked == nil ? Self.dropText : armed ? Self.dropAgainText : Self.notDroppedText,
+                            primary: armed, danger: true, wide: wide) { [weak self] in self?.dropClicked(place) }
+        b.ignoresDoubleClicks = true
+        let widths = [Self.dropText, Self.dropAgainText, Self.notDroppedText].map {
+            queueButton($0, primary: true, danger: true, wide: wide) {}.fittingSize.width
+        }
+        b.widthAnchor.constraint(greaterThanOrEqualToConstant: ceil(widths.max() ?? 0)).isActive = true
+        return b
+    }
+
+    /// The first click arms it for `dropWait`; the second drops the item.
+    private func dropClicked(_ place: DropPlace) {
+        if drops[place]?.armed == true {
+            drops[place] = nil
+            rebuild()
+            return drop(place)
+        }
+        dropClicks += 1
+        let click = dropClicks
+        drops[place] = (true, click)
+        rebuild()
+        dropAfter(dropWait, place, click) { panel in
+            panel.drops[place] = (false, click)
+            panel.dropAfter(panel.dropLapsedTime, place, click) { $0.drops[place] = nil }
+        }
+    }
+
+    /// Later, unless that Drop was clicked or disarmed since.
+    private func dropAfter(_ time: TimeInterval, _ place: DropPlace, _ click: Int, _ change: @escaping @MainActor (QueuePanelViewController) -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + time) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.drops[place]?.click == click else { return }
+                change(self)
+                self.rebuild()
+            }
+        }
+    }
+
+    private func disarmDrawersDrop() { drops = drops.filter { !$0.key.inDrawer } }
+
+    private func drop(_ place: DropPlace) {
+        requestOnce(["action": "queue_drop", "id": place.id], in: place.root) { [weak self] ok, _, error in
+            guard let self else { return }
+            guard ok else { return self.say(error.isEmpty ? "Couldn't drop \(place.id)." : "Couldn't drop \(place.id): \(error)", true) }
+            if self.drawerId == place.id, self.drawerRoot == place.root { self.closeDrawer() }
         }
     }
 
@@ -3628,6 +4143,19 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     func addItem() {
         model.request(["action": "queue_template"]) { [weak self] ok, res, error in
             if ok, let file = res["file"]?.stringValue { self?.delegate?.queuePanel(openFile: file) } else { self?.say(error, true) }
+        }
+    }
+
+    private static func takesFix(_ it: Object) -> Bool { ["review", "done"].contains(it["state"]?.stringValue ?? "") }
+
+    /// Add fix: a draft for a bug found in the item, opened in the drawer, and its file in the editor.
+    private func addFix(_ id: String, title: String, in root: String) {
+        let text = "Describe the bug found in \(id) (\(title)) and how to tell it's fixed."
+        requestOnce(["action": "queue_add", "fix_of": id, "text": text], in: root) { [weak self] ok, res, error in
+            guard let self else { return }
+            guard ok else { return self.say(error, true) }
+            if let fix = res["id"]?.stringValue, self.model.shows(root) { self.openDrawer(fix) }
+            if let file = res["file"]?.stringValue { self.delegate?.queuePanel(openFile: file) }
         }
     }
 
@@ -3661,13 +4189,18 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     /// Fix with an agent: opens the agent cortlandd answers with in a new tab,
     /// or goes to the one that's open already.
-    func startFix(_ id: String, title: String) {
+    func startFix(_ id: String, title: String, in root: String? = nil) {
         guard startingFix.insert(id).inserted else { return }
+        let root = root ?? model.root, key = tryKey(id, in: root), action = nextAction(id)
+        failedTries[key] = nil
         say("Opening an agent on its branch\u{2026}", false)
-        model.request(["action": "queue_start_fix", "id": id, "cwd": model.root]) { [weak self] ok, res, error in
+        model.request(["action": "queue_start_fix", "id": id, "cwd": root]) { [weak self] ok, res, error in
             guard let self else { return }
             self.startingFix.remove(id)
-            if !ok { return self.say(error, true) }
+            if !ok {
+                self.failedTries[key] = (action, error)
+                return self.say(error, true)
+            }
             self.say("", false)
             if let pane = UUID(uuidString: res["pane"]?.stringValue ?? "") {
                 self.delegate?.queuePanel(goToPane: pane)
@@ -3679,11 +4212,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// Refresh: asks origin and GitHub about a unit's PR now.
-    func refreshPr(_ unit: String) {
+    func refreshPr(_ unit: String, in root: String? = nil) {
         guard checkingPr.insert(unit).inserted else { return }
         rebuild()
         let r: [String: Any] = Queue.isStackId(unit) ? ["action": "queue_list", "stack": unit] : ["action": "queue_show", "id": unit]
-        model.request(r.merging(["refresh": true, "cwd": model.root]) { $1 }) { [weak self] ok, _, error in
+        model.request(r.merging(["refresh": true, "cwd": root ?? model.root]) { $1 }) { [weak self] ok, _, error in
             guard let self else { return }
             self.checkingPr.remove(unit)
             if ok { self.rebuild() } else { self.say(error, true) }
@@ -3757,34 +4290,53 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         }
     }
 
-    /// Shows the drawer's `⋯` overflow menu, with "Change lead" in it, and
-    /// "Decide without the reviewer" first while the agent reviews: that one
-    /// even when the leads can't be read.
-    /// The drawer can be rebuilt before the panes are back, so the menu opens
-    /// under the button it has then, if it still shows the item.
+    /// Shows the drawer's `⋯` overflow menu. With Change lead alone it opens once
+    /// the leads are read, and not when they can't be. In review and done it
+    /// opens at once, with Add fix, and while the agent reviews Decide without
+    /// the reviewer; Change lead can be opened there once the leads are in.
     private func showDrawerMoreMenu(for it: Object, id: String) {
-        withLeadMenu(id, in: drawerRoot, isStack: !(it["stack"]?.stringValue ?? "").isEmpty, lead: it["lead"]?.stringValue ?? "",
-                     while: { [weak self] in self?.drawerId == id }) { [weak self] leadMenu in
-            guard let self else { return }
-            let reviewing = self.agentReviews(self.drawerItem ?? it)
-            guard reviewing || leadMenu != nil else { return }
-            let menu = NSMenu(title: "More")
-            if reviewing {
-                let decide = NSMenuItem(title: "Decide without the reviewer", action: #selector(self.decideItemPicked(_:)), keyEquivalent: "")
-                decide.target = self
-                decide.representedObject = [id, self.drawerRoot]
-                decide.toolTip = "Stops the reviewer (its pane closes), then Accept and Send back are yours"
-                menu.addItem(decide)
-            }
-            // With no leads to pick from, it's there but can't be opened.
-            let changeLead = NSMenuItem(title: "Change lead", action: nil, keyEquivalent: "")
-            changeLead.submenu = leadMenu
-            changeLead.isEnabled = leadMenu != nil
-            menu.addItem(changeLead)
-
-            self.layOutDrawer()
-            if let anchor = Self.find(Self.drawerMoreId, in: self.drawerContent) { self.popUp(menu, anchor) }
+        let menu = NSMenu(title: "More")
+        let changeLead = NSMenuItem(title: "Change lead", action: nil, keyEquivalent: "")
+        changeLead.isEnabled = false
+        let canAddFix = Self.takesFix(it), isDone = it["state"]?.stringValue == "done"
+        if agentReviews(it) {
+            let decide = NSMenuItem(title: "Decide without the reviewer", action: #selector(decideItemPicked(_:)), keyEquivalent: "")
+            decide.target = self
+            decide.representedObject = [id, drawerRoot]
+            decide.toolTip = "Stops the reviewer (its pane closes), then Accept and Send back are yours"
+            menu.addItem(decide)
         }
+        if !isDone { menu.addItem(changeLead) }
+        if canAddFix {
+            let fix = NSMenuItem(title: "Add fix", action: #selector(addFixPicked(_:)), keyEquivalent: "")
+            fix.target = self
+            fix.representedObject = [id, it["title"]?.stringValue ?? "", drawerRoot]
+            fix.toolTip = "Adds a draft item for a bug found in this one, for you to describe"
+            menu.addItem(fix)
+        }
+        if !isDone {
+            // The menu that's open when the leads are in, if it was opened again meanwhile.
+            changeLeadItem = changeLead
+            withLeadMenu(id, in: drawerRoot, isStack: !(it["stack"]?.stringValue ?? "").isEmpty, lead: it["lead"]?.stringValue ?? "",
+                         while: { [weak self] in self?.drawerId == id }) { [weak self] leadMenu in
+                guard let self, let leadMenu, let item = canAddFix ? self.changeLeadItem : changeLead else { return }
+                item.submenu = leadMenu
+                item.isEnabled = true
+                if !canAddFix { self.popUpMore(menu) }
+            }
+        }
+        if canAddFix { popUpMore(menu) }
+    }
+
+    /// Under the button the drawer has now: it may have been rebuilt since the click.
+    private func popUpMore(_ menu: NSMenu) {
+        layOutDrawer()
+        if let anchor = Self.find(Self.drawerMoreId, in: drawerContent) { popUp(menu, anchor) }
+    }
+
+    @objc private func addFixPicked(_ sender: NSMenuItem) {
+        guard let parts = sender.representedObject as? [String], parts.count == 3 else { return }
+        addFix(parts[0], title: parts[1], in: parts[2])
     }
 
     /// The Change lead menu of an item or stack whose lead is `lead`, from
@@ -3887,11 +4439,12 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
     /// Preview update: cortlandd checks everything and pushes nothing. The
     /// card then says what it found, with Update PR and Cancel.
-    private func previewPush(_ id: String, expect: [String: String]) {
+    private func previewPush(_ id: String, expect: [String: String], in root: String) {
         guard previewing.insert(id).inserted else { return }
         previewProblems[id] = nil
+        failedTries[tryKey(id, in: root)] = nil
         rebuild()
-        let r: [String: Any] = ["action": "queue_stack_pr", "id": id, "preview": true, "cwd": model.root]
+        let r: [String: Any] = ["action": "queue_stack_pr", "id": id, "preview": true, "cwd": root]
         model.request(r.merging(expect) { $1 }) { [weak self] ok, res, error in
             guard let self else { return }
             self.previewing.remove(id)
@@ -3927,16 +4480,35 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if (next[p.stack] == nil && p.stack != inDrawer) || (commit != nil && commit != p.expect["expect_commit"]) { pushPreview = nil }
     }
 
-    func publish(_ r: [String: Any]) {
-        if let id = r["id"] as? String {
-            guard !isWorking("queue_stack_pr", id) else { return }
-            if pushPreview?.stack == id { pushPreview = nil }
-            previewProblems[id] = nil
+    /// The action of a unit's next step; empty when that isn't known.
+    private func nextAction(_ unit: String) -> String { unitStep(unit)?["next"]?.objectValue?["action"]?.stringValue ?? "" }
+
+    /// A try that failed is over once its unit's next step is another (its PR is
+    /// there, or an agent is at the fix), or it has none any more.
+    private func settleTries() {
+        guard model.loaded, model.error.isEmpty, !model.isSwitching else { return }
+        failedTries = failedTries.filter { key, tried in
+            let unit = key.components(separatedBy: "\n").last ?? ""
+            guard key == tryKey(unit, in: model.root) else { return true }
+            guard unitStep(unit) != nil else { return unit == drawerUnit }
+            return [tried.action, "publishing"].contains(nextAction(unit))
         }
+    }
+
+    func publish(_ r: [String: Any], in root: String? = nil) {
+        let root = root ?? model.root
+        let id = r["id"] as? String ?? "", key = tryKey(id, in: root), action = nextAction(id)
+        guard !isWorking("queue_stack_pr", id) else { return }
+        if pushPreview?.stack == id { pushPreview = nil }
+        previewProblems[id] = nil
+        failedTries[key] = nil
         say("Pushing the branch and opening its pull request\u{2026}", false)
-        requestOnce(r, in: model.root) { [weak self] ok, res, error in
+        requestOnce(r, in: root) { [weak self] ok, res, error in
             guard let self else { return }
-            if !ok { return self.say(error, true) }
+            if !ok {
+                self.failedTries[key] = (action, error)
+                return self.say(error, true)
+            }
             if let url = res["url"]?.stringValue, let u = URL(string: url) { self.openURL(u) }
             self.say("Opened the pull request for \(res["branch"]?.stringValue ?? "").", false)
         }
@@ -3956,19 +4528,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     /// Open: the item's worker and reviewer together in one tab, or the tab
-    /// they're already in, as a stack's Open tab does.
+    /// they're already in.
     func openItem(_ id: String, _ item: Object? = nil) {
         guard let it = item ?? model.itemsById[id] else { return }
         let panes = itemPanes(it)
         let title = it["title"]?.stringValue ?? id
-        guard !panes.isEmpty else { return say("No worker of \(title) is running.", true) }
-        if delegate?.queuePanel(openStackTab: "Queue · \(title)", panes: panes) != true {
-            say("No worker of \(title) could be opened.", true)
-        }
-    }
-
-    func openStackTab(_ stack: String, title: String) {
-        let panes = model.stackWorkerPanes(stack)
         guard !panes.isEmpty else { return say("No worker of \(title) is running.", true) }
         if delegate?.queuePanel(openStackTab: "Queue · \(title)", panes: panes) != true {
             say("No worker of \(title) could be opened.", true)

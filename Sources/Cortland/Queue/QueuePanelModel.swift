@@ -236,6 +236,9 @@ final class QueuePanelModel {
     /// Mark ready and Move to draft at work, by item or stack: `queue_ready` or `queue_unready`.
     private var changingReady: [String: (action: String, number: Int)] = [:]
     private var readyChanges = 0
+    /// The order a drag gave the items, until the list read after cortlandd took it is here.
+    private var newOrder: (ids: [String], number: Int)?
+    private var orders = 0
 
     /// `repository`: its root, for one that stays on it.
     init(repository: String = "", send: @escaping Send = QueuePanelModel.liveSend, observeEvents: Bool = true) {
@@ -486,6 +489,12 @@ final class QueuePanelModel {
         }
     }
 
+    /// The press became a drag: it holds until it's let go, however long that takes.
+    func holdOn() {
+        setHeld(true)
+        holds += 1
+    }
+
     /// Runs `work` now, or after the press that's on.
     func whenLetGo(_ work: @escaping @MainActor () -> Void) {
         if held { afterPress.append(work) } else { work() }
@@ -602,7 +611,7 @@ final class QueuePanelModel {
     }
 
     private func reshape() {
-        view = QueuePanel.view(items: lastItems, stacks: lastStacks,
+        view = QueuePanel.view(items: newOrder.map { QueuePanel.inOrder(lastItems, ids: $0.ids) } ?? lastItems, stacks: lastStacks,
                                nowMs: Int64(now().timeIntervalSince1970 * 1000), defaultWorker: defaultWorker,
                                runnerOn: status.isEmpty || runnerOn, gh: status["gh"]?.boolValue ?? true)
     }
@@ -721,6 +730,33 @@ final class QueuePanelModel {
         }
     }
 
+    /// Every item's id in a new order: the panel shows it at once, and goes back
+    /// to cortlandd's when that fails. `done` gets the error, "" for none.
+    func reorder(_ ids: [String], done: @escaping @MainActor (String) -> Void) {
+        orders += 1
+        let mine = orders
+        newOrder = (ids, mine)
+        reshape()
+        onChange?()
+        request(["action": "queue_order", "ids": ids, "cwd": root]) { [weak self] ok, _, error in
+            @MainActor func over() {
+                guard let self, self.newOrder?.number == mine else { return }
+                self.newOrder = nil
+                if self.error.isEmpty { self.reshape() }
+            }
+            if ok {
+                self?.whenCurrent {
+                    over()
+                    done("")
+                }
+            } else {
+                over()
+                self?.onChange?()
+                done(error)
+            }
+        }
+    }
+
     /// Whether a Mark ready on this draft (or its stack), or a Move to draft on
     /// this ready item, is at work.
     func isChangingReady(_ id: String, state: String) -> Bool {
@@ -767,20 +803,6 @@ final class QueuePanelModel {
             if o["stack"]?.stringValue == stack { return (o["items"]?.arrayValue ?? []).compactMap(\.stringValue) }
         }
         return itemsById.values.filter { $0["stack"]?.stringValue == stack }.compactMap { $0["id"]?.stringValue }
-    }
-
-    /// The worker and reviewer panes open for a stack's items, in its order.
-    func stackWorkerPanes(_ stack: String) -> [UUID] {
-        var seen: Set<UUID> = []
-        var out: [UUID] = []
-        for id in stackItemIds(stack) {
-            for key in ["pane", "reviewer_pane"] {
-                if let u = itemsById[id]?[key]?.stringValue.flatMap(UUID.init(uuidString:)), seen.insert(u).inserted {
-                    out.append(u)
-                }
-            }
-        }
-        return out
     }
 
     static func json(_ any: [String: Any]) -> Object {

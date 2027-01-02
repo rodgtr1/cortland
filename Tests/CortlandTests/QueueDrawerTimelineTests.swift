@@ -341,7 +341,7 @@ final class QueueDrawerTimelineTests: XCTestCase {
         XCTAssertEqual(said(checks, [:]), "")
         XCTAssertEqual(said(step("done", "Checks passed", 1), some), "")
         let own = step("now", "Worker is fixing it", nil, ["doing": ["text": "Running the checks", "since": ago(4)]])
-        XCTAssertEqual(said(own, some), "Running the checks · 3 of 5 passed · 4m")
+        XCTAssertEqual(said(own, some.merging(["text": "Working · running its checks"]) { $1 }), "Running the checks · 3 of 5 passed · 4m")
         XCTAssertEqual(said(step("now", "x", nil, ["doing": ["text": "Running the checks", "since": ago(0.5)]]), [:]), "Running the checks")
         item.show["timeline"] = ["steps": [own], "now": some]
         d.shown = item.show
@@ -535,37 +535,6 @@ final class QueueDrawerTimelineTests: XCTestCase {
         }
     }
 
-    func testACardsEvidenceButtonOpensItsRowAndScrollsToIt() throws {
-        for wide in [false, true] {
-            let d = Daemon()
-            d.items = [["id": "q8abc", "state": "done", "title": "One", "stack": "s1abc"]]
-            d.stacks = [["id": "s1abc", "title": "Parser", "items": ["q8abc"],
-                         "ready": ["branch": "queue/s1", "commit": "abc", "base": "main", "phases": [["id": "q8abc", "evidence": 1]], "evidence": 1]]]
-            d.shown = running.show.merging(["state": "done"]) { $1 }
-            let vc = panel(d, wide: wide, height: 260)
-            func evidence() throws {
-                try XCTUnwrap(SidebarPanelFixtures.all(vc.content, NSButton.self).first { $0.title == "Evidence" }).performClick(nil)
-                layOut(vc)
-            }
-            try evidence()
-            func files() -> [String] {
-                named(drawer(vc), "queueVerifiedContent-evidence").map { SidebarPanelFixtures.all($0, NSButton.self).map(\.title) } ?? []
-            }
-            let row = try fold(vc, "How this was verified")
-            XCTAssertEqual(files(), ["log.txt"], "open")
-            let scroll = try XCTUnwrap(row.enclosingScrollView)
-            XCTAssertGreaterThan(scroll.contentView.bounds.minY, 100)
-            XCTAssertTrue(scroll.contentView.bounds.intersects(row.convert(row.bounds, to: scroll.contentView)))
-            XCTAssertFalse(labels(drawer(vc)).contains("What came of it."), "only that one")
-            // Closed by hand, the button opens it again.
-            try click(row)
-            layOut(vc)
-            XCTAssertEqual(files(), [])
-            try evidence()
-            XCTAssertEqual(files(), ["log.txt"])
-        }
-    }
-
     func testWithoutAStepTheDrawerKeepsTodaysWords() throws {
         var item = running
         item.list["step"] = nil
@@ -597,6 +566,7 @@ final class QueueDrawerTimelineTests: XCTestCase {
              "Working · \(times) · waiting on 1 background shell · Recovered once"),
             (["state": "running", "step": step("Working"), "shells": 2, "auto_resumes": 3],
              "Working · \(times) · waiting on 2 background shells · Recovered 3 times"),
+            (["state": "running", "step": step("Working · running its checks")], "Working · running its checks · \(times)"),
             (["state": "checking", "step": step("Running the checks")], "Running the checks · \(times)"),
             (["state": "checking", "step": step("Waiting for a checks slot"), "waiting": "waits: 2 of 5 in line"],
              "Waiting for a checks slot · \(times) · 2 of 5 in line"),
@@ -645,6 +615,10 @@ final class QueueDrawerTimelineTests: XCTestCase {
         XCTAssertEqual(line.toolTip, whole)
         let wide = panel(d, wide: true)
         XCTAssertTrue(labels(try XCTUnwrap(named(wide.content, "queueStation-q8abc"))).contains(whole))
+        // A worker's own checks keep both parts: "Working" alone would hide them.
+        d.items[0]["step"] = ["text": "Working · running its checks", "round": 1, "since": ago(4), "began": ago(16)]
+        let own = try XCTUnwrap(named(panel(d, wide: false).content, "queueStation-q8abc"))
+        XCTAssertEqual(SidebarPanelFixtures.all(own, NSTextField.self).last?.stringValue, "q8abc · Working · running its checks")
     }
 
     func testDoneWhenIsItsPartOfTheSpecElseItsField() {

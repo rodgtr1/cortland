@@ -39,6 +39,10 @@ enum QueueTextStyle {
 @MainActor
 protocol QueuePressHolder: AnyObject {
     func queuePress(_ on: Bool)
+    /// The press became a drag.
+    func queueDrag()
+    /// What's over its rows: an open drawer.
+    var queueCovers: [NSView] { get }
 }
 
 extension NSResponder {
@@ -57,6 +61,8 @@ final class QueueActionButton: NSButton {
     private var buttonControlSize: NSControl.ControlSize = .small
     /// In a sidebar panel: its sizes follow `[sidebar] font_size`.
     private var inSidebar = false
+    /// The second click of a double click does nothing: each must be one of its own.
+    var ignoresDoubleClicks = false
     private var textSize: CGFloat { inSidebar ? SidebarText.size(fontSize) : fontSize }
     private var bezelSize: NSControl.ControlSize { inSidebar ? SidebarText.controlSize(buttonControlSize, text: fontSize) : buttonControlSize }
     private var isRestyling = false
@@ -158,6 +164,7 @@ final class QueueActionButton: NSButton {
     /// AppKit tracks the whole press in here: it returns once the button is let
     /// go and its action has run.
     override func mouseDown(with event: NSEvent) {
+        if ignoresDoubleClicks, event.clickCount > 1 { return }
         if isEnabled {
             pressHolder = queuePressHolder
             pressHolder?.queuePress(true)
@@ -167,9 +174,10 @@ final class QueueActionButton: NSButton {
     }
 
     /// A disabled button isn't tracked, and would pass the click on to the row
-    /// under it: a double-click on Mark ready would open the item.
+    /// under it: a double-click on Mark ready would open the item. So would one
+    /// whose second click it ignores.
     override func mouseUp(with event: NSEvent) {
-        if isEnabled { super.mouseUp(with: event) }
+        if isEnabled, !(ignoresDoubleClicks && event.clickCount > 1) { super.mouseUp(with: event) }
     }
 
     private func endPress() {
@@ -526,6 +534,50 @@ final class QueueAgentLine: NSView {
         case "blocked": return QueueDotView.color(role: "blocked")
         case "done": return QueueDotView.color(role: "done")
         default: return AppTheme.secondaryText
+        }
+    }
+}
+
+/// How long a merge check has run and what to expect, counted here each second
+/// without a rebuild of the panel.
+final class QueueMergeProgress: NSView {
+    private let merge: [String: JSONValue]
+    private let now: () -> Date
+    private let label: NSTextField
+    nonisolated(unsafe) private var timer: Timer?
+
+    var text: String { label.stringValue }
+
+    /// `merge`: a next step's. nil when none waits or runs.
+    init?(_ merge: [String: JSONValue], wide: Bool, now: @escaping () -> Date) {
+        (self.merge, self.now) = (merge, now)
+        label = QueueUI.label("", style: .secondary, wide: wide, color: AppTheme.secondaryText)
+        label.isSelectable = false
+        super.init(frame: .zero)
+        say()
+        if text.isEmpty { return nil }
+        translatesAutoresizingMaskIntoConstraints = false
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor), label.bottomAnchor.constraint(equalTo: bottomAnchor),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor), label.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit { timer?.invalidate() }
+
+    private func say() {
+        label.stringValue = QueueNext.mergeProgress(merge, nowMs: Int64(now().timeIntervalSince1970 * 1000))
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        timer?.invalidate()
+        timer = window == nil ? nil : Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.say() }
         }
     }
 }
@@ -1031,6 +1083,9 @@ final class QueueMetroStationView: NSView {
     var onClick: (() -> Void)?
     var onDoubleClick: (() -> Void)?
     private var clicks = QueueClicks()
+    /// Its dot and the line on to the next.
+    let rail = NSView()
+    let titleField: NSTextField
 
     init(
         dot: String,
@@ -1046,6 +1101,7 @@ final class QueueMetroStationView: NSView {
         onClick: (() -> Void)? = nil
     ) {
         self.onClick = onClick
+        titleField = QueueUI.label(label, style: .body, wide: wide, weight: .medium, color: AppTheme.primaryText, wraps: true)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -1058,7 +1114,6 @@ final class QueueMetroStationView: NSView {
         lineView.translatesAutoresizingMaskIntoConstraints = false
         lineView.isHidden = !showConnector
 
-        let rail = NSView()
         rail.translatesAutoresizingMaskIntoConstraints = false
         rail.addSubview(dotView)
         rail.addSubview(lineView)
@@ -1072,7 +1127,6 @@ final class QueueMetroStationView: NSView {
             lineView.heightAnchor.constraint(equalToConstant: 1.5),
         ])
 
-        let titleField = QueueUI.label(label, style: .body, wide: wide, weight: .medium, color: AppTheme.primaryText, wraps: true)
         titleField.isSelectable = false
         let statusColor: NSColor = {
             switch role {

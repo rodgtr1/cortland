@@ -9,6 +9,8 @@ import CortlandDaemonProtocol
 /// as with the panel's buttons. Without `onClick` its text can be selected.
 final class QueuePressView: NSView {
     private let onClick: (() -> Void)?
+    /// The pointer over it.
+    var cursor = NSCursor.pointingHand
     private weak var pressHolder: QueuePressHolder?
 
     init(onClick: (() -> Void)?) {
@@ -27,7 +29,7 @@ final class QueuePressView: NSView {
     }
 
     override func resetCursorRects() {
-        if onClick != nil { addCursorRect(bounds, cursor: .pointingHand) }
+        if onClick != nil { addCursorRect(bounds, cursor: cursor) }
     }
 
     override func mouseDown(with event: NSEvent) {

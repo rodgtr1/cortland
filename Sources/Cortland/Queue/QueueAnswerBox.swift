@@ -181,11 +181,27 @@ final class QueueAnswerBox: NSObject, NSTextViewDelegate {
     func undoManager(for view: NSTextView) -> UndoManager? { undo }
 }
 
-/// The answer boxes by repository and item, until Cortland quits.
+/// The answer boxes by repository and item, until Cortland quits, and the
+/// open boxes of a correction that overrules the lead's answer.
 @MainActor
 final class QueueAnswerBoxes {
     static let shared = QueueAnswerBoxes()
     private var boxes: [String: QueueAnswerBox] = [:]
+    private var corrections: [String: QueueAnswerBox] = [:]
+
+    /// The item's correction, while its box is open.
+    func correction(root: String, id: String) -> QueueAnswerBox? { corrections["\(root)\n\(id)"] }
+
+    func openCorrection(root: String, id: String) -> QueueAnswerBox {
+        if let b = correction(root: root, id: id) { return b }
+        let b = QueueAnswerBox()
+        b.textView.placeholder = "Your correction: the worker gets it as overruling the lead\u{2026}"
+        b.textView.setAccessibilityLabel("Your correction")
+        corrections["\(root)\n\(id)"] = b
+        return b
+    }
+
+    func closeCorrection(root: String, id: String) { corrections["\(root)\n\(id)"] = nil }
 
     func box(root: String, id: String) -> QueueAnswerBox {
         let key = "\(root)\n\(id)"
@@ -223,7 +239,7 @@ final class QueueAnswerBoxView: NSView {
         textView.textContainer?.widthTracksTextView = true
         textView.textContainerInset = NSSize(width: 4, height: 7)
         textView.setAccessibilityLabel("Your answer")
-        textView.setAccessibilityPlaceholderValue(QueueAnswerTextView.placeholder)
+        textView.setAccessibilityPlaceholderValue(textView.placeholder)
 
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.drawsBackground = false
@@ -292,7 +308,9 @@ private final class QueueAnswerScrollView: NSScrollView {
 
 /// Return is a new line, ⌘Return sends and Esc closes the drawer.
 final class QueueAnswerTextView: NSTextView {
-    static let placeholder = "Type the answer the worker gets\u{2026}"
+    var placeholder = "Type the answer the worker gets\u{2026}" {
+        didSet { setAccessibilityPlaceholderValue(placeholder) }
+    }
 
     var onSend: (() -> Void)?
     var onCancel: (() -> Void)?
@@ -319,7 +337,7 @@ final class QueueAnswerTextView: NSTextView {
         guard string.isEmpty, let font else { return }
         let x = textContainerOrigin.x + (textContainer?.lineFragmentPadding ?? 0)
         let y = textContainerOrigin.y
-        NSAttributedString(string: Self.placeholder, attributes: [.font: font, .foregroundColor: AppTheme.mutedText])
+        NSAttributedString(string: placeholder, attributes: [.font: font, .foregroundColor: AppTheme.mutedText])
             .draw(in: NSRect(x: x, y: y, width: max(0, bounds.width - 2 * x), height: max(0, bounds.height - y)))
     }
 }

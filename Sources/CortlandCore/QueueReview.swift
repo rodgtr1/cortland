@@ -69,9 +69,25 @@ extension Queue {
     }
 
     /// Whether the verdict makes Send back the main button, in Accept's place.
-    public static func sendBackIsPrimary(_ verdict: String) -> Bool {
-        let v = QueueVerdict(name: verdict)
-        return v == .send_back || v == .needs_you
+    public static func sendBackIsPrimary(_ verdict: String) -> Bool { QueueVerdict(name: verdict) == .send_back }
+
+    /// The buttons of an item in review that can be the filled one.
+    public enum ReviewButton: Sendable { case resume, recheck, sendBack, update, accept }
+
+    /// The filled button of an item in review, on its card and in its drawer;
+    /// nil for none, where the call is the person's or nothing says whether the
+    /// work passes its checks.
+    public static func mainReviewButton(_ item: [String: JSONValue]) -> ReviewButton? {
+        let explain = item["checks_explain"]?.objectValue ?? [:]
+        let status = explain["status"]?.stringValue ?? "", next = explain["next"]?.objectValue?["action"]?.stringValue ?? ""
+        let verdict = item["verdict"]?.stringValue ?? ""
+        if !(item["timed_out"]?.stringValue ?? "").isEmpty { return .resume }
+        if next == "recheck" { return .recheck }
+        if sendBackIsPrimary(verdict) { return .sendBack }
+        let unchecked = ["couldnt_run", "waited", "stale"].contains(status)
+            || (status == "pass" && explain["current"]?.boolValue == false)
+        if unchecked || QueueVerdict(name: verdict) == .needs_you { return nil }
+        return next == "update_recheck" ? .update : .accept
     }
 }
 

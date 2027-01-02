@@ -155,6 +155,13 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
         overview.setHeld(on)
     }
 
+    func queueDrag() {
+        repos.forEach { $0.panel.model.holdOn() }
+        overview.holdOn()
+    }
+
+    var queueCovers: [NSView] { repos.flatMap(\.panel.queueCovers) }
+
     // MARK: - Which repositories, in what order
 
     /// Opened again, for another repository: it's first now.

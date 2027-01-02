@@ -311,6 +311,17 @@ public enum QueueNext {
         return out
     }
 
+    /// How long a merge check (`merge`) has run and what to expect: "2m 40s so
+    /// far · the last check took about 6 min." Empty when none waits or runs.
+    public static func mergeProgress(_ merge: [String: JSONValue], nowMs: Int64) -> String {
+        guard ["waiting", "checking"].contains(str(merge, "state")) else { return "" }
+        let expected = str(merge, "expected"), started = msOf(str(merge, "started"))
+        if started == 0 { return expected }
+        let secs = max(0, nowMs - started) / 1000
+        let time = secs < 60 ? "\(secs)s" : secs < 3600 ? "\(secs / 60)m \(secs % 60)s" : "\(secs / 3600)h \(secs % 3600 / 60)m"
+        return "\(time) so far" + (expected.isEmpty ? "" : " · \(expected.prefix(1).lowercased())\(expected.dropFirst())")
+    }
+
     /// The view as text for a terminal: a heading line, then PR, accepted,
     /// published, what remains, why, next and evidence, one per line.
     public static func integrationText(_ v: [String: JSONValue], gh: Bool = true) -> String {

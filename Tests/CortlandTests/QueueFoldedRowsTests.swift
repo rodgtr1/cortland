@@ -25,7 +25,7 @@ final class QueueFoldedRowsTests: XCTestCase {
             ("ready", ["state": "ready"], nil, "waiting", "ring"),
             ("waiting", ["state": "ready", "waiting": "waits for qbase"], nil, "waiting", "ring"),
             ("running", ["state": "running"], .work, "running", "filled"),
-            ("running its own checks", ["state": "running", "step": ["text": "Running the checks", "round": 1] as Object], .work, "running", "filled"),
+            ("running its own checks", ["state": "running", "step": ["text": "Working · running its checks", "round": 1] as Object], .work, "running", "filled"),
             ("question", ["state": "blocked", "blocked_kind": "question"], .work, "blocked", "halo"),
             ("question with its lead", ["state": "blocked", "blocked_kind": "question", "lead_asked": lead], .work, "blocked", "halo"),
             ("usage limit", ["state": "blocked", "blocked_kind": "limit"], .work, "blocked", "halo"),

@@ -152,7 +152,7 @@ extension DaemonServer {
     /// older one checks what it shows.
     func ownsChecks(_ s: Session?) -> Bool {
         guard let s, s.exit == nil, s.pid > 0 else { return false }
-        // Queue workers' checks stay in cortlandd even after "Open tab" moves
+        // Queue workers' checks stay in cortlandd even after "Open" moves
         // the pane into a window, so a GUI relaunch never interrupts them.
         if !s.paneId.isEmpty, let ref = taskOfWorker(paneId: s.paneId),
            let t = tasks[ref.id], !t.queueRoot.isEmpty {

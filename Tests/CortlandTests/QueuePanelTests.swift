@@ -457,22 +457,19 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(result?.1, "no reply for queue_drop")
     }
 
-    func testStackWorkerPanesFollowTheStacksOrder() {
+    func testStackItemIdsFollowTheStacksOrder() {
         let d = FakeDaemon()
-        let a = UUID(), b = UUID()
         d.replies["queue_list"] = listReply(items: [
-            ["id": "q1", "state": "running", "title": "One", "stack": "s1", "pane": b.uuidString],
-            ["id": "q2", "state": "running", "title": "Two", "stack": "s1", "pane": a.uuidString],
+            ["id": "q1", "state": "running", "title": "One", "stack": "s1"],
+            ["id": "q2", "state": "running", "title": "Two", "stack": "s1"],
             ["id": "q3", "state": "draft", "title": "Three", "stack": "s1"],
-            ["id": "q4", "state": "running", "title": "Other", "pane": UUID().uuidString],
+            ["id": "q4", "state": "running", "title": "Other"],
         ], stacks: [["id": "s1", "title": "S", "items": ["q2", "q1", "q3"]]])
         d.replies["queue_status"] = ["ok": true, "result": [:] as [String: Any]]
         let m = model(d)
         m.follow(directory: "/r/repo", paneId: "")
         m.refresh()
         XCTAssertEqual(m.stackItemIds("s1"), ["q2", "q1", "q3"])
-        XCTAssertEqual(m.stackWorkerPanes("s1"), [a, b])
-        XCTAssertEqual(m.stackWorkerPanes("nope"), [])
     }
 
     // MARK: - The panel
@@ -547,11 +544,11 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(QueuePanelViewController.sandboxNotice,
                        "This Mac has no sandbox-exec, so sandboxed queue items can't start.")
         for s in ["Start runner", "Plan work with an agent", "Proposed plan", "Needs you", "Needs review",
-                  "Tracks", "Parser", "Open tab", "Loose items", "Past runs (1)"].map({ $0 }) {
+                  "Tracks", "Parser", "Loose items", "Past runs (1)"].map({ $0 }) {
             XCTAssertTrue(shown.contains { $0.caseInsensitiveCompare(s) == .orderedSame || $0.hasSuffix(s) }, "\(s) in \(shown)")
         }
         XCTAssertEqual(button(vc.view, "Change\u{2026}")?.isEnabled, false, "its pane is closed")
-        XCTAssertEqual(button(vc.view, "Open tab")?.isEnabled, true)
+        XCTAssertNil(button(vc.view, "Open tab"), "each item has its own Open")
         // Past runs fold open.
         XCTAssertFalse(texts(vc.view).contains { $0.hasPrefix("Finished") })
         vc.togglePast()
@@ -683,7 +680,7 @@ final class QueuePanelTests: XCTestCase {
             ["id": "q2", "state": "blocked", "title": "Never started", "blocked_kind": "login",
              "reason": Queue.loginStartReason],
             ["id": "q3", "state": "blocked", "title": "Couldn't resume", "blocked_kind": "login",
-             "reason": Queue.loginStartReason, "worktree": "/r/repo.worktrees/q3"],
+             "reason": Queue.loginStartReason, "worktree": "/r/repo.worktrees/q3", "resumable": true],
         ]
         for wide in [true, false] {
             let d = FakeDaemon()
@@ -702,6 +699,7 @@ final class QueuePanelTests: XCTestCase {
             XCTAssertNotNil(button(vc.view, "Answer\u{2026}"), "wide \(wide)")
             d.replies["queue_resume"] = ["ok": true, "result": [:] as [String: Any]]
             d.asked = []
+            XCTAssertEqual(texts(vc.view).filter { $0 == "Resume" }.count, 1, "only the one cortlandd can resume")
             try XCTUnwrap(button(vc.view, "Resume"), "wide \(wide)").performClick(nil)
             XCTAssertEqual(d.asked.first?["id"] as? String, "q3")
             XCTAssertEqual(d.asked.first?["action"] as? String, "queue_resume")
@@ -787,7 +785,7 @@ final class QueuePanelTests: XCTestCase {
         }
         XCTAssertEqual(titles("review"), ["Accept", "Send back\u{2026}", "Open diff"])
         XCTAssertEqual(titles("blocked"), ["Answer\u{2026}", "Ask an agent", "Open", "Retry"])
-        XCTAssertEqual(titles("stale"), ["Retry", "Drop"])
+        XCTAssertEqual(titles("stale"), ["Retry"])
 
         d.replies["queue_accept"] = ["ok": true, "result": [:] as [String: Any]]
         d.replies["queue_send_back"] = ["ok": true, "result": [:] as [String: Any]]
@@ -813,9 +811,12 @@ final class QueuePanelTests: XCTestCase {
     func testATimedOutReviewItemHasResumeOnItsCardAndInItsDrawer() throws {
         let d = FakeDaemon()
         let timedOut: [String: Any] = ["id": "q1", "state": "review", "title": "Slow", "timed_out": "1h",
-                                       "reason": "timed out after 1h: the worker was stopped"]
-        let other: [String: Any] = ["id": "q2", "state": "review", "title": "Reported", "checks": "pass"]
-        let (vc, _) = panel(d, items: [timedOut, other])
+                                       "resumable": true, "reason": "timed out after 1h: the worker was stopped"]
+        // Its session ended too, but it reported: on the card that's no news.
+        let other: [String: Any] = ["id": "q2", "state": "review", "title": "Reported", "checks": "pass", "resumable": true]
+        let stuck: [String: Any] = ["id": "q3", "state": "review", "title": "Gone", "timed_out": "1h",
+                                    "resume_note": "q3's worktree is gone, so its worker can't carry on there: retry it instead"]
+        let (vc, _) = panel(d, items: [timedOut, other, stuck])
         let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
         func buttons(_ id: String) throws -> [QueueActionButton] {
             let card = try XCTUnwrap(needs.first { $0["id"]?.stringValue == id })
@@ -826,28 +827,39 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(try buttons("q1").filter(\.isPrimary).map(\.title), ["Resume"])
         XCTAssertEqual(try buttons("q2").map(\.title), ["Accept", "Send back\u{2026}"])
         XCTAssertEqual(try buttons("q2").filter(\.isPrimary).map(\.title), ["Accept"])
+        XCTAssertEqual(try buttons("q3").map(\.title), ["Accept", "Send back\u{2026}"])
+        XCTAssertEqual(try buttons("q3").filter(\.isPrimary).map(\.title), ["Accept"])
+        XCTAssertEqual(try buttons("q1").first?.toolTip,
+                       "Stopped at its time limit: carry on in its own conversation, worktree and sandbox, with a new limit")
 
         // On the card: it sends queue_resume, and a refusal says why.
         let refusal = "q1's task t1 couldn't be read back: retry it instead"
         d.replies["queue_resume"] = ["ok": false, "error": refusal]
         d.asked = []
+        var said: [String] = []
+        vc.onNotice = { said.append($0) }
         try XCTUnwrap(button(vc.view, "Resume")).performClick(nil)
         XCTAssertEqual(d.asked.first as NSDictionary?, resume)
-        XCTAssertEqual(vc.notice, refusal)
+        XCTAssertEqual(said, ["Resuming q1's worker\u{2026}", refusal])
 
         // In the drawer.
         d.replies["queue_resume"] = ["ok": true, "result": ["id": "q1", "state": "running", "resumed": true]]
         d.replies["queue_show"] = ["ok": true, "result": ["item": timedOut]]
         vc.openDrawer("q1")
         XCTAssertEqual(vc.drawerActions(vc.drawerItem ?? [:]).map(\.title),
-                       ["Resume", "Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop"])
+                       ["Resume", "Accept", "Send back\u{2026}", "Retry", "Drop"])
         d.asked = []
-        try XCTUnwrap(vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Resume" }).run()
+        let inDrawer = try XCTUnwrap(vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Resume" })
+        XCTAssertTrue(inDrawer.primary)
+        said = []
+        inDrawer.run()
         XCTAssertEqual(d.asked.first as NSDictionary?, resume)
+        XCTAssertEqual(said, ["Resuming q1's worker\u{2026}", "Resumed q1's worker in its conversation."])
         d.replies["queue_show"] = ["ok": true, "result": ["item": other]]
         vc.openDrawer("q2")
         XCTAssertEqual(vc.drawerActions(vc.drawerItem ?? [:]).map(\.title),
-                       ["Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop"])
+                       ["Accept", "Send back\u{2026}", "Resume", "Retry", "Drop"])
+        XCTAssertEqual(vc.drawerActions(vc.drawerItem ?? [:]).filter(\.primary).map(\.title), ["Accept"])
     }
 
     /// The card offers what its PR's entry in All does: Refresh, and a push at work.
@@ -896,16 +908,13 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(spy.diffs.first?.1, "main")
     }
 
-    func testOpenTabGathersTheStacksWorkers() {
+    func testOpenGathersAnItemsWorkerAndReviewer() {
         let d = FakeDaemon()
         let a = UUID(), b = UUID(), r = UUID()
         let (vc, spy) = panel(d, items: [
             ["id": "q1", "state": "running", "title": "One", "stack": "s1", "pane": a.uuidString],
             ["id": "q2", "state": "review", "title": "Two", "stack": "s1", "pane": b.uuidString, "reviewer_pane": r.uuidString],
         ], stacks: [["id": "s1", "title": "Parser", "items": ["q1", "q2"]]])
-        button(vc.view, "Open tab")?.performClick(nil)
-        XCTAssertEqual(spy.stackTabs.first?.0, "Queue · Parser")
-        XCTAssertEqual(spy.stackTabs.first?.1, [a, b, r])
         // An item's Open: its worker and its reviewer, in one tab.
         let q2 = vc.drawerActions(vc.model.itemsById["q2"] ?? [:])
         XCTAssertEqual(q2.filter { $0.title.hasPrefix("Go to") }.count, 0)
@@ -915,8 +924,6 @@ final class QueuePanelTests: XCTestCase {
         vc.openItem("q9")
         vc.openItem("q3", ["id": .string("q3"), "title": .string("Three")])
         XCTAssertEqual(vc.notice, "No worker of Three is running.")
-        vc.openStackTab("s9", title: "Nothing")
-        XCTAssertEqual(vc.notice, "No worker of Nothing is running.")
     }
 
     // MARK: - Send back
@@ -942,8 +949,8 @@ final class QueuePanelTests: XCTestCase {
         for v in ["accept", "follow_ups", "needs_you", ""] {
             XCTAssertEqual(Queue.sendBackText(item(v, ["reviews": reviews(v, round: 2)])), "", v)
         }
-        for v in ["send_back", "needs_you"] { XCTAssertTrue(Queue.sendBackIsPrimary(v), v) }
-        for v in ["accept", "follow_ups", ""] { XCTAssertFalse(Queue.sendBackIsPrimary(v), v) }
+        XCTAssertTrue(Queue.sendBackIsPrimary("send_back"))
+        for v in ["accept", "follow_ups", "needs_you", ""] { XCTAssertFalse(Queue.sendBackIsPrimary(v), v) }
     }
 
     func testAVerdictWithItsLeadIsNoCardAndItsEscalationIsYourReviewCard() {
@@ -993,7 +1000,7 @@ final class QueuePanelTests: XCTestCase {
         var items: [[String: Any]] = verdicts.enumerated().map {
             ["id": "q\($0.offset)", "state": "review", "title": "R", "checks": "pass", "verdict": $0.element]
         }
-        items.append(["id": "q9", "state": "review", "title": "Slow", "timed_out": "1h", "verdict": "send_back"])
+        items.append(["id": "q9", "state": "review", "title": "Slow", "timed_out": "1h", "resumable": true, "verdict": "send_back"])
         let d = FakeDaemon()
         let (vc, _) = panel(d, items: items)
         let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
@@ -1002,15 +1009,15 @@ final class QueuePanelTests: XCTestCase {
             return vc.needsActions(card).compactMap { $0 as? QueueActionButton }.filter(\.isPrimary).map(\.title)
         }
         let back = "Send back\u{2026}"
-        for (i, want) in [back, back, "Accept", "Accept", "Accept"].enumerated() {
-            XCTAssertEqual(primaries("q\(i)"), [want], verdicts[i])
+        for (i, want) in [[back], [], ["Accept"], ["Accept"], ["Accept"]].enumerated() {
+            XCTAssertEqual(primaries("q\(i)"), want, verdicts[i])
         }
         XCTAssertEqual(primaries("q9"), ["Resume"])
-        // In the drawer, no other button is a main one.
-        for (id, want) in [("q0", [back]), ("q1", [back]), ("q2", []), ("q9", [])] {
+        // The drawer's is the same one.
+        for (id, want) in [("q0", [back]), ("q1", []), ("q2", ["Accept"]), ("q9", ["Resume"])] {
             d.replies["queue_show"] = ["ok": true, "result": ["item": items.first { $0["id"] as? String == id }!]]
             vc.openDrawer(id)
-            let drawn = [back, "Accept"].compactMap { button(vc.view.subviews.last!, $0) as? QueueActionButton }
+            let drawn = ["Resume", back, "Accept"].compactMap { button(vc.view.subviews.last!, $0) as? QueueActionButton }
             XCTAssertEqual(drawn.filter(\.isPrimary).map(\.title), want, id)
             vc.closeDrawer()
         }
@@ -1093,11 +1100,11 @@ final class QueuePanelTests: XCTestCase {
         for link in ["Output", "Read review"] { button(vc.view.subviews.last!, link)?.performClick(nil) }
         let shown = texts(vc.view)
         for s in ["\u{2190} Back", "Do the thing.", "Checks failed: tests", "claude: Changes requested", "Missing a test.",
-                  "Which?", "lead (answer): The first.", "The work is finished. Look it over, then accept it or say what to change.", "Read the full review", "Review"].map({ $0 }) {
+                  "Which?", "Answered by lead: The first.", "The work is finished. Look it over, then accept it or say what to change.", "Read the full review", "Review"].map({ $0 }) {
             XCTAssertTrue(shown.contains { $0 == s || $0.hasPrefix(s) }, "\(s) in \(shown)")
         }
         let actions = vc.drawerActions(vc.drawerItem ?? [:]).map(\.title)
-        XCTAssertEqual(actions, ["Accept", "Send back\u{2026}", "Recheck", "Update", "Retry", "Drop",
+        XCTAssertEqual(actions, ["Accept", "Send back\u{2026}", "Retry", "Drop",
                                  "Open spec", "Open diff", "Open"])
         vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Open diff" }?.run()
         XCTAssertEqual(spy.diffs.first?.0, wt)
@@ -1289,42 +1296,15 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertNil(button(vc.view, "Files"))
     }
 
-    func testACardsEvidenceButtonOpensTheLatestPhaseWithEvidenceAtItsEvidence() throws {
+    func testAStacksCardLeavesItsEvidenceToEachPhasesDrawer() throws {
         let d = FakeDaemon()
-        let phases: [[String: Any]] = [["id": "q1", "evidence": 0], ["id": "q2", "evidence": 4], ["id": "q3", "evidence": 0]]
-        let (vc, _) = panel(d, items: [["id": "q1", "state": "done", "title": "One", "stack": "s1"],
-                                       ["id": "q2", "state": "done", "title": "Two", "stack": "s1"],
-                                       ["id": "q3", "state": "done", "title": "Three", "stack": "s1"]],
-                            stacks: [["id": "s1", "title": "Parser", "items": ["q1", "q2", "q3"],
-                                      "ready": ["branch": "queue/s1", "commit": "abc", "base": "def", "phases": phases, "evidence": 4]]])
-        vc.view.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
-        let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
-        let card = try XCTUnwrap(needs.first { $0["role"]?.stringValue == "stack_ready" })
+        let (vc, _) = panel(d, items: [["id": "q1", "state": "done", "title": "One", "stack": "s1"]],
+                            stacks: [["id": "s1", "title": "Parser", "items": ["q1"],
+                                      "ready": ["branch": "queue/s1", "commit": "abc", "base": "def", "evidence": 4,
+                                                "phases": [["id": "q1", "evidence": 4]]]]])
+        let card = try XCTUnwrap(vc.model.view["needs"]?.arrayValue?.first?.objectValue)
         XCTAssertTrue(card["meta"]?.stringValue?.contains("4 evidence files") == true, "\(card)")
-        XCTAssertEqual(vc.needsCardEvidenceId(card), "q2")
-        let titles = vc.needsActions(card).compactMap { ($0 as? NSButton)?.title }
-        XCTAssertEqual(titles, ["Open PR", "Copy branch", "Open diff", "Evidence", "Dismiss"])
-        XCTAssertNotNil(button(vc.view, "Evidence"), "on the card")
-
-        let long = Array(repeating: "A long spec line that pushes Evidence below the fold.", count: 40).joined(separator: "\n")
-        d.replies["queue_show"] = ["ok": true, "result": ["item": try evidenceItem("q2", spec: long)]]
-        button(vc.view, "Evidence")?.performClick(nil)
-        XCTAssertEqual(vc.drawerId, "q2")
-        let heading = try XCTUnwrap(views(vc.view, NSTextField.self).first { $0.stringValue == "Worker reported" })
-        let scroll = try XCTUnwrap(heading.enclosingScrollView)
-        XCTAssertGreaterThan(scroll.contentView.bounds.minY, 100, "scrolled down to its files")
-        XCTAssertNotNil(button(vc.view, "Hide files"))
-        let visible = heading.convert(heading.bounds, to: scroll.contentView)
-        XCTAssertTrue(scroll.contentView.bounds.contains(visible), "\(visible) in \(scroll.contentView.bounds)")
-
-        // No evidence: no button; a held stack has it too.
-        let none: Object = ["id": .string("s1"), "role": .string("stack_ready"),
-                            "ready": .object(["phases": .array([.object(["id": .string("q1"), "evidence": .number(0)])])])]
-        XCTAssertNil(vc.needsCardEvidenceId(none))
-        XCTAssertFalse(vc.needsActions(none).contains { ($0 as? NSButton)?.title == "Evidence" })
-        let held: Object = ["id": .string("s1"), "role": .string("stack_held"),
-                            "held": .object(["phases": .array([.object(["id": .string("q3"), "evidence": .number(1)])])])]
-        XCTAssertEqual(vc.needsActions(held).compactMap { ($0 as? NSButton)?.title }, ["Evidence"])
+        XCTAssertEqual(vc.needsActions(card).compactMap { ($0 as? NSButton)?.title }, ["Open PR", "Copy branch", "Open diff", "Dismiss"])
     }
 
     // MARK: - The rail, the sidebar and ⌃⇧Q
@@ -1423,10 +1403,10 @@ final class QueuePanelTests: XCTestCase {
             "ready": .object(["phases": .array([.object(["id": .string("q1")]), .object(["id": .string("q2")])])]),
         ]
         XCTAssertEqual(vc.needsCardTargetId(readyCard), "q2")
-        // Opening a draft item shows pinned Edit spec + Back controls.
+        // Opening a draft item shows the pinned Back control, and one way to its spec.
         vc.openDrawer("q2")
         let drawerShown = texts(vc.view)
-        XCTAssertTrue(drawerShown.contains("Edit spec"), "\(drawerShown)")
+        XCTAssertFalse(drawerShown.contains("Edit spec"), "\(drawerShown)")
         XCTAssertTrue(drawerShown.contains("\u{2190} Back"), "\(drawerShown)")
     }
 
