@@ -4,6 +4,11 @@ import Foundation
 /// the buffer is piped through the one the project already uses (Prettier,
 /// rustfmt, gofmt, ...), run from the file's directory so it picks up the
 /// project's own config (.prettierrc, rustfmt.toml, .swift-format).
+///
+/// The project can choose what code that runs (its own Prettier, a config that is
+/// a script, a plugin), and an agent in a sandbox can write the project. So every
+/// formatter runs in a sandbox that reads what a sandboxed pane could, writes
+/// only to a temporary folder of its own, and has no network.
 nonisolated enum DocumentFormatter {
     struct Tool: Sendable, Equatable {
         /// Executable name, looked up on the search path (and, for Prettier
@@ -21,6 +26,19 @@ nonisolated enum DocumentFormatter {
         case noFormatter([String])
         case failed(String)
     }
+
+    /// The sandbox formatters run in.
+    struct Confinement: Sendable {
+        /// `[sandbox]`, for what the person's sandboxed panes can read.
+        var config = SandboxConfig()
+        var home = NSHomeDirectory()
+        /// Test hooks: macOS allows no sandbox in a sandbox, where the tests run.
+        var sandboxExec = PaneLaunch.sandboxExec
+        var timeout: TimeInterval = 15
+    }
+
+    /// The sandbox couldn't start, so the tool didn't run.
+    private struct SandboxFailure: Error { let why: String }
 
     private static let prettierExtensions: Set<String> = [
         "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts",
@@ -70,7 +88,8 @@ nonisolated enum DocumentFormatter {
             if directory.path == "/" { break }
             directory = directory.deletingLastPathComponent()
         }
-        for entry in searchPath.split(separator: ":") {
+        // A relative entry, such as ".", would find what the project put there.
+        for entry in searchPath.split(separator: ":") where entry.hasPrefix("/") {
             let candidate = URL(fileURLWithPath: String(entry)).appendingPathComponent(tool.name)
             if fileManager.isExecutableFile(atPath: candidate.path) { return candidate }
         }
@@ -79,7 +98,8 @@ nonisolated enum DocumentFormatter {
 
     /// Runs the formatter for `fileURL` over `text`. Blocks until the tool
     /// exits, so call it off the main thread.
-    static func format(_ text: String, fileURL: URL, searchPath: String = shellSearchPath) -> Outcome {
+    static func format(_ text: String, fileURL: URL, searchPath: String = shellSearchPath,
+                       confinement: Confinement = Confinement()) -> Outcome {
         let tools = tools(forExtension: fileURL.pathExtension.lowercased())
         guard let (tool, executable) = tools.lazy
             .compactMap({ tool in
@@ -91,19 +111,9 @@ nonisolated enum DocumentFormatter {
         }
 
         let arguments = tool.arguments.map { $0 == "{file}" ? fileURL.path : $0 }
-        // The child gets the same search path the lookup used: Prettier's
-        // launcher is an `env node` script and needs to find node.
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = searchPath
         do {
-            let result = try run(
-                executable,
-                arguments: arguments,
-                input: text,
-                environment: environment,
-                directory: fileURL.deletingLastPathComponent(),
-                timeout: 15
-            )
+            let result = try runConfined(executable, arguments: arguments, input: text, searchPath: searchPath,
+                                         directory: fileURL.deletingLastPathComponent(), confinement)
             guard result.status == 0 else {
                 let message = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 return .failed(message.isEmpty ? "\(tool.name) exited with status \(result.status)." : message)
@@ -114,6 +124,8 @@ nonisolated enum DocumentFormatter {
                 return .failed("\(tool.name) produced no output.")
             }
             return .formatted(result.stdout)
+        } catch let failure as SandboxFailure {
+            return .failed("Cortland couldn't start the formatter in its sandbox: \(failure.why)")
         } catch {
             return .failed("Could not run \(tool.name): \(error.localizedDescription)")
         }
@@ -125,23 +137,18 @@ nonisolated enum DocumentFormatter {
     /// the list of places a config can live. False for files Prettier does
     /// not format, and when Prettier is not installed. Blocks; call it off
     /// the main thread.
-    static func prettierConfigMissing(for fileURL: URL, searchPath: String = shellSearchPath) -> Bool {
+    static func prettierConfigMissing(for fileURL: URL, searchPath: String = shellSearchPath,
+                                      confinement: Confinement = Confinement()) -> Bool {
         guard let tool = tools(forExtension: fileURL.pathExtension.lowercased()).first,
               tool.name == "prettier",
               let executable = executable(for: tool, fileURL: fileURL, searchPath: searchPath)
         else { return false }
 
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = searchPath
         // Prints the config's path and exits 0, or exits non-zero when the
         // search comes up empty.
-        guard let result = try? run(
-            executable,
-            arguments: ["--find-config-path", fileURL.path],
-            input: "",
-            environment: environment,
-            directory: fileURL.deletingLastPathComponent(),
-            timeout: 15
+        guard let result = try? runConfined(
+            executable, arguments: ["--find-config-path", fileURL.path], input: "", searchPath: searchPath,
+            directory: fileURL.deletingLastPathComponent(), confinement
         ) else { return false }
         return result.status != 0
     }
@@ -206,13 +213,62 @@ nonisolated enum DocumentFormatter {
         var data = Data()
     }
 
+    /// Runs a tool in the formatters' sandbox, and stops all it started once it
+    /// ends or its time is up. Throws `SandboxFailure` when the tool didn't run
+    /// because the sandbox didn't start.
+    private static func runConfined(
+        _ executable: URL, arguments: [String], input: String, searchPath: String, directory: URL, _ confinement: Confinement
+    ) throws -> (status: Int32, stdout: String, stderr: String) {
+        guard FileManager.default.isExecutableFile(atPath: confinement.sandboxExec) else {
+            throw SandboxFailure(why: "this Mac has no sandbox-exec")
+        }
+        // Only the folder around it has its links followed: another program could
+        // put a link in its place, and the sandbox mustn't open what that leads to.
+        let folder = Sandbox.realPath(NSTemporaryDirectory()) + "/cortland-format-" + UUID().uuidString
+        guard mkdir(folder, 0o700) == 0 else {
+            throw SandboxFailure(why: "its temporary folder: \(String(cString: strerror(errno)))")
+        }
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+
+        // The child gets the same search path the lookup used: Prettier's
+        // launcher is an `env node` script and needs to find node.
+        var (sandbox, environment) = PaneLaunch.readOnlySandbox(
+            config: confinement.config, directory: directory.path, home: confinement.home, writing: folder,
+            environment: ProcessInfo.processInfo.environment)
+        environment["PATH"] = searchPath
+        let result = try run(
+            URL(fileURLWithPath: confinement.sandboxExec),
+            arguments: ["-p", sandbox.profile, executable.path] + arguments,
+            input: input,
+            environment: environment,
+            directory: directory,
+            timeout: confinement.timeout,
+            stopAll: { group in
+                killpg(group, SIGKILL)
+                Sandbox.stopAll(writing: folder)
+            }
+        )
+        // sandbox-exec becomes the tool, or says why not and exits with one of these.
+        let own = "sandbox-exec: "
+        guard [EX_USAGE, EX_DATAERR, EX_OSERR].contains(result.status), result.stderr.hasPrefix(own) else { return result }
+        let why = result.stderr.dropFirst(own.count).prefix { !$0.isNewline }
+        guard why.hasPrefix("execvp() of ") else { throw SandboxFailure(why: String(why)) }
+        // The sandbox started and the tool didn't: as Process says it.
+        let code = (1..<sys_nerr).first { why.hasSuffix(": " + String(cString: strerror($0))) } ?? ENOENT
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+
+    /// - Parameter stopAll: stops what the program, whose process group it's given,
+    ///   left running. Nil leaves that alone: a shell's startup files may start
+    ///   programs that are meant to stay.
     private static func run(
         _ executable: URL,
         arguments: [String],
         input: String,
         environment: [String: String],
         directory: URL?,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        stopAll: ((pid_t) -> Void)? = nil
     ) throws -> (status: Int32, stdout: String, stderr: String) {
         let process = Process()
         process.executableURL = executable
@@ -229,7 +285,12 @@ nonisolated enum DocumentFormatter {
 
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
-        try process.run()
+        do {
+            try process.run()
+        } catch where stopAll != nil && directory.map({ FileManager.default.fileExists(atPath: $0.path) }) != false {
+            // The program is sandbox-exec, and its folder is there.
+            throw SandboxFailure(why: error.localizedDescription)
+        }
 
         // Feed stdin and drain both outputs concurrently: a formatter streams
         // output while it is still reading, and any one of the three pipes
@@ -255,7 +316,14 @@ nonisolated enum DocumentFormatter {
                 exited.wait()
             }
         }
-        group.wait()
+        if let stopAll {
+            // Process starts a program in a group of its own.
+            stopAll(process.processIdentifier)
+            // Nothing should hold the pipes now. Never wait forever if something does.
+            guard group.wait(timeout: .now() + 5) == .success else { throw CocoaError(.fileReadUnknown) }
+        } else {
+            group.wait()
+        }
 
         return (
             process.terminationStatus,

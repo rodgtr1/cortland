@@ -79,6 +79,8 @@ class EditorViewController: NSViewController {
     /// Test hook: the search path the formatter is looked up on, in place of
     /// the user's shell PATH.
     var _formatterSearchPath: String?
+    /// The sandbox the formatter runs in, with `[sandbox]` from the config.
+    var formatterConfinement = DocumentFormatter.Confinement()
 
     var isModified: Bool = false {
         didSet {
@@ -123,6 +125,7 @@ class EditorViewController: NSViewController {
         liveReloadEnabled = editorConfig.liveReload
         opensMarkdownInReadMode = editorConfig.markdownReadMode
         editorFontSize = CGFloat(editorConfig.fontSize)
+        formatterConfinement.config = config.sandbox ?? SandboxConfig()
 
         changeBar = makeChangeBar()
         view.addSubview(changeBar)
@@ -303,6 +306,7 @@ class EditorViewController: NSViewController {
         Log.debug("applyConfig: font=\(font.fontName) size=\(editorConfig.fontSize) wrap=\(editorConfig.wordWrap)", category: "editor")
         textView.font = font
         editorFontSize = CGFloat(editorConfig.fontSize)
+        formatterConfinement.config = config.sandbox ?? SandboxConfig()
 
         liveReloadEnabled = editorConfig.liveReload
         if liveReloadEnabled, fileWatcher == nil, let url = currentURL {
@@ -866,14 +870,14 @@ class EditorViewController: NSViewController {
     func formatDocument() {
         guard canFormatDocument, !isFormatting, let url = currentURL else { return }
         let original = textView.string
-        let searchPath = _formatterSearchPath
+        let searchPath = _formatterSearchPath, confinement = formatterConfinement
         isFormatting = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let path = searchPath ?? DocumentFormatter.shellSearchPath
-            let outcome = DocumentFormatter.format(original, fileURL: url, searchPath: path)
+            let outcome = DocumentFormatter.format(original, fileURL: url, searchPath: path, confinement: confinement)
             var configMissing = false
             if case .formatted = outcome {
-                configMissing = DocumentFormatter.prettierConfigMissing(for: url, searchPath: path)
+                configMissing = DocumentFormatter.prettierConfigMissing(for: url, searchPath: path, confinement: confinement)
             }
             DispatchQueue.main.async { [weak self] in
                 self?.finishFormatting(outcome, original: original, url: url)

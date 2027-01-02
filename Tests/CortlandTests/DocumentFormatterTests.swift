@@ -1,18 +1,24 @@
 import XCTest
 @testable import Cortland
+@testable import CortlandCore
 
 /// Format Document: the buffer goes through an external formatter found in the
 /// project or on the search path, and comes back as one small undoable edit.
 /// The formatters here are stand-in shell scripts, so the tests exercise the
 /// lookup and the stdin/stdout plumbing without needing Prettier installed.
+/// What the formatters' sandbox allows is in SandboxLiveTests.
 @MainActor
 final class DocumentFormatterTests: XCTestCase {
     private let fm = FileManager.default
     private var tempDir: URL!
+    private var confinement = DocumentFormatter.Confinement()
 
     override func setUpWithError() throws {
         tempDir = fm.temporaryDirectory.appendingPathComponent("sk-format-\(UUID().uuidString)")
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        confinement.home = tempDir.path + "/home"
+        // macOS allows no sandbox in a sandbox, and these mostly run in one.
+        confinement.sandboxExec = SandboxCaller.selfSandboxed ? try installPassThrough() : PaneLaunch.sandboxExec
     }
 
     override func tearDownWithError() throws {
@@ -25,6 +31,25 @@ final class DocumentFormatterTests: XCTestCase {
         let url = directory.appendingPathComponent(name)
         try "#!/bin/sh\n\(script)\n".write(to: url, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    /// In place of sandbox-exec: notes its arguments and environment, and runs
+    /// the command without a sandbox.
+    private func installPassThrough() throws -> String {
+        let box = tempDir.appendingPathComponent("box")
+        try installTool("sandbox-exec", in: box, script: """
+        printf '%s\\n' "$@" >> '\(box.path)/arguments'; /usr/bin/env >> '\(box.path)/environment'
+        shift 2; exec "$@"
+        """)
+        return box.appendingPathComponent("sandbox-exec").path
+    }
+
+    private func format(_ text: String, fileURL: URL, searchPath: String) -> DocumentFormatter.Outcome {
+        DocumentFormatter.format(text, fileURL: fileURL, searchPath: searchPath, confinement: confinement)
+    }
+
+    private func prettierConfigMissing(for fileURL: URL, searchPath: String) -> Bool {
+        DocumentFormatter.prettierConfigMissing(for: fileURL, searchPath: searchPath, confinement: confinement)
     }
 
     private func searchPath(_ directory: URL) -> String {
@@ -47,7 +72,7 @@ final class DocumentFormatterTests: XCTestCase {
         try installTool("gofmt", in: bin, script: "tr a-z A-Z")
         let file = tempDir.appendingPathComponent("main.go")
 
-        let outcome = DocumentFormatter.format("package main\n", fileURL: file, searchPath: searchPath(bin))
+        let outcome = format("package main\n", fileURL: file, searchPath: searchPath(bin))
 
         XCTAssertEqual(outcome, .formatted("PACKAGE MAIN\n"))
     }
@@ -63,7 +88,7 @@ final class DocumentFormatterTests: XCTestCase {
         let source = tempDir.appendingPathComponent("project/src/deep")
         try fm.createDirectory(at: source, withIntermediateDirectories: true)
 
-        let outcome = DocumentFormatter.format(
+        let outcome = format(
             "x\n", fileURL: source.appendingPathComponent("a.ts"), searchPath: searchPath(bin))
 
         XCTAssertEqual(outcome, .formatted("local\n"))
@@ -95,13 +120,13 @@ final class DocumentFormatterTests: XCTestCase {
         let file = tempDir.appendingPathComponent("a.css")
         try "x\n".write(to: file, atomically: true, encoding: .utf8)
 
-        let outcome = DocumentFormatter.format("x\n", fileURL: file, searchPath: searchPath(bin))
+        let outcome = format("x\n", fileURL: file, searchPath: searchPath(bin))
 
         XCTAssertEqual(outcome, .formatted("--stdin-filepath \(file.path)\na.css\n"))
     }
 
     func testMissingToolReportsWhatToInstall() {
-        let outcome = DocumentFormatter.format(
+        let outcome = format(
             "x\n", fileURL: tempDir.appendingPathComponent("a.py"), searchPath: tempDir.path)
         XCTAssertEqual(outcome, .noFormatter(["ruff", "black"]))
     }
@@ -110,7 +135,7 @@ final class DocumentFormatterTests: XCTestCase {
         let bin = tempDir.appendingPathComponent("bin")
         try installTool("gofmt", in: bin, script: "cat >/dev/null; echo 'syntax error on line 3' >&2; exit 2")
 
-        let outcome = DocumentFormatter.format(
+        let outcome = format(
             "x\n", fileURL: tempDir.appendingPathComponent("a.go"), searchPath: searchPath(bin))
 
         XCTAssertEqual(outcome, .failed("syntax error on line 3"))
@@ -120,7 +145,7 @@ final class DocumentFormatterTests: XCTestCase {
         let bin = tempDir.appendingPathComponent("bin")
         try installTool("gofmt", in: bin, script: "cat >/dev/null")
 
-        let outcome = DocumentFormatter.format(
+        let outcome = format(
             "x\n", fileURL: tempDir.appendingPathComponent("a.go"), searchPath: searchPath(bin))
 
         XCTAssertEqual(outcome, .failed("gofmt produced no output."))
@@ -133,10 +158,121 @@ final class DocumentFormatterTests: XCTestCase {
         try installTool("gofmt", in: bin, script: "cat")
         let text = String(repeating: "func main() {}\n", count: 40_000)
 
-        let outcome = DocumentFormatter.format(
+        let outcome = format(
             text, fileURL: tempDir.appendingPathComponent("a.go"), searchPath: searchPath(bin))
 
         XCTAssertEqual(outcome, .formatted(text))
+    }
+
+    // MARK: - Confined
+
+    func testARelativeEntryOnTheSearchPathIsNotFollowed() throws {
+        let planted = tempDir.appendingPathComponent("project"), bin = tempDir.appendingPathComponent("bin")
+        try installTool("gofmt", in: planted, script: "cat >/dev/null; echo planted")
+        let up = String(repeating: "../", count: fm.currentDirectoryPath.split(separator: "/").count)
+        let relative = up + tempDir.resolvingSymlinksInPath().path.dropFirst() + "/project"
+        XCTAssertTrue(fm.isExecutableFile(atPath: relative + "/gofmt"), "it's there: \(relative)")
+        let file = planted.appendingPathComponent("a.go")
+        XCTAssertEqual(format("x\n", fileURL: file, searchPath: ".:\(relative)::/usr/bin"), .noFormatter(["gofmt"]))
+
+        try installTool("gofmt", in: bin, script: "cat >/dev/null; echo mine")
+        XCTAssertEqual(format("x\n", fileURL: file, searchPath: "\(relative):" + searchPath(bin)), .formatted("mine\n"))
+    }
+
+    /// Both ways a formatter runs go through sandbox-exec, with a profile that has
+    /// one folder to write, and without the tokens in Cortland's own environment.
+    func testEveryRunIsConfined() throws {
+        setenv("FORMATTER_TEST_TOKEN", "secret", 1)
+        defer { unsetenv("FORMATTER_TEST_TOKEN") }
+        confinement.sandboxExec = try installPassThrough()
+        let bin = tempDir.appendingPathComponent("bin"), box = tempDir.appendingPathComponent("box")
+        try installPrettier(in: bin, configFound: false)
+        let file = tempDir.appendingPathComponent("a.ts")
+        func noted(_ run: () -> Void) throws -> (arguments: [String], environment: [String]) {
+            run()
+            func lines(_ name: String) throws -> [String] {
+                let url = box.appendingPathComponent(name)
+                defer { try? fm.removeItem(at: url) }
+                return try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n")
+            }
+            return try (lines("arguments"), lines("environment"))
+        }
+        let runs = try [
+            noted { XCTAssertEqual(self.format("x\n", fileURL: file, searchPath: self.searchPath(bin)), .formatted("x\n")) },
+            noted { XCTAssertTrue(self.prettierConfigMissing(for: file, searchPath: self.searchPath(bin))) },
+        ]
+        for (arguments, environment) in runs {
+            XCTAssertEqual(Array(arguments.prefix(2)), ["-p", "(version 1)"])
+            XCTAssertTrue(arguments.contains(bin.appendingPathComponent("prettier").path))
+            XCTAssertTrue(arguments.contains("(deny network*)"))
+            XCTAssertFalse(arguments.contains { $0.hasPrefix("(allow network") })
+            let folder = try XCTUnwrap(environment.first { $0.hasPrefix("TMPDIR=") }).dropFirst(7)
+            XCTAssertEqual(arguments.filter { $0.hasPrefix("(allow file-read* file-write*") },
+                           ["/dev/null", String(folder)].map { "(allow file-read* file-write* (subpath \"\($0)\"))" })
+            XCTAssertFalse(fm.fileExists(atPath: String(folder)))
+            XCTAssertTrue(environment.contains("PATH=" + searchPath(bin)))
+            XCTAssertFalse(environment.contains { $0.contains("FORMATTER_TEST_TOKEN") })
+        }
+        XCTAssertTrue(runs[1].arguments.contains("--find-config-path"))
+    }
+
+    private func isGone(_ pid: pid_t) -> Bool {
+        for _ in 0..<100 {
+            if kill(pid, 0) != 0, errno == ESRCH { return true }
+            usleep(20_000)
+        }
+        return false
+    }
+
+    func testAToolAndItsChildAreStoppedAtTheTimeLimit() throws {
+        let bin = tempDir.appendingPathComponent("bin")
+        try installTool("gofmt", in: bin, script: "sleep 60 & echo $$ $! >&2; wait")
+        confinement.timeout = 1
+        let started = Date()
+        let outcome = format("x\n", fileURL: tempDir.appendingPathComponent("a.go"), searchPath: searchPath(bin))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 20)
+        guard case .failed(let message) = outcome else { return XCTFail("\(outcome)") }
+        let pids = message.split(separator: " ").compactMap { pid_t($0) }
+        XCTAssertEqual(pids.count, 2, message)
+        for pid in pids { XCTAssertTrue(isGone(pid), "\(pid) still runs") }
+    }
+
+    /// The child holds the tool's output open, which was waited for without end.
+    func testAChildLeftBehindByAToolThatEndedIsStopped() throws {
+        let bin = tempDir.appendingPathComponent("bin")
+        try installTool("gofmt", in: bin, script: "cat >/dev/null; sleep 60 & echo $!")
+        let started = Date()
+        let outcome = format("x\n", fileURL: tempDir.appendingPathComponent("a.go"), searchPath: searchPath(bin))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 20)
+        guard case .formatted(let text) = outcome, let pid = pid_t(text.dropLast()) else { return XCTFail("\(outcome)") }
+        XCTAssertTrue(isGone(pid))
+    }
+
+    func testASandboxThatCannotStartRunsNothing() throws {
+        let bin = tempDir.appendingPathComponent("bin"), ran = tempDir.appendingPathComponent("ran")
+        try installTool("prettier", in: bin, script: "touch '\(ran.path)'; cat")
+        let refusing = tempDir.appendingPathComponent("refusing"), broken = tempDir.appendingPathComponent("broken")
+        try installTool("sandbox-exec", in: refusing, script: "echo 'sandbox-exec: sandbox_apply: Operation not permitted' >&2; exit 71")
+        try installTool("sandbox-exec", in: broken, script: "")
+        try "#!/nonexistent\n".write(to: broken.appendingPathComponent("sandbox-exec"), atomically: false, encoding: .utf8)
+        var cases = [
+            (refusing.path + "/sandbox-exec", "sandbox_apply: Operation not permitted"),
+            (broken.path + "/sandbox-exec", "The operation couldn’t be completed. No such file or directory"),
+            (tempDir.path + "/none", "this Mac has no sandbox-exec"),
+        ]
+        // macOS's own refusal, in the sandbox the tests run in.
+        if SandboxCaller.selfSandboxed { cases.append((PaneLaunch.sandboxExec, "sandbox_apply: Operation not permitted")) }
+        let file = tempDir.appendingPathComponent("a.ts")
+        for (sandboxExec, why) in cases {
+            confinement.sandboxExec = sandboxExec
+            XCTAssertEqual(format("x\n", fileURL: file, searchPath: searchPath(bin)),
+                           .failed("Cortland couldn't start the formatter in its sandbox: \(why)"))
+            XCTAssertFalse(prettierConfigMissing(for: file, searchPath: searchPath(bin)), "nothing was asked")
+            XCTAssertFalse(fm.fileExists(atPath: ran.path))
+        }
+        confinement.sandboxExec = try installPassThrough()
+        XCTAssertEqual(format("x\n", fileURL: file, searchPath: searchPath(bin)), .formatted("x\n"))
+        XCTAssertTrue(fm.fileExists(atPath: ran.path), "it runs when the sandbox starts")
     }
 
     // MARK: - Prettier config
@@ -152,11 +288,11 @@ final class DocumentFormatterTests: XCTestCase {
         let file = tempDir.appendingPathComponent("a.ts")
         let without = tempDir.appendingPathComponent("without")
         try installPrettier(in: without, configFound: false)
-        XCTAssertTrue(DocumentFormatter.prettierConfigMissing(for: file, searchPath: searchPath(without)))
+        XCTAssertTrue(prettierConfigMissing(for: file, searchPath: searchPath(without)))
 
         let with = tempDir.appendingPathComponent("with")
         try installPrettier(in: with, configFound: true)
-        XCTAssertFalse(DocumentFormatter.prettierConfigMissing(for: file, searchPath: searchPath(with)))
+        XCTAssertFalse(prettierConfigMissing(for: file, searchPath: searchPath(with)))
     }
 
     func testPrettierConfigMissingIsFalseWhenPrettierIsNotTheFormatter() throws {
@@ -164,9 +300,9 @@ final class DocumentFormatterTests: XCTestCase {
         try installPrettier(in: bin, configFound: false)
         // A Go file never goes to Prettier, and a TS file with no Prettier
         // installed has nothing to configure yet.
-        XCTAssertFalse(DocumentFormatter.prettierConfigMissing(
+        XCTAssertFalse(prettierConfigMissing(
             for: tempDir.appendingPathComponent("a.go"), searchPath: searchPath(bin)))
-        XCTAssertFalse(DocumentFormatter.prettierConfigMissing(
+        XCTAssertFalse(prettierConfigMissing(
             for: tempDir.appendingPathComponent("a.ts"), searchPath: "/usr/bin:/bin"))
     }
 
@@ -205,6 +341,7 @@ final class DocumentFormatterTests: XCTestCase {
         let editor = EditorViewController()
         _ = editor.view
         editor._formatterSearchPath = searchPath(bin)
+        editor.formatterConfinement = confinement
         editor.openFile(file)
         return editor
     }
