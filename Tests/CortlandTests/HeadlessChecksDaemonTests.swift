@@ -924,9 +924,10 @@ while True:
     }
 
     func testChecksKeepCortlanddUpAndStopWhenTheSessionEnds() throws {
+        // Before cortlandd starts: git can take longer than its idle timeout here.
+        let repo = try makeRepo()
         try startDaemon(config: "[verify]\ncommands = [{ name = \"slow\", run = \"echo $$ > \(root.path)/check.pid; exec sleep 30\" }]\n",
                         idleTimeoutMs: 300, extraArgs: ["--exited-ttl", "0"])
-        let repo = try makeRepo()
         let (lead, task) = try startLead(in: repo)
         let worker = try startWorker(lead: lead, task: task)
         try turn(worker, in: repo)
