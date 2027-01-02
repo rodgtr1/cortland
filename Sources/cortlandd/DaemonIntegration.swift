@@ -457,6 +457,29 @@ enum QI {
         }
     }
 
+    /// Has `cache` know which of `commits` are in `target`, asked together:
+    /// after a start it knows none, and a long queue's one at a time take
+    /// seconds. One that isn't here stays unknown.
+    static func learnMerged(_ root: String, _ commits: [String], target: String, cache: IntegrationCache) {
+        func key(_ commit: String) -> String { root + "\n" + commit + "\n" + target }
+        func mergedKey(_ commit: String) -> String { root + "\nmerged\n" + commit }
+        let unknown = cache.locked {
+            Set(commits).filter { isCommit($0) && cache.ancestry[key($0)] == nil && cache.ancestry[mergedKey($0)] == nil }
+        }
+        guard unknown.count > 2 else { return }
+        let history = History(root)
+        history.know(unknown + [target])
+        var learned: [String: Bool] = [:]
+        for c in unknown { learned[c] = history.contains(c, target) }
+        cache.locked {
+            if cache.ancestry.count > maxAncestry { cache.ancestry = [:] }
+            for (c, isIn) in learned {
+                cache.ancestry[key(c)] = isIn
+                if isIn { cache.ancestry[mergedKey(c)] = true }
+            }
+        }
+    }
+
     /// The integration views of `only` (a unit id), else of every stack and
     /// every loose item done or with a PR, from what `cache` knows, each
     /// looked up first with `refresh`. `next`: what to look up in the
@@ -515,6 +538,9 @@ enum QI {
             }
             return g.code == 0
         }
+
+        let inUnits = Set(units.flatMap(\.order))
+        learnMerged(root, items.filter { inUnits.contains($0.id) }.map(\.acceptedCommit), target: targetLocal, cache: cache)
 
         let now = nowMs()
         let results = candidateResults(root, cache: cache)
