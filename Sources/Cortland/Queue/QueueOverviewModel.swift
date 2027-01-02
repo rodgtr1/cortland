@@ -113,6 +113,12 @@ final class QueueOverviewModel {
         if held { changedWhileHeld = true } else { onChange?() }
     }
 
+    /// The press became a drag: it holds until it's let go, however long that takes.
+    func holdOn() {
+        setHeld(true)
+        holds += 1
+    }
+
     /// A button is pressed, or let go: what came meanwhile is shown on the next
     /// turn of the run loop, once the click has been delivered.
     func setHeld(_ on: Bool) {

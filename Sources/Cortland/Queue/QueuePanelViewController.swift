@@ -431,6 +431,10 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if let onPress { onPress(on) } else { model.setHeld(on) }
     }
 
+    func queueDrag() { model.holdOn() }
+
+    var queueCovers: [NSView] { isViewLoaded && !drawerOverlay.isHidden ? [drawerOverlay] : [] }
+
     /// Its drawer is open, or about to be.
     var hasDrawer: Bool { drawerId != nil || drawerWaiting != nil }
 
@@ -460,6 +464,8 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if isPart { parts = pageParts(wide: wide) } else { rebuildContent(wide: wide) }
 
         // Detail drawer (pinned top bar + scrollable body).
+        let wasHidden = drawerOverlay.isHidden
+        defer { if drawerOverlay.isHidden != wasHidden { view.window?.resetCursorRects() } }
         if drawerId != nil {
             drawerOverlay.isHidden = false
             if wide {
@@ -611,21 +617,37 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     private var lineColor: NSColor { isPanel ? AppTheme.raisedBorder : AppTheme.border }
     private func sectionRule() -> QueueDivider { isPanel ? QueueDivider(color: AppTheme.border) : QueueDivider() }
 
+    /// A new order's rows: the stacks or the loose items, which a drag moves among themselves.
+    private func dragLane() -> QueueDragLane {
+        let behind = isPanel ? AppTheme.raisedBackground : inTab ? AppTheme.windowBackground : AppTheme.sidebarBackground
+        return QueueDragLane(background: behind) { [weak self] key, before in
+            guard let self, let ids = QueuePanel.movedOrder(self.model.view, moving: key, before: before) else { return false }
+            self.model.reorder(ids) { [weak self] error in
+                if !error.isEmpty { self?.say(error, true) }
+            }
+            return true
+        }
+    }
+
     /// The tracks, then the loose items.
     private func stationViews(wide: Bool) -> [NSView] {
         var out: [NSView] = []
+        let stacks = dragLane(), items = dragLane()
         for (idx, t) in tracks.enumerated() {
             if wide && idx > 0 { out.append(sectionRule()) }
-            out.append(makeFullWidth(wide ? wideTrackView(t) : trackView(t)))
+            out.append(makeFullWidth(wide ? wideTrackView(t, in: stacks) : trackView(t, in: stacks)))
         }
         let loose = (model.view["loose"]?.arrayValue ?? []).compactMap(\.objectValue)
         guard !loose.isEmpty else { return out }
         if wide {
             if !out.isEmpty { out.append(sectionRule()) }
-            out.append(makeFullWidth(wideLooseView(loose)))
+            out.append(makeFullWidth(wideLooseView(loose, in: items)))
         } else {
             out.append(sectionHead("Loose items", wide: false, tip: "Items in no stack.", rule: sectionRule()))
-            for s in loose { out.append(stationWithFixes(s)) }
+            for s in loose {
+                let (row, title) = stationWithFixes(s)
+                out.append(makeFullWidth(QueueDragRow(QueuePanel.looseKey(s["id"]?.stringValue ?? ""), row, speaks: title, fills: false, in: items)))
+            }
         }
         return out
     }
@@ -785,11 +807,19 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     }
 
     private func foldedRows(_ rows: [QueuePanel.FoldedRow], drafts: Int, names: Bool, wide: Bool) -> NSView {
+        let stacks = dragLane(), items = dragLane()
+        let units = (model.view["units"]?.arrayValue ?? []).compactMap(\.objectValue)
         var views: [NSView] = rows.map { row in
-            QueueFoldUI.row(row, wide: wide, lineColor: lineColor) { [weak self] in
+            let view = QueueFoldUI.row(row, wide: wide, lineColor: lineColor) { [weak self] in
                 guard let self, let item = row.item ?? self.drawerTarget(row.id) else { return }
                 self.openDrawer(item)
             }
+            let isStack = units.contains { $0["stack"]?.stringValue == row.id }
+            // Accepted work that only a card has isn't in the order.
+            guard isStack || units.contains(where: { $0["item"]?.stringValue == row.id }) else { return view }
+            view.cursor = .openHand
+            return QueueDragRow(isStack ? QueuePanel.stackKey(row.id) : QueuePanel.looseKey(row.id), view, speaks: view,
+                                in: isStack ? stacks : items)
         }
         if names, !rows.isEmpty {
             let line = NSView(), steps = QueueSteps()
@@ -2186,7 +2216,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     // MARK: - Tracks and stations
 
     /// Wide two-column metro-line track view (Linux screenshot layout).
-    private func wideTrackView(_ t: Object) -> NSView {
+    private func wideTrackView(_ t: Object, in lane: QueueDragLane) -> NSView {
         let sid = t["stack"]?.stringValue ?? ""
         let title = t["title"]?.stringValue ?? sid
         let done = t["done"]?.intValue ?? 0, total = t["total"]?.intValue ?? 0
@@ -2198,11 +2228,11 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
 
         let progress = QueueProgressBar(progress: t["progress"]?.doubleValue ?? 0,
                                         trackColor: isPanel ? AppTheme.border : AppTheme.border.withAlphaComponent(0.6))
-        var leftItems: [NSView] = [
-            QueueUI.label(title, style: .title, wide: true, weight: .semibold, wraps: true),
-            QueueUI.label(subParts.joined(separator: " · "), style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true),
-            progress,
-        ]
+        let name = QueueUI.label(title, style: .title, wide: true, weight: .semibold, wraps: true)
+        let sub = QueueUI.label(subParts.joined(separator: " · "), style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true)
+        // A drag moves the track, rather than select its text.
+        for l in [name, sub] { l.isSelectable = false }
+        var leftItems: [NSView] = [name, sub, progress]
         let lead = leadView(t["lead_pane"]?.objectValue, of: sid, isStack: true, wide: true)
         if let lead { leftItems.insert(lead, at: 2) }
         let stations = (t["stations"]?.arrayValue ?? []).compactMap(\.objectValue)
@@ -2218,14 +2248,14 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         progress.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
         lead?.widthAnchor.constraint(equalTo: leftCol.widthAnchor).isActive = true
 
-        return wideRow(leftCol, stations: stations.enumerated().map { idx, s in
-            metroStation(s, showConnector: idx < stations.count - 1)
-        })
+        let phases = stations.enumerated().map { idx, s in metroStation(s, showConnector: idx < stations.count - 1) }
+        return QueueDragRow(QueuePanel.stackKey(sid), wideRow(leftCol, stations: phases), handles: [leftCol] + phases.map(\.rail),
+                            speaks: name, in: lane)
     }
 
     /// The loose items in the full tab, laid out as a track's row: no
     /// connectors or progress bar, since they have no order.
-    private func wideLooseView(_ loose: [Object]) -> NSView {
+    private func wideLooseView(_ loose: [Object], in lane: QueueDragLane) -> NSView {
         let items = loose.flatMap { [$0] + ($0["fixes"]?.arrayValue ?? []).compactMap(\.objectValue) }
         let open = items.filter { !["done", "dropped"].contains($0["state"]?.stringValue ?? "") }.count
         let title = QueueUI.label("Loose items", style: .title, wide: true, weight: .semibold, wraps: true)
@@ -2234,11 +2264,14 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
             title,
             QueueUI.label("\(open) open", style: .secondary, wide: true, color: AppTheme.secondaryText, wraps: true),
         ], spacing: 6)
-        return wideRow(leftCol, stations: loose.map { metroStation($0, showConnector: false) })
+        return wideRow(leftCol, stations: loose.map {
+            let station = metroStation($0, showConnector: false)
+            return QueueDragRow(QueuePanel.looseKey($0["id"]?.stringValue ?? ""), station, speaks: station.titleField, in: lane)
+        })
     }
 
     /// A phase or loose item in the full tab, with its button and fixes under it.
-    private func metroStation(_ s: Object, showConnector: Bool) -> NSView {
+    private func metroStation(_ s: Object, showConnector: Bool) -> QueueMetroStationView {
         let id = s["id"]?.stringValue ?? ""
         let fixTuples = (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue).map { f in
             let fid = f["id"]?.stringValue ?? ""
@@ -2318,7 +2351,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
     /// Compact narrow-sidebar track view: collapsed by default (▸ title,
     /// connected mini-dots, done/total, and Mark ready) so the
     /// sidebar stays scannable, expanding phase rows on click.
-    private func trackView(_ t: Object) -> NSView {
+    private func trackView(_ t: Object, in lane: QueueDragLane) -> NSView {
         let sid = t["stack"]?.stringValue ?? ""
         let title = t["title"]?.stringValue ?? sid
         let done = t["done"]?.intValue ?? 0, total = t["total"]?.intValue ?? 0
@@ -2365,7 +2398,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
                 dotItems.append(seg)
             }
             if expanded {
-                rows.append(stationWithFixes(s))
+                rows.append(stationWithFixes(s).row)
             }
         }
         let dotRow = QueueUI.hstack(dotItems, spacing: 2)
@@ -2379,14 +2412,16 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         if hasDraft {
             trackButtons.append(readyButton("Mark ready", sid, state: "draft", wide: false))
         }
-        var items: [NSView] = [toggle, metaRow]
+        // The whole line drags the track, also beside its text.
+        let head = QueueUI.vstack([toggle, metaRow], spacing: 5)
+        var items: [NSView] = [head]
         if !trackButtons.isEmpty { items.append(QueueUI.buttons(trackButtons)) }
         let lead = expanded ? leadView(t["lead_pane"]?.objectValue, of: sid, isStack: true, wide: false) : nil
         if let lead { items.append(lead) }
         items.append(contentsOf: rows)
         let track = QueueUI.vstack(items, spacing: 5)
-        lead?.widthAnchor.constraint(equalTo: track.widthAnchor).isActive = true
-        return track
+        for v in [head, lead].compactMap({ $0 }) { v.widthAnchor.constraint(equalTo: track.widthAnchor).isActive = true }
+        return QueueDragRow(QueuePanel.stackKey(sid), track, handles: [head], button: toggle, speaks: toggle, in: lane)
     }
 
     /// Who leads a stack, or the drawer's item (queue_list's and queue_show's
@@ -2460,22 +2495,25 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         return QueueFlowView(views: chips, hSpacing: 14, vSpacing: 6)
     }
 
-    /// The sidebar's row for a phase or loose item, with its fixes on dashed lines under it.
-    private func stationWithFixes(_ s: Object) -> NSView {
+    /// The sidebar's row for a phase or loose item, with its fixes on dashed lines under it,
+    /// and its title.
+    private func stationWithFixes(_ s: Object) -> (row: NSView, title: NSView) {
         let fixes = (s["fixes"]?.arrayValue ?? []).compactMap(\.objectValue)
-        if fixes.isEmpty { return stationRow(s) }
+        let (first, title) = stationRow(s)
+        if fixes.isEmpty { return (first, title) }
         let lines = QueueFixLines.rows(fixes.map { $0["depth"]?.intValue ?? 1 })
         // No space between the rows, so their lines meet.
-        return QueueUI.vstack([stationRow(s)] + zip(fixes, lines).map { stationRow($0, lines: $1) }, spacing: 0)
+        return (QueueUI.vstack([first] + zip(fixes, lines).map { stationRow($0, lines: $1).row }, spacing: 0), title)
     }
 
-    private func stationRow(_ s: Object, lines: QueueFixLines? = nil) -> NSView {
+    private func stationRow(_ s: Object, lines: QueueFixLines? = nil) -> (row: NSView, title: NSView) {
         let id = s["id"]?.stringValue ?? ""
         let dotSize: CGFloat = lines == nil ? 10 : 8
         let dot = QueueDotView(dot: s["dot"]?.stringValue ?? "ring", role: s["role"]?.stringValue ?? "", size: dotSize)
         let status = QueueUI.label(Self.stationStatus(s, brief: true), style: .secondary, color: AppTheme.secondaryText, wraps: false)
         if s["brief"] != nil { status.toolTip = Self.stationStatus(s) }
-        let text = QueueUI.vstack([QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wraps: false), status], spacing: 1)
+        let title = QueueUI.label(s["label"]?.stringValue ?? id, style: .body, wraps: false)
+        let text = QueueUI.vstack([title, status], spacing: 1)
         let line = QueueUI.hstack([dot, text], spacing: 6)
         var parts: [NSView] = [line]
         if let button = stationButton(s, wide: false) {
@@ -2492,7 +2530,7 @@ final class QueuePanelViewController: NSViewController, QueuePressHolder {
         row.onClick = { [weak self] in self?.openDrawer(id) }
         row.onDoubleClick = { [weak self] in self?.openItem(id) }
         row.identifier = NSUserInterfaceItemIdentifier("queueStation-\(id)")
-        return row
+        return (row, title)
     }
 
     private func pastRow(_ run: Object, wide: Bool) -> NSView {

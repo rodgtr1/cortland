@@ -39,6 +39,10 @@ enum QueueTextStyle {
 @MainActor
 protocol QueuePressHolder: AnyObject {
     func queuePress(_ on: Bool)
+    /// The press became a drag.
+    func queueDrag()
+    /// What's over its rows: an open drawer.
+    var queueCovers: [NSView] { get }
 }
 
 extension NSResponder {
@@ -1079,6 +1083,9 @@ final class QueueMetroStationView: NSView {
     var onClick: (() -> Void)?
     var onDoubleClick: (() -> Void)?
     private var clicks = QueueClicks()
+    /// Its dot and the line on to the next.
+    let rail = NSView()
+    let titleField: NSTextField
 
     init(
         dot: String,
@@ -1094,6 +1101,7 @@ final class QueueMetroStationView: NSView {
         onClick: (() -> Void)? = nil
     ) {
         self.onClick = onClick
+        titleField = QueueUI.label(label, style: .body, wide: wide, weight: .medium, color: AppTheme.primaryText, wraps: true)
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -1106,7 +1114,6 @@ final class QueueMetroStationView: NSView {
         lineView.translatesAutoresizingMaskIntoConstraints = false
         lineView.isHidden = !showConnector
 
-        let rail = NSView()
         rail.translatesAutoresizingMaskIntoConstraints = false
         rail.addSubview(dotView)
         rail.addSubview(lineView)
@@ -1120,7 +1127,6 @@ final class QueueMetroStationView: NSView {
             lineView.heightAnchor.constraint(equalToConstant: 1.5),
         ])
 
-        let titleField = QueueUI.label(label, style: .body, wide: wide, weight: .medium, color: AppTheme.primaryText, wraps: true)
         titleField.isSelectable = false
         let statusColor: NSColor = {
             switch role {
