@@ -48,10 +48,11 @@ enum PaneFactory {
 
     static func queuePane(
         repositoryPath: String,
+        sidebar: QueuePanelModel,
         delegate: QueuePanelDelegate?
     ) -> PaneModel {
         let pane = PaneModel()
-        pane.createQueueViewController(repositoryPath: repositoryPath, delegate: delegate)
+        pane.createQueueViewController(repositoryPath: repositoryPath, sidebar: sidebar, delegate: delegate)
         return pane
     }
 }

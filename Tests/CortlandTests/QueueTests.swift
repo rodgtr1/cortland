@@ -120,6 +120,38 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(Queue.renderItem(it), text)
     }
 
+    /// Items are kept between reads: every way a file changes must still show.
+    func testAChangedItemFileIsReadAgain() throws {
+        let dir = tmp.path, file = tmp.appendingPathComponent("qabcd.md")
+        func titles() -> [String] { Queue.loadItems(dir).map(\.title) }
+        try Data("---\ntitle: aaaa\n---\nx\n".utf8).write(to: file)
+        XCTAssertEqual(titles(), ["aaaa"])
+        XCTAssertEqual(titles(), ["aaaa"])
+
+        // In place, the same length, with its old modification time put back.
+        let was = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as! Date
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.write(contentsOf: Data("---\ntitle: bbbb\n---\nx\n".utf8))
+        try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: was], ofItemAtPath: file.path)
+        XCTAssertEqual(titles(), ["bbbb"])
+
+        try Data("---\ntitle: cccc\n---\nx\n".utf8).write(to: file, options: .atomic)
+        XCTAssertEqual(try Queue.loadItem(dir, "qabcd").get().title, "cccc")
+        XCTAssertEqual(titles(), ["cccc"])
+
+        try Data("---\nstate: nonsense\n---\n".utf8).write(to: file)
+        for _ in 0..<2 {
+            var errors: [String] = []
+            XCTAssertEqual(Queue.loadItems(dir, errors: &errors), [])
+            XCTAssertEqual(errors.count, 1)
+        }
+
+        try FileManager.default.removeItem(at: file)
+        XCTAssertEqual(titles(), [])
+        guard case .failure = Queue.loadItem(dir, "qabcd") else { return XCTFail("it's gone") }
+    }
+
     func testNoFrontMatterIsAllSpecAndADraft() throws {
         let it = try XCTUnwrap(parse("just a spec\n---\nwith a rule\n"))
         XCTAssertEqual(it.state, .draft)

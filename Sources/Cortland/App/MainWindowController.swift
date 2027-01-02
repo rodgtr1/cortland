@@ -1381,7 +1381,8 @@ extension MainWindowController: SidebarContainerDelegate {
             pane.queuePage?.open(for: repositoryPath)
             return showQueuePage()
         }
-        let pane = PaneFactory.queuePane(repositoryPath: repositoryPath, delegate: sidebarContainerView)
+        let pane = PaneFactory.queuePane(repositoryPath: repositoryPath, sidebar: sidebarContainerView.queueModel,
+                                         delegate: sidebarContainerView)
         openSinglePaneTab(pane: pane)
         return pane.queuePage
     }

@@ -290,6 +290,34 @@ final class QueuePageTests: XCTestCase {
     }
 
     /// Two running, one waiting on you; and neither.
+    /// What the sidebar has read shows at once, and the page's own refresh replaces it.
+    func test_pageStartsWithWhatTheSidebarHas() throws {
+        let d = daemon()
+        let sidebar = QueuePanelModel(repository: Self.linux, send: d.send)
+        keep.append(sidebar)
+        sidebar.refresh()
+        XCTAssertTrue(sidebar.loaded)
+        d.held = ["queue_list"]
+        let page = QueuePageViewController(directory: Self.linux, sidebar: sidebar, send: d.send, now: { [clock] in clock },
+                                           foldFile: foldFile)
+        keep.append(page)
+        page.setActive(true)
+        show(page, size: NSSize(width: 1000, height: 900))
+        settle(page)
+        let linux = try section(page, Self.linux)
+        XCTAssertTrue(texts(linux).contains("Dark mode"), "\(texts(linux))")
+        XCTAssertFalse(texts(linux).contains("Loading the queue\u{2026}"))
+        // Another repository's isn't taken for it.
+        XCTAssertTrue(texts(try section(page, Self.orchard)).contains("Loading the queue\u{2026}"))
+        XCTAssertTrue(d.roots("queue_list").filter { $0 == Self.linux }.count >= 2, "the page still asks for itself")
+
+        d.repos[Self.linux]?.items[2]["title"] = "Darker mode"
+        d.release()
+        settle(page)
+        let after = texts(try section(page, Self.linux))
+        XCTAssertTrue(after.contains("Darker mode") && !after.contains("Dark mode"), "\(after)")
+    }
+
     func test_pageTotalsLeaveOutWhatIsNone() throws {
         let d = daemon()
         d.repos[Self.handbook] = nil

@@ -266,9 +266,10 @@ class PaneModel: Identifiable, Hashable {
 
     func createQueueViewController(
         repositoryPath: String,
+        sidebar: QueuePanelModel,
         delegate: QueuePanelDelegate?
     ) {
-        let page = QueuePageViewController(directory: repositoryPath)
+        let page = QueuePageViewController(directory: repositoryPath, sidebar: sidebar)
         page.delegate = delegate
         page.setActive(true)
         self.queuePage = page

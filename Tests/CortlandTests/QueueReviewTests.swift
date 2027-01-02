@@ -353,6 +353,7 @@ final class QueueReviewTests: XCTestCase {
 
         for i in 0..<(Queue.maxAttempts + 2) {
             XCTAssertEqual(Queue.appendAttempt(dir, "q1", ["outcome": .string("o\(i)")]), "")
+            XCTAssertEqual(Queue.lastAttempt(dir, "q1").last["outcome"], .string("o\(i)"))
         }
         let all = Queue.loadAttempts(dir, "q1")
         XCTAssertEqual(all.count, Queue.maxAttempts)

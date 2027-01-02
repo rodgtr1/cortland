@@ -281,6 +281,27 @@ final class QueuePanelModel {
         !proposals.isEmpty || ["needs", "tracks", "loose"].contains { !(view[$0]?.arrayValue ?? []).isEmpty }
     }
 
+    /// Starts with what `other` shows of the same repository, so there's
+    /// something to show until this one's own first refresh, which still comes.
+    func start(from other: QueuePanelModel) {
+        guard !loaded, other.loaded, other.error.isEmpty, other.shows(askDirectory) else { return }
+        loaded = true
+        root = other.root
+        rootDirectory = askDirectory
+        defaultBranch = other.defaultBranch
+        errors = other.errors
+        proposals = other.proposals
+        status = other.status
+        doing = other.doing
+        fixes = other.fixes
+        lastItems = other.lastItems
+        lastStacks = other.lastStacks
+        itemsById = other.itemsById
+        reshape()
+        syncClock()
+        setAttention(QueuePanel.attention(counts: counts, proposals: proposals.count))
+    }
+
     /// The focused pane's folder and id; a change refreshes.
     func follow(directory: String, paneId: String) {
         guard !isFixed, directory != self.directory || paneId != self.paneId else { return }
