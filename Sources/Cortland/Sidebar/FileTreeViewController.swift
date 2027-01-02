@@ -29,12 +29,16 @@ private let fileTreeEventCallback: FSEventStreamCallback = { _, clientInfo, numE
 protocol FileTreeDelegate: AnyObject {
     func fileTree(_ fileTree: FileTreeViewController, didSelectFile url: URL)
     func fileTree(_ fileTree: FileTreeViewController, didOpenFile url: URL)
+    func fileTree(_ fileTree: FileTreeViewController, didRequestTerminalIn directory: String)
+    func fileTreeDidToggleHiddenFiles(_ fileTree: FileTreeViewController)
 }
 
 class FileTreeViewController: NSViewController {
     weak var delegate: FileTreeDelegate?
+    /// Where the menu copies to; a test's own in tests.
+    var pasteboard = NSPasteboard.general
 
-    private var outlineView: NSOutlineView!
+    private var outlineView: FileTreeOutlineView!
     private var scrollView: NSScrollView!
     private var rootNode: FileTreeNode?
     private var currentPath: String = ""
@@ -94,7 +98,8 @@ class FileTreeViewController: NSViewController {
         scrollView.contentView.drawsBackground = true
         scrollView.contentView.backgroundColor = AppTheme.sidebarBackground
 
-        outlineView = NSOutlineView()
+        outlineView = FileTreeOutlineView()
+        outlineView.onReturn = { [weak self] in self?.openSelected() }
         outlineView.headerView = nil
         outlineView.backgroundColor = AppTheme.sidebarBackground
         outlineView.dataSource = self
@@ -571,22 +576,63 @@ class FileTreeViewController: NSViewController {
 
         Log.debug("DoubleClick: \(node.name) - isDirectory: \(node.isDirectory) - path: \(node.url.path)", category: "sidebar")
 
+        open(node)
+    }
+
+    private func openSelected() {
+        guard let node = outlineView.item(atRow: outlineView.selectedRow) as? FileTreeNode else { return }
+        open(node)
+    }
+
+    /// Opens a file, or opens or closes a folder.
+    private func open(_ node: FileTreeNode) {
         if node.isDirectory {
-            // For directories, toggle expand/collapse
             if outlineView.isItemExpanded(node) {
                 outlineView.collapseItem(node)
             } else {
                 outlineView.expandItem(node)
             }
         } else {
-            // Only open files, not directories
             delegate?.fileTree(self, didOpenFile: node.url)
         }
     }
 
-    @objc private func openInFinder(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+    // MARK: - Menu actions
+
+    @objc private func openFromMenu(_ sender: NSMenuItem) {
+        guard let node = sender.representedObject as? FileTreeNode else { return }
+        open(node)
+    }
+
+    @objc private func openTerminalFromMenu(_ sender: NSMenuItem) {
+        guard let node = sender.representedObject as? FileTreeNode else { return }
+        let folder = node.isDirectory ? node.url : node.url.deletingLastPathComponent()
+        delegate?.fileTree(self, didRequestTerminalIn: folder.path)
+    }
+
+    @objc private func showInFinder(_ sender: NSMenuItem) {
+        guard let node = sender.representedObject as? FileTreeNode else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([node.url])
+    }
+
+    @objc private func copyPath(_ sender: NSMenuItem) {
+        guard let node = sender.representedObject as? FileTreeNode else { return }
+        copy(node.path)
+    }
+
+    @objc private func copyRelativePath(_ sender: NSMenuItem) {
+        guard let node = sender.representedObject as? FileTreeNode else { return }
+        // The root has no path from itself.
+        copy(node.relativePath ?? ".")
+    }
+
+    private func copy(_ text: String) {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    @objc private func toggleHiddenFromMenu(_ sender: NSMenuItem) {
+        delegate?.fileTreeDidToggleHiddenFiles(self)
     }
 }
 
@@ -594,26 +640,35 @@ extension FileTreeViewController: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        // Refresh is offered everywhere, including on empty space below the
-        // rows, so a tree that fell behind the disk can be brought back by hand.
-        let refreshItem = NSMenuItem(title: "Refresh", action: #selector(refreshFromMenu(_:)), keyEquivalent: "")
-        refreshItem.target = self
-        menu.addItem(refreshItem)
+        func add(_ title: String, _ action: Selector, _ node: FileTreeNode? = nil) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = node
+            menu.addItem(item)
+        }
 
         let row = outlineView.clickedRow
-        guard row >= 0, let node = outlineView.item(atRow: row) as? FileTreeNode else { return }
-
-        outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        menu.addItem(.separator())
-
-        let openInFinderItem = NSMenuItem(
-            title: "Open in Finder",
-            action: #selector(openInFinder(_:)),
-            keyEquivalent: ""
-        )
-        openInFinderItem.target = self
-        openInFinderItem.representedObject = node.url
-        menu.addItem(openInFinderItem)
+        let clicked = outlineView.item(atRow: row) as? FileTreeNode
+        if let clicked {
+            outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            if !clicked.isDirectory { add("Open in Editor", #selector(openFromMenu(_:)), clicked) }
+        }
+        // Below the rows, the tree's root. Nil until the first tree loads.
+        if let node = clicked ?? rootNode {
+            add("Open Terminal Here", #selector(openTerminalFromMenu(_:)), node)
+            add("Show in Finder", #selector(showInFinder(_:)), node)
+            menu.addItem(.separator())
+        }
+        if let clicked {
+            add("Copy Path", #selector(copyPath(_:)), clicked)
+            add("Copy Relative Path", #selector(copyRelativePath(_:)), clicked)
+            menu.addItem(.separator())
+        }
+        add("Show Hidden Files", #selector(toggleHiddenFromMenu(_:)))
+        menu.items.last?.state = showHidden ? .on : .off
+        // Offered everywhere, so a tree that fell behind the disk can be
+        // brought back by hand.
+        add("Refresh", #selector(refreshFromMenu(_:)))
     }
 }
 
@@ -846,7 +901,22 @@ extension FileTreeViewController: NSOutlineViewDelegate {
     }
 }
 
-private final class FileTreeRowView: NSTableRowView {
+private final class FileTreeOutlineView: NSOutlineView {
+    var onReturn: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        // 36 = Return, 76 = keypad Enter.
+        if event.keyCode == 36 || event.keyCode == 76,
+           event.modifierFlags.isDisjoint(with: [.command, .shift, .control, .option]) {
+            onReturn?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+/// A row of Files or Search, with the selection's color.
+final class FileTreeRowView: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
 

@@ -385,7 +385,7 @@ background_grace_seconds = 0
 # Optional mini-games in a floating panel, toggled with ctrl+` — something to
 # keep your hands busy while agents run. Strictly opt-in: when false (the
 # default) the shortcut passes through to the terminal and no palette entry
-# appears. Also toggleable in Preferences ▸ Extras. Game state and high
+# appears. Also toggleable in Preferences ▸ General. Game state and high
 # scores persist across launches in ~/.config/cortland/arcade.json.
 enabled = false
 
@@ -962,11 +962,20 @@ nonisolated public struct NotificationsConfig: Codable, Sendable {
 public struct TelemetryRateConfig: Codable {
     public var input: Double
     public var output: Double
+    /// Nil when it's missing or isn't a number: a tenth of `input`, then.
+    public var cacheRead: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case input
+        case output
+        case cacheRead = "cache_read"
+    }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         input = try container.decodeDecimal(forKey: .input)
         output = try container.decodeDecimal(forKey: .output)
+        cacheRead = container.configValue(Double.self, forKey: .cacheRead)
     }
 }
 
@@ -1016,7 +1025,7 @@ nonisolated public struct TelemetryConfig: Codable, Sendable {
     public func resolvedRates() -> [String: TelemetryRate] {
         var resolved = TelemetryRates.defaults
         for (model, rate) in rates {
-            resolved[model] = TelemetryRate(inputPerMTok: rate.input, outputPerMTok: rate.output)
+            resolved[model] = TelemetryRate(inputPerMTok: rate.input, outputPerMTok: rate.output, cacheReadPerMTok: rate.cacheRead)
         }
         return resolved
     }

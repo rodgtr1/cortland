@@ -561,6 +561,41 @@ final class ChangesPanelTests: XCTestCase {
         XCTAssertTrue(try git(["branch", "--list", "two"], in: origin).isEmpty)
     }
 
+    /// Every count has the same tooltip: a key, then the checks' names in gh's order.
+    func testCheckCountsNameTheChecksOnHover() throws {
+        let panels = try SidebarPanelFixtures()
+        defer { panels.close() }
+        func check(_ name: String, _ status: String, _ conclusion: String) -> String {
+            #"{"__typename":"CheckRun","name":"\#(name)","workflowName":"CI","status":"\#(status)","conclusion":"\#(conclusion)"}"#
+        }
+        let panel = try panels.changes(prChecks: [
+            check("build", "COMPLETED", "SUCCESS"), check("test", "COMPLETED", "FAILURE"),
+            check("lint", "IN_PROGRESS", ""), check("docs", "COMPLETED", "SKIPPED"),
+        ].joined(separator: ","))
+        let tip = """
+        \u{2713} passed   \u{2717} failed   \u{25CF} running
+
+        \u{2713} build
+        \u{2717} test
+        \u{25CF} lint
+        \u{2013} docs
+        """
+        XCTAssertEqual(PullRequestModel.shared?.checksTip, tip)
+
+        // The section starts folded: click its header.
+        let title = try XCTUnwrap(SidebarPanelFixtures.all(panel.view, NSTextField.self).first { $0.stringValue == "PR #7" })
+        title.superview?.mouseDown(with: try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: title.convert(NSPoint(x: 1, y: 1), to: nil), modifierFlags: [], timestamp: 0,
+            windowNumber: panel.view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+        panels.settle(panel.view)
+        // The row that starts with the pull request's state; the Checks section has pills too.
+        let row = try XCTUnwrap(SidebarPanelFixtures.all(panel.view, FlowView.self)
+            .first { ($0.subviews.first as? NSTextField)?.stringValue == "Open" })
+        let pills = row.subviews.compactMap { $0 as? CheckPillView }
+        XCTAssertEqual(pills.map(\.toolTip), [tip, tip, tip])
+        try save(panel.view, "check-counts")
+    }
+
     // MARK: - Nested worktree agents
 
     func testAgentsInANestedWorktreeBelongToIt() {

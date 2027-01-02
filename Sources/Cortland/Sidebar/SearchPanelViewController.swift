@@ -9,7 +9,10 @@ struct SearchMatch {
     let fileName: String
     let line: Int
     let column: Int
+    /// The line as shown: trimmed, and cut when it's long.
     let text: String
+    /// The match in `text`, nil when its place isn't known.
+    let matchRange: NSRange?
     let matchedText: String
 }
 
@@ -51,11 +54,13 @@ class SearchPanelViewController: NSViewController {
     private var searchTimedOut = false
 
     weak var delegate: SearchPanelDelegate?
+    /// Where the menu copies to; a test's own in tests.
+    var pasteboard = NSPasteboard.general
 
     // UI Elements
     private var searchField: NSSearchField!
     private var scrollView: NSScrollView!
-    private var tableView: NSTableView!
+    private var tableView: SearchResultsTableView!
     private var statusLabel: NSTextField!
 
     // Data
@@ -106,6 +111,7 @@ class SearchPanelViewController: NSViewController {
         searchField.target = self
         searchField.action = #selector(searchFieldChanged(_:))
         searchField.sendsSearchStringImmediately = true
+        searchField.delegate = self
         searchField.translatesAutoresizingMaskIntoConstraints = false
 
         // Status label
@@ -114,11 +120,19 @@ class SearchPanelViewController: NSViewController {
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         // Table view
-        tableView = NSTableView()
+        tableView = SearchResultsTableView()
+        tableView.onReturn = { [weak self] in self?.openSelected() }
+        tableView.onUpFromTop = { [weak self] in
+            self?.tableView.deselectAll(nil)
+            self?.focusSearchField()
+        }
+        let menu = NSMenu()
+        menu.delegate = self
+        tableView.menu = menu
         tableView.headerView = nil
         tableView.rowSizeStyle = .small
         tableView.backgroundColor = AppTheme.sidebarBackground
-        tableView.selectionHighlightStyle = .none
+        tableView.selectionHighlightStyle = .regular
         tableView.target = self
         tableView.doubleAction = #selector(tableViewDoubleClick(_:))
 
@@ -366,7 +380,7 @@ class SearchPanelViewController: NSViewController {
     /// How long a backend gets before we SIGTERM it and keep whatever it wrote.
     nonisolated static let searchTimeout: TimeInterval = 8
 
-    private nonisolated static func parseRipgrepResults(_ data: Data, searchText: String) -> [SearchMatch] {
+    nonisolated static func parseRipgrepResults(_ data: Data, searchText: String) -> [SearchMatch] {
         guard let output = String(data: data, encoding: .utf8) else { return [] }
 
         var matches: [SearchMatch] = []
@@ -390,15 +404,20 @@ class SearchPanelViewController: NSViewController {
                 let fileName = URL(fileURLWithPath: filePath).lastPathComponent
                 // Column within the line comes from the submatch offset;
                 // absolute_offset is the match's byte offset into the file.
-                let submatches = data["submatches"] as? [[String: Any]]
-                let column = submatches?.first?["start"] as? Int ?? 0
+                let submatch = (data["submatches"] as? [[String: Any]])?.first
+                let start = submatch?["start"] as? Int
+                let end = submatch?["end"] as? Int
+                var bytes: Range<Int>?
+                if let start, let end, 0 <= start, start < end { bytes = start..<end }
+                let shown = shownLine(text, matchBytes: bytes)
 
                 let match = SearchMatch(
                     filePath: filePath,
                     fileName: fileName,
                     line: lineNumber,
-                    column: column,
-                    text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    column: start ?? 0,
+                    text: shown.text,
+                    matchRange: shown.match,
                     matchedText: searchText
                 )
 
@@ -409,7 +428,7 @@ class SearchPanelViewController: NSViewController {
         return matches
     }
 
-    private nonisolated static func parseGrepResults(_ data: Data, searchText: String) -> [SearchMatch] {
+    nonisolated static func parseGrepResults(_ data: Data, searchText: String) -> [SearchMatch] {
         guard let output = String(data: data, encoding: .utf8) else { return [] }
 
         var matches: [SearchMatch] = []
@@ -423,7 +442,13 @@ class SearchPanelViewController: NSViewController {
                   let lineNumber = Int(parts[1]) else { continue }
 
             let filePath = String(parts[0])
-            let text = String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = String(parts[2])
+            // grep doesn't say where the match is: the first place the query occurs.
+            let bytes = text.range(of: searchText, options: .literal).map {
+                text.utf8.distance(from: text.startIndex, to: $0.lowerBound)
+                    ..< text.utf8.distance(from: text.startIndex, to: $0.upperBound)
+            }
+            let shown = shownLine(text, matchBytes: bytes)
             let fileName = URL(fileURLWithPath: filePath).lastPathComponent
 
             matches.append(SearchMatch(
@@ -431,7 +456,8 @@ class SearchPanelViewController: NSViewController {
                 fileName: fileName,
                 line: lineNumber,
                 column: 0,
-                text: text,
+                text: shown.text,
+                matchRange: shown.match,
                 matchedText: searchText
             ))
         }
@@ -439,7 +465,49 @@ class SearchPanelViewController: NSViewController {
         return matches
     }
 
+    /// A longer line is cut to a window this long around its match, so a row
+    /// never lays out a minified file.
+    private nonisolated static let maxShownCharacters = 240
+    /// Few enough that the match is in view at the sidebar's default width.
+    private nonisolated static let shownBeforeMatch = 12
+
+    /// `line` as its row shows it, and the match's place in that.
+    /// `matchBytes` counts bytes of the whole line's UTF-8.
+    nonisolated static func shownLine(_ line: String, matchBytes: Range<Int>?) -> (text: String, match: NSRange?) {
+        let trimmed = CharacterSet.whitespacesAndNewlines
+        let lead = line.unicodeScalars.prefix(while: trimmed.contains).reduce(0) { $0 + UTF8.width($1) }
+        var text = line.trimmingCharacters(in: trimmed)
+        text.makeContiguousUTF8()
+
+        var match: Range<String.Index>?
+        if let matchBytes {
+            func index(_ byte: Int) -> String.Index {
+                text.utf8.index(text.startIndex, offsetBy: max(0, byte - lead), limitedBy: text.endIndex) ?? text.endIndex
+            }
+            let range = index(matchBytes.lowerBound)..<index(matchBytes.upperBound)
+            if !range.isEmpty { match = range }
+        }
+
+        var from = text.startIndex, to = text.endIndex
+        if text.index(from, offsetBy: maxShownCharacters, limitedBy: to) ?? to != to {
+            if let match {
+                from = text.index(match.lowerBound, offsetBy: -shownBeforeMatch, limitedBy: from) ?? from
+            }
+            to = text.index(from, offsetBy: maxShownCharacters, limitedBy: to) ?? to
+        }
+        let cut = from > text.startIndex ? "…" : ""
+        let range = match.map { match in
+            NSRange(
+                location: cut.utf16.count + text.utf16.distance(from: from, to: match.lowerBound),
+                length: text.utf16.distance(from: match.lowerBound, to: min(match.upperBound, to))
+            )
+        }
+        return (cut + text[from..<to], range)
+    }
+
     private func updateSearchResults(_ matches: [SearchMatch], outcome: SearchOutcome) {
+        let selectedPath = searchFileResults.indices.contains(tableView.selectedRow)
+            ? searchFileResults[tableView.selectedRow].filePath : nil
         searchMatches = matches
         searchFileResults = groupedFileResults(from: matches)
         statusLabel.stringValue = Self.resultSummary(
@@ -447,7 +515,10 @@ class SearchPanelViewController: NSViewController {
             matchCount: matches.count,
             outcome: outcome
         )
+        // The table keeps its selected row's number, which may be another file's now.
+        let selected = selectedPath.flatMap { path in searchFileResults.firstIndex { $0.filePath == path } }
         tableView.reloadData()
+        tableView.selectRowIndexes(selected.map { IndexSet(integer: $0) } ?? IndexSet(), byExtendingSelection: false)
     }
 
     /// Drops the rows before showing `status`. Every path that can't produce
@@ -505,12 +576,35 @@ class SearchPanelViewController: NSViewController {
     }
 
     @objc private func tableViewDoubleClick(_ sender: NSTableView) {
-        let selectedRow = sender.selectedRow
-        guard selectedRow >= 0 && selectedRow < searchFileResults.count else { return }
+        openSelected()
+    }
 
-        let result = searchFileResults[selectedRow]
+    private func openSelected() {
+        guard searchFileResults.indices.contains(tableView.selectedRow) else { return }
+        open(searchFileResults[tableView.selectedRow])
+    }
+
+    private func open(_ result: SearchFileResult) {
         let match = result.firstMatch
         delegate?.searchPanel(self, didRequestOpenFile: result.filePath, atLine: match.line, highlighting: match.matchedText)
+    }
+
+    // MARK: - Menu actions
+
+    @objc private func openFromMenu(_ sender: NSMenuItem) {
+        guard let result = sender.representedObject as? SearchFileResult else { return }
+        open(result)
+    }
+
+    @objc private func copyPath(_ sender: NSMenuItem) {
+        guard let result = sender.representedObject as? SearchFileResult else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(result.filePath, forType: .string)
+    }
+
+    @objc private func showInFinder(_ sender: NSMenuItem) {
+        guard let result = sender.representedObject as? SearchFileResult else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: result.filePath)])
     }
 
     func updateWorkingDirectory(_ directory: String) {
@@ -525,6 +619,39 @@ class SearchPanelViewController: NSViewController {
         if !searchText.isEmpty {
             performSearch(searchText)
         }
+    }
+}
+
+// MARK: - NSMenuDelegate
+extension SearchPanelViewController: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        // Left empty below the results, so no menu opens there.
+        menu.removeAllItems()
+        let row = tableView.clickedRow
+        guard searchFileResults.indices.contains(row) else { return }
+
+        tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        for (title, action) in [
+            ("Open in Editor", #selector(openFromMenu(_:))),
+            ("Copy Path", #selector(copyPath(_:))),
+            ("Show in Finder", #selector(showInFinder(_:)))
+        ] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = searchFileResults[row]
+            menu.addItem(item)
+        }
+    }
+}
+
+// MARK: - NSSearchFieldDelegate
+extension SearchPanelViewController: NSSearchFieldDelegate {
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard commandSelector == #selector(NSResponder.moveDown(_:)), !searchFileResults.isEmpty else { return false }
+        tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        tableView.scrollRowToVisible(0)
+        view.window?.makeFirstResponder(tableView)
+        return true
     }
 }
 
@@ -547,8 +674,34 @@ extension SearchPanelViewController: NSTableViewDelegate {
         return cellView
     }
 
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        return FileTreeRowView()
+    }
+
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         return SidebarText.size(64)
+    }
+}
+
+/// The results: Return opens the selected one, and ↑ on the first goes back to the field.
+private final class SearchResultsTableView: NSTableView {
+    var onReturn: (() -> Void)?
+    var onUpFromTop: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.isDisjoint(with: [.command, .shift, .control, .option]) {
+            switch event.keyCode {
+            case 36, 76: // Return / keypad Enter
+                onReturn?()
+                return
+            case 126 where selectedRow <= 0: // Up
+                onUpFromTop?()
+                return
+            default:
+                break
+            }
+        }
+        super.keyDown(with: event)
     }
 }
 
@@ -629,5 +782,10 @@ class SearchResultCellView: NSTableCellView {
         pathLabel.stringValue = result.filePath
         lineLabel.stringValue = "\(result.matches.count)"
         textLabel.stringValue = firstMatch.text
+        if let range = firstMatch.matchRange {
+            let text = NSMutableAttributedString(attributedString: textLabel.attributedStringValue)
+            text.addAttributes([.font: SidebarText.mono(11, weight: .bold), .foregroundColor: AppTheme.accent], range: range)
+            textLabel.attributedStringValue = text
+        }
     }
 }

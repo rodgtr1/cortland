@@ -104,7 +104,7 @@ final class SidebarPanelsTests: XCTestCase {
         defer { preferences.close() }
         let tabs = try XCTUnwrap(preferences.window?.contentViewController as? NSTabViewController)
         XCTAssertEqual(tabs.tabViewItems.map(\.label), ["General", "Terminal", "Editor", "Agents", "Approvals", "Notifications",
-                                                        "Appearance", "Remote", "Extras", "About"])
+                                                        "Remote", "About"])
         // The window's frame draws its toolbar, so the tabs are in the picture.
         let window = try XCTUnwrap(preferences.window)
         window.layoutIfNeeded()

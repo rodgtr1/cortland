@@ -37,6 +37,10 @@ protocol SidebarContainerDelegate: AnyObject {
     func sidebarContainer(_ container: SidebarContainerView, didRequestStackTab title: String, panes: [UUID]) -> Bool
     /// A new tab in `directory` running `argv` (the queue's "Plan work with an agent" and "Fix with an agent").
     func sidebarContainer(_ container: SidebarContainerView, didRequestAgentIn directory: String, argv: [String], title: String)
+    /// A new tab in `directory`, as New Tab opens one.
+    func sidebarContainer(_ container: SidebarContainerView, didRequestTerminalIn directory: String)
+    /// Show or hide hidden files, as ⇧⌘. does, and save it.
+    func sidebarContainerDidToggleHiddenFiles(_ container: SidebarContainerView)
     /// Opens the full-tab Queue view for `repositoryPath`.
     func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String)
 }
@@ -49,6 +53,8 @@ extension SidebarContainerDelegate {
     func sidebarContainer(_ container: SidebarContainerView, queueAttentionChanged count: Int) {}
     func sidebarContainer(_ container: SidebarContainerView, didRequestStackTab title: String, panes: [UUID]) -> Bool { false }
     func sidebarContainer(_ container: SidebarContainerView, didRequestAgentIn directory: String, argv: [String], title: String) {}
+    func sidebarContainer(_ container: SidebarContainerView, didRequestTerminalIn directory: String) {}
+    func sidebarContainerDidToggleHiddenFiles(_ container: SidebarContainerView) {}
     func sidebarContainer(_ container: SidebarContainerView, didRequestQueueTabFor repositoryPath: String) {}
 }
 
@@ -596,6 +602,14 @@ extension SidebarContainerView: FileTreeDelegate {
 
     func fileTree(_ fileTree: FileTreeViewController, didOpenFile url: URL) {
         delegate?.sidebarContainer(self, didOpenFile: url)
+    }
+
+    func fileTree(_ fileTree: FileTreeViewController, didRequestTerminalIn directory: String) {
+        delegate?.sidebarContainer(self, didRequestTerminalIn: directory)
+    }
+
+    func fileTreeDidToggleHiddenFiles(_ fileTree: FileTreeViewController) {
+        delegate?.sidebarContainerDidToggleHiddenFiles(self)
     }
 }
 
