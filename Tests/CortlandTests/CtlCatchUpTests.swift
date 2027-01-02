@@ -294,6 +294,80 @@ final class CtlCatchUpTests: XCTestCase {
         XCTAssertEqual(sent[4] as NSDictionary, ["action": "verify_run", "wait": false, "full": true, "pane_id": "p9"])
     }
 
+    /// Nothing is sent for any of these, whether Cortland runs or not.
+    func testCtlHelpPrintsHelpAndSendsNothing() throws {
+        let server = try FakeControlSocket(path: root.appendingPathComponent("c.sock").path) { _ in ["ok": true, "result": [:]] }
+        defer { server.stop() }
+        let usage = try runCtl([], socket: server.path)
+        XCTAssertEqual(usage.code, 1)
+        XCTAssertTrue(usage.out.hasPrefix("Usage: cortland-ctl <command>\n  ping | "), usage.out)
+        let report = "  ask <text | -> | report <text | -> [--claims <file | ->]\n"
+        let answer = "  queue answer <id> [--for <key>] <answer | ->\n"
+        // What it asks, and what its help starts with after the usage line; nil: all of it.
+        let cases: [([String], String?)] = [
+            (["--help"], nil), (["-h"], nil), (["help"], nil),
+            (["report", "--help"], report), (["ask", "-h"], report),
+            (["report", "--claims", "-", "--help"], report),
+            (["send", "reviewer", "--help"], "  send <pane> <message> "),
+            (["queue", "answer", "--help"], answer),
+            (["queue", "answer", "q7k2m", "--for", "k1", "--help"], answer),
+            (["queue", "--repo", "/r", "answer", "q7k2m", "-h"], answer),
+            (["queue", "verdict", "q7k2m", "accept", "--claims", "-", "--help"], "  queue verdict <id> "),
+            (["queue", "add", "--ready", "--title", "T", "-h"], "  queue add \"<spec>\" "),
+            (["pane", "split", "-h"], "  pane split <pane> "),
+            (["pane", "rename", "p1", "--help"], "  pane rename <pane> "),
+            (["task", "note", "t1", "--help"], "  task status [task] | note "),
+            (["run", "--help"], "  run [--name n] "),
+            (["status", "-h"], "  status [--follow] "),
+            (["events", "--help"], "  events [--follow] "),
+            (["wait", "event", "--help"], "  wait event "),
+            (["proof", "--help"], "  … | proof "),
+            (["approval", "--help"], nil),
+        ]
+        for socket in [server.path, root.appendingPathComponent("none.sock").path] {
+            for (args, start) in cases {
+                let help = try runCtl(args, socket: socket)
+                XCTAssertEqual(help.code, 0, "\(args)")
+                XCTAssertEqual(help.err, "", "\(args)")
+                guard let start else {
+                    XCTAssertEqual(help.out, usage.out, "\(args)")
+                    continue
+                }
+                XCTAssertTrue(help.out.hasPrefix("Usage: cortland-ctl <command>\n" + start), "\(args): \(help.out)")
+                XCTAssertLessThan(help.out.count, usage.out.count / 2, "\(args)")
+                for line in help.out.split(separator: "\n") { XCTAssertTrue(usage.out.contains(line), "\(line)") }
+            }
+        }
+        // Its description, which it shares with the command listed after it.
+        XCTAssertTrue(try runCtl(["queue", "answer", "-h"], socket: server.path).out.contains("--for: the question it's for"))
+        XCTAssertEqual(server.requests.count, 0)
+    }
+
+    func testCtlStillSendsHelpThatIsntForIt() throws {
+        let server = try FakeControlSocket(path: root.appendingPathComponent("c.sock").path) { _ in ["ok": true, "result": [:]] }
+        defer { server.stop() }
+        let sends: [([String], String, Any)] = [
+            (["report", "--help now works"], "text", "--help now works"),
+            (["run", "--", "tool", "--help"], "command", ["tool", "--help"]),
+            (["run", "--", "--help"], "command", ["--help"]),
+            (["task", "spawn", "t1", "--", "codex", "--help"], "command", ["codex", "--help"]),
+            (["pane", "split", "p1", "--exec", "tool", "--help"], "command", ["tool", "--help"]),
+            (["pane", "send-text", "p1", "--help"], "text", "--help"),
+            (["pane", "run", "p1", "--help"], "text", "--help"),
+            (["report", "-"], "text", "--help"),
+        ]
+        for (args, _, _) in sends {
+            let ran = try runCtl(args, socket: server.path, extraEnv: ["CORTLAND_PANE_ID": "p9"], stdin: "--help")
+            XCTAssertEqual(ran.code, 0, "\(args): \(ran.err)")
+            XCTAssertFalse(ran.out.contains("Usage:"), "\(args)")
+        }
+        let sent = server.requests
+        XCTAssertEqual(sent.count, sends.count)
+        for (request, (args, key, value)) in zip(sent, sends) {
+            XCTAssertEqual(request[key] as? NSObject, value as? NSObject, "\(args)")
+        }
+    }
+
     func testCtlAsksForASandbox() throws {
         let server = try FakeControlSocket(path: root.appendingPathComponent("c.sock").path) { _ in ["ok": true, "result": [:]] }
         defer { server.stop() }
@@ -511,7 +585,8 @@ final class CtlCatchUpTests: XCTestCase {
         XCTFail("Timed out waiting for: \(what)")
     }
 
-    private func runCtl(_ args: [String], socket: String, extraEnv: [String: String] = [:]) throws -> (code: Int32, out: String, err: String) {
+    private func runCtl(_ args: [String], socket: String, extraEnv: [String: String] = [:], stdin: String = "") throws
+        -> (code: Int32, out: String, err: String) {
         let p = Process()
         p.executableURL = Self.products.appendingPathComponent("cortland-ctl")
         p.arguments = args
@@ -520,7 +595,11 @@ final class CtlCatchUpTests: XCTestCase {
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
+        let given = Pipe()
+        p.standardInput = given
         try p.run()
+        given.fileHandleForWriting.write(Data(stdin.utf8))
+        try given.fileHandleForWriting.close()
         let o = out.fileHandleForReading.readDataToEndOfFile()
         let e = err.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()

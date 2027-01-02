@@ -169,6 +169,12 @@ while True:
         reply(ipc({"action": "task_report", "text": c.get("text", "Did the thing.")}))
     elif c["do"] == "ctl":
         ctl(c["args"], c.get("stdin", ""))
+    elif c["do"] == "ctl_beside":  # without waiting for it
+        threading.Thread(target=ctl, args=(c["args"],), daemon=True).start()
+    elif c["do"] == "stay":  # when it's told to stop
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        reply({"stays": True})
     elif c["do"] == "poke":
         t = c["target"]
         out = {}
@@ -1244,6 +1250,7 @@ while True:
         XCTAssertEqual(o["checks"] as? String, "pass")
         // Nor the reviewer's to give as a report's, nor anyone else's.
         XCTAssertTrue((reviewer[0]["err"] as? String)?.contains("only a queue item's worker can give one") == true, "\(reviewer)")
+        XCTAssertFalse((reviewer[0]["err"] as? String)?.contains("queue has your report") ?? true, "\(reviewer)")
         XCTAssertFalse((reviewer[1]["out"] as? String)?.contains("claims_note") ?? true, "\(reviewer)")
         XCTAssertNotEqual(try control(["action": "queue_verdict", "id": id, "verdict": "accept", "text": "x", "claims": "{}"])["ok"] as? Bool, true)
         // queue_list says nothing of it.
@@ -1284,6 +1291,291 @@ while True:
         XCTAssertEqual(try lines("worker").count + lines("reviewer").count + lines("not_shown").count, 2)
         XCTAssertEqual(report["code"] as? Int, 0)
         XCTAssertTrue((report["err"] as? String)?.contains("The --claims list isn't sent: couldn't read") == true, "\(report)")
+    }
+
+    // MARK: - A later report
+
+    /// Checks that note the commit they start on, then wait until `go` is there.
+    private func heldChecks() throws -> String {
+        let script = root.appendingPathComponent("bin/held").path
+        try ("#!/bin/sh\n/usr/bin/git rev-parse HEAD >> '\(root.path)/checked'\nwhile [ ! -e '\(root.path)/go' ]; do sleep 0.1; done\n"
+            + "exec '\(checkScript!)'\n").write(toFile: script, atomically: true, encoding: .utf8)
+        chmod(script, 0o755)
+        return "[\"\(script)\"]"
+    }
+
+    private func letChecksGo(_ go: Bool = true) throws {
+        let path = root.appendingPathComponent("go").path
+        if go { XCTAssertTrue(FileManager.default.createFile(atPath: path, contents: nil)) } else { try FileManager.default.removeItem(atPath: path) }
+    }
+
+    /// The commits the checks started on, in order.
+    private func checked() -> [String] {
+        ((try? String(contentsOf: root.appendingPathComponent("checked"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    }
+
+    private func linkCtl() throws {
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("bin/cortland-ctl"),
+                                                   withDestinationURL: Self.binaryDirectory.appendingPathComponent("cortland-ctl"))
+    }
+
+    /// The worker reports with cortland-ctl and a list naming the text: what cortland-ctl said.
+    @discardableResult
+    private func report(_ pane: String, _ text: String) throws -> [String: Any] {
+        let had = replies(pane).count
+        try command(pane, ["do": "ctl", "args": ["report", text, "--claims", "-"],
+                           "stdin": "{\"claims\":[{\"what\":\"claim of \(text)\",\"result\":\"ok\"}]}"])
+        return try XCTUnwrap(try waitForReplies(pane, had + 1).last)
+    }
+
+    private func savedReport(_ repo: URL, _ id: String) -> String {
+        (try? String(contentsOfFile: Queue.reportPath(Queue.queueDir(repo.path), id), encoding: .utf8)) ?? ""
+    }
+
+    private func assertSaved(_ said: [String: Any], _ text: String, _ repo: URL, _ id: String, line: UInt = #line) {
+        XCTAssertEqual(said["code"] as? Int, 0, "\(said)", line: line)
+        XCTAssertTrue((said["err"] as? String)?.contains("Cortland's queue has your report") == true, "\(said)", line: line)
+        XCTAssertEqual(savedReport(repo, id), text + "\n", line: line)
+        XCTAssertTrue(item(repo, id).reportClaims.contains("claim of \(text)"), item(repo, id).reportClaims, line: line)
+    }
+
+    /// Commits `file` in the item's worktree: the new commit.
+    private func commitFile(_ repo: URL, _ id: String, _ file: String, remove: Bool = false) throws -> String {
+        let wt = URL(fileURLWithPath: item(repo, id).worktree)
+        if remove { try FileManager.default.removeItem(at: wt.appendingPathComponent(file)) }
+        else { try "x\n".write(to: wt.appendingPathComponent(file), atomically: true, encoding: .utf8) }
+        try git(wt, ["add", "-A"])
+        XCTAssertEqual(try git(wt, ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "-m", file]).code, 0)
+        return try git(wt, ["rev-parse", "HEAD"]).out
+    }
+
+    private func waitForReviewer(_ repo: URL, _ id: String, not old: String = "") throws -> String {
+        var pane = ""
+        try waitUntil("a reviewer of \(id) runs") {
+            let it = self.item(repo, id)
+            guard Queue.reviewerStarted(it), let p = self.reviewerPane(repo, it), p != old, self.run(p) != nil else { return false }
+            pane = p
+            return true
+        }
+        return pane
+    }
+
+    func testAReportWhileCheckingTheSameCommitReplacesTheTextAndTheChecksCarryOn() throws {
+        try linkCtl()
+        try startDaemon(verify: try heldChecks(), queue: "review = \"off\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        let commit = try commitFile(repo, id, "work.txt")
+        assertSaved(try report(pane, "first"), "first", repo, id)
+        try waitUntil("its checks run") { self.checked() == [commit] }
+        assertSaved(try report(pane, "second"), "second", repo, id)
+        XCTAssertEqual(item(repo, id).state, .checking)
+        try letChecksGo()
+        try waitForState(repo, id, .review)
+        XCTAssertEqual(item(repo, id).checks, "pass")
+        XCTAssertEqual(checked(), [commit], "the checks ran once")
+        XCTAssertEqual(Queue.loadAttempts(Queue.queueDir(repo.path), id).count, 1)
+        XCTAssertEqual(savedReport(repo, id), "second\n")
+    }
+
+    /// The first commit fails the checks and the second passes them.
+    func testAReportWhileCheckingWithANewCommitStartsTheChecksOverOnIt() throws {
+        try linkCtl()
+        try startDaemon(verify: try heldChecks(), queue: "review = \"off\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        let broken = try commitFile(repo, id, "BROKEN")
+        assertSaved(try report(pane, "first"), "first", repo, id)
+        try waitUntil("its checks run") { self.checked() == [broken] }
+        let fixed = try commitFile(repo, id, "BROKEN", remove: true)
+        assertSaved(try report(pane, "second"), "second", repo, id)
+        try letChecksGo()
+        try waitForState(repo, id, .review)
+        XCTAssertEqual(item(repo, id).checks, "pass")
+        XCTAssertEqual(item(repo, id).autoRounds, 0, "the broken commit's failure wasn't used")
+        XCTAssertEqual(checked().last, fixed)
+        let attempts = Queue.loadAttempts(Queue.queueDir(repo.path), id)
+        XCTAssertEqual(attempts.count, 1)
+        XCTAssertEqual(attempts[0]["evidence"]?.objectValue?["revision"]?.stringValue, fixed)
+        XCTAssertEqual(attempts[0]["commit"]?.stringValue, fixed)
+        XCTAssertEqual(savedReport(repo, id), "second\n")
+    }
+
+    func testAReportInReviewOfTheSameCommitKeepsTheReviewAndTellsTheReviewer() throws {
+        try linkCtl()
+        try letChecksGo()
+        try startDaemon(verify: try heldChecks(), queue: "review = \"suggest\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        _ = try commitFile(repo, id, "work.txt")
+        assertSaved(try report(pane, "first"), "first", repo, id)
+        let rpane = try waitForReviewer(repo, id)
+        let before = item(repo, id)
+
+        // The reviewer's at work: it's told, and its review goes on.
+        assertSaved(try report(pane, "second"), "second", repo, id)
+        try waitUntil("the reviewer is told") { self.typed(rpane).contains("The worker replaced its report on \(id)") }
+        XCTAssertTrue(typed(rpane).contains(Queue.reportPath(Queue.queueDir(real(repo)), id)), typed(rpane))
+        XCTAssertTrue(typed(rpane).contains("<cortland from=\"Cortland\""), typed(rpane))
+        XCTAssertEqual(item(repo, id).reviewStarted, before.reviewStarted)
+        try linkedVerdict(rpane, id)
+        try waitForVerdict(repo, id)
+        XCTAssertEqual(item(repo, id).verdict, "accept")
+
+        // Your turn: its verdict stands.
+        assertSaved(try report(pane, "third"), "third", repo, id)
+        XCTAssertEqual([item(repo, id).state.rawValue, item(repo, id).verdict], ["review", "accept"])
+        XCTAssertEqual(item(repo, id).reviewRound, 1)
+        XCTAssertEqual(checked().count, 1)
+    }
+
+    /// The reviewer's accept, from its pane.
+    private func linkedVerdict(_ pane: String, _ id: String) throws {
+        try command(pane, ["do": "ctl", "args": ["queue", "verdict", id, "accept", "It does it."]])
+    }
+
+    func testAReportInReviewWithANewCommitGoesBackToItsChecks() throws {
+        try linkCtl()
+        try letChecksGo()
+        try startDaemon(verify: try heldChecks(), queue: "review = \"accept\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        let first = try commitFile(repo, id, "work.txt")
+        assertSaved(try report(pane, "first"), "first", repo, id)
+        let old = try waitForReviewer(repo, id)
+        XCTAssertEqual(item(repo, id).reviewHead, first)
+        try command(old, ["do": "stay"])
+        _ = try waitForReplies(old)
+
+        try letChecksGo(false)
+        let second = try commitFile(repo, id, "more.txt")
+        assertSaved(try report(pane, "second"), "second", repo, id)
+        XCTAssertEqual(item(repo, id).state, .checking)
+        // The old reviewer, still there, accepts what it read.
+        try linkedVerdict(old, id)
+        try waitUntil("the new commit is checked") { self.checked() == [first, second] }
+        XCTAssertEqual(item(repo, id).state, .checking)
+        try letChecksGo()
+        let new = try waitForReviewer(repo, id, not: old)
+        XCTAssertEqual(item(repo, id).reviewHead, second)
+        XCTAssertEqual(task(repo, item(repo, id))?.workers.filter { $0.role == "reviewer" }.count, 2)
+        XCTAssertNotEqual(replies(old).last?["code"] as? Int, 0)
+
+        try linkedVerdict(new, id)
+        try waitForState(repo, id, .done)
+        XCTAssertEqual(item(repo, id).acceptedCommit, second)
+    }
+
+    /// On your turn, a verdict on the older commit goes with it.
+    func testAReportWithANewCommitOnYourTurnDropsTheVerdict() throws {
+        setReviewerMode("accept")
+        try linkCtl()
+        try letChecksGo()
+        try startDaemon(verify: try heldChecks(), queue: "review = \"suggest\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        _ = try commitFile(repo, id, "work.txt")
+        try report(pane, "first")
+        try waitForVerdict(repo, id)
+        try letChecksGo(false)
+        let second = try commitFile(repo, id, "more.txt")
+        assertSaved(try report(pane, "second"), "second", repo, id)
+        XCTAssertEqual([item(repo, id).state.rawValue, item(repo, id).verdict], ["checking", ""])
+        try letChecksGo()
+        try waitUntil("it's reviewed again") { self.reviews(repo, id).count == 2 && self.item(repo, id).verdict == "accept" }
+        XCTAssertEqual(item(repo, id).reviewHead, second)
+    }
+
+    /// Uncommitted work in a later report goes back to the worker; the item stays as it was.
+    func testALaterReportWithUncommittedWorkGoesBackToTheWorker() throws {
+        try linkCtl()
+        try letChecksGo()
+        try startDaemon(verify: try heldChecks(), queue: "review = \"off\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        let (id, pane) = try startItem(repo)
+        _ = try commitFile(repo, id, "work.txt")
+        try report(pane, "first")
+        try waitForState(repo, id, .review)
+        try "x".write(toFile: item(repo, id).worktree + "/left.txt", atomically: true, encoding: .utf8)
+        for round in 1...Queue.maxCommitRounds {
+            XCTAssertEqual(try report(pane, "second")["code"] as? Int, 0)
+            XCTAssertEqual([item(repo, id).commitRounds, checked().count], [round, 1])
+            XCTAssertEqual(savedReport(repo, id), "first\n")
+        }
+        try waitUntil("the worker hears of it") { self.typed(pane).contains("You left uncommitted changes: left.txt") }
+        assertSaved(try report(pane, "third"), "third", repo, id)
+        XCTAssertEqual(item(repo, id).uncommitted, ["left.txt"])
+        XCTAssertEqual([item(repo, id).state.rawValue, item(repo, id).checks], ["review", "pass"])
+    }
+
+    /// git status is held in a clean filter until both reports are in.
+    func testTheLastOfTwoReportsDuringTheLookForUncommittedWorkIsSaved() throws {
+        try linkCtl()
+        try startDaemon(verify: "[\"true\"]", queue: "review = \"off\"\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo(files: [".gitattributes": "held.txt filter=held\n", "held.txt": "one\n"])
+        let (id, pane) = try startItem(repo)
+        let go = root.appendingPathComponent("look-on").path
+        try git(repo, ["config", "filter.held.clean", "while [ ! -e '\(go)' ]; do sleep 0.1; done; cat"])
+        // Same size, a new time: git has to read it again, through the filter.
+        try FileManager.default.setAttributes([.modificationDate: Date() + 3600],
+                                              ofItemAtPath: item(repo, id).worktree + "/held.txt")
+        for text in ["first", "second"] {
+            try command(pane, ["do": "ctl_beside", "args": ["report", text]])
+            try waitUntil("the \(text) is in") {
+                self.task(repo, self.item(repo, id))?.log.contains { $0.kind == "report" && $0.text == text } == true
+            }
+        }
+        XCTAssertEqual(savedReport(repo, id), "")
+        XCTAssertTrue(FileManager.default.createFile(atPath: go, contents: nil))
+        XCTAssertEqual(try waitForReplies(pane, 2).map { $0["code"] as? Int }, [0, 0])
+        XCTAssertEqual(savedReport(repo, id), "second\n")
+        try waitForState(repo, id, .review)
+        XCTAssertEqual(Queue.loadAttempts(Queue.queueDir(repo.path), id).count, 1)
+    }
+
+    func testAReportThatCantCountIsRefusedAndChangesNothing() throws {
+        try linkCtl()
+        try startDaemon(queue: "review = \"off\"\nmax_running = 9\n")
+        try attachWindow(headlessChecks: true)
+        let repo = try makeRepo()
+        func refused(_ pane: String, _ id: String, _ why: String, line: UInt = #line) throws {
+            let before = try String(contentsOfFile: Queue.itemPath(Queue.queueDir(repo.path), id), encoding: .utf8)
+            let said = try report(pane, "late")
+            XCTAssertEqual(said["code"] as? Int, 1, line: line)
+            XCTAssertEqual(said["err"] as? String, "Your report wasn't saved: \(why)\n", line: line)
+            XCTAssertEqual(said["out"] as? String, "", line: line)
+            XCTAssertEqual(savedReport(repo, id), "first\n", line: line)
+            XCTAssertEqual(try String(contentsOfFile: Queue.itemPath(Queue.queueDir(repo.path), id), encoding: .utf8), before, line: line)
+        }
+        func reviewed(_ title: String) throws -> (id: String, pane: String) {
+            let (id, pane) = try startItem(repo, title)
+            try report(pane, "first")
+            try waitForState(repo, id, .review)
+            let had = replies(pane).count
+            try command(pane, ["do": "stay"])
+            _ = try waitForReplies(pane, had + 1)
+            return (id, pane)
+        }
+        let (done, donePane) = try reviewed("Accepted")
+        XCTAssertEqual(try ctl(["queue", "accept", done], in: repo).code, 0)
+        try refused(donePane, done, "\(done) is already done.")
+
+        let (again, oldPane) = try reviewed("Run again")
+        XCTAssertEqual(try ctl(["queue", "retry", again], in: repo).code, 0)
+        try waitUntil("its new worker runs") {
+            let it = self.item(repo, again)
+            // Once the old run's worktree is dealt with, nothing else writes the item.
+            return it.state == .running && !it.worktreeNote.isEmpty && self.workerPane(repo, it).map { $0 != oldPane && self.run($0) != nil } == true
+        }
+        try refused(oldPane, again, "\(again) has another worker now.")
+        XCTAssertEqual(item(repo, again).state, .running)
     }
 
     func testAReviewerThatChangesTheWorktreeIsNotActedOn() throws {
