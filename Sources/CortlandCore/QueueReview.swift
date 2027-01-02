@@ -315,9 +315,13 @@ extension Queue {
 
     /// The last attempt ([:] for none) and how many are kept.
     public static func lastAttempt(_ dir: String, _ id: String) -> (last: [String: JSONValue], count: Int) {
-        let all = loadAttempts(dir, id)
-        return (all.last ?? [:], all.count)
+        lastAttempts.value(attemptsPath(dir, id)) {
+            let all = loadAttempts(dir, id)
+            return (all.last ?? [:], all.count)
+        } ?? ([:], 0)
     }
+
+    private static let lastAttempts = FileCache<(last: [String: JSONValue], count: Int)>()
 
     /// Adds it as the next attempt (its "n"); past maxAttempts the oldest
     /// after the first go. "" or why it couldn't be written.

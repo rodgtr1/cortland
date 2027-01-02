@@ -49,6 +49,8 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
     private let foldFile: URL
 
     private let send: QueuePanelModel.Send
+    /// The sidebar's queue: a repository it has read already shows at once.
+    private weak var sidebar: QueuePanelModel?
     private let now: () -> Date
     private var isActive = false
     /// Several repositories change at once: the page is put together after the last.
@@ -64,9 +66,10 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
     private let cards = QueueFlowView(views: [], hSpacing: 12, vSpacing: 12)
     private let sections = QueueUI.vstack([])
 
-    init(directory: String, send: @escaping QueuePanelModel.Send = QueuePanelModel.liveSend, now: @escaping () -> Date = Date.init,
-         foldFile: URL = QueueFoldStore.defaultFileURL) {
+    init(directory: String, sidebar: QueuePanelModel? = nil, send: @escaping QueuePanelModel.Send = QueuePanelModel.liveSend,
+         now: @escaping () -> Date = Date.init, foldFile: URL = QueueFoldStore.defaultFileURL) {
         self.directory = directory
+        self.sidebar = sidebar
         self.foldFile = foldFile
         folded = QueueFoldStore.load(from: foldFile)
         self.send = send
@@ -178,8 +181,13 @@ final class QueuePageViewController: NSViewController, QueuePressHolder {
     private func add(_ folder: String) -> Repo {
         let model = QueuePanelModel(repository: folder, send: send)
         model.now = now
+        if let sidebar { model.start(from: sidebar) }
         let panel = QueuePanelViewController(model: model, inTab: true, isPart: true)
         let repo = Repo(panel: panel, directory: folder)
+        if model.loaded {
+            repo.root = model.root
+            repo.wasRead = true
+        }
         panel.delegate = delegate
         panel.repoLabel = (folder as NSString).lastPathComponent
         panel.showPast(pastOpen)

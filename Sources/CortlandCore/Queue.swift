@@ -1630,11 +1630,11 @@ public enum Queue {
             let path = (dir as NSString).appendingPathComponent(name)
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
-            guard let text = read(path) else {
+            guard let parsed = readItem(path, id: id) else {
                 errors.append("\(name): can't read")
                 continue
             }
-            switch parseItem(text, id: id) {
+            switch parsed {
             case .success(let it): out.append(it)
             case .failure(let e): errors.append("\(name): \(e.message)")
             }
@@ -1649,8 +1649,14 @@ public enum Queue {
 
     public static func loadItem(_ dir: String, _ id: String) -> Result<QueueItem, QueueError> {
         guard isItemId(id) else { return .failure(QueueError("'\(id)' isn't a queue item id")) }
-        guard let text = read(itemPath(dir, id)) else { return .failure(QueueError("No queue item \(id)")) }
-        return parseItem(text, id: id)
+        return readItem(itemPath(dir, id), id: id) ?? .failure(QueueError("No queue item \(id)"))
+    }
+
+    private static let parsedItems = FileCache<Result<QueueItem, QueueError>>()
+
+    /// The item in the file, parsed again only once the file changes; nil when it can't be read.
+    private static func readItem(_ path: String, id: String) -> Result<QueueItem, QueueError>? {
+        parsedItems.value(path) { read(path).map { parseItem($0, id: id) } }
     }
 
     public static func loadStack(_ dir: String, _ id: String) -> Result<QueueStack, QueueError> {
