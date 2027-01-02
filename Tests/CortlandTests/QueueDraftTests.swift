@@ -773,8 +773,8 @@ final class QueueDraftTests: XCTestCase {
             let order = ["Which colour should the button be? The spec doesn't say.", "THE LEAD'S ADVICE", Self.adviceShown, Self.yours, Self.proposed]
             XCTAssertEqual(shown.filter(order.contains), order)
             XCTAssertFalse(shown.contains { $0.contains("The lead escalated") }, "the note is the advice, cut")
-            XCTAssertTrue(shown.contains("lead (answer): Use the new API."))
-            XCTAssertFalse(shown.contains { $0.hasPrefix("lead (escalate)") }, "it's above the box")
+            XCTAssertTrue(shown.contains("Answered by lead: Use the new API."))
+            XCTAssertFalse(shown.contains { $0.hasPrefix("Escalated by lead: ") }, "it's above the box")
             XCTAssertEqual(box.text, Self.reply)
             XCTAssertEqual(boxButtons(vc), ["Send answer", "\u{22EF}"])
             XCTAssertEqual(d.asked("pane_message").count, 0)
@@ -945,7 +945,7 @@ final class QueueDraftTests: XCTestCase {
         XCTAssertEqual(vc.answerBox?.text, "")
         XCTAssertFalse(drawerLabels(vc).contains("THE LEAD'S ADVICE"))
         XCTAssertTrue(drawerLabels(vc).contains("The lead didn't answer within 10m"))
-        XCTAssertTrue(drawerLabels(vc).contains { $0.hasPrefix("lead (escalate)") }, "the earlier one is history")
+        XCTAssertTrue(drawerLabels(vc).contains { $0.hasPrefix("Escalated by lead: ") }, "the earlier one is history")
         XCTAssertEqual(boxButtons(vc), ["Send answer", "Ask an agent"])
         // Its own, but now the lead has the question again.
         d.advice = ["text": "Yours.", "reply": "Blue.", "at": "t3"]

@@ -636,6 +636,61 @@ while True:
         XCTAssertTrue(again.err.contains("still running") || again.err.contains("running"), again.err)
     }
 
+    /// What queue_list and queue_show say of Resume: both the same.
+    private func resume(_ repo: URL, _ id: String) throws -> (can: Bool, note: String) {
+        let shown = try ctlJSON(["queue", "show", id], in: repo)
+        let list = try JSONSerialization.jsonObject(with: Data(try ctl(["queue", "list"], in: repo).out.utf8)) as? [[String: Any]] ?? []
+        let listed = try XCTUnwrap(list.first { $0["id"] as? String == id })
+        for key in ["resumable", "resume_note"] {
+            XCTAssertEqual(listed[key] as? NSObject, shown[key] as? NSObject, key)
+        }
+        return (shown["resumable"] as? Bool ?? false, shown["resume_note"] as? String ?? "")
+    }
+
+    func testAnItemSaysWhetherItsGoneWorkerCanBeResumed() throws {
+        try startDaemon(queue: "auto_resume = 0\n")
+        try attachWindow()
+        let repo = try makeRepo()
+        let dir = Queue.queueDir(repo.path)
+        for (mode, state) in [("ask", QueueState.blocked), ("hang", .review)] {
+            setMode(mode)
+            let id = try addReady(repo, "Stops \(mode)")
+            _ = try ctlJSON(["queue", "start"], in: repo)
+            let (pane, _) = try waitForRun(repo, id)
+            if state == .blocked { try waitForState(repo, id, .blocked) }
+            var now = try resume(repo, id)
+            XCTAssertFalse(now.can, "\(mode): its worker is live")
+            XCTAssertEqual(now.note, "", "\(mode): its pane is there")
+
+            XCTAssertEqual(try ctl(["pane", "close", pane], in: repo).code, 0)
+            try waitForState(repo, id, state)
+            try waitUntil("\(mode): it can be resumed") { try self.resume(repo, id).can }
+            XCTAssertEqual(try resume(repo, id).note, "")
+
+            let gone = item(repo, id)
+            var edited = gone
+            edited.workerConversation = ""
+            _ = Queue.saveItem(dir, edited)
+            now = try resume(repo, id)
+            XCTAssertFalse(now.can, "\(mode): no conversation")
+            XCTAssertTrue(now.note.contains("doesn't know \(id)'s worker's conversation"), now.note)
+
+            _ = Queue.saveItem(dir, gone)
+            XCTAssertTrue(try resume(repo, id).can)
+            try FileManager.default.moveItem(atPath: gone.worktree, toPath: gone.worktree + "-away")
+            now = try resume(repo, id)
+            XCTAssertFalse(now.can, "\(mode): no worktree")
+            XCTAssertTrue(now.note.contains("worktree is gone"), now.note)
+            try FileManager.default.moveItem(atPath: gone.worktree + "-away", toPath: gone.worktree)
+
+            // And it does resume.
+            XCTAssertEqual(try ctlJSON(["queue", "resume", id], in: repo)["resumed"] as? Bool, true)
+            now = try resume(repo, id)
+            XCTAssertFalse(now.can)
+            XCTAssertEqual(now.note, "")
+        }
+    }
+
     // MARK: - budget_usd
 
     /// What a pane's telemetry hook sends. Opus 4.8 is $5 per million input tokens.

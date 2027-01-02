@@ -680,7 +680,7 @@ final class QueuePanelTests: XCTestCase {
             ["id": "q2", "state": "blocked", "title": "Never started", "blocked_kind": "login",
              "reason": Queue.loginStartReason],
             ["id": "q3", "state": "blocked", "title": "Couldn't resume", "blocked_kind": "login",
-             "reason": Queue.loginStartReason, "worktree": "/r/repo.worktrees/q3"],
+             "reason": Queue.loginStartReason, "worktree": "/r/repo.worktrees/q3", "resumable": true],
         ]
         for wide in [true, false] {
             let d = FakeDaemon()
@@ -699,6 +699,7 @@ final class QueuePanelTests: XCTestCase {
             XCTAssertNotNil(button(vc.view, "Answer\u{2026}"), "wide \(wide)")
             d.replies["queue_resume"] = ["ok": true, "result": [:] as [String: Any]]
             d.asked = []
+            XCTAssertEqual(texts(vc.view).filter { $0 == "Resume" }.count, 1, "only the one cortlandd can resume")
             try XCTUnwrap(button(vc.view, "Resume"), "wide \(wide)").performClick(nil)
             XCTAssertEqual(d.asked.first?["id"] as? String, "q3")
             XCTAssertEqual(d.asked.first?["action"] as? String, "queue_resume")
@@ -810,9 +811,12 @@ final class QueuePanelTests: XCTestCase {
     func testATimedOutReviewItemHasResumeOnItsCardAndInItsDrawer() throws {
         let d = FakeDaemon()
         let timedOut: [String: Any] = ["id": "q1", "state": "review", "title": "Slow", "timed_out": "1h",
-                                       "reason": "timed out after 1h: the worker was stopped"]
-        let other: [String: Any] = ["id": "q2", "state": "review", "title": "Reported", "checks": "pass"]
-        let (vc, _) = panel(d, items: [timedOut, other])
+                                       "resumable": true, "reason": "timed out after 1h: the worker was stopped"]
+        // Its session ended too, but it reported: on the card that's no news.
+        let other: [String: Any] = ["id": "q2", "state": "review", "title": "Reported", "checks": "pass", "resumable": true]
+        let stuck: [String: Any] = ["id": "q3", "state": "review", "title": "Gone", "timed_out": "1h",
+                                    "resume_note": "q3's worktree is gone, so its worker can't carry on there: retry it instead"]
+        let (vc, _) = panel(d, items: [timedOut, other, stuck])
         let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
         func buttons(_ id: String) throws -> [QueueActionButton] {
             let card = try XCTUnwrap(needs.first { $0["id"]?.stringValue == id })
@@ -823,14 +827,20 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(try buttons("q1").filter(\.isPrimary).map(\.title), ["Resume"])
         XCTAssertEqual(try buttons("q2").map(\.title), ["Accept", "Send back\u{2026}"])
         XCTAssertEqual(try buttons("q2").filter(\.isPrimary).map(\.title), ["Accept"])
+        XCTAssertEqual(try buttons("q3").map(\.title), ["Accept", "Send back\u{2026}"])
+        XCTAssertEqual(try buttons("q3").filter(\.isPrimary).map(\.title), ["Accept"])
+        XCTAssertEqual(try buttons("q1").first?.toolTip,
+                       "Stopped at its time limit: carry on in its own conversation, worktree and sandbox, with a new limit")
 
         // On the card: it sends queue_resume, and a refusal says why.
         let refusal = "q1's task t1 couldn't be read back: retry it instead"
         d.replies["queue_resume"] = ["ok": false, "error": refusal]
         d.asked = []
+        var said: [String] = []
+        vc.onNotice = { said.append($0) }
         try XCTUnwrap(button(vc.view, "Resume")).performClick(nil)
         XCTAssertEqual(d.asked.first as NSDictionary?, resume)
-        XCTAssertEqual(vc.notice, refusal)
+        XCTAssertEqual(said, ["Resuming q1's worker\u{2026}", refusal])
 
         // In the drawer.
         d.replies["queue_resume"] = ["ok": true, "result": ["id": "q1", "state": "running", "resumed": true]]
@@ -839,12 +849,17 @@ final class QueuePanelTests: XCTestCase {
         XCTAssertEqual(vc.drawerActions(vc.drawerItem ?? [:]).map(\.title),
                        ["Resume", "Accept", "Send back\u{2026}", "Retry", "Drop"])
         d.asked = []
-        try XCTUnwrap(vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Resume" }).run()
+        let inDrawer = try XCTUnwrap(vc.drawerActions(vc.drawerItem ?? [:]).first { $0.title == "Resume" })
+        XCTAssertTrue(inDrawer.primary)
+        said = []
+        inDrawer.run()
         XCTAssertEqual(d.asked.first as NSDictionary?, resume)
+        XCTAssertEqual(said, ["Resuming q1's worker\u{2026}", "Resumed q1's worker in its conversation."])
         d.replies["queue_show"] = ["ok": true, "result": ["item": other]]
         vc.openDrawer("q2")
         XCTAssertEqual(vc.drawerActions(vc.drawerItem ?? [:]).map(\.title),
-                       ["Accept", "Send back\u{2026}", "Retry", "Drop"])
+                       ["Accept", "Send back\u{2026}", "Resume", "Retry", "Drop"])
+        XCTAssertEqual(vc.drawerActions(vc.drawerItem ?? [:]).filter(\.primary).map(\.title), ["Accept"])
     }
 
     /// The card offers what its PR's entry in All does: Refresh, and a push at work.
@@ -985,7 +1000,7 @@ final class QueuePanelTests: XCTestCase {
         var items: [[String: Any]] = verdicts.enumerated().map {
             ["id": "q\($0.offset)", "state": "review", "title": "R", "checks": "pass", "verdict": $0.element]
         }
-        items.append(["id": "q9", "state": "review", "title": "Slow", "timed_out": "1h", "verdict": "send_back"])
+        items.append(["id": "q9", "state": "review", "title": "Slow", "timed_out": "1h", "resumable": true, "verdict": "send_back"])
         let d = FakeDaemon()
         let (vc, _) = panel(d, items: items)
         let needs = (vc.model.view["needs"]?.arrayValue ?? []).compactMap(\.objectValue)
@@ -1085,7 +1100,7 @@ final class QueuePanelTests: XCTestCase {
         for link in ["Output", "Read review"] { button(vc.view.subviews.last!, link)?.performClick(nil) }
         let shown = texts(vc.view)
         for s in ["\u{2190} Back", "Do the thing.", "Checks failed: tests", "claude: Changes requested", "Missing a test.",
-                  "Which?", "lead (answer): The first.", "The work is finished. Look it over, then accept it or say what to change.", "Read the full review", "Review"].map({ $0 }) {
+                  "Which?", "Answered by lead: The first.", "The work is finished. Look it over, then accept it or say what to change.", "Read the full review", "Review"].map({ $0 }) {
             XCTAssertTrue(shown.contains { $0 == s || $0.hasPrefix(s) }, "\(s) in \(shown)")
         }
         let actions = vc.drawerActions(vc.drawerItem ?? [:]).map(\.title)

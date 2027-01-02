@@ -386,7 +386,7 @@ final class QueuePressTests: XCTestCase {
     func testTheDrawersMoreMenuOpensOnceWhenARefreshLandsMidPress() throws {
         _ = NSApplication.shared
         let d = Daemon()
-        d.items = [["id": "q1", "state": "review", "title": "One"], ["id": "q2", "state": "review", "title": "Other"]]
+        d.items = [["id": "q1", "state": "running", "title": "One"], ["id": "q2", "state": "running", "title": "Other"]]
         let vc = panel(d)
         windows.last?.orderFrontUnseen()
         var opened: [(menu: NSMenu, anchor: NSView)] = []

@@ -285,7 +285,7 @@ final class QueueButtonsTests: XCTestCase {
         }
         var cases: [(name: String, item: Object, filled: [String], first: [String])] = []
         func add(_ name: String, _ item: Object, _ filled: [String], _ first: [String]) { cases.append((name, item, filled, first)) }
-        add("timed out", ["timed_out": "1h", "verdict": "send_back", "checks_explain": explain("couldnt_run", next: Self.recheck)],
+        add("timed out", ["timed_out": "1h", "resumable": true, "verdict": "send_back", "checks_explain": explain("couldnt_run", next: Self.recheck)],
             ["Resume"], ["Resume", "Accept", back, "Recheck"])
         add("recheck", ["checks": "fail", "verdict": "send_back", "checks_explain": explain("couldnt_run", next: Self.recheck)],
             ["Recheck"], ["Recheck", "Accept", back])

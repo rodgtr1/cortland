@@ -134,8 +134,8 @@ final class QueueDrawerWaitsTests: XCTestCase {
         try save(vc.view, "reviewing")
 
         try more().performClick(nil)
-        XCTAssertEqual(opened.last?.items.map(\.title), ["Decide without the reviewer", "Change lead"])
-        XCTAssertNotNil(opened.last?.items.last?.submenu)
+        XCTAssertEqual(opened.last?.items.map(\.title), ["Decide without the reviewer", "Change lead", "Add fix"])
+        XCTAssertNotNil(opened.last?.items[1].submenu)
         XCTAssertEqual(opened.last?.items.first?.toolTip,
                        "Stops the reviewer (its pane closes), then Accept and Send back are yours")
 
@@ -146,8 +146,8 @@ final class QueueDrawerWaitsTests: XCTestCase {
         XCTAssertEqual(vc.notice, "No window attached")
         XCTAssertEqual(opened.count, 2)
         let menu = try XCTUnwrap(opened.last)
-        XCTAssertEqual(menu.items.map(\.title), ["Decide without the reviewer", "Change lead"])
-        XCTAssertNil(menu.items.last?.submenu)
+        XCTAssertEqual(menu.items.map(\.title), ["Decide without the reviewer", "Change lead", "Add fix"])
+        XCTAssertNil(menu.items[1].submenu)
 
         // A refusal is said; then it's stopped, and that's said.
         d.replies["queue_decide"] = ["ok": false, "error": "q1 isn't under agent review"]
@@ -159,20 +159,21 @@ final class QueueDrawerWaitsTests: XCTestCase {
         XCTAssertEqual(d.asked("queue_decide").last as NSDictionary?, ["action": "queue_decide", "id": "q1", "cwd": "/r/repo"])
         XCTAssertEqual(vc.notice, "Stopped the reviewer: q1 is yours to decide.")
 
-        // Stopped, or with a verdict: as before, and with no leads no menu.
+        // Stopped, or with a verdict: as before, and with no leads only Add fix can be picked.
         for verdict in ["", "accept"] {
             d.item["agent_review"] = verdict.isEmpty ? "stopped" : "done"
             d.item["verdict"] = verdict
             reload(vc)
             XCTAssertEqual(titles(), ["Accept", "Send back\u{2026}", "Retry", "Drop", "Open diff"], verdict)
-            XCTAssertEqual(try more().toolTip, "More actions (Change lead\u{2026})", verdict)
-            let before = opened.count
+            XCTAssertEqual(try more().toolTip, "More actions (Change lead\u{2026}, Add fix)", verdict)
             d.replies["queue_lead_panes"] = ["ok": false, "error": "No window attached"]
             try more().performClick(nil)
-            XCTAssertEqual(opened.count, before, verdict)
+            XCTAssertEqual(opened.last?.items.map(\.title), ["Change lead", "Add fix"], verdict)
+            XCTAssertNil(opened.last?.items.first?.submenu, verdict)
             d.replies["queue_lead_panes"] = ["ok": true, "result": ["panes": [] as [Any]]]
             try more().performClick(nil)
-            XCTAssertEqual(opened.last?.items.map(\.title), ["Change lead"], verdict)
+            XCTAssertEqual(opened.last?.items.map(\.title), ["Change lead", "Add fix"], verdict)
+            XCTAssertNotNil(opened.last?.items.first?.submenu, verdict)
         }
         // The card has no Decide.
         let card = try XCTUnwrap(vc.model.view["needs"]?.arrayValue?.first?.objectValue)

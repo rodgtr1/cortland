@@ -680,6 +680,11 @@ extension DaemonServer {
                 if why.isEmpty { why = queueUnreadyLiveError(it.id) }
                 if why.isEmpty { o["unready"] = .bool(true) } else { o["unready_note"] = .string(why) }
             }
+            // Resume: its worker's session is gone and it can carry on; else why not.
+            if it.state == .review || it.state == .blocked {
+                let why = queueResumeError(root, it, automatic: false)
+                if why.isEmpty { o["resumable"] = .bool(true) } else if pane.isEmpty { o["resume_note"] = .string(why) }
+            }
             if it.state == .checking {
                 let wait = queueCheckWait(root, it.id)
                 if !wait.isEmpty { o["waiting"] = .string(wait) }
