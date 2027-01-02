@@ -41,6 +41,9 @@ public struct Sandbox: Sendable {
         /// The pane's own proxy in cortlandd: all of the network it gets, whatever
         /// `allowNetwork` says.
         public var proxy: ProxyAccess?
+        /// Looks through all of the workspace for other repositories, to protect
+        /// their git config. Off for a sandbox that can't write the workspace.
+        var findsNestedRepositories = true
 
         public init(workspaceRoot: String, allowNetwork: Bool = true, extraReadWrite: [String] = [],
                     extraReadOnly: [String] = [], home: String = NSHomeDirectory(),
@@ -158,6 +161,33 @@ public struct Sandbox: Sendable {
         self.options = Options(workspaceRoot: "", allowNetwork: allowNetwork, home: home, controlSocketPath: controlSocketPath,
                                daemonSocketPath: daemonSocketPath, proxy: proxy)
         self.rules = rules.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
+    }
+
+    /// The same for a tool that only reads: what this one can read, but nothing to
+    /// write other than /dev/null and `folder`, no network and no socket.
+    /// - Parameter folder: the tool's own, with every link followed (`stopAll`).
+    func readOnly(writing folder: String) -> Sandbox {
+        let rules = rules.filter { $0.path != folder }.map { rule in
+            rule.mode == .readWrite && rule.path != "/dev/null" ? Rule(path: rule.path, mode: .readOnly) : rule
+        }
+        return Sandbox(rules: rules + [Rule(path: folder, mode: .readWrite)], allowNetwork: false, home: options.home,
+                       controlSocketPath: "", daemonSocketPath: "")
+    }
+
+    /// Stops all that runs in the sandbox with `folder` to itself (`readOnly`), also
+    /// what left its process group. The folder must still be there.
+    public static func stopAll(writing folder: String) {
+        for _ in 0..<100 {
+            // A link put in its place could lead to what other apps' sandboxes write.
+            guard realPath(folder) == folder else { return }
+            // Ordinary programs, and sandboxed panes, can write beside it too.
+            let inside = SandboxAgy.processes().filter {
+                $0 != getpid() && cortland_sandbox_may_write($0, folder) != 0 && cortland_sandbox_may_write($0, parent(folder)) == 0
+            }
+            if inside.isEmpty { return }
+            for pid in inside { kill(pid, SIGKILL) }
+            usleep(10_000)
+        }
     }
 
     /// The rules, for `pane sandbox-info`.
@@ -507,7 +537,7 @@ public struct Sandbox: Sendable {
             // A file is a linked worktree's: where git finds the repository.
             if FileManager.default.fileExists(atPath: dotGit) { protectDotGit(dotGit) }
             // Cortland's panels run git in nested repositories too.
-            let nested = nestedRepositories(workspace)
+            let nested = options.findsNestedRepositories ? nestedRepositories(workspace) : (dotGits: [], bare: [])
             for dotGit in nested.dotGits { protectDotGit(dotGit) }
             for gitDir in nested.bare { protectGitDir(gitDir) }
             if let common = gitCommonDir(workspaceRoot: workspace), opens(common) {

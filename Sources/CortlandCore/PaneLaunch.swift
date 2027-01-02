@@ -638,7 +638,7 @@ public enum PaneLaunch {
 
     // MARK: - Sandbox
 
-    static let sandboxExec = "/usr/bin/sandbox-exec"
+    public static let sandboxExec = "/usr/bin/sandbox-exec"
     /// Whether this Mac can sandbox anything.
     public static var canSandbox: Bool { FileManager.default.isExecutableFile(atPath: sandboxExec) }
     /// Shells that `-l` makes login shells, with other arguments after it.
@@ -682,6 +682,22 @@ public enum PaneLaunch {
         let request = SandboxRequest(config: config, daemonSocketPath: ""), (project, profile) = project(of: request, in: directory, home: home)
         return Sandbox(options(request, project: project, profile: profile, home: home, directory: directory, allowNetwork: true,
                                temporaryDirectory: NSTemporaryDirectory(), controlSocketPath: ""))
+    }
+
+    /// The sandbox for a tool that only reads, such as a formatter: it reads what a
+    /// new sandboxed pane in `directory` could, and writes only to `folder`
+    /// (`Sandbox.readOnly`). And what of `environment` the tool gets, as in a pane.
+    public static func readOnlySandbox(
+        config: SandboxConfig, directory: String, home: String, writing folder: String, environment: [String: String]
+    ) -> (sandbox: Sandbox, environment: [String: String]) {
+        let request = SandboxRequest(config: config, daemonSocketPath: ""), (project, profile) = project(of: request, in: directory, home: home)
+        var options = options(request, project: project, profile: profile, home: home, directory: directory, allowNetwork: false,
+                              temporaryDirectory: NSTemporaryDirectory(), controlSocketPath: "")
+        options.findsNestedRepositories = false
+        var environment = environment
+        for name in Sandbox.environmentToUnset(Array(environment.keys), keep: config.env + (profile?.env ?? [])) { environment[name] = nil }
+        environment["TMPDIR"] = folder
+        return (Sandbox(options).readOnly(writing: folder), environment)
     }
 
     private typealias Prepared = (state: SandboxState, sandbox: Sandbox, proxy: Sandbox.ProxyAccess?, notice: String?)

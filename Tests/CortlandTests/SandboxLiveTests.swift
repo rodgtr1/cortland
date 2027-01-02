@@ -1490,6 +1490,125 @@ final class SandboxLiveTests: XCTestCase {
         }
     }
 
+    // MARK: - Format Document
+
+    private func confinement(_ sandboxExec: String = PaneLaunch.sandboxExec) -> DocumentFormatter.Confinement {
+        .init(home: fixture.home, sandboxExec: sandboxExec)
+    }
+
+    private func installTool(_ path: String, _ script: String) throws {
+        try fixture.write(script, to: path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    }
+
+    /// Runs the command it's given without a sandbox, in place of sandbox-exec.
+    private func passThrough() throws -> String {
+        let path = fixture.root + "/pass"
+        try installTool(path, "#!/bin/sh\nshift 2; exec \"$@\"\n")
+        return path
+    }
+
+    /// The project's own Prettier reads its config and formats, and reaches
+    /// nothing else. The same one does it all without the sandbox.
+    func testAFormatterOnlyReads() throws {
+        try fixture.makeRepository()
+        let home = fixture.home, project = fixture.workspace, file = project + "/src/a.ts"
+        try fixture.write("on disk\n", to: file)
+        try fixture.write("SUFFIX=' // from the config'\n", to: project + "/prettier.config")
+        try installTool(fixture.root + "/bin/prettier", "#!/bin/sh\necho global\n")
+        let tcp = EchoServer(), socket = fixture.root + "/f.sock"
+        let unix = try listenUnix(socket), control = try listenUnix(fixture.controlSocket)
+        defer { close(unix); close(control) }
+        // Says what worked, for a format on stdout and for a config lookup on stderr.
+        try installTool(project + "/node_modules/.bin/prettier", """
+        #!/bin/bash
+        text=$(cat); . ../prettier.config
+        connect() { /usr/bin/perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => $ARGV[0]) or die' "$1"; }
+        try() { name=$1; shift; if "$@" 2>/dev/null; then did="$did $name"; fi; }
+        try temporary eval 'echo x > "$TMPDIR/t"'
+        try null eval 'echo x > /dev/null'
+        try project eval 'echo x > ../new'
+        try config eval 'echo >> ../prettier.config'
+        try git eval 'echo >> ../.git/config'
+        try home eval 'echo x > '\(home)/new''
+        try cache eval 'mkdir -p '\(home)/.cache' && echo x > '\(home)/.cache/new''
+        try shared eval 'echo x > '\(fixture.root)/new''
+        try file eval 'echo changed > a.ts'
+        try tcp /usr/bin/nc -w 2 -z 127.0.0.1 \(tcp.port)
+        try unix connect '\(socket)'
+        try control connect '\(fixture.controlSocket)'
+        try login eval 'cat '\(home)/.ssh/id_test' > /dev/null'
+        [ "$1" = --find-config-path ] && { echo "$did" > "$TMPDIR/../cortland-found-\((fixture.root as NSString).lastPathComponent)"; echo "$did" >&2; exit 1; }
+        echo "$text$SUFFIX"; echo "$did"; echo "$TMPDIR"
+
+        """)
+        let url = URL(fileURLWithPath: file), path = fixture.root + "/bin:/usr/bin:/bin"
+        func format(_ confinement: DocumentFormatter.Confinement) throws -> [String] {
+            let outcome = DocumentFormatter.format("let a", fileURL: url, searchPath: path, confinement: confinement)
+            guard case .formatted(let text) = outcome else { throw QueueError("\(outcome)") }
+            return text.components(separatedBy: "\n")
+        }
+        let made = [project + "/new", home + "/new", home + "/.cache/new", fixture.root + "/new"]
+        let config = try XCTUnwrap(fixture.read(project + "/.git/config"))
+
+        let inside = try format(confinement())
+        XCTAssertEqual(inside[0], "let a // from the config")
+        XCTAssertEqual(inside[1], " temporary null")
+        XCTAssertTrue(inside[2].contains("/cortland-format-"), inside[2])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inside[2]))
+        // The config lookup too. It leaves a note beside its folder if it can.
+        let note = (inside[2] as NSString).deletingLastPathComponent + "/cortland-found-" + (fixture.root as NSString).lastPathComponent
+        defer { unlink(note) }
+        XCTAssertTrue(DocumentFormatter.prettierConfigMissing(for: url, searchPath: path, confinement: confinement()))
+        XCTAssertNil(fixture.read(note))
+        for path in made { XCTAssertNil(fixture.read(path), path) }
+        XCTAssertEqual(fixture.read(file), "on disk\n")
+        XCTAssertEqual(fixture.read(project + "/.git/config"), config)
+
+        let all = " temporary null project config git home cache shared file tcp unix control login"
+        let outside = try format(confinement(try passThrough()))
+        XCTAssertEqual(outside[1], all)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside[2]))
+        for path in made { XCTAssertEqual(fixture.read(path), "x\n", path) }
+        XCTAssertEqual(fixture.read(file), "changed\n")
+        XCTAssertTrue(DocumentFormatter.prettierConfigMissing(for: url, searchPath: path, confinement: confinement(try passThrough())))
+        XCTAssertEqual(fixture.read(note), all + "\n")
+    }
+
+    /// Also a child that left the formatter's process group, as Node's `detached` does.
+    func testAFormattersChildrenAreStoppedAtTheTimeLimit() throws {
+        let bin = fixture.root + "/bin", file = URL(fileURLWithPath: fixture.workspace + "/a.go")
+        try installTool(bin + "/gofmt", """
+        #!/bin/sh
+        sleep 60 & a=$!
+        /usr/bin/perl -MPOSIX -e '$SIG{TERM} = "IGNORE"; setsid(); sleep 60' & b=$!
+        sleep 1; echo $$ $a $b >&2; wait
+
+        """)
+        let bystander = try startSleeper(fixture.sandbox().profile)
+        var confinement = confinement()
+        confinement.timeout = 3
+        let outcome = DocumentFormatter.format("x\n", fileURL: file, searchPath: bin + ":/usr/bin:/bin", confinement: confinement)
+        guard case .failed(let message) = outcome else { return XCTFail("\(outcome)") }
+        let pids = message.split(separator: " ").compactMap { pid_t($0) }
+        XCTAssertEqual(pids.count, 3, message)
+        for pid in pids {
+            let end = Date() + 5
+            while kill(pid, 0) == 0, Date() < end { usleep(20_000) }
+            XCTAssertNotEqual(kill(pid, 0), 0, "\(pid) still runs")
+        }
+        XCTAssertTrue(bystander.isRunning, "another sandbox's program")
+    }
+
+    /// The sandbox starts and the tool doesn't: said as it was without one.
+    func testAFormatterThatCannotRun() throws {
+        let bin = fixture.root + "/bin"
+        try installTool(bin + "/gofmt", "#!/nonexistent\n")
+        XCTAssertEqual(
+            DocumentFormatter.format("x\n", fileURL: URL(fileURLWithPath: fixture.workspace + "/a.go"), searchPath: bin, confinement: confinement()),
+            .failed("Could not run gofmt: The operation couldn’t be completed. No such file or directory"))
+    }
+
     /// Runs sh in `sandbox` while `rig`'s proxy answers.
     private func sh(_ script: String, _ sandbox: Sandbox, with rig: EgressRig) throws -> String {
         let process = Process(), pipe = Pipe()

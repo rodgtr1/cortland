@@ -350,7 +350,7 @@ public enum SandboxAgy {
     }
 
     /// This user's.
-    private static func processes() -> [pid_t] {
+    static func processes() -> [pid_t] {
         var pids = [pid_t](repeating: 0, count: 8192)
         let size = proc_listpids(UInt32(PROC_UID_ONLY), getuid(), &pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
         return pids.prefix(max(0, Int(size) / MemoryLayout<pid_t>.stride)).filter { $0 > 0 }

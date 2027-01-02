@@ -208,7 +208,8 @@ Prettier (JS, TS, JSON, CSS, HTML, Markdown, YAML and friends) in the nearest
 `node_modules/.bin` and then on your shell's `PATH`, and for `swift-format`,
 `rustfmt`, `gofmt`, and `ruff` or `black` on your `PATH`. The tool runs from
 the file's directory, so `.prettierrc`, `rustfmt.toml`, and `.swift-format`
-apply as they do on the command line. When Prettier finds no config file
+apply as they do on the command line. Formatters run in a sandbox with no
+network, and can't change files. When Prettier finds no config file
 above the file, the document is still formatted with Prettier's defaults and
 Cortland suggests adding a `.prettierrc` (once per launch).
 
