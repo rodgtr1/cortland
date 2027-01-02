@@ -13,72 +13,171 @@ import Foundation
 extension DaemonServer {
     // MARK: - A report
 
+    /// Why a report from worker `w` of task `t` can't count; "" when it can.
+    func queueReportRefusal(_ root: String, _ t: TaskBoard.Task, _ w: TaskBoard.Worker) -> String {
+        let id = w.role
+        let no = "Your report wasn't saved: "
+        let item: QueueItem
+        switch Queue.loadItem(Queue.queueDir(root), id) {
+        case .failure(let e): return no + e.message
+        case .success(let x): item = x
+        }
+        if [.done, .dropped, .stale].contains(item.state) || item.task.isEmpty { return no + "\(id) is already \(item.state.rawValue)." }
+        if item.task != t.id || item.workerId != w.id { return no + "\(id) has another worker now." }
+        return t.done ? no + "\(id)'s run is over." : ""
+    }
+
     /// A worker reported: first, is its work committed? Anything left goes
-    /// back to it, still running, up to Queue.maxCommitRounds times a run;
+    /// back to it, the item as it was, up to Queue.maxCommitRounds times a run;
     /// after that the checks run anyway and the leftover is kept on the item.
-    /// `claims`: its list (Queue.parseClaims).
-    func queueReportCommitted(_ root: String, _ id: String, task: String, report: String, claims: [String: JSONValue]) {
+    /// One that arrives during that look replaces the one before it.
+    /// `claims`: its list (Queue.parseClaims). `done`: "" once the queue has
+    /// it, else why it wasn't saved.
+    func queueReportCommitted(_ root: String, _ id: String, task: String, worker: String, report: String,
+                              claims: [String: JSONValue], done: @escaping (String) -> Void) {
         let run = queueRunner(root)
-        guard !run.committing.contains(id) else { return }
-        let qdir = Queue.queueDir(root)
-        guard case .success(let item) = Queue.loadItem(qdir, id) else { return }
-        run.committing.insert(id)
+        let before = run.committing[id]
+        run.committing[id] = QueueReportLook(task: task, worker: worker, report: report, claims: claims,
+                                             count: (before?.count ?? 0) + 1, done: (before?.done ?? []) + [done])
+        if before == nil { queueLookAtReport(root, id) }
+    }
+
+    private func queueLookAtReport(_ root: String, _ id: String) {
+        let run = queueRunner(root)
+        guard let count = run.committing[id]?.count else { return }
+        var item = QueueItem(id: id)
+        if case .success(let it) = Queue.loadItem(Queue.queueDir(root), id) { item = it }
         // `why`: git's error, or when it could look, what puts its answer in doubt.
-        let looked: (Bool, [String], String) -> Void = { [weak self] ok, files, why in
-            guard let self else { return }
-            run.committing.remove(id)
-            // Retried, stopped or timed out meanwhile: this report is over.
-            guard case .success(var it) = Queue.loadItem(qdir, id), it.task == task, it.state == .running else { return }
-            if ok, !files.isEmpty, it.commitRounds < Queue.maxCommitRounds, var t = self.tasks[task],
-               let i = t.workerIndex(id: it.workerId), let pane = t.workers[i].paneID?.uuidString.lowercased() {
-                it.commitRounds += 1
-                _ = Queue.saveItem(qdir, it)
-                let text = Queue.uncommittedMessage(files, filters: why)
-                t.workers[i].status = "working"
-                self.tasks[task] = t
-                self.saveTask(t)
-                self.deliverMail(to: pane, envelope: AgentMail.wrap(from: "Cortland", text,
-                                                                    attributes: [("task", task), ("kind", "uncommitted")]))
-                self.logToTask(task, from: "Cortland", to: t.workers[i].label, kind: "uncommitted", text: text)
-                self.queueChanged(root)
-                return
+        // `head`: the branch's commit, "" when it isn't known.
+        let looked: (Bool, [String], String, String) -> Void = { [weak self] ok, files, why, head in
+            guard let self, let look = run.committing[id] else { return }
+            // Reported again meanwhile, maybe with a commit this look missed.
+            if look.count != count { return self.queueLookAtReport(root, id) }
+            // Its branch is being moved: looked at once that's done.
+            if run.updating.contains(id) { return self.queueAfter(500) { [weak self] in self?.queueLookAtReport(root, id) } }
+            run.committing.removeValue(forKey: id)
+            let error = self.queueTakeReport(root, id, look, ok: ok, files: files, why: why, head: head)
+            look.done.forEach { $0(error) }
+        }
+        let branch = item.branch
+        let withHead: (Bool, [String], String) -> Void = { [weak self] ok, files, why in
+            guard let self, !branch.isEmpty else { return looked(ok, files, why, "") }
+            self.runGitAsync(arguments: ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)^{commit}"], currentDirectory: root) {
+                looked(ok, files, why, $0.succeeded ? $0.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "")
             }
-            // Couldn't look: the checks run as before, and the review and you see why.
-            it.uncommitted = ok ? files : []
-            it.commitNote = ok ? "" : "couldn't check for uncommitted changes: \(why)"
-            self.queueSkipCheckWait(&it)
-            guard Queue.apply(&it, .report) else { return }
-            it.reported = Queue.now(ms: true)
-            it.reportClaims = Queue.claimsText(claims)
-            run.reports[id, default: 0] += 1  // a review's snapshot from before this is stale
-            let path = Queue.reportPath(qdir, id)
-            try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
-                                                     withIntermediateDirectories: true)
-            try? (report + "\n").write(toFile: path, atomically: true, encoding: .utf8)
-            _ = Queue.saveItem(qdir, it)
-            self.queueChanged(root)
-            self.queueRunChecks(root, id)
         }
         let path = item.worktree
         var isDir: ObjCBool = false
         guard !path.isEmpty, FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
-            return looked(false, [], "its worktree \(path.isEmpty ? "isn't known" : path + " is gone")")
+            return withHead(false, [], "its worktree \(path.isEmpty ? "isn't known" : path + " is gone")")
         }
         runGitAsync(arguments: ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"], currentDirectory: path) { res in
             guard res.succeeded else {
                 let e = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                return looked(false, [], e.isEmpty ? "git status failed" : e)
+                return withHead(false, [], e.isEmpty ? "git status failed" : e)
             }
-            looked(true, Queue.porcelainEntries(res.stdout).map(\.path), SandboxedGit.filterNote(res.stderr))
+            withHead(true, Queue.porcelainEntries(res.stdout).map(\.path), SandboxedGit.filterNote(res.stderr))
         }
+    }
+
+    /// Saves a report that was looked at, or sends it back for what isn't
+    /// committed. Its checks run, unless they already do or did on this commit.
+    /// "" or why it wasn't saved.
+    private func queueTakeReport(_ root: String, _ id: String, _ look: QueueReportLook, ok: Bool, files: [String], why: String,
+                                 head: String) -> String {
+        let run = queueRunner(root)
+        let qdir = Queue.queueDir(root)
+        // Accepted, retried, stopped or blocked meanwhile: this report is over.
+        guard var t = tasks[look.task], let i = t.workerIndex(id: look.worker) else {
+            return "Your report wasn't saved: \(id)'s run is over."
+        }
+        let refusal = queueReportRefusal(root, t, t.workers[i])
+        if !refusal.isEmpty { return refusal }
+        guard case .success(var it) = Queue.loadItem(qdir, id), [.running, .checking, .review].contains(it.state) else {
+            return "Your report wasn't saved: \(id) is already blocked."
+        }
+        if ok, !files.isEmpty, it.commitRounds < Queue.maxCommitRounds, let pane = t.workers[i].paneID?.uuidString.lowercased() {
+            it.commitRounds += 1
+            _ = Queue.saveItem(qdir, it)
+            let text = Queue.uncommittedMessage(files, filters: why)
+            t.workers[i].status = "working"
+            tasks[t.id] = t
+            saveTask(t)
+            deliverMail(to: pane, envelope: AgentMail.wrap(from: "Cortland", text,
+                                                           attributes: [("task", t.id), ("kind", "uncommitted")]))
+            logToTask(t.id, from: "Cortland", to: t.workers[i].label, kind: "uncommitted", text: text)
+            queueChanged(root)
+            return ""
+        }
+        let path = Queue.reportPath(qdir, id)
+        guard Queue.writeData(path, Data((look.report + "\n").utf8)) else {
+            return "Your report wasn't saved: couldn't write \(path)"
+        }
+        // Whether the checks under way, or the review, are of this commit.
+        let stands: Bool
+        switch it.state {
+        case .checking:
+            stands = ok && files.isEmpty && it.uncommitted.isEmpty && it.commitNote.isEmpty
+                && (run.windowWaiting[id] != nil || !head.isEmpty && run.checkRuns[id]?.commit == head)
+        case .review: stands = !head.isEmpty && head == queueCheckedCommit(qdir, it)
+        default: stands = false
+        }
+        it.reportClaims = Queue.claimsText(look.claims)
+        // Couldn't look: the checks run as before, and the review and you see why.
+        let note = ok ? "" : "couldn't check for uncommitted changes: \(why)"
+        if stands {
+            // What the checks saw uncommitted stays noted.
+            if !files.isEmpty { it.uncommitted = files }
+            if !note.isEmpty { it.commitNote = note }
+            _ = Queue.saveItem(qdir, it)
+            queueChanged(root)
+            queueTellReviewer(root, it, reportAt: path)
+            return ""
+        }
+        var reviewed = it
+        it.uncommitted = files
+        it.commitNote = note
+        if it.state == .running {
+            queueSkipCheckWait(&it)
+            Queue.apply(&it, .report)
+        } else if it.state == .review {
+            let rounds = it.autoRounds
+            Queue.apply(&it, .recheck)
+            it.autoRounds = rounds  // a recheck you ask for has none; this is the worker's own report
+        }
+        it.reported = Queue.now(ms: true)
+        run.reports[id, default: 0] += 1  // a review's snapshot from before this is stale
+        _ = Queue.saveItem(qdir, it)
+        // Saved first: a reviewer's pane that closes while the item is in review gets a fresh one.
+        if Queue.reviewing(reviewed) { queueStopReview(root, &reviewed, why: "its worker reported again, with a new commit") }
+        queueChanged(root)
+        queueRunChecks(root, id, commit: head)
+        return ""
+    }
+
+    /// The commit the checks of an item in review ran on; "" when they didn't, or it isn't known.
+    private func queueCheckedCommit(_ qdir: String, _ it: QueueItem) -> String {
+        let last = Queue.lastAttempt(qdir, it.id).last
+        guard !it.checks.isEmpty, last["report"]?.stringValue == it.reported else { return "" }
+        let revision = last["evidence"]?.objectValue?["revision"]?.stringValue ?? ""
+        return revision.isEmpty ? last["commit"]?.stringValue ?? "" : revision
+    }
+
+    /// A reviewer at work hears that the report it may have read was replaced.
+    private func queueTellReviewer(_ root: String, _ it: QueueItem, reportAt path: String) {
+        guard Queue.reviewerStarted(it), !queueRunner(root).verdicts.contains(it.id), let t = tasks[it.task],
+              let i = queueLatestReviewer(t), let pane = t.workers[i].paneID?.uuidString.lowercased() else { return }
+        let text = "The worker replaced its report on \(it.id), with no new commit: your review goes on. Read the new one at \(path)."
+        deliverMail(to: pane, envelope: AgentMail.wrap(from: "Cortland", text, attributes: [("task", t.id), ("kind", "review")]))
+        logToTask(t.id, from: "Cortland", to: t.workers[i].label, kind: "review", text: text)
     }
 
     // MARK: - Running them
 
     /// The item's checks, for its report now: a run of their own once the
     /// repository's permit is free (or one narrow check), after any already
-    /// going in its worktree.
-    func queueRunChecks(_ root: String, _ id: String) {
+    /// going in its worktree. `commit`: its branch's, read here when not given.
+    func queueRunChecks(_ root: String, _ id: String, commit: String = "") {
         let qdir = Queue.queueDir(root)
         guard case .success(let item) = Queue.loadItem(qdir, id) else { return }
         let pane = tasks[item.task]?.workers.first(where: { $0.id == item.workerId })?.paneID?.uuidString.lowercased() ?? ""
@@ -94,8 +193,14 @@ extension DaemonServer {
         run.checkGeneration += 1
         let generation = run.checkGeneration
         let trigger = run.checkTrigger.removeValue(forKey: id) ?? ""
-        run.checkRuns[id] = QueueCheckRun(generation: generation, reported: item.reported, trigger: trigger)
+        run.checkRuns[id] = QueueCheckRun(generation: generation, reported: item.reported, trigger: trigger, commit: commit)
         run.checking.insert(id)
+        if commit.isEmpty, !item.branch.isEmpty {
+            runGitAsync(arguments: ["rev-parse", "--verify", "--quiet", "refs/heads/\(item.branch)^{commit}"], currentDirectory: root) { r in
+                guard r.succeeded, run.checkRuns[id]?.generation == generation else { return }
+                run.checkRuns[id]?.commit = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
         let reported = item.reported
         var call = GateCall()
         call.pane = pane
@@ -415,6 +520,7 @@ extension DaemonServer {
         // Older checks than the item's now (a retry, a new report): not this report's.
         guard run.checkRuns[id]?.generation == generation else { return }
         let trigger = run.checkRuns[id]?.trigger ?? ""
+        let commit = run.checkRuns[id]?.commit ?? ""
         run.checking.remove(id)
         run.checkRuns.removeValue(forKey: id)
         let qdir = Queue.queueDir(root)
@@ -507,6 +613,7 @@ extension DaemonServer {
                                                  "why": .string(Queue.nestedSandboxReason)])
         }
         attempt["trigger"] = .string(trigger.isEmpty ? "report" : trigger)
+        if !commit.isEmpty { attempt["commit"] = .string(commit) }
         let why = Queue.appendAttempt(qdir, id, attempt)
         if !why.isEmpty, tasks[it.task] != nil {
             logToTask(it.task, from: "Cortland", to: "", kind: "note", text: "\(id)'s checks couldn't be kept: \(why)")

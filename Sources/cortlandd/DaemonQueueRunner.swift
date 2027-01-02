@@ -70,6 +70,20 @@ struct QueueCheckRun {
     var generation = 0
     var reported = ""
     var trigger = ""
+    /// The branch's commit as they were asked for; empty until it's known.
+    var commit = ""
+}
+
+/// An item's latest report while it's looked at for uncommitted changes.
+struct QueueReportLook {
+    var task = ""
+    var worker = ""
+    var report = ""
+    var claims: [String: JSONValue] = [:]
+    /// How many reports came during this look.
+    var count = 0
+    /// Who waits to hear whether it was saved.
+    var done: [(String) -> Void] = []
 }
 
 struct QueueBaselineRun {
@@ -109,7 +123,7 @@ final class QueueRunner {
 
     // Checks (DaemonQueueChecks.swift).
     /// Reports being looked at for uncommitted changes.
-    var committing: Set<String> = []
+    var committing: [String: QueueReportLook] = [:]
     /// Reports per item, this cortlandd: a review's snapshot from before one is stale.
     var reports: [String: Int] = [:]
     /// Items whose checks wait for a permit or run.
@@ -921,10 +935,11 @@ extension DaemonServer {
     // MARK: - What workers send their lead
 
     /// A queue worker's event (its lead is the queue). True when it was one.
-    /// `claims`: the list that came with a report.
+    /// `claims`: the list that came with a report. `reported`: told "" once the
+    /// queue has the report, else why it wasn't saved.
     @discardableResult
     func queueWorkerEvent(child: String, type: String, state: String? = nil, exitCode: Int? = nil,
-                          claims: [String: JSONValue] = [:]) -> Bool {
+                          claims: [String: JSONValue] = [:], reported: @escaping (String) -> Void = { _ in }) -> Bool {
         let root = queueRootOf(parentOf[child])
         guard !root.isEmpty else { return false }
         // A turn that's over, however it ended: what its sandbox's proxy saw in it
@@ -946,8 +961,7 @@ extension DaemonServer {
         case "report":
             if item.state == .blocked, Queue.apply(&item, .answer) { _ = Queue.saveItem(qdir, item) }
             queueEndDraft(root, item)  // no question waits now
-            guard item.state == .running else { return true }
-            queueReportCommitted(root, item.id, task: t.id, report: lastLog("report"), claims: claims)
+            queueReportCommitted(root, item.id, task: t.id, worker: w.id, report: lastLog("report"), claims: claims, done: reported)
         case "question":
             let question = lastLog("question")
             if ["question", "sandbox"].contains(Queue.blockedKind(item)) {

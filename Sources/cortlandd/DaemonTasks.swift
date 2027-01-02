@@ -1163,10 +1163,10 @@ extension DaemonServer {
     @discardableResult
     func workerEvent(child: String, type: String, exitCode: Int? = nil, state: String? = nil,
                      text: String? = nil, envelope: String? = nil, tag: MailTag = MailTag(),
-                     claims: [String: JSONValue] = [:]) -> Bool {
+                     claims: [String: JSONValue] = [:], reported: @escaping (String) -> Void = { _ in }) -> Bool {
         guard let lead = parentOf[child], !lead.isEmpty else { return false }
         // A queue worker's lead is the queue's runner, not a pane.
-        if queueWorkerEvent(child: child, type: type, state: state, exitCode: exitCode, claims: claims) { return false }
+        if queueWorkerEvent(child: child, type: type, state: state, exitCode: exitCode, claims: claims, reported: reported) { return false }
         var ev: [String: JSONValue] = [
             "type": .string(type),
             "pane_id": .string(child),
@@ -1569,6 +1569,13 @@ extension DaemonServer {
             guard !isBlank else { invalid(); return }
             let kind = asking ? "question" : "report"
             let label = task.workers[index].label
+            // A queue item's own worker hears once its report is saved, or why it isn't.
+            let queueReport = !asking && !task.queueRoot.isEmpty && Queue.isItemId(task.workers[index].role)
+            if queueReport {
+                let refusal = queueRootOf(parentOf[caller]).isEmpty ? "Your report wasn't saved: \(task.workers[index].role)'s run is over."
+                    : queueReportRefusal(task.queueRoot, task, task.workers[index])
+                if !refusal.isEmpty { return replyControl(client, ipcFail(refusal)) }
+            }
             let leadId = task.leadPane.uuidString.lowercased()
             let leadSess = findSession(paneId: leadId)
             let delivered = leadSess?.runsAgent == true
@@ -1593,12 +1600,23 @@ extension DaemonServer {
                     claims = notTheirs
                 }
             }
+            let saved: (String) -> Void = { [weak self] error in
+                guard queueReport, let self, !client.closed else { return }
+                if !error.isEmpty { return self.replyControl(client, ipcFail(error)) }
+                var result: [String: JSONValue] = [
+                    "task": .string(id), "delivered": .bool(true),
+                    "note": .string("Cortland's queue has your report: it runs the checks once your work is committed"),
+                ]
+                if let claims { Queue.noteClaims(&result, claims) }
+                self.replyControl(client, ipcOk(result))
+            }
             let waited = workerEvent(child: caller, type: kind, text: text,
-                                     envelope: delivered || queued ? envelope : nil, claims: claims?.kept ?? [:])
+                                     envelope: delivered || queued ? envelope : nil, claims: claims?.kept ?? [:], reported: saved)
             if !asking {
                 checksWorkerReported(pane: caller)
                 lookAtWorkerFiles(caller, mayAsk: true)
             }
+            if queueReport { return }  // answered by `saved`
             var result: [String: JSONValue] = [
                 "task": .string(id),
                 "delivered": .bool(delivered || waited),
@@ -1606,7 +1624,7 @@ extension DaemonServer {
             if !task.queueRoot.isEmpty {
                 result["delivered"] = .bool(true)
                 result["note"] = .string(asking ? "Cortland's queue has your question; the answer arrives in your input"
-                    : "Cortland's queue has your report: it runs the checks once your work is committed")
+                    : "Your report isn't saved: only the item's worker reports to Cortland's queue")
             }
             if queued && !waited {
                 result["queued"] = .bool(true)

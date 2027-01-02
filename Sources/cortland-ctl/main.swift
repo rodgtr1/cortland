@@ -7,7 +7,15 @@ import CortlandProof
 struct CortlandCtl {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
-        guard !args.isEmpty else { usageAndExit() }
+        guard !args.isEmpty else {
+            print(usage)
+            exit(1)
+        }
+        // Before anything connects or reads stdin.
+        if let command = helpAsked(args) {
+            print(help(for: command))
+            exit(0)
+        }
 
         let client = CortlandIPCClient()
 
@@ -1431,8 +1439,106 @@ struct CortlandCtl {
         print(string)
     }
 
-    private static func usageAndExit() -> Never {
-        print("""
+    // MARK: - Help
+
+    /// Commands whose next word is a subcommand.
+    private static let groups: Set<String> = ["pane", "task", "queue", "wait", "worktree", "approval"]
+
+    /// The command `args` asks the help of ([] for all of it), or nil when it
+    /// asks for none: --help or -h right after a command or its subcommand, or
+    /// as the whole text of one that sends text. Not in what's meant for
+    /// another program: after run's, task spawn's or --exec's command, or in
+    /// the text of pane send-text and pane run.
+    private static func helpAsked(_ input: [String]) -> [String]? {
+        func isHelp(_ word: String) -> Bool { word == "--help" || word == "-h" }
+        var args = input
+        if isHelp(args[0]) || args[0] == "help" { return [] }
+        if args[0] == "queue" { args = without(["--repo"], args) }
+        let sub = args.count > 1 ? args[1] : ""
+        let depth = args[0] == "queue" && sub == "proposal" ? 3 : groups.contains(args[0]) ? 2 : 1
+        if let at = args.indices.dropFirst().prefix(depth).first(where: { isHelp(args[$0]) }) { return Array(args[..<at]) }
+
+        let text: [String]
+        switch (args[0], sub) {
+        case ("ask", _): text = Array(args.dropFirst())
+        case ("report", _): text = without(["--claims"], Array(args.dropFirst()))
+        case ("send", _): text = Array(args.dropFirst(2))
+        case ("task", "new"): text = without(["--title"], Array(args.dropFirst(2)))
+        case ("task", "note"), ("task", "accept"), ("pane", "rename"): text = Array(args.dropFirst(3))
+        case ("queue", "add"):
+            text = without(["--file", "--title", "--after", "--after-mode", "--paths", "--worker", "--done-when", "--fix-of",
+                            "--test", "--distinct", "--uncertain"], args.dropFirst(2).filter { $0 != "--check" && $0 != "--ready" })
+        case ("queue", "propose"): text = without(["--file"], Array(args.dropFirst(2)))
+        case ("queue", "proposal"): text = sub == "proposal" && args.count > 2 && args[2] == "change" ? Array(args.dropFirst(4)) : []
+        case ("queue", "verdict"): text = without(["--claims"], Array(args.dropFirst(4)))
+        case ("queue", "answer"), ("queue", "escalate"), ("queue", "send-back"), ("queue", "accept"), ("queue", "overrule"),
+             ("queue", "draft"):
+            text = without(["--for", "--reply", "--why", "--yours"], Array(args.dropFirst(3)))
+        default: text = []
+        }
+        return text.count == 1 && isHelp(text[0]) ? Array(args.prefix(groups.contains(args[0]) ? 2 : 1)) : nil
+    }
+
+    /// `words` without these options and the value after each.
+    private static func without(_ options: Set<String>, _ words: [String]) -> [String] {
+        var out: [String] = []
+        var index = 0
+        while index < words.count {
+            if options.contains(words[index]) {
+                index += 2
+            } else {
+                out.append(words[index])
+                index += 1
+            }
+        }
+        return out
+    }
+
+    /// `command`'s part of the usage text (a command, or one and its
+    /// subcommand); all of it when it has none of its own.
+    private static func help(for command: [String]) -> String {
+        guard let name = command.first else { return usage }
+        let lines = usage.components(separatedBy: "\n")
+        // An entry: a line two spaces in, and the deeper ones under it.
+        var entries: [[String]] = []
+        for line in lines.dropFirst() {
+            if line.hasPrefix("   "), !entries.isEmpty { entries[entries.count - 1].append(line) } else { entries.append([line]) }
+        }
+        let named = entries.map { commands(inEntry: $0[0]) }
+        func part(_ matches: ((command: String, sub: String)) -> Bool) -> [String] {
+            var out: [String] = []
+            var shares = false  // the entry before has its description in this one
+            for (entry, names) in zip(entries, named) where names.contains(where: matches) || shares {
+                out += entry
+                // Queue commands listed together have one description, under the last.
+                shares = names.first?.command == "queue" && entry.count == 1 && !entry[0].dropFirst(2).contains("  ")
+            }
+            return out
+        }
+        var found = command.count > 1 ? part { $0.command == name && $0.sub == command[1] } : []
+        if found.isEmpty { found = part { $0.command == name } }
+        return found.isEmpty ? usage : ([lines[0]] + found).joined(separator: "\n")
+    }
+
+    /// The commands an entry's first line is for, such as "pane focus|close
+    /// <pane>" or "ask <text | -> | report <text | ->".
+    private static func commands(inEntry line: String) -> [(command: String, sub: String)] {
+        var parts = [""]
+        var depth = 0
+        for c in line {
+            if c == "<" || c == "[" { depth += 1 }
+            if c == ">" || c == "]" { depth -= 1 }
+            if c == "|" && depth == 0 && parts[parts.count - 1].hasSuffix(" ") { parts.append("") } else { parts[parts.count - 1].append(c) }
+        }
+        let words = parts.map { $0.split(separator: " ").map(String.init) }
+        guard let first = words[0].first else { return [] }
+        guard groups.contains(first) else { return words.compactMap { $0.first.map { (command: $0, sub: "") } } }
+        return words.flatMap { part in
+            ((part.first == first ? part.dropFirst().first : part.first) ?? "").split(separator: "|").map { (command: first, sub: String($0)) }
+        }
+    }
+
+    private static let usage = """
         Usage: cortland-ctl <command>
           ping | new-tab [cwd] | open-diff <file>
           agent-ready | agent-busy | agent-done | agent-idle
@@ -1638,9 +1744,7 @@ struct CortlandCtl {
           queue … --repo <path>                            that repository's queue, not this folder's
                               ready, unready, drop, order, start, stop, resume, accept, send-back, decide, recheck,
                               allow, update, overrule and set-lead are the person's: not from an agent's pane
-        """)
-        exit(1)
-    }
+        """
 
     private static func fail(_ message: String) -> Never {
         FileHandle.standardError.write(Data((message + "\n").utf8))
