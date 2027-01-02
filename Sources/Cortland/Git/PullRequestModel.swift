@@ -1,8 +1,8 @@
 import Cocoa
 
 extension Notification.Name {
-    /// The pull request model changed: a refresh landed, an operation started
-    /// or ended, or a note was set.
+    /// The pull request model changed: a refresh landed, or an operation
+    /// started or ended.
     static let pullRequestChanged = Notification.Name("CortlandPullRequestChanged")
 }
 
@@ -47,8 +47,6 @@ final class PullRequestModel: NSObject {
 
     private(set) var root = ""
     private(set) var branch = ""
-    /// Where the last Send went, for a line under the buttons.
-    private(set) var note = ""
     private(set) var panelVisible = false
     private(set) var inFlight = false
     private(set) var snapshot = GitHubPR.Snapshot()
@@ -115,6 +113,18 @@ final class PullRequestModel: NSObject {
     var passed: Int { pr?.count(.passed) ?? 0 }
     var failed: Int { pr?.count(.failed) ?? 0 }
     var pending: Int { pr?.count(.pending) ?? 0 }
+    /// The tooltip of the check counts: a key, then each check by name.
+    var checksTip: String {
+        let list = (pr?.checks ?? []).map { check -> String in
+            switch check.state {
+            case .passed: return "\u{2713} " + check.name
+            case .failed: return "\u{2717} " + check.name
+            case .pending: return "\u{25CF} " + check.name
+            case .skipped: return "\u{2013} " + check.name
+            }
+        }
+        return "\u{2713} passed   \u{2717} failed   \u{25CF} running\n\n" + list.joined(separator: "\n")
+    }
     var isPolling: Bool { pollTimer != nil }
 
     /// Pull requests seen so far, keyed by clean worktree root.
@@ -204,7 +214,6 @@ final class PullRequestModel: NSObject {
         } else {
             snapshot.isGitHub = repo != nil
         }
-        note = ""
         stopPolling()
         lastRefresh = nil
         stale = true
@@ -397,32 +406,17 @@ final class PullRequestModel: NSObject {
         }
     }
 
-    private func handedOff(_ text: String, root targetRoot: String) {
-        if targetRoot == root {
-            note = text
-            changed()
-        }
-        onHandedOff?(text, targetRoot)
-    }
-
-    /// Clears the note (the view does after a while).
-    func clearNote() {
-        guard !note.isEmpty else { return }
-        note = ""
-        changed()
-    }
-
     /// Delivers a prompt to an agent in `targetRoot` (the worktree it was
     /// started for, even when another worktree is shown by now).
     private func deliver(_ text: String, what: String, root targetRoot: String) {
         let panes = environment.agentPanes()
         if let target = GitHubPR.pickAgentPane(panes, root: targetRoot, focused: environment.focusedPane()),
            environment.sendToAgent(target.id, text) {
-            handedOff("Sent \(what) to \(target.label.isEmpty ? "the agent" : target.label).", root: targetRoot)
+            onHandedOff?("Sent \(what) to \(target.label.isEmpty ? "the agent" : target.label).", targetRoot)
             return
         }
         environment.copyToClipboard(text)
-        handedOff("No agent is running in this repository, so \(what) were copied to the clipboard.", root: targetRoot)
+        onHandedOff?("No agent is running in this repository, so \(what) were copied to the clipboard.", targetRoot)
     }
 
     func sendFailuresToAgent() {
@@ -454,9 +448,9 @@ final class PullRequestModel: NSObject {
                     guard let self else { return }
                     self.setOperation(nil, for: targetRoot)
                     if !r.error.isEmpty {
-                        self.handedOff(r.error, root: targetRoot)
+                        self.onHandedOff?(r.error, targetRoot)
                     } else if r.prompt.isEmpty {
-                        self.handedOff("This pull request has no review comments yet.", root: targetRoot)
+                        self.onHandedOff?("This pull request has no review comments yet.", targetRoot)
                     } else {
                         self.deliver(r.prompt, what: "the review comments", root: targetRoot)
                     }

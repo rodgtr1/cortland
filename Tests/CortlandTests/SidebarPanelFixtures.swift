@@ -169,8 +169,14 @@ final class SidebarPanelFixtures {
 
     // MARK: - Changes
 
+    /// The PR's one check, which failed.
+    static let failedBuild = #"{"__typename":"CheckRun","name":"build","workflowName":"CI","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/o/r/actions/runs/111/job/1","startedAt":"2026-01-01T00:00:00Z"}"#
+
     /// Answers gh; git runs.
     nonisolated private final class FakeGh: ProcessRunning, @unchecked Sendable {
+        let prChecks: String
+        init(prChecks: String) { self.prChecks = prChecks }
+
         func run(executableURL: URL, arguments: [String], currentDirectoryURL: URL?, environment: [String: String]?) throws -> ProcessResult {
             try run(executableURL: executableURL, arguments: arguments, currentDirectoryURL: currentDirectoryURL,
                     environment: environment, timeout: 30)
@@ -187,7 +193,7 @@ final class SidebarPanelFixtures {
             case "auth status": out = "Logged in"
             case "repo view": out = #"{"url":"https://github.com/o/r","nameWithOwner":"o/r","defaultBranchRef":{"name":"main"}}"#
             case "pr view":
-                out = #"{"number":7,"url":"https://github.com/o/r/pull/7","state":"OPEN","isDraft":false,"title":"Size the sidebar","baseRefName":"main","headRefName":"feature","reviewDecision":"","statusCheckRollup":[{"__typename":"CheckRun","name":"build","workflowName":"CI","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/o/r/actions/runs/111/job/1","startedAt":"2026-01-01T00:00:00Z"}]}"#
+                out = ##"{"number":7,"url":"https://github.com/o/r/pull/7","state":"OPEN","isDraft":false,"title":"Size the sidebar","baseRefName":"main","headRefName":"feature","reviewDecision":"","statusCheckRollup":[\##(prChecks)]}"##
             default: break
             }
             return ProcessResult(terminationStatus: 0, stdout: out, stderr: "")
@@ -203,8 +209,9 @@ final class SidebarPanelFixtures {
     }
 
     /// A branch with a commit, changed and new files, a second worktree, a PR
-    /// whose build failed, and checks of which one failed.
-    func changes() throws -> ChangesPanelViewController {
+    /// whose build failed (or with `prChecks`, as gh's JSON), and checks of
+    /// which one failed.
+    func changes(prChecks: String = SidebarPanelFixtures.failedBuild) throws -> ChangesPanelViewController {
         let base = folder.path + "/changes-\(UUID().uuidString)"
         let root = base + "/repo"
         try FileManager.default.createDirectory(atPath: root + "/src", withIntermediateDirectories: true)
@@ -223,7 +230,7 @@ final class SidebarPanelFixtures {
         let checks = VerifyModel(trustPath: folder.path + "/trust.json")
         let table = VerifyConfig(commands: [.named(name: "lint", run: "true"), .named(name: "tests", run: "echo broken; exit 1")])
         checks.environment = VerifyModel.Environment(globalTable: { table })
-        let pr = PullRequestModel(client: GitHubPR.Client(runner: FakeGh(), ghPath: { "/fake/gh" }, searchPath: { "/usr/bin:/bin" }))
+        let pr = PullRequestModel(client: GitHubPR.Client(runner: FakeGh(prChecks: prChecks), ghPath: { "/fake/gh" }, searchPath: { "/usr/bin:/bin" }))
         VerifyModel.shared = checks
         PullRequestModel.shared = pr
         keep += [checks, pr]

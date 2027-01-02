@@ -85,6 +85,15 @@ final class ConfigSaveInPlaceTests: XCTestCase {
         XCTAssertEqual(Config.load(from: path).font.size, 17)
     }
 
+    func testACacheReadPriceAndItsCommentsAreKept() throws {
+        for price in ["0.5", "1", "\"cheap\""] {
+            let text = handWritten.replacingOccurrences(
+                of: "cache_read = 0.5\n", with: "# what I pay\ncache_read = \(price) # per million\n")
+            XCTAssertEqual(try saving(text) { $0.font.size = 17 },
+                           text.replacingOccurrences(of: "size = 13 # small screen", with: "size = 17 # small screen"), price)
+        }
+    }
+
     func testSavingNoChangeLeavesTheFileAlone() throws {
         XCTAssertEqual(try saving(handWritten) { _ in }, handWritten)
     }

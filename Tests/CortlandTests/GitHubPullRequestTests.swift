@@ -369,7 +369,6 @@ final class GitHubPullRequestTests: XCTestCase {
         XCTAssertTrue(sent.last?.1.contains("- build (CI): https://github.com/o/r/actions/runs/111/job/1") == true)
         XCTAssertTrue(sent.last?.1.contains("FAIL: widget_test expected 3") == true)
         XCTAssertTrue(notes.last?.contains("Opus · wt") == true)
-        XCTAssertEqual(model.note, notes.last)
 
         await handoff { model.sendReviewCommentsToAgent() }
         XCTAssertTrue(sent.last?.1.contains("Rename foo.") == true)

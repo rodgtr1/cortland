@@ -1961,13 +1961,13 @@ final class ChangesPanelViewController: NSViewController {
                     statusItems.append(none)
                 } else {
                     if model.passed > 0 {
-                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .passed), label: "\(model.passed)", interactive: false, inSidebar: true, tip: nil))
+                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .passed), label: "\(model.passed)", interactive: false, inSidebar: true, tip: model.checksTip))
                     }
                     if model.failed > 0 {
-                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .failed), label: "\(model.failed)", interactive: false, inSidebar: true, tip: nil))
+                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .failed), label: "\(model.failed)", interactive: false, inSidebar: true, tip: model.checksTip))
                     }
                     if model.pending > 0 {
-                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .running), label: "\(model.pending)", interactive: false, inSidebar: true, tip: nil))
+                        statusItems.append(CheckPillView(check: Verify.CheckResult(name: "", command: "", state: .running), label: "\(model.pending)", interactive: false, inSidebar: true, tip: model.checksTip))
                     }
                 }
                 if !pr.reviewDecision.isEmpty {
