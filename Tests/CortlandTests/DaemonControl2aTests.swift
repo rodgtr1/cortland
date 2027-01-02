@@ -1803,6 +1803,26 @@ extension DaemonControl2aTests {
         XCTAssertTrue(log.contains("\"/no/such/shell\" isn't an executable file"), log)
     }
 
+    @MainActor
+    func testAPaneCortlanddStartsLoadsTheShellIntegration() throws {
+        try ShellIntegration.installIntegration(home: root.path)
+        try "echo \"$options[login] ${+functions[codex]} ${ZDOTDIR-unset}\" > ~/loaded\n"
+            .write(to: root.appendingPathComponent(".zlogin"), atomically: true, encoding: .utf8)
+        let loaded = root.appendingPathComponent("loaded").path
+        let source = "33333333-4444-4555-8666-777777777704"
+        for (setting, wanted) in [("", "on 1 unset\n"), ("integration = false\n", "on 0 unset\n")] {
+            try "[shell]\nprogram = \"/bin/zsh\"\n\(setting)".write(toFile: configPath, atomically: true, encoding: .utf8)
+            try startDaemon()
+            _ = try spawnDaemonSession(paneId: source)
+            try? FileManager.default.removeItem(atPath: loaded)
+            let reply = try sendControl(["action": "pane_split", "pane_id": source, "direction": "right"])
+            XCTAssertEqual(reply["ok"] as? Bool, true, "\(reply)")
+            try waitUntil("zsh has started: \(setting)", timeout: 15) { (try? String(contentsOfFile: loaded, encoding: .utf8)) == wanted }
+            daemon?.terminate()
+            daemon?.waitUntilExit()
+        }
+    }
+
     // MARK: - Text typed as a paste
 
     /// A session whose program turned bracketed paste on (or not), reads keys

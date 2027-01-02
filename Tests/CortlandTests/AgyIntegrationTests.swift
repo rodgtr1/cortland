@@ -312,7 +312,7 @@ final class AgyIntegrationTests: XCTestCase {
 
     func testShellWrappersAndShimMatchTheMapping() {
         for script in [ShellIntegration.zshScript, ShellIntegration.bashScript] {
-            XCTAssertTrue(script.contains("agy() {"))
+            XCTAssertTrue(script.contains("function agy {"))
             XCTAssertTrue(script.contains(#"*) command agy --settings '{"agentMode":""}' "$@" ;;"#))
             XCTAssertTrue(script.contains(#"review) command agy --mode auto "$@" ;;"#))
         }

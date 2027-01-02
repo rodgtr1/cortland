@@ -39,8 +39,8 @@ class PreferencesWindowController: NSWindowController {
     private var scrollbackField: NSTextField!
     /// What the scrollback field showed before any typing.
     private var shownScrollback = 0
-    private var shellIntegrationStatusLabel: NSTextField!
-    private var shellIntegrationButton: NSButton!
+    private var shellIntegrationCheckbox: NSButton!
+    private var shellIntegrationHelp: NSTextField!
 
     // Editor Tab
     private var fileOpenModePopup: NSPopUpButton!
@@ -153,7 +153,7 @@ class PreferencesWindowController: NSWindowController {
             recolorLabels(in: paneView, color: AppTheme.primaryText)
         }
         [opacityLabel, fontSizeLabel, editorFontSizeLabel, diffFontSizeLabel, sidebarFontSizeLabel, queueMaxRunningLabel,
-         shellIntegrationStatusLabel].forEach {
+         shellIntegrationHelp].forEach {
             $0?.textColor = AppTheme.secondaryText
         }
         agentFactsLabels.values.forEach { $0.textColor = AppTheme.secondaryText }
@@ -454,14 +454,15 @@ class PreferencesWindowController: NSWindowController {
         scrollbackRow.orientation = .horizontal
         scrollbackRow.alignment = .firstBaseline
 
-        shellIntegrationStatusLabel = Self.wrappingLabel("", fontSize: 12, maxLines: 3)
-
-        shellIntegrationButton = NSButton(
-            title: "Install for zsh…",
+        shellIntegrationCheckbox = NSButton(
+            checkboxWithTitle: "Load Cortland's shell integration into bash and zsh",
             target: self,
-            action: #selector(installShellIntegrationClicked(_:))
+            action: #selector(shellIntegrationChanged(_:))
         )
-        shellIntegrationButton.bezelStyle = .rounded
+        shellIntegrationCheckbox.font = NSFont.systemFont(ofSize: 13)
+        shellIntegrationHelp = Self.wrappingLabel(
+            Self.shellIntegrationHelp(oldLine: ShellIntegration.zshrcHasOldLine()), fontSize: 12, maxLines: 4, preferredWidth: 420
+        )
 
         form.fieldLabel("Font Family:", gapAbove: 30)
         form.leadingControl(fontFamilyPopup, gapAbove: 10, width: 200)
@@ -475,12 +476,17 @@ class PreferencesWindowController: NSWindowController {
         form.checkbox(cursorBlinkCheckbox, gapAbove: 10)
         form.fieldLabel("Scrollback:", gapAbove: 30)
         form.leadingControl(scrollbackRow, gapAbove: 10)
-        form.fieldLabel("Shell Integration:", gapAbove: 30)
-        form.fullWidth(shellIntegrationStatusLabel, gapAbove: 6)
-        form.leadingControl(shellIntegrationButton, gapAbove: 10)
+        form.fieldLabel("Shell integration", gapAbove: 30)
+        form.checkbox(shellIntegrationCheckbox, gapAbove: 10)
+        form.fullWidth(shellIntegrationHelp, gapAbove: 6)
         form.finish()
 
         addTab(terminalView, identifier: "terminal", label: "Terminal", symbol: "terminal")
+    }
+
+    static func shellIntegrationHelp(oldLine: Bool) -> String {
+        "Reports each command, its exit status and the directory, and applies your agent permissions to a `claude` or `codex` you type. Applies to new panes."
+            + (oldLine ? " The line for it in ~/.zshrc isn't needed now. You can delete it." : "")
     }
 
     private func setupAgentsTab() {
@@ -1268,7 +1274,7 @@ class PreferencesWindowController: NSWindowController {
         // Load the arcade setting (default when the section is absent).
         arcadeEnabledCheckbox.state = (config.arcade?.enabled ?? false) ? .on : .off
 
-        updateShellIntegrationStatus()
+        shellIntegrationCheckbox.state = config.shell.integration ? .on : .off
     }
 
     /// Grey out the per-trigger toggles and numeric fields while the master
@@ -1286,20 +1292,6 @@ class PreferencesWindowController: NSWindowController {
         queueMaxRunningSlider.isEnabled = on
         queueReviewPopup.isEnabled = on
         [queueMaxRunningTitle, queueMaxRunningSlider, queueMaxRunningLabel, queueReviewTitle].forEach { $0?.alphaValue = on ? 1 : 0.5 }
-    }
-
-    private func updateShellIntegrationStatus() {
-        if ShellIntegration.isInstalledInZshrc() {
-            shellIntegrationStatusLabel.stringValue =
-                "Installed in ~/.zshrc — prompt marks, exit-code indicators, and instant cwd tracking are active in new shells."
-            shellIntegrationButton.isEnabled = false
-            shellIntegrationButton.title = "Installed ✓"
-        } else {
-            shellIntegrationStatusLabel.stringValue =
-                "Adds prompt navigation (⌘↑/⌘↓), failed-command indicators, and instant cwd tracking. Installs one line into ~/.zshrc."
-            shellIntegrationButton.isEnabled = true
-            shellIntegrationButton.title = "Install for zsh…"
-        }
     }
 
     // MARK: - Actions
@@ -1810,25 +1802,10 @@ class PreferencesWindowController: NSWindowController {
             .filter { !$0.isEmpty }
     }
 
-    @objc private func installShellIntegrationClicked(_ sender: NSButton) {
-        ShellIntegration.installScripts()
-
-        let alert = NSAlert()
-        do {
-            let added = try ShellIntegration.installInZshrc()
-            alert.messageText = added ? "Shell Integration Installed" : "Already Installed"
-            alert.informativeText = added
-                ? "Added one line to ~/.zshrc. Open a new tab (or run `source ~/.zshrc`) to activate it. For bash, source ~/.config/cortland/shell-integration/cortland.bash from your ~/.bashrc."
-                : "~/.zshrc already sources the Cortland shell integration."
-            alert.alertStyle = .informational
-        } catch {
-            alert.messageText = "Installation Failed"
-            alert.informativeText = "Could not modify ~/.zshrc: \(error.localizedDescription)"
-            alert.alertStyle = .warning
-        }
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-        updateShellIntegrationStatus()
+    @objc private func shellIntegrationChanged(_ sender: NSButton) {
+        let on = sender.state == .on
+        mutateConfig { $0.shell.integration = on }
+        mainWindowController?.applyRuntimeConfig(config)
     }
 
     private func updateAgentIntegrationStatuses() {

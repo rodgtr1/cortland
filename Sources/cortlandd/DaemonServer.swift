@@ -369,9 +369,10 @@ final class DaemonServer {
     var pendingForwards: [Int: PendingForward] = [:]
     var nextForwardReqId = 1
     var approvalConfig = ApprovalConfig()
-    /// `[shell]` program, args and default_cwd, for the panes started here.
+    /// `[shell]` program, args, integration and default_cwd, for the panes started here.
     var shellProgram = ""
     var shellArgs: [String] = []
+    var shellIntegration = true
     var defaultCwd = "~"
     /// `[diff] context_lines`, for the edits `approval_list` shows.
     var diffContextLines = 3

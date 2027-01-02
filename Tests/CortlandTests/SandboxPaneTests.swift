@@ -944,8 +944,7 @@ final class SandboxDaemonLiveTests: XCTestCase {
     func testSwiftBuildsInASandboxedPane() throws {
         try fixture.makeSwiftPackage(fixture.workspace + "/tiny")
         try ShellIntegration.installSandboxShims(home: fixture.home)
-        try fixture.write(ShellIntegration.zshScript, to: fixture.root + "/cortland.zsh")
-        try fixture.write("PS1='ready$ '\nsource \(fixture.root)/cortland.zsh\n", to: fixture.home + "/.zshrc")
+        try ShellIntegration.installIntegration(home: fixture.home)
         let out = fixture.workspace + "/out"
         func build(_ swift: String, _ tag: String, in pane: String) throws -> String {
             _ = try ctl(["pane", "run", pane, "cd \(fixture.workspace)/tiny; rm -rf .build; { whence -p swift; \(swift) build; "
@@ -967,6 +966,19 @@ final class SandboxDaemonLiveTests: XCTestCase {
         let outside = try build("swift", "plain", in: plain)
         XCTAssertTrue(outside.hasPrefix("/usr/bin/swift\n"), outside)
         XCTAssertTrue(outside.hasSuffix("status=0\n"), outside)
+    }
+
+    @MainActor
+    func testASandboxedBashLoadsTheShellIntegration() throws {
+        try ShellIntegration.installSandboxShims(home: fixture.home)
+        try ShellIntegration.installIntegration(home: fixture.home)
+        try fixture.write("PS1='ready$ '\nPROFILE=read\n", to: fixture.home + "/.bash_profile")
+        try fixture.write("[approval]\nmode = \"ask\"\n[shell]\nprogram = \"/bin/bash\"\n", to: fixture.root + "/c.toml")
+        try restartDaemon()
+        let (pane, _) = try split("--sandbox")
+        try type("type -p swift; echo \"$PROFILE $(type -t codex) s=$CORTLAND_SANDBOX\"", in: pane, until: "read function s=1")
+        let screen = try ctl(["pane", "read", pane, "--source", "recent"]).output
+        XCTAssertTrue(screen.contains("/sandbox-shims/swift"), screen)
     }
 
     func testNoNetworkImpliesTheSandbox() throws {

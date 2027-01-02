@@ -1450,6 +1450,26 @@ final class RemoteLaunchTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("shell-integration/cortland.zsh").path))
     }
 
+    /// The app's own panes, as cortlandd's are in DaemonControl2aTests.
+    @MainActor func testTheAppsFirstPaneLoadsTheShellIntegration() throws {
+        for (setting, wanted) in [("", "1\n"), ("integration = false\n", "0\n")] {
+            let home = URL(fileURLWithPath: "/private/tmp/cortland-fl-\(UUID().uuidString.prefix(8))")
+            let config = home.appendingPathComponent(".config/cortland")
+            try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: home) }
+            try "[shell]\nprogram = \"/bin/zsh\"\n\(setting)".write(to: config.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+            try "echo ${+functions[codex]} > ~/loaded\n".write(to: home.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+            let app = try launch(home, arguments: [])
+            defer {
+                if app.isRunning { app.terminate() }
+                app.waitUntilExit()
+            }
+            let loaded = home.appendingPathComponent("loaded")
+            wait("zsh has started: \(setting)") { (try? String(contentsOf: loaded, encoding: .utf8))?.hasSuffix("\n") == true }
+            XCTAssertEqual(try? String(contentsOf: loaded, encoding: .utf8), wanted, setting)
+        }
+    }
+
     private func launch(_ home: URL, arguments: [String] = ["--remote", "box"]) throws -> Process {
         let app = Process()
         app.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("Cortland")

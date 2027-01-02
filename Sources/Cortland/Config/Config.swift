@@ -258,6 +258,10 @@ args = []
 # default_cwd: where a new tab starts when there's no pane to take a folder
 #   from; "~" is home, as is a folder that isn't there.
 default_cwd = "~"
+# integration: true | false. Loads Cortland's shell integration into bash and
+#   zsh when a pane starts (working directory, prompt and command marks, and
+#   the claude/codex approval-mode wrappers) without editing your rc files.
+integration = true
 
 [diff]
 # context_lines: integer number of unchanged lines shown around each change
@@ -1036,10 +1040,12 @@ public struct ShellConfig: Codable {
     public var program: String
     public var args: [String]
     public var defaultCwd: String
+    public var integration: Bool
 
     enum CodingKeys: String, CodingKey {
         case program
         case args
+        case integration
         case defaultCwd = "default_cwd"
     }
 
@@ -1047,6 +1053,7 @@ public struct ShellConfig: Codable {
         self.program = ""
         self.args = []
         self.defaultCwd = "~"
+        self.integration = true
     }
 
     public init(from decoder: Decoder) throws {
@@ -1055,6 +1062,7 @@ public struct ShellConfig: Codable {
         program = container.configValue(String.self, forKey: .program) ?? program
         args = container.configValue([String].self, forKey: .args) ?? args
         defaultCwd = container.configValue(String.self, forKey: .defaultCwd) ?? defaultCwd
+        integration = container.configValue(Bool.self, forKey: .integration) ?? integration
     }
 }
 

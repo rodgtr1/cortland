@@ -28,6 +28,8 @@ public enum PaneLaunch {
         public var shell: String
         /// `[shell] args`, for a pane with no command.
         public var shellArguments: [String]
+        /// `[shell] integration`.
+        public var shellIntegration: Bool
         public var startDirectory: String?
         public var homeDirectory: String
         public var command: [String]?
@@ -45,6 +47,7 @@ public enum PaneLaunch {
             paneID: String,
             shell: String = PaneLaunch.defaultLoginShell(),
             shellArguments: [String] = [],
+            shellIntegration: Bool = true,
             startDirectory: String? = nil,
             homeDirectory: String = NSHomeDirectory(),
             command: [String]? = nil,
@@ -60,6 +63,7 @@ public enum PaneLaunch {
             self.paneID = paneID
             self.shell = shell
             self.shellArguments = shellArguments
+            self.shellIntegration = shellIntegration
             self.startDirectory = startDirectory
             self.homeDirectory = homeDirectory
             self.command = command
@@ -474,6 +478,7 @@ public enum PaneLaunch {
     public static func build(_ request: Request) -> Plan {
         let shell = request.shell.isEmpty ? defaultLoginShell() : request.shell
         let shellIdiom = "-" + (shell as NSString).lastPathComponent
+        let integration = integration(of: shell, for: request)
 
         var requestedDirectory = request.startDirectory ?? request.homeDirectory
         if let sandbox = request.sandbox, sandbox.within != nil {
@@ -518,7 +523,7 @@ public enum PaneLaunch {
             let key = String(entry[..<eq])
             return !managedKeys.contains(key)
         }
-        let sandbox = request.sandbox.map { preparedSandbox($0, for: request, in: workingDirectory, environment: &environment) }
+        let sandbox = request.sandbox.map { preparedSandbox($0, for: request, integrated: integration != nil, in: workingDirectory, environment: &environment) }
         if !environment.contains(where: { $0.hasPrefix("TERM=") }) {
             environment.append("TERM=xterm-256color")
         }
@@ -581,14 +586,52 @@ public enum PaneLaunch {
                 injectedCommand: injected
             ), in: sandbox, home: request.homeDirectory)
         } else {
+            var args = request.shellArguments, execName = shellIdiom, login = true
+            switch integration {
+            case .zsh(let folder):
+                // The .zshenv there puts the person's own back.
+                let theirs = environment.last { $0.hasPrefix("ZDOTDIR=") }?.dropFirst("ZDOTDIR=".count) ?? ""
+                environment.removeAll { $0.hasPrefix("ZDOTDIR=") || $0.hasPrefix("CORTLAND_USER_ZDOTDIR=") }
+                environment += ["ZDOTDIR=\(folder)", "CORTLAND_USER_ZDOTDIR=\(theirs)"]
+            case .bash(let file):
+                // A login bash ignores --rcfile, or with -l doesn't start: the file reads what one would.
+                args = ["--rcfile", file] + args.filter { $0 == "-i" }
+                (execName, login) = ("bash", false)
+            case nil: break
+            }
             return sandboxed(Plan(
                 executable: shell,
-                args: request.shellArguments,
-                execName: shellIdiom,
+                args: args,
+                execName: execName,
                 environment: environment,
                 workingDirectory: workingDirectory,
                 injectedCommand: nil
-            ), in: sandbox, home: request.homeDirectory)
+            ), in: sandbox, home: request.homeDirectory, login: login)
+        }
+    }
+
+    // MARK: - Shell integration
+
+    public static func shellIntegrationDirectoryPath(home: String) -> String {
+        (home as NSString).appendingPathComponent(".config/cortland/shell-integration")
+    }
+
+    /// How a shell loads the integration: zsh from a ZDOTDIR, bash from an --rcfile.
+    private enum Integration { case zsh(folder: String), bash(file: String) }
+
+    /// Nil when the pane's program starts without it: one with its own command,
+    /// another shell, arguments that may not go with it, or a file of it missing.
+    private static func integration(of shell: String, for request: Request) -> Integration? {
+        guard request.shellIntegration, (request.command ?? []).isEmpty,
+              request.shellArguments.allSatisfy(["-l", "--login", "-i"].contains) else { return nil }
+        let folder = shellIntegrationDirectoryPath(home: request.homeDirectory)
+        func has(_ files: String...) -> Bool {
+            files.allSatisfy { FileManager.default.isReadableFile(atPath: folder + "/" + $0) }
+        }
+        switch (shell as NSString).lastPathComponent {
+        case "zsh": return has("zsh/.zshenv", "cortland.zsh") ? .zsh(folder: folder + "/zsh") : nil
+        case "bash": return has("bashrc", "cortland.bash") ? .bash(file: folder + "/bashrc") : nil
+        default: return nil
         }
     }
 
@@ -600,8 +643,8 @@ public enum PaneLaunch {
     /// Shells that `-l` makes login shells, with other arguments after it.
     private static let shellsWithLoginFlag: Set<String> = ["sh", "bash", "zsh", "ksh", "dash", "fish", "nu"]
 
-    /// Whether shells have Cortland's `agy`, which gives it the workspace's folder.
-    /// The commands Cortland starts have its shim instead.
+    /// Whether the person's own files load Cortland's `agy`, which gives it the
+    /// workspace's folder. The commands Cortland starts have its shim instead.
     private static func loadsShellIntegration(home: String) -> Bool {
         [".zshrc", ".bashrc", ".bash_profile"].contains {
             (try? String(contentsOfFile: home + "/" + $0, encoding: .utf8))?.contains("cortland/shell-integration/") == true
@@ -645,7 +688,7 @@ public enum PaneLaunch {
     /// The sandbox a pane in `directory` gets. Takes what isn't on the allowlist
     /// out of `environment`, the pane's inherited one.
     private static func preparedSandbox(
-        _ sandbox: SandboxRequest, for request: Request, in directory: String, environment: inout [String]
+        _ sandbox: SandboxRequest, for request: Request, integrated: Bool, in directory: String, environment: inout [String]
     ) -> Prepared {
         let home = request.homeDirectory
         let (project, profile) = project(of: sandbox, in: directory, home: home)
@@ -667,8 +710,9 @@ public enum PaneLaunch {
             || CodexRenewal.find("agy", ["PATH": environment.last { $0.hasPrefix("PATH=") }.map { String($0.dropFirst(5)) } ?? ""], home: home) != nil
         var (built, notice) = Sandbox.forPane(options, workspace: project, directory: directory, paneID: request.paneID, usesAgy: usesAgy)
         if (request.command ?? []).isEmpty, !Sandbox.agyEnvironment(in: built.describe()).isEmpty,
-           usesAgy, !loadsShellIntegration(home: home) {
-            notice = [notice, "agy can't start when typed here without Cortland's shell integration: install it in Preferences, under Terminal."]
+           usesAgy, !integrated, !loadsShellIntegration(home: home) {
+            notice = [notice, "agy can't start when typed here without Cortland's shell integration, "
+                + "which needs bash or zsh, and to be on in Preferences, under Terminal."]
                 .compactMap { $0 }.joined(separator: "\n  ")
         }
         let problems = AllowedHosts.parse(hosts ?? []).errors
@@ -684,7 +728,8 @@ public enum PaneLaunch {
     }
 
     /// `plan`, run by sandbox-exec, which replaces itself with the program.
-    private static func sandboxed(_ plan: Plan, in sandbox: Prepared?, home: String) -> Plan {
+    /// - Parameter login: a shell starts as a login shell, as its "-zsh" says outside.
+    private static func sandboxed(_ plan: Plan, in sandbox: Prepared?, home: String, login: Bool = true) -> Plan {
         guard let sandbox else { return plan }
         var environment = plan.environment
         for (key, value) in Sandbox.environmentToSet where !environment.contains(where: { $0.hasPrefix(key + "=") }) {
@@ -713,7 +758,7 @@ public enum PaneLaunch {
         environment.append("CORTLAND_SANDBOX_SHIM_DIR=\(shims)")
         environment = environment.map { $0.hasPrefix("PATH=") ? "PATH=\(shims):\($0.dropFirst(5))" : $0 }
         // sandbox-exec names the program by its path, so "-zsh" can't say it's a login shell.
-        let login = shellsWithLoginFlag.contains((plan.executable as NSString).lastPathComponent) ? ["-l"] : []
+        let login = login && shellsWithLoginFlag.contains((plan.executable as NSString).lastPathComponent) ? ["-l"] : []
         // Printed in the pane, before its program starts.
         let say = sandbox.notice.map { ["/bin/sh", "-c", #"printf '\n  %s\n\n' "$0"; exec "$@""#, $0] } ?? []
         return Plan(

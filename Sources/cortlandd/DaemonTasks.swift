@@ -2286,6 +2286,7 @@ extension DaemonServer {
             paneID: paneId,
             shell: shell.path,
             shellArguments: shell.arguments,
+            shellIntegration: shellIntegration,
             startDirectory: cwd.isEmpty ? PaneLaunch.configuredDirectory(defaultCwd, home: home) : cwd,
             homeDirectory: home,
             command: command,

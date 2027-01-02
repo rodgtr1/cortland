@@ -1556,6 +1556,7 @@ class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate
             paneID: paneID.uuidString.lowercased(),
             shell: shell.path,
             shellArguments: shell.arguments,
+            shellIntegration: config.shell.integration,
             startDirectory: initialDirectory,
             homeDirectory: homeDirectory,
             command: initialCommand,
