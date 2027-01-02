@@ -238,6 +238,7 @@ extension DaemonServer {
         telemetryRates = TelemetryRates.defaults
         shellProgram = ""
         shellArgs = []
+        shellIntegration = true
         defaultCwd = "~"
         diffContextLines = 3
         headlessWorkers = false
@@ -284,6 +285,7 @@ extension DaemonServer {
             if let program = shell["program"]?.string { shellProgram = program }
             if let args = shell["args"]?.array { shellArgs = args.compactMap(\.string) }
             if let cwd = shell["default_cwd"]?.string { defaultCwd = cwd }
+            if let on = shell["integration"]?.bool { shellIntegration = on }
         }
         if let lines = table["diff"]?.table?["context_lines"]?.int { diffContextLines = lines }
         if let headless = table["tasks"]?.table?["headless_workers"]?.bool {

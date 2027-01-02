@@ -236,9 +236,9 @@ final class SandboxAgyTests: XCTestCase {
     /// In a shell, only Cortland's `agy` function gives agy its folder.
     func testAShellWithoutTheIntegrationIsTold() throws {
         try fixture.makeRepository()
-        func says(_ command: [String]?) -> Bool {
+        func says(_ command: [String]?, shell: String = "/bin/zsh", on: Bool = true) -> Bool {
             PaneLaunch.build(.init(
-                paneID: UUID().uuidString, shell: "/bin/zsh", startDirectory: fixture.workspace, homeDirectory: home, command: command,
+                paneID: UUID().uuidString, shell: shell, shellIntegration: on, startDirectory: fixture.workspace, homeDirectory: home, command: command,
                 baseEnvironment: ["PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + fixture.userFolder + "/T"],
                 socketPath: fixture.controlSocket, approvalModeFilePath: home + "/approval-mode",
                 sandbox: .init(config: SandboxConfig(), daemonSocketPath: fixture.daemonSocket)
@@ -247,8 +247,13 @@ final class SandboxAgyTests: XCTestCase {
         try fixture.write("{}", to: real + "/settings.json")
         XCTAssertTrue(says(nil))
         XCTAssertFalse(says(["agy"]))
-        try fixture.write("source \"$HOME/.config/cortland/shell-integration/cortland.zsh\"\n", to: home + "/.zshrc")
+        try ShellIntegration.installIntegration(home: home)
         XCTAssertFalse(says(nil))
+        XCTAssertFalse(says(nil, shell: "/bin/bash"))
+        XCTAssertTrue(says(nil, shell: "/bin/ksh"))
+        XCTAssertTrue(says(nil, on: false))
+        try fixture.write("source \"$HOME/.config/cortland/shell-integration/cortland.zsh\"\n", to: home + "/.zshrc")
+        XCTAssertFalse(says(nil, on: false))
     }
 
     /// agy is installed but hasn't run yet, so it has no folder.
@@ -269,7 +274,8 @@ final class SandboxAgyTests: XCTestCase {
         XCTAssertEqual(notice(["/elsewhere/agy"]), login)
         try fixture.write("#!/bin/sh\n", to: home + "/.local/bin/agy")
         chmod(home + "/.local/bin/agy", 0o755)
-        XCTAssertEqual(notice(), login + "\n  agy can't start when typed here without Cortland's shell integration: install it in Preferences, under Terminal.")
+        XCTAssertEqual(notice(), login + "\n  agy can't start when typed here without Cortland's shell integration, "
+            + "which needs bash or zsh, and to be on in Preferences, under Terminal.")
     }
 
     /// Both shells' function and the shim: the folder first, once, and only in a sandbox.

@@ -1,7 +1,7 @@
 import Foundation
 
-/// Writes the Cortland shell-integration scripts to disk and manages their
-/// installation into the user's shell rc file.
+/// Writes the Cortland shell-integration scripts to disk. `PaneLaunch` has new
+/// bash and zsh panes load them, without touching a file of the person's.
 ///
 /// The scripts emit:
 ///  - OSC 7  — the current working directory on every prompt and `cd`,
@@ -12,26 +12,11 @@ import Foundation
 enum ShellIntegration {
     static let termProgram = "Cortland"
 
-    static var directoryURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/cortland/shell-integration")
-    }
-
-    static var zshScriptURL: URL { directoryURL.appendingPathComponent("cortland.zsh") }
-    static var bashScriptURL: URL { directoryURL.appendingPathComponent("cortland.bash") }
-
-    private static let zshrcMarker = "# Cortland shell integration"
-    private static var zshrcSourceLine: String {
-        "[[ \"$TERM_PROGRAM\" == \"\(termProgram)\" ]] && source \"$HOME/.config/cortland/shell-integration/cortland.zsh\""
-    }
-
     /// Writes (or refreshes) the script files. Called at app launch so the
     /// on-disk scripts always match the running app.
     static func installScripts() {
         do {
-            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-            try zshScript.write(to: zshScriptURL, atomically: true, encoding: .utf8)
-            try bashScript.write(to: bashScriptURL, atomically: true, encoding: .utf8)
+            try installIntegration()
         } catch {
             Log.error("ShellIntegration: failed to write scripts: \(error)", category: "terminal")
         }
@@ -42,6 +27,15 @@ enum ShellIntegration {
             // Workers still get the argv injection for direct `--exec claude`
             // launches; only wrapper-hidden launches lose the mode.
             Log.error("ShellIntegration: failed to write worker shims: \(error)", category: "terminal")
+        }
+    }
+
+    /// Writes (or refreshes) what the shells load (`PaneLaunch.build`).
+    static func installIntegration(home: String = FileManager.default.homeDirectoryForCurrentUser.path) throws {
+        let folder = URL(fileURLWithPath: PaneLaunch.shellIntegrationDirectoryPath(home: home))
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("zsh"), withIntermediateDirectories: true)
+        for (name, contents) in [("cortland.zsh", zshScript), ("cortland.bash", bashScript), ("zsh/.zshenv", zshEnv), ("bashrc", bashRC)] {
+            try contents.write(to: folder.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
     }
 
@@ -79,44 +73,45 @@ enum ShellIntegration {
         }
     }
 
-    static var zshrcURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".zshrc")
-    }
-
-    /// Contents of ~/.zshrc, or "" when there is no such file. Throws when the
-    /// file exists but cannot be read as UTF-8: a failed read must never be
-    /// mistaken for empty content, or the append below would rewrite the user's
-    /// zshrc as nothing but the Cortland stanza.
-    private static func zshrcContents(at url: URL) throws -> String {
-        guard FileManager.default.fileExists(atPath: url.path) else { return "" }
-        return try String(contentsOf: url, encoding: .utf8)
-    }
-
-    /// False when ~/.zshrc is absent, and also when it exists but can't be read
-    /// — in that case `installInZshrc` throws rather than clobbering it.
-    static func isInstalledInZshrc(at url: URL = zshrcURL) -> Bool {
-        guard let contents = try? zshrcContents(at: url) else { return false }
-        return contents.contains("shell-integration/cortland.zsh")
-    }
-
-    /// Appends the source line to ~/.zshrc. Returns false if it was already
-    /// present. Throws (leaving the file untouched) if an existing ~/.zshrc
-    /// cannot be read.
-    @discardableResult
-    static func installInZshrc(at url: URL = zshrcURL) throws -> Bool {
-        var contents = try zshrcContents(at: url)
-        guard !contents.contains("shell-integration/cortland.zsh") else { return false }
-
-        if !contents.isEmpty && !contents.hasSuffix("\n") {
-            contents += "\n"
-        }
-        contents += "\n\(zshrcMarker)\n\(zshrcSourceLine)\n"
-        // Through a symlink (dotfiles repo) to its target, so the link survives.
-        try contents.write(to: Config.resolvingSymlinkForWrite(url), atomically: true, encoding: .utf8)
-        return true
+    /// Whether ~/.zshrc has the line older versions of Cortland added. It does
+    /// nothing in a new pane, and Cortland never edits it.
+    static func zshrcHasOldLine(at url: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".zshrc")) -> Bool {
+        (try? String(contentsOf: url, encoding: .utf8))?.contains("shell-integration/cortland.zsh") == true
     }
 
     // MARK: - Script contents
+
+    /// zsh reads $ZDOTDIR/.zshenv first. This one puts the person's ZDOTDIR back,
+    /// so zsh goes on to their other files as usual. The same as the Linux app's.
+    static let zshEnv = #"""
+# Cortland: restores your ZDOTDIR, then loads your .zshenv.
+if [[ -n "$CORTLAND_USER_ZDOTDIR" ]]; then
+    ZDOTDIR="$CORTLAND_USER_ZDOTDIR"
+else
+    unset ZDOTDIR
+fi
+unset CORTLAND_USER_ZDOTDIR
+[[ -f "${ZDOTDIR:-$HOME}/.zshenv" ]] && source "${ZDOTDIR:-$HOME}/.zshenv"
+[[ -o interactive ]] && source "$HOME/.config/cortland/shell-integration/cortland.zsh"
+
+"""#
+
+    /// bash --rcfile. A login bash ignores that option, so this reads a login shell's files.
+    static let bashRC = #"""
+# Cortland: loads what a login bash does, then Cortland's shell integration.
+[ -r /etc/profile ] && . /etc/profile
+if [ -r "$HOME/.bash_profile" ]; then
+    . "$HOME/.bash_profile"
+elif [ -r "$HOME/.bash_login" ]; then
+    . "$HOME/.bash_login"
+elif [ -r "$HOME/.profile" ]; then
+    . "$HOME/.profile"
+fi
+# bash hides a DEBUG trap from a file it sources, so cortland.bash can't look.
+[ -n "$(trap -p DEBUG)" ] && __cortland_debug_trap_taken=1
+. "$HOME/.config/cortland/shell-integration/cortland.bash"
+
+"""#
 
     static let zshScript = #"""
 # Cortland shell integration (zsh)
@@ -126,9 +121,6 @@ enum ShellIntegration {
 [[ "$TERM_PROGRAM" != "Cortland" ]] && return
 [[ -n "$CORTLAND_SHELL_INTEGRATION_ACTIVE" ]] && return
 typeset -g CORTLAND_SHELL_INTEGRATION_ACTIVE=1
-
-# In a sandboxed pane, before the folders a login shell put first.
-[[ -n "$CORTLAND_SANDBOX_SHIM_DIR" ]] && PATH="$CORTLAND_SANDBOX_SHIM_DIR:$PATH"
 
 __cortland_report_cwd() {
     printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$PWD"
@@ -144,6 +136,12 @@ __cortland_preexec() {
 
 __cortland_precmd() {
     local exit_code=$?
+    # In a sandboxed pane, before the folders a login shell put first. Once, and
+    # not until now: this file is read before /etc/zprofile, which does that.
+    if [[ -n "$CORTLAND_SANDBOX_SHIM_DIR" && -z "$__CORTLAND_SHIMS_FIRST" ]]; then
+        typeset -g __CORTLAND_SHIMS_FIRST=1
+        PATH="$CORTLAND_SANDBOX_SHIM_DIR:$PATH"
+    fi
     if [[ -n "$__CORTLAND_COMMAND_RAN" ]]; then
         unset __CORTLAND_COMMAND_RAN
         printf '\e]133;D;%s\e\\' "$exit_code"
@@ -173,7 +171,8 @@ __cortland_approval_mode() {
 
 # Apply Cortland's provider-neutral mode only inside Cortland. Explicit caller
 # flags always win, so one-off agent launches remain possible.
-claude() {
+# `function`, as an alias of theirs for the same name would break `claude() {`.
+function claude {
     local arg mode
     # Claude's background session commands aren't commands after a flag.
     case "${1-}" in
@@ -193,7 +192,7 @@ claude() {
     esac
 }
 
-codex() {
+function codex {
     local arg prev mode
     prev=""
     for arg in "$@"; do
@@ -227,7 +226,7 @@ codex() {
 
 # agy's out-of-the-box mode is its own Auto (an AI reviewer), so ask has to
 # choose Default explicitly; it has no --mode value, only the setting.
-agy() {
+function agy {
     local arg mode
     __cortland_agy_elsewhere "$@" && return 1
     # In a sandboxed pane, agy uses its workspace's folder. Before any subcommand,
@@ -266,18 +265,9 @@ __cortland_report_cwd() {
     printf '\e]7;file://%s%s\e\\' "${HOSTNAME:-localhost}" "$PWD"
 }
 
-__cortland_preexec() {
-    # The DEBUG trap fires for every simple command, including our own
-    # PROMPT_COMMAND; only emit C for the first command after a prompt.
-    [[ -n "$__CORTLAND_AT_PROMPT" ]] || return 0
-    unset __CORTLAND_AT_PROMPT
-    __CORTLAND_COMMAND_RAN=1
-    # Carry the command line, base64-encoded, in the C mark (see zsh note above).
-    printf '\e]133;C;%s\e\\' "$(printf '%s' "$BASH_COMMAND" | base64 | tr -d '\n')"
-}
-
 __cortland_precmd() {
     local exit_code=$?
+    unset __CORTLAND_AT_PROMPT
     if [[ -n "$__CORTLAND_COMMAND_RAN" ]]; then
         unset __CORTLAND_COMMAND_RAN
         printf '\e]133;D;%s\e\\' "$exit_code"
@@ -286,11 +276,47 @@ __cortland_precmd() {
     # Reset kitty keyboard-protocol flags at every prompt (see zsh note above).
     printf '\e[=0;1u'
     printf '\e]133;A\e\\'
-    __CORTLAND_AT_PROMPT=1
+    # For the rest of PROMPT_COMMAND, which may show it.
+    return $exit_code
 }
 
-trap '__cortland_preexec' DEBUG
-PROMPT_COMMAND="__cortland_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+# Run first, so it sees the command's exit status, and keep whatever is already
+# registered, whether PROMPT_COMMAND is a string or (bash 5.1+) an array.
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=(__cortland_precmd "${PROMPT_COMMAND[@]}")
+else
+    PROMPT_COMMAND="__cortland_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+fi
+
+if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then
+    # Command start goes through PS0 (bash 4.4+), which bash expands after reading
+    # a command line and before running it. Unlike a DEBUG trap it can't clobber
+    # one a prompt framework such as Starship already installed. The arithmetic
+    # in the array subscript runs in the shell itself (only the $(...) part runs
+    # in a subshell), so it records that a command ran, whatever the history
+    # settings keep; it expands to nothing.
+    __cortland_ps0() {
+        local line
+        line="$(HISTTIMEFORMAT= builtin history 1)"
+        line="${line#*[0-9]  }"
+        # The command line, base64-encoded (see zsh note above).
+        printf '\e]133;C;%s\e\\' "$(printf '%s' "$line" | base64 | tr -d '\n')"
+    }
+    PS0="${PS0}\${__cortland_noop[__CORTLAND_COMMAND_RAN=1]}\$(__cortland_ps0)"
+elif [[ -z "$__cortland_debug_trap_taken" ]]; then
+    # macOS's own bash 3.2 has no PS0. Its DEBUG trap fires for every simple
+    # command, PROMPT_COMMAND's too: only the first after a prompt is a command.
+    __cortland_preexec() {
+        [[ -n "$__CORTLAND_AT_PROMPT" && "$BASH_COMMAND" != __cortland_precmd ]] || return 0
+        unset __CORTLAND_AT_PROMPT
+        __CORTLAND_COMMAND_RAN=1
+        printf '\e]133;C;%s\e\\' "$(printf '%s' "$BASH_COMMAND" | base64 | tr -d '\n')"
+    }
+    __cortland_at_prompt() { __CORTLAND_AT_PROMPT=1; }
+    PROMPT_COMMAND="$PROMPT_COMMAND"$'\n'"__cortland_at_prompt"
+    trap '__cortland_preexec' DEBUG
+fi
+unset __cortland_debug_trap_taken
 
 # Resolve the approval mode at agent launch, not pane launch. Preferences writes
 # one data-only word atomically; the env value is a fallback if it is unreadable.
@@ -304,7 +330,8 @@ __cortland_approval_mode() {
 
 # Apply Cortland's provider-neutral mode only inside Cortland. Explicit caller
 # flags always win, so one-off agent launches remain possible.
-claude() {
+# `function`, as an alias of theirs for the same name would break `claude() {`.
+function claude {
     local arg mode
     # Claude's background session commands aren't commands after a flag.
     case "${1-}" in
@@ -324,7 +351,7 @@ claude() {
     esac
 }
 
-codex() {
+function codex {
     local arg prev mode
     prev=""
     for arg in "$@"; do
@@ -358,7 +385,7 @@ codex() {
 
 # agy's out-of-the-box mode is its own Auto (an AI reviewer), so ask has to
 # choose Default explicitly; it has no --mode value, only the setting.
-agy() {
+function agy {
     local arg mode
     __cortland_agy_elsewhere "$@" && return 1
     # In a sandboxed pane, agy uses its workspace's folder. Before any subcommand,

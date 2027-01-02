@@ -2,14 +2,11 @@ import XCTest
 @testable import Cortland
 import CortlandIPCCore
 
-/// R2/2: installing shell integration appends one line to ~/.zshrc. An existing
-/// zshrc that can't be read as UTF-8 must make the install throw — never be
-/// treated as empty content, which would replace the user's file with only the
-/// Cortland stanza.
+/// The scripts' agent wrappers, and the line older versions added to ~/.zshrc.
+/// How panes load the scripts is in ShellIntegrationLoadTests.
 @MainActor
 final class ShellIntegrationInstallTests: XCTestCase {
     private let fm = FileManager.default
-    private let sourceLineNeedle = "shell-integration/cortland.zsh"
 
     private func makeTempDir() throws -> URL {
         let dir = fm.temporaryDirectory.appendingPathComponent("sk-zshrc-\(UUID().uuidString)")
@@ -66,90 +63,17 @@ final class ShellIntegrationInstallTests: XCTestCase {
         return output.split(separator: "\n").map(String.init).filter { $0.contains("CODEX") }
     }
 
-    func testInstallAppendsAndPreservesExistingContent() throws {
+    func testTheOldLineInZshrcIsFoundAndLeftAlone() throws {
         let dir = try makeTempDir()
         defer { try? fm.removeItem(at: dir) }
         let zshrc = dir.appendingPathComponent(".zshrc")
-        let original = "export EDITOR=vim\n\n\nalias ll='ls -la'\n"
-        try original.write(to: zshrc, atomically: true, encoding: .utf8)
-
-        XCTAssertFalse(ShellIntegration.isInstalledInZshrc(at: zshrc))
-        XCTAssertTrue(try ShellIntegration.installInZshrc(at: zshrc))
-
-        let updated = try String(contentsOf: zshrc, encoding: .utf8)
-        XCTAssertTrue(updated.hasPrefix(original), "The user's existing zshrc must survive intact")
-        XCTAssertTrue(updated.contains(sourceLineNeedle))
-        XCTAssertTrue(ShellIntegration.isInstalledInZshrc(at: zshrc))
-    }
-
-    func testInstallKeepsZshrcPermissions() throws {
-        let dir = try makeTempDir()
-        defer { try? fm.removeItem(at: dir) }
-        let zshrc = dir.appendingPathComponent(".zshrc")
-        try "export EDITOR=vim\n".write(to: zshrc, atomically: true, encoding: .utf8)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: zshrc.path)
-
-        XCTAssertTrue(try ShellIntegration.installInZshrc(at: zshrc))
-
-        XCTAssertEqual(try fm.attributesOfItem(atPath: zshrc.path)[.posixPermissions] as? Int, 0o600)
-        XCTAssertTrue(try String(contentsOf: zshrc, encoding: .utf8).contains(sourceLineNeedle))
-    }
-
-    func testInstallWritesThroughASymlinkedZshrc() throws {
-        let dir = try makeTempDir()
-        defer { try? fm.removeItem(at: dir) }
-        let dotfiles = dir.appendingPathComponent("dotfiles")
-        try fm.createDirectory(at: dotfiles, withIntermediateDirectories: true)
-        let real = dotfiles.appendingPathComponent("zshrc")
-        try "export EDITOR=vim\n".write(to: real, atomically: true, encoding: .utf8)
-        let zshrc = dir.appendingPathComponent(".zshrc")
-        try fm.createSymbolicLink(atPath: zshrc.path, withDestinationPath: "dotfiles/zshrc")
-
-        XCTAssertTrue(try ShellIntegration.installInZshrc(at: zshrc))
-
-        XCTAssertEqual(try fm.attributesOfItem(atPath: zshrc.path)[.type] as? FileAttributeType, .typeSymbolicLink)
-        let updated = try String(contentsOf: real, encoding: .utf8)
-        XCTAssertTrue(updated.hasPrefix("export EDITOR=vim\n"))
-        XCTAssertTrue(updated.contains(sourceLineNeedle))
-    }
-
-    func testInstallIsIdempotent() throws {
-        let dir = try makeTempDir()
-        defer { try? fm.removeItem(at: dir) }
-        let zshrc = dir.appendingPathComponent(".zshrc")
-        try "export EDITOR=vim\n".write(to: zshrc, atomically: true, encoding: .utf8)
-
-        XCTAssertTrue(try ShellIntegration.installInZshrc(at: zshrc))
-        let afterFirst = try String(contentsOf: zshrc, encoding: .utf8)
-
-        XCTAssertFalse(try ShellIntegration.installInZshrc(at: zshrc), "Already present")
-        XCTAssertEqual(try String(contentsOf: zshrc, encoding: .utf8), afterFirst)
-    }
-
-    func testInstallCreatesZshrcWhenAbsent() throws {
-        let dir = try makeTempDir()
-        defer { try? fm.removeItem(at: dir) }
-        let zshrc = dir.appendingPathComponent(".zshrc")
-
-        XCTAssertFalse(ShellIntegration.isInstalledInZshrc(at: zshrc))
-        XCTAssertTrue(try ShellIntegration.installInZshrc(at: zshrc))
-        XCTAssertTrue(try String(contentsOf: zshrc, encoding: .utf8).contains(sourceLineNeedle))
-    }
-
-    func testUnreadableZshrcThrowsAndIsLeftUntouched() throws {
-        let dir = try makeTempDir()
-        defer { try? fm.removeItem(at: dir) }
-        let zshrc = dir.appendingPathComponent(".zshrc")
-        // Not decodable as UTF-8 (lone continuation bytes / a stray 0xFF).
-        let garbage = Data([0xFF, 0xFE, 0x80, 0x81, 0x0A, 0xC3, 0x28])
-        try garbage.write(to: zshrc)
-
-        // A read failure must not read as "not installed, so overwrite".
-        XCTAssertFalse(ShellIntegration.isInstalledInZshrc(at: zshrc))
-        XCTAssertThrowsError(try ShellIntegration.installInZshrc(at: zshrc),
-                             "An existing but unreadable zshrc must fail the install")
-        XCTAssertEqual(try Data(contentsOf: zshrc), garbage,
-                       "The user's zshrc must be byte-for-byte untouched")
+        XCTAssertFalse(ShellIntegration.zshrcHasOldLine(at: zshrc), "no file")
+        let line = #"[[ "$TERM_PROGRAM" == "Cortland" ]] && source "$HOME/.config/cortland/shell-integration/cortland.zsh""#
+        for (text, has) in [("export EDITOR=vim\n", false), ("export EDITOR=vim\n\n# Cortland shell integration\n\(line)\n", true)] {
+            try text.write(to: zshrc, atomically: true, encoding: .utf8)
+            XCTAssertEqual(ShellIntegration.zshrcHasOldLine(at: zshrc), has)
+            XCTAssertEqual(try String(contentsOf: zshrc, encoding: .utf8), text)
+        }
     }
 
     /// Runs the real `codex` wrapper in each mode against a stub that reports the

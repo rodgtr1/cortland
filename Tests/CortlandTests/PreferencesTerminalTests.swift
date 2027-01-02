@@ -194,6 +194,26 @@ final class PreferencesTerminalTests: XCTestCase {
         }
     }
 
+    func testShellIntegrationIsACheckbox() throws {
+        let text = "[shell]\n# mine\nargs = [\"-l\"]\n"
+        let preferences = try open(text)
+        defer { preferences.close() }
+        let view = try page("Terminal", preferences)
+        let box = try XCTUnwrap(SidebarPanelFixtures.all(view, NSButton.self)
+            .first { $0.title == "Load Cortland's shell integration into bash and zsh" })
+        XCTAssertEqual(box.state, .on, "the default")
+        XCTAssertTrue(SidebarPanelFixtures.all(view, NSTextField.self).contains { $0.stringValue == "Shell integration" })
+        box.performClick(nil)
+        XCTAssertEqual(try file(), text + "integration = false\n")
+        XCTAssertEqual(main.applied.last?.shell.integration, false)
+        XCTAssertEqual(Config.load(from: path).shell.integration, false)
+
+        let help = PreferencesWindowController.shellIntegrationHelp(oldLine: false)
+        XCTAssertTrue(help.hasSuffix("Applies to new panes."))
+        XCTAssertEqual(PreferencesWindowController.shellIntegrationHelp(oldLine: true),
+                       help + " The line for it in ~/.zshrc isn't needed now. You can delete it.")
+    }
+
     // MARK: - General
 
     func testTheThemeAndTheArcadeAreOnGeneral() throws {

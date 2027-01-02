@@ -169,18 +169,22 @@ no override. They are arm64 builds and run on Apple Silicon Macs only. A DMG you
 build yourself is signed with whatever local identity you have, so macOS may ask
 you to allow it under System Settings → Privacy & Security → "Open Anyway".
 
-Then, two one-button setup steps:
+Then, one setup step:
 
 - **Preferences → Agents**: auto-detects Claude Code, Codex, and Pi and
   hooks them into the Agents dashboard. This is the step that turns on the
   agent features Cortland is built around: without it, agent status falls
   back to less reliable text heuristics and the context-usage bar has no
   data. Safe to re-run.
-- **Preferences → Terminal → Install for zsh** (optional): shell integration
-  for prompt marks, cwd tracking, and agent-exit cleanup.
 
-Both steps assume the app is already installed — on an Apple Silicon Mac,
+It assumes the app is already installed, on an Apple Silicon Mac,
 which is the only hardware these builds run on.
+
+New bash and zsh panes load Cortland's shell integration by themselves: prompt
+and command marks, cwd tracking, and your agent permissions for a `claude` or
+`codex` you type. It changes none of your files. To turn it off, use
+**Preferences → Terminal** (`integration = false` under `[shell]`). If an older
+version added a line for it to `~/.zshrc`, you can delete that line.
 
 ## Preferences
 
@@ -428,10 +432,10 @@ that folder is hidden too, and so is Session Recall's own list of your prompts:
   to agy once in a sandboxed pane of each project. That sign-in stays with the
   project's sandboxed panes. After you sign out outside, the copy is removed when
   the project's next sandboxed pane starts.
-- **To type `agy` in a sandboxed pane**, install the shell integration
-  (**Preferences → Terminal → Install for zsh**): it points agy at the project's
-  folder. agy can't start there without it, or by its full path. Agents that
-  Cortland starts don't need it.
+- **To type `agy` in a sandboxed pane**, you need Cortland's shell integration,
+  which bash and zsh panes load unless it's off in **Preferences → Terminal**: it
+  points agy at the project's folder. agy can't start there without it, or by its
+  full path. Agents that Cortland starts don't need it.
 - **Before their first use**, Cortland makes `~/.codex` and
   `~/.gemini/antigravity-cli`, empty, as a sandboxed pane can't. What you begin in
   one can then be resumed outside, and the older Gemini CLI can use `~/.gemini`.
@@ -455,7 +459,8 @@ in sandboxed panes and their checks, a `swift` first on `PATH` adds
 yourself where that `swift` isn't found first: `/usr/bin/swift`, `xcrun swift`,
 `swift-build` and the like run directly, and login shells started in the pane
 (`zsh -l`, which some agents run commands in). In a pane's own shell it needs
-Cortland's shell integration (**Preferences → Terminal**).
+Cortland's shell integration, which bash and zsh panes load unless it's off in
+**Preferences → Terminal**.
 
 Agent edits inside a sandboxed pane's repository apply without asking; turn
 **Auto-approve edits in sandboxed panes** off (`auto_approve = false`) to review
@@ -973,6 +978,7 @@ keep_running_on_quit = true  # quitting leaves agents and commands running
 program = ""                 # empty = your login shell
 args = []                    # for that shell, in panes with no command of their own
 default_cwd = "~"            # where a new tab starts with no pane to take a folder from
+integration = true           # load Cortland's shell integration into bash and zsh panes
 
 [diff]
 context_lines = 3            # unchanged lines around each change in an agent's edit

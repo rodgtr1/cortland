@@ -72,6 +72,7 @@ final class ConfigMissingKeysTests: XCTestCase {
         ("shell", #"program = "/bin/bash""#, { $0.shell.program = ShellConfig().program }),
         ("shell", #"args = ["-l"]"#, { $0.shell.args = ShellConfig().args }),
         ("shell", #"default_cwd = "/tmp""#, { $0.shell.defaultCwd = ShellConfig().defaultCwd }),
+        ("shell", "integration = false", { $0.shell.integration = ShellConfig().integration }),
         ("diff", "context_lines = 9", { $0.diff.contextLines = DiffConfig().contextLines }),
         ("diff", "font_size = 17", { $0.diff.fontSize = DiffConfig().fontSize }),
     ]
